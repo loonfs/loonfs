@@ -9,7 +9,7 @@ use crate::{
     MetadataMaintenanceResponse, Result,
 };
 use loonfs_core::control::{Held, LoadedManifest};
-use loonfs_core::publish::{UnitBasis, UnitReport, WriterPosition};
+use loonfs_core::publish::{UnitBasis, WriterPosition};
 use loonfs_core::{Administrator, ExtensionBasis, ExtensionPublication};
 use loonfs_types::format::manifest::ExtensionEntry;
 use loonfs_types::{CommitSeq, ExtensionName, RetentionWindow, SetRetentionWindowResponse};
@@ -176,11 +176,9 @@ impl AdmittedMaintenance<'_> {
             .run_confirmed(move || async move {
                 let lane = publisher.lock_lane().await;
                 let turn = publisher.lane_turn(&lane).await?;
-                let writer_epoch = turn.writer_epoch();
-                let report = namespace
+                Ok(namespace
                     .set_retention_window_from(turn, retention_window_ms)
-                    .await?;
-                Ok(UnitReport::from_publication(report, writer_epoch))
+                    .await?)
             })
             .await
     }
@@ -247,11 +245,9 @@ impl AdmittedMaintenance<'_> {
                 async move {
                     let lane = publisher.lock_lane().await;
                     let turn = publisher.lane_turn(&lane).await?;
-                    let writer_epoch = turn.writer_epoch();
-                    let report = namespace
+                    Ok(namespace
                         .publish_extension_from(turn, basis, name, entry)
-                        .await?;
-                    Ok(UnitReport::from_publication(report, writer_epoch))
+                        .await?)
                 }
             })
             .await

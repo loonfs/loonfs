@@ -294,7 +294,7 @@ async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
                 loonfs_types::RetentionWindow::new(2 * crate::limits::GC_GRACE_WINDOW_MS).ok(),
             )
             .await;
-        let Err(CoreError::WriterFenced(fence)) = published.map(|report| report.response) else {
+        let Err(CoreError::WriterFenced(fence)) = published.map(|report| report.value) else {
             panic!("expected writer_fenced");
         };
         assert_eq!(fence.active_epoch, loonfs_types::WriterEpoch(3));

@@ -793,7 +793,7 @@ async fn advance_floor_and_compact(
         }
     }
     assert!(compacted, "a small namespace should finish compacting");
-    advanced.response.retention_floor_seq
+    advanced.retention_floor_seq
 }
 
 /// Checks that a merge is admitted while the retention floor is at its fork

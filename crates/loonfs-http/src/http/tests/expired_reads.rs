@@ -84,10 +84,7 @@ async fn expire_old(store: &SharedObjectStore) -> (String, String) {
         .advance_retention_floor(loonfs_core::RetentionTarget::Seq(deletion.committed_seq))
         .await
         .expect("advance the floor to the deletion");
-    assert_eq!(
-        advanced.response.retention_floor_seq,
-        deletion.committed_seq
-    );
+    assert_eq!(advanced.retention_floor_seq, deletion.committed_seq);
     (inodes[0].to_string(), inodes[1].to_string())
 }
 

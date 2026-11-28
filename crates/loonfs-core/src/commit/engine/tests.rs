@@ -1005,19 +1005,20 @@ async fn a_manifest_published_over_the_sessions_own_fold_moves_the_position() {
     let changed = engine
         .set_retention_window(loonfs_types::RetentionWindow::new(window_ms).ok())
         .await
-        .expect("change the retention window")
-        .published
-        .expect("a new window publishes a manifest");
+        .expect("change the retention window");
     assert_eq!(
-        changed.manifest().manifest().manifest_no.0,
-        basis.manifest_no().0 + 2
+        changed.basis,
+        UnitBasis::Store,
+        "a new window publishes a manifest"
     );
+    let stored = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("the newest manifest in the store");
+    assert_eq!(stored.manifest().manifest_no.0, basis.manifest_no().0 + 2);
 
     let moved = engine.writer_position().expect("the position moved");
-    assert_eq!(
-        moved.read_basis().basis.manifest(),
-        &changed.manifest().manifest()
-    );
+    assert_eq!(moved.read_basis().basis.manifest(), &stored.manifest());
     assert_eq!(
         moved.read_basis().head.folded_wal_no,
         folded.current.manifest().payload().folded_wal_no
@@ -1036,7 +1037,10 @@ async fn a_manifest_published_over_the_sessions_own_fold_moves_the_position() {
         engine
             .writer_position()
             .map(|position| position.basis().checked().clone()),
-        Some(changed.checked().clone())
+        engine
+            .published_manifest()
+            .recorded()
+            .map(|published| published.checked().clone())
     );
 }
 
@@ -1055,15 +1059,19 @@ async fn a_window_change_over_a_manifest_without_runs_keeps_the_root_directory()
             loonfs_types::RetentionWindow::new(2 * crate::limits::GC_GRACE_WINDOW_MS).ok(),
         )
         .await
-        .expect("change the retention window")
-        .published
-        .expect("a new window publishes a manifest");
+        .expect("change the retention window");
+    assert_eq!(
+        changed.basis,
+        UnitBasis::Store,
+        "a new window publishes a manifest"
+    );
+    let stored = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("the newest manifest in the store");
 
     let moved = engine.writer_position().expect("the position moved");
-    assert_eq!(
-        moved.read_basis().basis.manifest(),
-        &changed.manifest().manifest()
-    );
+    assert_eq!(moved.read_basis().basis.manifest(), &stored.manifest());
     assert!(Arc::ptr_eq(&moved.tail, &before.tail));
     let published = publish_one(&mut engine, &writer, "beta").await;
     assert_eq!(
@@ -1206,8 +1214,16 @@ pub(super) async fn advance_in_session<S: ObjectStore>(
         .advance_retention_floor_alone(&planned, target)
         .await
         .expect("advance the floor");
-    assert_eq!(report.response, target, "the floor moves");
-    report.published.expect("the advance publishes its floor")
+    assert_eq!(report.value, target, "the floor moves");
+    assert_eq!(
+        report.basis,
+        UnitBasis::Store,
+        "the advance publishes its floor"
+    );
+    engine
+        .published_manifest()
+        .recorded()
+        .expect("the session records the manifest it published")
 }
 
 /// Checks that a fold through a commit engine without a writer epoch claims
