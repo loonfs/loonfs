@@ -168,7 +168,6 @@ async fn a_diff_below_the_floor_returns_its_from_seq_and_the_floor() {
         .advance_retention_floor(loonfs_core::RetentionTarget::Head)
         .await
         .expect("advance the floor")
-        .response
         .retention_floor_seq;
     assert!(floor > fixture.from_seq);
 

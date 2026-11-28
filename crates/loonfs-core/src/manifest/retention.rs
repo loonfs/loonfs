@@ -2,9 +2,9 @@
 //! floor, and the namespace's retention window through a verified successor
 //! manifest.
 
-use super::published::PublicationReport;
 use crate::commit::publication_lane::{LaneGuard, LaneTurn};
 use crate::commit::publish_view::WriterPosition;
+use crate::commit::unit_report::{UnitBasis, UnitReport};
 use crate::error::{CoreError, Result};
 use crate::limits::GC_GRACE_WINDOW_MS;
 use crate::metadata::manifest_index::commits_after_page;
@@ -134,18 +134,19 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// it, and every commit after it is validated against the new floor. The
     /// manifest is published even when nothing arrived, because the floor is
     /// in it, and nothing is published only when nothing arrived and the old
-    /// floor is already at or above `target`. The report includes the floor
-    /// of the session's newest published manifest after the call, and the
-    /// manifest that the call published. A `target` above the position's
-    /// head returns `invalid_request` and writes nothing, because readers
-    /// refuse a manifest whose floor is above its head.
+    /// floor is already at or above `target`. The report's value is the floor
+    /// of the session's newest published manifest after the call. The report's
+    /// basis is `UnitBasis::Store` when the call put a manifest, and otherwise
+    /// `UnitBasis::Session` with the turn's writer epoch. A `target` above the
+    /// position's head returns `invalid_request` and writes nothing, because
+    /// readers refuse a manifest whose floor is above its head.
     pub(crate) async fn raise_retention_floor(
         &self,
         position: &WriterPosition,
         lane: &LaneGuard<'_>,
         target: CommitSeq,
         clock: &OperationClock,
-    ) -> Result<PublicationReport<CommitSeq>> {
+    ) -> Result<UnitReport<CommitSeq>> {
         // The position is exact while the caller keeps both queues, so its
         // head is the head after the fold of what arrived. A planned target
         // is at most a head that the position has already passed.
@@ -158,13 +159,15 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 payload.retention_floor_seq = payload.retention_floor_seq.max(target);
             })
             .await?;
-        Ok(PublicationReport {
-            response: lane
-                .acquired_turn()
-                .basis()
-                .manifest()
-                .retention_floor_seq(),
-            published,
+        let turn = lane.acquired_turn();
+        Ok(UnitReport {
+            value: turn.basis().manifest().retention_floor_seq(),
+            basis: match published {
+                Some(_) => UnitBasis::Store,
+                None => UnitBasis::Session {
+                    writer_epoch: turn.writer_epoch(),
+                },
+            },
         })
     }
 
@@ -176,7 +179,8 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ///
     /// The manifest is put once (see [`Self::publish_manifest_in_turn`]).
     /// If the basis already has the requested window, the call publishes
-    /// nothing. The report includes the manifest that the call published.
+    /// nothing, and the report's basis is `UnitBasis::Session` with the turn's
+    /// writer epoch.
     /// Only a publication of the session's lane can call this, so the
     /// change is published only while the session has its epoch, it takes
     /// its turn with the session's other manifest publications, and the put
@@ -185,7 +189,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         &self,
         turn: LaneTurn<'_>,
         retention_window_ms: Option<RetentionWindow>,
-    ) -> Result<PublicationReport<SetRetentionWindowResponse>> {
+    ) -> Result<UnitReport<SetRetentionWindowResponse>> {
         let retention_window_ms = retention_window_ms.map(NonZeroU64::from);
         let clock = self.start_clock();
         let mut payload = turn.basis().manifest().payload().clone();
@@ -194,17 +198,16 @@ impl<S: ObjectStore> NamespaceStore<S> {
             retention_window_ms: retention_window_ms.map(NonZeroU64::get),
         };
         if payload.retention_window_ms == retention_window_ms {
-            return Ok(PublicationReport {
-                response,
-                published: None,
+            return Ok(UnitReport {
+                value: response,
+                basis: UnitBasis::Session {
+                    writer_epoch: turn.writer_epoch(),
+                },
             });
         }
         payload.retention_window_ms = retention_window_ms;
-        let published = self.publish_manifest_in_turn(turn, payload, &clock).await?;
-        Ok(PublicationReport {
-            response,
-            published: Some(published),
-        })
+        self.publish_manifest_in_turn(turn, payload, &clock).await?;
+        Ok(UnitReport::from_store(response))
     }
 }
 

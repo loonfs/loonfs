@@ -700,7 +700,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         basis: &crate::ExtensionBasis,
         name: &loonfs_types::ExtensionName,
         entry: loonfs_types::format::manifest::ExtensionEntry,
-    ) -> crate::Result<crate::PublicationReport<crate::ExtensionPublication>> {
+    ) -> crate::Result<crate::publish::UnitReport<crate::ExtensionPublication>> {
         let lane = self.lane_at(position).await?;
         let guard = lane.lock().await;
         self.publish_extension_from(guard.acquired_turn(), basis, name, entry)
@@ -1074,16 +1074,24 @@ pub async fn change_retention_window<S: ObjectStore + Clone>(
         .map_or(2 * crate::limits::GC_GRACE_WINDOW_MS, |window| {
             window.get() + 1
         });
-    engine
+    let mut session = engine
         .namespace
         .fixture_writer_session()
         .await
-        .expect("the fixture's writer session")
+        .expect("the fixture's writer session");
+    let changed = session
         .set_retention_window(loonfs_types::RetentionWindow::new(window_ms).ok())
         .await
-        .expect("change the retention window")
-        .published
-        .expect("a new window publishes a manifest")
+        .expect("change the retention window");
+    assert_eq!(
+        changed.basis,
+        crate::publish::UnitBasis::Store,
+        "a new window publishes a manifest"
+    );
+    session
+        .published_manifest()
+        .recorded()
+        .expect("the session records the manifest it published")
 }
 
 /// Makes `candidate` a merge of `record` from a fork made at

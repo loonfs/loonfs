@@ -303,7 +303,6 @@ impl Family {
             .advance_retention_floor(RetentionTarget::Head)
             .await
             .expect("advance the floor")
-            .response
             .retention_floor_seq
     }
 }

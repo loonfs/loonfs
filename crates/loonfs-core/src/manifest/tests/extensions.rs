@@ -74,7 +74,7 @@ pub(super) async fn publish_entry<S: ObjectStore + Clone>(
         .expect("publish");
     let ExtensionPublication::Published {
         basis: published, ..
-    } = published.response
+    } = published.value
     else {
         panic!("no other publication races this one");
     };
@@ -277,8 +277,11 @@ async fn an_extension_publication_whose_entry_the_session_replaced_publishes_not
         .publish_extension_in_new_lane(&position, &stale, &grep(), entry_after(&stale, "lost"))
         .await
         .expect("publish");
-    assert!(matches!(lost.response, ExtensionPublication::Superseded));
-    assert!(lost.published.is_none());
+    assert!(matches!(lost.value, ExtensionPublication::Superseded));
+    assert!(matches!(
+        lost.basis,
+        crate::publish::UnitBasis::Session { .. }
+    ));
     assert_eq!(
         current_manifest(&store, &namespace_id).await.manifest(),
         winner.manifest()

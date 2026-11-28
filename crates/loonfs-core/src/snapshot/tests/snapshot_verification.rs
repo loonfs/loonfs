@@ -107,7 +107,7 @@ async fn a_snapshot_without_a_fold_is_verified_on_a_current_manifest_and_replace
         crate::test_support::namespace_store(&store, &namespace_id),
         context.writer_id.clone(),
         acquired.writer,
-        acquired.claim,
+        acquired.anchor.held().clone(),
     );
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let clock = context.clock();

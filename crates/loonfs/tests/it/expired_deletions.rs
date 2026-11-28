@@ -40,7 +40,7 @@ async fn advance_floor_through(
         .advance_retention_floor(loonfs_core::RetentionTarget::Seq(deletion_seq))
         .await
         .expect("advance the floor to the deletion");
-    assert_eq!(advanced.response.retention_floor_seq, deletion_seq);
+    assert_eq!(advanced.retention_floor_seq, deletion_seq);
 }
 
 /// A runtime that confirms the head on every read, so it sees a commit that
