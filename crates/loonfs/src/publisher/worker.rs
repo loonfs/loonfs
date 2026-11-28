@@ -47,6 +47,10 @@ impl NamespacePublisher {
         loop {
             let collect_started = self.context.runtime_core.timer().monotonic_now_ms();
             let queue_depth_start = queued_candidates(&self.lock_state());
+            if self.clear_worker_if_idle() {
+                self.forget_if_ended();
+                return;
+            }
             // Do not add a separate batching delay. A request for an idle namespace
             // publishes immediately; requests that queue during a publish or its
             // pacing interval form the next batch.
@@ -54,10 +58,7 @@ impl NamespacePublisher {
             // Queue ownership and admission remain intact while another
             // namespace uses the shared publication slots. No engine is kept.
             let publication = self.context.admission.publication_permit().await;
-            let Some(batch) = self.take_next_batch() else {
-                self.forget_if_ended();
-                return;
-            };
+            let batch = self.take_next_batch();
             // Subscribed before the publish, so a fold that publishes
             // after the engine refuses commits at the write stop still
             // wakes the wait below.
@@ -108,18 +109,34 @@ impl NamespacePublisher {
         }
     }
 
-    /// Takes the next batch, or releases the worker slot.
+    /// Clears the session's worker when the queue is empty, and returns
+    /// whether the queue was empty.
     ///
-    /// Ownership is released under the same lock that finds the queue empty,
-    /// so a racing admission either queued before this check and is taken
-    /// here, or finds no worker and spawns one.
-    pub(super) fn take_next_batch(&self) -> Option<OpenBatch> {
+    /// The worker clears the session's worker under the same state lock as
+    /// its check of the queue, so an admission that races with the check
+    /// either queued its commit before the check, and this worker publishes
+    /// the commit, or sees no worker and starts one. The worker checks before
+    /// it waits for a publication permit, so while the session's state has no
+    /// worker, the worker task has no publication permit.
+    fn clear_worker_if_idle(&self) -> bool {
         let mut state = self.lock_state();
-        if state.queue.is_empty() {
-            state.worker = None;
-            return None;
+        if !state.queue.is_empty() {
+            return false;
         }
-        let batch = state.queue.pop_front();
+        state.worker = None;
+        true
+    }
+
+    /// Takes the next batch, from a queue that the worker found not empty.
+    pub(super) fn take_next_batch(&self) -> OpenBatch {
+        let mut state = self.lock_state();
+        // Only the worker removes batches from the queue (here and in
+        // `end_write_stop_wait`), so the queue that it found not empty still
+        // has a batch.
+        let batch = state
+            .queue
+            .pop_front()
+            .expect("a queue that the worker found not empty should still have a batch");
         self.reserve_next_publish_slot(&mut state);
         self.count_queued(&mut state);
         drop(state);
