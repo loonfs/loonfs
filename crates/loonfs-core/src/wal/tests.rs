@@ -1278,3 +1278,152 @@ async fn an_acquisition_checks_its_manifest_once_after_the_fence_put() {
         "{operations:?}"
     );
 }
+
+/// The store of the fence retry tests: one-shot gates on the puts at WAL
+/// numbers 5 and 6, over a store that records the requests. A process that
+/// writes through the innermost store passes neither gate, and its requests
+/// aren't recorded.
+type FenceRetryStore = BlockingStore<BlockingStore<RecordingStore<LocalFsStore>>>;
+
+/// Returns the store of the fence retry tests at `path`, and the older
+/// session, which wrote a fence at WAL number 1 and commits at 2 to 4.
+async fn fence_retry_fixture<'a>(
+    path: &std::path::Path,
+    namespace_id: &NamespaceId,
+    local: &'a LocalFsStore,
+) -> (FenceRetryStore, NamespaceCommitEngine<&'a LocalFsStore>) {
+    let gate = |number| KeyPredicate::exact(wal_object(namespace_id, &WalNo(number)));
+    let store = BlockingStore::new(
+        BlockingStore::new(
+            RecordingStore::new(LocalFsStore::new(path).expect("store"), KeyPredicate::any()),
+            gate(6),
+            OperationSelector::PutCreateIfAbsent,
+        ),
+        gate(5),
+        OperationSelector::PutCreateIfAbsent,
+    );
+    crate::test_support::NamespaceFixture::new(local, namespace_id, &context(1_000))
+        .create()
+        .await
+        .expect("create");
+    let mut older = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(local, namespace_id),
+        context(1_000).writer_id,
+    );
+    for name in ["one", "two", "three"] {
+        publish(&mut older, name)
+            .await
+            .expect("the older session commits");
+    }
+    (store, older)
+}
+
+/// Checks that a fence put that loses its number to a commit of the writer
+/// that the claim displaced reads only the WAL objects above its tip before
+/// it puts again, with no manifest or boundary request, and that the fence
+/// that wins records the head of the last commit. While a gate parks each of
+/// the fence puts at 5 and 6, the older session commits at that number.
+#[tokio::test]
+async fn a_lost_fence_put_reads_only_the_wal_objects_above_its_tip() {
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("fence-retry").expect("namespace");
+    let local = LocalFsStore::new(directory.path()).expect("store");
+    let (store, mut older) = fence_retry_fixture(directory.path(), &namespace_id, &local).await;
+    store.block_next();
+    store.inner().block_next();
+    let newer = crate::test_support::namespace_store(&store, &namespace_id);
+    let newer_writer = WriterId::parse("writer-b").expect("writer");
+    let (acquired, ()) = futures::join!(newer.acquire_writer(&newer_writer), async {
+        store.wait_until_blocked().await;
+        publish(&mut older, "during-one")
+            .await
+            .expect("the older session commits at 5");
+        store.release();
+        store.inner().wait_until_blocked().await;
+        publish(&mut older, "during-two")
+            .await
+            .expect("the older session commits at 6");
+        store.inner().release();
+    });
+    let acquired = acquired.expect("the session is acquired");
+    let numbers = acquired
+        .anchor
+        .tail
+        .objects()
+        .iter()
+        .map(|object| object.envelope().payload().wal_no)
+        .collect::<Vec<_>>();
+    assert_eq!(numbers, (1..=7).map(WalNo).collect::<Vec<_>>());
+    let fence = decode_wal_object_envelope_zstd(
+        &local
+            .get(&wal_object(&namespace_id, &WalNo(7)), None)
+            .await
+            .expect("get")
+            .expect("the fence"),
+    )
+    .expect("decode the fence")
+    .into_payload();
+    assert_eq!(fence.body, WalObjectBody::Fence);
+    assert_eq!(fence.writer_epoch, WriterEpoch(2));
+    assert_eq!(fence.head_seq, CommitSeq(5));
+    assert_eq!(acquired.anchor.read_state.seq, CommitSeq(5));
+
+    let lines = loonfs_test_support::stores::request_lines(&store.inner().inner().take());
+    let wal = |kind: &str, number: u64| format!("{kind} fence-retry WalObject {number:020}");
+    let first_put = lines
+        .iter()
+        .position(|line| *line == wal("put", 5))
+        .expect("the first fence put");
+    let mut retries = lines[first_put + 1..].split(|line| line.starts_with("put "));
+    for expected in [[5, 6, 7], [6, 7, 8]] {
+        let mut reads = retries.next().expect("the reads before a put").to_vec();
+        reads.sort();
+        assert_eq!(
+            reads,
+            expected.map(|number| wal("get", number)),
+            "{lines:?}"
+        );
+    }
+    let fence_puts = lines
+        .iter()
+        .filter(|line| line.starts_with("put ") && line.contains("WalObject"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(fence_puts, [5, 6, 7].map(|number| wal("put", number)));
+}
+
+/// Checks that a fence put that loses its number to a third process's
+/// fence returns `writer_fenced` with the third process's writer block: the
+/// read above the tip refuses the fence's higher writer epoch, and the load
+/// that follows finds the third process's claim.
+#[tokio::test]
+async fn a_fence_put_that_loses_to_a_newer_fence_returns_writer_fenced() {
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("fence-retry").expect("namespace");
+    let local = LocalFsStore::new(directory.path()).expect("store");
+    let (store, _older) = fence_retry_fixture(directory.path(), &namespace_id, &local).await;
+    store.block_next();
+    let newer = crate::test_support::namespace_store(&store, &namespace_id);
+    let newer_writer = WriterId::parse("writer-b").expect("writer");
+    let third_writer = WriterId::parse("writer-c").expect("writer");
+    let (acquired, ()) = futures::join!(newer.acquire_writer(&newer_writer), async {
+        store.wait_until_blocked().await;
+        crate::test_support::namespace_store(&local, &namespace_id)
+            .acquire_writer(&third_writer)
+            .await
+            .expect("a third process claims and puts its fence at 5");
+        store.release();
+    });
+    assert_eq!(
+        fence_epoch(&local, &namespace_id, WalNo(5)).await,
+        WriterEpoch(3)
+    );
+    assert_matches!(
+        acquired.expect_err("a newer claim"),
+        crate::error::CoreError::WriterFenced(crate::error::WriterFence {
+            fenced_epoch: WriterEpoch(2),
+            active_epoch: WriterEpoch(3),
+            active_writer,
+        }) if active_writer.writer_id == third_writer
+    );
+}
