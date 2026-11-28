@@ -4,7 +4,7 @@
 use super::NamespacePublisher;
 use crate::{CommitSeq, CoreError, Error, Result};
 use loonfs_core::control::LoadedManifest;
-use loonfs_core::publish::{UnitBasis, UnitReport};
+use loonfs_core::publish::{UnitBasis, UnitReport, WriterSessionStatus};
 
 impl NamespacePublisher {
     /// Raises the retention floor to `target`, planned from `planned`,
@@ -50,16 +50,22 @@ impl NamespacePublisher {
         let namespace = &namespace;
         self.run_confirmed(move || async move {
             let turn = self.fold_turn(stop).await?;
-            if let Some(position) = self.current_position() {
-                let retention_floor_seq = position.retention_floor_seq();
-                if retention_floor_seq >= target {
-                    return Ok(UnitReport {
-                        value: Ok(retention_floor_seq),
-                        basis: UnitBasis::Session {
-                            writer_epoch: position.read_basis().head().writer_epoch,
-                        },
-                    });
+            // The session's newest published manifest is the manifest that
+            // its position follows, so its floor is the position's floor,
+            // read without a request.
+            let reached = match &*self.session.lock() {
+                WriterSessionStatus::Acquired { writer, published } => {
+                    let retention_floor_seq = published.manifest().retention_floor_seq();
+                    (retention_floor_seq >= target)
+                        .then_some((retention_floor_seq, writer.writer_epoch))
                 }
+                _ => None,
+            };
+            if let Some((retention_floor_seq, writer_epoch)) = reached {
+                return Ok(UnitReport {
+                    value: Ok(retention_floor_seq),
+                    basis: UnitBasis::Session { writer_epoch },
+                });
             }
             namespace.verify_planned_segments(planned).await?;
             turn.fold_then_pause(async move |lane, engine| {
