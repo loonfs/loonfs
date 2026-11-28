@@ -1,4 +1,6 @@
-//! Checks operation spans for the writer, reader, and maintenance handles.
+//! Checks operation spans for the writer, reader, and maintenance handles,
+//! and the phase spans that enclose the manifest puts of a compaction unit
+//! and of a retention advance.
 //!
 //! This is a separate binary because the tests install a subscriber with
 //! `set_default`, and tracing caches per-callsite interest for the whole
@@ -9,9 +11,10 @@
 mod capture;
 
 use capture::take_log;
-use loonfs::LoonFs;
+use loonfs::{LoonFs, MetadataCompactionOutcome};
 use loonfs_test_support::block_on::block_on;
 use loonfs_test_support::ids::namespace_id;
+use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
 use tempfile::tempdir;
 
 fn closed_spans(log: &str, span_name: &str) -> Vec<serde_json::Value> {
@@ -93,6 +96,124 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
             "`{span_name}` lacks a close event with its namespace and operation in:\n{log}"
         );
     }
+}
+
+/// Checks that a compaction unit's manifest put, which the unit sends in its
+/// turn of the session's publication lane after it writes its output, is in
+/// the unit's `metadata_compaction_step` phase span, as its writes are.
+#[test]
+fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("compaction-unit-span");
+    let (captured, _guard) = capture::capture(true);
+
+    let (report, log) = block_on(async {
+        let writer = capture::writer(temp_dir.path(), "compaction-unit-span-writer").await;
+        let actor = loonfs_test_support::test_actor();
+        writer
+            .create_namespace(&namespace_id, &actor)
+            .await
+            .expect("create namespace");
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .expect("open namespace");
+        // One fold per commit leaves the delta runs that make a unit due.
+        for index in 0..DEFAULT_MAX_DELTA_RUNS.get() {
+            namespace
+                .put_file(&format!("/note-{index}"), b"data", &actor)
+                .await
+                .expect("put file");
+            namespace.fold_wal().await.expect("fold");
+        }
+        let _setup_log = take_log(&captured);
+        let report = namespace
+            .maintain_metadata()
+            .await
+            .expect("maintain metadata");
+        (report, take_log(&captured))
+    });
+
+    assert!(
+        matches!(
+            report.compaction,
+            MetadataCompactionOutcome::Published { .. }
+        ),
+        "the call published no compaction unit: {report:?}"
+    );
+    let puts = manifest_put_ancestors(&log);
+    assert_eq!(puts.len(), 1, "one manifest put for the unit:\n{log}");
+    assert!(
+        puts[0]
+            .iter()
+            .any(|span| span["phase"] == "metadata_compaction_step"),
+        "the unit's manifest put is outside its compaction span: {:?}",
+        puts[0]
+    );
+}
+
+/// Checks that the manifest of a retention advance, which folds what arrived
+/// after the advance's ordinary fold and raises the floor in the same
+/// manifest, is put in a `wal_fold` phase span, as every fold's manifest is.
+#[test]
+fn a_retention_advances_paused_fold_puts_its_manifest_in_a_fold_span() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("paused-fold-span");
+    let (captured, _guard) = capture::capture(true);
+
+    let (advanced, log) = block_on(async {
+        let base = capture::writer(temp_dir.path(), "paused-fold-span-base").await;
+        let (writer, clock) =
+            loonfs::test_support::writer_with_offset_clock(base.object_store(), "paused-fold")
+                .await;
+        let actor = loonfs_test_support::test_actor();
+        writer
+            .create_namespace(&namespace_id, &actor)
+            .await
+            .expect("create namespace");
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .expect("open namespace");
+        namespace
+            .put_file("/note", b"data", &actor)
+            .await
+            .expect("put file");
+        // With the tail folded, the advance's ordinary fold publishes
+        // nothing, so its one put is the manifest of the paused fold.
+        namespace.fold_wal().await.expect("fold");
+        let _setup_log = take_log(&captured);
+        let advanced = clock
+            .past_the_grace_window(namespace.advance_retention_floor())
+            .await
+            .expect("advance the retention floor");
+        (advanced, take_log(&captured))
+    });
+
+    assert!(
+        advanced.retention_floor_seq.0 > 0,
+        "the advance left the floor where it was: {advanced:?}"
+    );
+    let puts = manifest_put_ancestors(&log);
+    assert_eq!(puts.len(), 1, "one manifest put for the advance:\n{log}");
+    assert!(
+        puts[0].iter().any(|span| span["phase"] == "wal_fold"),
+        "the paused fold's manifest put is outside a fold span: {:?}",
+        puts[0]
+    );
+}
+
+/// Returns the spans that enclose each manifest put in `log`, from the close
+/// events of its `publish_manifest` phase spans.
+fn manifest_put_ancestors(log: &str) -> Vec<Vec<serde_json::Value>> {
+    closed_spans(log, "loonfs.phase")
+        .into_iter()
+        .filter(|event| event["span"]["phase"] == "publish_manifest")
+        .map(|event| {
+            event["spans"]
+                .as_array()
+                .expect("the close event lists its spans")
+                .clone()
+        })
+        .collect()
 }
 
 #[test]

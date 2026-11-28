@@ -242,24 +242,28 @@ impl<S: ObjectStore> NamespaceStore<S> {
         clock: &OperationClock,
         change: impl FnOnce(&mut NamespaceManifestPayload),
     ) -> Result<Option<Held<LoadedManifest>>> {
-        let folded = match self.write_fold_segments(position, clock).await? {
-            FoldWriteOutcome::Written(writes) => Some(writes),
-            FoldWriteOutcome::AlreadyFolded(_) => None,
-        };
-        let turn = lane.acquired_turn();
-        let basis = turn.basis().manifest().payload();
-        let folded = match folded {
-            Some(writes) => fold_payload_over(&self.namespace_id, basis, &writes)?,
-            None => None,
-        };
-        let mut payload = folded.unwrap_or_else(|| basis.clone());
-        change(&mut payload);
-        if payload == *basis {
-            return Ok(None);
+        async {
+            let folded = match self.write_fold_segments(position, clock).await? {
+                FoldWriteOutcome::Written(writes) => Some(writes),
+                FoldWriteOutcome::AlreadyFolded(_) => None,
+            };
+            let turn = lane.acquired_turn();
+            let basis = turn.basis().manifest().payload();
+            let folded = match folded {
+                Some(writes) => fold_payload_over(&self.namespace_id, basis, &writes)?,
+                None => None,
+            };
+            let mut payload = folded.unwrap_or_else(|| basis.clone());
+            change(&mut payload);
+            if payload == *basis {
+                return Ok(None);
+            }
+            Ok(Some(
+                self.publish_manifest_in_turn(turn, payload, clock).await?,
+            ))
         }
-        Ok(Some(
-            self.publish_manifest_in_turn(turn, payload, clock).await?,
-        ))
+        .instrument(crate::phase_span!(crate::Phase::WalFold))
+        .await
     }
 
     /// Returns the manifest and the WAL tail of this namespace's head:
