@@ -71,9 +71,7 @@ impl NamespacePublisher {
     }
 
     /// Runs `run`, one unit of the session's commit queue or of its
-    /// publication lane, or a load of the manifest that a retention advance
-    /// or an extension's change plans from, and returns its value once the
-    /// value is confirmed.
+    /// publication lane, and returns its value once the value is confirmed.
     ///
     /// A value that rests on the store needs no check: a put that succeeds
     /// at the next number shows that no other writer's fence or claim is at
@@ -138,7 +136,7 @@ impl NamespacePublisher {
     /// from the store can, and a value from the session's own state can when
     /// the session's check confirms a position with the writer epoch that
     /// the unit computed its value under.
-    async fn confirms(&self, basis: UnitBasis) -> std::result::Result<bool, CoreError> {
+    pub(super) async fn confirms(&self, basis: UnitBasis) -> std::result::Result<bool, CoreError> {
         let UnitBasis::Session {
             writer_epoch: epoch,
         } = basis
