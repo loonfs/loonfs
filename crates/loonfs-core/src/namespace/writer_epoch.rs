@@ -1,10 +1,8 @@
 //! Writer acquisition through a manifest epoch and a numbered fence WAL object.
 
-use crate::engine::{NamespaceEngine, Writable};
 use crate::error::{CoreError, Result};
 use crate::limits::MAX_CONTENTION_ATTEMPTS;
 use crate::manifest::publish::ManifestPublicationOutcome;
-use crate::manifest::PublicationReport;
 use crate::namespace::control::{ensure_namespace_live, LoadedManifest};
 use crate::namespace::held::Checked;
 use crate::namespace::held::Held;
@@ -26,30 +24,13 @@ pub struct AcquiredWriter {
     pub writer_epoch: WriterEpoch,
 }
 
-/// A writer epoch that a session acquired: the epoch, its
-/// claim manifest, and the read anchor whose tip is the fence.
+/// A writer epoch that a session acquired: the epoch, and the read anchor
+/// whose tip is the fence and whose manifest is the claim manifest, or a
+/// newer manifest that the check after the fence put loaded.
 #[derive(Debug)]
 pub(crate) struct WriterAcquisition {
     pub(crate) writer: AcquiredWriter,
-    pub(crate) claim: Held<LoadedManifest>,
     pub(crate) anchor: WriterAnchor,
-}
-
-impl<S: ObjectStore> NamespaceEngine<S, Writable> {
-    /// Acquires the namespace's writer epoch without a writer session, and
-    /// commits nothing under it (format spec, "Writer ownership").
-    ///
-    /// The acquisition publishes a claim manifest with the next epoch and
-    /// this engine's writer ID, then writes a fence at the next WAL number.
-    /// A writer session with an older epoch returns `writer_fenced` to its
-    /// next publication. The report includes the claim manifest.
-    pub async fn acquire_writer_epoch(&self) -> Result<PublicationReport<WriterEpoch>> {
-        let acquisition = self.namespace.acquire_writer(self.writer_id()).await?;
-        Ok(PublicationReport {
-            response: acquisition.writer.writer_epoch,
-            published: Some(acquisition.claim),
-        })
-    }
 }
 
 impl<S: ObjectStore> NamespaceStore<S> {
@@ -112,7 +93,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
             let anchor = self.put_fence(&acquired, anchor, &clock).await?;
             return Ok(WriterAcquisition {
                 writer: acquired,
-                claim,
                 anchor,
             });
         }

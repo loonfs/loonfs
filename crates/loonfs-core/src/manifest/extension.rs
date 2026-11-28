@@ -1,8 +1,8 @@
 //! An extension's publications: the manifest that an extension's change
 //! builds on, and the next manifest, which lists the change.
 
-use super::published::PublicationReport;
 use crate::commit::publication_lane::LaneTurn;
+use crate::commit::unit_report::{UnitBasis, UnitReport};
 use crate::engine::{NamespaceEngine, RuntimeReadContext};
 use crate::error::{CoreError, Result};
 use crate::namespace::control::LoadedManifest;
@@ -117,7 +117,8 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// [`ExtensionPublication::Superseded`] (format spec, "Extensions"). The
     /// put doesn't wait for the session's commits, and it records the
     /// published manifest as the session's newest published manifest, as a
-    /// fold does. The report includes the manifest that the call published.
+    /// fold does. A superseded change puts nothing, so its report's basis is
+    /// `UnitBasis::Session` with the turn's writer epoch.
     ///
     /// # Panics
     ///
@@ -130,27 +131,26 @@ impl<S: ObjectStore> NamespaceStore<S> {
         basis: &ExtensionBasis,
         name: &ExtensionName,
         entry: ExtensionEntry,
-    ) -> Result<PublicationReport<ExtensionPublication>> {
+    ) -> Result<UnitReport<ExtensionPublication>> {
         let mut payload = turn.basis().manifest().payload().clone();
         if payload.extensions.get(name) != basis.find_entry(name) {
-            return Ok(PublicationReport {
-                response: ExtensionPublication::Superseded,
-                published: None,
+            return Ok(UnitReport {
+                value: ExtensionPublication::Superseded,
+                basis: UnitBasis::Session {
+                    writer_epoch: turn.writer_epoch(),
+                },
             });
         }
         payload.extensions.insert(name.clone(), entry);
         let published = self
             .publish_manifest_in_turn(turn, payload, &basis.clock)
             .await?;
-        Ok(PublicationReport {
-            response: ExtensionPublication::Published {
-                basis: ExtensionBasis {
-                    basis: published.clone(),
-                    clock: self.start_clock(),
-                },
+        Ok(UnitReport::from_store(ExtensionPublication::Published {
+            basis: ExtensionBasis {
+                basis: published,
+                clock: self.start_clock(),
             },
-            published: Some(published),
-        })
+        }))
     }
 }
 

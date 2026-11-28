@@ -151,8 +151,7 @@ async fn retention_advancement_uses_published_manifest_and_updates_floor_only() 
     .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
-    .expect("initial manifest already covers floor zero")
-    .response;
+    .expect("initial manifest already covers floor zero");
     assert_eq!(unchanged.retention_floor_seq, CommitSeq(0));
     assert_eq!(
         store.count(OperationSelector::Read),
@@ -228,8 +227,7 @@ async fn retention_advancement_uses_published_manifest_and_updates_floor_only() 
     .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
-    .expect("advance retention")
-    .response;
+    .expect("advance retention");
     assert_eq!(advanced.retention_floor_seq, head_seq);
     assert_eq!(
         store.count(OperationSelector::Head),
@@ -322,7 +320,6 @@ async fn a_targeted_advance_stops_at_the_cutoff_or_the_sequence_and_never_lowers
         .advance_retention_floor(target)
         .await
         .expect("advance the floor")
-        .response
         .retention_floor_seq;
         assert_eq!(floor, expected_floor, "{target:?}");
         assert_eq!(read_floor_seq(&store, &namespace_id).await, expected_floor);
@@ -405,7 +402,6 @@ async fn an_advance_stops_below_the_first_commit_younger_than_the_grace_window()
         .advance_retention_floor(target)
         .await
         .expect("advance the floor")
-        .response
         .retention_floor_seq;
         assert_eq!(floor, expected_floor, "{target:?} at {advance_at_ms}");
         assert_eq!(
@@ -646,7 +642,6 @@ async fn an_advance_sends_one_get_for_each_refill_of_commit_blocks_up_to_where_i
         .advance_retention_floor(target)
         .await
         .expect("advance the floor")
-        .response
         .retention_floor_seq;
         assert_eq!(floor, expected_floor, "{target:?}");
         assert_eq!(
@@ -676,6 +671,7 @@ async fn an_advance_reads_one_commit_row_when_the_first_commit_above_the_floor_i
         .await;
         let floor = CommitSeq(u64::try_from(old_commits).expect("a count fits a u64"));
         for advance in ["first", "second"] {
+            let before = current_manifest_no(&history.store, &history.namespace_id).await;
             history.store.reset();
             let report = {
                 let mut fixture = crate::test_support::NamespaceFixture::new(
@@ -690,12 +686,9 @@ async fn an_advance_reads_one_commit_row_when_the_first_commit_above_the_floor_i
             .advance_retention_floor(RetentionTarget::Head)
             .await
             .expect("advance the floor");
+            assert_eq!(report.retention_floor_seq, floor, "{advance} advance");
             assert_eq!(
-                report.response.retention_floor_seq, floor,
-                "{advance} advance"
-            );
-            assert_eq!(
-                report.published.is_some(),
+                current_manifest_no(&history.store, &history.namespace_id).await > before,
                 advance == "first" && old_commits > 0,
                 "{advance} advance: only a floor that moves publishes a manifest"
             );
@@ -751,7 +744,6 @@ async fn a_cutoff_or_a_window_older_than_the_grace_window_reads_the_commits_once
             .advance_retention_floor(target)
             .await
             .expect("advance the floor")
-            .response
             .retention_floor_seq;
         assert_eq!(floor, CommitSeq(64), "{target:?}");
         // The walk's later refills find the index and the blocks that an
@@ -819,17 +811,17 @@ async fn a_window_advance_uses_the_namespace_window_and_keeps_the_floor_without_
             .await
             .expect("set the window");
         assert_eq!(
-            set.response.retention_window_ms, namespace_window_ms,
+            set.value.retention_window_ms, namespace_window_ms,
             "the response reports the namespace's window"
         );
         let before = current_manifest_no(&store, &namespace_id).await;
-        assert!(
+        assert_matches!(
             session
                 .set_retention_window(namespace_window_ms.map(window))
                 .await
                 .expect("set the same window")
-                .published
-                .is_none(),
+                .basis,
+            crate::publish::UnitBasis::Session { .. },
             "setting the window that the namespace has publishes nothing"
         );
         assert_eq!(current_manifest_no(&store, &namespace_id).await, before);
@@ -843,7 +835,6 @@ async fn a_window_advance_uses_the_namespace_window_and_keeps_the_floor_without_
         .advance_retention_floor(target)
         .await
         .expect("advance the floor")
-        .response
         .retention_floor_seq;
         assert_eq!(floor, expected_floor, "{namespace_window_ms:?} {target:?}");
     }
@@ -908,7 +899,6 @@ async fn a_window_advance_under_a_recorded_window_shorter_than_the_grace_window_
         .advance_retention_floor(RetentionTarget::Window)
         .await
         .expect("advance the floor")
-        .response
         .retention_floor_seq;
     assert_eq!(floor, CommitSeq(1));
     assert_eq!(
@@ -1288,8 +1278,11 @@ async fn two_advances_to_different_floors_leave_the_higher_floor() {
             .advance_retention_floor_alone(&planned, second)
             .await
             .expect("the second advance");
-        assert_eq!(report.response, CommitSeq(2));
-        assert_eq!(report.published.is_some(), first < second);
+        assert_eq!(report.value, CommitSeq(2));
+        assert_eq!(
+            report.basis == crate::publish::UnitBasis::Store,
+            first < second
+        );
         let after_second = namespace
             .load_current_manifest()
             .await
@@ -3092,8 +3085,7 @@ async fn a_floor_past_a_snapshot_keeps_its_manifest_and_runs_readable_until_dele
     .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
-    .expect("advance floor")
-    .response;
+    .expect("advance floor");
     assert!(floor.retention_floor_seq > snapshot.captured_seq);
     let aged = writer_at("gc", u64::MAX / 2);
     crate::test_support::namespace_store(&store, &namespace_id)

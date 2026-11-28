@@ -440,7 +440,7 @@ async fn a_stale_writer_collides_with_the_fence_and_writes_nothing_else() {
         crate::test_support::namespace_store(&store, &namespace_id),
         context(1_000).writer_id,
         acquired.writer,
-        acquired.claim,
+        acquired.anchor.held().clone(),
     );
     assert_eq!(
         publish(&mut active, "new")

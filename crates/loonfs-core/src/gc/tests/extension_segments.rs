@@ -39,7 +39,7 @@ async fn publish_run(
         )
         .await
         .expect("publish");
-    assert!(published.published.is_some());
+    assert_eq!(published.basis, crate::publish::UnitBasis::Store);
 }
 
 /// Writes the object of `segment` and returns its key.
