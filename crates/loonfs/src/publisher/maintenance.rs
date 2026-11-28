@@ -9,7 +9,7 @@ use crate::{
     MetadataMaintenanceResponse, Result,
 };
 use loonfs_core::control::{Held, LoadedManifest};
-use loonfs_core::publish::{UnitBasis, UnitReport, WriterPosition};
+use loonfs_core::publish::{UnitBasis, WriterPosition};
 use loonfs_core::{Administrator, ExtensionBasis, ExtensionPublication};
 use loonfs_types::format::manifest::ExtensionEntry;
 use loonfs_types::{CommitSeq, ExtensionName, RetentionWindow, SetRetentionWindowResponse};
