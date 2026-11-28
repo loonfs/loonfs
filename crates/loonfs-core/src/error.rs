@@ -318,6 +318,14 @@ pub enum CoreError {
         param: &'static str,
         message: String,
     },
+    /// A retention advance's target is above the namespace's head, so a
+    /// manifest with that floor would be one that no reader opens. Nothing
+    /// was written.
+    #[error("cannot raise the retention floor to {target}, above the head at {head_seq}")]
+    InvalidRetentionTarget {
+        target: CommitSeq,
+        head_seq: CommitSeq,
+    },
     #[error("namespace corrupt: {0}")]
     NamespaceCorrupt(String),
     /// This writer session's epoch was superseded. Terminal for the session, so
@@ -515,6 +523,7 @@ impl CoreError {
             | CoreError::InvalidCursor(_)
             | CoreError::InvalidEventIndex(_)
             | CoreError::InvalidDiffRange { .. }
+            | CoreError::InvalidRetentionTarget { .. }
             | CoreError::InvalidMerge { .. }
             | CoreError::BatchTooLarge { .. }
             | CoreError::ResumeOffsetOutOfRange { .. }
@@ -760,6 +769,7 @@ impl CoreError {
             | CoreError::InvalidCursor(_)
             | CoreError::InvalidEventIndex(_)
             | CoreError::InvalidDiffRange { .. }
+            | CoreError::InvalidRetentionTarget { .. }
             | CoreError::BelowRetentionFloor { .. }
             | CoreError::NamespaceCorrupt(_)
             | CoreError::WriterFenced(_)
