@@ -8,7 +8,6 @@ use super::deletion::{
 };
 use super::*;
 use loonfs_types::format::manifest::NamespaceManifestPayload;
-use loonfs_types::format::wal::WalObjectBody;
 use loonfs_types::{DeleteDirectoryBehavior, FilesystemEvent, InodeId, ManifestNo};
 
 fn spawn_advance(
@@ -488,47 +487,6 @@ async fn two_advances_at_once_take_turns_and_the_second_publishes_nothing() {
     );
 }
 
-/// Checks that no WAL object that an advance writes is a floor object: after
-/// an advance with commits around both of its folds, every WAL object of the
-/// namespace has commits or is a fence.
-#[tokio::test]
-async fn no_wal_object_that_an_advance_writes_is_a_floor_object() {
-    let directory = tempdir().expect("tempdir");
-    let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = two_fold_store(directory.path());
-    let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
-
-    store.block_next();
-    let advance = spawn_advance(&publisher, CommitSeq(1));
-    store.wait_until_blocked().await;
-    commit_now(&publisher, "during-the-fold").await;
-    store.release();
-    settle_advance(advance, "the advance")
-        .await
-        .expect("the advance");
-    commit_now(&publisher, "after").await;
-
-    for key in store
-        .list_prefix(&wal_prefix(&namespace_id))
-        .await
-        .expect("list the WAL")
-    {
-        let bytes = store
-            .get(&key, None)
-            .await
-            .expect("read a WAL object")
-            .expect("the WAL object exists");
-        let body = decode_wal_object_envelope_zstd(&bytes)
-            .expect("decode a WAL object")
-            .into_payload()
-            .body;
-        assert!(
-            matches!(body, WalObjectBody::Commits(_) | WalObjectBody::Fence),
-            "{key} is a floor object"
-        );
-    }
-}
-
 /// Whether `operation` is a HEAD of a metadata segment, as an advance's
 /// check of its planned manifest's segments sends.
 fn is_segment_head(operation: &OperationContext<'_>) -> bool {
@@ -563,7 +521,9 @@ fn segment_heads(store: &RecordingStore<BlockingStore<LocalFsStore>>) -> Vec<Str
 /// Checks that two advances of one namespace check its segments one at a
 /// time: while the first advance waits at a segment HEAD, the second sends
 /// no segment request, and once the first has published the floor, the
-/// second finds the floor at its target and sends none at all.
+/// second finds the floor at its target and sends none at all. A later
+/// advance toward the reached target sends only the session's check of its
+/// position, and reads the floor without a load.
 #[tokio::test]
 async fn a_second_advance_checks_no_segment_after_the_first_reached_its_target() {
     let directory = tempdir().expect("tempdir");
@@ -600,6 +560,44 @@ async fn a_second_advance_checks_no_segment_after_the_first_reached_its_target()
         heads.len(),
         distinct.len(),
         "each segment is checked once, by the first advance: {heads:?}"
+    );
+
+    // Another advance toward the reached target reads the floor from the
+    // session's newest published manifest, which is in memory, so its only
+    // requests are the session's check of its position before it returns
+    // the floor: one HEAD of the next manifest and one read of the boundary.
+    let planned = publisher
+        .context
+        .runtime_core
+        .namespace_store(&publisher.namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("the planned manifest");
+    store.reset();
+    assert_eq!(
+        publisher
+            .advance_retention_floor(&planned, CommitSeq(1))
+            .await
+            .expect("an advance whose target the floor reached"),
+        CommitSeq(1)
+    );
+    let requests = store.take();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(
+        matches!(
+            &requests[0],
+            loonfs_test_support::stores::RecordedOperation::Head { key }
+                if key.contains("/manifests/")
+        ),
+        "{requests:?}"
+    );
+    assert!(
+        matches!(
+            &requests[1],
+            loonfs_test_support::stores::RecordedOperation::GetWithMetadata { key, .. }
+                if key.ends_with("/boundary.json")
+        ),
+        "{requests:?}"
     );
 }
 

@@ -134,7 +134,11 @@ async fn a_sessions_advance_orders_its_restores_around_the_floor() {
         "the advance writes no WAL object"
     );
     assert_eq!(after.read_basis().head.seq, before.read_basis().head.seq);
-    assert_eq!(after.retention_floor_seq(), expired_seq);
+    assert_eq!(
+        after.read_basis().basis().manifest_no(),
+        floor.manifest().manifest().manifest_no,
+        "the position's floor is the floor of the manifest that it moved onto"
+    );
     assert_eq!(
         after.read_basis().head.writer_epoch,
         before.read_basis().head.writer_epoch,
@@ -264,10 +268,11 @@ async fn an_advance_claims_first_or_returns_writer_fenced() {
     );
     assert_eq!(
         namespace
-            .load_read_state()
+            .load_read_anchor(crate::test_support::observed_now())
             .await
             .expect("head")
-            .retention_floor_seq,
+            .current_manifest()
+            .retention_floor_seq(),
         first_seq,
         "the head's floor is the target"
     );
@@ -339,10 +344,13 @@ async fn an_advance_above_the_head_is_refused_and_one_at_the_head_is_accepted() 
         "the refused advance puts nothing"
     );
     let reader = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_read_state()
+        .load_read_anchor(crate::test_support::observed_now())
         .await
         .expect("a new reader opens the namespace");
-    assert_eq!(reader.retention_floor_seq, CommitSeq(0));
+    assert_eq!(
+        reader.current_manifest().retention_floor_seq(),
+        CommitSeq(0)
+    );
 
     let report = engine
         .advance_retention_floor_alone(&planned, head_seq)
@@ -350,10 +358,10 @@ async fn an_advance_above_the_head_is_refused_and_one_at_the_head_is_accepted() 
         .expect("a target at the head");
     assert_eq!(report.response, head_seq);
     let reader = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_read_state()
+        .load_read_anchor(crate::test_support::observed_now())
         .await
         .expect("a new reader opens the namespace");
-    assert_eq!(reader.retention_floor_seq, head_seq);
+    assert_eq!(reader.current_manifest().retention_floor_seq(), head_seq);
 }
 
 /// Checks that the advance's manifest has the higher of the old floor and
