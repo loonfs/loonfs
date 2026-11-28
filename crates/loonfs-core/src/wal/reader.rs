@@ -110,8 +110,8 @@ impl<'a> WalWalk<'a> {
         }
     }
 
-    /// Continues the walk that validated `tail` and reached `head`, with the
-    /// writer epoch of `head` as the bound.
+    /// Returns a walk in the state that the walk that validated `tail` had
+    /// after its last object, with the writer epoch of `head` as the bound.
     pub(super) fn after_tail(
         namespace_id: &'a NamespaceId,
         head: &NamespaceReadState,

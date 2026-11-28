@@ -25,41 +25,41 @@ pub(crate) struct DiscoveredTail {
     pub(crate) tail: ValidatedWalTail,
 }
 
-/// Discovers the WAL tail above `manifest`: an empty tail at the manifest's
-/// head, extended with [`extend_tail`]. Discovery reads no WAL above an
+/// Discovers the WAL tail above `manifest` by extending an empty tail at the
+/// manifest's head with [`extend_tail`]. Discovery reads no WAL above an
 /// initializing manifest or a tombstone.
 pub(crate) async fn discover_tail<S: ObjectStore + ?Sized>(
     store: &S,
     manifest: &LoadedManifest,
 ) -> Result<DiscoveredTail, ControlObjectLoadError> {
-    let discovered = DiscoveredTail {
-        head: NamespaceReadState::from(manifest.payload()),
-        tail: ValidatedWalTail::new(Vec::new()),
-    };
-    if !discovered.head.status.is_active() {
-        return Ok(discovered);
+    let mut head = NamespaceReadState::from(manifest.payload());
+    let mut tail = ValidatedWalTail::new(Vec::new());
+    if head.status.is_active() {
+        extend_tail(store, &mut head, &mut tail).await?;
     }
-    extend_tail(store, discovered).await
+    Ok(DiscoveredTail { head, tail })
 }
 
-/// Reads the WAL objects above `discovered`'s head and returns `discovered`
-/// with them added to its tail and its head.
+/// Reads the WAL objects above `head`, appends them to `tail`, and moves
+/// `head` to the last of them.
 ///
 /// Each object is validated as the successor of the tail's last object, with
 /// a writer epoch at most the head's (see [`WalWalk::after_tail`]). The reads
-/// end at the first number that's still missing, and a number that's missing
-/// below a present one returns a corruption error.
+/// end at the first number that's still missing, and the call returns a
+/// corruption error for a number that's missing below a present one. Each
+/// object is validated before it's appended, so after an error `head` and
+/// `tail` still form a valid tail that ends below the failure.
 pub(crate) async fn extend_tail<S: ObjectStore + ?Sized>(
     store: &S,
-    discovered: DiscoveredTail,
-) -> Result<DiscoveredTail, ControlObjectLoadError> {
-    let DiscoveredTail { mut head, mut tail } = discovered;
+    head: &mut NamespaceReadState,
+    tail: &mut ValidatedWalTail,
+) -> Result<(), ControlObjectLoadError> {
     let namespace_id = head.namespace_id.clone();
-    let mut walk = WalWalk::after_tail(&namespace_id, &head, &tail);
+    let mut walk = WalWalk::after_tail(&namespace_id, head, tail);
     // Replay needs every object above the folded boundary, so discovery keeps the bodies.
     let outcome = load_wal_after(store, &namespace_id, head.wal_no, |object_key, envelope| {
         let object = walk.validate(object_key, envelope).map_err(wal_error)?;
-        head = head.after_wal_object(object.envelope().payload());
+        *head = head.after_wal_object(object.envelope().payload());
         tail.push(object);
         Ok(ControlFlow::Continue(()))
     })
@@ -67,7 +67,7 @@ pub(crate) async fn extend_tail<S: ObjectStore + ?Sized>(
     if let WalReadOutcome::Gap { object_key } = outcome {
         return Err(wal_error(WalTailLoadError::MissingWalObject { object_key }));
     }
-    Ok(DiscoveredTail { head, tail })
+    Ok(())
 }
 
 /// Returns the tail above `manifest` that a discovery already read above an

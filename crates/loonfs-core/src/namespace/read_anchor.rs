@@ -95,10 +95,10 @@ impl NamespaceReadAnchor {
 /// is read (see [`ensure_stored_writer_epoch`]), and the anchor's status is
 /// checked after the epoch, so a session whose namespace another writer
 /// deleted gets `writer_fenced`. A fence put moves the anchor's tip through
-/// the inner anchor, and each retry of the put adds the WAL objects above
-/// the tip to the inner anchor, which keeps its manifest, or loads the next
-/// anchor with [`NamespaceStore::load_writer_read_anchor`], so the put
-/// returns a writer anchor too.
+/// the inner anchor. A retry of the put either adds the WAL objects above
+/// the tip to the inner anchor, which stays at its manifest, or loads the
+/// writer anchor again with [`NamespaceStore::load_writer_read_anchor`], so
+/// the put returns a writer anchor too.
 #[derive(Debug, Clone)]
 pub(crate) struct WriterAnchor(pub(super) NamespaceReadAnchor);
 
