@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::Instrument;
 
-/// The fold lock, the fold rounds, and the compaction lock of one namespace
-/// in this runtime.
+/// The fold lock, the fold rounds, and the compaction lock of one writer
+/// session.
 ///
 /// A fold takes the fold lock before LoonFS checks whether the fold is due,
 /// and keeps it until it has moved the session's position, so two folds
@@ -227,7 +227,7 @@ impl NamespacePublisher {
     /// fold due.
     ///
     /// Every fold of a namespace in this runtime runs here, as a fold of the
-    /// namespace's writer session, with the namespace's fold lock, so a fold
+    /// namespace's writer session, with the session's fold lock, so a fold
     /// waits for a fold in progress instead of folding the same tail. Under
     /// [`FoldWhen::Always`], a fold that took its input after the call
     /// arrived serves the call. A fenced session returns `writer_fenced`

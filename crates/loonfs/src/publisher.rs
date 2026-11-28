@@ -147,10 +147,12 @@ struct NamespacePublisher {
     /// worker waiting at the write stop wakes once that fold frees room,
     /// even when the fold task goes on to fold again.
     fold_published: watch::Sender<()>,
-    /// The namespace's fold and compaction locks. Strong: the registry's
-    /// table of locks keeps a namespace's entry while a caller has it, so
-    /// the session's folds and every other fold of the namespace share one
-    /// lock for the session's whole life.
+    /// The namespace's fold and compaction locks, which the session's clones
+    /// share. A later session of the namespace in this runtime has locks of
+    /// its own, because only the session's fold and compaction tasks and the
+    /// maintenance it admitted take these locks, and the registry removes a
+    /// session only after all of them have ended and the session can't start
+    /// another (see `NamespacePublisherState::has_ended`).
     turns: Arc<NamespaceTurns>,
 }
 
@@ -284,11 +286,7 @@ impl NamespacePublisherState {
 }
 
 impl NamespacePublisher {
-    pub(super) fn new(
-        namespace_id: NamespaceId,
-        shared: &Arc<RegistryShared>,
-        turns: Arc<NamespaceTurns>,
-    ) -> Self {
+    pub(super) fn new(namespace_id: NamespaceId, shared: &Arc<RegistryShared>) -> Self {
         let engine = NamespaceCommitEngine::new(
             shared.context.runtime_core.namespace_store(&namespace_id),
             shared.context.writer_id.clone(),
@@ -323,7 +321,7 @@ impl NamespacePublisher {
             stop: MaintenanceCancellation::default(),
             session_end_recorded: Arc::new(AtomicBool::new(false)),
             fold_published: watch::Sender::new(()),
-            turns,
+            turns: Arc::default(),
         }
     }
 
