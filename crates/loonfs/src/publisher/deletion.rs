@@ -15,7 +15,7 @@ impl NamespacePublisher {
     /// continue, and then, with the session's publication lane and its commit
     /// queue kept, checks the expected head against the session's position,
     /// folds what arrived, and publishes the tombstone (see
-    /// [`Self::fold_then_pause`] and
+    /// [`Self::fold_turn`] and `FoldTurn::fold_then_pause` and
     /// [`NamespaceCommitEngine::delete_namespace`](loonfs_core::publish::NamespaceCommitEngine::delete_namespace)).
     /// So a commit acknowledged before the pause is covered by the
     /// tombstone, or, with an expected head, moves the head, so the deletion
@@ -39,10 +39,12 @@ impl NamespacePublisher {
         };
         let stop = &self.stop;
         self.run_confirmed(move || async move {
-            self.fold_then_pause(stop, async move |lane, engine| {
-                engine.delete_namespace(lane, administrator, options).await
-            })
-            .await
+            self.fold_turn(stop)
+                .await?
+                .fold_then_pause(async move |lane, engine| {
+                    engine.delete_namespace(lane, administrator, options).await
+                })
+                .await
         })
         .await
         .and_then(|deleted| deleted.map_err(Error::from))

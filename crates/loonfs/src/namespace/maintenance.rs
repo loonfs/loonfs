@@ -282,9 +282,13 @@ impl Namespace<Writable> {
     /// already has a floor at or above the target, the call publishes
     /// nothing.
     ///
-    /// A floor that moves is recorded in two steps of this session. The call
-    /// first checks that every segment of the manifest it planned from exists
-    /// (one HEAD each). It then takes the namespace's fold lock, folds the
+    /// A floor that moves is recorded by this session. The call takes the
+    /// namespace's fold lock and a fold permit, and then checks that every
+    /// segment of the manifest it planned from exists (one HEAD each), so a
+    /// fold of the namespace waits for the check, and commits don't. When
+    /// the session's position already has a floor at or above the target
+    /// once the call has the lock, such as after another advance, the call
+    /// sends no segment request and publishes nothing. Otherwise it folds the
     /// tail as an ordinary fold while commits continue, and then keeps the
     /// session's publication lane and pauses its commit queue, folds what
     /// arrived, and publishes one manifest that includes that fold and whose
@@ -367,8 +371,9 @@ impl Namespace<Writable> {
                 return Ok(anchor.retention_floor_seq());
             }
         }
-        store.verify_planned_segments(view.manifest()).await?;
-        admitted.advance_retention_floor(target).await
+        admitted
+            .advance_retention_floor(view.manifest(), target)
+            .await
     }
 
     /// Returns the view that a retention advance plans from: the session's

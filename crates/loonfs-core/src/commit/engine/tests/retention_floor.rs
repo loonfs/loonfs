@@ -290,3 +290,119 @@ async fn an_advance_claims_first_or_returns_writer_fenced() {
         "the displaced session publishes nothing"
     );
 }
+
+/// Checks that an advance whose target is above the head returns
+/// `invalid_request` and writes nothing, so a new reader opens the namespace
+/// and reads the old floor, and that a target equal to the head is accepted
+/// and the namespace stays readable.
+#[tokio::test]
+async fn an_advance_above_the_head_is_refused_and_one_at_the_head_is_accepted() {
+    let temp_dir = tempdir().expect("tempdir");
+    let store = RecordingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::any(),
+    );
+    let namespace_id = NamespaceId::parse("above-head").expect("valid namespace id");
+    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context("writer"))
+        .create()
+        .await
+        .expect("bootstrap");
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        context("writer").writer_id,
+    );
+    let (_, head_seq) = delete(&mut engine, "gone").await;
+    engine.fold().await.expect("fold the tail");
+    let planned = engine
+        .namespace
+        .load_current_manifest()
+        .await
+        .expect("the planned manifest");
+
+    store.reset();
+    let above = CommitSeq(head_seq.0 + 100);
+    let error = engine
+        .advance_retention_floor_alone(&planned, above)
+        .await
+        .expect_err("a target above the head");
+    assert_matches!(
+        error,
+        CoreError::InvalidRetentionTarget { target, head_seq: head }
+            if target == above && head == head_seq
+    );
+    assert_eq!(error.code(), ErrorCode::InvalidRequest);
+    assert!(
+        !store
+            .take()
+            .iter()
+            .any(|operation| matches!(operation, RecordedOperation::Put { .. })),
+        "the refused advance puts nothing"
+    );
+    let reader = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_read_state()
+        .await
+        .expect("a new reader opens the namespace");
+    assert_eq!(reader.retention_floor_seq, CommitSeq(0));
+
+    let report = engine
+        .advance_retention_floor_alone(&planned, head_seq)
+        .await
+        .expect("a target at the head");
+    assert_eq!(report.response, head_seq);
+    let reader = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_read_state()
+        .await
+        .expect("a new reader opens the namespace");
+    assert_eq!(reader.retention_floor_seq, head_seq);
+}
+
+/// Checks that the advance's manifest has the higher of the old floor and
+/// the target: a paused step toward a target below the floor, with a
+/// commit that arrived after the ordinary fold, publishes the fold of what
+/// arrived with the old floor.
+#[tokio::test]
+async fn the_floor_is_the_higher_of_the_old_floor_and_the_target() {
+    let temp_dir = tempdir().expect("tempdir");
+    let store = LocalFsStore::new(temp_dir.path()).expect("store");
+    let namespace_id = NamespaceId::parse("higher-floor").expect("valid namespace id");
+    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context("writer"))
+        .create()
+        .await
+        .expect("bootstrap");
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        context("writer").writer_id,
+    );
+    let (_, old_floor) = delete(&mut engine, "first").await;
+    let planned = engine
+        .namespace
+        .load_current_manifest()
+        .await
+        .expect("the planned manifest");
+    engine
+        .advance_retention_floor_alone(&planned, old_floor)
+        .await
+        .expect("the first advance");
+    let (_, arrived) = delete(&mut engine, "arrived").await;
+
+    let lane = engine.publication_lane();
+    let guard = lane.lock().await;
+    let raised = engine
+        .raise_retention_floor(&guard, CommitSeq(old_floor.0 - 1))
+        .await
+        .value
+        .expect("an advance toward a lower target");
+    drop(guard);
+    assert_eq!(raised, old_floor);
+    let current = engine
+        .namespace
+        .load_current_manifest()
+        .await
+        .expect("the advance's manifest");
+    assert_eq!(
+        current.payload().head_seq,
+        arrived,
+        "the fold of what arrived"
+    );
+    assert_eq!(current.payload().retention_floor_seq, old_floor);
+}

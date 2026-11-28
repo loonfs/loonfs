@@ -5,7 +5,7 @@
 use super::published::PublicationReport;
 use crate::commit::publication_lane::{LaneGuard, LaneTurn};
 use crate::commit::publish_view::WriterPosition;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::limits::GC_GRACE_WINDOW_MS;
 use crate::metadata::manifest_index::commits_after_page;
 use crate::namespace::control::LoadedManifest;
@@ -137,7 +137,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// in it, and nothing is published only when nothing arrived and the old
     /// floor is already at or above `target`. The report includes the floor
     /// of the session's newest published manifest after the call, and the
-    /// manifest that the call published.
+    /// manifest that the call published. A `target` above the position's
+    /// head returns `invalid_request` and writes nothing, because readers
+    /// refuse a manifest whose floor is above its head.
     pub(crate) async fn raise_retention_floor(
         &self,
         position: &WriterPosition,
@@ -145,6 +147,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
         target: CommitSeq,
         clock: &OperationClock,
     ) -> Result<PublicationReport<CommitSeq>> {
+        // The position is exact while the caller keeps both queues, so its
+        // head is the head after the fold of what arrived. A planned target
+        // is at most a head that the position has already passed.
+        let head_seq = position.read_basis().head().seq;
+        if target > head_seq {
+            return Err(CoreError::InvalidRetentionTarget { target, head_seq });
+        }
         let published = self
             .fold_while_paused(position, lane, clock, |payload| {
                 payload.retention_floor_seq = payload.retention_floor_seq.max(target);

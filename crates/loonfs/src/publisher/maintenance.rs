@@ -134,14 +134,20 @@ impl AdmittedMaintenance<'_> {
             .await
     }
 
-    /// Raises the retention floor to `target`, as
+    /// Raises the retention floor to `target`, planned from `planned`, as
     /// [`NamespacePublisher::advance_retention_floor`] describes, and returns
-    /// the floor of the manifest that records it. The session's stop ends the
+    /// the new floor. The session's stop ends the
     /// advance's waits for the fold lock and a fold permit with the session's
     /// refusal, and the session's close and the runtime's drain wait for an
     /// advance that runs.
-    pub(crate) async fn advance_retention_floor(&self, target: CommitSeq) -> Result<CommitSeq> {
-        self.publisher().advance_retention_floor(target).await
+    pub(crate) async fn advance_retention_floor(
+        &self,
+        planned: &LoadedManifest,
+        target: CommitSeq,
+    ) -> Result<CommitSeq> {
+        self.publisher()
+            .advance_retention_floor(planned, target)
+            .await
     }
 
     /// Sets the namespace's retention window (see

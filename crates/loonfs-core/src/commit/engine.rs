@@ -613,7 +613,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// step that publishes nothing, because nothing arrived and the floor is
     /// already at or above `target`, is computed from the session's own state, under
     /// the session's writer epoch ([`UnitBasis::Session`]), so the session
-    /// confirms its position before it returns the floor.
+    /// confirms its position before it returns the floor. A `target` above
+    /// the position's head returns `invalid_request` and writes nothing.
     pub async fn raise_retention_floor(
         &mut self,
         lane: &LaneGuard<'_>,
@@ -631,6 +632,9 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
             Ok(report) => {
                 UnitReport::from_publication(report.map(Ok), lane.acquired_turn().writer_epoch())
             }
+            // An error needs no check of the position. A target above the
+            // head depends only on the caller's argument and on the position
+            // that the session loaded with both queues kept.
             Err(error) => {
                 self.position.record_session_error(&error);
                 UnitReport::from_store(Err(error))

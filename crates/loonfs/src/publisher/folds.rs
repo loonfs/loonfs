@@ -329,7 +329,7 @@ impl NamespacePublisher {
     /// Waits for a fold permit, or returns the session's refusal once `stop`
     /// is set (see [`Self::unless_stopped`]). Every fold takes one before it
     /// folds, and so does an operation that keeps one across two folds (see
-    /// [`Self::fold_then_pause`]).
+    /// [`Self::fold_turn`]).
     pub(super) async fn fold_permit(
         &self,
         stop: &MaintenanceCancellation,

@@ -16,7 +16,15 @@ fn spawn_advance(
     target: CommitSeq,
 ) -> JoinHandle<crate::Result<CommitSeq>> {
     let publisher = publisher.clone();
-    tokio::spawn(async move { publisher.advance_retention_floor(target).await })
+    tokio::spawn(async move {
+        let planned = publisher
+            .context
+            .runtime_core
+            .namespace_store(&publisher.namespace_id)
+            .load_current_manifest()
+            .await?;
+        publisher.advance_retention_floor(&planned, target).await
+    })
 }
 
 /// Bounded: a stranded advance is a hang, and a hang must fail the test.
@@ -253,49 +261,6 @@ async fn a_restore_queued_behind_the_pause_is_validated_against_the_new_floor() 
         .expect("the queued restore's answer")
         .expect_err("a restore of a deletion that the floor expired");
     assert_eq!(refused.code(), ErrorCode::NotDeleted, "{refused:?}");
-}
-
-/// Checks that the floor that an advance publishes is the higher of the old
-/// floor and the target: an advance toward a target below the floor that
-/// folds a commit that arrived during its ordinary fold keeps the old floor.
-#[tokio::test]
-async fn the_floor_is_the_higher_of_the_old_floor_and_the_target() {
-    let directory = tempdir().expect("tempdir");
-    let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = Arc::new(BlockingStore::matching(
-        LocalFsStore::new(directory.path()).expect("store"),
-        |operation| is_fold_at(operation, CommitSeq(3)),
-    ));
-    let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
-    commit_now(&publisher, "second").await;
-    assert_eq!(
-        settle_advance(spawn_advance(&publisher, CommitSeq(2)), "the first advance")
-            .await
-            .expect("the first advance"),
-        CommitSeq(2)
-    );
-    commit_now(&publisher, "third").await;
-
-    store.block_next();
-    let advance = spawn_advance(&publisher, CommitSeq(1));
-    store.wait_until_blocked().await;
-    assert_eq!(
-        commit_now(&publisher, "during-the-fold")
-            .await
-            .committed_seq,
-        CommitSeq(4)
-    );
-    store.release();
-
-    assert_eq!(
-        settle_advance(advance, "the second advance")
-            .await
-            .expect("the second advance"),
-        CommitSeq(2)
-    );
-    let floor = newest_manifest(store.as_ref(), &namespace_id).await;
-    assert_eq!(floor.head_seq, CommitSeq(4), "the fold of what arrived");
-    assert_eq!(floor.retention_floor_seq, CommitSeq(2));
 }
 
 /// Checks that an advance whose ordinary fold fails returns the fold's error
@@ -562,4 +527,147 @@ async fn no_wal_object_that_an_advance_writes_is_a_floor_object() {
             "{key} is a floor object"
         );
     }
+}
+
+/// Whether `operation` is a HEAD of a metadata segment, as an advance's
+/// check of its planned manifest's segments sends.
+fn is_segment_head(operation: &OperationContext<'_>) -> bool {
+    operation.key().contains("/segments/") && matches!(operation.kind(), OperationKind::Head)
+}
+
+/// A store that records every request and parks the next segment HEAD once
+/// the test arms it.
+fn segment_check_store(root: &Path) -> Arc<RecordingStore<BlockingStore<LocalFsStore>>> {
+    Arc::new(RecordingStore::new(
+        BlockingStore::matching(LocalFsStore::new(root).expect("store"), is_segment_head),
+        KeyPredicate::any(),
+    ))
+}
+
+/// Returns the keys of the segment HEADs that `store` recorded.
+fn segment_heads(store: &RecordingStore<BlockingStore<LocalFsStore>>) -> Vec<String> {
+    store
+        .snapshot()
+        .into_iter()
+        .filter_map(|operation| match operation {
+            loonfs_test_support::stores::RecordedOperation::Head { key }
+                if key.contains("/segments/") =>
+            {
+                Some(key)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Checks that two advances of one namespace check its segments one at a
+/// time: while the first advance waits at a segment HEAD, the second sends
+/// no segment request, and once the first has published the floor, the
+/// second finds the floor at its target and sends none at all.
+#[tokio::test]
+async fn a_second_advance_checks_no_segment_after_the_first_reached_its_target() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("namespace");
+    let store = segment_check_store(directory.path());
+    let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    fold_the_tail(&publisher).await;
+
+    store.reset();
+    store.inner().block_next();
+    let first = spawn_advance(&publisher, CommitSeq(1));
+    store.inner().wait_until_blocked().await;
+    let_the_worker_run().await;
+    let first_check = segment_heads(&store);
+    let second = spawn_advance(&publisher, CommitSeq(1));
+    let_the_worker_run().await;
+    assert_eq!(
+        segment_heads(&store),
+        first_check,
+        "the second advance sends no segment request while the first checks"
+    );
+    store.inner().release();
+
+    for (advance, label) in [(first, "the first advance"), (second, "the second advance")] {
+        assert_eq!(
+            settle_advance(advance, label).await.expect("an advance"),
+            CommitSeq(1)
+        );
+    }
+    let heads = segment_heads(&store);
+    let distinct = heads.iter().collect::<std::collections::BTreeSet<_>>();
+    assert!(!heads.is_empty());
+    assert_eq!(
+        heads.len(),
+        distinct.len(),
+        "each segment is checked once, by the first advance: {heads:?}"
+    );
+}
+
+/// Checks that a commit is acknowledged while an advance's segment check
+/// waits, because the check takes neither the lane nor the commit queue.
+#[tokio::test]
+async fn an_advances_segment_check_doesnt_delay_a_commit() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("namespace");
+    let store = segment_check_store(directory.path());
+    let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    fold_the_tail(&publisher).await;
+
+    store.inner().block_next();
+    let advance = spawn_advance(&publisher, CommitSeq(1));
+    store.inner().wait_until_blocked().await;
+    assert_eq!(
+        commit_now(&publisher, "during-the-check")
+            .await
+            .committed_seq,
+        CommitSeq(2)
+    );
+    store.inner().release();
+    assert_eq!(
+        settle_advance(advance, "the advance")
+            .await
+            .expect("the advance"),
+        CommitSeq(1)
+    );
+}
+
+/// Checks that a fold of the namespace waits for an advance's segment
+/// check, which runs under the fold lock.
+#[tokio::test]
+async fn a_fold_waits_for_an_advances_segment_check() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("namespace");
+    let store = segment_check_store(directory.path());
+    let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    fold_the_tail(&publisher).await;
+
+    store.inner().block_next();
+    let advance = spawn_advance(&publisher, CommitSeq(1));
+    store.inner().wait_until_blocked().await;
+    let mut fold = tokio::spawn({
+        let publisher = publisher.clone();
+        async move {
+            publisher
+                .fold(FoldWhen::Always, &MaintenanceCancellation::default())
+                .await
+                .map(drop)
+        }
+    });
+    assert_matches!(
+        bounded(Duration::from_millis(200), &mut fold).await,
+        Err(_),
+        "the fold waits for the check"
+    );
+    store.inner().release();
+    assert_eq!(
+        settle_advance(advance, "the advance")
+            .await
+            .expect("the advance"),
+        CommitSeq(1)
+    );
+    bounded(Duration::from_secs(10), fold)
+        .await
+        .expect("the fold settles")
+        .expect("join the fold")
+        .expect("the fold");
 }
