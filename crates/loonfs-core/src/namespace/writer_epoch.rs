@@ -1,5 +1,6 @@
 //! Writer acquisition through a manifest epoch and a numbered fence WAL object.
 
+use crate::control_object::ControlObjectLoadError;
 use crate::error::{CoreError, Result};
 use crate::limits::MAX_CONTENTION_ATTEMPTS;
 use crate::manifest::publish::ManifestPublicationOutcome;
@@ -9,7 +10,7 @@ use crate::namespace::held::Held;
 use crate::namespace::read_anchor::WriterAnchor;
 use crate::namespace::store::NamespaceStore;
 use crate::time::OperationClock;
-use crate::wal::{prepare_wal_object, publish_wal_object, wal_no_is_unfolded};
+use crate::wal::{extend_tail, prepare_wal_object, publish_wal_object, wal_no_is_unfolded};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::WriterBlock;
 use loonfs_types::format::wal::WalObjectBody;
@@ -114,11 +115,30 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// another writer's epoch. A fence that the check finds folded returns
     /// `namespace_corrupt`: only a fold between the claim and the fence
     /// could fold it, and the claim's epoch is the namespace's, so no other
-    /// process publishes in between. A put that finds its number taken, by
-    /// a commit of the writer that the claim displaced, puts the fence again
-    /// at the tip of that writer anchor. Every put after the first checks
-    /// the publication budget first, and the call returns
-    /// `store_contention` when the budget or the attempts run out.
+    /// process publishes in between. Every put after the first checks the
+    /// publication budget first, and the call returns `store_contention`
+    /// when the budget or the attempts run out.
+    ///
+    /// A put that finds its number taken, by a commit of the writer that the
+    /// claim displaced, puts the fence again at the new tip. The displaced
+    /// writer's commits continue the anchor's tail, so the call reads the WAL
+    /// objects above the tip, appends them to the anchor's tail and moves its
+    /// head to the last of them (see [`extend_tail`]). When that read fails
+    /// validation or finds nothing above the tip, the call loads the writer
+    /// anchor again, which returns `writer_fenced` when another writer has
+    /// claimed since (such as a writer whose fence took the number), and,
+    /// after a validation failure, the corruption error when the anchor's
+    /// manifest is still the newest. A store error is returned to the caller.
+    ///
+    /// A retry doesn't check the manifest. The check after the fence put that
+    /// succeeds does, so an acquisition whose puts all lose returns the
+    /// budget's error or `store_contention` whether or not another writer has
+    /// claimed. A newer writer is found where it can change the outcome, by
+    /// the read above the tip when its fence is in the tail, and by the check
+    /// after a put that succeeds. A claim that never puts its fence has
+    /// written nothing to the WAL, and once another claim is published, the
+    /// displaced writer's next fold is fenced, so that writer stops and the
+    /// next put succeeds.
     async fn put_fence(
         &self,
         acquired: &AcquiredWriter,
@@ -137,41 +157,52 @@ impl<S: ObjectStore> NamespaceStore<S> {
             if attempt > 0 {
                 clock.ensure_metadata_publication_budget(&self.namespace_id)?;
             }
-            let put_wal_no = match publish_wal_object(&self.store, &prepared).await {
-                Ok(()) => {
-                    let put_head = head.after_wal_object(prepared.envelope().payload());
-                    if self.check_newest(&mut anchor.held, clock.origin()).await? == Checked::Newest
-                    {
-                        anchor.read_state = put_head;
-                        anchor
-                            .tail
-                            .push_published(prepared.envelope().clone(), prepared.as_bytes().len());
-                        return Ok(WriterAnchor(anchor));
+            match publish_wal_object(&self.store, &prepared).await {
+                Ok(()) => {}
+                Err(CoreError::WalPublish(crate::wal::WalPublishError::NumberTaken)) => {
+                    let tip = anchor.read_state.wal_no;
+                    match extend_tail(&self.store, &mut anchor.read_state, &mut anchor.tail).await {
+                        Ok(()) if anchor.read_state.wal_no > tip => continue,
+                        Ok(()) | Err(ControlObjectLoadError::Codec { .. }) => {}
+                        Err(error) => return Err(error.into()),
                     }
-                    Some(put_head.wal_no)
+                    // The old anchor's decoded WAL tail is dropped before the
+                    // next anchor's load, so the retry keeps one decoded tail
+                    // in memory.
+                    drop(anchor);
+                    anchor = self
+                        .load_writer_read_anchor(acquired, clock.observe())
+                        .await?
+                        .0;
+                    continue;
                 }
-                Err(CoreError::WalPublish(crate::wal::WalPublishError::NumberTaken)) => None,
                 Err(error) => return Err(error),
-            };
-            // The old anchor's decoded WAL tail is dropped before the next
-            // anchor's load, so the retry keeps one decoded tail in memory.
-            drop(anchor);
-            anchor = self
-                .load_writer_read_anchor(acquired, clock.observe())
-                .await?
-                .0;
-            if let Some(wal_no) = put_wal_no {
-                let folded_wal_no = anchor.current_manifest().folded_wal_no();
-                if wal_no_is_unfolded(wal_no, folded_wal_no) {
-                    return Ok(WriterAnchor(anchor));
-                }
-                return Err(CoreError::NamespaceCorrupt(format!(
-                    "the fence of writer epoch {} at WAL number {wal_no} is folded into manifest \
-                     {}, which was published after the claim of that epoch",
-                    acquired.writer_epoch,
-                    anchor.current_manifest().payload().manifest_no
-                )));
             }
+            let put_head = head.after_wal_object(prepared.envelope().payload());
+            if self.check_newest(&mut anchor.held, clock.origin()).await? == Checked::Newest {
+                anchor.read_state = put_head;
+                anchor
+                    .tail
+                    .push_published(prepared.envelope().clone(), prepared.as_bytes().len());
+                return Ok(WriterAnchor(anchor));
+            }
+            // The old anchor's decoded WAL tail is dropped before the newest
+            // manifest's load, so at most one decoded tail is in memory during
+            // the check.
+            drop(anchor);
+            let anchor = self
+                .load_writer_read_anchor(acquired, clock.observe())
+                .await?;
+            let wal_no = put_head.wal_no;
+            if wal_no_is_unfolded(wal_no, anchor.current_manifest().folded_wal_no()) {
+                return Ok(anchor);
+            }
+            return Err(CoreError::NamespaceCorrupt(format!(
+                "the fence of writer epoch {} at WAL number {wal_no} is folded into manifest {}, \
+                 which was published after the claim of that epoch",
+                acquired.writer_epoch,
+                anchor.current_manifest().payload().manifest_no
+            )));
         }
         Err(CoreError::contention_exhausted(
             &anchor.current_manifest().object_key,

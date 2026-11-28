@@ -110,6 +110,21 @@ impl<'a> WalWalk<'a> {
         }
     }
 
+    /// Returns a walk in the state that the walk that validated `tail` had
+    /// after its last object, with the writer epoch of `head` as the bound.
+    pub(super) fn after_tail(
+        namespace_id: &'a NamespaceId,
+        head: &NamespaceReadState,
+        tail: &ValidatedWalTail,
+    ) -> Self {
+        Self {
+            epoch: tail.objects().last().map_or(WriterEpoch(0), |object| {
+                object.envelope().payload().writer_epoch
+            }),
+            ..Self::after(namespace_id, head.wal_no, head.seq, head.writer_epoch)
+        }
+    }
+
     pub(super) fn seq(&self) -> CommitSeq {
         self.seq
     }
