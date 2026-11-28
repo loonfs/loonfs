@@ -625,9 +625,10 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         }
         .await;
         match raised {
-            Ok(report) => {
-                UnitReport::from_publication(report.map(Ok), lane.acquired_turn().writer_epoch())
-            }
+            Ok(report) => UnitReport {
+                value: Ok(report.value),
+                basis: report.basis,
+            },
             // An error needs no check of the position. A target above the
             // head depends only on the caller's argument and on the position
             // that the session loaded with both queues kept.
@@ -748,22 +749,18 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         &mut self,
         planned: &LoadedManifest,
         target: CommitSeq,
-    ) -> Result<crate::manifest::PublicationReport<CommitSeq>> {
+    ) -> Result<UnitReport<CommitSeq>> {
         self.namespace.verify_planned_segments(planned).await?;
         self.fold().await?;
         let lane = self.publication_lane();
         let guard = lane.lock().await;
         let raised = self.raise_retention_floor(&guard, target).await;
-        let published = match raised.basis {
-            UnitBasis::Store => self.published_manifest().recorded(),
-            UnitBasis::Session { .. } => None,
-        };
         let retention_floor_seq = raised.value?;
         drop(guard);
         self.follow_alone();
-        Ok(crate::manifest::PublicationReport {
-            response: retention_floor_seq,
-            published,
+        Ok(UnitReport {
+            value: retention_floor_seq,
+            basis: raised.basis,
         })
     }
 
@@ -857,9 +854,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     pub async fn set_retention_window(
         &mut self,
         retention_window_ms: Option<loonfs_types::RetentionWindow>,
-    ) -> crate::Result<
-        crate::manifest::published::PublicationReport<loonfs_types::SetRetentionWindowResponse>,
-    > {
+    ) -> crate::Result<UnitReport<loonfs_types::SetRetentionWindowResponse>> {
         let lane = self.publication_lane();
         let guard = lane.lock().await;
         let turn = self.lane_turn(&guard).await?;
@@ -881,11 +876,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         basis: &crate::manifest::extension::ExtensionBasis,
         name: &loonfs_types::ExtensionName,
         entry: loonfs_types::format::manifest::ExtensionEntry,
-    ) -> crate::Result<
-        crate::manifest::published::PublicationReport<
-            crate::manifest::extension::ExtensionPublication,
-        >,
-    > {
+    ) -> crate::Result<UnitReport<crate::manifest::extension::ExtensionPublication>> {
         basis.ensure_for(&self.namespace.namespace_id)?;
         let lane = self.publication_lane();
         let guard = lane.lock().await;

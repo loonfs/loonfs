@@ -103,22 +103,3 @@ pub(crate) fn move_read_basis(
     held.merge(manifest);
     true
 }
-
-/// A maintenance call's response, and the manifest the call published.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PublicationReport<T> {
-    pub response: T,
-    /// The manifest this call published, or `None` when it published none
-    /// (for example, a fold of a tail that a manifest already covered).
-    pub published: Option<Held<LoadedManifest>>,
-}
-
-impl<T> PublicationReport<T> {
-    /// Replaces the response and keeps the published manifest.
-    pub fn map<U>(self, map: impl FnOnce(T) -> U) -> PublicationReport<U> {
-        PublicationReport {
-            response: map(self.response),
-            published: self.published,
-        }
-    }
-}

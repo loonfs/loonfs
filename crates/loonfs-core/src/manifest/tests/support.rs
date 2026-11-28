@@ -230,7 +230,7 @@ pub(super) async fn advance_floor_through<S: ObjectStore + ?Sized>(
     .advance_retention_floor(RetentionTarget::Seq(deletion_seq))
     .await
     .expect("advance the floor to the deletion");
-    assert_eq!(advanced.response.retention_floor_seq, deletion_seq);
+    assert_eq!(advanced.retention_floor_seq, deletion_seq);
 }
 
 /// Creates a snapshot, then compacts every delta run into the base through

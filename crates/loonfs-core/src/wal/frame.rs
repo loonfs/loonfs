@@ -136,10 +136,14 @@ impl ValidatedWalTail {
             .sum()
     }
 
+    pub(super) fn push(&mut self, object: ValidatedWalObject) {
+        self.objects.push(object);
+    }
+
     pub(crate) fn push_published(&mut self, envelope: WalObjectEnvelope, stored_bytes: usize) {
         let payload = envelope.payload();
         let object_key = super::wal_object_key(&payload.namespace_id, &payload.wal_no);
-        self.objects.push(ValidatedWalObject::new(
+        self.push(ValidatedWalObject::new(
             object_key,
             Arc::new(envelope),
             stored_bytes,

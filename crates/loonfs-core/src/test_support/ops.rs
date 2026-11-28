@@ -390,38 +390,32 @@ impl<S: ObjectStore + Clone> crate::engine::NamespaceEngine<S, crate::engine::Wr
     /// returns that floor when the floor would not move. Otherwise, the
     /// session checks the segments of the manifest it planned from, folds
     /// the WAL tail as an ordinary fold, and then publishes the manifest of
-    /// the fold of what arrived with the raised floor, which the report
-    /// includes (see
+    /// the fold of what arrived with the raised floor (see
     /// [`NamespaceCommitEngine::advance_retention_floor_alone`](crate::publish::NamespaceCommitEngine::advance_retention_floor_alone)).
     pub async fn advance_retention_floor(
         &self,
         target: crate::manifest::RetentionTarget,
-    ) -> Result<crate::manifest::PublicationReport<loonfs_types::AdvanceRetentionResponse>> {
+    ) -> Result<loonfs_types::AdvanceRetentionResponse> {
         let planned = &self
             .namespace
             .load_live_basis(crate::test_support::observed_now())
             .await?
             .into_manifest();
-        let report = match self.namespace.plan_retention_floor(planned, target).await? {
-            crate::manifest::RetentionPlan::Stays(retention_floor_seq) => {
-                crate::manifest::PublicationReport {
-                    response: retention_floor_seq,
-                    published: None,
-                }
-            }
+        let retention_floor_seq = match self.namespace.plan_retention_floor(planned, target).await?
+        {
+            crate::manifest::RetentionPlan::Stays(retention_floor_seq) => retention_floor_seq,
             crate::manifest::RetentionPlan::Moves(floor) => {
                 self.namespace
                     .fixture_writer_session()
                     .await?
                     .advance_retention_floor_alone(planned, floor)
                     .await?
+                    .value
             }
         };
-        Ok(report.map(
-            |retention_floor_seq| loonfs_types::AdvanceRetentionResponse {
-                namespace_id: self.namespace.namespace_id.clone(),
-                retention_floor_seq,
-            },
-        ))
+        Ok(loonfs_types::AdvanceRetentionResponse {
+            namespace_id: self.namespace.namespace_id.clone(),
+            retention_floor_seq,
+        })
     }
 }
