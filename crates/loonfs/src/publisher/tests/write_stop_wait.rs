@@ -98,7 +98,7 @@ fn spawn_commit(
 }
 
 /// Yields until `ready` returns true, and fails the test after ten seconds.
-async fn wait_until(mut ready: impl FnMut() -> bool, what: &str) {
+pub(super) async fn wait_until(mut ready: impl FnMut() -> bool, what: &str) {
     bounded(Duration::from_secs(10), async {
         while !ready() {
             tokio::task::yield_now().await;
