@@ -227,7 +227,8 @@ async fn forks_start_activity_at_zero_and_inherit_the_selected_snapshot_footprin
             &loonfs_core::test_support::administrator(&engine),
             Some("baseline".to_owned()),
             Some(u64::MAX / 2),
-            loonfs_core::test_support::folded_manifest(&namespace_store(&store, &parent))
+            namespace_fixture(&store, &parent, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -261,7 +262,8 @@ async fn forks_start_activity_at_zero_and_inherit_the_selected_snapshot_footprin
             &loonfs_core::test_support::administrator(&engine),
             Some("layout".to_owned()),
             Some(u64::MAX / 2),
-            loonfs_core::test_support::folded_manifest(&namespace_store(&store, &parent))
+            namespace_fixture(&store, &parent, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -374,7 +376,8 @@ async fn forks_start_activity_at_zero_and_inherit_the_selected_snapshot_footprin
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            loonfs_core::test_support::fold_before_fork(&namespace_store(&store, &child))
+            namespace_fixture(&store, &child, &context)
+                .fold_before_fork()
                 .await
                 .expect("fold the WAL tail"),
         )

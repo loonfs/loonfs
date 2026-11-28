@@ -1,6 +1,6 @@
 //! Access updates, structural rules, and revision continuity after a fold.
 
-use crate::common::{namespace_engine, read_context, submit_commit};
+use crate::common::{namespace_engine, namespace_fixture, read_context, submit_commit};
 use loonfs_core::publish::{CommitIntent, FilesystemOperation};
 use loonfs_core::test_support::WriterAt;
 use loonfs_core::test_support::{namespace_store, NamespaceFixture};
@@ -1636,7 +1636,8 @@ async fn revoked_grants() -> RevokedGrants {
             &loonfs_core::test_support::administrator(&writer),
             None,
             None,
-            loonfs_core::test_support::folded_manifest(&namespace_store(&store, &namespace_id))
+            namespace_fixture(&store, &namespace_id, &context)
+                .folded_manifest()
                 .await
                 .expect("fold before the snapshot"),
         )

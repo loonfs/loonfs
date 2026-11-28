@@ -241,19 +241,34 @@ async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
             .create()
             .await
             .expect("create");
-        let basis = crate::test_support::namespace_store(&store, &namespace_id)
-            .load_current_basis(crate::test_support::observed_now())
+        let successor = metadata_manifest_object(&namespace_id, &ManifestNo(4));
+        let recorded = Arc::new(RecordingStore::new(store, KeyPredicate::any()));
+        let failing = FailStore::new(
+            recorded.clone(),
+            KeyPredicate::exact(successor.clone()),
+            OperationSelector::PutCreateIfAbsent,
+            InjectedError::Transport("lost acknowledgement".to_owned()),
+        )
+        .apply_then_fail();
+        // The session claims manifest 3 and keeps it as its newest published
+        // manifest.
+        let mut session = NamespaceCommitEngine::new(
+            crate::test_support::namespace_store(&failing, &namespace_id),
+            context.writer_id.clone(),
+        );
+        session
+            .load_position_alone()
             .await
-            .expect("manifest 2");
-        // Other processes publish manifests 3 to 5, and a collection one grace
-        // window later deletes every manifest below 5.
-        for _ in 3..=5 {
-            crate::test_support::namespace_store(&store, &namespace_id)
+            .expect("the session claims");
+        // Other processes publish manifests 4 to 6, and a collection one grace
+        // window later deletes every manifest below 6.
+        for _ in 4..=6 {
+            crate::test_support::namespace_store(recorded.as_ref(), &namespace_id)
                 .acquire_writer_epoch(&context.writer_id)
                 .await
                 .expect("another process publishes");
         }
-        let report = crate::test_support::namespace_store(&store, &namespace_id)
+        let report = crate::test_support::namespace_store(recorded.as_ref(), &namespace_id)
             .gc(&WriterAt {
                 now_ms: crate::limits::GC_GRACE_WINDOW_MS + 1,
                 ..context.clone()
@@ -261,34 +276,14 @@ async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
             .clock())
             .await
             .expect("collect old manifests");
-        assert_eq!(report.deleted.manifests, 4);
-        let successor = metadata_manifest_object(&namespace_id, &ManifestNo(3));
-        assert!(store
+        assert_eq!(report.deleted.manifests, 5);
+        assert!(recorded
             .head(&successor)
             .await
             .expect("the basis's successor")
             .is_none());
-
-        let recorded = Arc::new(RecordingStore::new(store, KeyPredicate::any()));
-        let failing = FailStore::new(
-            recorded.clone(),
-            KeyPredicate::exact(successor),
-            OperationSelector::PutCreateIfAbsent,
-            InjectedError::Transport("lost acknowledgement".to_owned()),
-        )
-        .apply_then_fail();
+        recorded.reset();
         failing.fail_next(usize::from(ambiguous));
-        // A session of manifest 2's writer epoch that has kept manifest 2
-        // as its newest published manifest changes the window.
-        let mut session = NamespaceCommitEngine::with_acquired_session(
-            crate::test_support::namespace_store(&failing, &namespace_id),
-            context.writer_id.clone(),
-            crate::namespace::writer_epoch::AcquiredWriter {
-                writer_id: context.writer_id.clone(),
-                writer_epoch: basis.manifest().payload().writer_epoch,
-            },
-            basis,
-        );
         let published = session
             .set_retention_window(
                 loonfs_types::RetentionWindow::new(2 * crate::limits::GC_GRACE_WINDOW_MS).ok(),
@@ -297,20 +292,20 @@ async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
         let Err(CoreError::WriterFenced(fence)) = published.map(|report| report.value) else {
             panic!("expected writer_fenced");
         };
-        assert_eq!(fence.active_epoch, loonfs_types::WriterEpoch(3));
+        assert_eq!(fence.active_epoch, loonfs_types::WriterEpoch(4));
         let manifest = |number| metadata_manifest_object(&namespace_id, &ManifestNo(number));
         let boundary = boundary(&namespace_id);
-        let read_back = ambiguous.then(|| ("get", manifest(3)));
+        let read_back = ambiguous.then(|| ("get", manifest(4)));
         assert_eq!(
             control_requests(&namespace_id, &recorded.take()),
-            [("put", manifest(3))]
+            [("put", manifest(4))]
                 .into_iter()
                 .chain(read_back)
                 .chain([
                     ("get", boundary.clone()),
                     ("get", boundary.clone()),
                     ("list", metadata_manifest_prefix(&namespace_id)),
-                    ("get", manifest(5)),
+                    ("get", manifest(6)),
                     ("get", boundary),
                 ])
                 .collect::<Vec<_>>(),

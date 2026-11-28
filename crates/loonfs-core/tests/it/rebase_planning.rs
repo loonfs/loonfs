@@ -66,12 +66,11 @@ impl Family {
                     .await
                     .expect("find the fork target"),
                 &loonfs_test_support::test_actor(),
-                loonfs_core::test_support::fold_before_fork(&namespace_store(
-                    &family.store,
-                    &family.main,
-                ))
-                .await
-                .expect("fold the WAL tail"),
+                family
+                    .fixture(&family.main)
+                    .fold_before_fork()
+                    .await
+                    .expect("fold the WAL tail"),
             )
             .await
             .expect("fork main");
@@ -109,11 +108,10 @@ impl Family {
             &loonfs_test_support::test_actor(),
             &self.fork,
             fork_point_seq,
-            loonfs_core::test_support::fold_before_fork(
-                &loonfs_core::test_support::namespace_store(&self.store, &self.main),
-            )
-            .await
-            .expect("fold the WAL tail"),
+            self.fixture(&self.main)
+                .fold_before_fork()
+                .await
+                .expect("fold the WAL tail"),
         )
         .await
         .expect("the rebase's new fork")
@@ -307,8 +305,13 @@ impl Family {
             .fold_in_new_session()
             .await
             .expect("fold the new fork");
-        let (_, published) =
-            loonfs_core::test_support::compact_every_group(&self.store, &self.rebase).await;
+        let (_, published) = loonfs_core::test_support::NamespaceFixture::new(
+            &self.store,
+            &self.rebase,
+            &loonfs_core::test_support::writer_at("test-writer", 0),
+        )
+        .compact_every_group()
+        .await;
         assert!(
             published > 0,
             "the new fork's own commit gives it a run to compact"

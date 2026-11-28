@@ -91,14 +91,19 @@ async fn current_basis(
 #[tokio::test]
 #[should_panic(expected = "a publication takes a turn of its own namespace's publication lane")]
 async fn a_publication_refuses_a_turn_of_another_namespaces_lane() {
-    let source = Writer::open_namespace("turn-source").await;
+    let mut source = Writer::open_namespace("turn-source").await;
     let other = Writer::open_namespace("turn-other").await;
+    source
+        .engine
+        .load_position_alone()
+        .await
+        .expect("the source's session claims");
     let basis = current_basis(&source).await;
     let payload = NamespaceManifestPayload {
         retention_window_ms: std::num::NonZeroU64::new(2 * crate::limits::GC_GRACE_WINDOW_MS),
         ..basis.manifest().payload().clone()
     };
-    let lane = crate::test_support::lane_at_manifest(basis);
+    let lane = source.engine.publication_lane();
     let guard = lane.lock().await;
     let _ = other
         .namespace()
@@ -122,8 +127,13 @@ async fn a_fold_publication_refuses_another_namespaces_writes() {
     else {
         panic!("the source's tail has a commit to fold");
     };
-    let other = Writer::open_namespace("fold-other").await;
-    let lane = crate::test_support::lane_at_manifest(current_basis(&other).await);
+    let mut other = Writer::open_namespace("fold-other").await;
+    other
+        .engine
+        .load_position_alone()
+        .await
+        .expect("the other session claims");
+    let lane = other.engine.publication_lane();
     let guard = lane.lock().await;
     let _ = other
         .namespace()
@@ -141,8 +151,13 @@ async fn a_compaction_publication_refuses_another_namespaces_output() {
     let mut source = Writer::open_namespace("unit-source").await;
     let position = source.fold_until_compaction_due().await;
     let writes = source.write_unit(&position).await;
-    let other = Writer::open_namespace("unit-other").await;
-    let lane = crate::test_support::lane_at_manifest(current_basis(&other).await);
+    let mut other = Writer::open_namespace("unit-other").await;
+    other
+        .engine
+        .load_position_alone()
+        .await
+        .expect("the other session claims");
+    let lane = other.engine.publication_lane();
     let guard = lane.lock().await;
     let _ = other
         .namespace()

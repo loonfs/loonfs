@@ -764,8 +764,14 @@ async fn writer_after_own_compaction<'a>(
             namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.segment_cache = Arc::clone(&engine.namespace.segment_cache);
-        fixture.namespace.run_policy = crate::test_support::one_delta_run_policy();
+        fixture = crate::test_support::NamespaceFixture::writer(
+            crate::NamespaceStore {
+                segment_cache: Arc::clone(&engine.namespace.segment_cache),
+                run_policy: crate::test_support::one_delta_run_policy(),
+                ..fixture.namespace().clone()
+            },
+            fixture.writer_id().clone(),
+        );
         fixture
     }
     .engine()
@@ -1123,7 +1129,8 @@ async fn publish_views_reuse_cached_segment_blocks_across_publishes() {
                 expires_at_ms: None,
                 deleted_at_ms: None,
             },
-            crate::test_support::folded_manifest(&namespace)
+            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &writer)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &writer.clock(),

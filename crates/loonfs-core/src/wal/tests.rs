@@ -288,18 +288,15 @@ async fn fences_fold_and_stay_after_a_collection() {
         .create()
         .await
         .expect("create");
-    crate::test_support::namespace_store(&store, &namespace_id)
-        .acquire_writer_epoch(&setup.writer_id)
-        .await
-        .expect("first fence");
-    let folded_namespace = crate::test_support::namespace_store(&store, &namespace_id);
-    folded_namespace
-        .fixture_writer_session()
-        .await
-        .expect("the writer's session")
-        .fold()
-        .await
-        .expect("fold fence");
+    // The writer's session claims the namespace, which writes the first
+    // fence, and folds it.
+    NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        setup.writer_id.clone(),
+    )
+    .fold()
+    .await
+    .expect("fold fence");
     crate::test_support::namespace_store(&store, &namespace_id)
         .acquire_writer_epoch(&setup.writer_id)
         .await
@@ -415,10 +412,12 @@ async fn a_stale_writer_collides_with_the_fence_and_writes_nothing_else() {
         context(1_000).writer_id,
     );
     publish(&mut stale, "old").await.expect("old writer");
-    let acquired = crate::test_support::namespace_store(&store, &namespace_id)
-        .acquire_writer(&context(1_000).writer_id)
-        .await
-        .expect("takeover fence");
+    // A new session of the writer claims the namespace and writes its fence.
+    let mut active = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        context(1_000).writer_id,
+    );
+    active.load_position_alone().await.expect("takeover fence");
     store.reset();
     for expected in [ErrorCode::StoreContention, ErrorCode::WriterFenced] {
         assert_eq!(
@@ -436,12 +435,6 @@ async fn a_stale_writer_collides_with_the_fence_and_writes_nothing_else() {
         .await
         .expect("next")
         .is_none());
-    let mut active = NamespaceCommitEngine::with_acquired_session(
-        crate::test_support::namespace_store(&store, &namespace_id),
-        context(1_000).writer_id,
-        acquired.writer,
-        acquired.anchor.held().clone(),
-    );
     assert_eq!(
         publish(&mut active, "new")
             .await
@@ -626,28 +619,23 @@ async fn a_fold_and_collection_during_tip_discovery_cannot_reuse_a_wal_number() 
         context(1_000).writer_id,
     );
     publish(&mut engine, "seed").await.expect("seed");
+    let position = engine
+        .writer_position()
+        .expect("the position after the seed");
+    let lane = engine.publication_lane();
     engine.invalidate_projection();
     store.block_next();
     let (published, ()) = futures::join!(publish(&mut engine, "after-gc"), async {
         store.wait_until_blocked().await;
-        let folded_namespace = crate::test_support::namespace_store(store.inner(), &namespace_id);
-        folded_namespace
-            .fixture_writer_session()
-            .await
-            .expect("the writer's session")
-            .fold()
+        // The fold and the window change are publications of the session's
+        // lane, which its runtime publishes while the commit has the engine.
+        let namespace = crate::test_support::namespace_store(store.inner(), &namespace_id);
+        namespace
+            .fold_wal_tail_in_lane(&position, &lane, &context(1_000).clock())
             .await
             .expect("fold old WAL");
         // A manifest after the fold, so the fold's manifest isn't current.
-        crate::test_support::NamespaceFixture::new(store.inner(), &namespace_id, &context(1_000))
-            .engine()
-            .namespace
-            .fixture_writer_session()
-            .await
-            .expect("the fixture's writer session")
-            .set_retention_window(loonfs_types::RetentionWindow::new(2 * grace).ok())
-            .await
-            .expect("set the retention window");
+        namespace.change_retention_window_in_lane(&lane).await;
         let aged = WriterAt {
             now_ms: grace + 1,
             ..context(1_000)
@@ -955,13 +943,7 @@ async fn a_writer_resuming_after_a_collection_collides_with_the_kept_fence() {
             .expect("decode fence");
             assert_eq!(fence.payload().writer_epoch, WriterEpoch(2));
             assert_eq!(fence.payload().body, WalObjectBody::Fence);
-            crate::test_support::namespace_store(blocked.inner(), &namespace_id)
-                .fixture_writer_session()
-                .await
-                .expect("the writer's session")
-                .fold()
-                .await
-                .expect("fold takeover and commit");
+            writer_b.fold().await.expect("fold takeover and commit");
             store_clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS + 1);
             let report = crate::test_support::namespace_store(blocked.inner(), &namespace_id)
                 .gc(&WriterAt {
@@ -1028,10 +1010,12 @@ type EmptiedNumberStore = BlockingStore<MetadataMapStore<LocalFsStore>>;
 
 /// Runs a new writer session's acquisition whose fence put at WAL number 3
 /// a gate parks. While the put waits, the older session commits at 3 and 4,
-/// a fold covers both commits, and a collection deletes them, so the fence
-/// put succeeds at a number that a collection emptied. With `newer_claim`,
-/// a third session claims the next epoch and puts its fence at 5 before the
-/// fold.
+/// a manifest folds both commits, and their objects are deleted, so the
+/// fence put succeeds at a number that a collection emptied. With
+/// `newer_claim`, a third session claims the next epoch, puts its fence at 5,
+/// folds both commits, and a collection deletes them. Without it, the store
+/// gets a manifest of the claim's own epoch that folds them, and their
+/// objects are deleted, as a collection would delete them.
 async fn acquire_over_an_emptied_number(
     newer_claim: bool,
 ) -> (
@@ -1091,26 +1075,38 @@ async fn acquire_over_an_emptied_number(
             }
             let namespace = crate::test_support::namespace_store(store, &namespace_id);
             if newer_claim {
-                namespace
-                    .acquire_writer(&WriterId::parse("writer-c").expect("writer"))
+                let mut third = NamespaceCommitEngine::new(
+                    namespace.clone(),
+                    WriterId::parse("writer-c").expect("writer"),
+                );
+                third
+                    .load_position_alone()
                     .await
                     .expect("a third session claims the next epoch");
-            }
-            namespace
-                .fixture_writer_session()
-                .await
-                .expect("the writer's session")
-                .fold()
-                .await
-                .expect("fold the commits");
-            namespace
-                .gc(&WriterAt {
-                    now_ms: crate::limits::GC_GRACE_WINDOW_MS + 1,
-                    ..setup.clone()
+                third.fold().await.expect("fold the commits");
+                namespace
+                    .gc(&WriterAt {
+                        now_ms: crate::limits::GC_GRACE_WINDOW_MS + 1,
+                        ..setup.clone()
+                    }
+                    .clock())
+                    .await
+                    .expect("collect the folded commits");
+            } else {
+                crate::test_support::plant_a_fold_of_the_newest_epoch(
+                    temp_dir.path(),
+                    store,
+                    &namespace_id,
+                    WalNo(4),
+                )
+                .await;
+                for wal_no in [WalNo(3), WalNo(4)] {
+                    store
+                        .delete(&wal_object(&namespace_id, &wal_no))
+                        .await
+                        .expect("delete a folded commit object, as a collection would");
                 }
-                .clock())
-                .await
-                .expect("collect the folded commits");
+            }
             assert!(store
                 .head(&wal_object(&namespace_id, &WalNo(3)))
                 .await
@@ -1144,14 +1140,17 @@ async fn fence_epoch<S: ObjectStore>(
 /// Checks that a fence put at a number that a collection emptied is dead,
 /// because the check after the put finds the fold's `folded_wal_no` at or
 /// above the fence, and that the acquisition returns `namespace_corrupt`
-/// without a second fence: only a fold of another process between the claim
-/// and the fence can fold the fence's number, and no other process publishes
-/// under the claim's epoch.
+/// without a second fence. Only a corrupt store has such a manifest, because
+/// a claim's session publishes nothing between its claim and its fence.
 #[tokio::test]
 async fn a_fence_that_its_check_finds_folded_returns_namespace_corrupt() {
     let (_temp_dir, store, namespace_id, acquired) = acquire_over_an_emptied_number(false).await;
     let error = acquired.expect_err("a dead fence");
     assert_eq!(error.code(), ErrorCode::NamespaceCorrupt, "{error:?}");
+    assert_matches!(
+        &error,
+        crate::CoreError::NamespaceCorrupt(message) if message.contains("is folded into manifest")
+    );
     assert_eq!(
         fence_epoch(&store, &namespace_id, WalNo(3)).await,
         WriterEpoch(2)
@@ -1174,12 +1173,15 @@ async fn a_newer_claim_at_the_check_after_the_fence_fences_the_session() {
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
 }
 
-/// Checks that a fence whose put a fold passes is live: while a gate parks
-/// the fence put at WAL number 3, a fold of the older session's commit at 2
-/// publishes a manifest of the claim's epoch with `folded_wal_no` 2. The
-/// check after the put finds that newer manifest, the fence's number is above
-/// its `folded_wal_no`, so the acquired anchor ends with the fence at 3 and
-/// the session puts no second fence.
+/// Checks that a fence is live when a manifest of the claim's epoch,
+/// published during the fence put, folds only below the fence. While a gate
+/// parks the fence put at WAL number 3, the store gets a manifest of the
+/// claim's epoch that folds the older session's commit at 2, with
+/// `folded_wal_no` 2. The check after the put finds that newer manifest, the
+/// fence's number is above its `folded_wal_no`, so the acquired anchor ends
+/// with the fence at 3 and the session puts no second fence. Only a corrupt
+/// store has such a manifest, because a claim's session publishes nothing
+/// between its claim and its fence.
 #[tokio::test]
 async fn a_fence_above_a_newer_manifests_folded_wal_no_is_live() {
     let temp_dir = tempdir().expect("directory");
@@ -1210,14 +1212,13 @@ async fn a_fence_above_a_newer_manifests_folded_wal_no_is_live() {
     let newer_writer = WriterId::parse("writer-b").expect("writer");
     let (acquired, ()) = futures::join!(newer.acquire_writer(&newer_writer), async {
         blocked.wait_until_blocked().await;
-        let folded_namespace = crate::test_support::namespace_store(store, &namespace_id);
-        folded_namespace
-            .fixture_writer_session()
-            .await
-            .expect("the writer's session")
-            .fold()
-            .await
-            .expect("fold the commit at 2");
+        crate::test_support::plant_a_fold_of_the_newest_epoch(
+            temp_dir.path(),
+            store,
+            &namespace_id,
+            WalNo(2),
+        )
+        .await;
         blocked.release();
     });
     let acquired = acquired.expect("the session is acquired");

@@ -7,9 +7,7 @@ use crate::common::*;
 use bytes::Bytes;
 use loonfs_core::publish::FilesystemOperation;
 use loonfs_core::test_support::WriterAt;
-use loonfs_core::test_support::{
-    compact_every_group, namespace_store, observed_now, pool_store, NamespaceFixture,
-};
+use loonfs_core::test_support::{namespace_store, observed_now, pool_store, NamespaceFixture};
 use loonfs_core::{CoreError, ErrorCode};
 use loonfs_objectstore::keys::{
     boundary, content_blob, metadata_manifest_object, metadata_manifest_prefix, pool_member,
@@ -41,9 +39,9 @@ async fn fork_namespace<S: ObjectStore + ?Sized>(
     new_namespace_id: &NamespaceId,
     context: &WriterAt,
 ) -> Result<loonfs_types::NamespaceMetadata, CoreError> {
-    let held =
-        loonfs_core::test_support::fold_before_fork(&namespace_store(store, source_namespace_id))
-            .await?;
+    let held = namespace_fixture(store, source_namespace_id, context)
+        .fold_before_fork()
+        .await?;
     let engine = namespace_engine(store, source_namespace_id, context);
     engine
         .fork_namespace(
@@ -115,7 +113,8 @@ async fn snapshot_fork_keeps_its_view_after_source_compaction_collection_and_sna
             &loonfs_core::test_support::administrator(&engine),
             Some("basis".to_owned()),
             Some(u64::MAX / 2),
-            loonfs_core::test_support::folded_manifest(&namespace_store(&store, &source))
+            namespace_fixture(&store, &source, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -130,12 +129,18 @@ async fn snapshot_fork_keeps_its_view_after_source_compaction_collection_and_sna
         .fold_in_new_session()
         .await
         .expect("fold current source");
-    let floor = engine
+    let floor = namespace_fixture(&store, &source, &context)
         .advance_retention_floor(loonfs_core::RetentionTarget::Head)
         .await
         .expect("advance floor");
     assert!(floor.retention_floor_seq > snapshot.captured_seq);
-    let (_, published) = compact_every_group(&store, &source).await;
+    let (_, published) = loonfs_core::test_support::NamespaceFixture::new(
+        &store,
+        &source,
+        &loonfs_core::test_support::writer_at("test-writer", 0),
+    )
+    .compact_every_group()
+    .await;
     assert!(published > 0);
     let mut aged = context.clone();
     aged.now_ms = u64::MAX / 4;
@@ -212,7 +217,8 @@ async fn invalid_snapshot_forks_write_nothing() {
             &loonfs_core::test_support::administrator(&engine),
             Some("expired".to_owned()),
             Some(1),
-            loonfs_core::test_support::folded_manifest(&namespace_store(&store, &source))
+            namespace_fixture(&store, &source, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -223,7 +229,8 @@ async fn invalid_snapshot_forks_write_nothing() {
             &loonfs_core::test_support::administrator_of(&store, &other),
             Some("foreign".to_owned()),
             Some(u64::MAX / 2),
-            loonfs_core::test_support::folded_manifest(&namespace_store(&store, &other))
+            namespace_fixture(&store, &other, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -272,7 +279,8 @@ async fn snapshot_deletion_during_fork_leaves_the_target_initializing_and_its_fo
             &loonfs_core::test_support::administrator(&engine),
             Some("basis".to_owned()),
             Some(u64::MAX / 2),
-            loonfs_core::test_support::folded_manifest(&namespace_store(&store, &source))
+            namespace_fixture(&store, &source, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -394,7 +402,8 @@ async fn a_fork_with_a_stale_initializing_target_writes_nothing_after_the_target
             &loonfs_core::test_support::administrator(&engine),
             Some("basis".to_owned()),
             None,
-            loonfs_core::test_support::folded_manifest(&namespace_store(&store, &source))
+            namespace_fixture(&store, &source, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -878,12 +887,10 @@ async fn fork_namespace_reads_inherited_content_and_isolates_metadata() {
             &loonfs_core::test_support::administrator_of(&store, &source_namespace_id),
             Some("test-snapshot".to_owned()),
             None,
-            loonfs_core::test_support::folded_manifest(&namespace_store(
-                &store,
-                &source_namespace_id,
-            ))
-            .await
-            .expect("fold the WAL tail"),
+            namespace_fixture(&store, &source_namespace_id, &context)
+                .folded_manifest()
+                .await
+                .expect("fold the WAL tail"),
         )
         .await
         .expect("create source snapshot before fork");
@@ -1105,7 +1112,6 @@ async fn fork_namespace_reads_inherited_content_and_isolates_metadata() {
     let mut revisions_compacted = false;
     for _ in 0..16 {
         let report = every_group_due
-            .engine()
             .compact_from_current()
             .await
             .expect("compact clone");
@@ -1195,7 +1201,13 @@ async fn a_fork_removes_an_inherited_deletions_rows_in_its_writers_first_compact
     let fork_rows = inode_rows(&store, &fork_namespace_id).await;
     assert_eq!(fork_rows, source_rows);
 
-    compact_every_group(&store, &fork_namespace_id).await;
+    loonfs_core::test_support::NamespaceFixture::new(
+        &store,
+        &fork_namespace_id,
+        &loonfs_core::test_support::writer_at("test-writer", 0),
+    )
+    .compact_every_group()
+    .await;
     assert_eq!(
         inode_rows(&store, &fork_namespace_id).await,
         fork_rows - 2,
@@ -1247,7 +1259,13 @@ async fn nested_fork_survives_ancestor_and_parent_delete_and_collection() {
         .expect("write descendant");
     let engine = namespace_engine(&store, &descendant, &context);
     engine.fold_in_new_session().await.expect("fold descendant");
-    let (_, published) = compact_every_group(&store, &descendant).await;
+    let (_, published) = loonfs_core::test_support::NamespaceFixture::new(
+        &store,
+        &descendant,
+        &loonfs_core::test_support::writer_at("test-writer", 0),
+    )
+    .compact_every_group()
+    .await;
     assert!(published > 0);
 
     namespace_engine(&store, &parent, &context)
@@ -1398,12 +1416,10 @@ async fn fork_namespace_rejects_corrupt_source_manifest_descriptors() {
             &loonfs_core::test_support::administrator_of(&store, &source_namespace_id),
             Some("test-snapshot".to_owned()),
             None,
-            loonfs_core::test_support::folded_manifest(&namespace_store(
-                &store,
-                &source_namespace_id,
-            ))
-            .await
-            .expect("fold the WAL tail"),
+            namespace_fixture(&store, &source_namespace_id, &context)
+                .folded_manifest()
+                .await
+                .expect("fold the WAL tail"),
         )
         .await
         .expect("create source snapshot");
@@ -1919,9 +1935,7 @@ async fn a_create_after_the_collection_of_manifest_one_reports_the_id_as_taken()
             .expect("write");
         // A fold publishes a newer manifest, and a collection after the grace
         // window deletes manifest 1.
-        loonfs_core::test_support::folded_manifest(&fixture.namespace)
-            .await
-            .expect("fold the WAL tail");
+        fixture.folded_manifest().await.expect("fold the WAL tail");
         let mut aged = context.clone();
         aged.now_ms = u64::MAX / 2;
         for _ in 0..2 {

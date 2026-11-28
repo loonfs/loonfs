@@ -11,22 +11,14 @@ async fn namespace_with_kept_manifests<S: ObjectStore>(
     namespace_id: &NamespaceId,
 ) -> PoolId {
     let setup = context(1_000);
-    let pool_id = crate::test_support::NamespaceFixture::new(store, namespace_id, &setup)
-        .create()
-        .await
-        .expect("create")
-        .pool_id;
+    let fixture = crate::test_support::NamespaceFixture::new(store, namespace_id, &setup);
+    let pool_id = fixture.create().await.expect("create").pool_id;
     for name in ["one", "two"] {
-        write_test_file(store, namespace_id, &format!("/docs/{name}"), name, &setup).await;
-        create_snapshot(store, namespace_id, &setup)
-            .await
-            .expect("take a snapshot");
+        write_test_file(&fixture, &format!("/docs/{name}"), name).await;
+        create_snapshot(&fixture).await.expect("take a snapshot");
     }
-    write_test_file(store, namespace_id, "/docs/three", "three", &setup).await;
-    crate::test_support::namespace_store(store, namespace_id)
-        .fold_as_test_writer()
-        .await
-        .expect("fold");
+    write_test_file(&fixture, "/docs/three", "three").await;
+    fixture.folded_manifest().await.expect("fold");
     pool_id
 }
 

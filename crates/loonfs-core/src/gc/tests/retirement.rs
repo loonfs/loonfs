@@ -61,13 +61,10 @@ async fn retired_fork_reclaims_without_reading_inherited_segments() {
     let source = NamespaceId::parse("source").expect("namespace");
     let target = NamespaceId::parse("target").expect("namespace");
     let setup = context(1_000);
-    crate::test_support::NamespaceFixture::new(&inner, &source, &setup)
-        .create()
-        .await
-        .expect("bootstrap source");
+    let fixture = crate::test_support::NamespaceFixture::new(&inner, &source, &setup);
+    fixture.create().await.expect("bootstrap source");
     let source_content = publish_owned_content(&inner, &source, 2).await;
     let pool_id = crate::test_support::load_pool_id(&inner, &source).await;
-    let fixture = crate::test_support::NamespaceFixture::new(&inner, &source, &setup);
     fixture
         .engine()
         .fork_namespace(
@@ -78,13 +75,16 @@ async fn retired_fork_reclaims_without_reading_inherited_segments() {
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork target");
-    write_test_file(&inner, &target, "/owned.txt", "target-write", &setup).await;
+    write_test_file(
+        &crate::test_support::NamespaceFixture::new(&inner, &target, &setup),
+        "/owned.txt",
+        "target-write",
+    )
+    .await;
     let live_context = crate::test_support::manifest_context(&inner, &target).await;
     let upload = crate::test_support::NamespaceFixture::new(&inner, &target, &setup)
         .engine()
@@ -309,9 +309,7 @@ async fn an_unrecognized_snapshot_key_is_kept_and_blocks_retirement() {
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork target");

@@ -51,9 +51,7 @@ async fn live_grandchild_keeps_deleted_ancestors_until_retirement_runs_leaf_firs
                         .await
                         .expect("find the fork target"),
                     &loonfs_test_support::test_actor(),
-                    crate::test_support::fold_before_fork(&fixture.namespace)
-                        .await
-                        .expect("fold the WAL tail"),
+                    fixture.fold_before_fork().await.expect("fold the WAL tail"),
                 )
                 .await
                 .expect("fork");

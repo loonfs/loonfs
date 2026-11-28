@@ -11,10 +11,8 @@ async fn a_create_generates_a_pool_and_every_fork_records_its_source_pool() {
         .map(|name| NamespaceId::parse(name).expect("namespace"));
     let mut created = Vec::new();
     for namespace_id in [&root, &other] {
-        let metadata = crate::test_support::NamespaceFixture::new(&store, namespace_id, &setup)
-            .create()
-            .await
-            .expect("create the namespace");
+        let fixture = crate::test_support::NamespaceFixture::new(&store, namespace_id, &setup);
+        let metadata = fixture.create().await.expect("create the namespace");
         created.push(metadata.pool_id);
     }
     assert_ne!(created[0], created[1], "each create generates its own pool");
@@ -31,9 +29,7 @@ async fn a_create_generates_a_pool_and_every_fork_records_its_source_pool() {
                     .await
                     .expect("find the fork target"),
                 &loonfs_test_support::test_actor(),
-                crate::test_support::fold_before_fork(&fixture.namespace)
-                    .await
-                    .expect("fold the WAL tail"),
+                fixture.fold_before_fork().await.expect("fold the WAL tail"),
             )
             .await
             .expect("fork")
@@ -42,11 +38,10 @@ async fn a_create_generates_a_pool_and_every_fork_records_its_source_pool() {
         assert_eq!(forked.pool_id, pool_id, "the fork `{target}`");
     }
     // A successor of the first manifest keeps the value.
-    write_test_file(&store, &grandchild, "/file", "write", &setup).await;
-    crate::test_support::namespace_store(&store, &grandchild)
-        .fold_as_test_writer()
-        .await
-        .expect("fold");
+    let grandchild_fixture =
+        crate::test_support::NamespaceFixture::new(&store, &grandchild, &setup);
+    write_test_file(&grandchild_fixture, "/file", "write").await;
+    grandchild_fixture.folded_manifest().await.expect("fold");
     for namespace_id in [&root, &fork, &grandchild] {
         let namespace = crate::test_support::namespace_store(&store, namespace_id);
         let current = namespace

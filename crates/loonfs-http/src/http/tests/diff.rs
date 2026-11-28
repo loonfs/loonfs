@@ -152,7 +152,7 @@ async fn a_diff_below_the_floor_returns_its_from_seq_and_the_floor() {
     // engine's clock is that far ahead of the writer's.
     let clock = Arc::new(ManualClock::at_system_time());
     clock.advance_ms(loonfs::GC_GRACE_WINDOW_MS);
-    let other_writer = loonfs_core::NamespaceWriterEngine::writer(
+    let other_writer = loonfs_core::test_support::NamespaceFixture::writer(
         loonfs_core::test_support::namespace_store_with_wall_clock(
             fixture.store.clone(),
             &namespace_id("demo"),
@@ -161,7 +161,7 @@ async fn a_diff_below_the_floor_returns_its_from_seq_and_the_floor() {
         writer_id("other-writer"),
     );
     other_writer
-        .fold_in_new_session()
+        .folded_manifest()
         .await
         .expect("fold the writes");
     let floor = other_writer

@@ -2,7 +2,7 @@
 //! readers discover state without listing, and maintenance publishes manifests
 //! without advancing the head sequence.
 
-use crate::common::{namespace_engine, read_context};
+use crate::common::{namespace_engine, namespace_fixture, read_context};
 use bytes::Bytes;
 use loonfs_core::content::prepare_existing_content_ref;
 use loonfs_core::publish::{
@@ -200,14 +200,11 @@ async fn maintenance_preserves_the_logical_head() {
         )
         .await
         .expect("bootstrap");
-    put_file(
-        &store,
-        &namespace_id,
-        "/docs/hello.txt",
-        b"hello\n",
-        &context,
-    )
-    .await;
+    let fixture = namespace_fixture(&store, &namespace_id, &context);
+    fixture
+        .write_file_bytes("/docs/hello.txt", b"hello\n", None)
+        .await
+        .expect("put the file");
 
     let before = namespace_store(&store, &namespace_id)
         .load_read_state()
@@ -219,13 +216,11 @@ async fn maintenance_preserves_the_logical_head() {
             &loonfs_core::test_support::administrator(&engine),
             Some("test-snapshot".to_owned()),
             None,
-            loonfs_core::test_support::folded_manifest(&namespace_store(&store, &namespace_id))
-                .await
-                .expect("fold the WAL tail"),
+            fixture.folded_manifest().await.expect("fold the WAL tail"),
         )
         .await
         .expect("snapshot");
-    engine
+    fixture
         .advance_retention_floor(loonfs_core::RetentionTarget::Head)
         .await
         .expect("advance floor");
@@ -261,9 +256,9 @@ async fn maintenance_preserves_the_logical_head() {
         .load_read_state()
         .await
         .expect("namespace state");
-    // A retention advance through the fixture's writer session claims no
-    // epoch, because the session continues the newest manifest's epoch, and
-    // neither do the other maintenance calls.
+    // The fold and the retention advance publish through the writer session
+    // that committed, so they claim no epoch, and neither do the other
+    // maintenance calls.
     assert_eq!(after.writer_epoch, before.writer_epoch);
     assert_eq!(after.seq, before.seq);
 }

@@ -41,21 +41,22 @@ async fn current_basis<S: ObjectStore + ?Sized>(
         .expect("current manifest")
 }
 
-/// Publishes a copy of `basis` as its successor, as the one item of a
-/// publication lane whose session has `basis`'s writer epoch and `basis` as
-/// its newest published manifest, and returns the publication's result and
-/// whether the session is fenced after it.
+/// Publishes a copy of the newest published manifest of `lane`, the lane of
+/// a writer session that has its epoch, as its successor, and returns the
+/// publication's result and whether the session is fenced after it.
 async fn republish<S: ObjectStore + ?Sized>(
     store: &S,
     namespace_id: &NamespaceId,
-    basis: Held<LoadedManifest>,
+    lane: &crate::publish::PublicationLane,
     deadline: &OperationClock,
 ) -> (crate::Result<Held<LoadedManifest>>, bool) {
-    let payload = basis.manifest().payload().clone();
-    let lane = crate::test_support::lane_at_manifest(basis);
+    let guard = lane.lock().await;
+    let turn = guard.turn().expect("the session has its writer epoch");
+    let payload = turn.basis().manifest().payload().clone();
     let published = crate::test_support::namespace_store(store, namespace_id)
-        .publish_manifest_in_turn(lane.lock().await.acquired_turn(), payload, deadline)
+        .publish_manifest_in_turn(turn, payload, deadline)
         .await;
+    drop(guard);
     let fenced = matches!(
         *lane.session_status().lock(),
         crate::publish::WriterSessionStatus::Fenced(_)
@@ -76,8 +77,8 @@ fn manifests(namespace_id: &NamespaceId, first: u64, last: u64) -> Vec<String> {
 enum Winner {
     /// Another writer's claim, with the next writer epoch.
     Claim,
-    /// A manifest of the session's own writer epoch, which no other process
-    /// publishes.
+    /// A manifest of the session's own writer epoch that the session didn't
+    /// publish, which only a corrupt store has.
     SameEpoch,
 }
 
@@ -118,11 +119,17 @@ async fn a_lost_manifest_put_returns_writer_fenced_with_the_newer_writer() {
                     .expect("another writer claims");
             }
             Winner::SameEpoch => {
-                other
-                    .fixture_writer_session()
+                // The store contains a manifest of the session's epoch at the
+                // number that the session's next publication puts, written
+                // without any session, as a corrupt store would.
+                let basis = other
+                    .load_current_basis(crate::test_support::observed_now())
                     .await
-                    .expect("a session of the writer's epoch")
-                    .set_retention_window(retention_window(1))
+                    .expect("the session's claim manifest");
+                let mut payload = basis.manifest().payload().clone();
+                payload.retention_window_ms = retention_window(1).map(Into::into);
+                other
+                    .publish_manifest_from(payload, &other.start_clock(), Some(&basis))
                     .await
                     .expect("a manifest of the session's epoch");
             }
@@ -291,18 +298,29 @@ async fn a_publication_from_an_old_basis_puts_with_no_request_first() {
         .raise_boundary(ManifestNo(1))
         .await
         .expect("raise the boundary");
-    let basis = current_basis(store.inner(), &namespace_id).await;
+    // The session claims manifest 3, and then publishes from it as a basis
+    // loaded more than the bound ago.
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(store.inner(), &namespace_id),
+        test_context().writer_id,
+    );
+    engine
+        .load_position_alone()
+        .await
+        .expect("the session claims");
     let clock = Arc::new(ManualClock::new(0));
     clock.advance_ms(READ_REVALIDATION_BOUND_MS + 1);
     let deadline = OperationClock::start(0, clock);
-    let (published, _) = republish(&store, &namespace_id, basis, &deadline).await;
-    assert_eq!(published.expect("publish").manifest_no(), ManifestNo(3));
+    store.reset();
+    let (published, _) =
+        republish(&store, &namespace_id, &engine.publication_lane(), &deadline).await;
+    assert_eq!(published.expect("publish").manifest_no(), ManifestNo(4));
     assert_eq!(
         control_requests(&namespace_id, &store.take()),
         vec![
             (
                 "put",
-                metadata_manifest_object(&namespace_id, &ManifestNo(3))
+                metadata_manifest_object(&namespace_id, &ManifestNo(4))
             ),
             ("get", boundary(&namespace_id)),
         ]
@@ -331,16 +349,19 @@ async fn a_publication_that_readers_would_refuse_panics_before_any_request() {
     for refused in [Refused::SegmentInTwoRuns, Refused::TwoBaseRunsInOneGroup] {
         let directory = tempdir().expect("directory");
         let (store, namespace_id) = created_namespace(directory.path()).await;
-        crate::test_support::NamespaceFixture::new(store.inner(), &namespace_id, &test_context())
+        let fixture = crate::test_support::NamespaceFixture::new(
+            store.inner(),
+            &namespace_id,
+            &test_context(),
+        );
+        fixture
             .write_file_bytes("/file.txt", b"file\n", None)
             .await
             .expect("write a file");
-        let basis = crate::test_support::folded_manifest(&crate::test_support::namespace_store(
-            store.inner(),
-            &namespace_id,
-        ))
-        .await
-        .expect("fold the file's commit");
+        let basis = fixture
+            .folded_manifest()
+            .await
+            .expect("fold the file's commit");
         let mut payload = basis.manifest().payload().clone();
         let [run] = payload.runs.as_slice() else {
             panic!("the fold lists one run");
@@ -362,13 +383,20 @@ async fn a_publication_that_readers_would_refuse_panics_before_any_request() {
         };
         payload.next_run_no = loonfs_types::RunNo(payload.next_run_no.0 + 1);
         payload.runs.push(copy);
-        let lane = crate::test_support::lane_at_manifest(basis);
+        let lane = fixture.session().await.publication_lane();
         let namespace = crate::test_support::namespace_store(&store, &namespace_id);
         let deadline = OperationClock::start(0, crate::test_support::std_timer());
         store.reset();
         let Err(panic) = std::panic::AssertUnwindSafe(async {
             namespace
-                .publish_manifest_in_turn(lane.lock().await.acquired_turn(), payload, &deadline)
+                .publish_manifest_in_turn(
+                    lane.lock()
+                        .await
+                        .turn()
+                        .expect("the fixture's session has its writer epoch"),
+                    payload,
+                    &deadline,
+                )
                 .await
         })
         .catch_unwind()

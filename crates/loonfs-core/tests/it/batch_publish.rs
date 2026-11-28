@@ -156,7 +156,7 @@ async fn batch_delete_then_recreate_of_a_durable_file_layers_over_cached_state()
         )
         .await
         .expect("put durable file");
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &context))
         .await
         .expect("snapshot durable state");
 
@@ -317,7 +317,7 @@ async fn change_feed_does_not_read_folded_wal_before_current_manifest() {
     create_directory_path(&store, &namespace_id, "/docs", &context, None)
         .await
         .expect("create docs");
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &context))
         .await
         .expect("snapshot");
 
@@ -1009,10 +1009,10 @@ async fn snapshot_commit_row_keeps_the_response_after_the_commit_wal_is_compacte
     )
     .await
     .expect("commit");
-    create_snapshot(&store, &namespace_id, &first_context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &first_context))
         .await
         .expect("compact commit into receipt row");
-    namespace_engine(&store, &namespace_id, &first_context)
+    namespace_fixture(&store, &namespace_id, &first_context)
         .advance_retention_floor(loonfs_core::RetentionTarget::Head)
         .await
         .expect("advance retention floor past the commit");

@@ -24,9 +24,13 @@ async fn one_collection_deletes_an_aged_upload_and_every_expired_snapshot_among_
         .await
         .expect("bootstrap")
         .pool_id;
-    let permanent = create_snapshot(&store, &namespace_id, &setup)
-        .await
-        .expect("permanent snapshot");
+    let permanent = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &setup,
+    ))
+    .await
+    .expect("permanent snapshot");
     let basis = crate::test_support::namespace_store(&store, &namespace_id)
         .load_snapshot_record(&permanent.snapshot_id)
         .await

@@ -38,8 +38,8 @@ impl VisibilityHarness {
         let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
         let namespace_id = NamespaceId::parse(namespace).expect("valid namespace id");
         let clock = Arc::new(ManualClock::new(1_000));
-        let fixture = NamespaceFixture {
-            namespace: loonfs_core::NamespaceStore::new(
+        let fixture = NamespaceFixture::writer(
+            loonfs_core::NamespaceStore::new(
                 Arc::clone(&store),
                 namespace_id.clone(),
                 std::sync::Arc::new(loonfs_core::cache::MetadataSegmentCache::unshared(0)),
@@ -51,8 +51,8 @@ impl VisibilityHarness {
                 loonfs_core::MetadataRunPolicy::default(),
                 loonfs_core::limits::DEFAULT_INLINE_TAIL_LIMIT_BYTES,
             ),
-            writer_id: loonfs_types::WriterId::parse("visibility-equivalence").expect("writer id"),
-        };
+            loonfs_types::WriterId::parse("visibility-equivalence").expect("writer id"),
+        );
         let engine = fixture.engine();
         engine
             .bootstrap_namespace(
@@ -75,8 +75,8 @@ impl VisibilityHarness {
         results[0]
             .as_ref()
             .expect_err("creating the root directory should fail");
-        engine
-            .fold_in_new_session()
+        fixture
+            .folded_manifest()
             .await
             .expect("fold the acquisition fence into a base run");
         Self {
@@ -843,8 +843,8 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
         .await
         .expect("create movable subtree");
     harness
-        .engine
-        .fold_in_new_session()
+        .fixture
+        .folded_manifest()
         .await
         .expect("fold first run");
     let old = harness.inode_id("/old").await;
@@ -860,8 +860,8 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
         .await
         .expect("create subtree retained under a tombstone");
     harness
-        .engine
-        .fold_in_new_session()
+        .fixture
+        .folded_manifest()
         .await
         .expect("fold second run");
     let grave = harness.inode_id("/grave").await;
@@ -873,8 +873,8 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
         .await
         .expect("move branch out of old parent");
     harness
-        .engine
-        .fold_in_new_session()
+        .fixture
+        .folded_manifest()
         .await
         .expect("fold third run");
     harness
@@ -882,8 +882,8 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
         .await
         .expect("delete empty old parent");
     harness
-        .engine
-        .fold_in_new_session()
+        .fixture
+        .folded_manifest()
         .await
         .expect("fold fourth run");
     harness
@@ -895,8 +895,8 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
         .await
         .expect("reuse old path");
     harness
-        .engine
-        .fold_in_new_session()
+        .fixture
+        .folded_manifest()
         .await
         .expect("fold fifth run");
     let reused_old = harness.inode_id("/old").await;
@@ -906,8 +906,8 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
         .await
         .expect("delete retained descendant subtree");
     harness
-        .engine
-        .fold_in_new_session()
+        .fixture
+        .folded_manifest()
         .await
         .expect("fold sixth run");
     for (index, bytes) in [b"live two".as_slice(), b"live three".as_slice()]
@@ -919,8 +919,8 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
             .await
             .unwrap_or_else(|error| panic!("replace for run {} failed: {error}", index + 7));
         harness
-            .engine
-            .fold_in_new_session()
+            .fixture
+            .folded_manifest()
             .await
             .unwrap_or_else(|error| panic!("fold run {} failed: {error}", index + 7));
     }
@@ -950,14 +950,14 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
         MaintenanceOrder::CompactThenRetain => {
             drain_compaction(&harness, &expected, "before retention").await;
             harness
-                .engine
+                .fixture
                 .advance_retention_floor(loonfs_core::RetentionTarget::Head)
                 .await
                 .expect("advance retention after compaction");
         }
         MaintenanceOrder::RetainThenCompact => {
             harness
-                .engine
+                .fixture
                 .advance_retention_floor(loonfs_core::RetentionTarget::Head)
                 .await
                 .expect("advance retention before compaction");
@@ -975,8 +975,8 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
                 .await
                 .expect("a commit after the advance");
             harness
-                .engine
-                .fold_in_new_session()
+                .fixture
+                .folded_manifest()
                 .await
                 .expect("fold the commit");
             let inode_rows = harness.inode_rows().await;
@@ -985,8 +985,7 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
             // inodes group is compacted with a seed whose filter keeps none of
             // them, and the engine then compacts the other groups.
             compact_groups_without_false_positives(
-                harness.store.as_ref(),
-                harness.namespace_id(),
+                &harness.fixture,
                 &[MetadataFamilyGroup::Inodes],
                 &[old, grave, deep, dead],
             )
@@ -1014,7 +1013,7 @@ async fn drain_compaction(
     let mut published_units = 0usize;
     for _ in 0..16 {
         let report = harness
-            .engine
+            .fixture
             .compact_from_current()
             .await
             .expect("compact metadata");
@@ -1164,8 +1163,8 @@ async fn revision_history_pages_survive_wal_folds_and_compaction() {
             .expect("write revision");
         if revision < 8 {
             harness
-                .engine
-                .fold_in_new_session()
+                .fixture
+                .folded_manifest()
                 .await
                 .expect("fold revision");
         }
@@ -1214,8 +1213,8 @@ async fn revision_history_pages_survive_wal_folds_and_compaction() {
     // compaction, the same history comes entirely from the single family.
     assert_history(&harness, inode_id).await;
     harness
-        .engine
-        .fold_in_new_session()
+        .fixture
+        .folded_manifest()
         .await
         .expect("fold last revision");
     drain_compaction(

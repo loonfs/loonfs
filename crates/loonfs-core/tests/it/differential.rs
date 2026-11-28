@@ -1472,7 +1472,7 @@ async fn commit_and_compact_at_the_floor(
     let clock = Arc::new(loonfs_test_support::clock::ManualClock::new(
         context.now_ms + loonfs_core::limits::GC_GRACE_WINDOW_MS,
     ));
-    let maintenance = loonfs_core::NamespaceWriterEngine::writer(
+    let maintenance = loonfs_core::test_support::NamespaceFixture::writer(
         loonfs_core::test_support::namespace_store_with_wall_clock(store, namespace_id, clock),
         context.writer_id.clone(),
     );
@@ -1480,6 +1480,7 @@ async fn commit_and_compact_at_the_floor(
         commit_retention_step(store, namespace_id, *step, &context).await;
         if CommitSeq(u64::try_from(index + 1).expect("seq")) == RETENTION_FLOOR {
             maintenance
+                .engine()
                 .fold_in_new_session()
                 .await
                 .expect("fold to the floor");
@@ -1491,10 +1492,17 @@ async fn commit_and_compact_at_the_floor(
         }
     }
     maintenance
+        .engine()
         .fold_in_new_session()
         .await
         .expect("fold the history");
-    loonfs_core::test_support::compact_every_group(store, namespace_id).await;
+    loonfs_core::test_support::NamespaceFixture::new(
+        store,
+        namespace_id,
+        &loonfs_core::test_support::writer_at("test-writer", 0),
+    )
+    .compact_every_group()
+    .await;
 }
 
 async fn commit_retention_step(

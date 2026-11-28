@@ -430,7 +430,7 @@ pub(crate) async fn half_done_fork<S: ObjectStore + Clone>(
     {
         fixture.create().await.expect("create the source");
     }
-    let manifest = folded_manifest(namespace).await.expect("fold the WAL tail");
+    let manifest = fixture.folded_manifest().await.expect("fold the WAL tail");
     let clock = namespace.start_clock();
     let temporary = namespace
         .create_snapshot_record(
@@ -474,6 +474,119 @@ pub(crate) async fn half_done_fork<S: ObjectStore + Clone>(
         .await
         .expect("publish manifest 1");
     (temporary, published.manifest().payload().clone())
+}
+
+/// Publishes into `store` a successor of the newest manifest under that
+/// manifest's writer epoch, with `folded_wal_no` set. Returns the planted
+/// manifest.
+///
+/// Only a corrupt store has such a manifest, because only the session that
+/// claimed an epoch publishes under it. A test plants such a manifest with
+/// this function to check that LoonFS refuses the store. A real fold
+/// computes the manifest's run in a copy of the store, whose objects are the
+/// files under `directory`, so the manifest lists the rows that a fold would,
+/// and the run's segments are copied into `store`.
+#[cfg(test)]
+pub(crate) async fn plant_a_fold_of_the_newest_epoch<S: ObjectStore>(
+    directory: &std::path::Path,
+    store: &S,
+    namespace_id: &NamespaceId,
+    folded_wal_no: loonfs_types::WalNo,
+) -> Held<LoadedManifest> {
+    use loonfs_objectstore::ObjectStoreExtension;
+    let copy = tempfile::tempdir().expect("tempdir");
+    copy_directory(directory, copy.path());
+    let copied = loonfs_objectstore::local_fs_store::LocalFsStore::new(copy.path()).expect("store");
+    let folded = crate::publish::NamespaceCommitEngine::new(
+        namespace_store(&copied, namespace_id),
+        writer_at("fold-in-a-copy", 0).writer_id,
+    )
+    .fold()
+    .await
+    .expect("fold the copy");
+    assert_eq!(
+        folded.response.outcome,
+        crate::FoldWalOutcome::Published,
+        "the copy's tail has commits to fold"
+    );
+    // The planted manifest refers to the fold's segments alone, so the fold
+    // must have written no other object that a manifest refers to, such as
+    // a content object that it assembled from inline content.
+    let before: std::collections::BTreeSet<_> = store
+        .list_prefix("")
+        .await
+        .expect("list the store")
+        .into_iter()
+        .collect();
+    let written: Vec<_> = copied
+        .list_prefix("")
+        .await
+        .expect("list the copy")
+        .into_iter()
+        .filter(|key| !before.contains(key))
+        .collect();
+    let namespace_keys = [
+        loonfs_objectstore::keys::metadata_segment_prefix(namespace_id),
+        loonfs_objectstore::keys::metadata_manifest_prefix(namespace_id),
+        loonfs_objectstore::keys::wal_prefix(namespace_id),
+    ];
+    assert!(
+        written.iter().all(|key| namespace_keys
+            .iter()
+            .any(|prefix| key.starts_with(prefix.as_str()))),
+        "the fold wrote objects other than segments, manifests and its fence: {written:?}"
+    );
+    let fold = folded.current.manifest().payload().clone();
+    for run in &fold.runs {
+        for segment in &run.segments {
+            let key = loonfs_objectstore::keys::metadata_segment_object_key(segment);
+            if store.head(&key).await.expect("head").is_none() {
+                let bytes = copied.get(&key, None).await.expect("get").expect("segment");
+                store
+                    .put_if_absent(&key, bytes)
+                    .await
+                    .expect("copy the segment");
+            }
+        }
+    }
+    let namespace = namespace_store(store, namespace_id);
+    let newest = namespace
+        .load_current_basis(observed_now())
+        .await
+        .expect("the newest manifest");
+    let payload = loonfs_types::format::manifest::NamespaceManifestPayload {
+        runs: fold.runs,
+        next_run_no: fold.next_run_no,
+        head_seq: fold.head_seq,
+        activity: fold.activity,
+        folded_wal_no,
+        ..newest.manifest().payload().clone()
+    };
+    match namespace
+        .publish_manifest_from(payload, &namespace.start_clock(), Some(&newest))
+        .await
+        .expect("plant the fold's manifest")
+    {
+        crate::manifest::publish::ManifestPublicationOutcome::Published(planted) => planted,
+        crate::manifest::publish::ManifestPublicationOutcome::Lost(_) => {
+            panic!("nothing else publishes while a test plants a manifest")
+        }
+    }
+}
+
+/// Copies the directory `from` into `to`.
+#[cfg(test)]
+fn copy_directory(from: &std::path::Path, to: &std::path::Path) {
+    for entry in std::fs::read_dir(from).expect("read the directory") {
+        let entry = entry.expect("directory entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("entry file type").is_dir() {
+            std::fs::create_dir_all(&target).expect("create the copied directory");
+            copy_directory(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copy the file");
+        }
+    }
 }
 
 /// Writes the fork snapshot that `manifest_1`, a fork's manifest 1, records,
@@ -655,6 +768,78 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 }
 
+/// Publications that a test makes in a writer session's publication lane
+/// while the session's engine is busy, as the session's runtime publishes a
+/// fold or a window change beside a commit.
+impl<S: ObjectStore> NamespaceStore<S> {
+    /// Folds the WAL tail from `position` as one publication of `lane`, the
+    /// lane of the writer session that `position` belongs to (see
+    /// [`NamespaceStore::write_fold_segments`] and
+    /// [`NamespaceStore::publish_fold_in_turn`]).
+    pub async fn fold_wal_tail_in_lane(
+        &self,
+        position: &crate::commit::publish_view::WriterPosition,
+        lane: &crate::publish::PublicationLane,
+        clock: &crate::time::OperationClock,
+    ) -> crate::Result<crate::FoldedWalTail> {
+        let writes = match self.write_fold_segments(position, clock).await? {
+            crate::FoldWriteOutcome::AlreadyFolded(folded) => return Ok(folded),
+            crate::FoldWriteOutcome::Written(writes) => writes,
+        };
+        let guard = lane.lock().await;
+        let turn = guard
+            .turn()
+            .expect("a fold publishes in the lane of a session with its epoch");
+        assert_eq!(
+            turn.writer_epoch(),
+            position.read_basis().head.writer_epoch,
+            "a fold publishes in the lane of the session that its position belongs to"
+        );
+        Box::pin(self.publish_fold_in_turn(turn, writes, clock)).await
+    }
+
+    /// Publishes a manifest that changes nothing but the retention window as
+    /// one publication of `lane`, the lane of a writer session that has its
+    /// epoch, and returns it. The new window is one millisecond longer than
+    /// the current one, or twice the grace window when the namespace has none.
+    pub async fn change_retention_window_in_lane(
+        &self,
+        lane: &crate::publish::PublicationLane,
+    ) -> Held<LoadedManifest> {
+        let guard = lane.lock().await;
+        let turn = guard
+            .turn()
+            .expect("a window change publishes in the lane of a session with its epoch");
+        let window = next_retention_window(turn.basis().manifest().payload());
+        let changed = self
+            .set_retention_window_from(turn, window)
+            .await
+            .expect("change the retention window");
+        assert_eq!(
+            changed.basis,
+            crate::publish::UnitBasis::Store,
+            "a new window publishes a manifest"
+        );
+        lane.session_status()
+            .recorded()
+            .expect("the session records the manifest it published")
+    }
+}
+
+/// Returns a retention window one millisecond longer than the one that
+/// `payload` records, or twice the grace window when it records none, so a
+/// change to it always publishes a manifest at the same head.
+fn next_retention_window(
+    payload: &loonfs_types::format::manifest::NamespaceManifestPayload,
+) -> Option<loonfs_types::RetentionWindow> {
+    let window_ms = payload
+        .retention_window_ms
+        .map_or(2 * crate::limits::GC_GRACE_WINDOW_MS, |window| {
+            window.get() + 1
+        });
+    loonfs_types::RetentionWindow::new(window_ms).ok()
+}
+
 /// The publications of a test that publishes from a position outside the
 /// position's session, as another session of the position's writer epoch
 /// would: each is the one item of a new publication lane whose session has
@@ -672,7 +857,17 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .load_position_basis(position)
             .await?
             .expect("the position's manifest should be in the store");
-        Ok(lane_at_manifest(basis))
+        let payload = basis.manifest().payload();
+        let writer = crate::namespace::writer_epoch::AcquiredWriter {
+            writer_id: payload.writer.as_ref().map_or_else(
+                || writer_at("test-writer", 0).writer_id,
+                |writer| writer.writer_id.clone(),
+            ),
+            writer_epoch: payload.writer_epoch,
+        };
+        let lane = crate::publish::PublicationLane::new();
+        lane.session_status().lock().acquire(writer, basis);
+        Ok(lane)
     }
 
     /// Folds the WAL tail from `position` (see
@@ -684,12 +879,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         clock: &crate::time::OperationClock,
     ) -> crate::Result<crate::FoldedWalTail> {
         let lane = self.lane_at(position).await?;
-        let writes = match self.write_fold_segments(position, clock).await? {
-            crate::FoldWriteOutcome::AlreadyFolded(folded) => return Ok(folded),
-            crate::FoldWriteOutcome::Written(writes) => writes,
-        };
-        let guard = lane.lock().await;
-        Box::pin(self.publish_fold_in_turn(guard.acquired_turn(), writes, clock)).await
+        self.fold_wal_tail_in_lane(position, &lane, clock).await
     }
 
     /// Publishes an extension's change from `position` (see
@@ -720,64 +910,6 @@ impl<S: ObjectStore + Clone> NamespaceStore<S> {
             .delete_namespace_alone(&administrator, Default::default())
             .await
     }
-}
-
-/// Returns a new publication lane whose session has the writer epoch of
-/// `basis`, a manifest of the namespace, and `basis` as its newest published
-/// manifest.
-///
-/// A test publishes through it over a manifest as the namespace's writer
-/// would.
-pub fn lane_at_manifest(basis: Held<LoadedManifest>) -> crate::publish::PublicationLane {
-    let payload = basis.manifest().payload();
-    let writer = crate::namespace::writer_epoch::AcquiredWriter {
-        writer_id: payload.writer.as_ref().map_or_else(
-            || writer_at("test-writer", 0).writer_id,
-            |writer| writer.writer_id.clone(),
-        ),
-        writer_epoch: payload.writer_epoch,
-    };
-    let lane = crate::publish::PublicationLane::new();
-    lane.session_status().lock().acquire(writer, basis);
-    lane
-}
-
-/// Folds the WAL tail of `namespace`, a fork's source, and returns no writer
-/// position for the fork.
-///
-/// The fork's discovery then finds the folded manifest and no WAL tail, so
-/// the fork has no manifest 2.
-pub async fn fold_before_fork<S: ObjectStore + Clone>(
-    namespace: &NamespaceStore<S>,
-) -> crate::Result<Option<crate::commit::publish_view::WriterPosition>> {
-    folded_manifest(namespace).await?;
-    Ok(None)
-}
-
-/// Returns the manifest that covers the namespace's WAL tail, folded
-/// through the fixture's writer session.
-///
-/// The manifest comes with the manifest boundary that the fold read: the
-/// basis that a snapshot of the current head keeps (see
-/// [`NamespaceStore::fixture_writer_session`]). A namespace without an
-/// unfolded WAL object returns its current manifest without a fold.
-pub async fn folded_manifest<S: ObjectStore + Clone>(
-    namespace: &NamespaceStore<S>,
-) -> crate::Result<Held<LoadedManifest>> {
-    let anchor = namespace
-        .load_live_read_anchor(namespace.start_clock().observe())
-        .await?;
-    if anchor.current_manifest().folded_wal_no() == anchor.read_state.wal_no {
-        // Nothing to fold, so the snapshot keeps the current manifest, and no
-        // writer claims the namespace for it.
-        return Ok(anchor.held().clone());
-    }
-    Ok(namespace
-        .fixture_writer_session()
-        .await?
-        .fold()
-        .await?
-        .current)
 }
 
 /// Returns the inode ID of the item visible at `absolute_path` in the
@@ -825,12 +957,35 @@ impl WallClock for FixedWallClock {
     }
 }
 
-/// One namespace that a test writes to: its components, whose wall clock
-/// reads one fixed time, and the writer ID that its commits record.
+/// One namespace that a test writes to, with one writer session.
+///
+/// The fixture has the namespace's components, whose wall clock reads one
+/// fixed time, the writer ID that its commits record, and the writer session
+/// that its commits and its maintenance publish through.
+///
+/// [`NamespaceFixture::with_segment_cache`] and
+/// [`NamespaceFixture::with_run_policy`] start a new session, which claims
+/// the namespace again, so a clone taken before the rebuild keeps the old
+/// session, which the new session's claim fences. The writer engine that
+/// [`NamespaceFixture::engine`] returns (for a fork, a deletion or a create)
+/// publishes through a session of its own, so a manifest that it publishes
+/// fences the fixture's session.
 #[derive(Debug, Clone)]
 pub struct NamespaceFixture<S> {
-    pub namespace: NamespaceStore<S>,
-    pub writer_id: WriterId,
+    /// The namespace's components, which the session publishes with. A
+    /// fixture with other components is a new fixture (see
+    /// [`NamespaceFixture::writer`]), so the session never publishes with
+    /// components that the fixture no longer has.
+    namespace: NamespaceStore<S>,
+    /// The writer that the session claims the namespace for.
+    writer_id: WriterId,
+    /// The fixture's writer session, which every clone of the fixture
+    /// shares. The session claims the namespace at its first publication
+    /// and publishes under that epoch after it, as a runtime's session does,
+    /// so another session that publishes claims the namespace and fences
+    /// this one. The mutex is a `tokio` one because a unit keeps the session
+    /// across its requests to the store.
+    session: Arc<tokio::sync::Mutex<crate::publish::NamespaceCommitEngine<S>>>,
 }
 
 impl<S: ObjectStore + Clone> NamespaceFixture<S> {
@@ -838,44 +993,197 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
     /// whose writer is `writer.writer_id`, with the other components of
     /// [`namespace_store`].
     pub fn new(store: S, namespace_id: &NamespaceId, writer: &WriterAt) -> Self {
-        Self {
-            namespace: namespace_store_with_wall_clock(
+        Self::writer(
+            namespace_store_with_wall_clock(
                 store,
                 namespace_id,
                 Arc::new(FixedWallClock(writer.now_ms)),
             ),
-            writer_id: writer.writer_id.clone(),
+            writer.writer_id.clone(),
+        )
+    }
+
+    /// Returns a fixture over `namespace`, with its components and clocks,
+    /// whose writer is `writer_id`, as [`NamespaceWriterEngine::writer`]
+    /// returns an engine.
+    pub fn writer(namespace: NamespaceStore<S>, writer_id: WriterId) -> Self {
+        let session =
+            crate::publish::NamespaceCommitEngine::new(namespace.clone(), writer_id.clone());
+        Self {
+            namespace,
+            writer_id,
+            session: Arc::new(tokio::sync::Mutex::new(session)),
         }
     }
 
     /// Returns the fixture with an empty [`segment_cache`] in place of the
-    /// cache that keeps nothing.
+    /// cache that keeps nothing, and a new writer session over it.
     pub fn with_segment_cache(self) -> Self {
-        Self {
-            namespace: NamespaceStore {
+        Self::writer(
+            NamespaceStore {
                 segment_cache: Arc::new(segment_cache()),
                 ..self.namespace
             },
-            ..self
-        }
+            self.writer_id,
+        )
     }
 
     /// Returns the fixture with `run_policy` in place of the namespace's run
-    /// policy.
+    /// policy, and a new writer session over it.
     pub fn with_run_policy(self, run_policy: MetadataRunPolicy) -> Self {
-        Self {
-            namespace: NamespaceStore {
+        Self::writer(
+            NamespaceStore {
                 run_policy,
                 ..self.namespace
             },
-            ..self
-        }
+            self.writer_id,
+        )
+    }
+
+    /// Returns the namespace's components.
+    pub fn namespace(&self) -> &NamespaceStore<S> {
+        &self.namespace
+    }
+
+    /// Returns the writer that the fixture's session claims the namespace
+    /// for.
+    pub fn writer_id(&self) -> &WriterId {
+        &self.writer_id
     }
 
     /// Returns a writable engine over the fixture's namespace, which commits
     /// as the fixture's writer at the fixture's time.
     pub fn engine(&self) -> NamespaceWriterEngine<S> {
         NamespaceWriterEngine::writer(self.namespace.clone(), self.writer_id.clone())
+    }
+
+    /// Locks the fixture's writer session, for a test that publishes through
+    /// it directly. Every other publication of the fixture waits until the
+    /// caller drops the guard, so a test that keeps the guard and then calls
+    /// one of the fixture's commits or folds deadlocks.
+    pub(crate) async fn session(
+        &self,
+    ) -> tokio::sync::MutexGuard<'_, crate::publish::NamespaceCommitEngine<S>> {
+        self.session.lock().await
+    }
+
+    /// Returns the manifest that covers the namespace's WAL tail, folded
+    /// through the fixture's writer session.
+    ///
+    /// The returned manifest includes the manifest boundary that the fold
+    /// read, which is the basis that a snapshot of the current head keeps. A
+    /// namespace without an unfolded WAL object returns its current manifest
+    /// without a fold.
+    pub async fn folded_manifest(&self) -> crate::Result<Held<LoadedManifest>> {
+        let anchor = self
+            .namespace
+            .load_live_read_anchor(self.namespace.start_clock().observe())
+            .await?;
+        if anchor.current_manifest().folded_wal_no() == anchor.read_state.wal_no {
+            // Nothing to fold, so the snapshot keeps the current manifest, and
+            // the session doesn't claim the namespace for it.
+            return Ok(anchor.held().clone());
+        }
+        Ok(self.session().await.fold().await?.current)
+    }
+
+    /// Folds the WAL tail of the namespace, a fork's source, through the
+    /// fixture's writer session, and returns no writer position for the
+    /// fork.
+    ///
+    /// The fork's discovery then finds the folded manifest and no WAL tail, so
+    /// the fork has no manifest 2.
+    pub async fn fold_before_fork(
+        &self,
+    ) -> crate::Result<Option<crate::commit::publish_view::WriterPosition>> {
+        self.folded_manifest().await?;
+        Ok(None)
+    }
+
+    /// Runs one metadata compaction unit planned from the position of the
+    /// fixture's writer session, and publishes it in the session's
+    /// publication lane, without a cancellation.
+    pub async fn compact_from_current(&self) -> crate::Result<crate::CompactionUnitOutcome> {
+        self.engine()
+            .compact_in_session(&mut *self.session().await)
+            .await
+    }
+
+    /// Runs metadata compaction units under [`one_delta_run_policy`] until no
+    /// unit is due, and returns the manifest number at the end and how many
+    /// units published.
+    ///
+    /// The units end with one base run in each family group that has rows.
+    pub async fn compact_every_group(&self) -> (ManifestNo, usize) {
+        self.drain_compaction(one_delta_run_policy()).await
+    }
+
+    /// Runs metadata compaction units planned under `policy` through the
+    /// fixture's writer session until no unit is due, and returns the
+    /// manifest number at the end and how many units published.
+    pub async fn drain_compaction(&self, policy: MetadataRunPolicy) -> (ManifestNo, usize) {
+        let engine = NamespaceWriterEngine::writer(
+            NamespaceStore {
+                run_policy: policy,
+                ..self.namespace.clone()
+            },
+            self.writer_id.clone(),
+        );
+        let mut published = 0;
+        loop {
+            let outcome = engine
+                .compact_in_session(&mut *self.session().await)
+                .await
+                .expect("compaction step");
+            match outcome {
+                crate::CompactionUnitOutcome::Published { .. } => published += 1,
+                crate::CompactionUnitOutcome::Abandoned => continue,
+                other => {
+                    std::assert_matches!(
+                        other,
+                        crate::CompactionUnitOutcome::NotNeeded,
+                        "an admitted unit should publish or find nothing"
+                    );
+                    let manifest_no = self
+                        .namespace
+                        .load_current_manifest()
+                        .await
+                        .expect("read metadata manifest")
+                        .manifest()
+                        .manifest_no;
+                    return (manifest_no, published);
+                }
+            }
+        }
+    }
+
+    /// Publishes a manifest through the fixture's writer session that changes
+    /// nothing but the retention window, and returns it. The new window is
+    /// one millisecond longer than the current one, or twice the grace window
+    /// when the namespace has none, so every call publishes a manifest at the
+    /// same head.
+    pub async fn change_retention_window(&self) -> Held<LoadedManifest> {
+        let window = next_retention_window(
+            self.namespace
+                .load_current_manifest()
+                .await
+                .expect("current manifest")
+                .payload(),
+        );
+        let mut session = self.session().await;
+        let changed = session
+            .set_retention_window(window)
+            .await
+            .expect("change the retention window");
+        assert_eq!(
+            changed.basis,
+            crate::publish::UnitBasis::Store,
+            "a new window publishes a manifest"
+        );
+        session
+            .session_status()
+            .recorded()
+            .expect("the session records the manifest it published")
     }
 }
 
@@ -885,55 +1193,6 @@ pub fn one_delta_run_policy() -> MetadataRunPolicy {
     MetadataRunPolicy {
         max_delta_runs: std::num::NonZeroUsize::MIN,
         ..MetadataRunPolicy::default()
-    }
-}
-
-/// Runs metadata compaction units on `namespace_id` under
-/// [`one_delta_run_policy`] until no unit is due, and returns the manifest
-/// number at the end and how many units published.
-///
-/// The units end with one base run in each family group that has rows.
-pub async fn compact_every_group<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
-) -> (ManifestNo, usize) {
-    drain_compaction(store, namespace_id, one_delta_run_policy()).await
-}
-
-/// Runs metadata compaction units on `namespace_id` under `policy` until no
-/// unit is due, and returns the manifest number at the end and how many units
-/// published.
-pub async fn drain_compaction<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
-    policy: MetadataRunPolicy,
-) -> (ManifestNo, usize) {
-    let mut published = 0;
-    loop {
-        let outcome = NamespaceFixture::new(store, namespace_id, &writer_at("test-writer", 0))
-            .with_run_policy(policy)
-            .engine()
-            .compact_from_current()
-            .await
-            .expect("compaction step");
-        match outcome {
-            crate::CompactionUnitOutcome::Published { .. } => published += 1,
-            crate::CompactionUnitOutcome::Abandoned => continue,
-            other => {
-                std::assert_matches!(
-                    other,
-                    crate::CompactionUnitOutcome::NotNeeded,
-                    "an admitted unit should publish or find nothing"
-                );
-                let manifest_no = namespace_store(store, namespace_id)
-                    .load_current_manifest()
-                    .await
-                    .expect("read metadata manifest")
-                    .manifest()
-                    .manifest_no;
-                return (manifest_no, published);
-            }
-        }
     }
 }
 
@@ -947,44 +1206,6 @@ impl<S: ObjectStore + Clone> NamespaceWriterEngine<S> {
 }
 
 impl<S: ObjectStore + Clone> NamespaceStore<S> {
-    /// Returns a writer session that continues the writer epoch of the
-    /// namespace's newest manifest, as the session of the writer that claimed
-    /// it would, so its publications claim nothing. A namespace that no
-    /// writer has claimed gets a new session of `test-writer`, which claims
-    /// first.
-    ///
-    /// A test fixture commits through a new session per commit, so this is
-    /// how such a test folds, compacts, or advances the floor as the
-    /// fixture's writer.
-    ///
-    /// The session publishes at the newest writer's epoch without a claim,
-    /// from any store handle, which the design rules out for a real process:
-    /// only the session that claimed an epoch publishes under it. A test that
-    /// publishes through it beside another session of the same epoch makes two
-    /// publishers of one epoch, and a lost put of either returns
-    /// `namespace_corrupt`.
-    pub async fn fixture_writer_session(
-        &self,
-    ) -> crate::Result<crate::publish::NamespaceCommitEngine<S>> {
-        let manifest = self.load_current_manifest().await?;
-        let payload = manifest.payload();
-        Ok(match &payload.writer {
-            Some(writer) => crate::publish::NamespaceCommitEngine::with_acquired_session(
-                self.clone(),
-                writer.writer_id.clone(),
-                crate::namespace::writer_epoch::AcquiredWriter {
-                    writer_id: writer.writer_id.clone(),
-                    writer_epoch: payload.writer_epoch,
-                },
-                crate::namespace::Held::new(manifest.clone(), observed_now(), Default::default()),
-            ),
-            None => crate::publish::NamespaceCommitEngine::new(
-                self.clone(),
-                writer_at("test-writer", 0).writer_id,
-            ),
-        })
-    }
-
     /// Folds the WAL tail through a new commit engine of the writer
     /// `test-writer`, as [`NamespaceWriterEngine::fold_in_new_session`] does
     /// for a test that has no writer of its own.
@@ -1019,17 +1240,6 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
             .await
     }
 
-    /// Runs one metadata compaction unit planned from the position of the
-    /// fixture's writer session (see [`NamespaceStore::fixture_writer_session`]),
-    /// without a cancellation.
-    pub async fn compact_from_current(&self) -> crate::error::Result<crate::CompactionUnitOutcome>
-    where
-        S: Clone,
-    {
-        let mut session = self.namespace.fixture_writer_session().await?;
-        self.compact_in_session(&mut session).await
-    }
-
     /// Runs one metadata compaction unit planned from the position of
     /// `session`, a writer session of this namespace, and publishes it in the
     /// session's publication lane, without a cancellation.
@@ -1052,46 +1262,6 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
             .publish_compaction_in_turn(guard.acquired_turn(), writes, &cancellation)
             .await
     }
-}
-
-/// Publishes a manifest through the fixture's writer session (see
-/// [`NamespaceStore::fixture_writer_session`]) that changes nothing but the
-/// retention window, and returns it.
-///
-/// The new window is one millisecond longer than the current one, or twice
-/// the grace window when the namespace has none, so every call publishes a
-/// manifest at the same head.
-pub async fn change_retention_window<S: ObjectStore + Clone>(
-    engine: &NamespaceWriterEngine<S>,
-) -> Held<LoadedManifest> {
-    let window_ms = engine
-        .namespace
-        .load_current_manifest()
-        .await
-        .expect("current manifest")
-        .payload()
-        .retention_window_ms
-        .map_or(2 * crate::limits::GC_GRACE_WINDOW_MS, |window| {
-            window.get() + 1
-        });
-    let mut session = engine
-        .namespace
-        .fixture_writer_session()
-        .await
-        .expect("the fixture's writer session");
-    let changed = session
-        .set_retention_window(loonfs_types::RetentionWindow::new(window_ms).ok())
-        .await
-        .expect("change the retention window");
-    assert_eq!(
-        changed.basis,
-        crate::publish::UnitBasis::Store,
-        "a new window publishes a manifest"
-    );
-    session
-        .session_status()
-        .recorded()
-        .expect("the session records the manifest it published")
 }
 
 /// Makes `candidate` a merge of `record` from a fork made at

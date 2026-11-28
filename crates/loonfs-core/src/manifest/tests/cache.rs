@@ -539,18 +539,14 @@ async fn a_listing_skips_a_run_without_the_directorys_rows_by_its_parent_probe()
                     .await
                     .expect("write a file");
             }
-            create_snapshot(&store, &namespace_id, &context)
-                .await
-                .expect("first snapshot");
+            create_snapshot(&fixture).await.expect("first snapshot");
             for path in ["/root.txt", "/later/b.txt"] {
                 fixture
                     .write_file_bytes(path, b"second\n", None)
                     .await
                     .expect("write a file");
             }
-            create_snapshot(&store, &namespace_id, &context)
-                .await
-                .expect("second snapshot");
+            create_snapshot(&fixture).await.expect("second snapshot");
 
             let manifest_number = current_manifest_number(&store, &namespace_id).await;
             let segments = super::load_manifest_segments_for_inspection(
@@ -790,9 +786,13 @@ async fn point_lookups_skip_inline_filtered_runs_without_fetches() {
                 .await
                 .expect("write file");
         }
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("create snapshot");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("create snapshot");
     }
     let manifest_number = current_manifest_number(&store, &namespace_id).await;
     let segments =
@@ -929,9 +929,13 @@ async fn corrupt_inline_filter_fails_the_lookup() {
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let manifest_number = current_manifest_number(&store, &namespace_id).await;
     let segments =
         load_manifest_segments_for_inspection(&store, None, &namespace_id, &manifest_number)
@@ -997,9 +1001,13 @@ async fn direntry_segment_after_snapshot() -> (
             .await
             .expect("write file");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let manifest_number = current_manifest_number(&store, &namespace_id).await;
     let segments =
         load_manifest_segments_for_inspection(&store, None, &namespace_id, &manifest_number)
@@ -1071,9 +1079,13 @@ async fn multi_block_direntry_segment() -> (
             .await
             .expect("write file");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let manifest_number = current_manifest_number(&store, &namespace_id).await;
     let segments =
         load_manifest_segments_for_inspection(&store, None, &namespace_id, &manifest_number)
@@ -1454,9 +1466,13 @@ async fn snapshot_delta_update_does_not_read_existing_metadata_segments() {
         .write_file_bytes("/docs/first.txt", b"first\n", None)
         .await
         .expect("write first");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create first snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create first snapshot");
 
     crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
         .write_file_bytes("/docs/second.txt", b"second\n", None)
@@ -1464,9 +1480,13 @@ async fn snapshot_delta_update_does_not_read_existing_metadata_segments() {
         .expect("write second");
     store.reset();
 
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create delta snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create delta snapshot");
 
     assert_eq!(
         store.count(OperationSelector::Read),
@@ -1604,10 +1624,15 @@ async fn compactions_read_input_without_the_cache_and_insert_only_their_output()
             &namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.segment_cache = Arc::clone(&cache);
+        fixture = crate::test_support::NamespaceFixture::writer(
+            crate::NamespaceStore {
+                segment_cache: Arc::clone(&cache),
+                ..fixture.namespace().clone()
+            },
+            fixture.writer_id().clone(),
+        );
         fixture
     }
-    .engine()
     .compact_from_current()
     .await
     .expect("run a compaction unit");

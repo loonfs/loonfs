@@ -140,9 +140,10 @@ async fn a_fold_from_a_fresh_position_puts_on_its_basis_with_no_request_first() 
 /// cache, as a runtime's namespace has one. The session that made the commit
 /// folds from the position it has: the new run's segment puts, the manifest
 /// put, and one read of the manifest boundary. A new session of the same
-/// writer, with nothing cached, first loads its position as a commit does
-/// (the discovery of the head and the tail's WAL objects), and then takes
-/// the position's manifest from the cache that the load filled.
+/// writer, with nothing cached, first claims the namespace (the discovery of
+/// the head, the claim manifest's put, the read of the tail's WAL objects,
+/// the fence's put and the check after it), and then folds from the claim's
+/// position, whose manifest the claim left in the cache.
 #[tokio::test]
 async fn a_session_fold_sends_these_requests_in_order() {
     for new_session in [false, true] {
@@ -156,23 +157,7 @@ async fn a_session_fold_sends_these_requests_in_order() {
         };
         writer.engine = NamespaceCommitEngine::new(namespace(), writer.context.writer_id.clone());
         writer.commit("first", Vec::new(), &["/a"]).await;
-        let current = crate::test_support::namespace_store(&*writer.store, &writer.namespace_id)
-            .load_current_manifest()
-            .await
-            .expect("the current manifest");
-        let mut session = NamespaceCommitEngine::with_acquired_session(
-            namespace(),
-            writer.context.writer_id.clone(),
-            crate::namespace::writer_epoch::AcquiredWriter {
-                writer_id: writer.context.writer_id.clone(),
-                writer_epoch: current.payload().writer_epoch,
-            },
-            crate::namespace::Held::new(
-                current,
-                crate::test_support::observed_now(),
-                Default::default(),
-            ),
-        );
+        let mut session = NamespaceCommitEngine::new(namespace(), writer.context.writer_id.clone());
         writer.store.reset();
         let folded = if new_session {
             session.fold().await
@@ -185,28 +170,33 @@ async fn a_session_fold_sends_these_requests_in_order() {
         let load = if new_session {
             // The WAL reads of the load run concurrently, so they're
             // compared in key order.
-            lines[4..7].sort();
+            lines[6..9].sort();
             vec![
                 "get fold-race Boundary".to_owned(),
                 "list namespaces/fold-race/manifests/".to_owned(),
                 "get fold-race MetadataManifest 00000000000000000003".to_owned(),
                 "get fold-race Boundary".to_owned(),
+                "put fold-race MetadataManifest 00000000000000000004".to_owned(),
+                "get fold-race Boundary".to_owned(),
                 "get fold-race WalObject 00000000000000000001".to_owned(),
                 "get fold-race WalObject 00000000000000000002".to_owned(),
                 "get fold-race WalObject 00000000000000000003".to_owned(),
-                "head fold-race MetadataManifest 00000000000000000004".to_owned(),
+                "put fold-race WalObject 00000000000000000003".to_owned(),
+                "head fold-race MetadataManifest 00000000000000000005".to_owned(),
                 "get fold-race Boundary".to_owned(),
             ]
         } else {
             Vec::new()
         };
         // The fold assembles the tail's inline file into a content object,
-        // writes the new run's segments, and puts manifest 4.
+        // writes the new run's segments, and puts the next manifest, which is
+        // 4, or 5 after a new session's claim.
+        let next = if new_session { "5" } else { "4" };
         let fold = [
             vec!["assemble pool ContentBlob".to_owned()],
             vec!["put fold-race MetadataSegment".to_owned(); 7],
             vec![
-                "put fold-race MetadataManifest 00000000000000000004".to_owned(),
+                format!("put fold-race MetadataManifest 0000000000000000000{next}"),
                 "get fold-race Boundary".to_owned(),
             ],
         ]

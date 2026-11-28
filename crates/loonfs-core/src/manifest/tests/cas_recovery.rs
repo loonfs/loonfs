@@ -288,16 +288,11 @@ async fn a_fold_whose_manifest_put_succeeds_without_an_answer_reports_published(
         .expect("write");
     // The session claims before the fault is armed, so the fault is the
     // fold's own manifest put.
-    let acquired = crate::test_support::namespace_store(&store, &namespace_id)
-        .acquire_writer(&context.writer_id)
-        .await
-        .expect("claim");
-    let mut session = NamespaceCommitEngine::with_acquired_session(
+    let mut session = NamespaceCommitEngine::new(
         crate::test_support::namespace_store(&store, &namespace_id),
         context.writer_id.clone(),
-        acquired.writer,
-        acquired.anchor.held().clone(),
     );
+    session.load_position_alone().await.expect("claim");
     let predecessor = crate::test_support::namespace_store(&store, &namespace_id)
         .load_current_manifest()
         .await
@@ -330,9 +325,13 @@ async fn namespace_status_and_change_feed_report_the_floor_at_the_head_after_an_
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    create_snapshot(&inner, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &inner,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     crate::test_support::NamespaceFixture::new(
         &inner,
         &namespace_id,
@@ -341,7 +340,6 @@ async fn namespace_status_and_change_feed_report_the_floor_at_the_head_after_an_
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("advance retention");
@@ -396,14 +394,12 @@ async fn an_ambiguous_window_change_confirms_its_own_put() {
         .expect("create");
     // The change was written, and the read-back finds the change's own
     // publication ID, so the change publishes manifest 4 and no other.
-    let changed = crate::test_support::change_retention_window(
-        &crate::test_support::NamespaceFixture::new(
-            &store,
-            &namespace_id,
-            &crate::test_support::writer_at("test-writer", 0),
-        )
-        .engine(),
+    let changed = crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .change_retention_window()
     .await;
     assert_eq!(store.remaining(), 0, "the change's put lost its response");
     assert_eq!(changed.manifest().payload().manifest_no, ManifestNo(4));

@@ -62,13 +62,14 @@ pub(super) async fn publish_entry<S: ObjectStore + Clone>(
     fixture: &NamespaceFixture<S>,
     status: &str,
 ) -> ExtensionEntry {
-    let engine = fixture.engine();
-    let basis = engine.load_extension_basis().await.expect("basis");
-    let published = engine
-        .namespace
-        .fixture_writer_session()
+    let basis = fixture
+        .engine()
+        .load_extension_basis()
         .await
-        .expect("the fixture's writer session")
+        .expect("basis");
+    let published = fixture
+        .session()
+        .await
         .publish_extension(&basis, &grep(), entry_after(&basis, status))
         .await
         .expect("publish");
@@ -121,8 +122,16 @@ async fn every_publication_copies_the_entry_and_a_tombstone_empties_its_runs() {
     let directory = tempdir().expect("directory");
     let store = LocalFsStore::new(directory.path()).expect("store");
     let namespace_id = NamespaceId::parse("extension-copies").expect("namespace");
-    let committed_at_ms = test_context().now_ms;
-    let fixture = NamespaceFixture::new(&store, &namespace_id, &test_context());
+    // One writer session publishes everything before the other writer's
+    // claim, on a wall clock that the test moves past the grace window
+    // before the retention advance.
+    let clock = Arc::new(loonfs_test_support::clock::ManualClock::new(
+        test_context().now_ms,
+    ));
+    let fixture = NamespaceFixture::writer(
+        crate::test_support::namespace_store_with_wall_clock(&store, &namespace_id, clock.clone()),
+        test_context().writer_id,
+    );
     fixture.create().await.expect("create");
     fixture
         .write_file_bytes("/a", b"a", None)
@@ -134,55 +143,44 @@ async fn every_publication_copies_the_entry_and_a_tombstone_empties_its_runs() {
             .write_file_bytes(path, path.as_bytes(), None)
             .await
             .expect("write");
-        crate::test_support::namespace_store(&store, &namespace_id)
-            .fixture_writer_session()
-            .await
-            .expect("the writer's session")
-            .fold()
-            .await
-            .expect("fold");
+        fixture.session().await.fold().await.expect("fold");
     }
     assert_eq!(
         current_entry(&store, &namespace_id).await,
         entry,
         "the entry after a fold"
     );
-    let compacted = fixture
-        .clone()
-        .with_run_policy(crate::test_support::one_delta_run_policy())
-        .engine()
-        .compact_from_current()
-        .await
-        .expect("compact");
+    // The compaction plans under a delta run limit of one, so a unit is due,
+    // and publishes through the fixture's session.
+    let compacted = crate::NamespaceWriterEngine::writer(
+        crate::NamespaceStore {
+            run_policy: crate::test_support::one_delta_run_policy(),
+            ..fixture.namespace().clone()
+        },
+        fixture.writer_id().clone(),
+    )
+    .compact_in_session(&mut *fixture.session().await)
+    .await
+    .expect("compact");
     assert!(matches!(compacted, CompactionUnitOutcome::Published { .. }));
     assert_eq!(
         current_entry(&store, &namespace_id).await,
         entry,
         "the entry after a compaction"
     );
-    NamespaceFixture::new(
-        &store,
-        &namespace_id,
-        &writer_at(
-            "test-writer",
-            crate::test_support::grace_elapsed_after(committed_at_ms),
-        ),
-    )
-    .engine()
-    .advance_retention_floor(RetentionTarget::Head)
-    .await
-    .expect("advance");
+    clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
+    fixture
+        .advance_retention_floor(RetentionTarget::Head)
+        .await
+        .expect("advance");
     assert_eq!(
         current_entry(&store, &namespace_id).await,
         entry,
         "the entry after a retention advance"
     );
     fixture
-        .engine()
-        .namespace
-        .fixture_writer_session()
+        .session()
         .await
-        .expect("the fixture's writer session")
         .set_retention_window(
             loonfs_types::RetentionWindow::new(2 * crate::limits::GC_GRACE_WINDOW_MS).ok(),
         )
@@ -224,27 +222,19 @@ async fn every_publication_copies_the_entry_and_a_tombstone_empties_its_runs() {
 }
 
 /// Folds the namespace's WAL tail through the fixture's writer session.
-async fn fold(store: &LocalFsStore, namespace_id: &NamespaceId) {
-    let folded = crate::test_support::namespace_store(store, namespace_id)
-        .fixture_writer_session()
-        .await
-        .expect("the writer's session")
-        .fold()
-        .await
-        .expect("fold");
+async fn fold<S: ObjectStore + Clone>(fixture: &NamespaceFixture<S>) {
+    let folded = fixture.session().await.fold().await.expect("fold");
     assert_eq!(folded.response.outcome, crate::FoldWalOutcome::Published);
 }
 
 /// Returns the position of the namespace's writer session, which an
 /// extension's change publishes from.
-async fn session_position(
-    store: &LocalFsStore,
-    namespace_id: &NamespaceId,
+async fn session_position<S: ObjectStore + Clone>(
+    fixture: &NamespaceFixture<S>,
 ) -> crate::publish::WriterPosition {
-    crate::test_support::namespace_store(store, namespace_id)
-        .fixture_writer_session()
+    fixture
+        .session()
         .await
-        .expect("the writer's session")
         .load_position_alone()
         .await
         .expect("the session's position")
@@ -264,13 +254,13 @@ async fn an_extension_publication_whose_entry_the_session_replaced_publishes_not
         .write_file_bytes("/a", b"a", None)
         .await
         .expect("write");
-    fold(&store, &namespace_id).await;
+    fold(&fixture).await;
     let engine = fixture.engine();
     let stale = engine.load_extension_basis().await.expect("basis");
     let won = publish_entry(&fixture, "won").await;
     let winner = current_manifest(&store, &namespace_id).await;
     // The session's position follows its own publication of `won`.
-    let position = session_position(&store, &namespace_id).await;
+    let position = session_position(&fixture).await;
 
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let lost = namespace

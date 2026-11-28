@@ -94,7 +94,13 @@ async fn a_query_at_a_collected_cached_head_reads_the_newest_manifest() {
             .await
             .expect("fold the WAL");
     }
-    loonfs_core::test_support::compact_every_group(store.as_ref(), namespace_id).await;
+    loonfs_core::test_support::NamespaceFixture::new(
+        store.as_ref(),
+        namespace_id,
+        &loonfs_core::test_support::writer_at("test-writer", 0),
+    )
+    .compact_every_group()
+    .await;
     let gc = loonfs::test_support::maintenance_past_the_grace_window(store.clone())
         .await
         .gc(namespace_id)

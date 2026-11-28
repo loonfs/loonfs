@@ -8,7 +8,7 @@ use crate::wal::WalPublishError;
 use bytes::Bytes;
 use loonfs_objectstore::keys::metadata_segment_prefix;
 use loonfs_objectstore::PutMode;
-use loonfs_test_support::stores::{FailStore, InjectedError, MetadataMapStore, OperationKind};
+use loonfs_test_support::stores::{FailStore, InjectedError, OperationKind};
 use loonfs_types::format::wal::decode_wal_object_envelope_zstd;
 use loonfs_types::options::AttributeInclusion;
 use loonfs_types::WalNo;
@@ -64,9 +64,14 @@ fn holding_store(
 /// `gamma` from a fresh discovery would plan it at 3, and its put there
 /// would succeed and acknowledge a commit that no reader replays. A session
 /// without its epoch puts the fence first, and the check after that put
-/// finds the number emptied and folded, which only a fold of another
-/// process under the claim's epoch can do, so `gamma` returns
+/// finds the number emptied and folded, so `gamma` returns
 /// `namespace_corrupt` and no commit is acknowledged at that number.
+///
+/// With one writer per namespace a store can't get into this state, because
+/// only the claim's own session publishes under its epoch and it publishes
+/// nothing between its claim and its fence. The test plants the fold's
+/// manifest and the collection's deletion, and checks that the session
+/// returns `namespace_corrupt` for a store in that state.
 #[tokio::test]
 async fn a_stalled_put_after_an_unknown_outcome_is_never_written_at_an_emptied_number() {
     let directory = tempdir().expect("tempdir");
@@ -103,23 +108,30 @@ async fn a_stalled_put_after_an_unknown_outcome_is_never_written_at_an_emptied_n
     let gamma = publish_while_the_put_is_written_and_collected(
         &mut engine,
         &store,
+        &directory,
         &local,
         &writer,
         (in_flight_key, in_flight_bytes),
         "gamma",
     )
     .await;
-    assert_matches!(gamma, Err(CoreError::NamespaceCorrupt(_)));
+    assert_matches!(
+        gamma,
+        Err(CoreError::NamespaceCorrupt(message)) if message.contains("is folded into manifest")
+    );
     assert_readable(&local, &namespace_id, &["alpha", "beta"]).await;
 }
 
 /// Publishes `name` while the session's first WAL put is held. Meanwhile
-/// `in_flight`, an earlier put of the session's, is written, a fold covers
-/// it, and a collection that runs after the grace window deletes it. Then the
+/// `in_flight`, an earlier put of the session's, is written, and the store
+/// gets the state that a fold of it under the claim's epoch and a collection
+/// after the grace window would leave, which is a manifest of the claim's
+/// epoch that folds it, with its run's segments, and no object at its number. Then the
 /// held put goes on. Returns the result of `name`.
 async fn publish_while_the_put_is_written_and_collected(
     engine: &mut NamespaceCommitEngine<&HoldingStore>,
     store: &HoldingStore,
+    directory: &tempfile::TempDir,
     local: &LocalFsStore,
     writer: &WriterAt,
     in_flight: (String, Bytes),
@@ -136,28 +148,27 @@ async fn publish_while_the_put_is_written_and_collected(
             .put_if_absent(&in_flight_key, in_flight_bytes)
             .await
             .expect("the put in flight is written");
-        let namespace = crate::test_support::namespace_store(local, &namespace_id);
-        assert_eq!(
-            namespace
-                .fixture_writer_session()
+        let folded_wal_no = decode_wal_object_envelope_zstd(
+            &local
+                .get(&in_flight_key, None)
                 .await
-                .expect("the writer's session")
-                .fold()
-                .await
-                .expect("fold")
-                .response
-                .outcome,
-            FoldWalOutcome::Published
-        );
-        let aged = MetadataMapStore::aged(local, KeyPredicate::prefix(wal_prefix(&namespace_id)));
-        crate::test_support::namespace_store(&aged, &namespace_id)
-            .gc(&WriterAt {
-                now_ms: writer.now_ms + crate::limits::GC_GRACE_WINDOW_MS + 1,
-                ..writer.clone()
-            }
-            .clock())
+                .expect("get")
+                .expect("the put in flight is written"),
+        )
+        .expect("decode the put in flight")
+        .payload()
+        .wal_no;
+        crate::test_support::plant_a_fold_of_the_newest_epoch(
+            directory.path(),
+            local,
+            &namespace_id,
+            folded_wal_no,
+        )
+        .await;
+        local
+            .delete(&in_flight_key)
             .await
-            .expect("collect the folded WAL");
+            .expect("delete the folded commit object, as a collection would");
         assert_matches!(
             local.head(&in_flight_key).await,
             Ok(None),
@@ -198,6 +209,11 @@ async fn assert_readable(local: &LocalFsStore, namespace_id: &NamespaceId, names
 /// folded and collected. A session that kept its epoch would plan `gamma`
 /// at 3 and acknowledge a commit that no reader replays. The claim's fence
 /// finds its number folded instead, and `gamma` returns `namespace_corrupt`.
+///
+/// As in
+/// [`a_stalled_put_after_an_unknown_outcome_is_never_written_at_an_emptied_number`],
+/// the fold and the collection are planted, because with one writer per
+/// namespace, no session publishes under the claim's epoch before its fence.
 #[tokio::test]
 async fn a_dropped_publish_future_leaves_the_session_without_its_epoch() {
     let directory = tempdir().expect("tempdir");
@@ -234,13 +250,17 @@ async fn a_dropped_publish_future_leaves_the_session_without_its_epoch() {
     let gamma = publish_while_the_put_is_written_and_collected(
         &mut engine,
         &store,
+        &directory,
         &local,
         &writer,
         in_flight,
         "gamma",
     )
     .await;
-    assert_matches!(gamma, Err(CoreError::NamespaceCorrupt(_)));
+    assert_matches!(
+        gamma,
+        Err(CoreError::NamespaceCorrupt(message)) if message.contains("is folded into manifest")
+    );
     assert_readable(&local, &namespace_id, &["alpha", "beta"]).await;
 }
 
@@ -420,35 +440,47 @@ async fn a_session_whose_put_was_unknown_claims_past_a_takeover() {
         )))]
     );
     let writer_b = context("writer-b");
-    let takeover = crate::test_support::namespace_store(&local, &namespace_id)
-        .acquire_writer(&writer_b.writer_id)
+    // Writer b's session claims the namespace.
+    let mut engine_b = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&local, &namespace_id),
+        writer_b.writer_id.clone(),
+    );
+    engine_b
+        .load_position_alone()
         .await
         .expect("writer b takes over");
+    let takeover_epoch = match &*engine_b.position.lock_session() {
+        WriterSessionStatus::Acquired { writer, .. } => writer.writer_epoch,
+        other => panic!("writer b has its epoch: {other:?}"),
+    };
 
     publish_one(&mut engine, &writer, "gamma").await;
     let reclaimed = match &*engine.position.lock_session() {
         WriterSessionStatus::Acquired { writer, .. } => writer.writer_epoch,
         other => panic!("the session claims the namespace back: {other:?}"),
     };
-    assert!(reclaimed > takeover.writer.writer_epoch, "{reclaimed:?}");
+    assert!(reclaimed > takeover_epoch, "{reclaimed:?}");
     assert_readable(&local, &namespace_id, &["alpha", "gamma"]).await;
 
-    let mut engine_b = NamespaceCommitEngine::with_acquired_session(
-        crate::test_support::namespace_store(&local, &namespace_id),
-        writer_b.writer_id.clone(),
-        takeover.writer,
-        takeover.anchor.held().clone(),
-    );
-    let fenced = engine_b
-        .publish_batch_alone(vec![create_dir("delta", "delta")], &writer_b.clock())
-        .await;
-    assert_eq!(
-        fenced.results[0]
-            .as_ref()
-            .expect_err("writer a has the namespace again")
-            .code(),
-        ErrorCode::WriterFenced
-    );
+    // Writer b's session keeps the position of its claim, so its next put
+    // collides with writer a's fence. The engine alone returns
+    // `store_contention` for that collision and `writer_fenced` at the next
+    // publication. A runtime returns `writer_fenced` at once, because the
+    // worker's `publish_attempts` runs a batch whose WAL put found its number
+    // taken again, up to `MAX_CONTENTION_ATTEMPTS` times, and the second
+    // attempt's load returns `writer_fenced`.
+    for expected in [ErrorCode::StoreContention, ErrorCode::WriterFenced] {
+        let fenced = engine_b
+            .publish_batch_alone(vec![create_dir("delta", "delta")], &writer_b.clock())
+            .await;
+        assert_eq!(
+            fenced.results[0]
+                .as_ref()
+                .expect_err("writer a has the namespace again")
+                .code(),
+            expected
+        );
+    }
 }
 
 /// Checks that a session whose acquisition finds another writer's claim

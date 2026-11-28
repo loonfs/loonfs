@@ -62,15 +62,15 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
         .await
     }
 
-    /// Publishes `candidates` as one batch through a fresh commit engine, and
-    /// publishes again each candidate whose attempt the store settled as
-    /// retryable, until every candidate settles or the attempts run out. The
-    /// attempts share one clock.
+    /// Publishes `candidates` as one batch through the fixture's writer
+    /// session, and publishes again each candidate whose attempt the store
+    /// settled as retryable, until every candidate settles or the attempts
+    /// run out. The attempts share one clock.
     pub async fn publish_candidates(
         &self,
         candidates: Vec<CommitCandidate>,
     ) -> Vec<Result<Commit>> {
-        let mut engine = self.engine().commit_engine();
+        let mut engine = self.session().await;
         let clock = self.namespace.start_clock();
         let mut results = vec![None; candidates.len()];
         let mut pending: Vec<_> = candidates.into_iter().enumerate().collect();
@@ -282,9 +282,10 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
         .await
     }
 
-    /// Appends one small commit per WAL object without folding the tail.
+    /// Appends one small commit per WAL object through the fixture's writer
+    /// session, without folding the tail.
     pub async fn append_wal_objects(&self, count: u64) -> Result<()> {
-        let mut engine = self.engine().commit_engine();
+        let mut engine = self.session().await;
         for _ in 0..count {
             let commit_id = CommitId::generate();
             let path = AbsolutePath::parse(format!("/wal-tail-{commit_id}"))
@@ -379,12 +380,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 }
 
-impl<S: ObjectStore + Clone> crate::engine::NamespaceEngine<S, crate::engine::Writable> {
+impl<S: ObjectStore + Clone> NamespaceFixture<S> {
     /// Advances the retention floor toward `target` through the fixture's
-    /// writer session (see
-    /// [`NamespaceStore::fixture_writer_session`](crate::NamespaceStore::fixture_writer_session)),
-    /// for a test of core without a runtime (format spec, "Advancing the
-    /// retention floor").
+    /// writer session, for a test of core without a runtime (format spec,
+    /// "Advancing the retention floor").
     ///
     /// The advance plans the floor from the current manifest's floor, and
     /// returns that floor when the floor would not move. Otherwise, the
@@ -405,9 +404,8 @@ impl<S: ObjectStore + Clone> crate::engine::NamespaceEngine<S, crate::engine::Wr
         {
             crate::manifest::RetentionPlan::Stays(retention_floor_seq) => retention_floor_seq,
             crate::manifest::RetentionPlan::Moves(floor) => {
-                self.namespace
-                    .fixture_writer_session()
-                    .await?
+                self.session()
+                    .await
                     .advance_retention_floor_alone(planned, floor)
                     .await?
                     .value

@@ -1078,11 +1078,10 @@ async fn restore_in_place_and_by_name_err(
 #[tokio::test]
 async fn an_in_place_restore_checks_its_destination_as_a_restore_by_name_does() {
     let (_temp_dir, store, namespace_id, context) = namespace_with_docs().await;
-    let fixture = NamespaceFixture::new(&store, &namespace_id, &context);
     create_directory_path(&store, &namespace_id, "/docs/a", &context, None)
         .await
         .expect("create /docs/a");
-    fixture
+    NamespaceFixture::new(&store, &namespace_id, &context)
         .write_file_bytes("/docs/a/f.txt", b"old", None)
         .await
         .expect("put file");
@@ -1099,7 +1098,7 @@ async fn an_in_place_restore_checks_its_destination_as_a_restore_by_name_does() 
         )
     };
 
-    fixture
+    NamespaceFixture::new(&store, &namespace_id, &context)
         .write_file_bytes("/docs/a/F.TXT", b"new", None)
         .await
         .expect("take the name");

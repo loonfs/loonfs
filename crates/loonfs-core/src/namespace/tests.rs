@@ -336,9 +336,7 @@ async fn a_new_namespace_is_looked_up_before_its_first_write() {
     .await
     .expect("source data");
     let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &context());
-    let folded = crate::test_support::fold_before_fork(&fixture.namespace)
-        .await
-        .expect("fold the WAL tail");
+    let folded = fixture.fold_before_fork().await.expect("fold the WAL tail");
     // The fold's requests are pinned in
     // `a_session_fold_sends_these_requests_in_order`.
     store.reset();
@@ -513,9 +511,7 @@ async fn an_ambiguous_first_manifest_confirms_a_create_and_a_fork() {
                 .await
                 .expect("find the fork target"),
             &actor_id,
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork snapshot proves authorship from matching bytes")
@@ -657,9 +653,7 @@ async fn a_create_never_finishes_a_fork_and_a_fork_never_finishes_a_create() {
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await;
     assert_matches!(forked, Err(CoreError::NamespaceExists { .. }));
@@ -729,9 +723,7 @@ async fn nested_forks_read_copied_runs_without_source_control_reads() {
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -765,9 +757,7 @@ async fn nested_forks_read_copied_runs_without_source_control_reads() {
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("nested fork");
@@ -884,7 +874,8 @@ async fn a_fork_that_loses_target_publication_writes_no_fork_snapshot() {
             .await
             .expect("source");
         store.block_next();
-        let engine = crate::test_support::NamespaceFixture::new(&store, &source, &setup).engine();
+        let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &setup);
+        let engine = fixture.engine();
         let administrator = crate::test_support::administrator(&engine);
         let fork = engine.fork_namespace(
             &administrator,
@@ -893,9 +884,7 @@ async fn a_fork_that_loses_target_publication_writes_no_fork_snapshot() {
                 .await
                 .expect("find the fork target"),
             &actor,
-            crate::test_support::fold_before_fork(&engine.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         );
         let competing_create = async {
             store.wait_until_blocked().await;
@@ -1028,9 +1017,7 @@ async fn a_fork_that_stopped_after_manifest_one_is_finished_by_the_same_request(
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("finish the fork");
@@ -1086,7 +1073,8 @@ async fn a_fork_request_that_differs_from_manifest_one_returns_namespace_exists(
                 .await
                 .expect("find the fork target"),
             &actor,
-            crate::test_support::fold_before_fork(&other_fixture.namespace)
+            other_fixture
+                .fold_before_fork()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -1094,14 +1082,15 @@ async fn a_fork_request_that_differs_from_manifest_one_returns_namespace_exists(
     assert_matches!(from_other, Err(CoreError::NamespaceExists { .. }));
     let source_fixture = crate::test_support::NamespaceFixture::new(&store, &source, &context());
     let named = source_fixture
-        .namespace
+        .namespace()
         .create_snapshot_record(
             SnapshotOwner::User {
                 name: Some("named".to_owned()),
                 expires_at_ms: None,
                 deleted_at_ms: None,
             },
-            crate::test_support::folded_manifest(&source_fixture.namespace)
+            source_fixture
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &context().clock(),
@@ -1149,7 +1138,9 @@ async fn an_initializing_namespace_is_not_found_except_by_create_fork_and_delete
     );
     // A snapshot and a fork of the head fold the WAL tail first.
     assert_matches!(
-        crate::test_support::folded_manifest(&namespace).await,
+        crate::test_support::NamespaceFixture::new(&store, &target, &context())
+            .folded_manifest()
+            .await,
         Err(CoreError::NamespaceNotFound { .. })
     );
     let fixture = crate::test_support::NamespaceFixture::new(&store, &target, &context());
@@ -1282,7 +1273,9 @@ async fn delete<S: ObjectStore + Clone>(
 ) -> crate::error::Result<loonfs_types::DeleteNamespaceResponse> {
     let administrator = crate::test_support::administrator_of(store.clone(), namespace_id);
     NamespaceCommitEngine::new(
-        NamespaceFixture::new(store, namespace_id, &context()).namespace,
+        NamespaceFixture::new(store, namespace_id, &context())
+            .namespace()
+            .clone(),
         context().writer_id,
     )
     .delete_namespace_alone(&administrator, Default::default())
@@ -1373,9 +1366,7 @@ async fn a_finishing_fork_whose_snapshot_ended_returns_snapshot_not_found_and_le
                     .await
                     .expect("find the fork target"),
                 &loonfs_test_support::test_actor(),
-                crate::test_support::fold_before_fork(&fixture.namespace)
-                    .await
-                    .expect("fold the WAL tail"),
+                fixture.fold_before_fork().await.expect("fold the WAL tail"),
             )
             .await;
         assert_matches!(finished, Err(CoreError::SnapshotNotFound { .. }));
@@ -1520,13 +1511,13 @@ fn fixture_with_timer<S: ObjectStore + Clone>(
     timer: Arc<ManualClock>,
 ) -> NamespaceFixture<S> {
     let fixture = NamespaceFixture::new(store, namespace_id, writer);
-    NamespaceFixture {
-        namespace: NamespaceStore {
+    NamespaceFixture::writer(
+        NamespaceStore {
             timer,
-            ..fixture.namespace
+            ..fixture.namespace().clone()
         },
-        ..fixture
-    }
+        fixture.writer_id().clone(),
+    )
 }
 
 /// Forks the head of `fixture`'s namespace into `target`, reading the head
@@ -1555,13 +1546,13 @@ fn fixture_with_head_cache<S: ObjectStore + Clone>(
     writer: &WriterAt,
 ) -> NamespaceFixture<S> {
     let fixture = NamespaceFixture::new(store, namespace_id, writer);
-    NamespaceFixture {
-        namespace: NamespaceStore {
+    NamespaceFixture::writer(
+        NamespaceStore {
             head_and_wal_tail_cache: Arc::new(crate::cache::HeadAndWalTailCache::unshared(1 << 20)),
-            ..fixture.namespace
+            ..fixture.namespace().clone()
         },
-        ..fixture
-    }
+        fixture.writer_id().clone(),
+    )
 }
 
 /// Forks `fixture`'s namespace at the user snapshot `snapshot_id` into
@@ -1615,12 +1606,12 @@ async fn a_fork_that_another_call_made_active_installs_no_cached_head() {
         other_forked.expect("the other call finishes the fork")
     );
     assert!(fixture
-        .namespace
+        .namespace()
         .head_and_wal_tail_cache
         .get_head(&target)
         .is_none());
     assert!(other
-        .namespace
+        .namespace()
         .head_and_wal_tail_cache
         .get_head(&target)
         .is_some());
@@ -1641,16 +1632,14 @@ async fn a_fork_that_finds_its_target_active_after_a_failed_check_installs_no_ca
     let fixture = fixture_with_head_cache(&store, &source, &context());
     fixture.create().await.expect("create the source");
     let named = fixture
-        .namespace
+        .namespace()
         .create_snapshot_record(
             SnapshotOwner::User {
                 name: Some("named".to_owned()),
                 expires_at_ms: None,
                 deleted_at_ms: None,
             },
-            crate::test_support::folded_manifest(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.folded_manifest().await.expect("fold the WAL tail"),
             &context().clock(),
         )
         .await
@@ -1683,12 +1672,12 @@ async fn a_fork_that_finds_its_target_active_after_a_failed_check_installs_no_ca
         other_forked.expect("the other call finishes the fork")
     );
     assert!(fixture
-        .namespace
+        .namespace()
         .head_and_wal_tail_cache
         .get_head(&target)
         .is_none());
     assert!(other
-        .namespace
+        .namespace()
         .head_and_wal_tail_cache
         .get_head(&target)
         .is_some());
@@ -1916,16 +1905,14 @@ async fn a_fork_past_its_budget_writes_no_fork_point_snapshot() {
     let fixture = NamespaceFixture::new(&store, &source, &context());
     fixture.create().await.expect("create the source");
     let named = fixture
-        .namespace
+        .namespace()
         .create_snapshot_record(
             SnapshotOwner::User {
                 name: Some("named".to_owned()),
                 expires_at_ms: None,
                 deleted_at_ms: None,
             },
-            crate::test_support::folded_manifest(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.folded_manifest().await.expect("fold the WAL tail"),
             &context().clock(),
         )
         .await

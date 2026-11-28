@@ -80,17 +80,25 @@ fn retention_clusters_partition_their_group_families() {
 /// and moves below the retention floor, and more of both above it (enough
 /// for a job to cross many slots and for the drop rules to have something to
 /// do).
-async fn seed_bindings_workload(store: &LocalFsStore, namespace_id: &NamespaceId) {
+async fn seed_bindings_workload<S: ObjectStore>(store: &S, namespace_id: &NamespaceId) {
     let context = test_context();
     bootstrap_namespace(store, namespace_id, &context)
         .await
         .expect("bootstrap");
+    // One writer session seeds everything, on a wall clock that moves one
+    // grace window on for the floor advance and back after it, so every
+    // commit records the context's time.
+    let clock = Arc::new(ManualClock::new(context.now_ms));
+    let fixture = crate::test_support::NamespaceFixture::writer(
+        crate::test_support::namespace_store_with_wall_clock(store, namespace_id, clock.clone()),
+        context.writer_id.clone(),
+    );
 
     // Below the floor: files created, some deleted, some moved. The deletions
     // and moves leave unbinds the job may drop.
     for directory in 0..6u64 {
         for file in 0..3u64 {
-            crate::test_support::NamespaceFixture::new(store, namespace_id, &context)
+            fixture
                 .write_file_bytes(
                     &format!("/d{directory}/f{file}.txt"),
                     format!("body {directory}/{file}\n").as_bytes(),
@@ -99,16 +107,14 @@ async fn seed_bindings_workload(store: &LocalFsStore, namespace_id: &NamespaceId
                 .await
                 .expect("write file");
         }
-        create_snapshot(store, namespace_id, &context)
-            .await
-            .expect("snapshot");
+        create_snapshot(&fixture).await.expect("snapshot");
     }
     for directory in 0..3u64 {
-        crate::test_support::NamespaceFixture::new(store, namespace_id, &context)
+        fixture
             .delete_path(&format!("/d{directory}/f0.txt"), None)
             .await
             .expect("delete file");
-        crate::test_support::NamespaceFixture::new(store, namespace_id, &context)
+        fixture
             .move_path(
                 &format!("/d{directory}/f1.txt"),
                 &format!("/d{directory}/moved-f1.txt"),
@@ -119,11 +125,11 @@ async fn seed_bindings_workload(store: &LocalFsStore, namespace_id: &NamespaceId
     }
     // One deleted directory, so a tombstone and a trash row travel
     // with the bindings the job drops.
-    crate::test_support::NamespaceFixture::new(store, namespace_id, &context)
+    fixture
         .delete_path("/d5", None)
         .await
         .expect("delete directory");
-    create_snapshot(store, namespace_id, &context)
+    create_snapshot(&fixture)
         .await
         .expect("snapshot the deletions");
 
@@ -131,36 +137,27 @@ async fn seed_bindings_workload(store: &LocalFsStore, namespace_id: &NamespaceId
     // delta runs the way a real over-budget group does. The base is cut into
     // small segments on purpose: an iterator walks whole segments, so small
     // segments make it open and close several of them.
-    drain_compaction(
-        store,
-        namespace_id,
-        MetadataRunPolicy {
+    fixture
+        .drain_compaction(MetadataRunPolicy {
             max_delta_runs: NonZeroUsize::MIN,
             ..MetadataRunPolicy {
                 max_rows_per_segment: NonZeroUsize::new(4).expect("nonzero"),
                 ..MetadataRunPolicy::default()
             }
-        },
-    )
-    .await;
-    crate::test_support::NamespaceFixture::new(
-        store,
-        namespace_id,
-        &crate::test_support::writer_at(
-            "test-writer",
-            crate::test_support::grace_elapsed_after(context.now_ms),
-        ),
-    )
-    .engine()
-    .advance_retention_floor(RetentionTarget::Head)
-    .await
-    .expect("advance the floor past the deletions");
+        })
+        .await;
+    clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
+    fixture
+        .advance_retention_floor(RetentionTarget::Head)
+        .await
+        .expect("advance the floor past the deletions");
+    clock.set_ms(context.now_ms);
 
     // Above the floor: fresh directories and one more deletion, published as
     // delta runs the job compacts with the base.
     for directory in 6..9u64 {
         for file in 0..2u64 {
-            crate::test_support::NamespaceFixture::new(store, namespace_id, &context)
+            fixture
                 .write_file_bytes(
                     &format!("/d{directory}/f{file}.txt"),
                     format!("late body {directory}/{file}\n").as_bytes(),
@@ -169,15 +166,15 @@ async fn seed_bindings_workload(store: &LocalFsStore, namespace_id: &NamespaceId
                 .await
                 .expect("write late file");
         }
-        create_snapshot(store, namespace_id, &context)
+        create_snapshot(&fixture)
             .await
             .expect("snapshot late writes");
     }
-    crate::test_support::NamespaceFixture::new(store, namespace_id, &context)
+    fixture
         .delete_path("/d6/f0.txt", None)
         .await
         .expect("delete a late file");
-    create_snapshot(store, namespace_id, &context)
+    create_snapshot(&fixture)
         .await
         .expect("snapshot the late deletion");
 }
@@ -203,9 +200,13 @@ async fn seed_one_wide_directory(store: &LocalFsStore, namespace_id: &NamespaceI
             .await
             .expect("write file");
     }
-    create_snapshot(store, namespace_id, &context)
-        .await
-        .expect("snapshot the writes");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        store,
+        namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot the writes");
     for round in 0..10u64 {
         for file in 0..6u64 {
             let from = match round {
@@ -217,21 +218,26 @@ async fn seed_one_wide_directory(store: &LocalFsStore, namespace_id: &NamespaceI
                 .await
                 .expect("rename file");
         }
-        create_snapshot(store, namespace_id, &context)
-            .await
-            .expect("snapshot the renames");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            store,
+            namespace_id,
+            &context,
+        ))
+        .await
+        .expect("snapshot the renames");
     }
-    drain_compaction(
+    crate::test_support::NamespaceFixture::new(
         store,
         namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy {
-                max_rows_per_segment: NonZeroUsize::new(4).expect("nonzero"),
-                ..MetadataRunPolicy::default()
-            }
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy {
+            max_rows_per_segment: NonZeroUsize::new(4).expect("nonzero"),
+            ..MetadataRunPolicy::default()
+        }
+    })
     .await;
     crate::test_support::NamespaceFixture::new(
         store,
@@ -241,7 +247,6 @@ async fn seed_one_wide_directory(store: &LocalFsStore, namespace_id: &NamespaceI
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("advance the floor past the renames");
@@ -250,9 +255,13 @@ async fn seed_one_wide_directory(store: &LocalFsStore, namespace_id: &NamespaceI
         .write_file_bytes("/wide/late.txt", b"late body\n", None)
         .await
         .expect("write a late file");
-    create_snapshot(store, namespace_id, &context)
-        .await
-        .expect("snapshot the late write");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        store,
+        namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot the late write");
 }
 
 /// A budget that admits the whole group in one unit.
@@ -371,16 +380,14 @@ async fn input_keys_now<S: ObjectStore + ?Sized>(
 /// The driver runs the rebuild and this together. These tests split the two so
 /// they can assert on what the rebuild produced before it is published, and on
 /// what happens when the manifest moves in between.
-async fn finalize_streaming_compaction<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+async fn finalize_streaming_compaction<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
     input_keys: &BTreeSet<String>,
     result: &GroupCompactionReport,
 ) -> CompactionUnitOutcome {
     finalize_streaming_compaction_under(
-        store,
-        namespace_id,
+        fixture,
         spec,
         input_keys,
         result,
@@ -390,33 +397,30 @@ async fn finalize_streaming_compaction<S: ObjectStore + ?Sized>(
 }
 
 /// The same, with the token the tests that cancel a finalization set.
-async fn finalize_streaming_compaction_under<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+async fn finalize_streaming_compaction_under<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
     input_keys: &BTreeSet<String>,
     result: &GroupCompactionReport,
     cancellation: &MaintenanceCancellation,
 ) -> CompactionUnitOutcome {
-    try_finalize_streaming_compaction(store, namespace_id, spec, input_keys, result, cancellation)
+    try_finalize_streaming_compaction(fixture, spec, input_keys, result, cancellation)
         .await
         .expect("finalize the streaming compaction")
 }
 
 /// The same, returning the finalization's error.
-async fn try_finalize_streaming_compaction<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+async fn try_finalize_streaming_compaction<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
     input_keys: &BTreeSet<String>,
     result: &GroupCompactionReport,
     cancellation: &MaintenanceCancellation,
 ) -> crate::Result<CompactionUnitOutcome> {
     publish_compaction_over_current(
-        store,
-        namespace_id,
+        fixture,
         CompactionWrites {
-            namespace_id: namespace_id.clone(),
+            namespace_id: fixture.namespace().namespace_id.clone(),
             spec: spec.clone(),
             input_keys: input_keys.clone(),
             report: result.clone(),
@@ -428,19 +432,31 @@ async fn try_finalize_streaming_compaction<S: ObjectStore + ?Sized>(
 }
 
 /// The same, for the tests where anything but a publication is a failure.
-async fn publish_streaming_compaction<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+async fn publish_streaming_compaction<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
     input_keys: &BTreeSet<String>,
     result: &GroupCompactionReport,
 ) -> ManifestNo {
-    match finalize_streaming_compaction(store, namespace_id, spec, input_keys, result).await {
+    match finalize_streaming_compaction(fixture, spec, input_keys, result).await {
         CompactionUnitOutcome::Published { manifest, .. } => {
             manifest.manifest().manifest().manifest_no
         }
         other => panic!("no concurrent publisher exists in this test, got {other:?}"),
     }
+}
+
+/// Returns a fixture of `namespace_id` over `store` whose writer session
+/// publishes a test's compaction units.
+fn maintenance<S: ObjectStore + Clone>(
+    store: S,
+    namespace_id: &NamespaceId,
+) -> crate::test_support::NamespaceFixture<S> {
+    crate::test_support::NamespaceFixture::new(
+        store,
+        namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
+    )
 }
 
 /// Reads and orders the current rows for one family group.
@@ -541,8 +557,11 @@ async fn compact_group_whole<S: ObjectStore + ?Sized>(
         .expect("load the current manifest");
     let seed = current.payload().next_run_no;
     compact_with_seed(
-        store,
-        namespace_id,
+        &crate::test_support::NamespaceFixture::new(
+            store,
+            namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
         &whole_group_spec(&current, group),
         seed,
     )
@@ -620,7 +639,13 @@ async fn a_unit_and_its_split_pieces_reach_the_same_rows() {
         }),
         "every output segment is written to the segment directory"
     );
-    publish_streaming_compaction(&store, &namespace_id, &spec, &input_keys, &result).await;
+    publish_streaming_compaction(
+        &maintenance(&store, &namespace_id),
+        &spec,
+        &input_keys,
+        &result,
+    )
+    .await;
     let compacted = group_rows_of_current_manifest(&store, &namespace_id, group).await;
 
     assert_eq!(
@@ -732,7 +757,13 @@ async fn a_base_compaction_prunes_only_at_its_manifests_floor() {
     let without_dir = tempdir().expect("tempdir");
     copy_store_tree(job_dir.path(), without_dir.path());
     let without = LocalFsStore::new(without_dir.path()).expect("store");
-    publish_streaming_compaction(&without, &namespace_id, &spec, &input_keys, &result).await;
+    publish_streaming_compaction(
+        &maintenance(&without, &namespace_id),
+        &spec,
+        &input_keys,
+        &result,
+    )
+    .await;
     let pruned_at_the_plan = group_rows_of_current_manifest(&without, &namespace_id, group).await;
 
     crate::test_support::NamespaceFixture::new(
@@ -743,13 +774,18 @@ async fn a_base_compaction_prunes_only_at_its_manifests_floor() {
             crate::test_support::grace_elapsed_after(test_context().now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("advance the floor past the late deletion");
     let raised_floor = read_floor_seq(&store, &namespace_id).await;
     assert!(raised_floor > planned_floor, "the advance raises the floor");
-    publish_streaming_compaction(&store, &namespace_id, &spec, &input_keys, &result).await;
+    publish_streaming_compaction(
+        &maintenance(&store, &namespace_id),
+        &spec,
+        &input_keys,
+        &result,
+    )
+    .await;
     assert_eq!(read_floor_seq(&store, &namespace_id).await, raised_floor);
     let published = group_rows_of_current_manifest(&store, &namespace_id, group).await;
     assert_eq!(
@@ -791,9 +827,13 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
                 .await
                 .expect("write a revision");
         }
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("snapshot the revisions");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("snapshot the revisions");
     }
     let live = crate::test_support::visible_inode_id(&store, &namespace_id, "/live.txt").await;
     let deleted =
@@ -803,9 +843,13 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
         .await
         .expect("delete a file")
         .committed_seq;
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("snapshot the deletion");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot the deletion");
     // The floor stops just below the deletion, so the deletion stays
     // in the trash.
     crate::test_support::NamespaceFixture::new(
@@ -816,7 +860,6 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Seq(CommitSeq(deletion_seq.0 - 1)))
     .await
     .expect("advance the floor to the last revision");
@@ -826,9 +869,13 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
             .write_file_bytes("/live.txt", body.as_bytes(), None)
             .await
             .expect("write a revision above the floor");
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("snapshot the revision");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("snapshot the revision");
     }
 
     for group in [
@@ -849,7 +896,13 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
         else {
             panic!("nothing cancelled this job");
         };
-        publish_streaming_compaction(&store, &namespace_id, &spec, &input_keys, &result).await;
+        publish_streaming_compaction(
+            &maintenance(&store, &namespace_id),
+            &spec,
+            &input_keys,
+            &result,
+        )
+        .await;
         let after = group_rows_of_current_manifest(&store, &namespace_id, group).await;
 
         if group == MetadataFamilyGroup::ContentLayouts {
@@ -955,14 +1008,15 @@ async fn a_repeated_revision_row_key_is_refused() {
     let group = MetadataFamilyGroup::Revisions;
 
     // Compact everything into one base run, then repeat one revision.
-    drain_compaction(
+    crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..compact_everything_policy()
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..compact_everything_policy()
+    })
     .await;
     let mut manifest = load_current_manifest_segments(&store, &namespace_id)
         .await
@@ -985,9 +1039,13 @@ async fn a_repeated_revision_row_key_is_refused() {
         .write_file_bytes("/late.txt", b"late\n", None)
         .await
         .expect("write a late file");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("snapshot the late write");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot the late write");
 
     // Loading descriptors does not read the duplicate rows. The compaction must
     // detect them before publishing its output.
@@ -1101,9 +1159,13 @@ async fn seed_binding_history(
                 .expect("write file");
         }
         // The WAL tail is capped, so each round is captured in a snapshot as it is made.
-        create_snapshot(store, namespace_id, &context)
-            .await
-            .expect("snapshot the writes");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            store,
+            namespace_id,
+            &context,
+        ))
+        .await
+        .expect("snapshot the writes");
     }
     for round in 0..rounds {
         for parent in 0..parents {
@@ -1112,21 +1174,26 @@ async fn seed_binding_history(
                 .await
                 .expect("delete file");
         }
-        create_snapshot(store, namespace_id, &context)
-            .await
-            .expect("snapshot the deletions");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            store,
+            namespace_id,
+            &context,
+        ))
+        .await
+        .expect("snapshot the deletions");
     }
-    drain_compaction(
+    crate::test_support::NamespaceFixture::new(
         store,
         namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy {
-                max_rows_per_segment: NonZeroUsize::new(16).expect("nonzero"),
-                ..compact_everything_policy()
-            }
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy {
+            max_rows_per_segment: NonZeroUsize::new(16).expect("nonzero"),
+            ..compact_everything_policy()
+        }
+    })
     .await;
     crate::test_support::NamespaceFixture::new(
         store,
@@ -1136,7 +1203,6 @@ async fn seed_binding_history(
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("advance the floor past the deletions");
@@ -1144,9 +1210,13 @@ async fn seed_binding_history(
         .write_file_bytes("/late.txt", b"late\n", None)
         .await
         .expect("write a late file");
-    create_snapshot(store, namespace_id, &context)
-        .await
-        .expect("snapshot the late write");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        store,
+        namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot the late write");
 }
 
 async fn install_synthetic_bindings_base(
@@ -1406,8 +1476,7 @@ async fn a_cancelled_compaction_leaves_orphans_and_the_rerun_ends_where_it_would
         panic!("nothing cancelled this job");
     };
     publish_streaming_compaction(
-        &straight_store,
-        &namespace_id,
+        &maintenance(&straight_store, &namespace_id),
         &spec,
         &input_keys,
         &straight_result,
@@ -1494,7 +1563,13 @@ async fn a_cancelled_compaction_leaves_orphans_and_the_rerun_ends_where_it_would
         .iter()
         .map(metadata_segment_object_key)
         .collect();
-    publish_streaming_compaction(&store, &namespace_id, &spec, &input_keys, &result).await;
+    publish_streaming_compaction(
+        &maintenance(&store, &namespace_id),
+        &spec,
+        &input_keys,
+        &result,
+    )
+    .await;
 
     assert_eq!(
         group_rows_of_current_manifest(&store, &namespace_id, group).await,
@@ -1968,7 +2043,13 @@ async fn one_wide_directory_streams_a_row_at_a_time() {
         panic!("nothing cancelled this job");
     };
 
-    publish_streaming_compaction(&store, &namespace_id, &spec, &input_keys, &result).await;
+    publish_streaming_compaction(
+        &maintenance(&store, &namespace_id),
+        &spec,
+        &input_keys,
+        &result,
+    )
+    .await;
     assert_eq!(
         group_rows_of_current_manifest(&store, &namespace_id, group).await,
         whole,
@@ -2026,19 +2107,22 @@ async fn a_cancellation_after_the_last_row_publishes_nothing() {
     else {
         panic!("nothing cancelled this job while it read");
     };
+    // The maintenance session claims the namespace before the test notes
+    // where the manifest is.
+    let fixture = maintenance(&store, &namespace_id);
+    fixture
+        .session()
+        .await
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
     let manifest_before = current_manifest_number(&store, &namespace_id).await;
     let visible_before = visible_namespace(&store, &namespace_id).await;
 
     cancellation.cancel();
-    let finalization = finalize_streaming_compaction_under(
-        &store,
-        &namespace_id,
-        &spec,
-        &input_keys,
-        &result,
-        &cancellation,
-    )
-    .await;
+    let finalization =
+        finalize_streaming_compaction_under(&fixture, &spec, &input_keys, &result, &cancellation)
+            .await;
 
     assert_matches!(
         finalization,
@@ -2081,9 +2165,11 @@ async fn a_backlogged_job_limits_input_and_preserves_unselected_runs() {
             .write_file_bytes(&format!("/file-{index}.txt"), b"data", None)
             .await
             .expect("write");
-        create_snapshot(&store, &namespace, &context)
-            .await
-            .expect("fold");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store, &namespace, &context,
+        ))
+        .await
+        .expect("fold");
     }
     let before = current_metadata_state(&store, &namespace).await;
     let spec = compaction_spec_for_group(&store, &namespace, MetadataFamilyGroup::Bindings).await;
@@ -2111,7 +2197,7 @@ async fn a_backlogged_job_limits_input_and_preserves_unselected_runs() {
         result.peak_resident_blocks <= 2 * 2 * spec.input_runs(),
         "two blocks per iterator, at most two families per cluster"
     );
-    publish_streaming_compaction(&store, &namespace, &spec, &input, &result).await;
+    publish_streaming_compaction(&maintenance(&store, &namespace), &spec, &input, &result).await;
     let referenced = referenced_segment_keys(&store, &namespace).await;
     assert!(untouched.is_subset(&referenced));
     let after = current_metadata_state(&store, &namespace).await;
@@ -2140,6 +2226,19 @@ async fn an_expired_job_prevents_publication() {
     .await
     .expect("compact");
     let store = RecordingStore::new(store, KeyPredicate::any());
+    // The session claims the namespace before the test counts puts.
+    let fixture = crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace,
+        &crate::test_support::writer_at("test-writer", 0),
+    );
+    fixture
+        .session()
+        .await
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    store.reset();
     let timer = Arc::new(ManualClock::stepping(1_000));
     let writes = || CompactionWrites {
         namespace_id: namespace.clone(),
@@ -2150,19 +2249,19 @@ async fn an_expired_job_prevents_publication() {
     };
     let expired = writes();
     timer.set_ms(METADATA_COMPACTION_BUDGET_MS + 1);
-    let outcome = publish_compaction_over_current(&store, &namespace, expired, &cancellation)
+    let outcome = publish_compaction_over_current(&fixture, expired, &cancellation)
         .await
         .expect("elapsed bound");
     assert_eq!(outcome, CompactionUnitOutcome::Abandoned);
     assert_eq!(store.counts().puts, 0);
 }
 
-/// Checks that a finalization from the current manifest, which a discovery
-/// loads with the manifest boundary, a listing of the manifests, the newest
-/// manifest, and the boundary again, sends its put and reads the boundary
-/// once after it, and nothing more.
+/// Checks that a session's claim discovers the current manifest once, and
+/// that the finalization that follows in the session's lane reads nothing
+/// before its put, because the session keeps its newest published manifest,
+/// and reads the boundary once after the put, and nothing more.
 #[tokio::test]
-async fn a_finalization_attempt_loads_the_current_manifest_once() {
+async fn a_finalization_in_the_sessions_lane_sends_its_put_and_one_boundary_read() {
     use loonfs_test_support::stores::RecordingStore;
 
     let directory = tempdir().expect("tempdir");
@@ -2181,27 +2280,66 @@ async fn a_finalization_attempt_loads_the_current_manifest_once() {
     .await
     .expect("compact");
     let current = current_manifest_number(&store, &namespace).await;
-    let next = current.successor().expect("next manifest number");
+    let claim = current.successor().expect("the claim's manifest number");
+    let next = claim.successor().expect("next manifest number");
     let store = RecordingStore::new(store, KeyPredicate::any());
-    let manifest_no =
-        publish_streaming_compaction(&store, &namespace, &spec, &input, &result).await;
+    let fixture = maintenance(&store, &namespace);
+    fixture
+        .session()
+        .await
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    let manifest_no = publish_streaming_compaction(&fixture, &spec, &input, &result).await;
     assert_eq!(manifest_no, next);
     let operations = store.take();
-    let mut expected = discovery_requests(&namespace, current);
+    let mut expected = claim_requests(&namespace, current, claim);
     expected.extend(publication_requests(&namespace, next));
     assert_eq!(control_requests(&namespace, &operations), expected);
-    assert_eq!(operations.len(), expected.len(), "{operations:?}");
+    // The claim's read of the WAL number after the tail and its fence put
+    // there are the only other requests.
+    let wal_requests: Vec<_> = operations
+        .iter()
+        .filter(|operation| {
+            operation
+                .key()
+                .starts_with(&loonfs_objectstore::keys::wal_prefix(&namespace))
+        })
+        .collect();
+    assert_matches!(
+        wal_requests.as_slice(),
+        [
+            RecordedOperation::Get { key: read, .. },
+            RecordedOperation::Put { key: fence, .. },
+        ] if read == fence,
+        "{operations:?}"
+    );
+    assert_eq!(operations.len(), expected.len() + 2, "{operations:?}");
 }
 
-/// Returns the requests of a search for the newest manifest, which is
-/// `current`: the manifest boundary, a listing of the manifests, the
-/// manifest, and the boundary again.
-fn discovery_requests(namespace: &NamespaceId, current: ManifestNo) -> Vec<(&'static str, String)> {
+/// Returns the control requests of a claim over the newest manifest,
+/// `current`, that publishes manifest `claim`: a discovery of `current` (the
+/// manifest boundary, a listing of the manifests, the manifest, and the
+/// boundary again), the claim's put and its read of the boundary, and the
+/// check after the fence put (a HEAD request for the next number and a read
+/// of the boundary).
+fn claim_requests(
+    namespace: &NamespaceId,
+    current: ManifestNo,
+    claim: ManifestNo,
+) -> Vec<(&'static str, String)> {
     let boundary = boundary(namespace);
     vec![
         ("get", boundary.clone()),
         ("list", metadata_manifest_prefix(namespace)),
         ("get", metadata_manifest_object(namespace, &current)),
+        ("get", boundary.clone()),
+        ("put", metadata_manifest_object(namespace, &claim)),
+        ("get", boundary.clone()),
+        (
+            "head",
+            metadata_manifest_object(namespace, &claim.successor().expect("a next number")),
+        ),
         ("get", boundary),
     ]
 }
@@ -2238,9 +2376,16 @@ async fn a_unit_loads_no_manifest_to_plan() {
             &namespace,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.run_policy = compact_everything_policy();
-        fixture.namespace.segment_cache =
-            std::sync::Arc::new(crate::segment::MetadataSegmentCache::unshared(64 << 20));
+        fixture = crate::test_support::NamespaceFixture::writer(
+            crate::NamespaceStore {
+                run_policy: compact_everything_policy(),
+                segment_cache: std::sync::Arc::new(crate::segment::MetadataSegmentCache::unshared(
+                    64 << 20,
+                )),
+                ..fixture.namespace().clone()
+            },
+            fixture.writer_id().clone(),
+        );
         fixture
     }
     .engine();
@@ -2289,23 +2434,48 @@ async fn direct_output_is_published_by_number_and_failed_output_ages_out() {
 
     let directory = tempdir().expect("tempdir");
     let namespace = NamespaceId::parse("direct-output").expect("namespace");
-    let store = LocalFsStore::new(directory.path()).expect("store");
-    seed_bindings_workload(&store, &namespace).await;
-    let before = current_manifest_number(&store, &namespace).await;
-    let store = RecordingStore::new(store, KeyPredicate::any());
-    let outcome = {
-        let mut fixture = crate::test_support::NamespaceFixture::new(
-            &store,
+    // The test uses one store, so one writer session publishes everything
+    // after the seeding. The store records requests and fails a manifest put
+    // when the test arms it.
+    let failing = FailStore::new(
+        RecordingStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::any(),
+        ),
+        KeyPredicate::prefix(loonfs_objectstore::keys::metadata_manifest_prefix(
             &namespace,
-            &crate::test_support::writer_at("test-writer", 0),
-        );
-        fixture.namespace.run_policy = small_segment_policy();
-        fixture
-    }
-    .engine()
-    .compact_from_current()
-    .await
-    .expect("publish");
+        )),
+        OperationSelector::Put,
+        InjectedError::PermissionDenied("publication stopped".to_owned()),
+    );
+    seed_bindings_workload(&failing, &namespace).await;
+    let fixture = crate::test_support::NamespaceFixture::new(
+        &failing,
+        &namespace,
+        &crate::test_support::writer_at("test-writer", 0),
+    );
+    // The session claims the namespace before the test counts, so the
+    // compaction unit is the session's next publication.
+    fixture
+        .session()
+        .await
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    let compaction = crate::NamespaceWriterEngine::writer(
+        crate::NamespaceStore {
+            run_policy: small_segment_policy(),
+            ..fixture.namespace().clone()
+        },
+        fixture.writer_id().clone(),
+    );
+    let store = failing.inner();
+    let before = current_manifest_number(&failing, &namespace).await;
+    store.reset();
+    let outcome = compaction
+        .compact_in_session(&mut *fixture.session().await)
+        .await
+        .expect("publish");
     assert_matches!(
         outcome,
         CompactionUnitOutcome::Published { manifest, .. }
@@ -2335,38 +2505,21 @@ async fn direct_output_is_published_by_number_and_failed_output_ages_out() {
 
     // The first job left the group with one base run, which the planner does
     // not select; one more binding gives it a delta run to select.
-    crate::test_support::NamespaceFixture::new(&store, &namespace, &test_context())
+    fixture
         .write_file_bytes("/late/f.txt", b"late\n", None)
         .await
         .expect("write a later file");
-    create_snapshot(&store, &namespace, &test_context())
+    create_snapshot(&fixture)
         .await
         .expect("fold the later write");
-    let current_keys = referenced_segment_keys(&store, &namespace).await;
-    let before = current_manifest_number(&store, &namespace).await;
-    let existing_orphans = orphan_segment_keys(&store, &namespace).await;
-    let failing = FailStore::new(
-        store,
-        KeyPredicate::prefix(loonfs_objectstore::keys::metadata_manifest_prefix(
-            &namespace,
-        )),
-        OperationSelector::Put,
-        InjectedError::PermissionDenied("publication stopped".to_owned()),
-    );
+    let current_keys = referenced_segment_keys(&failing, &namespace).await;
+    let before = current_manifest_number(&failing, &namespace).await;
+    let existing_orphans = orphan_segment_keys(&failing, &namespace).await;
     failing.fail_next(1);
-    {
-        let mut fixture = crate::test_support::NamespaceFixture::new(
-            &failing,
-            &namespace,
-            &crate::test_support::writer_at("test-writer", 0),
-        );
-        fixture.namespace.run_policy = small_segment_policy();
-        fixture
-    }
-    .engine()
-    .compact_from_current()
-    .await
-    .expect_err("a stopped publication should fail the compaction unit");
+    compaction
+        .compact_in_session(&mut *fixture.session().await)
+        .await
+        .expect_err("a stopped publication should fail the compaction unit");
     assert_eq!(current_manifest_number(&failing, &namespace).await, before);
     let orphans = orphan_segment_keys(&failing, &namespace)
         .await
@@ -2559,10 +2712,6 @@ async fn an_empty_output_whose_put_loses_its_acknowledgment_is_published() {
     let namespace = NamespaceId::parse("demo").expect("namespace");
     let store = LocalFsStore::new(directory.path()).expect("store");
     seed_bindings_workload(&store, &namespace).await;
-    let next = current_manifest_number(&store, &namespace)
-        .await
-        .successor()
-        .expect("next number");
     let spec = compaction_spec_for_group(&store, &namespace, MetadataFamilyGroup::Bindings).await;
     let input = input_keys_now(&store, &namespace, &spec).await;
     let mut result = run_compaction(
@@ -2583,8 +2732,21 @@ async fn an_empty_output_whose_put_loses_its_acknowledgment_is_published() {
         InjectedError::Transport("lost acknowledgment".to_owned()),
     )
     .apply_then_fail();
+    // The maintenance session claims the namespace before the fault is
+    // armed, so the fault is the unit's own manifest put.
+    let fixture = maintenance(&store, &namespace);
+    fixture
+        .session()
+        .await
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    let next = current_manifest_number(&store, &namespace)
+        .await
+        .successor()
+        .expect("next number");
     store.fail_next(1);
-    let outcome = finalize_streaming_compaction(&store, &namespace, &spec, &input, &result).await;
+    let outcome = finalize_streaming_compaction(&fixture, &spec, &input, &result).await;
     assert_matches!(
         outcome,
         CompactionUnitOutcome::Published { manifest, output_segments: 0, .. }

@@ -26,6 +26,20 @@ pub(crate) fn namespace_engine<'a, S: ObjectStore + ?Sized>(
     )
 }
 
+/// Returns a fixture over `namespace_id` whose writer is `context.writer_id`
+/// and whose components read the system clock, as [`namespace_engine`]
+/// returns an engine.
+pub(crate) fn namespace_fixture<'a, S: ObjectStore + ?Sized>(
+    store: &'a S,
+    namespace_id: &NamespaceId,
+    context: &WriterAt,
+) -> NamespaceFixture<&'a S> {
+    NamespaceFixture::writer(
+        namespace_store(store, namespace_id),
+        context.writer_id.clone(),
+    )
+}
+
 pub(crate) async fn read_context<S: ObjectStore + ?Sized>(
     store: &S,
     namespace_id: &NamespaceId,
@@ -142,16 +156,14 @@ pub(crate) async fn list_changes_after<S: ObjectStore + ?Sized>(
         .await
 }
 
-pub(crate) async fn create_snapshot<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
-    context: &WriterAt,
+pub(crate) async fn create_snapshot<S: ObjectStore + Clone>(
+    fixture: &NamespaceFixture<S>,
 ) -> Result<loonfs_types::Snapshot, CoreError> {
-    let manifest =
-        loonfs_core::test_support::folded_manifest(&namespace_store(store, namespace_id)).await?;
-    namespace_engine(store, namespace_id, context)
+    let manifest = fixture.folded_manifest().await?;
+    let engine = fixture.engine();
+    engine
         .create_snapshot(
-            &loonfs_core::test_support::administrator_of(store, namespace_id),
+            &loonfs_core::test_support::administrator(&engine),
             Some("test-snapshot".to_owned()),
             None,
             manifest,

@@ -40,7 +40,7 @@ async fn compact_and_check_pair(
         namespace_id,
         &crate::test_support::writer_at("test-writer", 0),
     );
-    fixture.namespace.run_policy = crate::test_support::one_delta_run_policy();
+    fixture = fixture.with_run_policy(crate::test_support::one_delta_run_policy());
     let mut finished = false;
     for _ in 0..32 {
         let outcome = fixture
@@ -221,7 +221,7 @@ async fn inline_receipt_retention_keeps_the_boundary_and_reuses_only_pruned_ids(
         .expect("fresh current view");
     let snapshot_basis =
         crate::test_support::NamespaceFixture::new(&store, &current.head().namespace_id, &context)
-            .namespace
+            .namespace()
             .load_snapshot_read_basis(current.head(), &snapshot.snapshot_id)
             .await
             .expect("snapshot still keeps original history");

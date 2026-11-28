@@ -439,8 +439,11 @@ async fn a_base_compaction_of_each_group_removes_every_row_an_expired_deletion_h
         visible_metadata_at_retained_sequences(&store, &namespace_id, &docs.every_inode()).await;
 
     compact_groups_without_false_positives(
-        &store,
-        &namespace_id,
+        &crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
         &MetadataFamilyGroup::ALL,
         &docs.hidden,
     )
@@ -495,8 +498,11 @@ async fn a_deletion_in_the_trash_keeps_every_row_while_an_expired_one_loses_its_
     let before = rows_of(&store, &namespace_id, &kept).await;
 
     compact_groups_without_false_positives(
-        &store,
-        &namespace_id,
+        &crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
         &MetadataFamilyGroup::ALL,
         &docs.hidden,
     )
@@ -690,8 +696,11 @@ async fn nested_deletions_expire_in_order_and_lose_their_rows_in_order() {
     );
     let before = owned_rows(&store, &namespace_id, &both).await;
     compact_groups_without_false_positives(
-        &store,
-        &namespace_id,
+        &crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
         &MetadataFamilyGroup::ALL,
         &inner,
     )
@@ -735,8 +744,16 @@ async fn nested_deletions_expire_in_order_and_lose_their_rows_in_order() {
         .fold_as_test_writer()
         .await
         .expect("fold the later write");
-    compact_groups_without_false_positives(&store, &namespace_id, &MetadataFamilyGroup::ALL, &both)
-        .await;
+    compact_groups_without_false_positives(
+        &crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
+        &MetadataFamilyGroup::ALL,
+        &both,
+    )
+    .await;
     for (family, rows) in owned_rows(&store, &namespace_id, &both).await {
         assert_eq!(
             rows,
@@ -787,8 +804,11 @@ async fn compact_the_bindings_of_an_expired_deletion<S: ObjectStore>(
 
     let gone = [ids["/gone"], ids["/gone/file.txt"]];
     compact_groups_without_false_positives(
-        store,
-        namespace_id,
+        &crate::test_support::NamespaceFixture::new(
+            store,
+            namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
         &[MetadataFamilyGroup::Bindings],
         &gone,
     )
@@ -869,9 +889,13 @@ async fn a_file_listing_leaves_out_a_file_whose_expired_ancestry_lost_its_bindin
         "a listing with deleted files includes every stored file: {with_deleted:?}"
     );
 
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("take a snapshot of the compacted manifest");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("take a snapshot of the compacted manifest");
     assert_eq!(
         super::retention::read_snapshot_files(&store, &namespace_id, &snapshot.snapshot_id)
             .await
@@ -892,9 +916,7 @@ async fn a_file_listing_leaves_out_a_file_whose_expired_ancestry_lost_its_bindin
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork")
@@ -987,12 +1009,22 @@ async fn expire_old<S: ObjectStore>(
     bootstrap_namespace(store, namespace_id, context)
         .await
         .expect("bootstrap");
-    write_test_file(store, namespace_id, "/old/a.txt", "c_old_a", context).await;
+    write_test_file(
+        &crate::test_support::NamespaceFixture::new(store, namespace_id, context),
+        "/old/a.txt",
+        "c_old_a",
+    )
+    .await;
     crate::test_support::namespace_store(store, namespace_id)
         .fold_as_test_writer()
         .await
         .expect("fold");
-    write_test_file(store, namespace_id, "/old/b.txt", "c_old_b", context).await;
+    write_test_file(
+        &crate::test_support::NamespaceFixture::new(store, namespace_id, context),
+        "/old/b.txt",
+        "c_old_b",
+    )
+    .await;
     let keep = (0..8)
         .map(|index| format!("/keep-{index}.txt"))
         .collect::<Vec<_>>();
@@ -1084,8 +1116,18 @@ async fn a_compaction_whose_kept_inode_walk_reaches_its_limit_skips_hidden_row_r
     bootstrap_namespace(&store, &namespace_id, &context)
         .await
         .expect("bootstrap");
-    write_test_file(&store, &namespace_id, "/old/a.txt", "c_old_a", &context).await;
-    write_test_file(&store, &namespace_id, "/keep.txt", "c_keep", &context).await;
+    write_test_file(
+        &crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context),
+        "/old/a.txt",
+        "c_old_a",
+    )
+    .await;
+    write_test_file(
+        &crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context),
+        "/keep.txt",
+        "c_keep",
+    )
+    .await;
     create_directory_chain(
         &store,
         &namespace_id,
@@ -1163,11 +1205,16 @@ async fn a_compaction_unit_reads_each_slot_index_segment_at_most_twice() {
         );
         let mut fixture =
             crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
-        fixture.namespace.run_policy = crate::test_support::one_delta_run_policy();
-        fixture.namespace.segment_cache = Arc::clone(&segment_cache);
+        fixture = crate::test_support::NamespaceFixture::writer(
+            crate::NamespaceStore {
+                run_policy: crate::test_support::one_delta_run_policy(),
+                segment_cache: Arc::clone(&segment_cache),
+                ..fixture.namespace().clone()
+            },
+            fixture.writer_id().clone(),
+        );
         store.reset();
         let outcome = fixture
-            .engine()
             .compact_from_current()
             .await
             .expect("run a compaction unit");
@@ -1233,8 +1280,11 @@ async fn a_delta_only_compaction_keeps_an_expired_deletions_rows() {
     );
 
     compact_groups_without_false_positives(
-        &store,
-        &namespace_id,
+        &crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
         &MetadataFamilyGroup::ALL,
         &hidden,
     )
@@ -1462,7 +1512,16 @@ async fn a_false_positive_keeps_a_hidden_row_until_a_compaction_with_another_see
         seed = RunNo(seed.0 + 1);
     }
 
-    compact_with_seed(&store, &namespace_id, &spec, seed).await;
+    compact_with_seed(
+        &crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
+        &spec,
+        seed,
+    )
+    .await;
     let inodes = family_rows(&store, &namespace_id, ApiMetadataRowFamily::Inodes).await;
     assert!(
         inodes.contains(&hidden_row),
@@ -1505,7 +1564,16 @@ async fn a_false_positive_keeps_a_hidden_row_until_a_compaction_with_another_see
         },
         payload.retention_floor_seq,
     );
-    compact_with_seed(&store, &namespace_id, &later, later_seed).await;
+    compact_with_seed(
+        &crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
+        &later,
+        later_seed,
+    )
+    .await;
     assert!(
         !family_rows(&store, &namespace_id, ApiMetadataRowFamily::Inodes)
             .await
@@ -1689,8 +1757,11 @@ async fn a_group_compacted_after_the_trash_still_removes_an_expired_deletions_ro
     );
 
     compact_groups_without_false_positives(
-        &store,
-        &namespace_id,
+        &crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
         &[
             MetadataFamilyGroup::Revisions,
             MetadataFamilyGroup::Inodes,
@@ -1833,9 +1904,14 @@ async fn base_compactions_of_two_groups_around_an_expiry_leave_the_reads_unchang
         )
         .await;
         let fresh_unit = rewrite_with_seed(&store, &namespace_id, &fresh_spec, seed).await;
+        let maintenance = crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        );
         for (spec, unit) in [(&fresh_spec, fresh_unit), (&stale_spec, stale_unit)] {
             assert_matches!(
-                publish_rewritten(&store, &namespace_id, spec, unit).await,
+                publish_rewritten(&maintenance, spec, unit).await,
                 CompactionUnitOutcome::Published { .. },
                 "{stale:?} stale, {fresh:?} fresh"
             );

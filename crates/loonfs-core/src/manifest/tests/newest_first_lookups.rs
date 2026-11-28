@@ -207,9 +207,13 @@ async fn many_run_fixture() -> ManyRunFixture {
             .expect("delete a base file");
     }
     append_whole_state_revisions(&store, &namespace_id, &inodes[1..3], 2).await;
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the middle delta run");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the middle delta run");
     run_heads.push(head_seq(&store, &namespace_id).await);
 
     let newest_paths = docs_paths(&["newest", "reused", "aaa-newest", "zzz-newest"]);
@@ -222,9 +226,13 @@ async fn many_run_fixture() -> ManyRunFixture {
         .await
         .expect("delete the trash directory");
     append_whole_state_revisions(&store, &namespace_id, &inodes[2..3], 3).await;
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the newest delta run");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the newest delta run");
     run_heads.push(head_seq(&store, &namespace_id).await);
 
     let docs = inodes[base_paths.len() - 2];
@@ -664,9 +672,13 @@ async fn hot_key_fixture<S: ObjectStore + ?Sized>(
             .await
             .expect("bind the slot to a new inode");
         append_whole_state_revisions(store, namespace_id, &[hot], run).await;
-        create_snapshot(store, namespace_id, &context)
-            .await
-            .expect("fold a delta run");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            store,
+            namespace_id,
+            &context,
+        ))
+        .await
+        .expect("fold a delta run");
     }
     (docs, hot)
 }

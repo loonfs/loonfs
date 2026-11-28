@@ -175,22 +175,6 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         }
     }
 
-    /// Returns a commit engine whose session already has the epoch
-    /// `acquired`, with `published` as its newest published manifest, for a
-    /// test that acquires the writer epoch through the store before the
-    /// engine's first publish.
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn with_acquired_session(
-        namespace: NamespaceStore<S>,
-        writer_id: WriterId,
-        acquired: AcquiredWriter,
-        published: Held<LoadedManifest>,
-    ) -> Self {
-        let engine = Self::new(namespace, writer_id);
-        engine.position.lock_session().acquire(acquired, published);
-        engine
-    }
-
     /// Returns the session's publication lane, through which the session's
     /// runtime publishes every manifest of the session (see
     /// [`PublicationLane`]).

@@ -952,7 +952,6 @@ async fn advance_floor(store: &RecordingStore<LocalFsStore>, namespace_id: &Name
             crate::test_support::grace_elapsed_after(1_000),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("floor");
@@ -960,7 +959,13 @@ async fn advance_floor(store: &RecordingStore<LocalFsStore>, namespace_id: &Name
 
 /// Compacts every family group that needs it.
 async fn compact_all(store: &RecordingStore<LocalFsStore>, namespace_id: &NamespaceId) {
-    crate::test_support::compact_every_group(store, namespace_id).await;
+    crate::test_support::NamespaceFixture::new(
+        store,
+        namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
+    )
+    .compact_every_group()
+    .await;
 }
 
 /// Collects with every object aged past the grace.

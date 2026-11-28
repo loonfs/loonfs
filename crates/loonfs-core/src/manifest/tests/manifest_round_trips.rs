@@ -161,9 +161,13 @@ async fn manifest_round_trip_uses_manifest_materialization_for_mixed_namespace()
     let before = load_current_projection(&store, &namespace_id)
         .await
         .expect("materialization before");
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let after = load_current_projection(&store, &namespace_id)
         .await
         .expect("materialization after");
@@ -206,9 +210,13 @@ async fn manifest_round_trip_preserves_unbound_values() {
             .count(),
         1
     );
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let after = load_current_projection(&store, &namespace_id)
         .await
         .expect("materialization after");
@@ -260,9 +268,13 @@ async fn manifest_round_trip_supports_empty_namespace() {
             .is_empty());
     }
 
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     // The published manifest already covers the head: taking a snapshot writes a
     // record against it instead of materializing a new manifest.
     assert_eq!(snapshot.manifest_no, ManifestNo(2));
@@ -301,9 +313,13 @@ async fn strict_manifest_consumption_fails_when_manifest_is_corrupted() {
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
 
     let manifest_key = current_manifest_key(&store, &namespace_id).await;
     replace_object(
@@ -349,9 +365,13 @@ async fn create_snapshot_surfaces_conflicting_invalid_manifest() {
         KeyPredicate::exact(manifest_key),
         br#"{"bad":"json"}"#.to_vec(),
     );
-    let error = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect_err("invalid winning manifest");
+    let error = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect_err("invalid winning manifest");
     assert_eq!(error.code(), ErrorCode::NamespaceCorrupt);
 }
 
@@ -369,15 +389,23 @@ async fn snapshots_are_standalone_files_one_per_snapshot() {
         .write_file_bytes("/docs/file.txt", b"body\n", None)
         .await
         .expect("write");
-    let first = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    let first = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     // Taking a snapshot of the same basis again is a second snapshot, not a second name for
     // the first one: its own record file under its own id, with the same
     // basis facts inside.
-    let repeated = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("repeat snapshot");
+    let repeated = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("repeat snapshot");
     assert_ne!(repeated.snapshot_id, first.snapshot_id);
     assert_eq!(repeated.manifest_no, first.manifest_no);
     assert_eq!(repeated.captured_seq, first.captured_seq);
@@ -396,9 +424,13 @@ async fn snapshots_are_standalone_files_one_per_snapshot() {
         .write_file_bytes("/docs/file-2.txt", b"body\n", None)
         .await
         .expect("write 2");
-    let second = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("second snapshot");
+    let second = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("second snapshot");
     assert_ne!(second.snapshot_id, first.snapshot_id);
     assert!(crate::test_support::namespace_store(&store, &namespace_id)
         .load_snapshot_record(&first.snapshot_id)
@@ -420,9 +452,13 @@ async fn manifest_delta_run_materialization_matches_snapshot_projection() {
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    let first = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("first snapshot");
+    let first = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("first snapshot");
     let first_materialized =
         load_manifest_state_for_inspection(&store, &namespace_id, first.manifest_no)
             .await
@@ -432,9 +468,13 @@ async fn manifest_delta_run_materialization_matches_snapshot_projection() {
         .write_file_bytes("/docs/second.txt", b"second\n", None)
         .await
         .expect("write second");
-    let second = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("second snapshot");
+    let second = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("second snapshot");
     let materialization_after = load_current_projection(&store, &namespace_id)
         .await
         .expect("materialization");
@@ -483,9 +523,13 @@ async fn manifest_delta_run_materialization_matches_snapshot_projection() {
             )
             .await
             .expect("write file");
-        latest = create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("create snapshot");
+        latest = create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("create snapshot");
         captured_seqs.push(latest.captured_seq);
     }
     let latest_materialized =
@@ -518,16 +562,24 @@ async fn manifest_delta_run_missing_segment_fails_load() {
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("first snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("first snapshot");
     crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
         .write_file_bytes("/docs/second.txt", b"second\n", None)
         .await
         .expect("write second");
-    let second = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("second snapshot");
+    let second = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("second snapshot");
     let materialized =
         load_manifest_state_for_inspection(&store, &namespace_id, second.manifest_no)
             .await
@@ -753,9 +805,13 @@ async fn create_snapshot_keeps_a_current_basis_without_building_a_new_manifest()
     };
     let manifest_checksum = published.manifest().envelope.payload_checksum().to_owned();
 
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
 
     // With standalone records, taking a snapshot of a basis that already covers the head
     // writes a snapshot file against it instead of building a new
