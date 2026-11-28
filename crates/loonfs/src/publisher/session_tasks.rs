@@ -2,7 +2,7 @@
 //! WAL-tail fold, and the metadata compaction that a fold starts, and the
 //! waits for them.
 
-use super::{FoldWhen, NamespaceFold, NamespacePublisher, NamespacePublisherState};
+use super::{FoldWhen, NamespaceFold, NamespacePublisher, NamespacePublisherState, WhenStopped};
 use crate::trace::phase_event;
 use crate::{Error, FoldWalOutcome, Result};
 use futures::FutureExt;
@@ -171,10 +171,7 @@ impl NamespacePublisher {
         };
         // The session's own fold isn't stopped by its close: the commits
         // that the close drains can wait at the write stop for it.
-        match self
-            .fold(when, &loonfs_core::MaintenanceCancellation::default())
-            .await
-        {
+        match self.fold(when, WhenStopped::Continue).await {
             Ok(NamespaceFold::Folded(folded)) => {
                 let published = folded.response.outcome == FoldWalOutcome::Published;
                 if published {

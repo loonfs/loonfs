@@ -13,7 +13,7 @@ use loonfs_core::control::{
 use loonfs_core::limits::{fold_at_inline_bytes, FOLD_AT_WAL_BYTES, MAX_CONTENTION_ATTEMPTS};
 use loonfs_core::publish::{LaneGuard, LaneTurn, WalTailReport, WriterPosition};
 use loonfs_core::time::OperationClock;
-use loonfs_core::{BudgetPermit, FoldWriteOutcome, FoldedWalTail, MaintenanceCancellation, Phase};
+use loonfs_core::{BudgetPermit, FoldWriteOutcome, FoldedWalTail, Phase};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Mutex as AsyncMutex;
@@ -90,6 +90,19 @@ pub(crate) enum FoldWhen {
     /// bytes, or a tail whose oldest commit has reached the runtime's fold
     /// age.
     Due { max_wal_tail_objects: u64 },
+}
+
+/// Whether the session's stop ends the waits of a
+/// [`NamespacePublisher::fold`] for the fold lock and a fold permit.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WhenStopped {
+    /// The stop ends the waits with the session's refusal (see
+    /// [`NamespacePublisher::unless_stopped`]), as it does for a host's fold.
+    Refuse,
+    /// The waits continue after the stop. The session's own fold uses this,
+    /// because commits that a close drains can be waiting at the write stop
+    /// for that fold.
+    Continue,
 }
 
 /// The size of a WAL tail and the time of its oldest commit, which decide
@@ -232,14 +245,16 @@ impl NamespacePublisher {
     /// tail takes a read permit, which it releases before the fold waits for
     /// its fold permit.
     ///
-    /// The fold waits for a fold permit, and in the lane it records the
-    /// manifest that covers the tail, whether it published that manifest or
-    /// found it current, as the session's newest published manifest. A fold
-    /// that publishes then wakes the commits that wait at the write stop.
+    /// The fold waits for a fold permit, and a fold that publishes records
+    /// its manifest in the lane as the session's newest published manifest
+    /// and then wakes the commits that wait at the write stop. A fold that
+    /// finds the tail folded records nothing. Under [`WhenStopped::Refuse`],
+    /// the session's stop ends the waits for the fold lock and the fold
+    /// permit.
     pub(super) async fn fold(
         &self,
         when: FoldWhen,
-        stop: &MaintenanceCancellation,
+        when_stopped: WhenStopped,
     ) -> Result<NamespaceFold> {
         drop(self.live_session()?);
         let turns = &self.turns;
@@ -250,8 +265,8 @@ impl NamespacePublisher {
             }
         }
         let _turn = self
-            .unless_stopped(
-                stop,
+            .wait_unless_refused(
+                when_stopped,
                 turns.fold.lock().instrument(phase_span!(
                     self.context.runtime_core,
                     Phase::WaitForFoldLock,
@@ -282,48 +297,51 @@ impl NamespacePublisher {
                 return Ok(NamespaceFold::Folded(Box::new(current)));
             }
         }
-        let _permit = self.fold_permit(stop).await?;
+        let _permit = self
+            .wait_unless_refused(when_stopped, self.fold_permit())
+            .await?;
         self.fold_under_turn()
             .await
             .map(|folded| NamespaceFold::Folded(Box::new(folded)))
     }
 
-    /// Waits for `wait`, a lock or a permit that a fold waits for, or returns
-    /// the session's refusal of new work (see [`Self::stopped_refusal`]) once
-    /// `stop` is set, so that a host's fold that hasn't started doesn't keep
-    /// the session's close or the runtime's drain waiting. `stop` is the
-    /// session's stop, or a token that is never set for the session's own
-    /// fold.
-    pub(super) async fn unless_stopped<T>(
-        &self,
-        stop: &MaintenanceCancellation,
-        wait: impl Future<Output = T>,
-    ) -> Result<T> {
+    /// Waits for `wait`, a lock or a permit that a host's maintenance waits
+    /// for, or returns the session's refusal of new work (see
+    /// [`Self::stopped_refusal`]) once the session's stop is set, so that a
+    /// host's work that hasn't started doesn't keep the session's close or
+    /// the runtime's drain waiting.
+    pub(super) async fn unless_stopped<T>(&self, wait: impl Future<Output = T>) -> Result<T> {
         tokio::select! {
             biased;
-            () = stop.cancelled() => Err(self.stopped_refusal()),
+            () = self.stop.cancelled() => Err(self.stopped_refusal()),
             value = wait => Ok(value),
         }
     }
 
-    /// Waits for a fold permit, or returns the session's refusal once `stop`
-    /// is set (see [`Self::unless_stopped`]). Every fold takes one before it
-    /// folds, and so does an operation that keeps one across two folds (see
-    /// [`Self::fold_turn`]).
-    pub(super) async fn fold_permit(
+    /// Waits for `wait` as [`Self::unless_stopped`] does under
+    /// [`WhenStopped::Refuse`], and waits for `wait` to finish under
+    /// [`WhenStopped::Continue`].
+    async fn wait_unless_refused<T>(
         &self,
-        stop: &MaintenanceCancellation,
-    ) -> Result<BudgetPermit<'_>> {
+        when_stopped: WhenStopped,
+        wait: impl Future<Output = T>,
+    ) -> Result<T> {
+        match when_stopped {
+            WhenStopped::Refuse => self.unless_stopped(wait).await,
+            WhenStopped::Continue => Ok(wait.await),
+        }
+    }
+
+    /// Returns the wait for a fold permit, traced as `WaitForFoldPermit`.
+    /// Every fold takes one before it folds, and so does an operation that
+    /// keeps one across two folds (see [`Self::fold_turn`]).
+    pub(super) fn fold_permit(&self) -> impl Future<Output = BudgetPermit<'_>> + '_ {
         let core = &self.context.runtime_core;
-        self.unless_stopped(
-            stop,
-            core.fold_permit().instrument(phase_span!(
-                core,
-                Phase::WaitForFoldPermit,
-                self.namespace_id
-            )),
-        )
-        .await
+        core.fold_permit().instrument(phase_span!(
+            core,
+            Phase::WaitForFoldPermit,
+            self.namespace_id
+        ))
     }
 
     /// Folds the tail from the session's position, with the fold lock and
@@ -424,7 +442,6 @@ impl NamespacePublisher {
     pub(super) async fn snapshot_after_fold<T, SnapshotFuture>(
         &self,
         mut create: impl FnMut(Held<LoadedManifest>) -> SnapshotFuture,
-        stop: &MaintenanceCancellation,
     ) -> Result<T>
     where
         SnapshotFuture: Future<Output = loonfs_core::Result<T>>,
@@ -432,8 +449,8 @@ impl NamespacePublisher {
         let mut attempts = 1;
         loop {
             let arrival = self.turns.started();
-            let basis = self.snapshot_basis(arrival, stop).await?;
-            let lane = self.unless_stopped(stop, self.lock_lane()).await?;
+            let basis = self.snapshot_basis(arrival).await?;
+            let lane = self.unless_stopped(self.lock_lane()).await?;
             let basis = lane.basis_over(basis);
             let replaced = basis.manifest_no();
             let created = create(basis).await.map_err(Error::from);
@@ -454,15 +471,12 @@ impl NamespacePublisher {
     /// Returns the manifest that covers the tail for a snapshot attempt that
     /// arrived at `arrival` (see [`Self::snapshot_after_fold`]), under the
     /// namespace's fold lock, which the call releases before the snapshot
-    /// takes the publication lane. `stop` ends the waits for the fold lock
-    /// and for a fold permit, as it does for [`Self::fold`].
-    async fn snapshot_basis(
-        &self,
-        arrival: u64,
-        stop: &MaintenanceCancellation,
-    ) -> Result<Held<LoadedManifest>> {
+    /// takes the publication lane. The session's stop ends the waits for the
+    /// fold lock and for a fold permit, as it does for a host's
+    /// [`Self::fold`].
+    async fn snapshot_basis(&self, arrival: u64) -> Result<Held<LoadedManifest>> {
         let turns = &self.turns;
-        let _turn = self.unless_stopped(stop, turns.fold.lock()).await?;
+        let _turn = self.unless_stopped(turns.fold.lock()).await?;
         if let Some(folded) = turns.folded_after(arrival) {
             return Ok(folded.current);
         }
@@ -473,7 +487,7 @@ impl NamespacePublisher {
                 return Ok(anchor.held().clone());
             }
         }
-        let _permit = self.fold_permit(stop).await?;
+        let _permit = self.unless_stopped(self.fold_permit()).await?;
         Ok(self.fold_under_turn().await?.current)
     }
 

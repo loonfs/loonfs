@@ -37,9 +37,8 @@ impl NamespacePublisher {
         let Some(_writer) = self.context.writer.upgrade() else {
             return Err(CoreError::ShuttingDown.into());
         };
-        let stop = &self.stop;
         self.run_confirmed(move || async move {
-            self.fold_turn(stop)
+            self.fold_turn()
                 .await?
                 .fold_then_pause(async move |lane, engine| {
                     engine.delete_namespace(lane, administrator, options).await
