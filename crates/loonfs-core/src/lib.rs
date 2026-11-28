@@ -201,12 +201,12 @@ pub mod publish {
     pub use crate::commit::engine::{
         Claim, CommitCandidate, ContentPreparationError, NamespaceCommitEngine,
         NamespaceCommitEnginePublishOutcome, TailSource, UnitStart, WalTailReport,
-        WriterSessionStatus, WriterSessionStatusGuard, WriterSessionStatusView,
+        WriterSessionStatus,
     };
     pub use crate::commit::publication_lane::{LaneGuard, LaneTurn, PublicationLane};
     pub use crate::commit::publish_view::{PositionCheck, WriterPosition};
-    pub use crate::commit::published_manifest::{
-        FollowOutcome, PublishedLock, PublishedManifest, ReplacedPositions,
+    pub use crate::commit::session_status::{
+        FollowOutcome, LockedWriterSessionStatus, ReplacedPositions, SharedWriterSessionStatus,
     };
     pub use crate::commit::unit_report::{UnitBasis, UnitReport};
     pub use crate::commit::CommitFingerprint;

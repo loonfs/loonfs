@@ -694,7 +694,7 @@ async fn a_stale_deletion_on_a_session_without_an_epoch_folds_once() {
     let writer = test_writer_with_cache(store, MetadataCache::default(), recorder.clone()).await;
     let namespace = writer.open_namespace(&namespace_id).expect("open");
     assert!(matches!(
-        *namespace.session().publisher.session.lock(),
+        *namespace.session().publisher.lane.session_status().lock(),
         WriterSessionStatus::Unacquired
     ));
 

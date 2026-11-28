@@ -738,7 +738,7 @@ pub fn lane_at_manifest(basis: Held<LoadedManifest>) -> crate::publish::Publicat
         writer_epoch: payload.writer_epoch,
     };
     let lane = crate::publish::PublicationLane::new();
-    lane.published_manifest().lock().acquire(writer, basis);
+    lane.session_status().lock().acquire(writer, basis);
     lane
 }
 
@@ -1089,7 +1089,7 @@ pub async fn change_retention_window<S: ObjectStore + Clone>(
         "a new window publishes a manifest"
     );
     session
-        .published_manifest()
+        .session_status()
         .recorded()
         .expect("the session records the manifest it published")
 }

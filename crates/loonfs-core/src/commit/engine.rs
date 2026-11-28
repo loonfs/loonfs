@@ -5,10 +5,10 @@
 use super::batch::{PublishBatchReport, PublishViewEffect};
 use super::publication_lane::{LaneGuard, LaneTurn, PublicationLane};
 use super::publish_view::{ViewStart, WriterPosition};
-use super::published_manifest::{
-    KeptPosition, PublishedLock, PublishedManifest, ReplacedPositions,
-};
 use super::session_epoch::SessionEpoch;
+use super::session_status::{
+    KeptPosition, LockedWriterSessionStatus, ReplacedPositions, SharedWriterSessionStatus,
+};
 use super::unit_report::{UnitBasis, UnitReport};
 use crate::engine::{Administrator, NamespaceEngine, Writable};
 use crate::error::{CoreError, Result, WriterFence};
@@ -23,7 +23,7 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::NamespaceStatus;
 use loonfs_types::options::DeleteNamespaceOptions;
 use loonfs_types::{Commit, CommitSeq, DeleteNamespaceResponse, NamespaceId, WriterId};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 
 mod candidate;
 
@@ -86,8 +86,7 @@ pub enum TailSource {
 /// Object storage can't reconstruct whether the current session was fenced,
 /// so a runtime keeps the session's engine for as long as the session
 /// stays open. Each engine creates its own status, which the session's
-/// [`PublishedManifest`] keeps, and a runtime reads the status through a
-/// [`WriterSessionStatusView`].
+/// [`SharedWriterSessionStatus`] keeps.
 #[derive(Debug, Default)]
 pub enum WriterSessionStatus {
     /// No epoch: the session's next publish acquires one with a claim and a
@@ -103,7 +102,7 @@ pub enum WriterSessionStatus {
         writer: AcquiredWriter,
         /// The newest manifest that the session published under the epoch,
         /// the claim's or a later one, which every copy of the session's
-        /// position follows (see [`PublishedManifest::follow`]).
+        /// position follows (see [`SharedWriterSessionStatus::follow`]).
         published: Held<LoadedManifest>,
     },
     /// Permanent fencing record for this session. Later publishes return
@@ -126,42 +125,6 @@ impl WriterSessionStatus {
             Self::Acquired { writer, published } => Some((writer, published)),
             _ => None,
         }
-    }
-}
-
-/// A read-only view of one engine's [`WriterSessionStatus`], from
-/// [`NamespaceCommitEngine::session_status`].
-///
-/// A runtime reads the status through this view while the engine is busy
-/// with a unit, such as to refuse new work for a fenced session. The view
-/// can't change the status or attach it to another engine, so the status
-/// changes only through its engine.
-#[derive(Debug, Clone)]
-pub struct WriterSessionStatusView(Arc<Mutex<WriterSessionStatus>>);
-
-impl WriterSessionStatusView {
-    /// Locks the status for reading. The engine can't change the status
-    /// until the caller drops the guard.
-    pub fn lock(&self) -> WriterSessionStatusGuard<'_> {
-        // A poisoned lock still returns the status (see `PublishedManifest`).
-        WriterSessionStatusGuard(
-            self.0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-}
-
-/// A locked [`WriterSessionStatusView`], which derefs to the status for
-/// reading.
-#[derive(Debug)]
-pub struct WriterSessionStatusGuard<'a>(MutexGuard<'a, WriterSessionStatus>);
-
-impl std::ops::Deref for WriterSessionStatusGuard<'_> {
-    type Target = WriterSessionStatus;
-
-    fn deref(&self) -> &WriterSessionStatus {
-        &self.0
     }
 }
 
@@ -188,13 +151,11 @@ pub struct NamespaceCommitEngine<S> {
 struct PositionState {
     /// The position as the last unit, drop or move left it, which the
     /// engine reads only brought up to the newest manifest that the
-    /// session's runtime published.
+    /// session's runtime published. The kept position reaches the session's
+    /// status (see [`WriterSessionStatus`]) through the session's publication
+    /// lane. The engine creates the status, and no other engine can reach
+    /// it.
     current: KeptPosition,
-    /// This session's epoch and fencing for the namespace, with the newest
-    /// manifest that it published (see [`WriterSessionStatus`]), which the
-    /// session's publication lane shares. The engine creates the status,
-    /// and no other engine can reach it.
-    session: PublishedManifest,
 }
 
 impl<S: ObjectStore> NamespaceCommitEngine<S> {
@@ -209,7 +170,6 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
             writer_id,
             position: PositionState {
                 current: KeptPosition::new(lane.clone()),
-                session: lane.published_manifest().clone(),
             },
             lane,
         }
@@ -231,11 +191,6 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         engine
     }
 
-    /// Returns a read-only view of this engine's writer session status.
-    pub fn session_status(&self) -> WriterSessionStatusView {
-        WriterSessionStatusView(Arc::clone(&self.position.session.0))
-    }
-
     /// Returns the session's publication lane, through which the session's
     /// runtime publishes every manifest of the session (see
     /// [`PublicationLane`]).
@@ -243,24 +198,26 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         self.lane.clone()
     }
 
-    /// Returns the session's status with the newest manifest that the
-    /// session published, which each item of the session's publication lane
-    /// records without locking the engine. The engine brings its position up
-    /// to it each time it reads the position (see
-    /// [`PublishedManifest::follow`]).
-    pub fn published_manifest(&self) -> PublishedManifest {
-        self.lane.published_manifest().clone()
+    /// Returns the session's status, for a test that reads the status or
+    /// records a manifest in it (see [`SharedWriterSessionStatus`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn session_status(&self) -> SharedWriterSessionStatus {
+        self.lane.session_status().clone()
     }
 
-    /// Brings the position up to the manifest that `published`, this
-    /// engine's locked [`Self::published_manifest`], records, and stores it,
-    /// so it doesn't keep the part of the tail that a publication folded. A
+    /// Brings the position up to the manifest that `status` (the locked
+    /// status of this engine's session, see
+    /// [`PublicationLane::session_status`]) records, and stores it, so it
+    /// doesn't keep the part of the tail that a publication folded. A
     /// session without its writer epoch keeps no position. The session's
     /// runtime calls this after each publication, and when it releases the
     /// engine. Returns the position that the call replaced, which the caller
-    /// drops once it has unlocked `published`.
-    pub fn follow_published(&mut self, published: &PublishedLock<'_>) -> ReplacedPositions {
-        self.position.current.follow_stored(published)
+    /// drops once it has unlocked `status`.
+    pub fn follow_published(
+        &mut self,
+        status: &LockedWriterSessionStatus<'_>,
+    ) -> ReplacedPositions {
+        self.position.current.follow_stored(status)
     }
 
     /// Drops the position and its tail, so the next unit reads the tail from
@@ -801,8 +758,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// does, so the engine keeps no part of the tail that the publication
     /// folded.
     fn follow_alone(&mut self) {
-        let published = self.published_manifest();
-        let recorded = published.lock();
+        let status = self.lane.session_status().clone();
+        let recorded = status.lock();
         let replaced = self.follow_published(&recorded);
         drop(recorded);
         drop(replaced);
@@ -892,18 +849,18 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
 }
 
 impl PositionState {
-    fn lock_session(&self) -> PublishedLock<'_> {
-        self.session.lock()
+    fn lock_session(&self) -> LockedWriterSessionStatus<'_> {
+        self.current.session_status().lock()
     }
 
     fn invalidate_projection(&mut self) {
-        self.current.clear();
+        self.current.drop_position();
     }
 
     /// Records what `error` says about the session (see
-    /// [`PublishedManifest::record_session_error`]).
+    /// [`SharedWriterSessionStatus::record_session_error`]).
     fn record_session_error(&self, error: &CoreError) {
-        self.session.record_session_error(error);
+        self.current.session_status().record_session_error(error);
     }
 
     /// Loads the view that one publication unit plans against, from
@@ -959,7 +916,7 @@ impl PositionState {
         } = loaded;
         let wal_tail_discovered = publish_view.tail_discovered;
         let writer_epoch = publish_view.acquired_writer.writer_epoch;
-        let epoch = SessionEpoch::new(&self.session, namespace);
+        let epoch = SessionEpoch::new(self.current.session_status(), namespace);
         let published = super::batch::publish_namespace_commits_batch_against_publish_view(
             candidates,
             &publish_view,

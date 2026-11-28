@@ -52,8 +52,8 @@ pub(crate) use compaction::MAX_COMPACTION_UNITS_PER_CALL;
 use folds::NamespaceTurns;
 pub(crate) use folds::{fold_due, FoldDue, FoldWhen, NamespaceFold, WalTailState, WhenStopped};
 use loonfs_core::publish::{
-    LaneGuard, NamespaceCommitEngine, PublicationLane, UnitStart, WriterSessionStatus,
-    WriterSessionStatusGuard, WriterSessionStatusView,
+    LaneGuard, LockedWriterSessionStatus, NamespaceCommitEngine, PublicationLane, UnitStart,
+    WriterSessionStatus,
 };
 use loonfs_core::time::Observation;
 use loonfs_core::MaintenanceCancellation;
@@ -117,18 +117,16 @@ struct NamespacePublisher {
     engine: Arc<AsyncMutex<NamespaceCommitEngine<SharedObjectStore>>>,
     /// The session's publication lane, through which every manifest
     /// publication of the session goes, from the engine (see
-    /// [`PublicationLane`]). A unit of the commit queue never waits for it,
-    /// so a commit never waits for a manifest put. Lock it through
-    /// [`Self::lock_lane`].
+    /// [`PublicationLane`]). The lane also keeps the session's status, which
+    /// admission reads while another task has the engine locked. A unit of
+    /// the commit queue never waits for the lane, so a commit never waits
+    /// for a manifest put. Lock it through [`Self::lock_lane`].
     lane: PublicationLane,
     /// The engine's position as of the last release of the engine, brought
     /// up to the newest manifest that this runtime published for the
     /// namespace, which reads in this runtime start from. A publication
     /// records its manifest here without locking the engine.
     read_position: Arc<ReadPositionSlot>,
-    /// A read-only view of the engine's writer session status, which
-    /// admission reads while another task has the engine locked.
-    session: WriterSessionStatusView,
     /// Weak: the session table owns its publishers, and a strong reference
     /// back would cycle the whole structure into a leak. A publisher whose
     /// registry is gone keeps serving, with an unowned worker.
@@ -291,12 +289,11 @@ impl NamespacePublisher {
             shared.context.runtime_core.namespace_store(&namespace_id),
             shared.context.writer_id.clone(),
         );
+        let lane = engine.publication_lane();
         let read_position = Arc::new(ReadPositionSlot::new(
             shared.context.runtime_core.head_and_wal_tail_cache(),
-            engine.published_manifest(),
+            lane.session_status().clone(),
         ));
-        let session = engine.session_status();
-        let lane = engine.publication_lane();
         Self {
             context: Arc::clone(&shared.context),
             namespace_id,
@@ -316,7 +313,6 @@ impl NamespacePublisher {
             engine: Arc::new(AsyncMutex::new(engine)),
             lane,
             read_position,
-            session,
             shared: Arc::downgrade(shared),
             stop: MaintenanceCancellation::default(),
             session_end_recorded: Arc::new(AtomicBool::new(false)),
@@ -367,7 +363,7 @@ impl NamespacePublisher {
         if !matches!(self.lock_state().admission, PublisherAdmissionStatus::Open) {
             return NamespaceSessionStatus::Closed;
         }
-        match *self.session.lock() {
+        match *self.lane.session_status().lock() {
             WriterSessionStatus::Fenced(_) => NamespaceSessionStatus::Fenced,
             WriterSessionStatus::NamespaceGone => NamespaceSessionStatus::Closed,
             WriterSessionStatus::Unacquired | WriterSessionStatus::Acquired { .. } => {
@@ -416,7 +412,7 @@ impl NamespacePublisher {
     pub(super) fn admitted_session(
         &self,
         state: &NamespacePublisherState,
-    ) -> std::result::Result<WriterSessionStatusGuard<'_>, CoreError> {
+    ) -> std::result::Result<LockedWriterSessionStatus<'_>, CoreError> {
         // A deleted namespace refuses before a closed admission does, so a
         // caller learns that the namespace is gone.
         match (&state.admission, self.live_session()) {
@@ -436,8 +432,8 @@ impl NamespacePublisher {
     /// is gone.
     pub(super) fn live_session(
         &self,
-    ) -> std::result::Result<WriterSessionStatusGuard<'_>, CoreError> {
-        let session = self.session.lock();
+    ) -> std::result::Result<LockedWriterSessionStatus<'_>, CoreError> {
+        let session = self.lane.session_status().lock();
         match &*session {
             WriterSessionStatus::Fenced(fence) => Err(CoreError::WriterFenced(fence.clone())),
             WriterSessionStatus::NamespaceGone => Err(self.namespace_deleted()),
@@ -446,7 +442,10 @@ impl NamespacePublisher {
     }
 
     pub(super) fn session_is_fenced(&self) -> bool {
-        matches!(*self.session.lock(), WriterSessionStatus::Fenced(_))
+        matches!(
+            *self.lane.session_status().lock(),
+            WriterSessionStatus::Fenced(_)
+        )
     }
 
     /// Locks the engine for one unit of the commit queue, a commit batch, or
@@ -515,7 +514,7 @@ impl NamespacePublisher {
     fn release_lane(&self) {
         self.record_session_end();
         self.follow_published();
-        let published = match &*self.session.lock() {
+        let published = match &*self.lane.session_status().lock() {
             WriterSessionStatus::Acquired { published, .. } => published.clone(),
             _ => return,
         };
@@ -560,9 +559,10 @@ impl NamespacePublisher {
                 }
             }
         }
-        // The engine is unlocked with the published manifest locked, after
-        // both positions follow it (see `Self::follow_published`).
-        let recorded = self.read_position.published().lock();
+        // The engine is unlocked with the session's status locked, after
+        // both positions follow the session's newest published manifest (see
+        // `Self::follow_published`).
+        let recorded = self.lane.session_status().lock();
         let replaced = engine.follow_published(&recorded);
         let followed = self.read_position.follow_stored(&recorded);
         drop(engine);
@@ -613,20 +613,20 @@ impl NamespacePublisher {
     ///
     /// Either way neither position keeps the tail that the manifest folded,
     /// whatever the order of events. The record came before this call, and
-    /// the attempt to lock the engine runs with the published manifest
+    /// the attempt to lock the engine runs with the session's status
     /// locked, and so does the release's move of both positions and its
     /// unlock of the engine. So either the record comes before the release's
     /// move, which then follows the manifest, or the release comes before
     /// this attempt, which then finds the engine free, or locked by a later
     /// task, whose release comes after the record.
     ///
-    /// Under the published manifest's lock run only the two follows with
-    /// their stores, and the unlock of the engine. Dropping the positions
+    /// Only the two follows with their stores, and the unlock of the engine,
+    /// run while the session's status is locked. Dropping the positions
     /// that the follows replaced, which can free a large WAL tail, and
     /// handing a removed read position's tail to the read cache run after the
     /// unlock.
     pub(super) fn follow_published(&self) {
-        let recorded = self.read_position.published().lock();
+        let recorded = self.lane.session_status().lock();
         let Ok(mut engine) = self.engine.try_lock() else {
             return;
         };

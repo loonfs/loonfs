@@ -449,7 +449,10 @@ mod tests {
                 batch: &batch,
                 attempt,
             },
-            &SessionEpoch::new(&crate::publish::PublishedManifest::default(), &namespace),
+            &SessionEpoch::new(
+                &crate::publish::SharedWriterSessionStatus::default(),
+                &namespace,
+            ),
         )
         .await;
 
@@ -515,7 +518,10 @@ mod tests {
                 batch: &batch,
                 attempt: batch.observe(),
             },
-            &SessionEpoch::new(&crate::publish::PublishedManifest::default(), &namespace),
+            &SessionEpoch::new(
+                &crate::publish::SharedWriterSessionStatus::default(),
+                &namespace,
+            ),
         )
         .await;
 

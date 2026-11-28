@@ -29,7 +29,7 @@ async fn a_commit_planned_before_a_fold_is_in_the_tail_above_the_folds_manifest(
     );
     publish_one(&mut engine, &writer, "alpha").await;
     let planned = engine.writer_position().expect("the position after alpha");
-    let published = engine.published_manifest();
+    let status = engine.session_status();
 
     store.block_next();
     let clock = writer.clock();
@@ -40,7 +40,7 @@ async fn a_commit_planned_before_a_fold_is_in_the_tail_above_the_folds_manifest(
             .fold_wal_tail_in_new_lane(&planned, &writer.clock())
             .await
             .expect("fold");
-        published.record(&folded.current);
+        status.record(&folded.current);
         store.release();
         folded
     };
@@ -103,7 +103,7 @@ async fn two_publications_during_a_put_move_the_position_onto_the_second() {
     );
     publish_one(&mut engine, &writer, "alpha").await;
     let planned = engine.writer_position().expect("the position after alpha");
-    let published = engine.published_manifest();
+    let status = engine.session_status();
 
     store.block_next();
     let clock = writer.clock();
@@ -114,12 +114,12 @@ async fn two_publications_during_a_put_move_the_position_onto_the_second() {
             .fold_wal_tail_in_new_lane(&planned, &writer.clock())
             .await
             .expect("fold");
-        published.record(&folded.current);
+        status.record(&folded.current);
         let changed = crate::test_support::change_retention_window(
             &crate::test_support::NamespaceFixture::new(&store, &namespace_id, &writer).engine(),
         )
         .await;
-        published.record(&changed);
+        status.record(&changed);
         store.release();
         (folded.current, changed)
     };
@@ -230,7 +230,7 @@ async fn publish_while_a_fold_publishes(
     writer: &WriterAt,
 ) -> Held<LoadedManifest> {
     let namespace_id = engine.namespace.namespace_id.clone();
-    let published = engine.published_manifest();
+    let status = engine.session_status();
     let clock = writer.clock();
     let beta = engine.publish_batch_alone(vec![create_dir("beta", "beta")], &clock);
     let fold = async {
@@ -245,7 +245,7 @@ async fn publish_while_a_fold_publishes(
             .await
             .expect("fold");
         assert_eq!(folded.response.outcome, crate::FoldWalOutcome::Published);
-        published.record(&folded.current);
+        status.record(&folded.current);
         store.release.notify_one();
         folded.current
     };
@@ -311,8 +311,8 @@ async fn a_fold_published_while_a_unit_loads_moves_the_loaded_position() {
 /// manifest, as the runtime's release of the engine does, and drops the
 /// replaced position after the unlock.
 fn follow_as_the_release_does<S: ObjectStore>(engine: &mut NamespaceCommitEngine<S>) {
-    let published = engine.published_manifest();
-    let locked = published.lock();
+    let status = engine.session_status();
+    let locked = status.lock();
     let replaced = engine.follow_published(&locked);
     drop(locked);
     drop(replaced);
@@ -369,7 +369,7 @@ async fn a_snapshot_planned_outside_the_lane_writes_on_the_newest_published_mani
     publish_one(&mut other, &writer, "beta").await;
     let folded = other.fold().await.expect("fold").current;
     let lane = engine.publication_lane();
-    lane.published_manifest().record(&folded);
+    lane.session_status().record(&folded);
     assert!(folded.manifest_no() > planned.manifest_no());
 
     let basis_over = |lane: &LaneGuard<'_>| lane.basis_over(planned.clone()).manifest_no();
@@ -493,7 +493,7 @@ async fn a_load_beside_a_lane_publication_installs_a_position_on_its_manifest() 
             .await
             .expect("fold");
         assert_eq!(folded.response.outcome, crate::FoldWalOutcome::Published);
-        lane.published_manifest().record(&folded.current);
+        lane.session_status().record(&folded.current);
         store.release.notify_one();
         folded.current
     };
