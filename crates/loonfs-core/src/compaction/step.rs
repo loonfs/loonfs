@@ -20,7 +20,6 @@ use crate::engine::{NamespaceEngine, Writable};
 use crate::error::Result;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
-use crate::phase::Phase;
 use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup};
 use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
@@ -125,13 +124,6 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     /// its runs list, and the compaction checks `cancellation` between
     /// blocks. The unit's time bound starts at the start of the call (see
     /// `METADATA_COMPACTION_BUDGET_MS`).
-    #[tracing::instrument(
-        level = "debug",
-        name = "loonfs.phase",
-        err(level = "warn"),
-        skip_all,
-        fields(phase = Phase::MetadataCompactionStep.as_str(), key_class = "manifest")
-    )]
     pub async fn write_metadata_compaction_unit(
         &self,
         position: &WriterPosition,

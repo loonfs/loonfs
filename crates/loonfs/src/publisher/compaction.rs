@@ -223,6 +223,7 @@ impl NamespacePublisher {
         };
         let started_at_ms = core.timer().monotonic_now_ms();
         let engine = self.compaction_engine();
+        let unit_span = phase_span!(core, Phase::MetadataCompactionStep, namespace_id);
         let outcome: Result<loonfs_core::CompactionUnitOutcome> = async {
             let writes = self
                 .run_from_position(|position| {
@@ -245,6 +246,7 @@ impl NamespacePublisher {
                 .publish_compaction_in_turn(turn, writes, cancellation)
                 .await?)
         }
+        .instrument(unit_span)
         .await;
         let elapsed_ms = core
             .timer()
