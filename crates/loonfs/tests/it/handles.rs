@@ -193,14 +193,18 @@ fn standalone_reader_builds_without_writer_identity() {
             .entries;
         assert_eq!(entries.len(), 1);
 
-        // The only identity on the head is the writer's own label: a read
-        // carries none and records none.
+        // The only identity on the current manifest is the writer's own
+        // label, because a read records no identity.
         let store = LocalFsStore::new(temp_dir.path()).expect("open store for inspection");
-        let head = loonfs_core::test_support::namespace_store(&store, &namespace_id)
-            .load_read_state()
+        let manifest = loonfs_core::test_support::namespace_store(&store, &namespace_id)
+            .load_current_manifest()
             .await
-            .expect("load head");
-        let writer_block = head.writer.expect("head records the writer that published");
+            .expect("load the current manifest");
+        let writer_block = manifest
+            .payload()
+            .writer
+            .clone()
+            .expect("the manifest records the writer that published");
         assert_eq!(writer_block.writer_id.as_str(), "handle-test-writer");
         assert_ne!(
             writer_block.acquired_at_ms, 0,

@@ -206,6 +206,11 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// there's no such head, or when the manifest is missing from the store
     /// and at or below the boundary.
     ///
+    /// A claim raises the writer epoch above 0 and writes a writer block in
+    /// the same manifest, so a head whose writer epoch is 0 is a head that no
+    /// writer has claimed. A load refuses a manifest whose writer epoch is
+    /// above 0 and that has no writer block (`validate_manifest`).
+    ///
     /// A claim builds on this manifest without a request first. If another
     /// process published past the manifest, the claim's put is lost and the
     /// claim builds on the manifest that won (see [`Self::acquire_writer`]).
@@ -214,7 +219,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             return Ok(None);
         };
         let state = &head.read_basis().head;
-        if state.writer.is_some() || !state.status.is_active() {
+        if state.writer_epoch > WriterEpoch(0) || !state.status.is_active() {
             return Ok(None);
         }
         let decoded = self

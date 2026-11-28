@@ -1400,13 +1400,18 @@ async fn http_first_write_takes_over_a_namespace_owned_by_another_writer() {
         .expect("first write takes over the namespace");
     assert_eq!(result.committed_seq, CommitSeq(1));
 
-    let head =
+    let manifest =
         loonfs_core::test_support::namespace_store(store_for_check.as_ref(), &namespace_id("demo"))
-            .load_read_state()
+            .load_current_manifest()
             .await
-            .expect("read head");
+            .expect("read the current manifest");
     assert_eq!(
-        head.writer.expect("writer block").writer_id,
+        manifest
+            .payload()
+            .writer
+            .clone()
+            .expect("writer block")
+            .writer_id,
         loonfs_types::WriterId::parse("server-writer").expect("writer id")
     );
 

@@ -508,9 +508,11 @@ async fn two_servers_share_one_store_and_retry_a_fenced_request_in_a_new_session
     .expect("store");
     let writer_state = || async {
         loonfs_core::test_support::namespace_store(&store, &namespace_id("demo"))
-            .load_read_state()
+            .load_current_manifest()
             .await
-            .expect("read head")
+            .expect("read the current manifest")
+            .payload()
+            .clone()
     };
     let client_a = server_a.client.clone();
     let client_b = server_b.client.clone();

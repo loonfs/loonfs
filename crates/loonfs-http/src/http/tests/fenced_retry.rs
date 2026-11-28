@@ -22,6 +22,21 @@ async fn head(
         .expect("read head")
 }
 
+/// Returns the writer block of the namespace's current manifest.
+async fn newest_writer(
+    state: &HttpState,
+    namespace_id: &NamespaceId,
+) -> loonfs_types::format::control::WriterBlock {
+    loonfs_core::test_support::namespace_store(state.runtime.object_store().as_ref(), namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("read the current manifest")
+        .payload()
+        .writer
+        .clone()
+        .expect("the newest writer block")
+}
+
 /// Returns the WAL number of the namespace's newest WAL object.
 async fn wal_tip(state: &HttpState, namespace_id: &NamespaceId) -> u64 {
     head(state, namespace_id).await.wal_no.0
@@ -163,7 +178,7 @@ async fn a_retry_that_is_fenced_again_returns_writer_fenced_with_the_newer_write
     assert_eq!(error.code, ErrorCode::WriterFenced.as_str());
     let details = error.details.expect("fence details");
     let newest = head(&state, &namespace_id).await;
-    let newest_writer = newest.writer.expect("the newest writer block");
+    let newest_writer = newest_writer(&state, &namespace_id).await;
     assert_eq!(details.active_writer_epoch, Some(newest.writer_epoch));
     assert_eq!(
         details.fenced_writer_epoch,
@@ -321,11 +336,9 @@ async fn a_request_whose_unknown_outcome_is_followed_by_a_fence_returns_outcome_
     // The session's new claim and the winner's claim raised the epoch once
     // each, and no second attempt claimed again.
     assert_eq!(writer_epoch(&state, &namespace_id).await, epoch_before + 2);
-    let newest = head(&state, &namespace_id).await;
     assert_eq!(
-        newest
-            .writer
-            .expect("the newest writer block")
+        newest_writer(&state, &namespace_id)
+            .await
             .writer_id
             .as_str(),
         "winning-host"

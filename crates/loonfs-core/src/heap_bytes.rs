@@ -723,7 +723,6 @@ impl HeapBytes for NamespaceReadState {
             + self.created_by.heap_bytes()
             + self.fork_basis.heap_bytes()
             + self.pool_id.heap_bytes()
-            + self.writer.heap_bytes()
     }
 }
 
