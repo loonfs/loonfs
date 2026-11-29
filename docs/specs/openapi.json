@@ -4055,6 +4055,71 @@
         ],
         "type": "object"
       },
+      "ReleaseWriterSessionOutcomeNotWriter": {
+        "description": "The server had no open writer session for the namespace, or another writer fenced the\nsession during the release. A release that finds no open session changes nothing.",
+        "properties": {
+          "namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "The namespace whose writer session the request released."
+          },
+          "outcome": {
+            "enum": [
+              "not_writer"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "namespace_id"
+        ],
+        "type": "object"
+      },
+      "ReleaseWriterSessionOutcomeReleased": {
+        "description": "The server had an open writer session for the namespace and closed it.",
+        "properties": {
+          "drained_commits": {
+            "description": "The number of commits that the session had admitted and that the release waited for.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "The namespace whose writer session the request released."
+          },
+          "outcome": {
+            "enum": [
+              "released"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "drained_commits",
+          "outcome",
+          "namespace_id"
+        ],
+        "type": "object"
+      },
+      "ReleaseWriterSessionResponse": {
+        "description": "The result of releasing the server's writer session of a namespace.",
+        "discriminator": {
+          "mapping": {
+            "not_writer": "#/components/schemas/ReleaseWriterSessionOutcomeNotWriter",
+            "released": "#/components/schemas/ReleaseWriterSessionOutcomeReleased"
+          },
+          "propertyName": "outcome"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ReleaseWriterSessionOutcomeReleased"
+          },
+          {
+            "$ref": "#/components/schemas/ReleaseWriterSessionOutcomeNotWriter"
+          }
+        ]
+      },
       "ReplayForkRequest": {
         "additionalProperties": false,
         "description": "A request to replay a fork's unmerged commits into a rebase's new fork as one replay commit.",
@@ -5979,6 +6044,85 @@
         ],
         "x-fern-sdk-method-name": "create",
         "x-loonfs-retry": "not_idempotent",
+        "x-loonfs-scope": "admin"
+      }
+    },
+    "/v0/maintenance/namespaces/{namespace_id}/release": {
+      "post": {
+        "description": "Closes this server's writer session of the namespace, for a planned move of the namespace to another server. The server refuses new work through the session, waits for the commits that the session admitted and for a running fold, and cancels the session's metadata compaction. The release adds no put of its own and never claims the namespace. A request that already had the session's handle fails with 503 `writer_session_closed`. A request that arrives during the release waits for it and then opens a new session, and that session's first publication claims the namespace back, as does any later request to this server that claims (a write, a maintenance job, a grep index enable or disable, a deletion, a snapshot that folds, or this server's sweep when it maintains the store), so stop every such request to this server before you release it. The response's `outcome` is `released`, with the commits that the release waited for, when the server had an open writer session for the namespace and closed it, and `not_writer` when it had none (including a session that another writer fenced, and a namespace that doesn't exist). A release that arrives while another runs joins it and returns its outcome, and a release sent after it ended returns `not_writer`. If the connection ends while the release runs, the close goes on to its end.",
+        "operationId": "release_writer_session",
+        "parameters": [
+          {
+            "description": "The namespace ID.",
+            "in": "path",
+            "name": "namespace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NamespaceId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReleaseWriterSessionResponse"
+                }
+              }
+            },
+            "description": "Writer session released, or none to release",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid namespace ID, or a request body",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/UnavailableResponse"
+          }
+        },
+        "summary": "Release the namespace's writer session",
+        "tags": [
+          "maintenance"
+        ],
+        "x-fern-request-name": "ReleaseWriterSessionRequest",
+        "x-fern-sdk-group-name": [
+          "maintenance",
+          "writerSession"
+        ],
+        "x-fern-sdk-method-name": "release",
+        "x-loonfs-retry": "idempotent",
         "x-loonfs-scope": "admin"
       }
     },

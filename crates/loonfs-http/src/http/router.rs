@@ -14,7 +14,9 @@ use super::handlers_inodes::{
     get_file_content_by_inode, get_file_revision_content_by_inode, get_inode,
     list_file_revisions_by_inode, list_inode_children,
 };
-use super::handlers_maintenance::{run_maintenance_job, run_pool_maintenance_job};
+use super::handlers_maintenance::{
+    release_writer_session, run_maintenance_job, run_pool_maintenance_job,
+};
 use super::handlers_namespace::{
     create_namespace, delete_namespace, fork_namespace, fork_namespace_for_rebase,
     get_capabilities, get_namespace, get_namespace_diagnostics, get_next_merge_range,
@@ -193,6 +195,9 @@ routes! {
         GET get_snapshot_record,
     },
     "/v0/maintenance/namespaces/{namespace_id}/jobs" => { POST run_maintenance_job [deadline_exempt] },
+    "/v0/maintenance/namespaces/{namespace_id}/release" => {
+        POST release_writer_session [deadline_exempt],
+    },
     "/v0/maintenance/pools/{pool_id}/jobs" => { POST run_pool_maintenance_job [deadline_exempt] },
     // The one maintenance route whose subject is the store rather than a
     // namespace, so it sits beside them rather than under one.

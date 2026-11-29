@@ -1160,3 +1160,68 @@ async fn a_namespace_created_or_forked_without_an_id_sends_none() {
         ]
     );
 }
+
+/// Checks that a release of a writer session is sent without the operation
+/// deadline: two attempts that each end at the 60-second inactivity timeout
+/// take longer than the 90-second deadline, and the third attempt, which
+/// joins the server's close, returns `released`.
+#[tokio::test(start_paused = true)]
+async fn a_release_retries_past_the_operation_deadline_until_an_attempt_returns() {
+    let calls = Arc::new(AtomicU64::new(0));
+    let service = tower::service_fn({
+        let calls = Arc::clone(&calls);
+        move |_: Request<Body>| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if call < 2 {
+                    std::future::pending::<()>().await;
+                }
+                let body = serde_json::json!({
+                    "namespace_id": "demo",
+                    "outcome": "released",
+                    "drained_commits": 1,
+                });
+                Ok::<_, TransportError>(
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(Bytes::from(body.to_string())))
+                        .expect("response"),
+                )
+            }
+        }
+    });
+    let clock = Arc::new(ManualClock::new(0));
+    let mut client = Client::with_transport(
+        ClientConfig {
+            server_url: "http://127.0.0.1".to_owned(),
+            auth_token: Some("test-token".into()),
+            actor: None,
+            request_timeout_ms: None,
+            disable_transient_retry: false,
+            ca_cert_path: None,
+        },
+        service,
+        loonfs_types::Context::Service,
+    )
+    .expect("valid config");
+    client.timer = clock.clone();
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+
+    let release = client.release_writer_session(&namespace_id);
+    tokio::pin!(release);
+    for attempt in 1..=2 {
+        while calls.load(Ordering::SeqCst) < attempt {
+            assert!(futures::poll!(&mut release).is_pending());
+            tokio::time::advance(Duration::from_millis(250)).await;
+        }
+        assert!(futures::poll!(&mut release).is_pending());
+        advance_time(&clock, 60_001).await;
+    }
+    let response = release.await.expect("the third attempt's release");
+    assert_eq!(
+        response.outcome,
+        loonfs_types::ReleaseWriterSessionOutcome::Released { drained_commits: 1 }
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}

@@ -36,8 +36,9 @@ pub use gc::{
 pub use maintenance::{
     AdvanceRetentionRequest, AdvanceRetentionResponse, MetadataMaintenanceOutcome,
     MetadataMaintenanceRequest, MetadataMaintenanceResponse, MetadataSkippedWork,
-    RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
-    RunPoolMaintenanceJobResponse, SetRetentionWindowRequest, SetRetentionWindowResponse,
+    ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse, RunMaintenanceJobRequest,
+    RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
+    SetRetentionWindowRequest, SetRetentionWindowResponse,
 };
 pub use merges::{
     ForkNamespaceForRebaseRequest, MergeBound, MergeConflict, MergeConflictKind,

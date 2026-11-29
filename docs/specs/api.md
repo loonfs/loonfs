@@ -603,7 +603,7 @@ If LoonFS can't tell whether a commit's WAL put succeeded, the session's next pu
 The host owns writer session lifetimes:
 
 - Opening a namespace for writing creates a session without writing anything durable, and the session stays open until the host closes it, drops it, or another writer fences it. The runtime never opens or evicts sessions automatically and imposes no session count cap.
-- To hand a namespace off cleanly, a node closes the session. Closing immediately rejects new work with `writer_session_closed`, drains already-admitted commits, and writes nothing durable. The next node acquires the next epoch on its first publish.
+- To hand a namespace off cleanly, a node closes the session. Closing immediately rejects new work through the session's handles with `writer_session_closed`, drains already-admitted commits, and writes nothing durable. The next node acquires the next epoch on its first publish.
 
 In the reference server, a namespace's writer session opens on the first write request to that namespace. The maintenance scheduler closes an idle session when all four conditions are met:
 
@@ -615,6 +615,22 @@ In the reference server, a namespace's writer session opens on the first write r
 A server whose `sweep_store` setting is `false` runs no collection step, no sweep, and no scheduled retention advance, because sweeps and collections are another process's work. It still runs the metadata and index steps of its own sessions, because folding, compacting, and indexing a namespace are the work of the namespace's writer.
 
 While the scheduler is closing a session, a new open for the same namespace waits for the drain and then opens a fresh session (never failing with `writer_session_closed` on this path), while opens for other namespaces don't wait.
+
+A control plane that moves a namespace to another server releases the namespace's session on its current server with `POST /v0/maintenance/namespaces/{ns}/release` (`release_writer_session`). The release closes the session as the scheduler does, but without the scheduler's four conditions. The server refuses new work through the session, drains the admitted commits, cancels the session's metadata compaction, and waits for a running fold to finish. The release adds no put of its own (the drained commits and the running fold still publish) and never opens a session or claims the namespace. The response reports `released` when the server had an open writer session for the namespace and closed it, with `drained_commits`, the number of commits that the session had admitted and that the release waited for. It reports `not_writer` when the server had no open session for the namespace, in which case the release changes nothing. That includes a session that another writer fenced, which the scheduler's session step closes once no request has its handle, or the next open drops:
+
+```json
+{"namespace_id":"demo","outcome":"released","drained_commits":2}
+```
+
+A release that arrives while another release or a scheduler's close of the same session runs joins that close and returns its outcome, and a release sent after the close ended returns `not_writer`. The reference server exempts the release from its request deadline, because the drain can include a write-stop wait and a running fold. If the caller's connection ends while the release runs, the close goes on to its end, and a later release returns `not_writer` once it has ended. The Rust client sends the release without its 90-second operation deadline. An attempt ends after 60 seconds in which the server sends nothing (or at the client's configured request timeout), and the client then sends the release again, up to 4 attempts in all, so it waits at most about 242 seconds before it returns the timeout. Each attempt after the first joins the close or, once the close has ended, returns `not_writer`, which for a caller that moves the namespace means the same as `released`, because the server has no open session for the namespace either way.
+
+During and after a release, the releasing server handles the namespace's requests as follows:
+
+- A request that already had the session's handle when the release began (for example, a merge that is still planning) fails with 503 `writer_session_closed`, and the server doesn't send it again. This is the only request that gets `writer_session_closed`.
+- A request that arrives during the release waits for the drain and then opens a new session, as it does during the scheduler's close.
+- A request that opens a new session, during the release or after it, claims the namespace back at its first publication, and so fences the server that the namespace moved to.
+
+So before it sends the release, the control plane stops sending the releasing server every request that can claim the namespace (the list at the end of this section): writes, maintenance jobs, the routes that enable and disable the grep index, namespace deletion, and snapshots and forks or merges that fold. The server's own sweep claims too. A server whose `sweep_store` setting is `true` opens a session for a namespace with work due, so it claims a released namespace back once the unfolded tail's fold comes due. The control plane then routes the namespace's requests to the new server, whose first publication claims the namespace and reads the WAL tail that the releasing server left unfolded.
 
 The server also drops a session when the namespace is deleted through that server, or on the next open after a session records that it was fenced or found its namespace deleted or missing. When a session is fenced:
 
@@ -726,6 +742,7 @@ The table below lists every v0 operation, its retry class, and its representativ
 | Read a snapshot record | `get_snapshot_record` | `idempotent` | `GET /v0/maintenance/namespaces/{ns}/snapshots/{snapshot_id}` (returns any snapshot in the inventory, missing ID returns `snapshot_not_found`) |
 | Run one maintenance job | `run_maintenance_job` | `not_idempotent` | `POST /v0/maintenance/namespaces/{ns}/jobs`. Body selects one job via `kind`. |
 | Run one maintenance job on a pool | `run_pool_maintenance_job` | `not_idempotent` | `POST /v0/maintenance/pools/{pool_id}/jobs`. Body selects one job via `kind` (`gc` is the only pool job). |
+| Release a namespace's writer session | `release_writer_session` | `idempotent` | `POST /v0/maintenance/namespaces/{ns}/release`. Takes no body and returns `released` or `not_writer` (see [Writer topology and fencing](#53-writer-topology-and-fencing)). |
 | Probe the store contract | `probe_store` | `not_idempotent` | `POST /v0/maintenance/store/probe`. Body sets probe options (`{}` uses defaults). |
 | Search file contents | `grep` | `idempotent` | `GET /v0/namespaces/{ns}/grep?pattern=needle&case_insensitive=false&path=%2Fsrc&allow_scan=false&allow_stale=false&limit=100&cursor=...`. Requires `query.grep` and an active index. |
 | Read grep index status | `get_grep_index` | `idempotent` | `GET /v0/maintenance/namespaces/{ns}/grep/index` |
