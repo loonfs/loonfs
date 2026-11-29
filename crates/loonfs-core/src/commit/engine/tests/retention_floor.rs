@@ -124,8 +124,12 @@ async fn a_sessions_advance_orders_its_restores_around_the_floor() {
         .await
         .expect("advance the floor");
     let after = engine.writer_position().expect("the position moves");
-    assert_eq!(report.response, expired_seq);
-    let floor = report.published.expect("the manifest with the floor");
+    assert_eq!(report.value, expired_seq);
+    assert_eq!(report.basis, UnitBasis::Store, "the advance publishes");
+    let floor = engine
+        .published_manifest()
+        .recorded()
+        .expect("the manifest with the floor");
     assert_eq!(floor.manifest().payload().retention_floor_seq, expired_seq);
     assert!(floor.manifest().manifest().head_seq >= restored_commit.committed_seq);
     assert_eq!(
@@ -199,7 +203,11 @@ async fn an_advance_publishes_its_floor_in_a_manifest_and_puts_no_wal_object() {
             .any(|operation| is_wal_put(operation, &namespace_id)),
         "{operations:?}"
     );
-    let floor = report.published.expect("the manifest with the floor");
+    assert_eq!(report.basis, UnitBasis::Store, "the advance publishes");
+    let floor = engine
+        .published_manifest()
+        .recorded()
+        .expect("the manifest with the floor");
     let floor = floor.manifest().payload();
     let fold = engine
         .namespace
@@ -254,7 +262,7 @@ async fn an_advance_claims_first_or_returns_writer_fenced() {
         .advance_retention_floor_alone(&planned, first_seq)
         .await
         .expect("the claiming session's advance");
-    assert_eq!(report.response, first_seq);
+    assert_eq!(report.value, first_seq);
     let current = namespace.load_current_manifest().await.expect("current");
     assert_eq!(
         current.payload().writer_epoch.0,
@@ -356,7 +364,7 @@ async fn an_advance_above_the_head_is_refused_and_one_at_the_head_is_accepted() 
         .advance_retention_floor_alone(&planned, head_seq)
         .await
         .expect("a target at the head");
-    assert_eq!(report.response, head_seq);
+    assert_eq!(report.value, head_seq);
     let reader = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_anchor(crate::test_support::observed_now())
         .await

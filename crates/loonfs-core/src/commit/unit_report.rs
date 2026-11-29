@@ -2,7 +2,6 @@
 //! value rests on, which says whether the session confirms its position
 //! before it returns the value.
 
-use crate::manifest::PublicationReport;
 use loonfs_types::WriterEpoch;
 
 /// What the value of one unit of a writer session rests on: a commit batch,
@@ -41,19 +40,6 @@ impl<T> UnitReport<T> {
         Self {
             value,
             basis: UnitBasis::Store,
-        }
-    }
-
-    /// Returns the response of a publication of the session's lane whose
-    /// turn had the writer epoch `writer_epoch`, which rests on the
-    /// session's own state alone when it published nothing.
-    pub fn from_publication(report: PublicationReport<T>, writer_epoch: WriterEpoch) -> Self {
-        Self {
-            basis: match report.published {
-                Some(_) => UnitBasis::Store,
-                None => UnitBasis::Session { writer_epoch },
-            },
-            value: report.response,
         }
     }
 }
