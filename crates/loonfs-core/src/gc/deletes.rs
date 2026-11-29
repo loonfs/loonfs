@@ -88,28 +88,27 @@ impl<R: CollectionReport> Decision<R> {
     }
 
     /// Deletes an unreferenced `entry` once its provider age is at least
-    /// `grace_window_ms` at `now_ms`, and keeps it otherwise.
+    /// `grace_window_ms` at `now_ms`, and otherwise keeps it until the time
+    /// at which its provider age reaches `grace_window_ms`.
     pub(super) fn aged(
         entry: ListedObject,
         grace_window_ms: u64,
         now_ms: u64,
         counter: Counter<R>,
     ) -> Self {
-        let reason = match entry.last_modified_at_ms {
-            Some(modified_at_ms)
-                if AgeWindow::after(modified_at_ms, grace_window_ms).has_passed(now_ms) =>
-            {
-                return Self::Delete {
-                    keys: vec![entry.key],
-                    counter,
-                };
-            }
-            Some(_) => R::WITHIN_GRACE_WINDOW,
+        let Some(modified_at_ms) = entry.last_modified_at_ms else {
             // The provider reported no modification time, so the object's age
             // is unknown and the collection treats the object as young.
-            None => R::NO_PROVIDER_TIMESTAMP,
+            return Self::retain(R::NO_PROVIDER_TIMESTAMP, None, now_ms);
         };
-        Self::retain(reason, None, now_ms)
+        let window = AgeWindow::after(modified_at_ms, grace_window_ms);
+        if window.has_passed(now_ms) {
+            return Self::Delete {
+                keys: vec![entry.key],
+                counter,
+            };
+        }
+        Self::retain(R::WITHIN_GRACE_WINDOW, Some(window.ends_at_ms), now_ms)
     }
 }
 

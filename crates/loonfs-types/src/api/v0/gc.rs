@@ -147,7 +147,11 @@ pub struct GcResponse {
     /// The bytes of every object that the collection listed under the namespace, each object once,
     /// before the collection's deletes.
     pub listed_bytes: u64,
-    /// The earliest future retirement deadline or snapshot deletion time.
+    /// The earliest time after the collection's clock reading at which a later collection can
+    /// reclaim something that this collection kept: an unreferenced object's provider timestamp
+    /// plus the grace window, a user snapshot's cleanup time, the tombstone time of an
+    /// initializing namespace, or the retirement deadline. Absent when nothing that the
+    /// collection kept has such a time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub next_reclamation_at_ms: Option<u64>,
@@ -170,7 +174,10 @@ pub struct PoolGcResponse {
     /// The bytes of every object that the collection listed under the pool, each object once,
     /// before the collection's deletes.
     pub listed_bytes: u64,
-    /// The earliest future upload cleanup time.
+    /// The earliest time after the collection's clock reading at which a later collection can
+    /// reclaim something that this collection kept: an unreferenced object's provider timestamp
+    /// plus the grace window, or the end of an upload session's window. Absent when nothing that
+    /// the collection kept has such a time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub next_reclamation_at_ms: Option<u64>,

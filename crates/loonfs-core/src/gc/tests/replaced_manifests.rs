@@ -198,14 +198,21 @@ async fn a_replaced_manifest_and_its_segments_stay_within_their_grace_windows() 
         report.retained.within_grace_window,
         1 + dropped.len() as u64
     );
+    assert_eq!(
+        report.next_reclamation_at_ms,
+        Some(replaced_at_ms + GC_GRACE_WINDOW_MS)
+    );
 
-    // The manifest and its segments go at the grace window.
+    // The manifest and its segments go at the grace window, the time that
+    // the earlier collection reported, and nothing that the collection keeps
+    // after them has a time.
     let report = collect(replaced_at_ms + GC_GRACE_WINDOW_MS).await;
     assert!(!exists(&store, &previous.object_key).await);
     assert_objects_exist(&store, &dropped, false).await;
     assert_eq!(report.deleted.manifests, 1);
     assert_eq!(report.deleted.metadata_segments, dropped.len() as u64);
     assert_eq!(report.retained.within_grace_window, 0);
+    assert_eq!(report.next_reclamation_at_ms, None);
     assert!(exists(&store, &current.object_key).await);
     assert_objects_exist(&store, &segment_keys(&current), true).await;
 }

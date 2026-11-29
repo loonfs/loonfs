@@ -4397,7 +4397,7 @@
             "description": "The namespace that the collection ran against."
           },
           "next_reclamation_at_ms": {
-            "description": "The earliest future retirement deadline or snapshot deletion time.",
+            "description": "The earliest time after the collection's clock reading at which a later collection can\nreclaim something that this collection kept: an unreferenced object's provider timestamp\nplus the grace window, a user snapshot's cleanup time, the tombstone time of an\ninitializing namespace, or the retirement deadline. Absent when nothing that the\ncollection kept has such a time.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -4576,7 +4576,7 @@
             "type": "integer"
           },
           "next_reclamation_at_ms": {
-            "description": "The earliest future upload cleanup time.",
+            "description": "The earliest time after the collection's clock reading at which a later collection can\nreclaim something that this collection kept: an unreferenced object's provider timestamp\nplus the grace window, or the end of an upload session's window. Absent when nothing that\nthe collection kept has such a time.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"

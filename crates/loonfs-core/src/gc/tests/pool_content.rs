@@ -144,11 +144,22 @@ async fn a_revision_compacted_away_below_the_floor_loses_its_object_after_the_gr
     );
     let report = collect_pool(&aged_metadata, &pool_id, &young).await;
     assert_eq!(report.deleted.content_objects, 0);
-    assert!(store.head(&first_key).await.expect("head").is_some());
+    let first_modified_at_ms = store
+        .head(&first_key)
+        .await
+        .expect("head")
+        .expect("the object is kept")
+        .last_modified_at_ms
+        .expect("local fs provides timestamps");
+    let reclaimable_at_ms = first_modified_at_ms + GC_GRACE_WINDOW_MS;
+    assert_eq!(
+        report.next_reclamation_at_ms,
+        Some(reclaimable_at_ms),
+        "the kept object is reclaimable once its provider age reaches the grace window"
+    );
 
-    let aged =
-        context(now_after_newest_object(&store, &namespace_id, GC_GRACE_WINDOW_MS + 1).await);
-    let report = collect_pool(&store, &pool_id, &aged).await;
+    // A collection at the reported time deletes the object.
+    let report = collect_pool(&store, &pool_id, &context(reclaimable_at_ms)).await;
     assert_eq!(report.deleted.content_objects, 1);
     assert!(store.head(&first_key).await.expect("head").is_none());
     assert!(store
