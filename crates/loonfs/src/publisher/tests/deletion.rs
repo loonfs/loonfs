@@ -35,29 +35,14 @@ pub(super) fn two_fold_store(root: &Path) -> Arc<TwoFoldStore> {
     ))
 }
 
-/// The unpaced writer runtime and the open namespace whose session a test
-/// of a deletion or an advance drives, which the test keeps alive.
-pub(super) struct SeededSession {
-    _writer: crate::LoonFs<crate::Writable>,
-    _namespace: crate::Namespace<crate::Writable>,
-}
-
 /// Returns the session's publisher of a new namespace in `store`, in an
 /// unpaced writer runtime, whose session committed one directory at
-/// sequence 1, which is unfolded. The session is in its runtime's table,
-/// so the session's check finds it, as it does for a refusal that an
-/// operation computes from the session's position.
+/// sequence 1, which is unfolded.
 pub(super) async fn seeded_publisher(
     store: SharedStore,
     namespace_id: &NamespaceId,
-) -> (SeededSession, NamespacePublisher) {
-    let writer = test_writer_with_interval(store, 0).await;
-    writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
-        .await
-        .expect("create namespace");
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
-    let publisher = namespace.session().publisher.clone();
+) -> (TestSession, NamespacePublisher) {
+    let (session, publisher) = session_publisher(store, namespace_id, TestCore::unpaced()).await;
     let seed = recv_commit(
         admit_commit(
             &publisher,
@@ -68,13 +53,7 @@ pub(super) async fn seeded_publisher(
     )
     .await;
     assert_eq!(seed.committed_seq, CommitSeq(1));
-    (
-        SeededSession {
-            _writer: writer,
-            _namespace: namespace,
-        },
-        publisher,
-    )
+    (session, publisher)
 }
 
 /// Folds the session's tail, so an operation's ordinary fold finds nothing
