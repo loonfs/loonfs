@@ -6,6 +6,7 @@ use super::deletion::{
     commit_now, fold_the_tail, is_commit_put, let_the_worker_run, newest_manifest,
     seeded_publisher, two_fold_store, wait_until_the_lane_is_kept,
 };
+use super::write_stop_wait::wait_until;
 use super::*;
 use loonfs_types::format::manifest::NamespaceManifestPayload;
 use loonfs_types::{DeleteDirectoryBehavior, FilesystemEvent, InodeId, ManifestNo};
@@ -531,12 +532,25 @@ async fn a_second_advance_checks_no_segment_after_the_first_reached_its_target()
     let store = segment_check_store(directory.path());
     let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
     fold_the_tail(&publisher).await;
+    let segments = newest_manifest(store.as_ref(), &namespace_id)
+        .await
+        .runs
+        .iter()
+        .map(|run| run.segments.len())
+        .sum::<usize>();
 
     store.reset();
     store.inner().block_next();
     let first = spawn_advance(&publisher, CommitSeq(1));
     store.inner().wait_until_blocked().await;
-    let_the_worker_run().await;
+    // The first advance checks its segments concurrently, so its HEADs other
+    // than the blocked one finish on their own time and are recorded once
+    // they return.
+    wait_until(
+        || segment_heads(&store).len() == segments - 1,
+        "the first advance's other segment checks return",
+    )
+    .await;
     let first_check = segment_heads(&store);
     let second = spawn_advance(&publisher, CommitSeq(1));
     let_the_worker_run().await;
