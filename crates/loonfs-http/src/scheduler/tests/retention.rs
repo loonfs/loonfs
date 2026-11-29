@@ -358,7 +358,7 @@ async fn session_steps_never_advance_the_floor_and_the_next_sweep_does() {
 }
 
 #[tokio::test]
-async fn a_sweep_that_finds_session_steps_running_makes_its_advance_beside_them() {
+async fn a_sweep_that_finds_session_steps_running_leaves_its_advance_to_those_steps() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = namespace_id("busy");
     let store = Arc::new(BlockingStore::new(
@@ -411,18 +411,22 @@ async fn a_sweep_that_finds_session_steps_running_makes_its_advance_beside_them(
     );
     assert!(
         !report.complete,
-        "the sweep leaves the collection to the steps"
+        "the sweep leaves the namespace to the steps"
     );
     assert_eq!(sweep_counts(), (1, 0));
-    assert_ne!(seq, floor);
     assert_eq!(
         server.diagnostics(&namespace_id).await.retention_floor_seq,
-        seq,
-        "the sweep makes its advance without waiting for the parked collection"
+        floor,
+        "the sweep doesn't wait for the session steps"
     );
 
     store.release();
     steps.await.expect("finish the session steps");
+    assert_eq!(
+        server.diagnostics(&namespace_id).await.retention_floor_seq,
+        seq,
+        "the session steps make the advance that the sweep left to them"
+    );
     assert_eq!(sweep_counts(), (1, 0), "the sweep's counts don't change");
     drop(held);
 }
@@ -568,109 +572,343 @@ fn assert_no_open_session(
     assert!(!open, "the sweep opens no session");
 }
 
-/// Checks that a sweep that reaches a namespace while the session steps run
-/// a fold makes its advance beside those steps, whether the sweep finds the
-/// session open or finds a close of it started.
-#[tokio::test]
-async fn a_sweep_beside_running_steps_advances_whether_or_not_a_close_has_started() {
-    for close_first in [false, true] {
-        let directory = tempdir().expect("tempdir");
-        let namespace_id = namespace_id("closing");
-        let store = Arc::new(BlockingStore::new(
-            LocalFsStore::new(directory.path()).expect("local store"),
-            KeyPredicate::prefix(loonfs_objectstore::keys::namespace_prefix(&namespace_id)),
-            OperationSelector::Any,
-        ));
-        let config = retention_config(Some(WINDOW_MS));
-        let server = SchedulerServer::start(store.clone(), &config, START_MS).await;
-        server
-            .runtime
-            .create_namespace(&namespace_id, &test_actor())
-            .await
-            .expect("create the namespace");
-        let namespaces = &server.scheduler.inner.namespaces;
-        let held = namespaces.open(&namespace_id).await.expect("hold");
-        let seq = held
-            .put_file("/old.txt", b"history", &test_actor())
-            .await
-            .expect("write a file")
-            .committed_seq;
-        let floor = server.retention_floor(&namespace_id).await;
-        assert_ne!(seq, floor);
-        server.run_steps_after(fold_age_ms(&config)).await;
-        assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
-        // The steps collect the namespace once the window has passed, so the
-        // run below finds no collection due.
-        server.run_steps_after(2 * WINDOW_MS).await;
-        for _ in 0..3 {
-            server
-                .run_steps_after(config.scheduler.maintenance_interval_ms.get())
-                .await;
-        }
-        let collected = with_held(namespaces, &namespace_id, |held| {
-            held.host_state.collected_seq
-        });
-        assert_eq!(collected, Some(Some(seq)));
-        held.put_file("/new.txt", b"recent", &test_actor())
-            .await
-            .expect("write a file");
-        drop(held);
-        server.clock.advance_ms(fold_age_ms(&config) + 1);
-
-        // The metadata step's fold parks on its first request, so the steps
-        // are still running when the sweep reaches the namespace.
-        store.block_next();
-        let steps = tokio::spawn({
-            let scheduler = server.scheduler.clone();
-            async move { scheduler.run_due_steps().await }
-        });
-        bounded(Duration::from_secs(60), store.wait_until_blocked())
-            .await
-            .expect("the steps' fold parks");
-        // A release starts the close, which waits for the parked fold.
-        let release = close_first.then(|| {
-            let namespaces = Arc::clone(namespaces);
-            let namespace_id = namespace_id.clone();
-            tokio::spawn(async move { namespaces.release(&namespace_id).await })
-        });
-        bounded(Duration::from_secs(60), async {
-            while close_first
-                && with_held(namespaces, &namespace_id, |held| {
-                    !matches!(held.session(), HeldSession::Ending)
-                }) == Some(true)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
+/// Commits `/old.txt` through a held session of `namespace_id` and returns
+/// the commit's seq and the session's handle, after the session steps fold
+/// the commit and the clock passes the window, so the next run of the steps
+/// has the namespace's collection due.
+async fn hold_an_expired_folded_commit(
+    server: &SchedulerServer,
+    config: &TestConfig,
+    namespace_id: &NamespaceId,
+) -> (CommitSeq, loonfs::Namespace<loonfs::Writable>) {
+    server
+        .runtime
+        .create_namespace(namespace_id, &test_actor())
         .await
-        .expect("the close starts");
-        // The sweep's first request for the namespace parks too: the
-        // advance's check of the session's position, or the due check of a
-        // namespace whose session is ending.
-        store.block_next();
-        let sweep = tokio::spawn({
-            let scheduler = server.scheduler.clone();
-            async move { scheduler.run_sweep().await }
-        });
-        bounded(Duration::from_secs(60), store.wait_until_blocked())
-            .await
-            .expect("the sweep reaches the namespace");
-        store.release();
-        steps.await.expect("finish the session steps");
-        if let Some(release) = release {
-            release
-                .await
-                .expect("finish the release")
-                .expect("the release closes the session");
+        .expect("create the namespace");
+    let held = server
+        .scheduler
+        .inner
+        .namespaces
+        .open(namespace_id)
+        .await
+        .expect("hold the session");
+    let seq = held
+        .put_file("/old.txt", b"history", &test_actor())
+        .await
+        .expect("write a file")
+        .committed_seq;
+    server.run_steps_after(fold_age_ms(config)).await;
+    assert_eq!(server.wal_tail_objects(namespace_id).await, 0);
+    server.clock.advance_ms(2 * WINDOW_MS);
+    (seq, held)
+}
+
+/// Checks that a sweep that reaches a namespace while the session steps
+/// fold the namespace's expired commit leaves the advance to those steps,
+/// which make it after their fold publishes, so the floor reaches the
+/// commit that the fold makes visible to the advance.
+#[tokio::test]
+async fn an_advance_left_to_steps_that_fold_an_expired_commit_reaches_that_commit() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("expired-in-the-tail");
+    let store = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("local store"),
+        KeyPredicate::prefix(loonfs_objectstore::keys::namespace_prefix(&namespace_id)),
+        OperationSelector::Any,
+    ));
+    let config = retention_config(Some(WINDOW_MS));
+    let server = SchedulerServer::start(store.clone(), &config, START_MS).await;
+    server
+        .runtime
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create the namespace");
+    let held = server
+        .scheduler
+        .inner
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("hold the session");
+    let seq = held
+        .put_file("/old.txt", b"history", &test_actor())
+        .await
+        .expect("write a file")
+        .committed_seq;
+    drop(held);
+    let floor = server.retention_floor(&namespace_id).await;
+    assert_ne!(seq, floor);
+    // The commit is past the window and its tail past the fold age, but no
+    // fold has published it yet.
+    server.clock.advance_ms(2 * WINDOW_MS);
+
+    // The metadata step's fold parks on its first request.
+    store.block_next();
+    let steps = tokio::spawn({
+        let scheduler = server.scheduler.clone();
+        async move { scheduler.run_due_steps().await }
+    });
+    bounded(Duration::from_secs(60), store.wait_until_blocked())
+        .await
+        .expect("the steps' fold parks");
+    let sweep = tokio::spawn({
+        let scheduler = server.scheduler.clone();
+        async move { scheduler.run_sweep().await }
+    });
+    let returned = bounded(Duration::from_secs(5), async {
+        while !sweep.is_finished() {
+            tokio::task::yield_now().await;
         }
-        assert!(!sweep.await.expect("finish the sweep").complete);
-        assert_eq!(
-            server.retention_floor(&namespace_id).await,
-            seq,
-            "the sweep's advance is made (close first: {close_first})"
-        );
-        assert_eq!(server.retention_failures(), 0);
+    })
+    .await
+    .is_ok();
+    store.release();
+    steps.await.expect("finish the session steps");
+    let report = sweep.await.expect("finish the sweep");
+    assert_eq!(
+        server.retention_floor(&namespace_id).await,
+        seq,
+        "the steps advance the floor after their fold publishes the commit"
+    );
+    assert!(returned, "the sweep doesn't wait for the running steps");
+    assert!(
+        !report.complete,
+        "the sweep leaves the namespace to the steps"
+    );
+    assert_eq!(server.retention_failures(), 0);
+}
+
+/// Checks that a sweep that reaches a namespace whose steps wait for the
+/// only slot starts no retention work for that namespace, and that the
+/// steps make the advance once the slot is free.
+#[tokio::test]
+async fn a_busy_namespace_gets_no_retention_work_until_its_steps_have_a_slot() {
+    let directory = tempdir().expect("tempdir");
+    let [parked, waiting] = ["a-parked", "b-waiting"].map(namespace_id);
+    let store = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("local store"),
+        KeyPredicate::prefix(loonfs_objectstore::keys::namespace_prefix(&parked)),
+        OperationSelector::Any,
+    ));
+    let mut config = retention_config(Some(WINDOW_MS));
+    config.scheduler.max_concurrent_maintenance = std::num::NonZeroUsize::MIN;
+    let server = SchedulerServer::start(store.clone(), &config, START_MS).await;
+    let (_, held) = hold_an_expired_folded_commit(&server, &config, &parked).await;
+    drop(held);
+    // The steps of the parked namespace take the only slot, and its
+    // collection parks on its first request.
+    store.block_next();
+    let parked_steps = tokio::spawn({
+        let scheduler = server.scheduler.clone();
+        async move { scheduler.run_due_steps().await }
+    });
+    bounded(Duration::from_secs(60), store.wait_until_blocked())
+        .await
+        .expect("the parked namespace's collection parks");
+
+    // The waiting namespace's steps claim it and wait for the slot.
+    server
+        .runtime
+        .create_namespace(&waiting, &test_actor())
+        .await
+        .expect("create the namespace");
+    let held = server
+        .scheduler
+        .inner
+        .namespaces
+        .open(&waiting)
+        .await
+        .expect("hold the session");
+    let seq = held
+        .put_file("/old.txt", b"history", &test_actor())
+        .await
+        .expect("write a file")
+        .committed_seq;
+    held.fold_wal().await.expect("fold the history");
+    drop(held);
+    let floor = server.retention_floor(&waiting).await;
+    assert_ne!(seq, floor);
+    server.clock.advance_ms(2 * WINDOW_MS);
+    let waiting_steps = tokio::spawn({
+        let scheduler = server.scheduler.clone();
+        async move { scheduler.run_due_steps().await }
+    });
+    bounded(Duration::from_secs(60), async {
+        while !lock(&server.scheduler.inner.claims).contains_key(&waiting) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the waiting namespace's steps claim it");
+
+    let report = bounded(Duration::from_secs(60), server.scheduler.run_sweep())
+        .await
+        .expect("the sweep returns while the slot is taken");
+    assert!(!report.complete);
+    assert_eq!(
+        server.retention_floor(&waiting).await,
+        floor,
+        "the sweep makes no advance while the steps wait for the slot"
+    );
+
+    store.release();
+    parked_steps.await.expect("finish the parked steps");
+    waiting_steps.await.expect("finish the waiting steps");
+    assert_eq!(
+        server.retention_floor(&waiting).await,
+        seq,
+        "the waiting namespace's steps make the advance once they have the slot"
+    );
+}
+
+/// Checks that steps that end a session another runtime fenced skip the
+/// advance that a sweep left to them, even when the session's close removed
+/// the entry first, so the worker doesn't claim the namespace back. The next
+/// sweep treats the namespace as one without a session.
+#[tokio::test]
+async fn steps_that_end_a_fenced_session_skip_the_advance_that_a_sweep_left() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("local store"),
+        KeyPredicate::any(),
+    ));
+    let config = retention_config(Some(WINDOW_MS));
+    let server = SchedulerServer::start(store.clone(), &config, START_MS).await;
+    let namespace_id = namespace_id("fenced-during-steps");
+    let (seq, held) = hold_an_expired_folded_commit(&server, &config, &namespace_id).await;
+    let floor = server.retention_floor(&namespace_id).await;
+    assert_ne!(seq, floor);
+    let other_clock = Arc::new(ManualClock::new(START_MS + 2 * WINDOW_MS));
+    let other = loonfs::LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+        .writer_id(writer_id("other"))
+        .wall_clock(other_clock.clone())
+        .monotonic_timer(other_clock)
+        .build()
+        .await
+        .expect("other runtime");
+    other
+        .open_namespace(&namespace_id)
+        .expect("open")
+        .put_file("/theirs.txt", b"theirs", &test_actor())
+        .await
+        .expect("the other runtime claims and commits");
+    other.shutdown().await.expect("shutdown other");
+    let error = held
+        .put_file("/refused.txt", b"refused", &test_actor())
+        .await
+        .expect_err("the held session finds the claim");
+    assert_eq!(error.code(), loonfs::ErrorCode::WriterFenced, "{error:?}");
+    drop(held);
+
+    // One poll takes the claim and starts the steps' close of the fenced
+    // session, whose task removes the entry while the sweep runs.
+    let mut steps = Box::pin(server.scheduler.run_due_steps());
+    assert!(futures::poll!(steps.as_mut()).is_pending());
+    assert!(lock(&server.scheduler.inner.claims).contains_key(&namespace_id));
+    store.reset();
+    let report = bounded(Duration::from_secs(60), server.scheduler.run_sweep())
+        .await
+        .expect("the sweep leaves the namespace to the steps");
+    assert!(!report.complete);
+    bounded(Duration::from_secs(60), async {
+        while !super::held_ids(&server.scheduler.inner.namespaces).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the close removes the entry before the steps finish");
+    bounded(Duration::from_secs(60), steps)
+        .await
+        .expect("finish the session steps");
+    assert!(
+        super::held_ids(&server.scheduler.inner.namespaces).is_empty(),
+        "the steps open no session"
+    );
+    assert_eq!(
+        manifest_and_wal_puts(&store.take(), &namespace_id),
+        (0, 0),
+        "nothing is put for the namespace"
+    );
+    assert_eq!(server.retention_floor(&namespace_id).await, floor);
+    assert_eq!(server.retention_failures(), 0);
+
+    assert!(
+        server
+            .sweep_after(config.scheduler.sweep_interval_ms.get())
+            .await
+            .complete
+    );
+    assert_eq!(
+        server.retention_floor(&namespace_id).await,
+        seq,
+        "the next sweep claims the namespace and advances its floor"
+    );
+}
+
+/// Checks that an advance that a sweep left to the session steps is made
+/// although those steps close the session as idle: the steps make it in a
+/// new session, as a sweep would for a namespace without a session.
+#[tokio::test]
+async fn an_advance_left_to_steps_that_close_the_session_as_idle_is_made() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("closing");
+    let store = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("local store"),
+        KeyPredicate::prefix(loonfs_objectstore::keys::namespace_prefix(&namespace_id)),
+        OperationSelector::Any,
+    ));
+    let config = retention_config(Some(WINDOW_MS));
+    let server = SchedulerServer::start(store.clone(), &config, START_MS).await;
+    let (seq, held) = hold_an_expired_folded_commit(&server, &config, &namespace_id).await;
+    let namespaces = &server.scheduler.inner.namespaces;
+    // The steps collect the namespace, so the run below finds no collection
+    // due and closes the idle session.
+    for _ in 0..3 {
+        server
+            .run_steps_after(config.scheduler.maintenance_interval_ms.get())
+            .await;
     }
+    let collected = with_held(namespaces, &namespace_id, |held| {
+        held.host_state.collected_seq
+    });
+    assert_eq!(collected, Some(Some(seq)));
+    let floor = server.retention_floor(&namespace_id).await;
+    assert_ne!(seq, floor);
+    // The caller lets go of the handle after one more commit, as a request
+    // handler does, and the session's last open stays old enough for an
+    // idle close.
+    held.put_file("/new.txt", b"recent", &test_actor())
+        .await
+        .expect("write a file");
+    drop(held);
+    server.clock.advance_ms(fold_age_ms(&config) + 1);
+
+    // The metadata step's fold parks on its first request, so the steps are
+    // still running when the sweep reaches the namespace.
+    store.block_next();
+    let steps = tokio::spawn({
+        let scheduler = server.scheduler.clone();
+        async move { scheduler.run_due_steps().await }
+    });
+    bounded(Duration::from_secs(60), store.wait_until_blocked())
+        .await
+        .expect("the steps' fold parks");
+    let report = bounded(Duration::from_secs(60), server.scheduler.run_sweep())
+        .await
+        .expect("the sweep doesn't wait for the steps");
+    assert!(
+        !report.complete,
+        "the sweep leaves the namespace to the steps"
+    );
+    store.release();
+    steps.await.expect("finish the session steps");
+    assert_eq!(
+        server.retention_floor(&namespace_id).await,
+        seq,
+        "the advance left to the steps is made"
+    );
+    assert_eq!(server.retention_failures(), 0);
 }
 
 #[tokio::test]

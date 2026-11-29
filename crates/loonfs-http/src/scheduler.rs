@@ -1,6 +1,7 @@
 //! The maintenance scheduler: the due steps of each open session, and the
 //! sweeps that list every namespace and every pool in the store.
 
+use crate::scheduler::calls::Claim;
 use crate::scheduler::metrics::SchedulerMetrics;
 use crate::scheduler::retries::CallFailure;
 use crate::{HostState, Namespaces};
@@ -11,7 +12,7 @@ use loonfs_grep::{GramIndexBuildPolicy, GrepWorker};
 use loonfs_objectstore::layout::{list_namespace_ids, list_pool_ids, MAX_NAMESPACE_IDS_PER_PAGE};
 use loonfs_objectstore::ObjectStoreError;
 use loonfs_types::{panic_message, EffectiveLimit, MonotonicTimer};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::panic::AssertUnwindSafe;
@@ -178,11 +179,13 @@ pub(crate) struct StepRetry {
 /// publishes a manifest, and a window measured in days needs no finer
 /// schedule than the sweep. A namespace whose floor already reached its
 /// cutoff publishes nothing. When a sweep reaches a namespace whose session
-/// steps are running, it makes only the advance, beside those steps, on the
-/// namespace's writer session and without a slot. The session orders the
-/// advance with the steps' fold and compaction, so the sweep doesn't wait
-/// for a long compaction, and the busiest namespaces don't miss the day's
-/// advance.
+/// steps are running, it leaves the advance to those steps, which make the
+/// advance after they finish. The sweep can't wait for steps that may be
+/// running a long compaction, and skipping the day's advance would make the
+/// window a day longer for exactly the namespaces that are busiest. The
+/// steps make the advance for the namespace as it is when they finish, as a
+/// sweep would, so an advance left to steps that closed the session is made
+/// in a new session when it's due.
 ///
 /// An advance whose floor moves folds the namespace through its writer
 /// session, and then pauses the session's commits for the fold of what
@@ -322,7 +325,7 @@ struct SchedulerInner {
     timer: Arc<dyn MonotonicTimer>,
     config: SchedulerConfig,
     /// The namespaces whose steps are running.
-    claims: Mutex<HashSet<NamespaceId>>,
+    claims: Mutex<HashMap<NamespaceId, Claim>>,
     slots: Semaphore,
     page_limit: EffectiveLimit,
     stop: MaintenanceCancellation,
@@ -402,8 +405,7 @@ impl Scheduler {
     /// pool doesn't stop the sweep, and a listing failure stops it from
     /// starting more namespaces or pools. The report isn't complete after a
     /// failed listing, a listing that the stop cut short, a failed
-    /// collection, or a namespace whose session steps were running, which the
-    /// sweep doesn't collect.
+    /// collection, or a namespace that the sweep left to its running steps.
     /// After the [`Scheduler`] is stopped, no namespace starts its steps, no
     /// pool starts its collection, and a running compaction unit stops at its
     /// next block.

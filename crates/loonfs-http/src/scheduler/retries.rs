@@ -68,7 +68,8 @@ pub(super) enum MaintenanceCall {
     /// Garbage collection, which also collects the segments of extensions such as the grep
     /// index.
     Gc,
-    /// The retention advance, which only a sweep makes.
+    /// The retention advance, which a sweep makes, or leaves to the steps
+    /// that have the namespace when the sweep reaches it.
     Retention,
     /// The garbage collection of a pool, which only a sweep makes.
     PoolGc,

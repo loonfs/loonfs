@@ -1,6 +1,7 @@
 //! The steps that the scheduler runs for each held session, and the two
 //! host intervals.
 
+use super::calls::{LeftAdvance, Overlap};
 use super::retries::{CallFailure, MaintenanceCall};
 use super::{contain, lock, RunningScheduler, Scheduler, SchedulerState};
 use crate::state::HeldSession;
@@ -53,23 +54,24 @@ impl Scheduler {
         held_ids(&self.inner.namespaces)
     }
 
-    /// Runs the session's due steps, unless other steps of the namespace are
-    /// running.
+    /// Runs the session's due steps, then the retention advance that a sweep
+    /// left to these steps, if it left one.
     async fn run_session(&self, namespace_id: NamespaceId) {
-        let Some(_claim) = self.claim(&namespace_id) else {
-            return;
-        };
-        let Some(_permit) = self.slot().await else {
+        let Some((claim, _permit)) = self.claim(&namespace_id, Overlap::Skip).await else {
             return;
         };
         // Boxed for the same reason as the retention advance: the spawned
         // scheduler's `Send` check overflows on the unboxed due step inside
         // this future.
-        self.run_session_steps(&namespace_id).boxed().await;
+        let left = self.run_session_steps(&namespace_id).boxed().await;
+        self.finish_claim(claim, left).await;
     }
 
     /// Runs the session's metadata step, and then the first due step of
-    /// collection, index, and close.
+    /// collection, index, and close. Returns what [`Scheduler::finish_claim`]
+    /// does with an advance that a sweep left to these steps: it skips the
+    /// advance after the steps end a session that can't maintain its
+    /// namespace.
     ///
     /// The metadata step runs when its retry time has come and the session has
     /// a writer position, and once when the session's tail reaches the
@@ -86,10 +88,10 @@ impl Scheduler {
     ///
     /// A close that fails or panics counts as a failed `close` call, and the
     /// next maintenance interval tries again.
-    async fn run_session_steps(&self, namespace_id: &NamespaceId) {
+    async fn run_session_steps(&self, namespace_id: &NamespaceId) -> LeftAdvance {
         let inner = &self.inner;
         let Some(entry) = inner.namespaces.entry(namespace_id) else {
-            return;
+            return LeftAdvance::Make;
         };
         let (writer, seq, positioned, metadata_due) = {
             let held = lock(&entry);
@@ -134,7 +136,7 @@ impl Scheduler {
                 } else if metadata_settled || self.backoff_at_cap(held.host_state.metadata_retry) {
                     Due::Close(Close::Idle { metadata_settled })
                 } else {
-                    return;
+                    return LeftAdvance::Make;
                 }
             }
         };
@@ -172,7 +174,11 @@ impl Scheduler {
                 result,
                 0,
             );
+            if let Close::Ended = close {
+                return LeftAdvance::Skip;
+            }
         }
+        LeftAdvance::Make
     }
 
     /// Whether a collection step is pending for a held session at `seq`:
