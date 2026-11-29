@@ -3,9 +3,8 @@
 use loonfs_types::format::control::{ForkBasis, NamespaceStatus};
 use loonfs_types::format::manifest::NamespaceManifestPayload;
 use loonfs_types::{ActorId, CommitSeq, NamespaceId, PoolId, WalNo, WriterEpoch};
-use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NamespaceReadState {
     pub namespace_id: NamespaceId,
     pub created_at_ms: u64,
