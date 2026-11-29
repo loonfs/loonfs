@@ -296,12 +296,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
             manifest_bytes: manifest.as_bytes().len() as u64,
             envelope: std::sync::Arc::new(manifest.envelope().clone()),
         };
-        if let Some(current) = current {
-            match classify_current(current, &candidate, expected_predecessor) {
-                ManifestKind::Installable => {}
-                ManifestKind::Settled(outcome) => return Ok(outcome),
-            }
-        }
         assert_legal_successor(manifest.envelope().payload(), current);
         clock.ensure_metadata_publication_budget(namespace_id)?;
         self.put_manifest(manifest, &candidate, current, expected_predecessor, clock)
