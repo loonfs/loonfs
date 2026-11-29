@@ -1137,19 +1137,20 @@ async fn fence_epoch<S: ObjectStore>(
     fence.payload().writer_epoch
 }
 
-/// Checks that a fence put at a number that a collection emptied is dead,
-/// because the check after the put finds the fold's `folded_wal_no` at or
-/// above the fence, and that the acquisition returns `namespace_corrupt`
-/// without a second fence. Only a corrupt store has such a manifest, because
-/// a claim's session publishes nothing between its claim and its fence.
+/// Checks that a fence put at a number that a collection emptied returns
+/// `namespace_corrupt` without a second fence, because the check after the
+/// put finds the fold's manifest of the claim's epoch, which folds the
+/// fence's number. Only a corrupt store has such a manifest, because a
+/// claim's session publishes nothing between its claim and its fence.
 #[tokio::test]
 async fn a_fence_that_its_check_finds_folded_returns_namespace_corrupt() {
     let (_temp_dir, store, namespace_id, acquired) = acquire_over_an_emptied_number(false).await;
-    let error = acquired.expect_err("a dead fence");
-    assert_eq!(error.code(), ErrorCode::NamespaceCorrupt, "{error:?}");
+    let error = acquired.expect_err("a manifest of the claim's epoch after the claim");
     assert_matches!(
         &error,
-        crate::CoreError::NamespaceCorrupt(message) if message.contains("is folded into manifest")
+        crate::CoreError::NamespaceCorrupt(message)
+            if message == "manifest 5 of writer epoch 2 was published after the claim manifest 4 \
+                           of that epoch and before the claim's fence at WAL number 3"
     );
     assert_eq!(
         fence_epoch(&store, &namespace_id, WalNo(3)).await,
@@ -1173,17 +1174,16 @@ async fn a_newer_claim_at_the_check_after_the_fence_fences_the_session() {
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
 }
 
-/// Checks that a fence is live when a manifest of the claim's epoch,
-/// published during the fence put, folds only below the fence. While a gate
-/// parks the fence put at WAL number 3, the store gets a manifest of the
-/// claim's epoch that folds the older session's commit at 2, with
-/// `folded_wal_no` 2. The check after the put finds that newer manifest, the
-/// fence's number is above its `folded_wal_no`, so the acquired anchor ends
-/// with the fence at 3 and the session puts no second fence. Only a corrupt
-/// store has such a manifest, because a claim's session publishes nothing
-/// between its claim and its fence.
+/// Checks that a manifest of the claim's epoch, published during the fence
+/// put, returns `namespace_corrupt` when it folds only below the fence. While
+/// a gate parks the fence put at WAL number 3, the store gets a manifest of
+/// the claim's epoch that folds the older session's commit at 2, with
+/// `folded_wal_no` 2. The check after the put finds that newer manifest, so
+/// the acquisition returns `namespace_corrupt`, and the session puts no
+/// second fence. Only a corrupt store has such a manifest, because a claim's
+/// session publishes nothing between its claim and its fence.
 #[tokio::test]
-async fn a_fence_above_a_newer_manifests_folded_wal_no_is_live() {
+async fn a_newer_manifest_of_the_claims_epoch_below_the_fence_returns_namespace_corrupt() {
     let temp_dir = tempdir().expect("directory");
     let namespace_id = NamespaceId::parse("fence-under-fold").expect("namespace");
     let blocked = BlockingStore::new(
@@ -1221,12 +1221,13 @@ async fn a_fence_above_a_newer_manifests_folded_wal_no_is_live() {
         .await;
         blocked.release();
     });
-    let acquired = acquired.expect("the session is acquired");
-    assert_eq!(acquired.writer.writer_epoch, WriterEpoch(2));
-    let manifest = acquired.anchor.current_manifest();
-    assert_eq!(manifest.payload().writer_epoch, WriterEpoch(2));
-    assert_eq!(manifest.payload().folded_wal_no, WalNo(2));
-    assert_eq!(acquired.anchor.read_state.wal_no, WalNo(3));
+    let error = acquired.expect_err("a manifest of the claim's epoch after the claim");
+    assert_matches!(
+        &error,
+        crate::CoreError::NamespaceCorrupt(message)
+            if message == "manifest 5 of writer epoch 2 was published after the claim manifest 4 \
+                           of that epoch and before the claim's fence at WAL number 3"
+    );
     assert_eq!(
         fence_epoch(store, &namespace_id, WalNo(3)).await,
         WriterEpoch(2)
@@ -1439,19 +1440,8 @@ async fn a_fence_put_that_loses_to_a_corrupt_object_returns_namespace_corrupt() 
     let namespace_id = NamespaceId::parse("fence-retry").expect("namespace");
     let local = LocalFsStore::new(directory.path()).expect("store");
     let (store, _older) = fence_retry_fixture(directory.path(), &namespace_id, &local).await;
-    let mut payload = decode_wal_object_envelope_zstd(
-        &local
-            .get(&wal_object(&namespace_id, &WalNo(1)), None)
-            .await
-            .expect("get")
-            .expect("the older session's fence"),
-    )
-    .expect("decode the fence")
-    .into_payload();
-    // The tail's head is at sequence 3, so a fence at 5 with head 1 breaks
-    // sequence continuity, and its epoch is below the claim's.
-    payload.wal_no = WalNo(5);
-    payload.head_seq = CommitSeq(1);
+    // The fence's epoch is below the claim's.
+    let bytes = corrupt_object_at_five(&local, &namespace_id).await;
     let corrupt = wal_object(&namespace_id, &WalNo(5));
     store.block_next();
     let newer = crate::test_support::namespace_store(&store, &namespace_id);
@@ -1459,13 +1449,7 @@ async fn a_fence_put_that_loses_to_a_corrupt_object_returns_namespace_corrupt() 
     let (acquired, ()) = futures::join!(newer.acquire_writer(&newer_writer), async {
         store.wait_until_blocked().await;
         local
-            .put_if_absent(
-                &corrupt,
-                encode_wal_object_envelope_zstd(payload)
-                    .expect("encode")
-                    .into_bytes()
-                    .into(),
-            )
+            .put_if_absent(&corrupt, bytes)
             .await
             .expect("put the corrupt object");
         store.release();
@@ -1535,4 +1519,125 @@ async fn a_retry_that_wins_its_put_finds_a_claim_whose_fence_is_not_written() {
     );
     let third_acquired = third_acquired.expect("the third process's fence goes above");
     assert_eq!(third_acquired.anchor.read_state.wal_no, WalNo(7));
+}
+
+/// Returns the fence that the older session of [`fence_retry_fixture`] wrote
+/// at WAL number 1, moved to WAL number 5 with head 1, which breaks the
+/// sequence continuity of the older session's tail, whose head is at
+/// sequence 3 after its commits at 2 to 4.
+async fn corrupt_object_at_five(local: &LocalFsStore, namespace_id: &NamespaceId) -> bytes::Bytes {
+    let mut payload = decode_wal_object_envelope_zstd(
+        &local
+            .get(&wal_object(namespace_id, &WalNo(1)), None)
+            .await
+            .expect("get")
+            .expect("the older session's fence"),
+    )
+    .expect("decode the fence")
+    .into_payload();
+    payload.wal_no = WalNo(5);
+    payload.head_seq = CommitSeq(1);
+    encode_wal_object_envelope_zstd(payload)
+        .expect("encode")
+        .into_bytes()
+        .into()
+}
+
+/// Checks that a fence put that succeeds after the retry's load moved the
+/// anchor onto a manifest of the claim's epoch above the claim manifest
+/// returns `namespace_corrupt`, even though that manifest is the newest when
+/// the check after the put runs. While a gate parks the fence put at 5, the
+/// older session commits at 5, the store gets a manifest of the claim's epoch
+/// that folds 5, and the object at 5 is replaced by one that fails
+/// validation. The put at 5 collides, the read above the tip fails, and the
+/// load that follows starts from the planted manifest, so the next put at 6
+/// succeeds with that manifest as the newest.
+#[tokio::test]
+async fn a_fence_put_after_a_load_onto_a_newer_manifest_of_the_claims_epoch_returns_namespace_corrupt(
+) {
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("fence-retry").expect("namespace");
+    let local = LocalFsStore::new(directory.path()).expect("store");
+    let (store, mut older) = fence_retry_fixture(directory.path(), &namespace_id, &local).await;
+    let corrupt = corrupt_object_at_five(&local, &namespace_id).await;
+    store.block_next();
+    let newer = crate::test_support::namespace_store(&store, &namespace_id);
+    let newer_writer = WriterId::parse("writer-b").expect("writer");
+    let (acquired, ()) = futures::join!(newer.acquire_writer(&newer_writer), async {
+        store.wait_until_blocked().await;
+        publish(&mut older, "during")
+            .await
+            .expect("the older session commits at 5");
+        crate::test_support::plant_a_fold_of_the_newest_epoch(
+            directory.path(),
+            &local,
+            &namespace_id,
+            WalNo(5),
+        )
+        .await;
+        let five = wal_object(&namespace_id, &WalNo(5));
+        local.delete(&five).await.expect("delete the commit at 5");
+        local
+            .put_if_absent(&five, corrupt)
+            .await
+            .expect("put the corrupt object");
+        store.release();
+    });
+    assert_matches!(
+        &acquired.expect_err("a manifest of the claim's epoch after the claim"),
+        crate::CoreError::NamespaceCorrupt(message)
+            if message == "manifest 5 of writer epoch 2 was published after the claim manifest 4 \
+                           of that epoch and before the claim's fence at WAL number 6"
+    );
+    assert_eq!(
+        fence_epoch(&local, &namespace_id, WalNo(6)).await,
+        WriterEpoch(2)
+    );
+}
+
+/// Checks that a claim whose manifest put loses to a fold of the writer that
+/// the claim displaces builds its claim on the fold's manifest, puts its
+/// fence, and is acquired. While a gate parks the claim's put at manifest 4,
+/// the older session folds its commit at 2 into manifest 4.
+#[tokio::test]
+async fn a_claim_that_loses_its_put_to_the_displaced_writers_fold_is_acquired() {
+    let temp_dir = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("claim-over-fold").expect("namespace");
+    let blocked = BlockingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::exact(metadata_manifest_object(&namespace_id, &ManifestNo(4))),
+        OperationSelector::PutCreateIfAbsent,
+    );
+    let store = blocked.inner();
+    let setup = context(1_000);
+    crate::test_support::NamespaceFixture::new(store, &namespace_id, &setup)
+        .create()
+        .await
+        .expect("create");
+    let mut older = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(store, &namespace_id),
+        setup.writer_id.clone(),
+    );
+    publish(&mut older, "before")
+        .await
+        .expect("the older session commits at 2");
+    blocked.block_next();
+    let newer = crate::test_support::namespace_store(&blocked, &namespace_id);
+    let newer_writer = WriterId::parse("writer-b").expect("writer");
+    let (acquired, ()) = futures::join!(newer.acquire_writer(&newer_writer), async {
+        blocked.wait_until_blocked().await;
+        older.fold().await.expect("the older session folds 2");
+        blocked.release();
+    });
+    let acquired = acquired.expect("the claim builds on the fold and is acquired");
+    assert_eq!(acquired.writer.writer_epoch, WriterEpoch(2));
+    let manifest = acquired.anchor.current_manifest().payload();
+    assert_eq!(manifest.manifest_no, ManifestNo(5));
+    assert_eq!(manifest.writer_epoch, WriterEpoch(2));
+    assert_eq!(manifest.folded_wal_no, WalNo(2));
+    assert_eq!(acquired.anchor.read_state.wal_no, WalNo(3));
+    assert_eq!(
+        fence_epoch(store, &namespace_id, WalNo(3)).await,
+        WriterEpoch(2)
+    );
 }

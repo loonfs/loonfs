@@ -7,14 +7,14 @@ use crate::manifest::publish::ManifestPublicationOutcome;
 use crate::namespace::control::{ensure_namespace_live, LoadedManifest};
 use crate::namespace::held::Checked;
 use crate::namespace::held::Held;
-use crate::namespace::read_anchor::WriterAnchor;
+use crate::namespace::read_anchor::{ensure_stored_writer_epoch, WriterAnchor};
 use crate::namespace::store::NamespaceStore;
 use crate::time::OperationClock;
-use crate::wal::{extend_tail, prepare_wal_object, publish_wal_object, wal_no_is_unfolded};
+use crate::wal::{extend_tail, prepare_wal_object, publish_wal_object};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::WriterBlock;
 use loonfs_types::format::wal::WalObjectBody;
-use loonfs_types::{WriterEpoch, WriterId};
+use loonfs_types::{ManifestNo, WriterEpoch, WriterId};
 
 /// Captures the writer identity and fencing epoch a session must retain while publishing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,8 +26,7 @@ pub struct AcquiredWriter {
 }
 
 /// A writer epoch that a session acquired: the epoch, and the read anchor
-/// whose tip is the fence and whose manifest is the claim manifest, or a
-/// newer manifest that the check after the fence put loaded.
+/// whose tip is the fence and whose manifest is the claim manifest.
 #[derive(Debug)]
 pub(crate) struct WriterAcquisition {
     pub(crate) writer: AcquiredWriter,
@@ -47,9 +46,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// put: it builds its claim on the manifest that won, for at most
     /// [`MAX_CONTENTION_ATTEMPTS`] puts, after which it returns
     /// `store_contention`. A tombstone returns `namespace_deleted`. After the
-    /// fence's put succeeds, the call checks whether the fence is live (see
-    /// [`Self::put_fence`]). A newest manifest with a higher writer epoch
-    /// returns `writer_fenced`.
+    /// fence's put succeeds, the call checks that the claim manifest is still
+    /// the newest (see [`Self::put_fence`]). A newer manifest with a higher
+    /// writer epoch returns `writer_fenced`, and any other newer manifest
+    /// returns `namespace_corrupt`.
     pub(crate) async fn acquire_writer(&self, writer_id: &WriterId) -> Result<WriterAcquisition> {
         let clock = self.start_clock();
         let acquired_at_ms = clock.request_at_ms();
@@ -86,12 +86,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 }
             };
             // The tail read before the fence put doesn't check the manifest,
-            // because the check after the put does, and that check also
-            // tells whether the fence is live.
+            // because the check after the put does.
             let anchor = self
                 .load_unchecked_writer_anchor(claim.clone(), &acquired)
                 .await?;
-            let anchor = self.put_fence(&acquired, anchor, &clock).await?;
+            let anchor = self
+                .put_fence(&acquired, claim.manifest_no(), anchor, &clock)
+                .await?;
             return Ok(WriterAcquisition {
                 writer: acquired,
                 anchor,
@@ -103,21 +104,18 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 
     /// Puts a fence with `acquired`'s epoch at the tip of `anchor`, and
-    /// checks after the put whether it's live (format spec, "Writer
-    /// ownership"). Returns the writer anchor whose view includes the live
-    /// fence.
+    /// checks after the put that manifest `claim_no`, the claim manifest, is
+    /// still the newest (format spec, "Writer ownership"). Returns the writer
+    /// anchor whose view includes the fence.
     ///
-    /// The fence is live when the anchor's manifest is still the newest, and
-    /// otherwise when its number is above the `folded_wal_no` of the newest
-    /// manifest (see [`wal_no_is_unfolded`]). The newest manifest is the one
-    /// that the writer anchor's load finds (see
-    /// [`Self::load_writer_read_anchor`]), which returns `writer_fenced` for
-    /// another writer's epoch. A fence that the check finds folded returns
-    /// `namespace_corrupt`: only a fold between the claim and the fence
-    /// could fold it, and the claim's epoch is the namespace's, so no other
-    /// process publishes in between. Every put after the first checks the
-    /// publication budget first, and the call returns `store_contention`
-    /// when the budget or the attempts run out.
+    /// When a manifest newer than the claim manifest exists, the call loads
+    /// the newest manifest. A higher writer epoch returns `writer_fenced`,
+    /// and any other epoch returns `namespace_corrupt`, whatever that
+    /// manifest folds, because the claim's session publishes nothing between
+    /// its claim and its fence and no other process publishes under the
+    /// claim's epoch. Every put after the first checks the publication
+    /// budget first, and the call returns `store_contention` when the budget
+    /// or the attempts run out.
     ///
     /// A put that finds its number taken, by a commit of the writer that the
     /// claim displaced, puts the fence again at the new tip. The displaced
@@ -142,6 +140,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     async fn put_fence(
         &self,
         acquired: &AcquiredWriter,
+        claim_no: ManifestNo,
         anchor: WriterAnchor,
         clock: &OperationClock,
     ) -> Result<WriterAnchor> {
@@ -179,29 +178,29 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 Err(error) => return Err(error),
             }
             let put_head = head.after_wal_object(prepared.envelope().payload());
-            if self.check_newest(&mut anchor.held, clock.origin()).await? == Checked::Newest {
+            let checked = self.check_newest(&mut anchor.held, clock.origin()).await?;
+            if checked == Checked::Newest && anchor.held.manifest_no() == claim_no {
                 anchor.read_state = put_head;
                 anchor
                     .tail
                     .push_published(prepared.envelope().clone(), prepared.as_bytes().len());
                 return Ok(WriterAnchor(anchor));
             }
-            // The old anchor's decoded WAL tail is dropped before the newest
-            // manifest's load, so at most one decoded tail is in memory during
-            // the check.
-            drop(anchor);
-            let anchor = self
-                .load_writer_read_anchor(acquired, clock.observe())
-                .await?;
+            let newest = self.load_current_basis(clock.observe()).await?;
+            let newest = newest.manifest().payload();
+            ensure_stored_writer_epoch(newest, acquired)?;
             let wal_no = put_head.wal_no;
-            if wal_no_is_unfolded(wal_no, anchor.current_manifest().folded_wal_no()) {
-                return Ok(anchor);
+            if newest.manifest_no > claim_no {
+                return Err(CoreError::NamespaceCorrupt(format!(
+                    "manifest {} of writer epoch {} was published after the claim manifest \
+                     {claim_no} of that epoch and before the claim's fence at WAL number {wal_no}",
+                    newest.manifest_no, acquired.writer_epoch
+                )));
             }
             return Err(CoreError::NamespaceCorrupt(format!(
-                "the fence of writer epoch {} at WAL number {wal_no} is folded into manifest {}, \
-                 which was published after the claim of that epoch",
-                acquired.writer_epoch,
-                anchor.current_manifest().payload().manifest_no
+                "the check after the fence of writer epoch {} at WAL number {wal_no} found the \
+                 claim manifest {claim_no} replaced, but the newest manifest is manifest {}",
+                acquired.writer_epoch, newest.manifest_no
             )));
         }
         Err(CoreError::contention_exhausted(

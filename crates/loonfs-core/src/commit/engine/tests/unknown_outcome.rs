@@ -64,8 +64,9 @@ fn holding_store(
 /// `gamma` from a fresh discovery would plan it at 3, and its put there
 /// would succeed and acknowledge a commit that no reader replays. A session
 /// without its epoch puts the fence first, and the check after that put
-/// finds the number emptied and folded, so `gamma` returns
-/// `namespace_corrupt` and no commit is acknowledged at that number.
+/// finds the fold's manifest of the claim's epoch, published after the
+/// claim, so `gamma` returns `namespace_corrupt` and no commit is
+/// acknowledged at that number.
 ///
 /// With one writer per namespace a store can't get into this state, because
 /// only the claim's own session publishes under its epoch and it publishes
@@ -117,7 +118,7 @@ async fn a_stalled_put_after_an_unknown_outcome_is_never_written_at_an_emptied_n
     .await;
     assert_matches!(
         gamma,
-        Err(CoreError::NamespaceCorrupt(message)) if message.contains("is folded into manifest")
+        Err(CoreError::NamespaceCorrupt(message)) if message.contains("after the claim manifest")
     );
     assert_readable(&local, &namespace_id, &["alpha", "beta"]).await;
 }
@@ -207,8 +208,9 @@ async fn assert_readable(local: &LocalFsStore, namespace_id: &NamespaceId, names
 /// the future. The session's next publication, of `gamma`, claims and then
 /// stalls before its fence put while the put of `beta` is written at 3,
 /// folded and collected. A session that kept its epoch would plan `gamma`
-/// at 3 and acknowledge a commit that no reader replays. The claim's fence
-/// finds its number folded instead, and `gamma` returns `namespace_corrupt`.
+/// at 3 and acknowledge a commit that no reader replays. The check after
+/// the claim's fence finds the fold's manifest of the claim's epoch instead,
+/// and `gamma` returns `namespace_corrupt`.
 ///
 /// As in
 /// [`a_stalled_put_after_an_unknown_outcome_is_never_written_at_an_emptied_number`],
@@ -259,7 +261,7 @@ async fn a_dropped_publish_future_leaves_the_session_without_its_epoch() {
     .await;
     assert_matches!(
         gamma,
-        Err(CoreError::NamespaceCorrupt(message)) if message.contains("is folded into manifest")
+        Err(CoreError::NamespaceCorrupt(message)) if message.contains("after the claim manifest")
     );
     assert_readable(&local, &namespace_id, &["alpha", "beta"]).await;
 }
