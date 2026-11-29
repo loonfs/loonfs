@@ -9,7 +9,8 @@ use loonfs_core::cache::{CachedHead, HeadAndWalTailCache, SharedCheck, WalTailCa
 use loonfs_core::control::{Held, HeldManifestForm, LoadedManifest};
 use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
 use loonfs_core::publish::{
-    FollowOutcome, PositionCheck, PublishedLock, PublishedManifest, WriterPosition,
+    FollowOutcome, LockedWriterSessionStatus, PositionCheck, SharedWriterSessionStatus,
+    WriterPosition,
 };
 use loonfs_core::CoreError;
 use loonfs_core::Phase;
@@ -66,16 +67,18 @@ pub(crate) enum CheckedPosition {
 /// commit. A manifest that this runtime publishes moves the position that
 /// the slot returns at once, without waiting for the engine, because the
 /// slot brings the position up to the session's newest published manifest
-/// each time it returns the position (see [`PublishedManifest::follow`]).
+/// each time it returns the position (see
+/// [`SharedWriterSessionStatus::follow`]).
 #[derive(Debug)]
 pub(crate) struct ReadPositionSlot {
     /// The runtime's read cache, where [`Self::clear`] installs the position
     /// as the namespace's cached head, with the position's tail.
     head_and_wal_tail_cache: Arc<HeadAndWalTailCache>,
-    /// The newest manifest that the session's runtime published.
-    published: PublishedManifest,
+    /// The session's status, with the newest manifest that the session's
+    /// runtime published.
+    status: SharedWriterSessionStatus,
     /// The position as the engine's last release stored it, or as the slot
-    /// last brought it up to `published`.
+    /// last brought it up to the newest manifest in `status`.
     position: Mutex<Option<Arc<WriterPosition>>>,
     /// The session's checks of the position, which the reads that need a
     /// check share, and whether each confirmed the position.
@@ -94,15 +97,14 @@ pub(crate) enum FollowedSlot {
 
 impl ReadPositionSlot {
     /// Returns an empty slot for a writer session in the runtime whose read
-    /// cache is `head_and_wal_tail_cache`, and whose newest published
-    /// manifest is `published`.
+    /// cache is `head_and_wal_tail_cache`, and whose status is `status`.
     pub(crate) fn new(
         head_and_wal_tail_cache: Arc<HeadAndWalTailCache>,
-        published: PublishedManifest,
+        status: SharedWriterSessionStatus,
     ) -> Self {
         Self {
             head_and_wal_tail_cache,
-            published,
+            status,
             position: Mutex::default(),
             check: SharedCheck::default(),
         }
@@ -117,14 +119,8 @@ impl ReadPositionSlot {
             .expect("the read position lock should not be poisoned")
     }
 
-    /// Returns the newest manifest that the session's runtime published,
-    /// which the slot's position follows.
-    pub(crate) fn published(&self) -> &PublishedManifest {
-        &self.published
-    }
-
-    /// Brings the stored position up to the manifest that `published`, the
-    /// slot's locked [`PublishedManifest`], records, and stores it, or
+    /// Brings the stored position up to the manifest that `status` (the
+    /// slot's locked [`SharedWriterSessionStatus`]) records, and stores it, or
     /// removes it when it can't move there, and returns the position that
     /// it replaced.
     ///
@@ -133,18 +129,21 @@ impl ReadPositionSlot {
     /// [`Self::record_check`]) either comes first, and its position is the
     /// one that follows, or comes after, and finds the position replaced.
     /// The caller passes the result to [`Self::finish_follow`] once it has
-    /// unlocked `published`, because dropping the replaced position can free
+    /// unlocked `status`, because dropping the replaced position can free
     /// a large WAL tail, and a removed position's tail goes into the read
     /// cache.
-    #[must_use = "finish the follow once the published manifest is unlocked"]
-    pub(crate) fn follow_stored(&self, published: &PublishedLock<'_>) -> Option<FollowedSlot> {
+    #[must_use = "finish the follow once the session's status is unlocked"]
+    pub(crate) fn follow_stored(
+        &self,
+        status: &LockedWriterSessionStatus<'_>,
+    ) -> Option<FollowedSlot> {
         assert!(
-            published.is_lock_of(&self.published),
-            "a slot follows its own session's published manifest"
+            status.is_lock_of(&self.status),
+            "a slot follows its own session's status"
         );
         let mut slot = self.lock();
         let stored = slot.as_ref()?;
-        match published.follow(stored) {
+        match status.follow(stored) {
             FollowOutcome::Unchanged => None,
             FollowOutcome::Moved(moved) => {
                 slot.replace(Arc::new(*moved)).map(FollowedSlot::Replaced)
@@ -153,8 +152,8 @@ impl ReadPositionSlot {
         }
     }
 
-    /// Finishes [`Self::follow_stored`] once the published manifest is
-    /// unlocked: drops the replaced position, or hands a removed position
+    /// Finishes [`Self::follow_stored`] once the session's status is
+    /// unlocked. It drops the replaced position, or hands a removed position
     /// over as [`Self::current`] does.
     pub(crate) fn finish_follow(&self, followed: Option<FollowedSlot>) {
         match followed {
@@ -178,7 +177,7 @@ impl ReadPositionSlot {
     /// the release drops it (see `NamespacePublisher::follow_published`).
     pub(crate) fn current(&self) -> Option<Arc<WriterPosition>> {
         let stored = self.lock().clone()?;
-        self.apply(&stored, self.published.follow(&stored))
+        self.apply(&stored, self.status.follow(&stored))
     }
 
     /// Applies `outcome`, where `stored` goes once it follows the session's

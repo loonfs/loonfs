@@ -1038,7 +1038,7 @@ async fn a_manifest_published_over_the_sessions_own_fold_moves_the_position() {
             .writer_position()
             .map(|position| position.basis().checked().clone()),
         engine
-            .published_manifest()
+            .session_status()
             .recorded()
             .map(|published| published.checked().clone())
     );
@@ -1221,7 +1221,7 @@ pub(super) async fn advance_in_session<S: ObjectStore>(
         "the advance publishes its floor"
     );
     engine
-        .published_manifest()
+        .session_status()
         .recorded()
         .expect("the session records the manifest it published")
 }

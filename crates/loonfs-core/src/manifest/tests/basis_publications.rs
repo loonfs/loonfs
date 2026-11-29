@@ -57,7 +57,7 @@ async fn republish<S: ObjectStore + ?Sized>(
         .publish_manifest_in_turn(lane.lock().await.acquired_turn(), payload, deadline)
         .await;
     let fenced = matches!(
-        *lane.published_manifest().lock(),
+        *lane.session_status().lock(),
         crate::publish::WriterSessionStatus::Fenced(_)
     );
     (published, fenced)

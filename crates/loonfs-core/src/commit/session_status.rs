@@ -1,7 +1,8 @@
-//! [`PublishedManifest`], a writer session's status with the newest manifest
-//! that the session published under its writer epoch, and [`KeptPosition`],
-//! the commit engine's position, which follows that manifest each time the
-//! engine reads or takes it.
+//! [`SharedWriterSessionStatus`], a writer session's status with the newest
+//! manifest that the session published under its writer epoch, which the
+//! session's queues share, and [`KeptPosition`], the commit engine's
+//! position, which follows that manifest each time the engine reads or takes
+//! it.
 
 use super::engine::WriterSessionStatus;
 use super::publication_lane::PublicationLane;
@@ -13,7 +14,7 @@ use crate::namespace::writer_epoch::AcquiredWriter;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// One writer session's status with its newest published manifest, which
-/// the session's commit engine and the runtime share.
+/// the session's commit queue, its publication lane and the runtime share.
 ///
 /// While the session has its writer epoch, the status includes the newest
 /// manifest that the session published for its namespace. A claim sets the
@@ -38,20 +39,20 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// session's own newest one, and a session without its epoch has no
 /// position. A manifest at or below the recorded one never replaces it.
 ///
-/// Every taker of the mutex, this type's and the runtime's through
-/// [`WriterSessionStatusView`](super::engine::WriterSessionStatusView),
-/// takes the status even when the mutex is poisoned. The runtime contains
-/// a panic in a unit of work and keeps running, and it keeps the view's
-/// guard across its own code, so a panic there poisons the mutex. A put's
-/// end runs while its task unwinds, too (see
-/// [`SessionEpoch`](super::session_epoch::SessionEpoch)), and a second
+/// The runtime reads the status through [`Self::lock`]. The guard can't
+/// change the status outside this crate, because every method that changes
+/// the status is `pub(crate)`. Every taker of the mutex takes the status even when the
+/// mutex is poisoned. The runtime contains a panic in a unit of work and
+/// keeps running, and it keeps the guard across its own code, so a panic
+/// there poisons the mutex. A put's end runs while its task unwinds, too
+/// (see [`SessionEpoch`](super::session_epoch::SessionEpoch)), and a second
 /// panic there would abort the process. Each change under the mutex is one
 /// assignment of the status, so a poisoned mutex still has a status that
 /// was set whole.
 #[derive(Debug, Clone, Default)]
-pub struct PublishedManifest(pub(super) Arc<Mutex<WriterSessionStatus>>);
+pub struct SharedWriterSessionStatus(Arc<Mutex<WriterSessionStatus>>);
 
-/// Where [`PublishedManifest::follow`] leaves a position.
+/// Where [`SharedWriterSessionStatus::follow`] leaves a position.
 #[derive(Debug)]
 pub enum FollowOutcome {
     /// The position is at or above the recorded manifest, so it stays where
@@ -68,22 +69,22 @@ pub enum FollowOutcome {
     Dropped,
 }
 
-impl PublishedManifest {
+impl SharedWriterSessionStatus {
     /// Locks the session's status. While the caller has the lock, no
     /// publication records a manifest and the epoch neither starts nor ends,
     /// so a caller that brings a position up to the recorded manifest and
     /// stores it under the lock can't miss a publication that's recorded
     /// meanwhile, or an end of the epoch.
-    pub fn lock(&self) -> PublishedLock<'_> {
-        PublishedLock {
-            published: self,
+    pub fn lock(&self) -> LockedWriterSessionStatus<'_> {
+        LockedWriterSessionStatus {
+            shared: self,
             // Dropping a replaced position and handing a dropped one's tail
             // to the read cache happen after the unlock.
             status: self.0.lock().unwrap_or_else(PoisonError::into_inner),
         }
     }
 
-    /// Records `published` (see [`PublishedLock::record`]). Only an item of
+    /// Records `published` (see [`LockedWriterSessionStatus::record`]). Only an item of
     /// the session's publication lane records a manifest (see
     /// [`LaneTurn::record`](super::publication_lane::LaneTurn::record)).
     pub(crate) fn record(&self, published: &Held<LoadedManifest>) {
@@ -100,7 +101,7 @@ impl PublishedManifest {
     }
 
     /// Returns where `position` goes once it's brought up to the recorded
-    /// manifest (see [`PublishedLock::follow`]).
+    /// manifest (see [`LockedWriterSessionStatus::follow`]).
     pub fn follow(&self, position: &WriterPosition) -> FollowOutcome {
         self.lock().follow(position)
     }
@@ -147,15 +148,16 @@ impl PublishedManifest {
     }
 }
 
-/// A locked [`PublishedManifest`], from [`PublishedManifest::lock`], which
-/// derefs to the session's status for reading.
+/// A locked [`SharedWriterSessionStatus`], from
+/// [`SharedWriterSessionStatus::lock`], which derefs to the session's status
+/// for reading.
 #[derive(Debug)]
-pub struct PublishedLock<'a> {
-    published: &'a PublishedManifest,
+pub struct LockedWriterSessionStatus<'a> {
+    shared: &'a SharedWriterSessionStatus,
     status: MutexGuard<'a, WriterSessionStatus>,
 }
 
-impl std::ops::Deref for PublishedLock<'_> {
+impl std::ops::Deref for LockedWriterSessionStatus<'_> {
     type Target = WriterSessionStatus;
 
     fn deref(&self) -> &WriterSessionStatus {
@@ -163,10 +165,10 @@ impl std::ops::Deref for PublishedLock<'_> {
     }
 }
 
-impl PublishedLock<'_> {
-    /// Returns whether this is the lock of `published`.
-    pub fn is_lock_of(&self, published: &PublishedManifest) -> bool {
-        Arc::ptr_eq(&self.published.0, &published.0)
+impl LockedWriterSessionStatus<'_> {
+    /// Returns whether this is the lock of `shared`.
+    pub fn is_lock_of(&self, shared: &SharedWriterSessionStatus) -> bool {
+        Arc::ptr_eq(&self.shared.0, &shared.0)
     }
 
     /// Sets the session's status to `status`.
@@ -246,7 +248,7 @@ impl PublishedLock<'_> {
 }
 
 /// The commit engine's position, which the engine can read only brought up
-/// to the session's [`PublishedManifest`].
+/// to the newest manifest in the session's [`SharedWriterSessionStatus`].
 ///
 /// The position is private to this module, so every read of it goes through
 /// [`Self::get`] or [`Self::take`], which follow the recorded manifest.
@@ -294,20 +296,23 @@ impl KeptPosition {
         self.position = self.followed(position);
     }
 
-    /// Brings the stored position up to the manifest that `published`, this
-    /// position's locked [`PublishedManifest`], records, stores it, and
-    /// returns the position that it replaced. A session without its writer
-    /// epoch, such as a fenced one, keeps none (see
-    /// [`PublishedLock::follow`]).
-    pub(crate) fn follow_stored(&mut self, published: &PublishedLock<'_>) -> ReplacedPositions {
+    /// Brings the stored position up to the manifest that `status` (this
+    /// position's locked [`SharedWriterSessionStatus`]) records, stores it,
+    /// and returns the position that it replaced. A session without its
+    /// writer epoch, such as a fenced one, keeps none (see
+    /// [`LockedWriterSessionStatus::follow`]).
+    pub(crate) fn follow_stored(
+        &mut self,
+        status: &LockedWriterSessionStatus<'_>,
+    ) -> ReplacedPositions {
         assert!(
-            published.is_lock_of(self.lane.published_manifest()),
-            "a position follows its own session's published manifest"
+            status.is_lock_of(self.lane.session_status()),
+            "a position follows its own session's status"
         );
         let engine = match self
             .position
             .as_ref()
-            .map(|position| published.follow(position))
+            .map(|position| status.follow(position))
         {
             None | Some(FollowOutcome::Unchanged) => None,
             Some(FollowOutcome::Moved(moved)) => self.position.replace(*moved),
@@ -323,16 +328,22 @@ impl KeptPosition {
         self.position.as_ref()
     }
 
+    /// Returns the session's status, whose newest manifest the position
+    /// follows.
+    pub(crate) fn session_status(&self) -> &SharedWriterSessionStatus {
+        self.lane.session_status()
+    }
+
     /// Drops the position.
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn drop_position(&mut self) {
         self.position = None;
     }
 
     /// Returns `position` brought up to the recorded manifest, or `None` when
-    /// it can't move there. The published manifest is locked only for the
+    /// it can't move there. The session's status is locked only for the
     /// follow, and `position` is dropped after the unlock.
     fn followed(&self, position: WriterPosition) -> Option<WriterPosition> {
-        match self.lane.published_manifest().follow(&position) {
+        match self.lane.session_status().follow(&position) {
             FollowOutcome::Unchanged => Some(position),
             FollowOutcome::Moved(moved) => Some(*moved),
             FollowOutcome::Dropped => None,
@@ -343,11 +354,10 @@ impl KeptPosition {
 /// The engine's position that a follow of the stored position replaced
 /// (see [`KeptPosition::follow_stored`]).
 ///
-/// The caller drops this once it has unlocked the session's published
-/// manifest, because the position can be the last owner of a large WAL
-/// tail.
+/// The caller drops this once it has unlocked the session's status, because
+/// the position can be the last owner of a large WAL tail.
 #[derive(Debug)]
-#[must_use = "drop the replaced positions once the published manifest is unlocked"]
+#[must_use = "drop the replaced positions once the session's status is unlocked"]
 pub struct ReplacedPositions {
     _engine: Option<WriterPosition>,
 }
@@ -379,8 +389,8 @@ mod tests {
                 checked.clone(),
             )
         };
-        let published = PublishedManifest::default();
-        published.lock().acquire(
+        let status = SharedWriterSessionStatus::default();
+        status.lock().acquire(
             AcquiredWriter {
                 writer_id: loonfs_test_support::ids::writer_id("writer-a"),
                 writer_epoch: loonfs_types::WriterEpoch(1),
@@ -388,9 +398,9 @@ mod tests {
             manifest(1),
         );
         for (recorded, expected) in [(3, 3), (2, 3), (3, 3), (4, 4)] {
-            published.record(&manifest(recorded));
+            status.record(&manifest(recorded));
             assert_eq!(
-                published.recorded().as_ref().map(Held::manifest_no),
+                status.recorded().as_ref().map(Held::manifest_no),
                 Some(ManifestNo(expected)),
                 "after recording manifest {recorded}"
             );

@@ -1,7 +1,7 @@
 //! [`SessionEpoch`], through which a writer session sends every put that it
 //! makes as the namespace's writer.
 
-use super::published_manifest::PublishedManifest;
+use super::session_status::SharedWriterSessionStatus;
 use crate::error::Result;
 use crate::namespace::head_cache::HeadAndWalTailCache;
 use crate::namespace::store::NamespaceStore;
@@ -29,7 +29,7 @@ use std::future::Future;
 /// the put, so the next read loads the head from the store instead.
 #[derive(Debug)]
 pub(crate) struct SessionEpoch<'a> {
-    session: &'a PublishedManifest,
+    session: &'a SharedWriterSessionStatus,
     heads: &'a HeadAndWalTailCache,
     namespace_id: &'a NamespaceId,
 }
@@ -37,7 +37,10 @@ pub(crate) struct SessionEpoch<'a> {
 impl<'a> SessionEpoch<'a> {
     /// Returns the epoch of the session of `namespace` whose status
     /// `session` keeps.
-    pub(crate) fn new<S>(session: &'a PublishedManifest, namespace: &'a NamespaceStore<S>) -> Self {
+    pub(crate) fn new<S>(
+        session: &'a SharedWriterSessionStatus,
+        namespace: &'a NamespaceStore<S>,
+    ) -> Self {
         Self {
             session,
             heads: &namespace.head_and_wal_tail_cache,
@@ -98,7 +101,7 @@ mod tests {
     /// epoch while both are in flight.
     #[tokio::test]
     async fn a_known_outcome_does_not_restore_the_epoch_after_the_other_queues_unknown_outcome() {
-        let session = PublishedManifest::default();
+        let session = SharedWriterSessionStatus::default();
         session.lock().acquire(
             AcquiredWriter {
                 writer_id: loonfs_test_support::ids::writer_id("writer-a"),

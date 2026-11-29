@@ -127,7 +127,7 @@ async fn a_sessions_advance_orders_its_restores_around_the_floor() {
     assert_eq!(report.value, expired_seq);
     assert_eq!(report.basis, UnitBasis::Store, "the advance publishes");
     let floor = engine
-        .published_manifest()
+        .session_status()
         .recorded()
         .expect("the manifest with the floor");
     assert_eq!(floor.manifest().payload().retention_floor_seq, expired_seq);
@@ -205,7 +205,7 @@ async fn an_advance_publishes_its_floor_in_a_manifest_and_puts_no_wal_object() {
     );
     assert_eq!(report.basis, UnitBasis::Store, "the advance publishes");
     let floor = engine
-        .published_manifest()
+        .session_status()
         .recorded()
         .expect("the manifest with the floor");
     let floor = floor.manifest().payload();

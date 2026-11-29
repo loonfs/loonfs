@@ -290,7 +290,7 @@ async fn a_fold_moves_the_read_position_while_a_commits_put_is_in_flight() {
             .expect("the snapshot's fold doesn't wait for the commit's put")
             .expect("snapshot");
             assert_matches!(
-                *namespace.session().publisher.session.lock(),
+                *namespace.session().publisher.lane.session_status().lock(),
                 WriterSessionStatus::Acquired { .. },
                 "the session keeps its epoch while the commit's put is in flight"
             );
@@ -865,7 +865,7 @@ async fn writer_with_a_long_staleness(store: SharedStore) -> crate::LoonFs<crate
 async fn wait_for_the_epoch_to_end(namespace: &crate::Namespace<crate::Writable>) {
     bounded(Duration::from_secs(10), async {
         while matches!(
-            *namespace.session().publisher.session.lock(),
+            *namespace.session().publisher.lane.session_status().lock(),
             WriterSessionStatus::Acquired { .. }
         ) {
             tokio::task::yield_now().await;

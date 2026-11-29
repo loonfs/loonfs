@@ -52,7 +52,7 @@ impl NamespacePublisher {
             // The session's newest published manifest is the manifest that
             // its position follows, so its floor is the position's floor,
             // read without a request.
-            let reached = match &*self.session.lock() {
+            let reached = match &*self.lane.session_status().lock() {
                 WriterSessionStatus::Acquired { writer, published } => {
                     let retention_floor_seq = published.manifest().retention_floor_seq();
                     (retention_floor_seq >= target)
