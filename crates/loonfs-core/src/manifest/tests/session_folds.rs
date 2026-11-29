@@ -219,10 +219,13 @@ async fn a_session_fold_sends_these_requests_in_order() {
 /// tip, and one whose head isn't the end of a commit in the position's tail
 /// each drop it.
 ///
-/// A session that publishes only through its lane reaches the first of
-/// these (a manifest it already has) and the tombstone and the claim (its
-/// own deletion and another writer's claim), and the other three guard
-/// against a store that the format didn't write.
+/// The session's own lane publishes the tombstone (its own deletion), and
+/// another writer's claim publishes the manifest of another epoch, but the
+/// session status's `follow` never moves a position onto either one,
+/// because the session records no tombstone and `follow` drops a position
+/// of another epoch. No publication of the session matches the other three, which the
+/// test plants in the store, so their refusals protect against a fault in
+/// the process.
 #[tokio::test]
 async fn a_position_moves_only_onto_a_later_fold_of_its_own_head_and_epoch() {
     /// Returns a writer that committed once, its position, and the
