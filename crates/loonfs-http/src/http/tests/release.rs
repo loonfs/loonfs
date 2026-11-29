@@ -56,6 +56,7 @@ async fn a_release_returns_released_for_an_open_session_and_not_writer_otherwise
             "namespace_id": "released",
             "outcome": "released",
             "drained_commits": 0,
+            "tail_folded": true,
         })
     );
     assert_eq!(writer_epoch(&state, &released).await, epoch, "no claim");
@@ -70,6 +71,43 @@ async fn a_release_returns_released_for_an_open_session_and_not_writer_otherwise
     let uri = format!("/v0/maintenance/namespaces/{released}/release");
     let (status, _, bytes) = fixtures::send(&router, request("POST", &uri, Some("{}"), &[])).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bytes:?}");
+}
+
+/// Checks that a release whose fold can't put its manifest still returns
+/// `released`, reports the tail unfolded, and claims nothing, so the next
+/// writer replays the tail that the release left.
+#[tokio::test]
+async fn a_release_whose_fold_fails_returns_released_with_the_tail_unfolded() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("unfolded-release");
+    let failing = Arc::new(loonfs_test_support::stores::FailStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::manifest(&namespace_id),
+        loonfs_test_support::stores::OperationSelector::PutCreateIfAbsent,
+        loonfs_test_support::stores::InjectedError::Transport("manifest puts refused".to_owned()),
+    ));
+    let (router, state) = test_app(
+        test_options(directory.path(), "unfolded-release-host"),
+        options_with_store(failing.clone()),
+    )
+    .await
+    .expect("host");
+    create_namespace(&state, &namespace_id).await;
+    create_directory(&router, &namespace_id, "/unfolded").await;
+    let epoch = writer_epoch(&state, &namespace_id).await;
+
+    failing.fail_all();
+    assert_eq!(
+        release(&router, &namespace_id).await,
+        serde_json::json!({
+            "namespace_id": "unfolded-release",
+            "outcome": "released",
+            "drained_commits": 0,
+            "tail_folded": false,
+        })
+    );
+    failing.clear();
+    assert_eq!(writer_epoch(&state, &namespace_id).await, epoch, "no claim");
 }
 
 /// Pins the store requests of the first commit that a second server sends

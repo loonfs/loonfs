@@ -293,8 +293,9 @@ pub trait WriterSessions: Send + Sync {
     ///
     /// The close refuses new work through every clone of the session's
     /// handle with `writer_session_closed`, drains the admitted commits,
-    /// cancels the compaction, and waits for a running fold. A release that
-    /// arrives during a close of the session joins it and returns its
+    /// cancels the compaction, waits for a running fold, and folds what is
+    /// left of the tail, which the report's `tail_folded` records. A release
+    /// that arrives during a close of the session joins it and returns its
     /// report. An open that arrives during the close waits for it and then
     /// opens a new session, whose first publication claims the namespace
     /// back ([Writer topology and fencing](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#53-writer-topology-and-fencing)).

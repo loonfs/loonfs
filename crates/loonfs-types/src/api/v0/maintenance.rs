@@ -139,6 +139,14 @@ pub enum ReleaseWriterSessionOutcome {
     Released {
         /// The number of commits that the session had admitted and that the release waited for.
         drained_commits: u64,
+        /// Whether the release left the namespace's WAL tail folded, so the next writer replays
+        /// no commit of this server. `false` when the release's fold failed, and when the
+        /// session had no position or lost its writer epoch, so the release didn't fold. A
+        /// session has no position when it hasn't published since it opened, or when it dropped
+        /// its position after a put whose outcome is unknown or a failed load. The move is safe
+        /// either way, because the next writer's claim fences this server, and that writer
+        /// replays the tail that the release left.
+        tail_folded: bool,
     },
     /// The server had no open writer session for the namespace, or another writer fenced the
     /// session during the release. A release that finds no open session changes nothing.

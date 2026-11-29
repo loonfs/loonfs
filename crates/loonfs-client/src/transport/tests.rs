@@ -1180,6 +1180,7 @@ async fn a_release_retries_past_the_operation_deadline_until_an_attempt_returns(
                     "namespace_id": "demo",
                     "outcome": "released",
                     "drained_commits": 1,
+                    "tail_folded": true,
                 });
                 Ok::<_, TransportError>(
                     Response::builder()
@@ -1221,7 +1222,10 @@ async fn a_release_retries_past_the_operation_deadline_until_an_attempt_returns(
     let response = release.await.expect("the third attempt's release");
     assert_eq!(
         response.outcome,
-        loonfs_types::ReleaseWriterSessionOutcome::Released { drained_commits: 1 }
+        loonfs_types::ReleaseWriterSessionOutcome::Released {
+            drained_commits: 1,
+            tail_folded: true,
+        }
     );
     assert_eq!(calls.load(Ordering::SeqCst), 3);
 }
