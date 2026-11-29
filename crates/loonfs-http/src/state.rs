@@ -80,8 +80,8 @@ pub struct HttpConfig {
     pub content_token_secret: SecretString,
     /// Milliseconds that a request runs before the HTTP API cancels it and
     /// returns 503 `outcome_unknown` with cause `deadline`. Content reads,
-    /// proxied uploads, maintenance jobs, and the store probe aren't
-    /// cancelled.
+    /// proxied uploads, maintenance jobs, the release of a writer
+    /// session, and the store probe aren't cancelled.
     pub request_deadline_ms: u64,
     /// How the HTTP API authenticates requests.
     pub auth_policy: AuthPolicy,
@@ -385,9 +385,9 @@ impl<S: HostState> Namespaces<S> {
     ///
     /// The close runs in a task that removes the entry from the table when
     /// the close ends, so a close runs to its end and leaves the table clean
-    /// even when every caller that waits for it is dropped. The task only
-    /// waits for the session's work, which the runtime's drain already
-    /// waits for, and then edits the table. A panic inside the close becomes
+    /// even when every caller that waits for it is dropped. The task waits
+    /// for the session's work, which the runtime's drain also waits for,
+    /// and then removes the entry. A panic inside the close becomes
     /// an error, so every waiter gets the error. A shared future that
     /// panicked would panic again for every later open of the namespace.
     fn begin_close(

@@ -13,6 +13,7 @@ mod namespace_listing;
 mod namespaces;
 mod ranged_reads;
 mod read_consistency;
+mod release;
 mod snapshot_deletion;
 mod surface;
 mod usage;
@@ -170,6 +171,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "no_provider_timestamp",
     "no_replace",
     "not_idempotent",
+    "not_writer",
     "operation_id",
     "operation_index",
     "publication_budget",

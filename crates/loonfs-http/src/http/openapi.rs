@@ -73,6 +73,7 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
         crate::http::handlers_snapshots::get_snapshot_record,
         crate::http::handlers_maintenance::run_maintenance_job,
         crate::http::handlers_maintenance::run_pool_maintenance_job,
+        crate::http::handlers_maintenance::release_writer_session,
         crate::http::handlers_query::grep,
         crate::http::handlers_query::get_grep_index,
         crate::http::handlers_query::enable_grep_index,

@@ -1,5 +1,5 @@
-//! The snapshot inventory, maintenance jobs, store probes, and grep
-//! maintenance.
+//! The snapshot inventory, maintenance jobs, the release of a writer
+//! session, store probes, and grep maintenance.
 
 use crate::operations;
 use crate::transport::QueryBuilder;
@@ -7,10 +7,10 @@ use crate::{Client, ClientError, Result};
 use loonfs_types::{
     AdvanceRetentionRequest, AdvanceRetentionResponse, GcRequest, GcResponse,
     ListSnapshotRecordsResponse, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
-    NamespaceDiagnostics, NamespaceId, PageRequest, Pager, PoolGcResponse, PoolId, RetentionWindow,
-    RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
-    RunPoolMaintenanceJobResponse, SetRetentionWindowRequest, SetRetentionWindowResponse,
-    SnapshotId, SnapshotRecord,
+    NamespaceDiagnostics, NamespaceId, PageRequest, Pager, PoolGcResponse, PoolId,
+    ReleaseWriterSessionResponse, RetentionWindow, RunMaintenanceJobRequest,
+    RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
+    SetRetentionWindowRequest, SetRetentionWindowResponse, SnapshotId, SnapshotRecord,
 };
 use loonfs_types::{GrepIndex, ProbeStoreRequest, ProbeStoreResponse};
 
@@ -104,6 +104,24 @@ impl Client {
                 .json(request)?,
         )
         .await
+    }
+
+    /// Closes the server's writer session of the namespace, for a planned
+    /// move of the namespace to another server (maintenance API group).
+    ///
+    /// The server claims the namespace back at its next write, maintenance
+    /// job, or sweep with work due, so a caller stops those first.
+    /// Idempotent.
+    pub async fn release_writer_session(
+        &self,
+        namespace_id: &NamespaceId,
+    ) -> Result<ReleaseWriterSessionResponse> {
+        let url = format!(
+            "{}/v0/maintenance/namespaces/{namespace_id}/release",
+            self.base_url
+        );
+        self.send_json(self.request(operations::RELEASE_WRITER_SESSION, &url))
+            .await
     }
 
     /// Folds the WAL tail when it's due, and compacts metadata until nothing

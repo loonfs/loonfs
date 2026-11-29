@@ -88,6 +88,7 @@ pub(crate) const LIST_SNAPSHOT_RECORDS: Operation = Operation::retry(Method::GET
 pub(crate) const GET_SNAPSHOT_RECORD: Operation = Operation::retry(Method::GET);
 pub(crate) const RUN_MAINTENANCE_JOB: Operation = Operation::once(Method::POST);
 pub(crate) const RUN_POOL_MAINTENANCE_JOB: Operation = Operation::once(Method::POST);
+pub(crate) const RELEASE_WRITER_SESSION: Operation = Operation::retry(Method::POST);
 pub(crate) const PROBE_STORE: Operation = Operation::once(Method::POST);
 pub(crate) const GREP: Operation = Operation::retry(Method::GET);
 pub(crate) const GET_GREP_INDEX: Operation = Operation::retry(Method::GET);
@@ -151,6 +152,7 @@ mod tests {
         ("get_snapshot_record", GET_SNAPSHOT_RECORD),
         ("run_maintenance_job", RUN_MAINTENANCE_JOB),
         ("run_pool_maintenance_job", RUN_POOL_MAINTENANCE_JOB),
+        ("release_writer_session", RELEASE_WRITER_SESSION),
         ("probe_store", PROBE_STORE),
         ("grep", GREP),
         ("get_grep_index", GET_GREP_INDEX),

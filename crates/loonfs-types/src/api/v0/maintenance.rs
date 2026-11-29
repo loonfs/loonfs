@@ -117,6 +117,37 @@ pub enum RunPoolMaintenanceJobResponse {
     Unknown,
 }
 
+/// The result of releasing the server's writer session of a namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct ReleaseWriterSessionResponse {
+    /// The namespace whose writer session the request released.
+    pub namespace_id: NamespaceId,
+    /// Whether the server had an open writer session for the namespace and closed it.
+    #[serde(flatten)]
+    pub outcome: ReleaseWriterSessionOutcome,
+}
+
+/// Whether the server had an open writer session for the namespace and closed it.
+///
+/// A newer server can return an outcome that isn't listed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ReleaseWriterSessionOutcome {
+    /// The server had an open writer session for the namespace and closed it.
+    Released {
+        /// The number of commits that the session had admitted and that the release waited for.
+        drained_commits: u64,
+    },
+    /// The server had no open writer session for the namespace, or another writer fenced the
+    /// session during the release. A release that finds no open session changes nothing.
+    NotWriter,
+    /// An outcome from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Overrides for the `metadata` maintenance job.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

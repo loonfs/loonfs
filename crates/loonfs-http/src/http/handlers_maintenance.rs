@@ -1,17 +1,19 @@
-//! The maintenance job handlers of a namespace and of a pool.
+//! The maintenance job handlers of a namespace and of a pool, and the
+//! release of a namespace's writer session.
 
 use super::error::ApiResponseError;
 
-use super::{AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoQuery};
+use super::{AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoBody, NoQuery};
 use axum::extract::State;
 use axum::Json;
-use loonfs::{AdvanceRetentionFloorOptions, MaintainMetadataOptions};
+use loonfs::{AdvanceRetentionFloorOptions, CloseNamespaceReport, MaintainMetadataOptions};
 
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
-    Context, GcRequest, PoolId, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
-    RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
+    Context, GcRequest, PoolId, ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse,
+    RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
+    RunPoolMaintenanceJobResponse,
 };
 use std::sync::Arc;
 
@@ -102,6 +104,60 @@ pub(super) async fn run_maintenance_job(
         }
     };
     response.map(Json).map_err(ApiResponseError::runtime)
+}
+
+#[cfg_attr(
+    feature = "openapi",
+    utoipa::path(
+        post,
+        operation_id = "release_writer_session",
+        extensions(
+            ("x-loonfs-retry" = json!("idempotent")),
+            ("x-loonfs-scope" = json!("admin")),
+            ("x-fern-sdk-group-name" = json!(["maintenance", "writerSession"])),
+            ("x-fern-sdk-method-name" = json!("release")),
+            ("x-fern-request-name" = json!("ReleaseWriterSessionRequest")),
+        ),
+        path = "/v0/maintenance/namespaces/{namespace_id}/release",
+        tag = "maintenance",
+        summary = "Release the namespace's writer session",
+        description = "Closes this server's writer session of the namespace, for a planned move of the namespace to another server. The server refuses new work through the session, waits for the commits that the session admitted and for a running fold, and cancels the session's metadata compaction. The release adds no put of its own and never claims the namespace. A request that already had the session's handle fails with 503 `writer_session_closed`. A request that arrives during the release waits for it and then opens a new session, and that session's first publication claims the namespace back, as does any later request to this server that claims (a write, a maintenance job, a grep index enable or disable, a deletion, a snapshot that folds, or this server's sweep when it maintains the store), so stop every such request to this server before you release it. The response's `outcome` is `released`, with the commits that the release waited for, when the server had an open writer session for the namespace and closed it, and `not_writer` when it had none (including a session that another writer fenced, and a namespace that doesn't exist). A release that arrives while another runs joins it and returns its outcome, and a release sent after it ended returns `not_writer`. If the connection ends while the release runs, the close goes on to its end.",
+        params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace ID.")),
+        responses(
+            (status = 200, description = "Writer session released, or none to release", body = ReleaseWriterSessionResponse),
+            (status = 400, description = "Invalid namespace ID, or a request body", body = ErrorResponse),
+            (status = 401, description = "Unauthorized", body = ErrorResponse),
+            crate::http::openapi::UnavailableResponses
+        )
+    )
+)]
+pub(super) async fn release_writer_session(
+    State(state): State<Arc<HttpState>>,
+    NamespaceIdPath(namespace_id): NamespaceIdPath,
+    AppQuery(_): AppQuery<NoQuery>,
+    NoBody: NoBody,
+) -> Result<Json<ReleaseWriterSessionResponse>, ApiResponseError> {
+    let report = state
+        .namespaces
+        .release(&namespace_id)
+        .await
+        .map_err(ApiResponseError::runtime)?;
+    // A session that another writer fenced during the drain, or that had
+    // stopped admitting work, wasn't open when the close ended.
+    let outcome = match report {
+        Some(CloseNamespaceReport {
+            drained_commits: Some(drained_commits),
+            fenced: false,
+        }) => ReleaseWriterSessionOutcome::Released {
+            drained_commits: u64::try_from(drained_commits)
+                .expect("a count of admitted commits should fit in a u64"),
+        },
+        Some(CloseNamespaceReport { .. }) | None => ReleaseWriterSessionOutcome::NotWriter,
+    };
+    Ok(Json(ReleaseWriterSessionResponse {
+        namespace_id,
+        outcome,
+    }))
 }
 
 /// The `pool_id` path segment of the pool routes.
