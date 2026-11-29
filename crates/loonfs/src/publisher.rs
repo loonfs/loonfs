@@ -347,9 +347,14 @@ impl NamespacePublisher {
     /// when the session no longer admitted work. Fails with `shutting_down`
     /// after shutdown begins.
     pub(super) fn close_session(&self) -> std::result::Result<Option<usize>, CoreError> {
-        let shared = self.shared.upgrade();
-        let registry = shared.as_ref().map(|shared| shared.lock_state());
-        if registry.as_ref().is_some_and(|registry| registry.closed) {
+        // A writable handle keeps the runtime's registry until its close
+        // returns, and only that close calls this.
+        let shared = self
+            .shared
+            .upgrade()
+            .expect("a handle that closes its session keeps the session's registry");
+        let registry = shared.lock_state();
+        if registry.closed {
             return Err(CoreError::ShuttingDown);
         }
         let mut state = self.lock_state();
