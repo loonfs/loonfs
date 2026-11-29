@@ -12,7 +12,7 @@ use axum::Json;
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
-    CreateSnapshotRequest, DeleteSnapshotResponse, ErrorCode, ExtendSnapshotRequest,
+    CreateSnapshotRequest, DeleteSnapshotResponse, ExtendSnapshotRequest,
     ListSnapshotRecordsResponse, ListSnapshotsResponse, Snapshot, SnapshotId, SnapshotRecord,
 };
 use std::sync::Arc;
@@ -263,29 +263,14 @@ pub(super) async fn delete_snapshot(
     AppQuery(_): AppQuery<NoQuery>,
 ) -> Result<Json<DeleteSnapshotResponse>, ApiResponseError> {
     let snapshot_id = &snapshot_id;
-    let response = match state
-        .run_as_writer(&namespace_id, context.clone(), |namespace| async move {
+    let response = state
+        .run_as_writer(&namespace_id, context, |namespace| async move {
             namespace
                 .delete_snapshot(snapshot_id)
                 .await
                 .map_err(ApiResponseError::runtime)
         })
-        .await
-    {
-        // The session registry opens sessions for active namespaces only, but
-        // a snapshot without an expiry has to stay deletable after its
-        // namespace is deleted. Deleting a snapshot publishes nothing, so a
-        // session outside the registry is enough.
-        Err(error) if error.code() == ErrorCode::NamespaceDeleted => state
-            .runtime
-            .open_namespace(&namespace_id)
-            .map_err(ApiResponseError::runtime)?
-            .with_context(context)
-            .delete_snapshot(snapshot_id)
-            .await
-            .map_err(ApiResponseError::runtime)?,
-        settled => settled?,
-    };
+        .await?;
     Ok(Json(response))
 }
 

@@ -482,10 +482,12 @@ pub(super) async fn put_upload_content(
         )
         .await?;
     let (stream, outcome) = body.into_stream();
-    match namespace
+    let uploaded = namespace
         .put_upload_content_stream(&upload_id, stream, &actor_id)
-        .await
-    {
+        .await;
+    drop(namespace);
+    state.end_writer_request(&namespace_id).await;
+    match uploaded {
         Ok(response) => Ok(Json(response)),
         Err(error) => Err(outcome
             .into_rejection()
@@ -641,7 +643,7 @@ pub(super) async fn get_upload(
         path = "/v0/namespaces/{namespace_id}/uploads/{upload_id}/abort",
         tag = "uploads",
         summary = "Abort upload",
-        description = "Aborts an open upload session and deletes the object that the session was writing. Repeating the request succeeds, but a completed session can't be aborted.",
+        description = "Aborts an open upload session and deletes the object that the session was writing. Repeating the request succeeds, but a completed session can't be aborted. An abort still runs after the namespace is deleted, and returns `namespace_deleted` once the namespace is retired.",
         params(
             ("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace ID."),
             ("upload_id" = loonfs_types::UploadId, Path, description = "The upload session ID.")
@@ -652,7 +654,7 @@ pub(super) async fn get_upload(
             (status = 401, description = "Unauthorized", body = ErrorResponse),
             (status = 404, description = "Namespace or upload not found", body = ErrorResponse),
             (status = 409, description = "Upload already completed", body = ErrorResponse),
-            (status = 410, description = "Namespace deleted", body = ErrorResponse),
+            (status = 410, description = "Namespace retired", body = ErrorResponse),
             crate::http::openapi::UnavailableResponses
         )
     )

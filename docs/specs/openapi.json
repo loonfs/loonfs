@@ -12357,7 +12357,7 @@
     },
     "/v0/namespaces/{namespace_id}/uploads/{upload_id}/abort": {
       "post": {
-        "description": "Aborts an open upload session and deletes the object that the session was writing. Repeating the request succeeds, but a completed session can't be aborted.",
+        "description": "Aborts an open upload session and deletes the object that the session was writing. Repeating the request succeeds, but a completed session can't be aborted. An abort still runs after the namespace is deleted, and returns `namespace_deleted` once the namespace is retired.",
         "operationId": "abort_upload",
         "parameters": [
           {
@@ -12463,7 +12463,7 @@
                 }
               }
             },
-            "description": "Namespace deleted",
+            "description": "Namespace retired",
             "headers": {
               "x-request-id": {
                 "$ref": "#/components/headers/RequestId"
