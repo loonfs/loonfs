@@ -437,7 +437,7 @@ async fn a_session_whose_put_was_unknown_claims_past_a_takeover() {
         crate::test_support::namespace_store(&local, &namespace_id),
         writer_b.writer_id.clone(),
         takeover.writer,
-        takeover.claim,
+        takeover.anchor.held().clone(),
     );
     let fenced = engine_b
         .publish_batch_alone(vec![create_dir("delta", "delta")], &writer_b.clock())

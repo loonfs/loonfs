@@ -296,7 +296,7 @@ async fn a_fold_whose_manifest_put_succeeds_without_an_answer_reports_published(
         crate::test_support::namespace_store(&store, &namespace_id),
         context.writer_id.clone(),
         acquired.writer,
-        acquired.claim,
+        acquired.anchor.held().clone(),
     );
     let predecessor = crate::test_support::namespace_store(&store, &namespace_id)
         .load_current_manifest()

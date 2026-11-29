@@ -133,8 +133,7 @@ async fn snapshot_fork_keeps_its_view_after_source_compaction_collection_and_sna
     let floor = engine
         .advance_retention_floor(loonfs_core::RetentionTarget::Head)
         .await
-        .expect("advance floor")
-        .response;
+        .expect("advance floor");
     assert!(floor.retention_floor_seq > snapshot.captured_seq);
     let (_, published) = compact_every_group(&store, &source).await;
     assert!(published > 0);

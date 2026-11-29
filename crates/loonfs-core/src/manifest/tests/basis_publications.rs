@@ -271,7 +271,7 @@ async fn a_window_change_and_an_extension_entry_put_with_no_request_first() {
         .await
         .expect("publish the entry");
     assert_matches!(
-        published.response,
+        published.value,
         crate::ExtensionPublication::Published { .. }
     );
     assert_eq!(
