@@ -2,33 +2,29 @@
 //! candidates as one numbered WAL put, then returns
 //! one result per candidate.
 
-use super::batch::{PublishBatchReport, PublishViewEffect};
 use super::publication_lane::{LaneGuard, LaneTurn, PublicationLane};
-use super::publish_view::{ViewStart, WriterPosition};
-use super::session_epoch::SessionEpoch;
-use super::session_status::{
-    KeptPosition, LockedWriterSessionStatus, ReplacedPositions, SharedWriterSessionStatus,
-};
+use super::publish_view::WriterPosition;
+use super::session_status::{KeptPosition, LockedWriterSessionStatus, ReplacedPositions};
 use super::unit_report::{UnitBasis, UnitReport};
-use crate::engine::Administrator;
 use crate::error::{CoreError, Result, WriterFence};
-use crate::manifest::publish::ManifestPublicationOutcome;
-use crate::namespace::control::{LoadedManifest, NewestManifest};
+use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
 use crate::namespace::read_anchor::WriterAnchor;
 use crate::namespace::store::NamespaceStore;
 use crate::namespace::writer_epoch::AcquiredWriter;
-use crate::time::{Observation, OperationClock};
+use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::format::control::NamespaceStatus;
-use loonfs_types::options::DeleteNamespaceOptions;
-use loonfs_types::{Commit, CommitSeq, DeleteNamespaceResponse, NamespaceId, WriterId};
-use std::sync::Arc;
+use loonfs_types::{Commit, CommitSeq, WriterId};
 
+#[cfg(any(test, feature = "test-support"))]
+mod alone;
 mod candidate;
+mod deletion;
+mod position_state;
 
 pub use self::candidate::{CommitCandidate, ContentPreparationError};
 pub(crate) use self::candidate::{ContentPreparation, MergeIntent, TemporaryMove};
+use self::position_state::PositionState;
 
 #[derive(Debug, Clone)]
 pub struct NamespaceCommitEnginePublishOutcome {
@@ -39,16 +35,6 @@ pub struct NamespaceCommitEnginePublishOutcome {
     /// What the results rest on, which says whether the session confirms
     /// its position before it returns them (see [`UnitReport`]).
     pub basis: UnitBasis,
-}
-
-/// Where a deletion of a writer session starts (see
-/// `NamespaceCommitEngine::load_position_for_deletion`).
-enum DeletionStart {
-    /// The session's position, which the deletion folds and tombstones.
-    Position(Box<WriterPosition>),
-    /// The namespace was initializing, and the deletion published its
-    /// tombstone without a writer session.
-    Initializing(DeleteNamespaceResponse),
 }
 
 /// The WAL tail one publish attempt loaded.
@@ -86,7 +72,7 @@ pub enum TailSource {
 /// Object storage can't reconstruct whether the current session was fenced,
 /// so a runtime keeps the session's engine for as long as the session
 /// stays open. Each engine creates its own status, which the session's
-/// [`SharedWriterSessionStatus`] keeps.
+/// [`SharedWriterSessionStatus`](crate::commit::session_status::SharedWriterSessionStatus) keeps.
 #[derive(Debug, Default)]
 pub enum WriterSessionStatus {
     /// No epoch: the session's next publish acquires one with a claim and a
@@ -102,7 +88,7 @@ pub enum WriterSessionStatus {
         writer: AcquiredWriter,
         /// The newest manifest that the session published under the epoch,
         /// the claim's or a later one, which every copy of the session's
-        /// position follows (see [`SharedWriterSessionStatus::follow`]).
+        /// position follows (see [`SharedWriterSessionStatus::follow`](crate::commit::session_status::SharedWriterSessionStatus::follow)).
         published: Held<LoadedManifest>,
     },
     /// Permanent fencing record for this session. Later publishes return
@@ -145,19 +131,6 @@ pub struct NamespaceCommitEngine<S> {
     position: PositionState,
 }
 
-/// The position that each publication unit moves, with the writer session
-/// that the units publish under.
-#[derive(Debug)]
-struct PositionState {
-    /// The position as the last unit, drop or move left it, which the
-    /// engine reads only brought up to the newest manifest that the
-    /// session's runtime published. The kept position reaches the session's
-    /// status (see [`WriterSessionStatus`]) through the session's publication
-    /// lane. The engine creates the status, and no other engine can reach
-    /// it.
-    current: KeptPosition,
-}
-
 impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// Returns a commit engine over `namespace` that commits as `writer_id`,
     /// with a new writer session. Building the engine sends no request to
@@ -180,13 +153,6 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// [`PublicationLane`]).
     pub fn publication_lane(&self) -> PublicationLane {
         self.lane.clone()
-    }
-
-    /// Returns the session's status, for a test that reads the status or
-    /// records a manifest in it (see [`SharedWriterSessionStatus`]).
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn session_status(&self) -> SharedWriterSessionStatus {
-        self.lane.session_status().clone()
     }
 
     /// Brings the position up to the manifest that `status` (the locked
@@ -254,151 +220,6 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn stored_position(&self) -> Option<WriterPosition> {
         self.position.current.stored().cloned()
-    }
-
-    /// Deletes the namespace using this writer session (format spec,
-    /// "Deleting a namespace").
-    ///
-    /// Deletion publishes a new manifest with the same writer-session checks as
-    /// [`Self::publish_batch`]. Fenced sessions fail before accessing the store,
-    /// and a put that another writer's claim won fences the session. A
-    /// session without its writer epoch claims it first, and the deletion
-    /// then starts from the claim's discovery, so it checks the expected head
-    /// after the claim. A deletion first checks the request's expected head
-    /// against the position's head, then folds what arrived in the WAL tail
-    /// since the deletion's ordinary fold, and then publishes the tombstone
-    /// over the fold's manifest (see [`NamespaceStore::delete_namespace`]).
-    /// Recording the tombstone sets the session's status to
-    /// `NamespaceGone`, so the session has no writer epoch. A deletion whose
-    /// expected head doesn't match the session's kept position sends no put,
-    /// so its report rests on the session's own state alone, under the
-    /// position's writer epoch ([`UnitBasis::Session`]), and the session
-    /// confirms its position before it returns the refusal.
-    ///
-    /// An initializing namespace has no writer session, so its deletion is a
-    /// plain manifest publication of its tombstone (see
-    /// [`NamespaceStore::tombstone_initializing_namespace`]). When manifest 2
-    /// with the status `active` wins that publication, the call deletes the
-    /// namespace with a writer session.
-    ///
-    /// The caller keeps `lane`, the session's publication lane, and the
-    /// engine for this whole step, after the deletion's ordinary fold (see
-    /// the runtime's `fold_then_pause`), so the head is exact, both of the
-    /// step's manifests are publications of the lane, and no commit is
-    /// written between the fold and the tombstone.
-    ///
-    /// `administrator` proves the caller administers the namespace, because
-    /// deletion is only for the administrator.
-    pub async fn delete_namespace(
-        &mut self,
-        lane: &mut LaneGuard<'_>,
-        administrator: &Administrator,
-        options: DeleteNamespaceOptions,
-    ) -> UnitReport<Result<DeleteNamespaceResponse>> {
-        administrator.assert_for(&self.namespace.namespace_id);
-        let clock = self.namespace.start_clock();
-        let kept = self.writer_position().is_some();
-        let position = match self
-            .load_position_for_deletion(lane, &options, &clock)
-            .await
-        {
-            Ok(DeletionStart::Position(position)) => *position,
-            Ok(DeletionStart::Initializing(deleted)) => {
-                self.position
-                    .lock_session()
-                    .set(WriterSessionStatus::NamespaceGone);
-                return UnitReport::from_store(Ok(deleted));
-            }
-            Err(error) => {
-                self.position.record_session_error(&error);
-                return UnitReport::from_store(Err(error));
-            }
-        };
-        if let Some(expected) = options.expected_head_seq {
-            let actual = position.read_basis().head.seq;
-            if actual != expected {
-                // The refusal sends no put, so the session keeps its
-                // position for the check that confirms the refusal.
-                return UnitReport {
-                    value: Err(CoreError::StaleHeadPrecondition { expected, actual }),
-                    basis: if kept {
-                        UnitBasis::Session {
-                            writer_epoch: position.read_basis().head.writer_epoch,
-                        }
-                    } else {
-                        UnitBasis::Store
-                    },
-                };
-            }
-        }
-        let deleted = self
-            .namespace
-            .delete_namespace(position, lane, &clock)
-            .await;
-        self.position.invalidate_projection();
-        UnitReport::from_store(
-            deleted.inspect_err(|error| self.position.record_session_error(error)),
-        )
-    }
-
-    /// Returns where a deletion starts: the session's position (see
-    /// [`Self::load_position_in_lane`]), or the response of the deletion of
-    /// an initializing namespace, which has no writer session and publishes
-    /// its tombstone without one.
-    async fn load_position_for_deletion(
-        &mut self,
-        lane: &LaneGuard<'_>,
-        options: &DeleteNamespaceOptions,
-        clock: &OperationClock,
-    ) -> Result<DeletionStart> {
-        let error = match self.load_position_in_lane(lane).await {
-            Ok(position) => return Ok(DeletionStart::Position(Box::new(position))),
-            Err(error @ CoreError::NamespaceNotFound { .. }) => error,
-            Err(error) => return Err(error),
-        };
-        let NewestManifest::Manifest(current) =
-            self.namespace.find_newest_manifest(clock.origin()).await?
-        else {
-            return Err(error);
-        };
-        let payload = current.manifest().payload();
-        if !matches!(payload.status, NamespaceStatus::Initializing {}) {
-            return Err(error);
-        }
-        if let Some(expected) = options.expected_head_seq {
-            if payload.head_seq != expected {
-                return Err(CoreError::StaleHeadPrecondition {
-                    expected,
-                    actual: payload.head_seq,
-                });
-            }
-        }
-        let winner = match self
-            .namespace
-            .tombstone_initializing_namespace(current, clock)
-            .await?
-        {
-            ManifestPublicationOutcome::Published(tombstone) => {
-                return Ok(DeletionStart::Initializing(DeleteNamespaceResponse {
-                    namespace_id: self.namespace.namespace_id.clone(),
-                    head_seq: tombstone.manifest().payload().head_seq,
-                }));
-            }
-            ManifestPublicationOutcome::Lost(winner) => winner,
-        };
-        match winner.manifest().payload().status {
-            NamespaceStatus::Active {} => Ok(DeletionStart::Position(Box::new(
-                self.load_position_in_lane(lane).await?,
-            ))),
-            NamespaceStatus::Deleted { .. } => Err(CoreError::NamespaceDeleted {
-                namespace_id: self.namespace.namespace_id.clone(),
-            }),
-            NamespaceStatus::Initializing {} => Err(CoreError::NamespaceCorrupt(format!(
-                "manifest {} of namespace `{}` is initializing after a fork's manifest 2",
-                winner.manifest_no(),
-                self.namespace.namespace_id
-            ))),
-        }
     }
 
     /// Returns the session's position, loaded while the caller keeps `lane`,
@@ -639,378 +460,6 @@ pub enum UnitStart {
     /// The caller claimed the writer epoch for the unit, which starts from
     /// the claim's discovery.
     Claimed(Claim),
-}
-
-/// The forms that a test uses whose engine no other task uses, so the engine
-/// takes its own publication lane whenever it claims, as the session's
-/// runtime does with the engine released first.
-#[cfg(any(test, feature = "test-support"))]
-impl<S: ObjectStore> NamespaceCommitEngine<S> {
-    /// Returns where the next unit starts, after a claim in the session's
-    /// own publication lane when the session has no writer epoch.
-    pub async fn start_alone(&mut self) -> Result<UnitStart> {
-        if let Some(start) = self.kept_start()? {
-            return Ok(start);
-        }
-        let lane = self.publication_lane();
-        let guard = lane.lock().await;
-        Ok(UnitStart::Claimed(self.claim(&guard).await?))
-    }
-
-    /// Loads the session's position, after a claim when the session needs
-    /// one (see [`Self::load_position`]).
-    pub async fn load_position_alone(&mut self) -> Result<WriterPosition> {
-        let start = self.start_alone().await?;
-        self.load_position(start).await
-    }
-
-    /// Publishes `candidates` as one batch, after a claim when the session
-    /// needs one (see [`Self::publish_batch`]).
-    pub async fn publish_batch_alone(
-        &mut self,
-        candidates: impl AsRef<[CommitCandidate]>,
-        clock: &OperationClock,
-    ) -> NamespaceCommitEnginePublishOutcome {
-        let candidates = candidates.as_ref();
-        match self.start_alone().await {
-            // Boxing keeps the futures of the tests that call this from
-            // exceeding rustc's type-recursion depth, as the runtime's worker
-            // boxes its publish.
-            Ok(start) => Box::pin(self.publish_batch(start, candidates, clock)).await,
-            Err(error) => failed_publication(candidates.len(), error),
-        }
-    }
-
-    /// Advances the retention floor to `target`, planned from `planned`, in
-    /// the steps that the runtime takes: checks the segments of `planned`,
-    /// folds the tail as an ordinary fold, and then raises the floor in the
-    /// manifest of the fold of what arrived, in the session's own
-    /// publication lane (see [`Self::raise_retention_floor`]).
-    pub async fn advance_retention_floor_alone(
-        &mut self,
-        planned: &LoadedManifest,
-        target: CommitSeq,
-    ) -> Result<UnitReport<CommitSeq>> {
-        self.namespace.verify_planned_segments(planned).await?;
-        self.fold().await?;
-        let lane = self.publication_lane();
-        let mut guard = lane.lock().await;
-        let raised = self.raise_retention_floor(&mut guard, target).await;
-        let retention_floor_seq = raised.value?;
-        drop(guard);
-        self.follow_alone();
-        Ok(UnitReport {
-            value: retention_floor_seq,
-            basis: raised.basis,
-        })
-    }
-
-    /// Deletes the namespace in the session's own publication lane (see
-    /// [`Self::delete_namespace`]).
-    pub async fn delete_namespace_alone(
-        &mut self,
-        administrator: &Administrator,
-        options: DeleteNamespaceOptions,
-    ) -> Result<DeleteNamespaceResponse> {
-        let lane = self.publication_lane();
-        let mut guard = lane.lock().await;
-        self.delete_namespace(&mut guard, administrator, options)
-            .await
-            .value
-    }
-
-    /// Brings the stored position up to the manifest that a publication of
-    /// the session's lane recorded, as the runtime's release of the engine
-    /// does, so the engine keeps no part of the tail that the publication
-    /// folded.
-    fn follow_alone(&mut self) {
-        let status = self.lane.session_status().clone();
-        let recorded = status.lock();
-        let replaced = self.follow_published(&recorded);
-        drop(recorded);
-        drop(replaced);
-    }
-
-    /// Folds the WAL tail from this session's position, and publishes the
-    /// next manifest as one publication of its lane (format spec,
-    /// "Publishing a manifest").
-    ///
-    /// A session without its writer epoch claims it first. The fold writes
-    /// its segments from the session's position (see
-    /// [`NamespaceStore::write_fold_segments`]), and then publishes in its
-    /// turn (see [`NamespaceStore::publish_fold_in_turn`]), which records the
-    /// manifest as the session's newest published manifest, so the position
-    /// moves onto it and later commits plan against it. A failed fold drops
-    /// the position. The stored position follows the manifest at once, so
-    /// the engine keeps no part of the tail that the fold covered.
-    pub async fn fold(&mut self) -> Result<crate::manifest::FoldedWalTail> {
-        let clock = self.namespace.start_clock();
-        let lane = self.publication_lane();
-        let folded = async {
-            let position = self.load_position_alone().await?;
-            match self
-                .namespace
-                .write_fold_segments(&position, &clock)
-                .await?
-            {
-                crate::manifest::FoldWriteOutcome::AlreadyFolded(folded) => Ok(folded),
-                crate::manifest::FoldWriteOutcome::Written(writes) => {
-                    let mut guard = lane.lock().await;
-                    let turn = self.lane_turn(&mut guard).await?;
-                    self.namespace
-                        .publish_fold_in_turn(turn, writes, &clock)
-                        .await
-                }
-            }
-        }
-        .await;
-        let folded = folded.inspect_err(|error| {
-            self.position.record_session_error(error);
-            self.position.invalidate_projection();
-        })?;
-        self.follow_alone();
-        Ok(folded)
-    }
-
-    /// Sets the retention window as one publication of this session's lane
-    /// (see [`NamespaceStore::set_retention_window_from`]).
-    pub async fn set_retention_window(
-        &mut self,
-        retention_window_ms: Option<loonfs_types::RetentionWindow>,
-    ) -> crate::Result<UnitReport<loonfs_types::SetRetentionWindowResponse>> {
-        let lane = self.publication_lane();
-        let mut guard = lane.lock().await;
-        let turn = self.lane_turn(&mut guard).await?;
-        let report = self
-            .namespace
-            .set_retention_window_from(turn, retention_window_ms)
-            .await?;
-        drop(guard);
-        self.follow_alone();
-        Ok(report)
-    }
-
-    /// Publishes an extension's change as one publication of this session's
-    /// lane (see [`NamespaceStore::publish_extension_from`]). A basis of
-    /// another namespace returns `invalid_request` before the session claims
-    /// anything (see [`ExtensionBasis::ensure_for`](crate::manifest::extension::ExtensionBasis::ensure_for)).
-    pub async fn publish_extension(
-        &mut self,
-        basis: &crate::manifest::extension::ExtensionBasis,
-        name: &loonfs_types::ExtensionName,
-        entry: loonfs_types::format::manifest::ExtensionEntry,
-    ) -> crate::Result<UnitReport<crate::manifest::extension::ExtensionPublication>> {
-        basis.ensure_for(&self.namespace.namespace_id)?;
-        let lane = self.publication_lane();
-        let mut guard = lane.lock().await;
-        let turn = self.lane_turn(&mut guard).await?;
-        let report = self
-            .namespace
-            .publish_extension_from(turn, basis, name, entry)
-            .await?;
-        drop(guard);
-        self.follow_alone();
-        Ok(report)
-    }
-}
-
-impl PositionState {
-    fn lock_session(&self) -> LockedWriterSessionStatus<'_> {
-        self.current.session_status().lock()
-    }
-
-    fn invalidate_projection(&mut self) {
-        self.current.drop_position();
-    }
-
-    /// Records what `error` says about the session (see
-    /// [`SharedWriterSessionStatus::record_session_error`]).
-    fn record_session_error(&self, error: &CoreError) {
-        self.current.session_status().record_session_error(error);
-    }
-
-    /// Loads the view that one publication unit plans against, from
-    /// `start`: the claim's discovery, the position once the store shows
-    /// that it's still current, or the namespace's current manifest and WAL
-    /// tail.
-    ///
-    /// The view borrows `namespace` rather than this state, so the caller
-    /// can read the view and then publish against it.
-    async fn load_publish_view<'a, S: ObjectStore>(
-        &mut self,
-        namespace: &'a NamespaceStore<S>,
-        clock: &OperationClock,
-        start: UnitStart,
-    ) -> Result<LoadedPublishView<'a, S>> {
-        let attempt = clock.observe();
-        let (acquired_writer, start) = match start {
-            UnitStart::Kept(acquired_writer) => {
-                let start = match self.current.take() {
-                    Some(position) => ViewStart::Position(Box::new(position)),
-                    None => ViewStart::Load,
-                };
-                (acquired_writer, start)
-            }
-            UnitStart::Claimed(claim) => (claim.writer, ViewStart::Anchor(claim.anchor)),
-        };
-        let loaded = namespace
-            .load_publish_metadata_view(acquired_writer, start, attempt.clone())
-            .await;
-        let view = match loaded {
-            Ok(view) => view,
-            Err(error) => {
-                self.invalidate_projection();
-                self.record_session_error(&error);
-                return Err(error);
-            }
-        };
-        Ok(LoadedPublishView { view, attempt })
-    }
-
-    /// Publishes `candidates` against `loaded` as one batch, and keeps the
-    /// position that the batch leaves.
-    async fn publish_against<S: ObjectStore>(
-        &mut self,
-        namespace: &NamespaceStore<S>,
-        loaded: LoadedPublishView<'_, S>,
-        candidates: &[CommitCandidate],
-        clock: &OperationClock,
-    ) -> NamespaceCommitEnginePublishOutcome {
-        let LoadedPublishView {
-            view: publish_view,
-            attempt,
-        } = loaded;
-        let wal_tail_discovered = publish_view.tail_discovered;
-        let writer_epoch = publish_view.acquired_writer.writer_epoch;
-        let epoch = SessionEpoch::new(self.current.session_status(), namespace);
-        let published = super::batch::publish_namespace_commits_batch_against_publish_view(
-            candidates,
-            &publish_view,
-            super::batch::PublicationClock {
-                batch: clock,
-                attempt,
-            },
-            &epoch,
-        )
-        .await;
-        let position = publish_view.into_position();
-        let published = drop_replaced_basis(published);
-        let basis = match published.effect {
-            PublishViewEffect::Unchanged if !wal_tail_discovered => {
-                UnitBasis::Session { writer_epoch }
-            }
-            _ => UnitBasis::Store,
-        };
-        let update = self.update_publish_tail_projection(
-            &namespace.namespace_id,
-            position,
-            published.effect,
-        );
-        NamespaceCommitEnginePublishOutcome {
-            results: published.results,
-            wal_tail: Some(WalTailReport {
-                objects: update.wal_tail_objects,
-                wal_bytes: update.wal_tail_bytes,
-                inline_bytes: update.wal_tail_inline_bytes,
-                oldest_commit_at_ms: update.wal_tail_oldest_commit_at_ms,
-                source: if wal_tail_discovered {
-                    TailSource::Store
-                } else {
-                    TailSource::Cached
-                },
-            }),
-            basis,
-        }
-    }
-
-    /// Folds one batch's effect into the unit's position and its tail, keeps
-    /// the position, and reports the WAL-tail length the caller schedules
-    /// maintenance on.
-    fn update_publish_tail_projection(
-        &mut self,
-        namespace_id: &NamespaceId,
-        mut position: WriterPosition,
-        effect: PublishViewEffect,
-    ) -> TailProjectionUpdate {
-        match effect {
-            PublishViewEffect::Unchanged => {}
-            PublishViewEffect::Invalidated => {
-                self.invalidate_projection();
-                return TailProjectionUpdate::of(&position);
-            }
-            PublishViewEffect::Advanced {
-                body,
-                head,
-                wal_bytes,
-            } => {
-                position.basis.read_basis_mut().head = head;
-                if let Err(error) =
-                    Arc::make_mut(&mut position.tail).push_object(namespace_id, &body, wal_bytes)
-                {
-                    // The WAL is already durable. Discard the position;
-                    // replay and folding will report the accounting error.
-                    tracing::warn!(
-                        namespace_id = %namespace_id,
-                        error = %error,
-                        "could not update the committed WAL projection"
-                    );
-                    self.invalidate_projection();
-                    return TailProjectionUpdate::of(&position);
-                }
-            }
-        }
-        self.current.set(position);
-        // The report describes the position that the engine keeps, which a
-        // manifest published meanwhile may have moved.
-        self.current
-            .get()
-            .as_ref()
-            .map_or_else(TailProjectionUpdate::default, TailProjectionUpdate::of)
-    }
-}
-
-/// The view that one publication unit plans against, with the observation
-/// that its publication clock starts from.
-struct LoadedPublishView<'a, S: ObjectStore + ?Sized> {
-    view: super::publish_view::PublishMetadataView<'a, S>,
-    /// When the unit began.
-    attempt: Observation,
-}
-
-/// What folding one batch into the tail projection left: the WAL-tail length
-/// the caller schedules maintenance on. The default is the report of a
-/// position that the engine dropped, which leaves nothing to fold.
-#[derive(Default)]
-struct TailProjectionUpdate {
-    wal_tail_objects: u64,
-    wal_tail_bytes: usize,
-    wal_tail_inline_bytes: usize,
-    wal_tail_oldest_commit_at_ms: Option<u64>,
-}
-
-impl TailProjectionUpdate {
-    fn of(position: &WriterPosition) -> Self {
-        Self {
-            wal_tail_objects: position.wal_tail_objects(),
-            wal_tail_bytes: position.wal_tail_bytes(),
-            wal_tail_inline_bytes: position.wal_tail_inline_bytes(),
-            wal_tail_oldest_commit_at_ms: position.wal_tail_oldest_commit_at_ms(),
-        }
-    }
-}
-
-/// Returns `report` with the batch's effect set to drop the position when a
-/// result is `ManifestReplaced`, so the next unit plans on the current
-/// manifest, where the caller publishes that result's candidate again.
-fn drop_replaced_basis(mut report: PublishBatchReport) -> PublishBatchReport {
-    let replaced = report
-        .results
-        .iter()
-        .any(|result| matches!(result, Err(CoreError::ManifestReplaced { .. })));
-    if replaced {
-        report.effect = PublishViewEffect::Invalidated;
-    }
-    report
 }
 
 fn repeated_error(count: usize, error: CoreError) -> Vec<Result<Commit>> {

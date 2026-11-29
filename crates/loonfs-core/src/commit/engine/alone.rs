@@ -1,0 +1,193 @@
+//! The test-only forms of [`NamespaceCommitEngine`], for a test whose engine
+//! no other task uses.
+
+use super::{failed_publication, NamespaceCommitEngine, NamespaceCommitEnginePublishOutcome};
+use super::{CommitCandidate, UnitStart};
+use crate::commit::publish_view::WriterPosition;
+use crate::commit::session_status::SharedWriterSessionStatus;
+use crate::commit::unit_report::UnitReport;
+use crate::engine::Administrator;
+use crate::error::Result;
+use crate::namespace::control::LoadedManifest;
+use crate::time::OperationClock;
+use loonfs_objectstore::ObjectStore;
+use loonfs_types::options::DeleteNamespaceOptions;
+use loonfs_types::{CommitSeq, DeleteNamespaceResponse};
+
+/// The forms that a test uses whose engine no other task uses, so the engine
+/// takes its own publication lane whenever it claims, as the session's
+/// runtime does with the engine released first.
+impl<S: ObjectStore> NamespaceCommitEngine<S> {
+    /// Returns the session's status, for a test that reads the status or
+    /// records a manifest in it (see [`SharedWriterSessionStatus`]).
+    pub fn session_status(&self) -> SharedWriterSessionStatus {
+        self.lane.session_status().clone()
+    }
+
+    /// Returns where the next unit starts, after a claim in the session's
+    /// own publication lane when the session has no writer epoch.
+    pub async fn start_alone(&mut self) -> Result<UnitStart> {
+        if let Some(start) = self.kept_start()? {
+            return Ok(start);
+        }
+        let lane = self.publication_lane();
+        let guard = lane.lock().await;
+        Ok(UnitStart::Claimed(self.claim(&guard).await?))
+    }
+
+    /// Loads the session's position, after a claim when the session needs
+    /// one (see [`Self::load_position`]).
+    pub async fn load_position_alone(&mut self) -> Result<WriterPosition> {
+        let start = self.start_alone().await?;
+        self.load_position(start).await
+    }
+
+    /// Publishes `candidates` as one batch, after a claim when the session
+    /// needs one (see [`Self::publish_batch`]).
+    pub async fn publish_batch_alone(
+        &mut self,
+        candidates: impl AsRef<[CommitCandidate]>,
+        clock: &OperationClock,
+    ) -> NamespaceCommitEnginePublishOutcome {
+        let candidates = candidates.as_ref();
+        match self.start_alone().await {
+            // Boxing keeps the futures of the tests that call this from
+            // exceeding rustc's type-recursion depth, as the runtime's worker
+            // boxes its publish.
+            Ok(start) => Box::pin(self.publish_batch(start, candidates, clock)).await,
+            Err(error) => failed_publication(candidates.len(), error),
+        }
+    }
+
+    /// Advances the retention floor to `target`, planned from `planned`, in
+    /// the steps that the runtime takes: checks the segments of `planned`,
+    /// folds the tail as an ordinary fold, and then raises the floor in the
+    /// manifest of the fold of what arrived, in the session's own
+    /// publication lane (see [`Self::raise_retention_floor`]).
+    pub async fn advance_retention_floor_alone(
+        &mut self,
+        planned: &LoadedManifest,
+        target: CommitSeq,
+    ) -> Result<UnitReport<CommitSeq>> {
+        self.namespace.verify_planned_segments(planned).await?;
+        self.fold().await?;
+        let lane = self.publication_lane();
+        let mut guard = lane.lock().await;
+        let raised = self.raise_retention_floor(&mut guard, target).await;
+        let retention_floor_seq = raised.value?;
+        drop(guard);
+        self.follow_alone();
+        Ok(UnitReport {
+            value: retention_floor_seq,
+            basis: raised.basis,
+        })
+    }
+
+    /// Deletes the namespace in the session's own publication lane (see
+    /// [`Self::delete_namespace`]).
+    pub async fn delete_namespace_alone(
+        &mut self,
+        administrator: &Administrator,
+        options: DeleteNamespaceOptions,
+    ) -> Result<DeleteNamespaceResponse> {
+        let lane = self.publication_lane();
+        let mut guard = lane.lock().await;
+        self.delete_namespace(&mut guard, administrator, options)
+            .await
+            .value
+    }
+
+    /// Brings the stored position up to the manifest that a publication of
+    /// the session's lane recorded, as the runtime's release of the engine
+    /// does, so the engine keeps no part of the tail that the publication
+    /// folded.
+    fn follow_alone(&mut self) {
+        let status = self.lane.session_status().clone();
+        let recorded = status.lock();
+        let replaced = self.follow_published(&recorded);
+        drop(recorded);
+        drop(replaced);
+    }
+
+    /// Folds the WAL tail from this session's position, and publishes the
+    /// next manifest as one publication of its lane (format spec,
+    /// "Publishing a manifest").
+    ///
+    /// A session without its writer epoch claims it first. The fold writes
+    /// its segments from the session's position (see
+    /// [`NamespaceStore::write_fold_segments`](crate::namespace::store::NamespaceStore::write_fold_segments)), and then publishes in its
+    /// turn (see [`NamespaceStore::publish_fold_in_turn`](crate::namespace::store::NamespaceStore::publish_fold_in_turn)), which records the
+    /// manifest as the session's newest published manifest, so the position
+    /// moves onto it and later commits plan against it. A failed fold drops
+    /// the position. The stored position follows the manifest at once, so
+    /// the engine keeps no part of the tail that the fold covered.
+    pub async fn fold(&mut self) -> Result<crate::manifest::FoldedWalTail> {
+        let clock = self.namespace.start_clock();
+        let lane = self.publication_lane();
+        let folded = async {
+            let position = self.load_position_alone().await?;
+            match self
+                .namespace
+                .write_fold_segments(&position, &clock)
+                .await?
+            {
+                crate::manifest::FoldWriteOutcome::AlreadyFolded(folded) => Ok(folded),
+                crate::manifest::FoldWriteOutcome::Written(writes) => {
+                    let mut guard = lane.lock().await;
+                    let turn = self.lane_turn(&mut guard).await?;
+                    self.namespace
+                        .publish_fold_in_turn(turn, writes, &clock)
+                        .await
+                }
+            }
+        }
+        .await;
+        let folded = folded.inspect_err(|error| {
+            self.position.record_session_error(error);
+            self.position.invalidate_projection();
+        })?;
+        self.follow_alone();
+        Ok(folded)
+    }
+
+    /// Sets the retention window as one publication of this session's lane
+    /// (see [`NamespaceStore::set_retention_window_from`](crate::namespace::store::NamespaceStore::set_retention_window_from)).
+    pub async fn set_retention_window(
+        &mut self,
+        retention_window_ms: Option<loonfs_types::RetentionWindow>,
+    ) -> crate::Result<UnitReport<loonfs_types::SetRetentionWindowResponse>> {
+        let lane = self.publication_lane();
+        let mut guard = lane.lock().await;
+        let turn = self.lane_turn(&mut guard).await?;
+        let report = self
+            .namespace
+            .set_retention_window_from(turn, retention_window_ms)
+            .await?;
+        drop(guard);
+        self.follow_alone();
+        Ok(report)
+    }
+
+    /// Publishes an extension's change as one publication of this session's
+    /// lane (see [`NamespaceStore::publish_extension_from`](crate::namespace::store::NamespaceStore::publish_extension_from)). A basis of
+    /// another namespace returns `invalid_request` before the session claims
+    /// anything (see [`ExtensionBasis::ensure_for`](crate::manifest::extension::ExtensionBasis::ensure_for)).
+    pub async fn publish_extension(
+        &mut self,
+        basis: &crate::manifest::extension::ExtensionBasis,
+        name: &loonfs_types::ExtensionName,
+        entry: loonfs_types::format::manifest::ExtensionEntry,
+    ) -> crate::Result<UnitReport<crate::manifest::extension::ExtensionPublication>> {
+        basis.ensure_for(&self.namespace.namespace_id)?;
+        let lane = self.publication_lane();
+        let mut guard = lane.lock().await;
+        let turn = self.lane_turn(&mut guard).await?;
+        let report = self
+            .namespace
+            .publish_extension_from(turn, basis, name, entry)
+            .await?;
+        drop(guard);
+        self.follow_alone();
+        Ok(report)
+    }
+}
