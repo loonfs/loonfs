@@ -211,8 +211,8 @@ impl NamespacePublisher {
                 CompactionWriteOutcome::Ended(outcome) => return Ok(outcome),
                 CompactionWriteOutcome::Written(writes) => writes,
             };
-            let lane = self.lock_lane().await;
-            let turn = self.lane_turn(&lane).await?;
+            let mut lane = self.lock_lane().await;
+            let turn = self.lane_turn(&mut lane).await?;
             Ok(core
                 .namespace_store(namespace_id)
                 .publish_compaction_in_turn(turn, writes, cancellation)

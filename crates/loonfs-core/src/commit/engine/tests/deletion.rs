@@ -198,7 +198,7 @@ async fn rejected_deletion_writes_nothing_before_folding_inline_content() {
     store.reset();
     let refused = engine
         .delete_namespace(
-            &lane.lock().await,
+            &mut lane.lock().await,
             &crate::test_support::administrator_of(&store, &namespace_id),
             DeleteNamespaceOptions {
                 expected_head_seq: Some(CommitSeq(0)),
@@ -227,7 +227,7 @@ async fn rejected_deletion_writes_nothing_before_folding_inline_content() {
     clock.advance_ms(crate::limits::METADATA_PUBLICATION_BUDGET_MS + 1);
     store.reset();
     let error = crate::test_support::namespace_store(&store, &namespace_id)
-        .delete_namespace(position, &lane.lock().await, &deadline)
+        .delete_namespace(position, &mut lane.lock().await, &deadline)
         .await
         .expect_err("deletion rejected before folding");
     assert_matches!(error, CoreError::MetadataPublicationBudgetExceeded { .. });
@@ -642,9 +642,9 @@ async fn work_started_before_the_sessions_own_deletion_gets_no_turn_on_the_tombs
         Err(CoreError::NamespaceDeleted { .. })
     );
     let lane = engine.publication_lane();
-    let guard = lane.lock().await;
+    let mut guard = lane.lock().await;
     assert_matches!(
-        engine.lane_turn(&guard).await,
+        engine.lane_turn(&mut guard).await,
         Err(CoreError::NamespaceDeleted { .. }),
         "the compaction unit's publication gets no turn"
     );

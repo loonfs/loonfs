@@ -73,16 +73,16 @@ impl FoldTurn<'_> {
     /// requires.
     pub(super) async fn fold_then_pause<T>(
         self,
-        paused: impl AsyncFnOnce(&KeptLane<'_>, &mut LockedEngine<'_>) -> T,
+        paused: impl AsyncFnOnce(&mut KeptLane<'_>, &mut LockedEngine<'_>) -> T,
     ) -> Result<T> {
         let publisher = self.publisher;
         match publisher.fold_under_turn().await {
             Ok(_) | Err(Error::Core(CoreError::NamespaceNotFound { .. })) => {}
             Err(error) => return Err(error),
         }
-        let lane = publisher.lock_lane().await;
+        let mut lane = publisher.lock_lane().await;
         let mut engine = publisher.lock_engine().await;
-        let ended = paused(&lane, &mut engine).await;
+        let ended = paused(&mut lane, &mut engine).await;
         // Wakes the commits that wait at the write stop after the fold of what
         // arrived, whether or not it published, because a woken commit that
         // still finds the stop waits again.

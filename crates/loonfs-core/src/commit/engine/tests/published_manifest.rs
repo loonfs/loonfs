@@ -330,7 +330,7 @@ async fn session_with_a_kept_position<'a>(
     publish_one(&mut engine, writer, "alpha").await;
     follow_as_the_release_does(&mut engine);
     assert!(
-        engine.publication_lane().lock().await.turn().is_some(),
+        engine.publication_lane().lock().await.turn().is_ok(),
         "the session has its writer epoch"
     );
     engine
@@ -441,7 +441,7 @@ async fn a_fenced_session_leaves_no_position_in_its_lane() {
     );
     follow_as_the_release_does(&mut engine);
     assert!(
-        engine.publication_lane().lock().await.turn().is_none(),
+        engine.publication_lane().lock().await.turn().is_err(),
         "a fenced session takes no turn in its lane"
     );
     assert!(

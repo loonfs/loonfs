@@ -291,7 +291,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// deletion is only for the administrator.
     pub async fn delete_namespace(
         &mut self,
-        lane: &LaneGuard<'_>,
+        lane: &mut LaneGuard<'_>,
         administrator: &Administrator,
         options: DeleteNamespaceOptions,
     ) -> UnitReport<Result<DeleteNamespaceResponse>> {
@@ -518,7 +518,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// keeps (see [`LaneGuard::turn`]), after a claim when the session has
     /// no writer epoch. The engine keeps the position of the claim's
     /// discovery. A fenced session returns `writer_fenced`.
-    pub async fn lane_turn<'g>(&mut self, lane: &'g LaneGuard<'_>) -> Result<LaneTurn<'g>> {
+    pub async fn lane_turn<'g>(&mut self, lane: &'g mut LaneGuard<'_>) -> Result<LaneTurn<'g>> {
         assert!(
             lane.is_guard_of(&self.lane),
             "a publication takes its turn in its own session's lane"
@@ -554,7 +554,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// the position's head returns `invalid_request` and writes nothing.
     pub async fn raise_retention_floor(
         &mut self,
-        lane: &LaneGuard<'_>,
+        lane: &mut LaneGuard<'_>,
         target: CommitSeq,
     ) -> UnitReport<Result<CommitSeq>> {
         let clock = self.namespace.start_clock();
@@ -694,8 +694,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         self.namespace.verify_planned_segments(planned).await?;
         self.fold().await?;
         let lane = self.publication_lane();
-        let guard = lane.lock().await;
-        let raised = self.raise_retention_floor(&guard, target).await;
+        let mut guard = lane.lock().await;
+        let raised = self.raise_retention_floor(&mut guard, target).await;
         let retention_floor_seq = raised.value?;
         drop(guard);
         self.follow_alone();
@@ -713,8 +713,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         options: DeleteNamespaceOptions,
     ) -> Result<DeleteNamespaceResponse> {
         let lane = self.publication_lane();
-        let guard = lane.lock().await;
-        self.delete_namespace(&guard, administrator, options)
+        let mut guard = lane.lock().await;
+        self.delete_namespace(&mut guard, administrator, options)
             .await
             .value
     }
@@ -755,8 +755,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
             {
                 crate::manifest::FoldWriteOutcome::AlreadyFolded(folded) => Ok(folded),
                 crate::manifest::FoldWriteOutcome::Written(writes) => {
-                    let guard = lane.lock().await;
-                    let turn = self.lane_turn(&guard).await?;
+                    let mut guard = lane.lock().await;
+                    let turn = self.lane_turn(&mut guard).await?;
                     self.namespace
                         .publish_fold_in_turn(turn, writes, &clock)
                         .await
@@ -779,8 +779,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         retention_window_ms: Option<loonfs_types::RetentionWindow>,
     ) -> crate::Result<UnitReport<loonfs_types::SetRetentionWindowResponse>> {
         let lane = self.publication_lane();
-        let guard = lane.lock().await;
-        let turn = self.lane_turn(&guard).await?;
+        let mut guard = lane.lock().await;
+        let turn = self.lane_turn(&mut guard).await?;
         let report = self
             .namespace
             .set_retention_window_from(turn, retention_window_ms)
@@ -802,8 +802,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     ) -> crate::Result<UnitReport<crate::manifest::extension::ExtensionPublication>> {
         basis.ensure_for(&self.namespace.namespace_id)?;
         let lane = self.publication_lane();
-        let guard = lane.lock().await;
-        let turn = self.lane_turn(&guard).await?;
+        let mut guard = lane.lock().await;
+        let turn = self.lane_turn(&mut guard).await?;
         let report = self
             .namespace
             .publish_extension_from(turn, basis, name, entry)

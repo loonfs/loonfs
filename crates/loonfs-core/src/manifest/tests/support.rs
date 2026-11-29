@@ -373,7 +373,7 @@ pub(super) async fn publish_compaction_over_current<S: ObjectStore + Clone>(
         session.load_position_alone().await?;
     }
     let lane = session.publication_lane();
-    let guard = lane.lock().await;
+    let mut guard = lane.lock().await;
     let turn = guard.turn().expect("the session has its writer epoch");
     fixture
         .namespace()

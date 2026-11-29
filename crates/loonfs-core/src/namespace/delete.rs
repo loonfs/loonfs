@@ -27,7 +27,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub(crate) async fn delete_namespace(
         &self,
         position: WriterPosition,
-        lane: &LaneGuard<'_>,
+        lane: &mut LaneGuard<'_>,
         clock: &OperationClock,
     ) -> Result<DeleteNamespaceResponse> {
         // The deletion's whole run is bounded by the publication budget, so

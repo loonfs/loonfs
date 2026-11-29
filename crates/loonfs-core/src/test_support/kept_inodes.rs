@@ -222,7 +222,7 @@ pub(crate) async fn publish_rewritten<S: ObjectStore + Clone>(
         .await
         .expect("load the session's position");
     let lane = session.publication_lane();
-    let guard = lane.lock().await;
+    let mut guard = lane.lock().await;
     let turn = guard.turn().expect("the session has its writer epoch");
     let namespace = fixture.namespace();
     namespace

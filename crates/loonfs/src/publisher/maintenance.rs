@@ -154,8 +154,8 @@ impl AdmittedMaintenance<'_> {
         }
         publisher
             .run_confirmed(move || async move {
-                let lane = publisher.lock_lane().await;
-                let turn = publisher.lane_turn(&lane).await?;
+                let mut lane = publisher.lock_lane().await;
+                let turn = publisher.lane_turn(&mut lane).await?;
                 Ok(namespace
                     .set_retention_window_from(turn, retention_window_ms)
                     .await?)
@@ -223,8 +223,8 @@ impl AdmittedMaintenance<'_> {
             .run_confirmed(move || {
                 let entry = entry.clone();
                 async move {
-                    let lane = publisher.lock_lane().await;
-                    let turn = publisher.lane_turn(&lane).await?;
+                    let mut lane = publisher.lock_lane().await;
+                    let turn = publisher.lane_turn(&mut lane).await?;
                     Ok(namespace
                         .publish_extension_from(turn, basis, name, entry)
                         .await?)
