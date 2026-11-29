@@ -42,14 +42,13 @@ impl NamespacePublisher {
         let Some(_writer) = self.context.writer.upgrade() else {
             return Err(CoreError::ShuttingDown.into());
         };
-        let stop = &self.stop;
         let namespace = self
             .context
             .runtime_core
             .namespace_store(&self.namespace_id);
         let namespace = &namespace;
         self.run_confirmed(move || async move {
-            let turn = self.fold_turn(stop).await?;
+            let turn = self.fold_turn().await?;
             // The session's newest published manifest is the manifest that
             // its position follows, so its floor is the position's floor,
             // read without a request.

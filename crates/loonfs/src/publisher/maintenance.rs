@@ -2,7 +2,7 @@
 //! admission, which the session's close and drain wait for.
 
 use super::registry::NamespaceSession;
-use super::{FoldWhen, NamespaceFold, NamespacePublisher};
+use super::{FoldWhen, NamespaceFold, NamespacePublisher, WhenStopped};
 use crate::maintenance::MetadataCompactionOutcome;
 use crate::{
     CoreError, DeleteNamespaceOptions, DeleteNamespaceResponse, Error, MaintenanceCancellation,
@@ -60,13 +60,10 @@ impl AdmittedMaintenance<'_> {
     }
 
     /// Folds the WAL tail when `when` finds a fold due, as
-    /// [`NamespacePublisher::fold`] describes. The session's stop (its close,
-    /// its fence or the runtime's shutdown) ends the fold's waits for the
-    /// fold lock and a fold permit with the session's refusal, and a fold
-    /// that has its permit runs to its end, which the close and the drain
-    /// wait for.
+    /// [`NamespacePublisher::fold`] describes, under
+    /// [`WhenStopped::Refuse`].
     pub(crate) async fn fold(&self, when: FoldWhen) -> Result<NamespaceFold> {
-        self.publisher().fold(when, &self.publisher().stop).await
+        self.publisher().fold(when, WhenStopped::Refuse).await
     }
 
     /// Takes a snapshot at the manifest that covers the tail, as
@@ -78,9 +75,7 @@ impl AdmittedMaintenance<'_> {
     where
         SnapshotFuture: Future<Output = loonfs_core::Result<T>>,
     {
-        self.publisher()
-            .snapshot_after_fold(create, &self.publisher().stop)
-            .await
+        self.publisher().snapshot_after_fold(create).await
     }
 
     /// Runs compaction units while a unit is due, as

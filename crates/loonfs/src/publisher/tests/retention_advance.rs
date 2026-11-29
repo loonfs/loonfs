@@ -660,7 +660,7 @@ async fn a_fold_waits_for_an_advances_segment_check() {
         let publisher = publisher.clone();
         async move {
             publisher
-                .fold(FoldWhen::Always, &MaintenanceCancellation::default())
+                .fold(FoldWhen::Always, WhenStopped::Continue)
                 .await
                 .map(drop)
         }

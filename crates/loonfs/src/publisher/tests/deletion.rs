@@ -81,7 +81,7 @@ pub(super) async fn seeded_publisher(
 /// to fold and takes the lane at once for its pause.
 pub(super) async fn fold_the_tail(publisher: &NamespacePublisher) {
     publisher
-        .fold(FoldWhen::Always, &MaintenanceCancellation::default())
+        .fold(FoldWhen::Always, WhenStopped::Continue)
         .await
         .expect("fold");
 }
@@ -636,7 +636,7 @@ async fn a_deletion_dropped_during_its_tombstone_put_ends_the_session_once_a_uni
     assert_eq!(commit.code(), ErrorCode::NamespaceDeleted);
     assert!(has_ended_as_deleted(&publisher));
     let fold = publisher
-        .fold(FoldWhen::Always, &MaintenanceCancellation::default())
+        .fold(FoldWhen::Always, WhenStopped::Continue)
         .await
         .err()
         .expect("a fold of a deleted namespace");

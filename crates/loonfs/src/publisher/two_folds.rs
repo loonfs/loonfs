@@ -5,7 +5,7 @@
 
 use super::{KeptLane, LockedEngine, NamespacePublisher};
 use crate::trace::phase_span;
-use crate::{CoreError, Error, MaintenanceCancellation, Result};
+use crate::{CoreError, Error, Result};
 use loonfs_core::{BudgetPermit, Phase};
 use tracing::Instrument;
 
@@ -23,22 +23,18 @@ impl NamespacePublisher {
     /// step of a deletion and of a retention advance (format spec, "Deleting
     /// a namespace" and "Advancing the retention floor"). The returned turn
     /// keeps both, so no other fold of the namespace runs until the
-    /// operation ends, and commits continue. `stop`, the session's stop,
-    /// ends the waits for the lock and the permit with the session's
-    /// refusal.
-    pub(super) async fn fold_turn(&self, stop: &MaintenanceCancellation) -> Result<FoldTurn<'_>> {
+    /// operation ends, and commits continue. The session's stop ends the
+    /// waits for the lock and the permit with the session's refusal.
+    pub(super) async fn fold_turn(&self) -> Result<FoldTurn<'_>> {
         let core = &self.context.runtime_core;
         let lock = self
-            .unless_stopped(
-                stop,
-                self.turns.fold.lock().instrument(phase_span!(
-                    core,
-                    Phase::WaitForFoldLock,
-                    self.namespace_id
-                )),
-            )
+            .unless_stopped(self.turns.fold.lock().instrument(phase_span!(
+                core,
+                Phase::WaitForFoldLock,
+                self.namespace_id
+            )))
             .await?;
-        let permit = self.fold_permit(stop).await?;
+        let permit = self.unless_stopped(self.fold_permit()).await?;
         Ok(FoldTurn {
             publisher: self,
             _lock: lock,
