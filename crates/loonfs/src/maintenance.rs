@@ -27,10 +27,7 @@ mod reports;
 mod tests;
 
 pub use loonfs_core::MaintenanceCancellation;
-pub use reports::{
-    MaintainMetadataReport, MetadataCompactionOutcome, MetadataCompactionReport,
-    MetadataMaintenanceReport,
-};
+pub use reports::MetadataMaintenanceReport;
 
 /// Explicit maintenance that needs no writer session: namespace
 /// diagnostics, the check of what maintenance a namespace has due, the

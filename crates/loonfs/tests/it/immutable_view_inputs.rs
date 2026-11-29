@@ -39,9 +39,12 @@ async fn build_namespace(store: &SharedObjectStore, namespace_id: &NamespaceId) 
     maintenance
         .open_namespace(namespace_id)
         .expect("open namespace")
-        .maintain_metadata_with_options(&MaintainMetadataOptions {
-            max_wal_tail_objects: std::num::NonZeroU64::MIN,
-        })
+        .maintain_metadata_while_due_with_options(
+            &loonfs::MaintenanceCancellation::new(),
+            &MaintainMetadataOptions {
+                max_wal_tail_objects: std::num::NonZeroU64::MIN,
+            },
+        )
         .await
         .expect("step");
 }

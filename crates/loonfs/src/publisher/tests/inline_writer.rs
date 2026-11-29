@@ -1253,6 +1253,7 @@ async fn wal_bytes_make_automatic_and_explicit_folds_due_before_wal_object_count
         );
         let maintenance = writer.clone();
         let options = MaintainMetadataOptions::default();
+        let cancellation = crate::MaintenanceCancellation::new();
         if mode == "explicit" {
             // The session's position shows the tail's WAL bytes, so the
             // explicit step finds a fold due, and it waits for the
@@ -1261,7 +1262,7 @@ async fn wal_bytes_make_automatic_and_explicit_folds_due_before_wal_object_count
             let handle = maintenance
                 .open_namespace(&namespace)
                 .expect("open namespace");
-            let step = handle.maintain_metadata_with_options(&options);
+            let step = handle.maintain_metadata_while_due_with_options(&cancellation, &options);
             tokio::pin!(step);
             for _ in 0..100 {
                 assert!(
@@ -1280,14 +1281,23 @@ async fn wal_bytes_make_automatic_and_explicit_folds_due_before_wal_object_count
             .await
             .expect("automatic fold settles");
         // The fold moved the session's position to its manifest, so the next
-        // metadata step finds nothing left to fold.
-        let again = maintenance
+        // metadata step finds nothing left to fold, and publishes nothing.
+        let current_manifest_no = || async {
+            loonfs_core::test_support::namespace_store(store.as_ref(), &namespace)
+                .load_current_manifest()
+                .await
+                .expect("current manifest")
+                .manifest()
+                .manifest_no
+        };
+        let folded_manifest_no = current_manifest_no().await;
+        maintenance
             .open_namespace(&namespace)
             .expect("open namespace")
-            .maintain_metadata_with_options(&options)
+            .maintain_metadata_while_due_with_options(&cancellation, &options)
             .await
             .expect("metadata step after the fold");
-        assert_eq!(again.wal_fold, None);
+        assert_eq!(current_manifest_no().await, folded_manifest_no);
         let usage = loonfs_core::test_support::namespace_store(store.as_ref(), &namespace)
             .load_wal_tail_usage()
             .await
@@ -1352,18 +1362,24 @@ async fn a_metadata_step_without_a_current_position_counts_the_wal_bytes_that_it
     assert!(usage.wal_tail_objects < FOLD_AT_WAL_OBJECTS.get());
     writer.mode.publisher.drop_session_view(&namespace).await;
     assert!(writer.mode.publisher.current_position(&namespace).is_none());
-    let step = writer
+    let current_manifest_no = || async {
+        loonfs_core::test_support::namespace_store(store.as_ref(), &namespace)
+            .load_current_manifest()
+            .await
+            .expect("current manifest")
+            .manifest()
+            .manifest_no
+    };
+    let manifest_no_before = current_manifest_no().await;
+    writer
         .open_namespace(&namespace)
         .expect("open namespace")
-        .maintain_metadata_with_options(&MaintainMetadataOptions::default())
+        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
         .await
         .expect("metadata step");
-    assert_matches!(
-        step.wal_fold,
-        Some(crate::FoldWalResponse {
-            outcome: crate::FoldWalOutcome::Published,
-            ..
-        })
+    assert!(
+        current_manifest_no().await > manifest_no_before,
+        "the call's fold publishes a manifest"
     );
     let usage = loonfs_core::test_support::namespace_store(store.as_ref(), &namespace)
         .load_wal_tail_usage()

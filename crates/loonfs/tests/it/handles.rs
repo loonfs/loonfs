@@ -247,21 +247,19 @@ fn maintenance_invalidates_the_runtimes_shared_read_caches() {
             )
             .await
             .expect("leave a tail below the threshold");
-        let step = maintenance
+        let folded = maintenance
             .open_namespace(&namespace_id)
             .expect("open namespace")
-            .maintain_metadata_with_options(&MaintainMetadataOptions {
-                max_wal_tail_objects: std::num::NonZeroU64::MIN,
-            })
+            .fold_wal()
             .await
             .expect("fold what the writer left");
         assert_matches!(
-            step.wal_fold,
-            Some(FoldWalResponse {
+            folded,
+            FoldWalResponse {
                 outcome: FoldWalOutcome::Published,
                 ..
-            }),
-            "{step:?}"
+            },
+            "{folded:?}"
         );
 
         // Reads and writes on the writer's own runtime see the state the

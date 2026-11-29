@@ -1,9 +1,9 @@
-//! The compaction loop, `Namespace::compact_metadata`, and the store
-//! requests of other maintenance calls, over a live runtime.
+//! The compaction loop and the store requests of other maintenance calls,
+//! over a live runtime.
 
 use crate::metrics::DefaultMetricsRecorder;
-use crate::test_support::{counter, writer, writer_with_offset_clock};
-use crate::{LoonFs, MetadataCompactionOutcome, NamespaceId, SharedObjectStore, Writable};
+use crate::test_support::{compactions, counter, writer, writer_with_offset_clock};
+use crate::{LoonFs, NamespaceId, SharedObjectStore, Writable};
 use loonfs_objectstore::keys::metadata_manifest_object;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStore;
@@ -824,9 +824,11 @@ async fn a_read_after_a_fold_or_a_compaction_unit_sends_no_segment_get() {
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
     let writer = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("writer"))
         .run_policy(loonfs_core::test_support::one_delta_run_policy())
+        .metrics_recorder(recorder.clone())
         .build()
         .await
         .expect("writer");
@@ -862,22 +864,26 @@ async fn a_read_after_a_fold_or_a_compaction_unit_sends_no_segment_get() {
     assert_eq!(gets.get(&segment), None, "GETs after a fold: {gets:?}");
 
     write_and_fold(&writer, &maintenance, &namespace_id, "/docs/second.txt").await;
-    let mut units = 0;
-    loop {
-        match maintenance
-            .open_namespace(&namespace_id)
-            .expect("open namespace")
-            .compact_metadata(&crate::MaintenanceCancellation::new())
-            .await
-            .expect("compact one unit")
-            .compaction
-        {
-            MetadataCompactionOutcome::Published { .. } => units += 1,
-            MetadataCompactionOutcome::NotNeeded => break,
-            other => panic!("expected a published unit, found {other:?}"),
-        }
-    }
-    assert!(units > 0, "the second fold leaves runs to compact");
+    let compacted = maintenance
+        .open_namespace(&namespace_id)
+        .expect("open namespace")
+        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+        .await
+        .expect("compact the runs")
+        .response;
+    assert_eq!(
+        compacted.outcome,
+        crate::MetadataMaintenanceOutcome::CaughtUp
+    );
+    assert!(
+        compacted.compaction_units > 0,
+        "the second fold leaves runs to compact"
+    );
+    assert_eq!(compactions(&recorder, "abandoned"), 0);
+    assert_eq!(
+        compactions(&recorder, "completed"),
+        compacted.compaction_units
+    );
     let manifest = current_manifest_payload(store.as_ref(), &namespace_id).await;
     assert!(manifest.runs.iter().all(|run| run.tier == RunTier::Base));
     let gets = read_gets_by_key_class("/docs/second.txt").await;

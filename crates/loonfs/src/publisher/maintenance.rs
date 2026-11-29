@@ -3,7 +3,6 @@
 
 use super::registry::NamespaceSession;
 use super::{FoldWhen, NamespaceFold, NamespacePublisher, WhenStopped};
-use crate::maintenance::MetadataCompactionOutcome;
 use crate::{
     CoreError, DeleteNamespaceOptions, DeleteNamespaceResponse, Error, MaintenanceCancellation,
     MetadataMaintenanceResponse, Result,
@@ -93,25 +92,6 @@ impl AdmittedMaintenance<'_> {
             .await?;
         publisher.ensure_not_stopped()?;
         Ok(response)
-    }
-
-    /// Runs one compaction unit, as [`NamespacePublisher::compact_once`]
-    /// describes, stopped by `cancellation` or by the session's stop. A unit
-    /// that publishes nothing once the session's stop is set returns the
-    /// session's refusal.
-    pub(crate) async fn compact_once(
-        &self,
-        observed: Option<Held<LoadedManifest>>,
-        cancellation: &MaintenanceCancellation,
-    ) -> Result<MetadataCompactionOutcome> {
-        let publisher = self.publisher();
-        let outcome = publisher
-            .compact_once(observed, &cancellation.joined(&publisher.stop))
-            .await?;
-        if !matches!(outcome, MetadataCompactionOutcome::Published { .. }) {
-            publisher.ensure_not_stopped()?;
-        }
-        Ok(outcome)
     }
 
     /// Deletes the namespace, as [`NamespacePublisher::delete_namespace`]

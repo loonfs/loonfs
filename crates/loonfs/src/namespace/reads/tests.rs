@@ -7,9 +7,7 @@
 //! compaction planning, and the page read) uses the shipped path.
 
 use crate::publish::{CommitCandidate, CommitIntent, FilesystemOperation, InlineContent};
-use crate::{
-    DestinationBehavior, LoonFs, MetadataCompactionOutcome, NamespaceId, SharedObjectStore,
-};
+use crate::{DestinationBehavior, LoonFs, NamespaceId, SharedObjectStore};
 use loonfs_core::test_support::STORE_READS_IN_FLIGHT;
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
@@ -173,15 +171,14 @@ async fn create_compacted_directory(
             .expect("file batch");
         namespace.fold_wal().await.expect("fold file batch");
     }
-    loop {
-        let response = namespace
-            .compact_metadata(&crate::MaintenanceCancellation::new())
-            .await
-            .expect("compact metadata");
-        if response.compaction == MetadataCompactionOutcome::NotNeeded {
-            break;
-        }
-    }
+    let report = namespace
+        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+        .await
+        .expect("compact metadata");
+    assert_eq!(
+        report.response.outcome,
+        crate::MetadataMaintenanceOutcome::CaughtUp
+    );
 }
 
 /// Checks that a page of a compacted directory reports each file's revision

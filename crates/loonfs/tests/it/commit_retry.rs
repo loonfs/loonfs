@@ -6,8 +6,7 @@ use bytes::Bytes;
 use futures::StreamExt;
 use loonfs::publish::{parse_mutation_path, CommitIntent, FilesystemOperation};
 use loonfs::{
-    ByteStream, CommitId, CommitSeq, DestinationBehavior, MetadataCompactionOutcome, NamespaceId,
-    PutFileOptions, RevisionNo,
+    ByteStream, CommitId, CommitSeq, DestinationBehavior, NamespaceId, PutFileOptions, RevisionNo,
 };
 use loonfs_types::ActorId;
 use loonfs_types::ErrorCode;
@@ -103,21 +102,19 @@ async fn compact_receipt_past_horizon(
 
     // The floor alone leaves the receipt answering. Drain compaction so
     // the run families holding the receipt are rebuilt above the floor.
-    let mut folded = false;
-    for _ in 0..32 {
-        let step = runtime
-            .namespace_writer(namespace_id)
-            .expect("open namespace")
-            .maintain_metadata()
-            .await
-            .expect("upkeep step");
-        if matches!(step.compaction, MetadataCompactionOutcome::NotNeeded) {
-            break;
-        }
-        folded = true;
-    }
+    let compacted = runtime
+        .namespace_writer(namespace_id)
+        .expect("open namespace")
+        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+        .await
+        .expect("upkeep step")
+        .response;
+    assert_eq!(
+        compacted.outcome,
+        loonfs::MetadataMaintenanceOutcome::CaughtUp
+    );
     assert!(
-        folded,
+        compacted.compaction_units > 0,
         "compaction must actually rebuild runs for this to test anything"
     );
 

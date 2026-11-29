@@ -1411,9 +1411,12 @@ async fn a_sweep_and_a_snapshot_from_a_position_on_a_collected_manifest_are_fenc
         } else {
             fixture
                 .namespace
-                .maintain_metadata_with_options(&loonfs::MaintainMetadataOptions {
-                    max_wal_tail_objects: std::num::NonZeroU64::MIN,
-                })
+                .maintain_metadata_while_due_with_options(
+                    &loonfs::MaintenanceCancellation::new(),
+                    &loonfs::MaintainMetadataOptions {
+                        max_wal_tail_objects: std::num::NonZeroU64::MIN,
+                    },
+                )
                 .await
                 .map(|_| ())
         }

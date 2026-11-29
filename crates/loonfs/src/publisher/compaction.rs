@@ -2,12 +2,11 @@
 //! namespace's compaction lock, planned from the session's position.
 
 use super::NamespacePublisher;
-use crate::maintenance::MetadataCompactionOutcome;
 use crate::trace::phase_span;
 use crate::Result;
 use crate::{MetadataMaintenanceOutcome, MetadataMaintenanceResponse, SharedObjectStore};
 use loonfs_core::control::{Held, LoadedManifest};
-use loonfs_core::{CompactionWriteOutcome, MaintenanceCancellation, Phase};
+use loonfs_core::{CompactionUnitOutcome, CompactionWriteOutcome, MaintenanceCancellation, Phase};
 use tracing::Instrument;
 
 /// Abandoned compaction units in a row after which
@@ -21,33 +20,6 @@ const MAX_LOST_COMPACTION_RACES: usize = 3;
 /// publishes before it returns, so a namespace with a backlog cannot keep
 /// its caller waiting for long.
 pub(crate) const MAX_COMPACTION_UNITS_PER_CALL: usize = 16;
-
-/// Converts what one compaction unit did into its wire form.
-fn compaction_outcome(outcome: loonfs_core::CompactionUnitOutcome) -> MetadataCompactionOutcome {
-    match outcome {
-        loonfs_core::CompactionUnitOutcome::NotNeeded => MetadataCompactionOutcome::NotNeeded,
-        loonfs_core::CompactionUnitOutcome::Published {
-            manifest,
-            rows_read,
-            rows_written,
-            input_bytes,
-            output_bytes,
-            output_segments,
-            skipped,
-            ..
-        } => MetadataCompactionOutcome::Published {
-            manifest_no: manifest.manifest_no(),
-            rows_read,
-            rows_written,
-            input_bytes,
-            output_bytes,
-            output_segments: loonfs_types::u64_from_usize(output_segments),
-            skipped,
-        },
-        loonfs_core::CompactionUnitOutcome::Cancelled => MetadataCompactionOutcome::Cancelled,
-        loonfs_core::CompactionUnitOutcome::Abandoned => MetadataCompactionOutcome::Abandoned,
-    }
-}
 
 impl NamespacePublisher {
     /// Returns a mutating engine that commits as this session's writer ID,
@@ -107,7 +79,7 @@ impl NamespacePublisher {
             }
             let compaction = self.compact_once(observed.take(), cancellation).await?;
             match compaction {
-                MetadataCompactionOutcome::Published {
+                CompactionUnitOutcome::Published {
                     skipped: unit_skipped,
                     ..
                 } => {
@@ -119,12 +91,12 @@ impl NamespacePublisher {
                     published_units += 1;
                     lost_races = 0;
                 }
-                MetadataCompactionOutcome::Abandoned => lost_races += 1,
-                MetadataCompactionOutcome::NotNeeded if cancellation.is_cancelled() => {
+                CompactionUnitOutcome::Abandoned => lost_races += 1,
+                CompactionUnitOutcome::NotNeeded if cancellation.is_cancelled() => {
                     break MetadataMaintenanceOutcome::Due
                 }
-                MetadataCompactionOutcome::NotNeeded => break MetadataMaintenanceOutcome::CaughtUp,
-                MetadataCompactionOutcome::Cancelled => break MetadataMaintenanceOutcome::Due,
+                CompactionUnitOutcome::NotNeeded => break MetadataMaintenanceOutcome::CaughtUp,
+                CompactionUnitOutcome::Cancelled => break MetadataMaintenanceOutcome::Due,
             }
         };
         Ok(MetadataMaintenanceResponse {
@@ -151,7 +123,7 @@ impl NamespacePublisher {
     async fn find_outcome_before_unit(
         &self,
         observed: Option<Held<LoadedManifest>>,
-    ) -> Result<Option<MetadataCompactionOutcome>> {
+    ) -> Result<Option<CompactionUnitOutcome>> {
         let core = &self.context.runtime_core;
         let namespace = core.namespace_store(&self.namespace_id);
         let position = self.current_position();
@@ -170,7 +142,7 @@ impl NamespacePublisher {
             .compaction_engine()
             .metadata_compaction_due(screened.manifest())
         {
-            return Ok(Some(MetadataCompactionOutcome::NotNeeded));
+            return Ok(Some(CompactionUnitOutcome::NotNeeded));
         }
         Ok(None)
     }
@@ -194,15 +166,15 @@ impl NamespacePublisher {
         &self,
         observed: Option<Held<LoadedManifest>>,
         cancellation: &MaintenanceCancellation,
-    ) -> Result<MetadataCompactionOutcome> {
+    ) -> Result<CompactionUnitOutcome> {
         if cancellation.is_cancelled() {
-            return Ok(MetadataCompactionOutcome::Cancelled);
+            return Ok(CompactionUnitOutcome::Cancelled);
         }
         let core = &self.context.runtime_core;
         let namespace_id = &self.namespace_id;
         let _turn = tokio::select! {
             biased;
-            () = cancellation.cancelled() => return Ok(MetadataCompactionOutcome::Cancelled),
+            () = cancellation.cancelled() => return Ok(CompactionUnitOutcome::Cancelled),
             turn = self.turns.compaction.lock().instrument(phase_span!(
                 core,
                 Phase::WaitForCompactionLock,
@@ -214,7 +186,7 @@ impl NamespacePublisher {
         }
         let _permit = tokio::select! {
             biased;
-            () = cancellation.cancelled() => return Ok(MetadataCompactionOutcome::Cancelled),
+            () = cancellation.cancelled() => return Ok(CompactionUnitOutcome::Cancelled),
             permit = core.compaction_permit().instrument(phase_span!(
                 core,
                 Phase::WaitForCompactionPermit,
@@ -224,7 +196,7 @@ impl NamespacePublisher {
         let started_at_ms = core.timer().monotonic_now_ms();
         let engine = self.compaction_engine();
         let unit_span = phase_span!(core, Phase::MetadataCompactionStep, namespace_id);
-        let outcome: Result<loonfs_core::CompactionUnitOutcome> = async {
+        let outcome: Result<CompactionUnitOutcome> = async {
             let writes = self
                 .run_from_position(|position| {
                     let engine = &engine;
@@ -255,6 +227,6 @@ impl NamespacePublisher {
         core.instruments()
             .compactions
             .finished(&outcome, elapsed_ms);
-        outcome.map(compaction_outcome)
+        outcome
     }
 }

@@ -1,14 +1,13 @@
 //! Maintenance from a runtime that holds no writer session for the
 //! namespace.
 
-use loonfs::{CreateSnapshotOptions, FoldWalOutcome, FoldWalResponse, LoonFs, SharedObjectStore};
+use loonfs::{CreateSnapshotOptions, LoonFs, MaintenanceCancellation, SharedObjectStore};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStore;
 use loonfs_objectstore::ObjectStoreExtension;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{KeyPredicate, RecordedOperation, RecordingStore};
-use std::assert_matches;
 use std::sync::Arc;
 
 /// Checks that a runtime without a session folds a short tail once the
@@ -67,58 +66,59 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         .await
         .expect("maintenance");
 
-    clock.set_ms(COMMITTED_AT_MS + fold_age_ms - 1);
-    assert_eq!(
+    let diagnostics = || async {
         maintenance
-            .open_namespace(&namespace_id)
-            .expect("open namespace")
-            .maintain_metadata()
+            .maintenance()
+            .diagnostics(&namespace_id)
             .await
-            .expect("young tail")
-            .wal_fold,
-        None,
+            .expect("diagnostics")
+    };
+    let cancellation = MaintenanceCancellation::new();
+    let tail_objects = diagnostics().await.wal_tail_objects;
+    assert!(tail_objects > 0);
+
+    clock.set_ms(COMMITTED_AT_MS + fold_age_ms - 1);
+    maintenance
+        .open_namespace(&namespace_id)
+        .expect("open namespace")
+        .maintain_metadata_while_due(&cancellation)
+        .await
+        .expect("young tail");
+    assert_eq!(
+        diagnostics().await.wal_tail_objects,
+        tail_objects,
         "a tail whose oldest commit is younger than the fold age waits"
     );
     clock.set_ms(COMMITTED_AT_MS + fold_age_ms);
+    patient
+        .open_namespace(&namespace_id)
+        .expect("open namespace")
+        .maintain_metadata_while_due(&cancellation)
+        .await
+        .expect("longer fold age");
     assert_eq!(
-        patient
-            .open_namespace(&namespace_id)
-            .expect("open namespace")
-            .maintain_metadata()
-            .await
-            .expect("longer fold age")
-            .wal_fold,
-        None,
+        diagnostics().await.wal_tail_objects,
+        tail_objects,
         "a runtime with a longer fold age leaves a short tail"
     );
-    assert_matches!(
-        maintenance
-            .open_namespace(&namespace_id)
-            .expect("open namespace")
-            .maintain_metadata()
-            .await
-            .expect("fold at the fold age")
-            .wal_fold,
-        Some(FoldWalResponse {
-            outcome: FoldWalOutcome::Published,
-            ..
-        })
-    );
-    let diagnostics = maintenance
-        .maintenance()
-        .diagnostics(&namespace_id)
+    maintenance
+        .open_namespace(&namespace_id)
+        .expect("open namespace")
+        .maintain_metadata_while_due(&cancellation)
         .await
-        .expect("diagnostics");
-    assert_eq!(diagnostics.wal_tail_objects, 0, "{diagnostics:?}");
+        .expect("fold at the fold age");
+    let folded = diagnostics().await;
+    assert_eq!(folded.wal_tail_objects, 0, "{folded:?}");
+    maintenance
+        .open_namespace(&namespace_id)
+        .expect("open namespace")
+        .maintain_metadata_while_due(&cancellation)
+        .await
+        .expect("folded tail");
     assert_eq!(
-        maintenance
-            .open_namespace(&namespace_id)
-            .expect("open namespace")
-            .maintain_metadata()
-            .await
-            .expect("folded tail")
-            .wal_fold,
-        None
+        diagnostics().await.current_manifest_no,
+        folded.current_manifest_no,
+        "a folded tail leaves nothing to fold"
     );
 }
 

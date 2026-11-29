@@ -8,7 +8,6 @@ use loonfs::{
     CommitSeq, CreateSnapshotOptions, CurrentFile, DestinationBehavior, ErrorCode, ListOptions,
     LoonFs, NamespaceId, PutFileOptions, RevisionNo,
 };
-use std::assert_matches;
 use tempfile::tempdir;
 
 /// Reads `/a` while a compaction and a collection remove the segments the
@@ -67,7 +66,10 @@ async fn read_during_compaction_and_collection(
         runtime
             .namespace_writer(&namespace)
             .expect("open namespace")
-            .maintain_metadata_with_options(&metadata_options(1))
+            .maintain_metadata_while_due_with_options(
+                &loonfs::MaintenanceCancellation::new(),
+                &metadata_options(1),
+            )
             .await
             .expect("fold");
         compact_until_done(
@@ -157,31 +159,19 @@ async fn read_during_compaction_and_collection(
             .fold_wal()
             .await
             .expect("fold replacement");
-        let mut published = false;
-        let mut converged = false;
-        for _ in 0..16 {
-            let outcome = runtime
-                .namespace_writer(&namespace)
-                .expect("open namespace")
-                .compact_metadata(&loonfs::MaintenanceCancellation::new())
-                .await
-                .expect("compact");
-            if matches!(
-                outcome.compaction,
-                loonfs::MetadataCompactionOutcome::NotNeeded
-            ) {
-                converged = true;
-                break;
-            }
-            assert_matches!(
-                outcome.compaction,
-                loonfs::MetadataCompactionOutcome::Published { .. },
-                "unexpected compaction: {:?}",
-                outcome.compaction
-            );
-            published = true;
-        }
-        assert!(published && converged);
+        let compacted = runtime
+            .namespace_writer(&namespace)
+            .expect("open namespace")
+            .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+            .await
+            .expect("compact")
+            .response;
+        assert_eq!(
+            compacted.outcome,
+            loonfs::MetadataMaintenanceOutcome::CaughtUp,
+            "{compacted:?}"
+        );
+        assert!(compacted.compaction_units > 0, "{compacted:?}");
         let gc = runtime.maintenance.gc(&namespace).await.expect("GC");
         assert!(
             gc.deleted.metadata_segments > 0,
@@ -897,7 +887,10 @@ async fn a_view_at_an_earlier_sequence_reads_that_sequence_until_the_floor_passe
     runtime
         .namespace_writer(&namespace_id)
         .expect("open namespace")
-        .maintain_metadata_with_options(&metadata_options(1))
+        .maintain_metadata_while_due_with_options(
+            &loonfs::MaintenanceCancellation::new(),
+            &metadata_options(1),
+        )
         .await
         .expect("fold the WAL");
     runtime
@@ -940,7 +933,10 @@ async fn a_view_lists_every_retained_revision_with_its_wal_tail() {
     runtime
         .namespace_writer(&namespace_id)
         .expect("open namespace")
-        .maintain_metadata_with_options(&metadata_options(1))
+        .maintain_metadata_while_due_with_options(
+            &loonfs::MaintenanceCancellation::new(),
+            &metadata_options(1),
+        )
         .await
         .expect("fold the first revision into the manifest");
     let replace = PutFileOptions {
@@ -1034,7 +1030,10 @@ async fn a_view_below_the_manifest_head_lists_full_pages_of_retained_revisions()
     runtime
         .namespace_writer(&namespace_id)
         .expect("open namespace")
-        .maintain_metadata_with_options(&metadata_options(1))
+        .maintain_metadata_while_due_with_options(
+            &loonfs::MaintenanceCancellation::new(),
+            &metadata_options(1),
+        )
         .await
         .expect("fold every revision into the manifest");
 

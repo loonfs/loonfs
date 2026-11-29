@@ -96,7 +96,7 @@ async fn a_handle_kept_after_shutdown_publishes_nothing() {
     let error = kept.fold_wal().await.expect_err("a fold after shutdown");
     assert_eq!(error.code(), ErrorCode::ShuttingDown);
     let error = kept
-        .compact_metadata(&loonfs::MaintenanceCancellation::new())
+        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
         .await
         .expect_err("a compaction after shutdown");
     assert_eq!(error.code(), ErrorCode::ShuttingDown);

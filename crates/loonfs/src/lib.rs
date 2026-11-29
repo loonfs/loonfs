@@ -231,10 +231,7 @@ pub use execution_budget::{
     DEFAULT_MAX_CONCURRENT_PUBLICATIONS, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_MAX_MERGE_BYTES,
 };
 pub use loonfs_core::{phase_span, Phase};
-pub use maintenance::{
-    MaintainMetadataReport, Maintenance, MaintenanceCancellation, MetadataCompactionOutcome,
-    MetadataCompactionReport, MetadataMaintenanceReport,
-};
+pub use maintenance::{Maintenance, MaintenanceCancellation, MetadataMaintenanceReport};
 pub use metadata_cache::{
     MetadataCache, MetadataCacheBuilder, MetadataCacheStats, SsdBlockWriter, SsdSegmentBlocks,
     SsdSegmentBlocksStats, ASSUMED_STORED_BLOCK_BYTES, DEFAULT_MAX_CACHED_OBJECT_BYTES,

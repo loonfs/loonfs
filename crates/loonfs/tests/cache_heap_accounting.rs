@@ -315,7 +315,10 @@ async fn seed(store: &SharedObjectStore, shape: &Shape) {
         maintenance
             .open_namespace(&namespace_id)
             .expect("open namespace")
-            .maintain_metadata_with_options(&fold)
+            .maintain_metadata_while_due_with_options(
+                &loonfs::MaintenanceCancellation::new(),
+                &fold,
+            )
             .await
             .expect("fold");
         let mut next = shape.folded_entries;

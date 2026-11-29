@@ -392,20 +392,18 @@ fn a_restore_survives_snapshots_and_reopen_in_both_orders() {
             &restore_deleted_at("/docs/report.txt"),
         ))
         .expect("restore before snapshot");
-        // The default threshold (32 WAL objects) would answer NotNeeded for
-        // this short history; force the fold so reopen reads Set and
-        // Revoke rows out of durable segments, not WAL replay.
-        let step = fs
-            .maintain_metadata_blocking(&namespace_id, metadata_options(1))
+        // This short history is below the default fold threshold of 256 WAL
+        // objects, so a threshold of one folds it, and the reopened runtime
+        // reads the Set and Revoke rows from segments instead of replaying
+        // them from the WAL.
+        fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
             .expect("snapshot the revoke into durable segments");
-        assert_matches!(
-            step.wal_fold,
-            Some(loonfs::FoldWalResponse {
-                outcome: loonfs::FoldWalOutcome::Published,
-                ..
-            }),
-            "step must materialize the tail, got {:?}",
-            step.wal_fold
+        assert_eq!(
+            fs.namespace_diagnostics_blocking(&namespace_id)
+                .expect("diagnostics")
+                .wal_tail_objects,
+            0,
+            "step must materialize the tail"
         );
         deletion
     };
@@ -434,17 +432,14 @@ fn a_restore_survives_snapshots_and_reopen_in_both_orders() {
             .expect("delete again")
             .committed_seq;
         assert!(second_deletion > deletion);
-        let step = fs
-            .maintain_metadata_blocking(&namespace_id, metadata_options(1))
+        fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
             .expect("snapshot the deletion");
-        assert_matches!(
-            step.wal_fold,
-            Some(loonfs::FoldWalResponse {
-                outcome: loonfs::FoldWalOutcome::Published,
-                ..
-            }),
-            "step must materialize the tail, got {:?}",
-            step.wal_fold
+        assert_eq!(
+            fs.namespace_diagnostics_blocking(&namespace_id)
+                .expect("diagnostics")
+                .wal_tail_objects,
+            0,
+            "step must materialize the tail"
         );
         let fs = open_runtime(object_store.clone(), "restore-persist-c");
         let namespace = fs
@@ -458,17 +453,14 @@ fn a_restore_survives_snapshots_and_reopen_in_both_orders() {
             &restore_deleted_at("/docs/report.txt"),
         ))
         .expect("restore a deletion the snapshot captured after reopen");
-        let step = fs
-            .maintain_metadata_blocking(&namespace_id, metadata_options(1))
+        fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
             .expect("snapshot the second revoke");
-        assert_matches!(
-            step.wal_fold,
-            Some(loonfs::FoldWalResponse {
-                outcome: loonfs::FoldWalOutcome::Published,
-                ..
-            }),
-            "step must materialize the tail, got {:?}",
-            step.wal_fold
+        assert_eq!(
+            fs.namespace_diagnostics_blocking(&namespace_id)
+                .expect("diagnostics")
+                .wal_tail_objects,
+            0,
+            "step must materialize the tail"
         );
     }
     let fs = open_runtime(object_store, "restore-persist-d");

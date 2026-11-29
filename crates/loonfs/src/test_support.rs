@@ -8,7 +8,7 @@
     reason = "a metric reader fails the test that calls it when the metric is missing"
 )]
 
-use crate::metrics::{MetricEntry, MetricValue, MetricsSnapshot};
+use crate::metrics::{DefaultMetricsRecorder, MetricEntry, MetricValue, MetricsSnapshot};
 use crate::{
     LoonFs, Maintenance, ReadOnly, SharedObjectStore, WallClock, Writable, WriterId,
     GC_GRACE_WINDOW_MS,
@@ -198,6 +198,16 @@ pub fn counter(snapshot: &MetricsSnapshot, name: &str, labels: &[(&str, &str)]) 
         MetricValue::Counter(value) => value,
         ref other => panic!("expected `{name}` to be a counter, found {other:?}"),
     }
+}
+
+/// Returns the compaction units that `recorder` recorded as ending with
+/// `outcome`, such as `completed` or `abandoned`.
+pub fn compactions(recorder: &DefaultMetricsRecorder, outcome: &str) -> u64 {
+    counter(
+        &recorder.snapshot(),
+        "loonfs.maintenance.compactions",
+        &[("outcome", outcome)],
+    )
 }
 
 /// Returns the sum of the counter `name` over all its label sets in

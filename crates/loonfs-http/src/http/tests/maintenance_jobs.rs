@@ -1,13 +1,13 @@
-//! Maintenance jobs: the metadata job's loop, the retention window job, jobs
-//! against namespaces that do not exist or are deleted, and jobs on a pool.
+//! Maintenance jobs: the store requests of the metadata job, the retention
+//! window job, jobs against namespaces that do not exist or are deleted, and
+//! jobs on a pool.
 
 use super::*;
-use loonfs::MaintainMetadataOptions;
-use loonfs::MetadataCompactionOutcome;
 use loonfs_objectstore::layout::{parse_object_key, DurableObjectFamily};
 use loonfs_test_support::ids::writer_id;
 use loonfs_test_support::stores::{RecordedOperation, RecordingStore};
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
+use std::collections::BTreeSet;
 
 async fn run(
     router: &axum::Router,
@@ -71,40 +71,43 @@ async fn write_delta_runs(store: SharedObjectStore, namespaces: &[&NamespaceId])
     writer.shutdown().await.expect("shut down the writer");
 }
 
-/// The metadata segment reads and the manifest publications that the store
-/// recorded.
-fn segment_reads_and_manifest_puts(store: &RecordingStore<LocalFsStore>) -> (usize, usize) {
-    let mut counts = (0, 0);
+/// The keys of the metadata segments that the store recorded GETs of, in
+/// order, and the number of manifest publications that it recorded.
+fn segment_gets_and_manifest_puts(store: &RecordingStore<LocalFsStore>) -> (Vec<String>, usize) {
+    let mut segment_gets = Vec::new();
+    let mut manifest_puts = 0;
     for operation in store.snapshot() {
         let family = parse_object_key(operation.key()).map(|key| key.family());
         match (&operation, family) {
             (
                 RecordedOperation::Get { .. } | RecordedOperation::GetWithMetadata { .. },
                 Some(DurableObjectFamily::MetadataSegment),
-            ) => counts.0 += 1,
+            ) => segment_gets.push(operation.key().to_owned()),
             (
                 RecordedOperation::Put { .. } | RecordedOperation::PutStreamed { .. },
                 Some(DurableObjectFamily::MetadataManifest),
-            ) => counts.1 += 1,
+            ) => manifest_puts += 1,
             _ => {}
         }
     }
-    counts
+    (segment_gets, manifest_puts)
 }
 
-/// Checks that one `metadata` run does the work of repeated metadata steps
-/// until a step finds nothing due, with the same metadata segment reads and the same
-/// manifest publications.
+/// Checks that one `metadata` run puts the manifest that claims the
+/// namespace and one manifest for each compaction unit that it reports, and
+/// that it reads each metadata segment at most once: every segment that the
+/// units replace, and otherwise only segments that the manifest before or
+/// after the run lists.
 #[tokio::test]
-async fn one_metadata_run_does_the_work_of_repeated_metadata_steps() {
+async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let [stepped, looping] = ["stepped", "looping"].map(namespace_id);
-    write_delta_runs(store.clone(), &[&stepped, &looping]).await;
-    let mut options = test_options(directory.path(), "metadata-loop");
+    let namespace = namespace_id("compacted");
+    write_delta_runs(store.clone(), &[&namespace]).await;
+    let mut options = test_options(directory.path(), "metadata-run");
     options.grep = GrepHandles::Disabled;
     let (router, state) = test_app(
         options,
@@ -115,49 +118,56 @@ async fn one_metadata_run_does_the_work_of_repeated_metadata_steps() {
     )
     .await
     .expect("app");
-
-    store.reset();
-    // One handle for every step, so the steps share one session and claim
-    // once, as the run does.
-    let writer = state
-        .runtime
-        .open_namespace(&stepped)
-        .expect("open namespace");
-    let mut units = 0;
-    loop {
-        let step = writer
-            .maintain_metadata_with_options(&MaintainMetadataOptions::default())
+    let segment_keys = async || {
+        loonfs_core::test_support::namespace_store(store.as_ref(), &namespace)
+            .load_current_manifest()
             .await
-            .expect("metadata step");
-        match step.compaction {
-            MetadataCompactionOutcome::NotNeeded => break,
-            MetadataCompactionOutcome::Published { .. } => units += 1,
-            outcome => panic!("no other publisher runs in this test, not {outcome:?}"),
-        }
-    }
-    let stepped_requests = segment_reads_and_manifest_puts(&store);
+            .expect("current manifest")
+            .payload()
+            .runs
+            .iter()
+            .flat_map(|run| &run.segments)
+            .map(|segment| {
+                loonfs_objectstore::keys::metadata_segment(
+                    &segment.owner_namespace_id,
+                    &segment.segment_id,
+                )
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let before = segment_keys().await;
 
     store.reset();
-    let (status, body) = run(&router, &looping, r#"{"kind":"metadata"}"#).await;
+    let (status, body) = run(&router, &namespace, r#"{"kind":"metadata"}"#).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["outcome"], "caught_up");
-    assert_eq!(body["compaction_units"], units);
-    let looping_requests = segment_reads_and_manifest_puts(&store);
-
+    let units = body["compaction_units"]
+        .as_u64()
+        .expect("a count of compaction units");
     assert!(units > 0, "the history needs a compaction unit");
-    assert_eq!(looping_requests, stepped_requests);
-    let mut manifests = Vec::new();
-    for namespace_id in [&stepped, &looping] {
-        let diagnostics = state
-            .maintenance
-            .diagnostics(namespace_id)
-            .await
-            .expect("diagnostics");
-        manifests.push(diagnostics.current_manifest_no);
-    }
+    let (segment_gets, manifest_puts) = segment_gets_and_manifest_puts(&store);
+    // The server's session claims the writer epoch with one manifest put
+    // before its first unit.
     assert_eq!(
-        manifests[0], manifests[1],
-        "both histories end on the same manifest"
+        u64::try_from(manifest_puts).expect("a put count"),
+        units + 1,
+        "the claim and one manifest put for each unit"
+    );
+
+    let after = segment_keys().await;
+    let read = segment_gets.iter().cloned().collect::<BTreeSet<_>>();
+    assert_eq!(read.len(), segment_gets.len(), "a segment read twice");
+    let replaced = before.difference(&after).cloned().collect::<BTreeSet<_>>();
+    assert!(
+        replaced.is_subset(&read),
+        "a replaced segment the units didn't read: {:?}",
+        replaced.difference(&read).collect::<Vec<_>>()
+    );
+    let listed = before.union(&after).cloned().collect::<BTreeSet<_>>();
+    assert!(
+        read.is_subset(&listed),
+        "a read of a segment that neither manifest lists: {:?}",
+        read.difference(&listed).collect::<Vec<_>>()
     );
     state.runtime.shutdown().await.expect("shutdown writer");
 }

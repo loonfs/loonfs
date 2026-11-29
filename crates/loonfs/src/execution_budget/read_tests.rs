@@ -290,7 +290,7 @@ async fn commits_folds_and_snapshot_folds_complete_while_a_read_holds_the_only_s
         maintenance
             .open_namespace(fixture.namespace.id())
             .expect("open namespace")
-            .compact_metadata(&crate::MaintenanceCancellation::new()),
+            .maintain_metadata_while_due(&crate::MaintenanceCancellation::new()),
     )
     .await
     .expect("compaction");

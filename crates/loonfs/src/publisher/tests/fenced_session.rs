@@ -380,10 +380,15 @@ async fn a_compaction_unit_that_loses_its_put_to_a_claim_is_fenced_and_records_o
     rival.shutdown().await.expect("rival shutdown");
     let publisher = &old.session().publisher;
     let error = old
-        .compact_metadata(&crate::MaintenanceCancellation::new())
+        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
         .await
         .expect_err("the unit loses its put");
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
+    assert_eq!(
+        crate::test_support::compactions(&recorder, "failed"),
+        1,
+        "the compaction unit failed, not a fold"
+    );
     assert!(publisher.stop.is_cancelled());
     assert_eq!(counter(&recorder, "loonfs.publisher.displacements"), 1);
     writer.shutdown().await.expect("shutdown");
