@@ -286,6 +286,26 @@ pub trait WriterSessions: Send + Sync {
         namespace_id: &'a NamespaceId,
     ) -> BoxFuture<'a, loonfs::Result<Namespace<Writable>>>;
 
+    /// Closes the namespace's open writer session for a planned move of the
+    /// namespace to another server, without opening a session or claiming
+    /// the namespace, and returns the close's report, or `None` when the
+    /// host had no open session for the namespace.
+    ///
+    /// The close refuses new work through every clone of the session's
+    /// handle with `writer_session_closed`, drains the admitted commits,
+    /// cancels the compaction, and waits for a running fold. A release that
+    /// arrives during a close of the session joins it and returns its
+    /// report. An open that arrives during the close waits for it and then
+    /// opens a new session, whose first publication claims the namespace
+    /// back ([Writer topology and fencing](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#53-writer-topology-and-fencing)).
+    /// A session that another writer fenced, or that found its namespace
+    /// deleted, isn't open, so the release leaves it for the host's
+    /// maintenance or the next open to drop, and returns `None`.
+    fn release<'a>(
+        &'a self,
+        namespace_id: &'a NamespaceId,
+    ) -> BoxFuture<'a, loonfs::Result<Option<CloseNamespaceReport>>>;
+
     /// Drops the handle of a deleted namespace.
     fn forget(&self, namespace_id: &NamespaceId);
 
@@ -322,11 +342,15 @@ impl HostState for () {
 /// starts a new session, whose first publish takes the namespace back. While
 /// the old session's work ends, an open fails with the same `writer_fenced`.
 /// Sustained fencing of one namespace means two writers receive its traffic.
+/// A close, once it begins, runs in its own task to its end and then
+/// removes the entry, even when every caller that waited for it is dropped.
 pub struct Namespaces<S> {
     runtime: LoonFs<Writable>,
-    handles: Mutex<BTreeMap<NamespaceId, Arc<Mutex<HeldNamespace<S>>>>>,
+    handles: Arc<HeldTable<S>>,
     timer: Arc<dyn MonotonicTimer>,
 }
+
+type HeldTable<S> = Mutex<BTreeMap<NamespaceId, Arc<Mutex<HeldNamespace<S>>>>>;
 
 /// One writer session that the table keeps, and the state that its host
 /// keeps beside the session.
@@ -346,39 +370,67 @@ pub struct HeldNamespace<S> {
 
 type NamespaceClose = Shared<BoxFuture<'static, loonfs::Result<CloseNamespaceReport>>>;
 
-impl<S> HeldNamespace<S> {
-    /// Starts the session's close, or joins the close that's running. A panic
-    /// inside the close becomes an error, so every waiter gets the error and
-    /// the close's cleanup removes the entry. A shared future that panicked
-    /// would panic again for every later open of the namespace.
-    fn begin_close(&mut self) -> NamespaceClose {
-        self.closing
-            .get_or_insert_with(|| {
-                let handle = self.handle.clone();
-                AssertUnwindSafe(handle.close())
-                    .catch_unwind()
-                    .map(|closed| match closed {
-                        Ok(result) => result,
-                        Err(payload) => Err(loonfs::Error::RuntimeTask(format!(
-                            "closing the session panicked: {}",
-                            loonfs_types::panic_message(payload.as_ref())
-                        ))),
-                    })
-                    .boxed()
-                    .shared()
-            })
-            .clone()
-    }
-}
-
 impl<S: HostState> Namespaces<S> {
     /// Builds an empty table that measures idle ages on the runtime's monotonic timer.
     pub fn new(runtime: LoonFs<Writable>) -> Self {
         Self {
             timer: runtime.monotonic_timer(),
             runtime,
-            handles: Mutex::default(),
+            handles: Arc::default(),
         }
+    }
+
+    /// Starts the close of the session in `entry`, whose locked contents are
+    /// `held`, or joins the close that's running.
+    ///
+    /// The close runs in a task that removes the entry from the table when
+    /// the close ends, so a close runs to its end and leaves the table clean
+    /// even when every caller that waits for it is dropped. The task only
+    /// waits for the session's work, which the runtime's drain already
+    /// waits for, and then edits the table. A panic inside the close becomes
+    /// an error, so every waiter gets the error. A shared future that
+    /// panicked would panic again for every later open of the namespace.
+    fn begin_close(
+        &self,
+        namespace_id: &NamespaceId,
+        entry: &Arc<Mutex<HeldNamespace<S>>>,
+        held: &mut HeldNamespace<S>,
+    ) -> NamespaceClose {
+        if let Some(closing) = &held.closing {
+            return closing.clone();
+        }
+        let close = AssertUnwindSafe(held.handle.clone().close()).catch_unwind();
+        let handles = Arc::clone(&self.handles);
+        let namespace_id = namespace_id.clone();
+        let entry = Arc::downgrade(entry);
+        let task = tokio::spawn(async move {
+            let result = close.await.unwrap_or_else(|payload| {
+                Err(loonfs::Error::RuntimeTask(format!(
+                    "closing the session panicked: {}",
+                    loonfs_types::panic_message(payload.as_ref())
+                )))
+            });
+            let mut handles = lock_table(&handles);
+            if handles
+                .get(&namespace_id)
+                .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), entry.as_ptr()))
+            {
+                handles.remove(&namespace_id);
+            }
+            result
+        });
+        let closing = task
+            .map(|joined| {
+                joined.unwrap_or_else(|error| {
+                    Err(loonfs::Error::RuntimeTask(format!(
+                        "the task that closes the session failed: {error}"
+                    )))
+                })
+            })
+            .boxed()
+            .shared();
+        held.closing = Some(closing.clone());
+        closing
     }
 
     /// Opens an existing namespace. An open during a close waits for its drain.
@@ -402,7 +454,7 @@ impl<S: HostState> Namespaces<S> {
                             tracing::warn!(%namespace_id, "host dropped a fenced writer session");
                             None
                         }
-                        _ => Some((entry.clone(), held.begin_close())),
+                        _ => Some(self.begin_close(namespace_id, entry, &mut held)),
                     }
                 } else if checked {
                     let handle = self.runtime.open_namespace(namespace_id)?;
@@ -422,8 +474,8 @@ impl<S: HostState> Namespaces<S> {
                     None
                 }
             };
-            if let Some((entry, closing)) = closing {
-                self.finish_close(namespace_id, &entry, closing).await?;
+            if let Some(closing) = closing {
+                closing.await?;
             } else {
                 self.runtime.namespace(namespace_id).metadata().await?;
                 checked = true;
@@ -439,7 +491,7 @@ impl<S: HostState> Namespaces<S> {
         idle_after_ms: u64,
         is_quiet: impl FnOnce(&HeldNamespace<S>) -> bool,
     ) -> loonfs::Result<Option<CloseNamespaceReport>> {
-        let (entry, closing) = {
+        let closing = {
             let handles = self.lock();
             let Some(entry) = handles.get(namespace_id) else {
                 return Ok(None);
@@ -458,28 +510,33 @@ impl<S: HostState> Namespaces<S> {
             {
                 return Ok(None);
             }
-            (entry.clone(), held.begin_close())
+            self.begin_close(namespace_id, entry, &mut held)
         };
-        self.finish_close(namespace_id, &entry, closing)
-            .await
-            .map(Some)
+        closing.await.map(Some)
     }
 
-    async fn finish_close(
+    /// Closes the held session without the idle close's checks, and joins a
+    /// close that's running.
+    async fn release_held(
         &self,
         namespace_id: &NamespaceId,
-        entry: &Arc<Mutex<HeldNamespace<S>>>,
-        closing: NamespaceClose,
-    ) -> loonfs::Result<CloseNamespaceReport> {
-        let result = closing.await;
-        let mut handles = self.lock();
-        if handles
-            .get(namespace_id)
-            .is_some_and(|current| Arc::ptr_eq(current, entry))
-        {
-            handles.remove(namespace_id);
-        }
-        result
+    ) -> loonfs::Result<Option<CloseNamespaceReport>> {
+        let closing = {
+            let handles = self.lock();
+            let Some(entry) = handles.get(namespace_id) else {
+                return Ok(None);
+            };
+            let mut held = entry
+                .lock()
+                .expect("a held namespace lock should not be poisoned");
+            if held.closing.is_none()
+                && held.handle.session_status() != NamespaceSessionStatus::Open
+            {
+                return Ok(None);
+            }
+            self.begin_close(namespace_id, entry, &mut held)
+        };
+        closing.await.map(Some)
     }
 
     /// Returns the runtime that the table opens sessions with.
@@ -507,10 +564,16 @@ impl<S: HostState> Namespaces<S> {
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<NamespaceId, Arc<Mutex<HeldNamespace<S>>>>> {
-        self.handles
-            .lock()
-            .expect("the held namespace table lock should not be poisoned")
+        lock_table(&self.handles)
     }
+}
+
+fn lock_table<S>(
+    handles: &HeldTable<S>,
+) -> MutexGuard<'_, BTreeMap<NamespaceId, Arc<Mutex<HeldNamespace<S>>>>> {
+    handles
+        .lock()
+        .expect("the held namespace table lock should not be poisoned")
 }
 
 impl<S: HostState> WriterSessions for Namespaces<S> {
@@ -519,6 +582,13 @@ impl<S: HostState> WriterSessions for Namespaces<S> {
         namespace_id: &'a NamespaceId,
     ) -> BoxFuture<'a, loonfs::Result<Namespace<Writable>>> {
         self.open_held(namespace_id).boxed()
+    }
+
+    fn release<'a>(
+        &'a self,
+        namespace_id: &'a NamespaceId,
+    ) -> BoxFuture<'a, loonfs::Result<Option<CloseNamespaceReport>>> {
+        self.release_held(namespace_id).boxed()
     }
 
     fn forget(&self, namespace_id: &NamespaceId) {
@@ -540,26 +610,6 @@ mod tests {
     use super::*;
 
     impl<S: HostState> Namespaces<S> {
-        /// Ends the held session before a waiting open can create its replacement.
-        pub(crate) async fn close(
-            &self,
-            namespace_id: &NamespaceId,
-        ) -> loonfs::Result<Option<CloseNamespaceReport>> {
-            let (entry, closing) = {
-                let handles = self.lock();
-                let Some(entry) = handles.get(namespace_id) else {
-                    return Ok(None);
-                };
-                let mut held = entry
-                    .lock()
-                    .expect("a held namespace lock should not be poisoned");
-                (entry.clone(), held.begin_close())
-            };
-            self.finish_close(namespace_id, &entry, closing)
-                .await
-                .map(Some)
-        }
-
         /// Lists held ids without extending any writer handle's lifetime.
         pub(crate) fn held_ids(&self) -> Vec<NamespaceId> {
             self.lock().keys().cloned().collect()

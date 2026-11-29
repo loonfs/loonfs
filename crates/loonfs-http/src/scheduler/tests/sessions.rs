@@ -16,6 +16,7 @@ use loonfs_test_support::stores::{
 };
 use loonfs_test_support::test_actor;
 use loonfs_types::ChecksumAlgorithm;
+use std::assert_matches;
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -1163,11 +1164,13 @@ async fn a_sweeps_handle_on_a_session_that_the_table_closed_publishes_nothing() 
         crate::scheduler::lock(&namespaces.entry(&namespace_id).expect("the held namespace"))
             .handle
             .clone();
-    namespaces
-        .close(&namespace_id)
-        .await
-        .expect("the table closes the session")
-        .expect("a held session");
+    assert_matches!(
+        namespaces
+            .release(&namespace_id)
+            .await
+            .expect("the table closes the session"),
+        Some(_)
+    );
     let error = sweeps_handle
         .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
         .await
@@ -1190,5 +1193,124 @@ async fn a_sweeps_handle_on_a_session_that_the_table_closed_publishes_nothing() 
         .expect("nothing fenced the new session");
     drop(reopened);
     drop(sweeps_handle);
+    server.runtime.shutdown().await.expect("shutdown");
+}
+
+/// Returns the writer epoch of the newest manifest of `namespace_id`.
+async fn writer_epoch(store: &SharedObjectStore, namespace_id: &loonfs::NamespaceId) -> u64 {
+    loonfs_core::test_support::namespace_store(store.as_ref(), namespace_id)
+        .load_read_anchor(loonfs_core::time::Observation::now(Arc::new(
+            loonfs_types::StdMonotonicTimer::default(),
+        )))
+        .await
+        .expect("anchor")
+        .read_state()
+        .writer_epoch
+        .0
+}
+
+/// Checks that a release whose caller is dropped after its close began
+/// still ends the session and removes the table's entry, so the session
+/// steps that follow find nothing to close and record no failed call.
+#[tokio::test]
+async fn a_release_whose_caller_is_dropped_still_removes_the_entry() {
+    let blocking = Arc::new(BlockingStore::new(
+        MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
+        KeyPredicate::family(loonfs_objectstore::layout::DurableObjectFamily::WalObject),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let config = scheduler_config(None);
+    let server = SchedulerServer::start(blocking.clone(), &config, 0).await;
+    let namespaces = &server.scheduler.inner.namespaces;
+    let namespace_id = namespace_id("dropped-release");
+    server
+        .runtime
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create");
+    let held = namespaces.open(&namespace_id).await.expect("open");
+    held.put_file("/a", b"a", &test_actor())
+        .await
+        .expect("claim and commit");
+    blocking.block_next();
+    let admitted = tokio::spawn({
+        let held = held.clone();
+        async move { held.put_file("/b", b"b", &test_actor()).await }
+    });
+    blocking.wait_until_blocked().await;
+    let mut releasing = Box::pin(namespaces.release(&namespace_id));
+    assert!(futures::poll!(releasing.as_mut()).is_pending());
+    drop(releasing);
+    drop(held);
+
+    blocking.release();
+    admitted
+        .await
+        .expect("join the admitted commit")
+        .expect("the drain publishes the admitted commit");
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
+        while !held_ids(namespaces).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the close removes the entry without a caller");
+    server
+        .run_steps_after(config.scheduler.idle_session_close_after_ms.get() + 1)
+        .await;
+    for call in ["close", "metadata"] {
+        assert_eq!(
+            server.counter("loonfs.maintenance.sweep_failures", &[("call", call)]),
+            0,
+            "failed `{call}` calls"
+        );
+    }
+    server.runtime.shutdown().await.expect("shutdown");
+}
+
+/// Pins what a server's sweep does after the server released a namespace
+/// whose tail it left unfolded: once the tail reaches the fold age, the
+/// sweep opens a session, claims the namespace back, and folds the tail. So
+/// a server that sweeps the store claims a namespace that it released.
+#[tokio::test]
+async fn a_sweep_after_a_release_claims_the_namespace_back_once_a_fold_is_due() {
+    let store: SharedObjectStore = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
+    let config = scheduler_config(None);
+    let server = SchedulerServer::start(store.clone(), &config, DAY_MS).await;
+    let namespaces = &server.scheduler.inner.namespaces;
+    let namespace_id = namespace_id("swept-after-release");
+    server
+        .runtime
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create");
+    namespaces
+        .open(&namespace_id)
+        .await
+        .expect("open")
+        .put_file("/a", b"a", &test_actor())
+        .await
+        .expect("claim and commit");
+    assert!(namespaces
+        .release(&namespace_id)
+        .await
+        .expect("release")
+        .is_some());
+    let released_epoch = writer_epoch(&store, &namespace_id).await;
+
+    assert!(server.scheduler.run_sweep().await.complete);
+    assert_eq!(
+        writer_epoch(&store, &namespace_id).await,
+        released_epoch,
+        "a sweep before the fold is due claims nothing"
+    );
+    server.clock.advance_ms(fold_age_ms(&config));
+    assert!(server.scheduler.run_sweep().await.complete);
+    assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
+    assert_eq!(
+        writer_epoch(&store, &namespace_id).await,
+        released_epoch + 1,
+        "the sweep claims the released namespace to fold its tail"
+    );
     server.runtime.shutdown().await.expect("shutdown");
 }
