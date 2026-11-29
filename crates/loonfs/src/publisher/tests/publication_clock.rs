@@ -35,12 +35,25 @@ async fn publish_after_retry_delay(
     } else {
         store
     });
-    let runtime = test_runtime(store.clone());
-    create_namespace(&runtime, &namespace_id).await;
+    let writer = TestCore {
+        timer: clock.clone(),
+        wall_clock: clock.clone(),
+        ..TestCore::unpaced()
+    }
+    .writer(store.clone())
+    .await;
+    writer
+        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .await
+        .expect("create namespace");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+    let publisher = namespace.session().publisher.clone();
     let live_context = loonfs_core::test_support::manifest_context(&store, &namespace_id).await;
-    let engine = runtime
+    let engine = writer
         .core
-        .writer_engine(&runtime.writer.writer_id, &namespace_id);
+        .writer_engine(&publisher.context.writer_id, &namespace_id);
     let actor = loonfs_test_support::test_actor();
     let upload = engine
         .begin_upload(&live_context, &actor)
@@ -59,7 +72,7 @@ async fn publish_after_retry_delay(
         )
         .await
         .expect("complete upload");
-    let issued = loonfs_core::time::current_time_ms();
+    let issued = clock.now_ms();
     let token = loonfs_core::content::mint_content_token(
         "secret",
         completed.evidence.as_ref().expect("evidence"),
@@ -77,15 +90,6 @@ async fn publish_after_retry_delay(
     .expect("proof valid at admission");
     clock.set_ms(started);
     retry_time.store(started + 10, AtomicOrdering::SeqCst);
-    let publisher = standalone_publisher_with(
-        &namespace_id,
-        &runtime,
-        TestCore {
-            timer: clock.clone(),
-            wall_clock: clock,
-            ..TestCore::unpaced()
-        },
-    );
     let candidate = CommitCandidate::prepared(
         CommitIntent::single(
             CommitId::parse("put-content").expect("commit id"),
@@ -136,17 +140,16 @@ async fn a_first_publish_after_a_slow_claim_commits() {
         KeyPredicate::prefix(wal_prefix(&namespace_id)),
         OperationSelector::Read,
     ));
-    let runtime = test_runtime(store.clone());
-    create_namespace(&runtime, &namespace_id).await;
     let clock = Arc::new(ManualClock::new(0));
-    let publisher = standalone_publisher_with(
+    let (_session, publisher) = session_publisher(
+        store.clone(),
         &namespace_id,
-        &runtime,
         TestCore {
             timer: clock.clone(),
             ..TestCore::unpaced()
         },
-    );
+    )
+    .await;
     // The claim's first WAL read, which follows its manifest put, is held
     // for ten minutes. The fence put and the commit's put have no time
     // limit, so the publish commits.

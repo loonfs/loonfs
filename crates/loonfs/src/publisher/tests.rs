@@ -5,7 +5,7 @@ use super::queue::{queued_candidates, PreparedCandidate, SubmissionAdmission};
 use super::*;
 use crate::content_tokens::ContentTokenError;
 use crate::execution_budget::BudgetPermit;
-use crate::metrics::{DefaultMetricsRecorder, RuntimeInstruments};
+use crate::metrics::DefaultMetricsRecorder;
 use crate::publish::{CommitCandidate, CommitIntent, ContentPreparationError, FilesystemOperation};
 use crate::{
     ConfiguredObjectStoreKind, ErrorCode, ExecutionBudget, MetadataCache,
@@ -238,14 +238,14 @@ fn lost_wal_put_ack_store(
     }, InjectedError::Transport("lost WAL put acknowledgement".to_owned())).apply_then_fail()
 }
 
-/// The settings and the clocks of a test runtime core.
+/// The settings and the clocks of a test writer runtime.
 struct TestCore {
     config: crate::RuntimeConfig,
     execution_budget: ExecutionBudget,
     run_policy: loonfs_core::MetadataRunPolicy,
     timer: Arc<dyn loonfs_types::MonotonicTimer>,
     wall_clock: Arc<dyn crate::WallClock>,
-    /// The recorder of the core's metrics, or `None` to record none.
+    /// The recorder of the runtime's metrics, or `None` to record none.
     metrics_recorder: Option<Arc<DefaultMetricsRecorder>>,
 }
 
@@ -253,7 +253,7 @@ impl Default for TestCore {
     fn default() -> Self {
         Self {
             config: crate::RuntimeConfig {
-                min_publish_interval_ms: TEST_STANDALONE_PACING_MS,
+                min_publish_interval_ms: TEST_PACING_MS,
                 trace_mode: TraceMode::Remote,
                 ..crate::RuntimeConfig::default()
             },
@@ -267,52 +267,60 @@ impl Default for TestCore {
 }
 
 impl TestCore {
-    /// Returns the settings of a core whose publishers aren't paced.
+    /// Returns the settings of a runtime whose publishers aren't paced.
     fn unpaced() -> Self {
         let mut core = Self::default();
         core.config.min_publish_interval_ms = 0;
         core
     }
 
-    fn open(self, store: SharedStore) -> RuntimeCore {
-        let metadata_cache = MetadataCache::default().bind(&store);
-        RuntimeCore::open(
-            store,
-            self.config,
-            FOLD_AT_WAL_OBJECTS,
-            self.execution_budget,
-            self.run_policy,
-            Some(ConfiguredObjectStoreKind::LocalFs),
-            metadata_cache,
-            RuntimeInstruments::new(
-                self.metrics_recorder
-                    .map(|recorder| recorder as Arc<dyn crate::metrics::MetricsRecorder>),
-            ),
-            self.timer,
-            self.wall_clock,
-        )
+    /// Builds a writer runtime over `store` with these settings and clocks.
+    async fn writer(self, store: SharedStore) -> crate::LoonFs<crate::Writable> {
+        let builder = crate::LoonFs::builder_with_store(store, crate::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+            .config(self.config)
+            .execution_budget(self.execution_budget)
+            .run_policy(self.run_policy)
+            .monotonic_timer(self.timer)
+            .wall_clock(self.wall_clock)
+            .store_kind(ConfiguredObjectStoreKind::LocalFs);
+        let builder = match self.metrics_recorder {
+            Some(recorder) => builder.metrics_recorder(recorder),
+            None => builder,
+        };
+        builder.build().await.expect("build writer")
     }
 }
 
-fn test_writer_state() -> Arc<WriterState> {
-    Arc::new(WriterState {
-        writer_id: loonfs_test_support::ids::writer_id("writer-a"),
-    })
+/// A writer runtime and an open namespace, which a test keeps alive while it
+/// drives the session.
+struct TestSession {
+    _writer: crate::LoonFs<crate::Writable>,
+    _namespace: crate::Namespace<crate::Writable>,
 }
 
-/// A runtime core plus the writer state a standalone publisher publishes
-/// under. The caller keeps both alive, and the publisher keeps only a weak
-/// reference to the writer state.
-struct TestRuntime {
-    core: RuntimeCore,
-    writer: Arc<WriterState>,
-}
-
-fn test_runtime(store: SharedStore) -> TestRuntime {
-    TestRuntime {
-        core: TestCore::default().open(store),
-        writer: test_writer_state(),
-    }
+/// Returns the session's publisher of a new namespace in `store`, in a
+/// writer runtime with the settings and the clocks of `core`. The session is
+/// in its runtime's table, as every session of a runtime is.
+async fn session_publisher(
+    store: SharedStore,
+    namespace_id: &NamespaceId,
+    core: TestCore,
+) -> (TestSession, NamespacePublisher) {
+    let writer = core.writer(store).await;
+    writer
+        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .await
+        .expect("create namespace");
+    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let publisher = namespace.session().publisher.clone();
+    (
+        TestSession {
+            _writer: writer,
+            _namespace: namespace,
+        },
+        publisher,
+    )
 }
 
 async fn test_writer(store: SharedStore) -> crate::LoonFs<crate::Writable> {
@@ -395,24 +403,9 @@ fn test_namespaces(count: usize) -> Vec<NamespaceId> {
         .collect()
 }
 
-/// Bootstraps a namespace under the identity the standalone publisher will
-/// publish with, so its first publication continues the writer session the
-/// bootstrap left behind (the same continuity a writer handle has).
-async fn create_namespace(runtime: &TestRuntime, namespace_id: &NamespaceId) {
-    runtime
-        .core
-        .writer_engine(&runtime.writer.writer_id, namespace_id)
-        .bootstrap_namespace(
-            &loonfs_test_support::test_actor(),
-            &loonfs_core::CreateNamespaceOptions::default(),
-        )
-        .await
-        .expect("bootstrap");
-}
-
-/// Pacing for standalone test publishers, long enough that a test sees a
+/// The default pacing of a [`TestCore`], long enough that a test sees a
 /// request wait for it.
-const TEST_STANDALONE_PACING_MS: u64 = 1_000;
+const TEST_PACING_MS: u64 = 1_000;
 
 /// Returns an operation that puts the prepared content at `path`.
 fn put_operation(path: &str, prepared: &crate::publish::PreparedContent) -> FilesystemOperation {
@@ -533,33 +526,6 @@ async fn settle_delete(
         .unwrap_or_else(|err| panic!("{label} task failed: {err}"))
 }
 
-/// A publisher with no owning registry, exercising the unowned-task
-/// fallback the production paths reserve for a dropped registry. The
-/// caller keeps `runtime` alive, and the publisher keeps only a weak
-/// reference to the writer state.
-fn standalone_publisher(namespace_id: &NamespaceId, runtime: &TestRuntime) -> NamespacePublisher {
-    let registry = PublisherRegistry::new(
-        runtime.core.clone(),
-        &runtime.writer,
-        tokio::runtime::Handle::current(),
-    );
-    NamespacePublisher::new(namespace_id.clone(), &registry.shared)
-}
-
-/// Returns a standalone publisher of `runtime`'s writer whose runtime core,
-/// over the same store, has the settings and the clocks of `core`.
-fn standalone_publisher_with(
-    namespace_id: &NamespaceId,
-    runtime: &TestRuntime,
-    core: TestCore,
-) -> NamespacePublisher {
-    let runtime = TestRuntime {
-        core: core.open(runtime.core.shared_store()),
-        writer: Arc::clone(&runtime.writer),
-    };
-    standalone_publisher(namespace_id, &runtime)
-}
-
 /// One directory creation directly under the root, named by the directory
 /// the test wants: the cheapest mutation that is distinct per name.
 pub(super) fn create_directory_request(
@@ -677,9 +643,8 @@ async fn publisher_splits_batches_at_the_wal_bound_in_admission_order() {
             LocalFsStore::new(temp_dir.path()).expect("store"),
             KeyPredicate::prefix(wal_prefix(&namespace_id)),
         ));
-        let runtime = test_runtime(store.clone());
-        create_namespace(&runtime, &namespace_id).await;
-        let publisher = standalone_publisher_with(&namespace_id, &runtime, TestCore::unpaced());
+        let (_session, publisher) =
+            session_publisher(store.clone(), &namespace_id, TestCore::unpaced()).await;
         recv_commit(
             admit_commit(
                 &publisher,
@@ -744,13 +709,11 @@ async fn publisher_splits_batches_at_the_inline_limit_without_failing_commits() 
             LocalFsStore::new(directory.path()).expect("store"),
             KeyPredicate::prefix(wal_prefix(&namespace_id)),
         ));
-        let runtime = test_runtime(store.clone());
-        create_namespace(&runtime, &namespace_id).await;
         let mut core = TestCore::unpaced();
         core.config
             .inline_content
             .inline_content_wal_object_budget_bytes = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
-        let publisher = standalone_publisher_with(&namespace_id, &runtime, core);
+        let (_session, publisher) = session_publisher(store.clone(), &namespace_id, core).await;
         recv_commit(
             admit_commit(
                 &publisher,
@@ -905,9 +868,8 @@ async fn publisher_admits_pending_batch_while_active_publish_blocks() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(blocking_publication_store(temp_dir.path(), &namespace_id));
     let shared = store.clone() as SharedStore;
-    let runtime = test_runtime(shared.clone());
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher(&namespace_id, &runtime);
+    let (_session, publisher) =
+        session_publisher(shared.clone(), &namespace_id, TestCore::default()).await;
 
     store.block_next();
     let active = admit_commit(
@@ -949,9 +911,8 @@ async fn publisher_contender_waits_for_active_request_receipt() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(blocking_publication_store(temp_dir.path(), &namespace_id));
     let shared = store.clone() as SharedStore;
-    let runtime = test_runtime(shared.clone());
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher(&namespace_id, &runtime);
+    let (_session, publisher) =
+        session_publisher(shared.clone(), &namespace_id, TestCore::default()).await;
 
     store.block_next();
     let active_request = create_directory_request("active", "active");
@@ -999,18 +960,17 @@ async fn publisher_contender_retries_after_active_request_fails() {
     let temp_dir = tempdir().expect("tempdir");
     let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")) as SharedStore;
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    let runtime = test_runtime(store);
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher_with(
+    let (_session, publisher) = session_publisher(
+        store,
         &namespace_id,
-        &runtime,
         TestCore {
             execution_budget: ExecutionBudget::builder()
                 .max_admitted_requests(NonZeroUsize::MIN)
                 .build(),
             ..TestCore::default()
         },
-    );
+    )
+    .await;
     let commit_id = CommitId::parse("handoff").expect("valid commit id");
     let primary_identity = CommitCandidate::new(create_directory_request("handoff", "first"))
         .semantic_identity(&namespace_id);
@@ -1056,8 +1016,7 @@ async fn publisher_contender_reports_conflict_after_retry_limit() {
     let temp_dir = tempdir().expect("tempdir");
     let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")) as SharedStore;
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    let runtime = test_runtime(store);
-    let publisher = standalone_publisher(&namespace_id, &runtime);
+    let (_session, publisher) = session_publisher(store, &namespace_id, TestCore::default()).await;
     let commit_id = CommitId::parse("bounded-handoff").expect("valid commit id");
     let primary_identity =
         CommitCandidate::new(create_directory_request("bounded-handoff", "first"))
@@ -1112,9 +1071,8 @@ async fn publisher_limit_counts_active_duplicate_and_contended_requests() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(blocking_publication_store(temp_dir.path(), &namespace_id));
     let shared = store.clone() as SharedStore;
-    let runtime = test_runtime(shared.clone());
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher(&namespace_id, &runtime);
+    let (_session, publisher) =
+        session_publisher(shared.clone(), &namespace_id, TestCore::default()).await;
 
     store.block_next();
     let active = admit_commit(
@@ -1203,9 +1161,8 @@ async fn publisher_takes_a_cold_full_batch_immediately() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(blocking_publication_store(temp_dir.path(), &namespace_id));
     let shared = store.clone() as SharedStore;
-    let runtime = test_runtime(shared.clone());
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher(&namespace_id, &runtime);
+    let (_session, publisher) =
+        session_publisher(shared.clone(), &namespace_id, TestCore::default()).await;
 
     store.block_next();
     let mut receivers = Vec::new();
@@ -1240,9 +1197,7 @@ async fn cold_submission_publishes_without_a_coalescing_delay() {
     let temp_dir = tempdir().expect("tempdir");
     let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")) as SharedStore;
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    let runtime = test_runtime(store);
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher(&namespace_id, &runtime);
+    let (_session, publisher) = session_publisher(store, &namespace_id, TestCore::default()).await;
 
     let receiver = admit_commit(
         &publisher,
@@ -1263,15 +1218,13 @@ async fn a_request_queued_behind_a_publish_waits_out_the_pacing_interval() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(blocking_publication_store(temp_dir.path(), &namespace_id));
-    let runtime = test_runtime(store.clone() as SharedStore);
-    create_namespace(&runtime, &namespace_id).await;
     let timer = Arc::new(ManualClock::new(0));
     let mut core = TestCore {
         timer: timer.clone(),
         ..TestCore::default()
     };
     core.config.min_publish_interval_ms = 400;
-    let publisher = standalone_publisher_with(&namespace_id, &runtime, core);
+    let (_session, publisher) = session_publisher(store.clone(), &namespace_id, core).await;
 
     store.block_next();
     let active = admit_commit(
@@ -1342,9 +1295,7 @@ async fn publisher_resolves_unknown_head_outcome_by_replaying_receipt() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(lost_wal_put_ack_store(temp_dir.path(), &namespace_id));
     let shared = store.clone() as SharedStore;
-    let runtime = test_runtime(shared);
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher(&namespace_id, &runtime);
+    let (_session, publisher) = session_publisher(shared, &namespace_id, TestCore::default()).await;
 
     // One clean commit first, so the session holds its writer epoch. Epoch
     // acquisition is a WAL put too, and this test is about the
@@ -1401,9 +1352,8 @@ async fn a_failed_retry_keeps_the_result_a_batch_already_settled() {
         },
         InjectedError::PermissionDenied("namespace refused".to_owned()),
     ));
-    let runtime = test_runtime(store.clone());
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher_with(&namespace_id, &runtime, TestCore::unpaced());
+    let (_session, publisher) =
+        session_publisher(store.clone(), &namespace_id, TestCore::unpaced()).await;
     let settled = || create_directory_request("settled", "settled");
     let first = recv_commit(
         admit_commit(&publisher, &namespace_id, settled()),
@@ -1451,16 +1401,15 @@ async fn deletion_folds_the_tail_with_the_configured_run_policy() {
         max_rows_per_segment: NonZeroUsize::MIN,
         ..loonfs_core::MetadataRunPolicy::default()
     };
-    let runtime = TestRuntime {
-        core: TestCore {
+    let (_session, publisher) = session_publisher(
+        store.clone(),
+        &namespace_id,
+        TestCore {
             run_policy: one_row_segments,
             ..TestCore::default()
-        }
-        .open(store.clone()),
-        writer: test_writer_state(),
-    };
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher(&namespace_id, &runtime);
+        },
+    )
+    .await;
     for name in ["a", "b"] {
         let receiver = admit_commit(
             &publisher,
@@ -1510,9 +1459,8 @@ async fn a_second_deletion_during_a_deletion_returns_namespace_deleted() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(blocking_publication_store(temp_dir.path(), &namespace_id));
     let shared = store.clone() as SharedStore;
-    let runtime = test_runtime(shared.clone());
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher(&namespace_id, &runtime);
+    let (_session, publisher) =
+        session_publisher(shared.clone(), &namespace_id, TestCore::default()).await;
 
     // One publication first, so the session already holds its writer epoch:
     // the next WAL put is the delete's own tombstone swap.

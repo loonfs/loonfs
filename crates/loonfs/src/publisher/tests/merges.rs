@@ -55,9 +55,8 @@ async fn a_merge_is_published_alone_in_its_wal_object() {
         LocalFsStore::new(temp_dir.path()).expect("store"),
         KeyPredicate::prefix(wal_prefix(&namespace_id)),
     ));
-    let runtime = test_runtime(store.clone());
-    create_namespace(&runtime, &namespace_id).await;
-    let publisher = standalone_publisher_with(&namespace_id, &runtime, TestCore::unpaced());
+    let (_session, publisher) =
+        session_publisher(store.clone(), &namespace_id, TestCore::unpaced()).await;
     recv_commit(
         admit_commit(
             &publisher,
@@ -143,15 +142,13 @@ async fn merges_that_fit_the_allowance_are_admitted_together() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("main").expect("namespace");
     let store: SharedStore = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
-    let runtime = test_runtime(store);
-    create_namespace(&runtime, &namespace_id).await;
     let prepared = PreparedCandidate::new(merge("merge", "merged"));
     let ordinary = CommitCandidate::new(create_directory_request("ordinary", "ordinary"));
     assert!(ordinary.estimated_retained_bytes() < prepared.estimated_retained_bytes);
     let ordinary_bytes = ordinary.estimated_retained_bytes() + 512 + namespace_id.as_str().len();
     let merge_peak = super::super::admission::MERGE_PEAK_PER_PLANNED_BYTE
         * prepared.wal_record_bytes_upper_bound;
-    let publisher_with_allowance = |max_merge_bytes: usize| {
+    let core_with_allowance = |max_merge_bytes: usize| {
         let max_merge_bytes = NonZeroUsize::new(max_merge_bytes).expect("allowance");
         let mut core = TestCore::unpaced();
         let below_the_merge = NonZeroUsize::new(ordinary_bytes - 1).expect("limit");
@@ -161,14 +158,12 @@ async fn merges_that_fit_the_allowance_are_admitted_together() {
             .max_merge_bytes(max_merge_bytes)
             .build();
         let budget = core.execution_budget.clone();
-        (
-            standalone_publisher_with(&namespace_id, &runtime, core),
-            budget,
-        )
+        (core, budget)
     };
 
     let allowance = 2 * super::super::admission::MIN_MERGE_RESERVED_BYTES;
-    let (publisher, budget) = publisher_with_allowance(allowance);
+    let (core, budget) = core_with_allowance(allowance);
+    let (session, publisher) = session_publisher(store.clone(), &namespace_id, core).await;
     assert_matches!(
         try_admit_commit(
             &publisher,
@@ -191,8 +186,14 @@ async fn merges_that_fit_the_allowance_are_admitted_together() {
     assert!(recv_commit(second, "later").await.merge.is_some());
     publisher.wait_for_worker().await;
     assert_eq!(budget.stats().admitted_merge_bytes, 0);
+    drop(session);
 
-    let (smaller, _) = publisher_with_allowance(merge_peak - 1);
+    let (core, _) = core_with_allowance(merge_peak - 1);
+    let writer = core.writer(store).await;
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+    let smaller = namespace.session().publisher.clone();
     assert_matches!(
         try_admit_merge(&smaller, &namespace_id, merge("merge", "merged")),
         Err(CoreError::MergeTooLarge {
@@ -213,18 +214,7 @@ async fn a_retry_of_a_merge_in_flight_returns_the_merge() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("main").expect("namespace");
     let store: SharedStore = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
-    // The range check's refusal is computed from the session's position, so
-    // the session's check has to find the session in its runtime, which a
-    // standalone publisher isn't registered in.
-    let writer = test_writer_with_interval(store, 0).await;
-    writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
-        .await
-        .expect("create namespace");
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
-    let publisher = namespace.session().publisher.clone();
+    let (_session, publisher) = session_publisher(store, &namespace_id, TestCore::unpaced()).await;
 
     let mut first = Box::pin(submit_merge(&publisher, merge("merge", "merged")));
     assert!(

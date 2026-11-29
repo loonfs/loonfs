@@ -128,8 +128,10 @@ struct NamespacePublisher {
     /// records its manifest here without locking the engine.
     read_position: Arc<ReadPositionSlot>,
     /// Weak: the session table owns its publishers, and a strong reference
-    /// back would cycle the whole structure into a leak. A publisher whose
-    /// registry is gone keeps serving, with an unowned worker.
+    /// back would cycle the whole structure into a leak. The registry is
+    /// dropped with the runtime's last handle, so the session's running
+    /// tasks and the drop of its last handle can find no table entry to
+    /// remove.
     shared: Weak<RegistryShared>,
     /// The session's stop, set once the session stops admitting work, is
     /// fenced, or finds its namespace deleted. A session never compacts again

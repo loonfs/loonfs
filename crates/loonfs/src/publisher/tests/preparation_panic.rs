@@ -178,17 +178,16 @@ async fn a_failed_put_after_a_panic_in_preparation_publishes_the_batch_again() {
             },
             injected,
         )));
-        let runtime = test_runtime(store.clone());
-        create_namespace(&runtime, &namespace_id).await;
         let recorder = Arc::new(DefaultMetricsRecorder::new());
-        let publisher = standalone_publisher_with(
+        let (_session, publisher) = session_publisher(
+            store.clone(),
             &namespace_id,
-            &runtime,
             TestCore {
                 metrics_recorder: Some(recorder.clone()),
                 ..TestCore::unpaced()
             },
-        );
+        )
+        .await;
         for candidate in setup_candidates() {
             let label = candidate.commit_id().to_string();
             let receiver = try_admit_candidate(&publisher, &namespace_id, candidate)
