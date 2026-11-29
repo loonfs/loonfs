@@ -21,7 +21,14 @@ async fn published_namespace(
     (writer, namespace)
 }
 
-/// Creates a writer that reports to `recorder`.
+/// Creates a writer that reports to `recorder`, on a monotonic clock that
+/// stays at 0.
+///
+/// The tests that read during a fold keep the answer to the fold's manifest
+/// put until the read returns, so the read must not run the session's check.
+/// If the position's last check were older than the maximum staleness, the
+/// check would find the fold's manifest and wait for the publication lane,
+/// which the fold keeps until its put returns.
 async fn test_writer_with_recorder(
     store: SharedStore,
     recorder: Arc<DefaultMetricsRecorder>,
@@ -34,6 +41,7 @@ async fn test_writer_with_recorder(
             ..crate::RuntimeConfig::default()
         })
         .metrics_recorder(recorder)
+        .monotonic_timer(Arc::new(ManualClock::new(0)))
         .store_kind(ConfiguredObjectStoreKind::LocalFs)
         .build()
         .await
@@ -694,10 +702,9 @@ async fn a_fenced_session_keeps_no_read_position() {
 /// the fold then moves the position to its manifest.
 ///
 /// The fold's manifest is durable before the answer to its put arrives, and
-/// the publisher learns of the manifest only once the fold returns. A strong
-/// read between the two waits for the session's check, which finds a
-/// successor of the position's manifest that this runtime hasn't recorded as
-/// its own yet.
+/// the publisher learns of the manifest only once the fold returns. A read
+/// between the two starts from the position, although the fold's manifest has
+/// already replaced the position's manifest in the store.
 #[tokio::test]
 async fn a_read_during_an_explicit_fold_keeps_the_read_position() {
     let temp_dir = tempdir().expect("tempdir");
