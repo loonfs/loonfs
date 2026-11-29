@@ -701,6 +701,17 @@ async fn a_fenced_maintenance_job_is_retried_once_in_a_new_session() {
     create_directory(&past_router, &namespace_id, "/old").await;
     let old_seq = head_seq(&state, &namespace_id).await;
     create_directory(&router, &namespace_id, "/first").await;
+    // The old commit makes a fold due, and this host's session folds after
+    // its commit returns. The past host's claim must build on that fold, so
+    // that the advance finds the old commit folded.
+    state
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("open")
+        .fold_wal()
+        .await
+        .expect("fold");
     create_directory(&past_router, &namespace_id, "/second").await;
     let winning_epoch = writer_epoch(&state, &namespace_id).await;
     let held = state.namespaces.open(&namespace_id).await.expect("open");
