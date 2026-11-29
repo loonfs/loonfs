@@ -227,12 +227,12 @@ impl Client {
     }
 
     /// Advances the namespace's retention floor toward the target that
-    /// `options` sets.
+    /// `options` sets: a sequence (`to_seq`), a time (`cutoff_at_ms`), or the
+    /// namespace's own retention window (`window`).
     ///
-    /// The floor doesn't pass a commit that's less than 24 hours old. The
-    /// runtime's options for this job include targets that the wire request
-    /// can't express, so this method takes the request body. Retrying this
-    /// request starts a distinct attempt.
+    /// The floor doesn't pass a commit that's less than 24 hours old. A
+    /// request that sets more than one target returns `invalid_request`.
+    /// Retrying this request starts a distinct attempt.
     pub async fn advance_retention_floor_with_options(
         &self,
         namespace_id: &NamespaceId,

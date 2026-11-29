@@ -1019,6 +1019,37 @@ fn maintenance_and_changes_commands_report_the_same_shapes_in_both_modes() {
             "invalid_usage"
         );
 
+        // `demo` has no retention window, so an advance under the window
+        // keeps the floor, and the window is a third target that can't be
+        // combined with another.
+        let window_retention = harness.run(&[
+            "maintenance",
+            "retention",
+            "advance",
+            "--window",
+            "--profile",
+            profile,
+        ]);
+        assert_success(&window_retention);
+        assert!(stdout_string(&window_retention)
+            .contains("retention for demo: floor unchanged at seq 0"));
+        let window_and_seq = harness.run(&[
+            "--json",
+            "maintenance",
+            "retention",
+            "advance",
+            "--window",
+            "--to-seq",
+            "1",
+            "--profile",
+            profile,
+        ]);
+        assert_eq!(window_and_seq.status.code(), Some(2));
+        assert_eq!(
+            parse_json(&window_and_seq.stderr)["error"]["code"],
+            "invalid_usage"
+        );
+
         let head_retention =
             harness.run(&["maintenance", "retention", "advance", "--profile", profile]);
         assert_success(&head_retention);

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
 /// A request to advance the retention floor to the folded manifest head, or to the one target that
-/// the request sets.
+/// the request sets: a sequence, a time, or the namespace's retention window.
 ///
 /// Whatever the target, the floor doesn't pass a commit that's less than 24 hours old (the
 /// garbage collection grace window).
@@ -15,16 +15,24 @@ use std::num::NonZeroU64;
 #[serde(deny_unknown_fields)]
 pub struct AdvanceRetentionRequest {
     /// The sequence to advance the floor to. If the folded manifest head is lower, the floor
-    /// advances to the head instead. This field can't be combined with `cutoff_at_ms`.
+    /// advances to the head instead. This field can't be combined with `cutoff_at_ms` or
+    /// `window`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub to_seq: Option<CommitSeq>,
     /// A Unix time in milliseconds. The floor advances to the last commit made at or before this
     /// time. LoonFS reads commits upward from the floor, and the first commit made after this time
-    /// ends the advance. This field can't be combined with `to_seq`.
+    /// ends the advance. This field can't be combined with `to_seq` or `window`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub cutoff_at_ms: Option<u64>,
+    /// Whether the floor advances under the namespace's own retention window, to the last commit
+    /// made at or before the server's current time minus the window, as `cutoff_at_ms` would for
+    /// that time. The job reads the window from the manifest that it plans from, and a namespace
+    /// without a window keeps its floor. This field can't be combined with `to_seq` or
+    /// `cutoff_at_ms`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub window: bool,
 }
 
 /// The result of advancing the retention floor.
@@ -44,11 +52,10 @@ pub struct AdvanceRetentionResponse {
     /// that such an advance can move the floor now. It's absent when the namespace has no window,
     /// and when no such advance can move the floor before a commit that the job didn't read is
     /// folded, such as a later commit. The job to send at that time, or at once for a time that
-    /// isn't in the future, is a `retention` job with `cutoff_at_ms` set to the caller's clock
-    /// minus the namespace's `retention_window_ms`, computed again for each job. Sending the
-    /// previous request again is wrong: a job with no target advances as far as the grace window
-    /// allows, past commits that the window keeps, and a fixed `to_seq` can report a time that
-    /// isn't in the future on every call. When such a job moves nothing and the time still isn't
+    /// isn't in the future, is a `retention` job with `window`. A job with no target or with a
+    /// fixed `to_seq` is wrong at that time, because a job with no target advances as far as the
+    /// grace window allows, past commits that the window keeps, and a fixed `to_seq` can report a
+    /// time that isn't in the future on every call. When a job with `window` moves nothing and the time still isn't
     /// in the future, the commit above the floor is in the WAL tail, and a `metadata` job folds it
     /// first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -414,7 +421,7 @@ mod tests {
                 Some(RunMaintenanceJobRequest::Retention(
                     AdvanceRetentionRequest {
                         to_seq: Some(CommitSeq(12)),
-                        cutoff_at_ms: None,
+                        ..AdvanceRetentionRequest::default()
                     },
                 )),
             ),
@@ -422,8 +429,17 @@ mod tests {
                 serde_json::json!({"kind": "retention", "cutoff_at_ms": 1_752_624_000_000u64}),
                 Some(RunMaintenanceJobRequest::Retention(
                     AdvanceRetentionRequest {
-                        to_seq: None,
                         cutoff_at_ms: Some(1_752_624_000_000),
+                        ..AdvanceRetentionRequest::default()
+                    },
+                )),
+            ),
+            (
+                serde_json::json!({"kind": "retention", "window": true}),
+                Some(RunMaintenanceJobRequest::Retention(
+                    AdvanceRetentionRequest {
+                        window: true,
+                        ..AdvanceRetentionRequest::default()
                     },
                 )),
             ),

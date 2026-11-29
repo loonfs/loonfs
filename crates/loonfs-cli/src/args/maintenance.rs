@@ -86,12 +86,11 @@ pub(crate) enum MaintenanceRetentionCommand {
     /// 24 hours old, and the output shows the floor that the advance reached.
     /// A later base compaction keeps every file revision above the floor and
     /// each file's newest revision at or below it. To keep the namespace's
-    /// retention window, pass --before with the current time minus the
-    /// window, because an advance without a target can pass commits that
-    /// the window keeps. When the output shows when an advance under the
-    /// window comes due, run the command then with a new --before. On an
-    /// embedded profile, the command runs as the namespace's writer, so it
-    /// fences a server that writes the namespace.
+    /// retention window, pass --window, because an advance without a target
+    /// can pass commits that the window keeps. When the output shows when
+    /// an advance under the window comes due, run the command with --window
+    /// then. On an embedded profile, the command runs as the namespace's
+    /// writer, so it fences a server that writes the namespace.
     Advance(MaintenanceRetentionAdvanceArgs),
     /// Set or clear the namespace's retention window.
     ///
@@ -145,6 +144,11 @@ pub(crate) struct MaintenanceRetentionAdvanceArgs {
     /// time, in milliseconds.
     #[arg(long, value_name = "UNIX_MS")]
     pub before: Option<u64>,
+    /// Advance the floor under the namespace's retention window, to the
+    /// last commit made at or before the current time minus the window. A
+    /// namespace without a window keeps its floor.
+    #[arg(long, conflicts_with_all = ["to_seq", "before"])]
+    pub window: bool,
 }
 
 #[derive(Debug, Args)]

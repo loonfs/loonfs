@@ -429,20 +429,23 @@ Maintenance
     nothing is due. On an embedded profile, the command runs as the
     namespace's writer, so it fences a server that writes the namespace.
 
-  loonfs maintenance retention advance [--to-seq <seq> | --before <unix-ms>]
+  loonfs maintenance retention advance [--to-seq <seq> | --before <unix-ms> | --window]
     Advance the retention floor and discard the change-feed replay history
     below it. A later base compaction keeps every file revision above the
     floor and each file's newest revision at or below it. The floor moves
     to the folded manifest head unless a target is given. --to-seq moves
     it to that sequence, or to the folded manifest head when that is
     lower. --before moves it to the last commit made at or before that
-    Unix time in milliseconds. Whatever the target, the floor doesn't
+    Unix time in milliseconds. --window moves it under the namespace's
+    retention window, to the last commit made at or before the current
+    time minus the window, and keeps the floor of a namespace without a
+    window. Whatever the target, the floor doesn't
     pass a commit that's less than 24 hours old, and the output shows the
     floor that the advance reached. To keep the namespace's retention
-    window, pass --before with the current time minus the window, because
-    an advance without a target can pass commits that the window keeps.
-    When the output shows when an advance under the window comes due, run
-    the command then with a new --before. An embedded advance runs as the
+    window, pass --window, because an advance without a target can pass
+    commits that the window keeps. When the output shows when an advance
+    under the window comes due, run the command with --window then. An
+    embedded advance runs as the
     namespace's writer, so it claims the namespace first and fences a
     server's session for it. The new floor is recorded in a manifest
     after a fold, and commits pause only for the fold of the commits that

@@ -61,7 +61,7 @@ An "operation" is a request for writer work that the deployment starts:
 
 | Operation | How it arrives | Today |
 | --- | --- | --- |
-| A retention floor advance | The `retention` maintenance job | Exists. Its target under the namespace's own window is new. |
+| A retention floor advance | The `retention` maintenance job, with its target under the namespace's own window (`window`) | Exists |
 | A retention window change | The `retention_window` maintenance job | Exists |
 | An install of a worker's build result | The `install` maintenance job | New (see [Building outside the writer](one-writer-per-namespace.md#building-outside-the-writer)) |
 | A fold or a compaction unit that no session and no node's step has done, such as a tail that a session left when its process died | The `metadata` maintenance job | Exists |
@@ -73,7 +73,7 @@ When each operation runs is up to the deployment. Whatever schedules the deploym
 
 Why doesn't the node's step advance the floor, as it folds at the fold age? The step covers only the sessions that the node has open, and a namespace that no node has open still needs its floor moved. So the deployment needs a schedule of advances anyway, and one schedule outside the nodes covers every namespace, open or not, with the same lane item. (A window is measured in days, so it needs no finer schedule than one advance a day, as [Advancing the floor on a schedule](retention-window.md#advancing-the-floor-on-a-schedule) explains.)
 
-The `retention` job gains a target that advances the floor under the namespace's own window, which is the target that the sweep uses today (`RetentionTarget::Window`). Without that target, the scheduler of operations would have to read each namespace's window before it sends the advance, or send the job's `cutoff_at_ms` from its own copy of the window.
+The `retention` job has a target that advances the floor under the namespace's own window (`window`, which is `RetentionTarget::Window` in the library). The job reads the window from the manifest that it plans from, so the scheduler of operations sends the same job to every namespace. Without that target, the scheduler of operations would have to read each namespace's window before it sends the advance, or send the job's `cutoff_at_ms` from its own copy of the window. A namespace without a window keeps its floor, and the job reports no time for the next advance.
 
 ## Workers and the queue of due work
 
