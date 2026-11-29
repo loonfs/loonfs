@@ -2,7 +2,7 @@
 //! outside the sessions leave out of date.
 
 use super::admission::{AdmissionPermit, PublicationAdmission};
-use super::{lock_state, NamespacePublisher, NamespaceTurns, PublisherContext};
+use super::{lock_state, NamespacePublisher, PublisherContext};
 use crate::publish::CommitCandidate;
 use crate::runtime_core::{HeadPositions, ReadPositionSlot, RuntimeCore};
 use crate::trace::phase_event;
@@ -73,25 +73,6 @@ pub(super) struct RegistryShared {
 pub(super) struct RegistryState {
     pub(super) closed: bool,
     pub(super) sessions: HashMap<NamespaceId, LiveSession>,
-    /// The fold and compaction locks of the namespaces that a session, a
-    /// fold, or a compaction unit in this runtime has. Strong: the table
-    /// owns the locks. Adding an entry removes every entry that no caller
-    /// has, so the table lists at most one entry more than the most callers
-    /// that had entries at once since the last addition, and a session keeps
-    /// its namespace's entry for the session's life.
-    turns: HashMap<NamespaceId, Arc<NamespaceTurns>>,
-}
-
-impl RegistryState {
-    /// Returns the fold and compaction locks of `namespace_id`, adding an
-    /// entry when the table has none.
-    pub(super) fn turns(&mut self, namespace_id: &NamespaceId) -> Arc<NamespaceTurns> {
-        if let Some(turns) = self.turns.get(namespace_id) {
-            return Arc::clone(turns);
-        }
-        self.turns.retain(|_, turns| Arc::strong_count(turns) > 1);
-        Arc::clone(self.turns.entry(namespace_id.clone()).or_default())
-    }
 }
 
 /// One entry in the table of live sessions.
@@ -295,7 +276,6 @@ impl PublisherRegistry {
                 state: Mutex::new(RegistryState {
                     closed: false,
                     sessions: HashMap::new(),
-                    turns: HashMap::new(),
                 }),
                 panicked_units: AtomicUsize::new(0),
                 #[cfg(test)]
@@ -346,8 +326,7 @@ impl PublisherRegistry {
             live.session = Arc::downgrade(&session);
             return Ok(session);
         }
-        let turns = state.turns(namespace_id);
-        let publisher = NamespacePublisher::new(namespace_id.clone(), &self.shared, turns);
+        let publisher = NamespacePublisher::new(namespace_id.clone(), &self.shared);
         let session = Arc::new(NamespaceSession {
             publisher: publisher.clone(),
         });

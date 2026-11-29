@@ -543,8 +543,7 @@ fn standalone_publisher(namespace_id: &NamespaceId, runtime: &TestRuntime) -> Na
         &runtime.writer,
         tokio::runtime::Handle::current(),
     );
-    let turns = registry.shared.lock_state().turns(namespace_id);
-    NamespacePublisher::new(namespace_id.clone(), &registry.shared, turns)
+    NamespacePublisher::new(namespace_id.clone(), &registry.shared)
 }
 
 /// Returns a standalone publisher of `runtime`'s writer whose runtime core,
