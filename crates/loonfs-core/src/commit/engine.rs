@@ -10,7 +10,7 @@ use super::session_status::{
     KeptPosition, LockedWriterSessionStatus, ReplacedPositions, SharedWriterSessionStatus,
 };
 use super::unit_report::{UnitBasis, UnitReport};
-use crate::engine::{Administrator, NamespaceEngine, Writable};
+use crate::engine::Administrator;
 use crate::error::{CoreError, Result, WriterFence};
 use crate::manifest::publish::ManifestPublicationOutcome;
 use crate::namespace::control::{LoadedManifest, NewestManifest};
@@ -1023,27 +1023,6 @@ fn failed_publication(count: usize, error: CoreError) -> NamespaceCommitEnginePu
         results: repeated_error(count, error),
         wal_tail: None,
         basis: UnitBasis::Store,
-    }
-}
-
-impl<S: ObjectStore + Clone> NamespaceEngine<S, Writable> {
-    /// Deletes the current namespace by publishing a tombstone manifest, in
-    /// a new writer session that keeps its own publication lane for the
-    /// deletion. Earlier committed changes remain durable. Later operations
-    /// return `namespace_deleted`. `administrator` proves the caller
-    /// administers the namespace.
-    pub async fn delete_namespace(
-        &self,
-        administrator: &Administrator,
-        options: DeleteNamespaceOptions,
-    ) -> Result<DeleteNamespaceResponse> {
-        let mut engine = self.commit_engine();
-        let lane = engine.publication_lane();
-        let guard = lane.lock().await;
-        engine
-            .delete_namespace(&guard, administrator, options)
-            .await
-            .value
     }
 }
 

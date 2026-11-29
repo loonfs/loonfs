@@ -900,6 +900,29 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
         self
     }
 
+    /// Deletes the current namespace by publishing a tombstone manifest, in
+    /// a new writer session that keeps its own publication lane for the
+    /// deletion (see [`NamespaceCommitEngine::delete_namespace_alone`]).
+    /// Earlier committed changes remain durable. Later operations return
+    /// `namespace_deleted`. `administrator` proves the caller administers the
+    /// namespace.
+    ///
+    /// Only tests build this, because a runtime deletes a namespace through
+    /// its own session.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn delete_namespace(
+        &self,
+        administrator: &Administrator,
+        options: loonfs_types::options::DeleteNamespaceOptions,
+    ) -> Result<loonfs_types::DeleteNamespaceResponse>
+    where
+        S: Clone,
+    {
+        self.commit_engine()
+            .delete_namespace_alone(administrator, options)
+            .await
+    }
+
     /// Returns a commit engine for this engine's namespace: a one-shot
     /// writer session that acquires its own epoch.
     pub fn commit_engine(&self) -> NamespaceCommitEngine<S>
