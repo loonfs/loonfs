@@ -1641,3 +1641,46 @@ async fn a_claim_that_loses_its_put_to_the_displaced_writers_fold_is_acquired() 
         WriterEpoch(2)
     );
 }
+
+/// Checks that a claim whose first read of its tail finds a third process's
+/// fence returns `writer_fenced` with the third process's writer block. A
+/// gate parks the claim's read of WAL number 5, the first number above the
+/// older session's commits, while a third process claims and puts its fence
+/// at 5. The read then rejects the fence's higher writer epoch, and the load
+/// that follows finds the third process's claim.
+#[tokio::test]
+async fn a_claim_whose_first_read_finds_a_newer_fence_returns_writer_fenced() {
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("fence-retry").expect("namespace");
+    let local = LocalFsStore::new(directory.path()).expect("store");
+    let _fixture = fence_retry_fixture(directory.path(), &namespace_id, &local).await;
+    let store = BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::exact(wal_object(&namespace_id, &WalNo(5))),
+        OperationSelector::Read,
+    );
+    store.block_next();
+    let newer = crate::test_support::namespace_store(&store, &namespace_id);
+    let newer_writer = WriterId::parse("writer-b").expect("writer");
+    let third_writer = WriterId::parse("writer-c").expect("writer");
+    let (acquired, ()) = futures::join!(newer.acquire_writer(&newer_writer), async {
+        store.wait_until_blocked().await;
+        crate::test_support::namespace_store(&local, &namespace_id)
+            .acquire_writer(&third_writer)
+            .await
+            .expect("a third process claims and puts its fence at 5");
+        store.release();
+    });
+    assert_eq!(
+        fence_epoch(&local, &namespace_id, WalNo(5)).await,
+        WriterEpoch(3)
+    );
+    assert_matches!(
+        acquired.expect_err("a newer claim"),
+        crate::error::CoreError::WriterFenced(crate::error::WriterFence {
+            fenced_epoch: WriterEpoch(2),
+            active_epoch: WriterEpoch(3),
+            active_writer,
+        }) if active_writer.writer_id == third_writer
+    );
+}

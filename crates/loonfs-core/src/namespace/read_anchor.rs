@@ -129,7 +129,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ) -> CoreResult<WriterAnchor> {
         let current = self.load_current_basis(observed).await?;
         let anchor = self
-            .discover_read_anchor(current, Some(acquired_writer), true)
+            .discover_read_anchor(current, Some(acquired_writer))
             .await?;
         writer_anchor(anchor)
     }
@@ -183,23 +183,39 @@ impl<S: ObjectStore> NamespaceStore<S> {
         &self,
         held: Held<LoadedManifest>,
     ) -> CoreResult<NamespaceReadAnchor> {
-        self.discover_read_anchor(held, None, true).await
+        self.discover_read_anchor(held, None).await
     }
 
     /// Loads the writer anchor at `held`'s manifest, the claim manifest of
-    /// `acquired_writer`'s acquisition, as [`Self::load_writer_read_anchor`]
-    /// does, but sends no check of the manifest after the WAL tail. An
-    /// acquisition reads its fence's tail this way and checks the manifest
-    /// after the fence put, so the anchor is never used before that check.
+    /// `acquired_writer`'s acquisition. The call checks the manifest's writer
+    /// epoch and reads the WAL tail above it, without a check of the manifest
+    /// after the tail. An acquisition reads its fence's tail this way and
+    /// checks the manifest after the fence put, so the anchor is never used
+    /// before that check.
+    ///
+    /// When the tail fails validation, the call loads the newest manifest and
+    /// returns `writer_fenced` for a higher epoch, because another writer's
+    /// fence can be in the tail, `namespace_corrupt` for a lower epoch, and
+    /// otherwise the validation error.
     pub(crate) async fn load_unchecked_writer_anchor(
         &self,
         held: Held<LoadedManifest>,
         acquired_writer: &AcquiredWriter,
     ) -> CoreResult<WriterAnchor> {
-        let anchor = self
-            .discover_read_anchor(held, Some(acquired_writer), false)
-            .await?;
-        writer_anchor(anchor)
+        ensure_stored_writer_epoch(held.manifest().payload(), acquired_writer)?;
+        match discover_tail(&self.store, held.manifest()).await {
+            Ok(DiscoveredTail { head, tail }) => writer_anchor(NamespaceReadAnchor {
+                read_state: head,
+                held,
+                tail,
+            }),
+            Err(error @ ControlObjectLoadError::Codec { .. }) => {
+                let current = self.load_current_basis(held.checked().renew()).await?;
+                ensure_stored_writer_epoch(current.manifest().payload(), acquired_writer)?;
+                Err(error.into())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Loads the anchor at `held`'s manifest, and continues from the newest
@@ -222,7 +238,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
         &self,
         mut held: Held<LoadedManifest>,
         acquired_writer: Option<&AcquiredWriter>,
-        check_manifest: bool,
     ) -> CoreResult<NamespaceReadAnchor> {
         // The anchor of the last pass, whose check found a newer manifest. The
         // first pass, and a pass after a codec error, has none.
@@ -245,7 +260,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                         held,
                         tail,
                     };
-                    if !check_manifest || anchor.read_state.status.is_deleted() {
+                    if anchor.read_state.status.is_deleted() {
                         return Ok(anchor);
                     }
                     // The check completes the discovery that found the

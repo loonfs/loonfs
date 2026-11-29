@@ -145,12 +145,15 @@ impl<S: ObjectStore> NamespaceStore<S> {
         clock: &OperationClock,
     ) -> Result<WriterAnchor> {
         let mut anchor = anchor.0;
-        // Bounded by both the publication time budget and
-        // `MAX_UNFOLDED_WAL_OBJECTS`: a writer that commits ahead of the put
-        // stops at `MAX_UNFOLDED_WAL_OBJECTS` unfolded WAL objects until a
-        // fold, and the attempt cap prevents an unbounded spin against a
-        // frozen clock or broken store.
-        for attempt in 0..crate::limits::MAX_UNFOLDED_WAL_OBJECTS {
+        // Each retry that reads WAL objects above its tip moves the tip past
+        // at least one object of the displaced writer, whose folds lose to
+        // the claim, so that writer stops at `MAX_UNFOLDED_WAL_OBJECTS`
+        // objects above the claim manifest's `folded_wal_no`, and a healthy
+        // acquisition puts its fence at most `MAX_UNFOLDED_WAL_OBJECTS + 1`
+        // times. The cap also stops a store that keeps refusing the put with
+        // nothing new above the tip, as the publication budget does unless the
+        // clock is frozen.
+        for attempt in 0..=crate::limits::MAX_UNFOLDED_WAL_OBJECTS {
             let head = &anchor.read_state;
             let prepared = prepare_wal_object(head, acquired.writer_epoch, WalObjectBody::Fence)?;
             if attempt > 0 {
