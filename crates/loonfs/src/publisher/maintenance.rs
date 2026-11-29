@@ -2,14 +2,15 @@
 //! admission, which the session's close and drain wait for.
 
 use super::registry::NamespaceSession;
-use super::{FoldWhen, NamespaceFold, NamespacePublisher, WhenStopped};
+use super::{FoldWhen, NamespaceFold, NamespacePublisher, PublisherAdmissionStatus, WhenStopped};
+use crate::trace::phase_event;
 use crate::{
     CoreError, DeleteNamespaceOptions, DeleteNamespaceResponse, Error, MaintenanceCancellation,
     MetadataMaintenanceResponse, Result,
 };
 use loonfs_core::control::{Held, LoadedManifest};
 use loonfs_core::publish::{UnitBasis, WriterPosition};
-use loonfs_core::{Administrator, ExtensionBasis, ExtensionPublication};
+use loonfs_core::{Administrator, ExtensionBasis, ExtensionPublication, Phase};
 use loonfs_types::format::manifest::ExtensionEntry;
 use loonfs_types::{CommitSeq, ExtensionName, RetentionWindow, SetRetentionWindowResponse};
 use std::future::Future;
@@ -39,6 +40,14 @@ impl Drop for AdmittedMaintenance<'_> {
     }
 }
 
+/// The close of a session that admitted work until the close, with the
+/// number of commits that the session had admitted and the close's own fold,
+/// admitted as the session's maintenance.
+pub(super) struct AdmittedClose<'a> {
+    pub(super) drained_commits: usize,
+    pub(super) fold: AdmittedMaintenance<'a>,
+}
+
 impl NamespaceSession {
     /// Admits maintenance to this session with the check that admits a
     /// commit (see `NamespacePublisher::admitted_session`), so a fenced
@@ -50,6 +59,37 @@ impl NamespaceSession {
         let _session = publisher.admitted_session(&state)?;
         state.maintenance.send_modify(|running| *running += 1);
         Ok(AdmittedMaintenance { session: self })
+    }
+
+    /// Closes admission for every handle that shares this session, and
+    /// admits the close's fold as the session's maintenance under the same
+    /// lock, so the table keeps the session and its position until that fold
+    /// ends, and an open, another close and the runtime's drain wait for it
+    /// as they wait for any maintenance. Returns `None` when the session no
+    /// longer admitted work, and fails with `shutting_down` after shutdown
+    /// begins.
+    pub(super) fn admit_close(&self) -> std::result::Result<Option<AdmittedClose<'_>>, CoreError> {
+        let publisher = &self.publisher;
+        // A writable handle keeps the runtime's registry until its close
+        // returns, and only that close calls this.
+        let shared = publisher
+            .shared
+            .upgrade()
+            .expect("a handle that closes its session keeps the session's registry");
+        let registry = shared.lock_state();
+        if registry.closed {
+            return Err(CoreError::ShuttingDown);
+        }
+        let mut state = publisher.lock_state();
+        if !matches!(state.admission, PublisherAdmissionStatus::Open) {
+            return Ok(None);
+        }
+        state.admission = PublisherAdmissionStatus::SessionClosed;
+        state.maintenance.send_modify(|running| *running += 1);
+        Ok(Some(AdmittedClose {
+            drained_commits: state.in_flight.len(),
+            fold: AdmittedMaintenance { session: self },
+        }))
     }
 }
 
@@ -63,6 +103,42 @@ impl AdmittedMaintenance<'_> {
     /// [`WhenStopped::Refuse`].
     pub(crate) async fn fold(&self, when: FoldWhen) -> Result<NamespaceFold> {
         self.publisher().fold(when, WhenStopped::Refuse).await
+    }
+
+    /// Folds what is left of a closed session's tail under
+    /// [`FoldWhen::PositionHasCommit`] and [`WhenStopped::Continue`], once
+    /// the close has drained the admitted commits, and returns whether the
+    /// tail was left folded, which is when the fold published the tail or
+    /// found it folded, or found that the position's tail had no commit.
+    ///
+    /// The tail is left unfolded when the fold returns the closed session's
+    /// refusal, because the session had no position or lost its writer epoch
+    /// (see [`FoldWhen::PositionHasCommit`]), when the session's status ended
+    /// it (a fenced session, including one whose fold lost its put to another
+    /// writer's claim, and a deleted namespace), and when the fold fails,
+    /// which alone is logged. The close's maintenance ends when the call
+    /// returns.
+    pub(super) async fn fold_after_close(self) -> bool {
+        let publisher = self.publisher();
+        match publisher
+            .fold(FoldWhen::PositionHasCommit, WhenStopped::Continue)
+            .await
+        {
+            Ok(NamespaceFold::Folded(_) | NamespaceFold::NotDue { .. }) => true,
+            Err(Error::Core(CoreError::WriterSessionClosed { .. })) => false,
+            Err(_) if publisher.live_session().is_err() => false,
+            Err(error) => {
+                phase_event!(
+                    publisher.context.runtime_core,
+                    Phase::WalFold,
+                    publisher.namespace_id,
+                    tracing::Level::WARN,
+                    error = %error.public_message(),
+                    "wal fold failed while the namespace session closed, so the tail stays unfolded"
+                );
+                false
+            }
+        }
     }
 
     /// Takes a snapshot at the manifest that covers the tail, as

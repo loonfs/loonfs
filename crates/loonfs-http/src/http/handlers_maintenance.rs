@@ -6,7 +6,9 @@ use super::error::ApiResponseError;
 use super::{AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoBody, NoQuery};
 use axum::extract::State;
 use axum::Json;
-use loonfs::{AdvanceRetentionFloorOptions, CloseNamespaceReport, MaintainMetadataOptions};
+use loonfs::{
+    AdvanceRetentionFloorOptions, CloseNamespaceReport, ClosedSession, MaintainMetadataOptions,
+};
 
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
@@ -146,7 +148,9 @@ pub(super) async fn release_writer_session(
     // stopped admitting work, wasn't open when the close ended.
     let outcome = match report {
         Some(CloseNamespaceReport {
-            drained_commits: Some(drained_commits),
+            closed: Some(ClosedSession {
+                drained_commits, ..
+            }),
             fenced: false,
         }) => ReleaseWriterSessionOutcome::Released {
             drained_commits: u64::try_from(drained_commits)

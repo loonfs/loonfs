@@ -3,7 +3,7 @@
 //! advance: an ordinary fold while commits continue, then a short pause of
 //! the commit queue for the fold of what arrived and the last manifest.
 
-use super::{KeptLane, LockedEngine, NamespacePublisher};
+use super::{FoldWhen, KeptLane, LockedEngine, NamespacePublisher};
 use crate::trace::phase_span;
 use crate::{CoreError, Error, Result};
 use loonfs_core::{BudgetPermit, Phase};
@@ -76,7 +76,7 @@ impl FoldTurn<'_> {
         paused: impl AsyncFnOnce(&mut KeptLane<'_>, &mut LockedEngine<'_>) -> T,
     ) -> Result<T> {
         let publisher = self.publisher;
-        match publisher.fold_under_turn().await {
+        match publisher.fold_under_turn(FoldWhen::Always).await {
             Ok(_) | Err(Error::Core(CoreError::NamespaceNotFound { .. })) => {}
             Err(error) => return Err(error),
         }

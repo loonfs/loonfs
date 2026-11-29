@@ -136,18 +136,28 @@ impl Namespace<Writable> {
     }
 
     /// Refuses new work, cancels the session's metadata compaction, drains
-    /// admitted work, waits for the fold and the compaction, and ends the
-    /// session.
+    /// admitted work, folds what is left of the WAL tail, waits for the
+    /// session's fold and compaction, and ends the session.
     ///
     /// The compaction stops at once while it waits for a compaction permit,
     /// and at its next block while it runs a unit, so close never waits for
     /// another session's compaction. From the moment this is called, commits
     /// and deletes through every clone of this handle fail with
     /// `writer_session_closed`, and so does [`LoonFs::open_namespace`] for
-    /// this namespace until the drain finishes. After this returns, the next
-    /// open starts a new session, which acquires a new writer epoch. Closing
-    /// a session that no longer admits work only waits for its drain, and the
-    /// report says it was not open. Fails with `shutting_down` after shutdown
+    /// this namespace until the drain and the fold finish.
+    ///
+    /// The fold publishes the commits above the manifest of the session's
+    /// position, so the next writer's claim replays no commit of this
+    /// session. The close never claims the namespace. A session without a
+    /// position, a fenced session and a deleted namespace fold nothing and
+    /// send no store request, and neither does a session whose tail has no
+    /// commit. A session that loses its writer epoch to a put whose outcome
+    /// is unknown publishes no fold. A fold that fails is logged, and the
+    /// close still ends the session. The report's `closed` records the drained commits and whether
+    /// the tail was left folded. After this returns, the next open starts a
+    /// new session, which acquires a new writer epoch. Closing a session that
+    /// no longer admits work only waits for its drain and its fold, and the
+    /// report's `closed` is `None`. Fails with `shutting_down` after shutdown
     /// begins.
     pub async fn close(self) -> Result<CloseNamespaceReport> {
         trace::in_operation(

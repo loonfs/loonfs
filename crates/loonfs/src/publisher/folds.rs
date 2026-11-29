@@ -90,6 +90,15 @@ pub(crate) enum FoldWhen {
     /// bytes, or a tail whose oldest commit has reached the runtime's fold
     /// age.
     Due { max_wal_tail_objects: u64 },
+    /// A tail of the session's position that has a commit, which a closing
+    /// session folds. A tail of only fences counts as empty. The fold starts
+    /// only from the position that the session keeps and publishes only in a
+    /// turn of the lane under the session's writer epoch, and when either is
+    /// missing (the session never had a position, or a put whose outcome is
+    /// unknown dropped the position and the epoch) it returns the session's
+    /// refusal of new work without a store request, so this fold never loads
+    /// a position or claims the namespace.
+    PositionHasCommit,
 }
 
 /// Whether the session's stop ends the waits of a
@@ -241,7 +250,10 @@ impl NamespacePublisher {
     /// and claims nothing. A fold that is due is an item of the session's
     /// publication lane, which starts from the session's position, so a
     /// session without its writer epoch claims it first (see
-    /// [`Self::run_from_position`] and [`Self::lane_turn`]). A check that loads the
+    /// [`Self::run_from_position`] and [`Self::lane_turn`]). Under
+    /// [`FoldWhen::PositionHasCommit`], a session without a position or
+    /// without its epoch returns its refusal of new work instead of loading
+    /// the tail or claiming (see [`Self::fold_under_turn`]). A check that loads the
     /// tail takes a read permit, which it releases before the fold waits for
     /// its fold permit.
     ///
@@ -300,7 +312,7 @@ impl NamespacePublisher {
         let _permit = self
             .wait_unless_refused(when_stopped, self.fold_permit())
             .await?;
-        self.fold_under_turn()
+        self.fold_under_turn(when)
             .await
             .map(|folded| NamespaceFold::Folded(Box::new(folded)))
     }
@@ -361,7 +373,13 @@ impl NamespacePublisher {
     /// fold locks only to load a position that the session doesn't keep. A
     /// fold that has its permit runs to its end, so the session's stop
     /// doesn't end its wait for the lane.
-    pub(super) async fn fold_under_turn(&self) -> Result<FoldedWalTail> {
+    ///
+    /// Under [`FoldWhen::PositionHasCommit`], the fold starts only from the
+    /// position that the session keeps and takes only a turn of the lane
+    /// under the session's epoch, and returns the session's refusal of new
+    /// work (see [`Self::stopped_refusal`]) when either is missing, so it
+    /// loads no position and never claims.
+    pub(super) async fn fold_under_turn(&self, when: FoldWhen) -> Result<FoldedWalTail> {
         let core = &self.context.runtime_core;
         let namespace_id = &self.namespace_id;
         let round = self.turns.start_round();
@@ -377,18 +395,36 @@ impl NamespacePublisher {
         let namespace = core.namespace_store(namespace_id);
         let clock = OperationClock::start(core.now_ms(), Arc::clone(core.timer()));
         let result: Result<FoldedWalTail> = async {
-            let writes = self
-                .run_from_position(|position| {
-                    let (namespace, clock) = (&namespace, &clock);
-                    async move { namespace.write_fold_segments(&position, clock).await }
-                })
-                .await?;
+            let writes = match when {
+                FoldWhen::PositionHasCommit => {
+                    let position = self
+                        .current_position()
+                        .ok_or_else(|| self.stopped_refusal())?;
+                    namespace.write_fold_segments(&position, &clock).await?
+                }
+                FoldWhen::Always | FoldWhen::Due { .. } => {
+                    self.run_from_position(|position| {
+                        let (namespace, clock) = (&namespace, &clock);
+                        async move { namespace.write_fold_segments(&position, clock).await }
+                    })
+                    .await?
+                }
+            };
             let writes = match writes {
                 FoldWriteOutcome::AlreadyFolded(folded) => return Ok(folded),
                 FoldWriteOutcome::Written(writes) => writes,
             };
             let mut lane = self.lock_lane().await;
-            let turn = self.lane_turn(&mut lane).await?;
+            let turn = match when {
+                FoldWhen::PositionHasCommit => {
+                    drop(self.live_session()?);
+                    match lane.turn() {
+                        Ok(turn) => turn,
+                        Err(_) => return Err(self.stopped_refusal()),
+                    }
+                }
+                FoldWhen::Always | FoldWhen::Due { .. } => self.lane_turn(&mut lane).await?,
+            };
             Ok(namespace.publish_fold_in_turn(turn, writes, &clock).await?)
         }
         .instrument(fold_span.clone())
@@ -488,22 +524,35 @@ impl NamespacePublisher {
             }
         }
         let _permit = self.unless_stopped(self.fold_permit()).await?;
-        Ok(self.fold_under_turn().await?.current)
+        Ok(self.fold_under_turn(FoldWhen::Always).await?.current)
     }
 
     /// Returns what a fold under `when` reports without folding, or `None`
     /// when a fold is due.
     ///
     /// When the session has a position, the tail is the position's.
-    /// Otherwise the check loads the current manifest and the tail from the
-    /// store, and claims nothing. Either way, the check dates the tail's
-    /// oldest commit by its `committed_at_ms`, on the runtime's wall clock.
+    /// Otherwise the check under [`FoldWhen::Due`] loads the current manifest
+    /// and the tail from the store, and claims nothing, and the check under
+    /// [`FoldWhen::PositionHasCommit`] returns the session's refusal of new
+    /// work. Either way, the
+    /// check dates the tail's oldest commit by its `committed_at_ms`, on the
+    /// runtime's wall clock.
     async fn fold_not_due(&self, when: FoldWhen) -> Result<Option<NamespaceFold>> {
-        let FoldWhen::Due {
-            max_wal_tail_objects,
-        } = when
-        else {
-            return Ok(None);
+        let max_wal_tail_objects = match when {
+            FoldWhen::Always => return Ok(None),
+            FoldWhen::PositionHasCommit => {
+                let position = self
+                    .current_position()
+                    .ok_or_else(|| self.stopped_refusal())?;
+                let has_commit = position.wal_tail_oldest_commit_at_ms().is_some();
+                return Ok((!has_commit).then_some(NamespaceFold::NotDue {
+                    fold_due_at_ms: None,
+                    observed: None,
+                }));
+            }
+            FoldWhen::Due {
+                max_wal_tail_objects,
+            } => max_wal_tail_objects,
         };
         let core = &self.context.runtime_core;
         let (tail, observed) = match self.current_position() {

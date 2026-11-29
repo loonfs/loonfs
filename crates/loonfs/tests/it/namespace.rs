@@ -4,12 +4,18 @@
 use crate::common::{data_wal_put_for, expect_code, writer_epoch};
 use loonfs::test_support::writer;
 use loonfs::{
-    CreateNamespaceOptions, ErrorCode, LoonFs, NamespaceId, NamespaceSessionStatus,
-    RetentionWindow, RuntimeConfig, SharedObjectStore, Writable,
+    CloseNamespaceReport, ClosedSession, CreateNamespaceOptions, ErrorCode, LoonFs,
+    NamespaceDiagnostics, NamespaceId, NamespaceSessionStatus, RetentionWindow, RuntimeConfig,
+    SharedObjectStore, Writable,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
-use loonfs_test_support::stores::{BlockingStore, KeyPredicate, RecordingStore};
+use loonfs_test_support::clock::bounded;
+use loonfs_test_support::stores::{
+    BlockingStore, FailStore, InjectedError, KeyPredicate, OperationSelector, RecordedOperation,
+    RecordingStore,
+};
 use std::sync::{Arc, Barrier};
+use std::time::Duration;
 use tempfile::tempdir;
 
 async fn create_namespace(writer: &LoonFs<Writable>, namespace_id: &NamespaceId) {
@@ -17,6 +23,20 @@ async fn create_namespace(writer: &LoonFs<Writable>, namespace_id: &NamespaceId)
         .create_namespace(namespace_id, &loonfs_test_support::test_actor())
         .await
         .expect("create namespace");
+}
+
+/// Returns the namespace's state in the store, read by a new runtime with
+/// nothing cached.
+async fn stored_state(
+    store: &SharedObjectStore,
+    namespace_id: &NamespaceId,
+) -> NamespaceDiagnostics {
+    writer(store.clone(), "stored-state")
+        .await
+        .maintenance()
+        .diagnostics(namespace_id)
+        .await
+        .expect("namespace diagnostics")
 }
 
 #[tokio::test]
@@ -154,15 +174,20 @@ async fn concurrent_opens_share_one_session_and_one_epoch() {
     assert_eq!(writer_epoch(&store, &namespace_id).await, created + 1);
 }
 
+/// Checks that a close refuses new work through every clone at once, drains
+/// the commit whose WAL put is in flight and the commit queued behind it,
+/// and then folds both, so the newest manifest's head is the last drained
+/// commit and the store has no WAL tail above it.
 #[tokio::test]
-async fn close_drains_admitted_commits_and_refuses_later_work_from_every_clone() {
+async fn close_drains_admitted_commits_folds_them_and_refuses_later_work_from_every_clone() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("close-drain").expect("namespace id");
     let blocking = Arc::new(BlockingStore::matching(
         LocalFsStore::new(temp_dir.path()).expect("create store"),
         data_wal_put_for(&namespace_id),
     ));
-    let writer = writer(blocking.clone(), "close-drain").await;
+    let store: SharedObjectStore = blocking.clone();
+    let writer = writer(store.clone(), "close-drain").await;
     create_namespace(&writer, &namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
@@ -178,7 +203,9 @@ async fn close_drains_admitted_commits_and_refuses_later_work_from_every_clone()
                 .await
         }
     });
-    blocking.wait_until_blocked().await;
+    bounded(Duration::from_secs(10), blocking.wait_until_blocked())
+        .await
+        .expect("the first commit's WAL put is in flight");
     let actor = loonfs_test_support::test_actor();
     let mut second = Box::pin(clone.create_directory("/second", &actor));
     assert!(futures::poll!(second.as_mut()).is_pending());
@@ -193,14 +220,441 @@ async fn close_drains_admitted_commits_and_refuses_later_work_from_every_clone()
     );
 
     blocking.release();
-    first
+    let first = first
         .await
         .expect("join first mutation")
         .expect("first mutation commits");
-    second.await.expect("second mutation commits");
-    let report = close.await.expect("close namespace session");
-    assert_eq!(report.drained_commits, Some(2));
-    assert!(!report.fenced);
+    let second = second.await.expect("second mutation commits");
+    let report = bounded(Duration::from_secs(10), close)
+        .await
+        .expect("the close ends")
+        .expect("close namespace session");
+    assert_eq!(
+        report,
+        CloseNamespaceReport {
+            closed: Some(ClosedSession {
+                drained_commits: 2,
+                tail_folded: true,
+            }),
+            fenced: false,
+        }
+    );
+    let stored = stored_state(&store, &namespace_id).await;
+    assert_eq!(
+        stored.head_seq,
+        first.committed_seq.max(second.committed_seq)
+    );
+    assert_eq!(stored.wal_tail_objects, 0, "the close folded the tail");
+}
+
+/// Checks that a close whose fold can't put its manifest still ends the
+/// session, reports the tail unfolded, and leaves the drained commit in the
+/// WAL tail, where the next session finds it.
+#[tokio::test]
+async fn a_close_whose_fold_fails_ends_the_session_and_reports_the_tail_unfolded() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("close-fold-fails").expect("namespace id");
+    let failing = Arc::new(FailStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("create store"),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::PutCreateIfAbsent,
+        InjectedError::Transport("manifest puts refused".to_owned()),
+    ));
+    let store: SharedObjectStore = failing.clone();
+    let writer = writer(store.clone(), "close-fold-fails").await;
+    create_namespace(&writer, &namespace_id).await;
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+    let actor = loonfs_test_support::test_actor();
+    let commit = namespace
+        .create_directory("/unfolded", &actor)
+        .await
+        .expect("claim and commit");
+
+    failing.fail_all();
+    let report = bounded(Duration::from_secs(10), namespace.close())
+        .await
+        .expect("the close ends")
+        .expect("a failed fold doesn't fail the close");
+    assert_eq!(
+        report,
+        CloseNamespaceReport {
+            closed: Some(ClosedSession {
+                drained_commits: 0,
+                tail_folded: false,
+            }),
+            fenced: false,
+        }
+    );
+    assert_eq!(failing.attempts(), 1, "the fold puts its manifest once");
+    failing.clear();
+    let stored = stored_state(&store, &namespace_id).await;
+    assert_eq!(stored.head_seq, commit.committed_seq);
+    assert!(stored.wal_tail_oldest_commit_at_ms.is_some());
+    writer
+        .open_namespace(&namespace_id)
+        .expect("the next open starts a new session")
+        .create_directory("/after", &actor)
+        .await
+        .expect("the new session commits");
+}
+
+/// The sessions whose close has nothing to fold.
+#[derive(Debug, Clone, Copy)]
+enum NothingToFold {
+    /// A session that never published, so it has no position.
+    NoPosition,
+    /// A session that another writer fenced.
+    Fenced,
+    /// A session that deleted its namespace.
+    Deleted,
+    /// A session whose last commit is folded.
+    FoldedTail,
+    /// A session whose tail has only its claim's fence, because its one
+    /// commit was refused.
+    FencesOnly,
+}
+
+/// Checks that the close of a session without a position, of a fenced
+/// session, of a session that deleted its namespace, and of a session whose
+/// tail has no commit sends no store request, so the close neither folds
+/// nor claims. A tail without a commit counts as folded, and a session
+/// without a position, a fenced session and a deleted namespace leave the
+/// tail unfolded.
+#[tokio::test]
+async fn a_close_with_nothing_to_fold_sends_no_store_request() {
+    let actor = loonfs_test_support::test_actor();
+    for case in [
+        NothingToFold::NoPosition,
+        NothingToFold::Fenced,
+        NothingToFold::Deleted,
+        NothingToFold::FoldedTail,
+        NothingToFold::FencesOnly,
+    ] {
+        let temp_dir = tempdir().expect("tempdir");
+        let recording = Arc::new(RecordingStore::new(
+            LocalFsStore::new(temp_dir.path()).expect("create store"),
+            KeyPredicate::any(),
+        ));
+        let store: SharedObjectStore = recording.clone();
+        let namespace_id = NamespaceId::parse("nothing-to-fold").expect("namespace id");
+        let writer = writer(store.clone(), "nothing-to-fold").await;
+        create_namespace(&writer, &namespace_id).await;
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .expect("open namespace");
+        match case {
+            NothingToFold::NoPosition => {}
+            NothingToFold::Fenced => {
+                namespace
+                    .create_directory("/first", &actor)
+                    .await
+                    .expect("claim and commit");
+                let other = loonfs::test_support::writer(store.clone(), "other-writer").await;
+                other
+                    .open_namespace(&namespace_id)
+                    .expect("open the other writer")
+                    .create_directory("/other", &actor)
+                    .await
+                    .expect("the other writer claims");
+                expect_code(
+                    namespace.create_directory("/fenced", &actor).await,
+                    ErrorCode::WriterFenced,
+                );
+            }
+            NothingToFold::Deleted => {
+                namespace
+                    .create_directory("/first", &actor)
+                    .await
+                    .expect("claim and commit");
+                namespace.delete().await.expect("delete the namespace");
+            }
+            NothingToFold::FoldedTail => {
+                namespace
+                    .create_directory("/first", &actor)
+                    .await
+                    .expect("claim and commit");
+                namespace.fold_wal().await.expect("fold the tail");
+            }
+            NothingToFold::FencesOnly => {
+                expect_code(
+                    namespace.delete_path("/missing", &actor).await,
+                    ErrorCode::PathNotFound,
+                );
+                let stored = stored_state(&store, &namespace_id).await;
+                assert_eq!(
+                    (stored.wal_tail_objects, stored.wal_tail_oldest_commit_at_ms),
+                    (1, None),
+                    "the claim's fence is the tail"
+                );
+            }
+        }
+        recording.reset();
+        let report = bounded(Duration::from_secs(10), namespace.close())
+            .await
+            .expect("the close ends")
+            .expect("close namespace session");
+        assert_eq!(
+            report,
+            CloseNamespaceReport {
+                closed: Some(ClosedSession {
+                    drained_commits: 0,
+                    tail_folded: matches!(
+                        case,
+                        NothingToFold::FoldedTail | NothingToFold::FencesOnly
+                    ),
+                }),
+                fenced: matches!(case, NothingToFold::Fenced),
+            },
+            "{case:?}"
+        );
+        assert_eq!(recording.take(), Vec::new(), "{case:?}");
+    }
+}
+
+/// Checks that the close's fold keeps the session: an open during the fold
+/// gets `writer_session_closed`, and a second close and the runtime's
+/// shutdown wait for the fold, which publishes the drained commit.
+#[tokio::test]
+async fn an_open_during_the_closes_fold_is_refused_and_a_second_close_and_shutdown_wait_for_it() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("closing-fold").expect("namespace id");
+    let blocking = Arc::new(BlockingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("create store"),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let store: SharedObjectStore = blocking.clone();
+    let writer = writer(store.clone(), "closing-fold").await;
+    create_namespace(&writer, &namespace_id).await;
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+    let commit = namespace
+        .create_directory("/folded", &loonfs_test_support::test_actor())
+        .await
+        .expect("claim and commit");
+    let second_handle = namespace.clone();
+
+    blocking.block_next();
+    let close = tokio::spawn(namespace.close());
+    bounded(Duration::from_secs(10), blocking.wait_until_blocked())
+        .await
+        .expect("the close's fold puts its manifest");
+    expect_code(
+        writer.open_namespace(&namespace_id),
+        ErrorCode::WriterSessionClosed,
+    );
+    let mut second = Box::pin(second_handle.close());
+    assert!(futures::poll!(second.as_mut()).is_pending());
+    let mut shutdown = Box::pin(writer.shutdown());
+    assert!(futures::poll!(shutdown.as_mut()).is_pending());
+
+    blocking.release();
+    let report = bounded(Duration::from_secs(10), close)
+        .await
+        .expect("the close ends")
+        .expect("join the close")
+        .expect("close namespace session");
+    assert_eq!(
+        report,
+        CloseNamespaceReport {
+            closed: Some(ClosedSession {
+                drained_commits: 0,
+                tail_folded: true,
+            }),
+            fenced: false,
+        }
+    );
+    let second = bounded(Duration::from_secs(10), second)
+        .await
+        .expect("the second close ends")
+        .expect("second close");
+    assert_eq!(
+        second,
+        CloseNamespaceReport {
+            closed: None,
+            fenced: false,
+        }
+    );
+    bounded(Duration::from_secs(10), shutdown)
+        .await
+        .expect("the shutdown ends")
+        .expect("shutdown");
+    let stored = stored_state(&store, &namespace_id).await;
+    assert_eq!(stored.head_seq, commit.committed_seq);
+    assert_eq!(stored.wal_tail_objects, 0, "the close's fold published");
+}
+
+/// Checks that a close whose fold finds that the session lost its writer
+/// epoch claims nothing. A window change that the session admitted before
+/// the close keeps the publication lane while its manifest put is in flight,
+/// and the close's fold writes its segments and waits for the lane. The
+/// window change's put then ends with an unknown outcome, which drops the
+/// session's position and epoch, so the fold has no turn of the lane. The
+/// close puts no claim manifest and no fence, reports the tail unfolded,
+/// and leaves the namespace's epoch where it was.
+#[tokio::test]
+async fn a_close_whose_fold_finds_the_epoch_lost_claims_nothing() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("lost-epoch-close").expect("namespace id");
+    let blocking = Arc::new(BlockingStore::new(
+        FailStore::new(
+            LocalFsStore::new(temp_dir.path()).expect("create store"),
+            KeyPredicate::manifest(&namespace_id),
+            OperationSelector::PutCreateIfAbsent,
+            InjectedError::Transport("the manifest put's outcome is lost".to_owned()),
+        ),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let recording = Arc::new(RecordingStore::new(blocking.clone(), KeyPredicate::any()));
+    let store: SharedObjectStore = recording.clone();
+    let writer = writer(store.clone(), "lost-epoch-close").await;
+    create_namespace(&writer, &namespace_id).await;
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+    namespace
+        .create_directory("/unfolded", &loonfs_test_support::test_actor())
+        .await
+        .expect("claim and commit");
+    let epoch = writer_epoch(&store, &namespace_id).await;
+
+    blocking.block_next();
+    let window = tokio::spawn({
+        let namespace = namespace.clone();
+        async move {
+            namespace
+                .set_retention_window(RetentionWindow::new(86_400_000).ok())
+                .await
+        }
+    });
+    bounded(Duration::from_secs(10), blocking.wait_until_blocked())
+        .await
+        .expect("the window change's manifest put is in flight");
+    recording.reset();
+    let close = tokio::spawn(namespace.close());
+    let segments = KeyPredicate::metadata_segment();
+    bounded(
+        Duration::from_secs(10),
+        crate::common::wait_for_operation(&recording, |operation| {
+            matches!(operation, RecordedOperation::Put { key, .. } if segments.matches(key))
+        }),
+    )
+    .await
+    .expect("the close's fold writes its segments");
+    blocking.inner().fail_next(1);
+    blocking.release();
+    expect_code(
+        bounded(Duration::from_secs(10), window)
+            .await
+            .expect("the window change ends")
+            .expect("join the window change"),
+        ErrorCode::OutcomeUnknown,
+    );
+    let report = bounded(Duration::from_secs(10), close)
+        .await
+        .expect("the close ends")
+        .expect("join the close")
+        .expect("close namespace session");
+    assert_eq!(
+        report,
+        CloseNamespaceReport {
+            closed: Some(ClosedSession {
+                drained_commits: 0,
+                tail_folded: false,
+            }),
+            fenced: false,
+        }
+    );
+    let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&namespace_id);
+    let wal = loonfs_objectstore::keys::wal_prefix(&namespace_id);
+    // The recording logs the window change's put when its outcome arrives,
+    // so that put is the one manifest put after the reset.
+    let puts: Vec<String> = recording
+        .take()
+        .into_iter()
+        .filter_map(|operation| match operation {
+            RecordedOperation::Put { key, .. }
+                if key.starts_with(&manifests) || key.starts_with(&wal) =>
+            {
+                Some(key)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(puts.len(), 1, "no claim manifest and no fence: {puts:?}");
+    assert!(puts[0].starts_with(&manifests), "{puts:?}");
+    assert_eq!(writer_epoch(&store, &namespace_id).await, epoch);
+}
+
+/// Checks the close of a session that another writer displaced without the
+/// session knowing: the close's fold writes its segments and puts its
+/// manifest at the number that the other writer's claim has, which fences
+/// the session. The close claims nothing (no WAL put, and the other
+/// writer's epoch stays the newest), and reports the tail unfolded.
+#[tokio::test]
+async fn a_close_after_an_unseen_displacement_loses_its_fold_and_claims_nothing() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("unseen-displacement").expect("namespace id");
+    let recording = Arc::new(RecordingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("create store"),
+        KeyPredicate::any(),
+    ));
+    let store: SharedObjectStore = recording.clone();
+    let actor = loonfs_test_support::test_actor();
+    let displaced = writer(store.clone(), "displaced-writer").await;
+    create_namespace(&displaced, &namespace_id).await;
+    let namespace = displaced
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+    namespace
+        .create_directory("/displaced", &actor)
+        .await
+        .expect("claim and commit");
+    let other = writer(store.clone(), "newer-writer").await;
+    other
+        .open_namespace(&namespace_id)
+        .expect("open the newer writer")
+        .create_directory("/newer", &actor)
+        .await
+        .expect("the newer writer claims");
+    let newer_epoch = writer_epoch(&store, &namespace_id).await;
+
+    recording.reset();
+    let report = bounded(Duration::from_secs(10), namespace.close())
+        .await
+        .expect("the close ends")
+        .expect("close namespace session");
+    assert_eq!(
+        report,
+        CloseNamespaceReport {
+            closed: Some(ClosedSession {
+                drained_commits: 0,
+                tail_folded: false,
+            }),
+            fenced: true,
+        }
+    );
+    let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&namespace_id);
+    let wal = loonfs_objectstore::keys::wal_prefix(&namespace_id);
+    let puts: Vec<String> = recording
+        .take()
+        .into_iter()
+        .filter_map(|operation| match operation {
+            RecordedOperation::Put { key, .. }
+                if key.starts_with(&manifests) || key.starts_with(&wal) =>
+            {
+                Some(key)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(puts.len(), 1, "one manifest put and no WAL put: {puts:?}");
+    assert!(puts[0].starts_with(&manifests), "{puts:?}");
+    assert_eq!(writer_epoch(&store, &namespace_id).await, newer_epoch);
 }
 
 #[tokio::test]

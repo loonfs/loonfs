@@ -6,8 +6,8 @@ use crate::http::error::ApiResponseError;
 use crate::{Namespaces, WriterSessions};
 use axum::http::Method;
 use axum::response::IntoResponse;
-use loonfs::CloseNamespaceReport;
 use loonfs::NamespaceSessionStatus;
+use loonfs::{CloseNamespaceReport, ClosedSession};
 use loonfs_test_support::stores::BlockingStore;
 use std::assert_matches;
 use std::num::NonZeroU64;
@@ -560,7 +560,7 @@ async fn an_idle_close_rechecks_the_seq_and_counts_subject_scoped_handles() {
         .await
         .expect("close idle session")
         .expect("session closed");
-    assert_eq!(closed.drained_commits, Some(0));
+    assert_eq!(closed.closed.map(|closed| closed.drained_commits), Some(0));
     assert!(namespaces.held_ids().is_empty());
 }
 
@@ -712,7 +712,10 @@ async fn a_release_refuses_held_handles_drains_admitted_commits_and_makes_a_wait
     assert_eq!(
         releasing.await.expect("release"),
         Some(CloseNamespaceReport {
-            drained_commits: Some(1),
+            closed: Some(ClosedSession {
+                drained_commits: 1,
+                tail_folded: true,
+            }),
             fenced: false,
         })
     );
@@ -883,7 +886,10 @@ async fn a_release_during_a_close_of_the_session_shares_that_close() {
         assert_eq!(
             report,
             Some(CloseNamespaceReport {
-                drained_commits: Some(0),
+                closed: Some(ClosedSession {
+                    drained_commits: 0,
+                    tail_folded: true,
+                }),
                 fenced: false,
             })
         );
@@ -897,10 +903,11 @@ async fn a_release_during_a_close_of_the_session_shares_that_close() {
 }
 
 /// Checks that a release of a session that never claimed the namespace,
-/// and of one that claimed it and has nothing in flight, sends no store
-/// request: no put, and no claim.
+/// and of one whose tail has no commit, sends no store request: no put, and
+/// no claim. The first has no position, so the release can't show that the
+/// tail is folded.
 #[tokio::test]
-async fn a_release_sends_no_store_request_of_its_own() {
+async fn a_release_of_a_session_without_a_commit_to_fold_sends_no_store_request() {
     for claimed in [false, true] {
         let directory = tempdir().expect("tempdir");
         let store = Arc::new(loonfs_test_support::stores::RecordingStore::new(
@@ -921,13 +928,17 @@ async fn a_release_sends_no_store_request_of_its_own() {
                 .create_directory("/first", &loonfs_test_support::test_actor())
                 .await
                 .expect("claim and commit");
+            handle.fold_wal().await.expect("fold the commit");
         }
         drop(handle);
         store.reset();
         assert_eq!(
             namespaces.release(&namespace_id).await.expect("release"),
             Some(CloseNamespaceReport {
-                drained_commits: Some(0),
+                closed: Some(ClosedSession {
+                    drained_commits: 0,
+                    tail_folded: claimed,
+                }),
                 fenced: false,
             }),
             "claimed: {claimed}"
