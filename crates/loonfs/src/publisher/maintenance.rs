@@ -65,31 +65,29 @@ impl NamespaceSession {
     /// admits the close's fold as the session's maintenance under the same
     /// lock, so the table keeps the session and its position until that fold
     /// ends, and an open, another close and the runtime's drain wait for it
-    /// as they wait for any maintenance. Returns `None` when the session no
-    /// longer admitted work, and fails with `shutting_down` after shutdown
-    /// begins.
-    pub(super) fn admit_close(&self) -> std::result::Result<Option<AdmittedClose<'_>>, CoreError> {
-        let publisher = &self.publisher;
-        // A writable handle keeps the runtime's registry until its close
-        // returns, and only that close calls this.
-        let shared = publisher
-            .shared
-            .upgrade()
-            .expect("a handle that closes its session keeps the session's registry");
-        let registry = shared.lock_state();
-        if registry.closed {
-            return Err(CoreError::ShuttingDown);
+    /// as they wait for any maintenance.
+    ///
+    /// Once the runtime's shutdown has closed admission, the session keeps
+    /// refusing new work with `shutting_down`, and every close is admitted:
+    /// shutdown's own close, and a close or a release that runs beside it.
+    /// Each such close waits at the fold lock for a fold that is running and
+    /// then folds what is left, which is nothing once one of them has folded
+    /// the tail. Returns `None` when an earlier [`Self::close`] closed the
+    /// session outside shutdown.
+    pub(super) fn admit_close(&self) -> Option<AdmittedClose<'_>> {
+        let mut state = self.publisher.lock_state();
+        match state.admission {
+            PublisherAdmissionStatus::Open => {
+                state.admission = PublisherAdmissionStatus::SessionClosed;
+            }
+            PublisherAdmissionStatus::Closed => {}
+            PublisherAdmissionStatus::SessionClosed => return None,
         }
-        let mut state = publisher.lock_state();
-        if !matches!(state.admission, PublisherAdmissionStatus::Open) {
-            return Ok(None);
-        }
-        state.admission = PublisherAdmissionStatus::SessionClosed;
         state.maintenance.send_modify(|running| *running += 1);
-        Ok(Some(AdmittedClose {
+        Some(AdmittedClose {
             drained_commits: state.in_flight.len(),
             fold: AdmittedMaintenance { session: self },
-        }))
+        })
     }
 }
 
@@ -112,7 +110,8 @@ impl AdmittedMaintenance<'_> {
     /// found it folded, or found that the position's tail had no commit.
     ///
     /// The tail is left unfolded when the fold returns the closed session's
-    /// refusal, because the session had no position or lost its writer epoch
+    /// refusal (`writer_session_closed`, or `shutting_down` during shutdown),
+    /// because the session had no position or lost its writer epoch
     /// (see [`FoldWhen::PositionHasCommit`]), when the session's status ended
     /// it (a fenced session, including one whose fold lost its put to another
     /// writer's claim, and a deleted namespace), and when the fold fails,
@@ -125,7 +124,9 @@ impl AdmittedMaintenance<'_> {
             .await
         {
             Ok(NamespaceFold::Folded(_) | NamespaceFold::NotDue { .. }) => true,
-            Err(Error::Core(CoreError::WriterSessionClosed { .. })) => false,
+            Err(Error::Core(CoreError::WriterSessionClosed { .. } | CoreError::ShuttingDown)) => {
+                false
+            }
             Err(_) if publisher.live_session().is_err() => false,
             Err(error) => {
                 phase_event!(

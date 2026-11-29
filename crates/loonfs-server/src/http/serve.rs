@@ -485,8 +485,9 @@ pub(super) fn set_nodelay(stream: &mut TcpStream) {
     }
 }
 
-/// What a server settles after it stops serving, and how long the drain and
-/// the scheduler's stop may take, counted from the shutdown signal.
+/// What a server settles after it stops serving, and how long the drain, the
+/// scheduler's stop and the close of the writer sessions may take, counted
+/// from the shutdown signal.
 pub(super) struct Settlement {
     /// The admitted requests the drain waits for. An HTTP API without a request
     /// limit drains nothing before the listener closes.
@@ -564,7 +565,22 @@ where
     // The scheduler waits under the same deadline, and is aborted when the
     // deadline ends.
     let stopped = running.stop(deadline.as_mut(), deadline_ms).await;
-    let runtime_settled = runtime.shutdown().await;
+    // The runtime closes its sessions, each with its fold, under what is left
+    // of the deadline. A close still running at the deadline is dropped and
+    // leaves its tail for the next writer's claim, as a process that dies
+    // does, and the drain then waits for the admitted work without a fold.
+    let runtime_settled = tokio::select! {
+        biased;
+        settled = runtime.shutdown() => settled,
+        () = deadline.as_mut() => {
+            tracing::warn!(
+                shutdown_deadline_ms = deadline_ms,
+                "shutdown deadline passed before the writer sessions closed; the tails they \
+                 hadn't folded stay unfolded"
+            );
+            runtime.drain().await
+        }
+    };
     // Nothing reads through the cache any more, so the SSD tier can write
     // the blocks it queued and stop.
     runtime.metadata_cache().close().await;

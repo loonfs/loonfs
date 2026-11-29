@@ -616,8 +616,7 @@ async fn a_load_that_spans_a_writer_session_does_not_restore_an_older_head() {
             .open_namespace(&fixture.namespace_id)
             .expect("a handle on the session")
             .close()
-            .await
-            .expect("close the session");
+            .await;
         gate.release();
         positioned
     });
@@ -716,8 +715,7 @@ async fn a_closed_sessions_position_becomes_the_cached_head() {
         .open_namespace(&fixture.namespace_id)
         .expect("a handle on the session")
         .close()
-        .await
-        .expect("close the session");
+        .await;
     fixture.recording.reset();
     let entry = fixture
         .reader

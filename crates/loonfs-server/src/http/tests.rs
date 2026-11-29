@@ -439,6 +439,90 @@ async fn shutdown_abandons_a_parked_sweep_at_its_deadline_and_settles_the_runtim
     store.release();
 }
 
+/// Checks that the close of a writer session whose fold is still running at
+/// the shutdown deadline is dropped: the server settles without waiting for
+/// the fold's manifest put, and the commit stays in the namespace's WAL
+/// tail for the next writer to replay, as it does after a process dies.
+#[tokio::test]
+async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("parked-close");
+    let store = Arc::new(BlockingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let shutdown_deadline_ms = 25;
+    let mut config = test_config(temp_dir.path(), "parked-close-server");
+    config.grep = None;
+    config.sweep_store = false;
+    config.shutdown_deadline_ms = std::num::NonZeroU64::new(shutdown_deadline_ms).expect("nonzero");
+    let (router, state) = app(
+        config.validate().expect("validate the test config"),
+        options_with_store(store.clone()),
+    )
+    .await
+    .expect("build app");
+    let runtime = state.http.runtime.clone();
+    runtime
+        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .await
+        .expect("create the namespace");
+    let commit = state
+        .http
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("open the session")
+        .create_directory("/unfolded", &loonfs_test_support::test_actor())
+        .await
+        .expect("claim and commit");
+    store.block_next();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(super::serve::serve_and_settle(
+        listener,
+        router,
+        60_000,
+        Settlement {
+            requests: state.http.request_limit().cloned(),
+            runtime: runtime.clone(),
+            scheduler: state.scheduler.clone(),
+            deadline_ms: shutdown_deadline_ms,
+        },
+        async move {
+            let _ = shutdown_rx.await;
+        },
+    ));
+
+    shutdown_tx.send(()).expect("trigger shutdown");
+    loonfs_test_support::clock::bounded(
+        std::time::Duration::from_secs(10),
+        store.wait_until_blocked(),
+    )
+    .await
+    .expect("the close's fold reaches its parked manifest put");
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), server)
+        .await
+        .expect("shutdown does not wait for a parked close past its deadline")
+        .expect("join the server task")
+        .expect("a dropped close does not fail the shutdown");
+    store.release();
+    let stored = test_runtime(store.clone(), "parked-close-reader")
+        .await
+        .maintenance()
+        .diagnostics(&namespace_id)
+        .await
+        .expect("namespace diagnostics");
+    assert_eq!(stored.head_seq, commit.committed_seq);
+    assert!(
+        stored.wal_tail_oldest_commit_at_ms.is_some(),
+        "the dropped close leaves the commit in the tail"
+    );
+}
+
 /// Checks that, with `sweep_store = false`, `app`
 /// builds the scheduler over the HTTP API's table of writer sessions, and
 /// that `AppState::run_due_steps` closes an idle session in that table

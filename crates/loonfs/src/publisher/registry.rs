@@ -21,8 +21,8 @@ use tokio::runtime::Handle;
 /// Result of closing one namespace writer session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloseNamespaceReport {
-    /// What the close did to the session, or `None` when the session had
-    /// already stopped admitting work, so another call closed it.
+    /// What the close did to the session, or `None` when an earlier close
+    /// had already closed the session outside the runtime's shutdown.
     pub closed: Option<ClosedSession>,
     /// Whether the closed session had been fenced.
     pub fenced: bool,
@@ -189,15 +189,17 @@ impl NamespaceSession {
     /// so the close of a session without a position, of a fenced session, of
     /// a deleted namespace, and of a session whose tail has no commit sends
     /// no store request, and no close claims the namespace (see
-    /// [`FoldWhen::PositionHasCommit`](super::FoldWhen::PositionHasCommit)). A close of a session that already stopped admitting
-    /// work waits for the earlier close's fold and folds nothing.
+    /// [`FoldWhen::PositionHasCommit`](super::FoldWhen::PositionHasCommit)). A close of a session that an earlier close
+    /// closed waits for that close's fold and folds nothing. During the
+    /// runtime's shutdown, every close folds what an earlier close left (see
+    /// [`Self::admit_close`]).
     ///
     /// The worker, the fold task, the compaction task and the end of the
     /// close's fold remove the session's entry too, so a cancelled close
     /// still leaves the table clean.
-    pub(crate) async fn close(&self) -> std::result::Result<CloseNamespaceReport, CoreError> {
+    pub(crate) async fn close(&self) -> CloseNamespaceReport {
         let publisher = &self.publisher;
-        let admitted = self.admit_close()?;
+        let admitted = self.admit_close();
         publisher.stop.cancel();
         let closed = match admitted {
             Some(AdmittedClose {
@@ -213,10 +215,10 @@ impl NamespaceSession {
             None => None,
         };
         publisher.end_session_work().await;
-        Ok(CloseNamespaceReport {
+        CloseNamespaceReport {
             closed,
             fenced: publisher.session_is_fenced(),
-        })
+        }
     }
 }
 
@@ -517,8 +519,10 @@ impl PublisherRegistry {
 
     /// Stops accepting new submissions while allowing admitted work to finish.
     ///
-    /// Later submissions fail with `shutting_down`. Calling this more than once
-    /// has no additional effect.
+    /// Later submissions fail with `shutting_down`, and each session stays
+    /// in the table, with its admitted commits, until
+    /// [`Self::close_sessions`] closes it. Calling this more than once has no
+    /// additional effect.
     pub(crate) fn close_admission(&self) {
         let publishers: Vec<NamespacePublisher> = {
             let mut state = self.shared.lock_state();
@@ -532,6 +536,27 @@ impl PublisherRegistry {
         for publisher in publishers {
             publisher.close_admission();
         }
+    }
+
+    /// Closes every session in the table at once, each with its fold (see
+    /// [`NamespaceSession::close`]), once [`Self::close_admission`] has run.
+    ///
+    /// A session whose handles were all dropped stays in the table while
+    /// its admitted work runs, so the call closes it through a session of
+    /// its own. The folds wait for the fold permits of the runtime's
+    /// execution budget, so the budget bounds how many fold at once. A close
+    /// that the caller drops leaves the session's tail unfolded.
+    pub(crate) async fn close_sessions(&self) {
+        let sessions: Vec<NamespaceSession> = self
+            .shared
+            .lock_state()
+            .sessions
+            .values()
+            .map(|live| NamespaceSession {
+                publisher: live.publisher.clone(),
+            })
+            .collect();
+        futures::future::join_all(sessions.iter().map(NamespaceSession::close)).await;
     }
 
     /// Waits for all current publisher workers, folds, and compactions to

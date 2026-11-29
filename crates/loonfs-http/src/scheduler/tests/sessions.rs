@@ -1076,7 +1076,7 @@ async fn a_scheduler_that_sweeps_nothing_closes_idle_and_ended_sessions_without_
             .await
             .expect("write file");
         if ns == &ended_ns {
-            handle.close().await.expect("close ended session");
+            handle.close().await;
         }
     }
     store.take();

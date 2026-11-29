@@ -795,6 +795,11 @@ fn a_shut_down_writer_refuses_mutations_and_keeps_reading() {
             )
             .await
             .expect("put file before the shutdown");
+
+        assert!(!writer.is_shutting_down());
+        writer.shutdown().await.expect("shut down the writer");
+        assert!(writer.is_shutting_down());
+        // The shutdown's close folded the tail into manifest 4.
         let tail_at_shutdown =
             LoonFs::builder(store_config(temp_dir.path()), loonfs::Context::Service)
                 .writer_id(loonfs_test_support::ids::writer_id(
@@ -806,12 +811,9 @@ fn a_shut_down_writer_refuses_mutations_and_keeps_reading() {
                 .maintenance()
                 .diagnostics(&namespace_id)
                 .await
-                .expect("status before the shutdown")
+                .expect("status after the shutdown")
                 .wal_tail_objects;
-
-        assert!(!writer.is_shutting_down());
-        writer.shutdown().await.expect("shut down the writer");
-        assert!(writer.is_shutting_down());
+        assert_eq!(tail_at_shutdown, 0, "the shutdown folded the tail");
 
         let refused = namespace_writer
             .put_file(
@@ -842,7 +844,7 @@ fn a_shut_down_writer_refuses_mutations_and_keeps_reading() {
             .expect("status after the shutdown");
         assert_eq!(
             status.current_manifest_no,
-            Some(ManifestNo(3)),
+            Some(ManifestNo(4)),
             "a shut-down writer must not schedule folds: {status:?}"
         );
         assert_eq!(

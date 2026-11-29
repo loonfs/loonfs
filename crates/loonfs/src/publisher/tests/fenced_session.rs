@@ -172,7 +172,7 @@ async fn a_fenced_session_starts_no_fold_or_compaction() {
     assert_no_work(publisher);
     assert_no_work(&replacement.session().publisher);
     let requests = store.counts();
-    let report = old.clone().close().await.expect("close old session");
+    let report = old.clone().close().await;
     assert!(report.fenced);
     assert_no_work(publisher);
     assert_eq!(store.counts(), requests);

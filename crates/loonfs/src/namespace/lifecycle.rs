@@ -156,13 +156,20 @@ impl Namespace<Writable> {
     /// close still ends the session. The report's `closed` records the drained commits and whether
     /// the tail was left folded. After this returns, the next open starts a
     /// new session, which acquires a new writer epoch. Closing a session that
-    /// no longer admits work only waits for its drain and its fold, and the
-    /// report's `closed` is `None`. Fails with `shutting_down` after shutdown
-    /// begins.
-    pub async fn close(self) -> Result<CloseNamespaceReport> {
-        trace::in_operation(
+    /// an earlier close closed only waits for its drain and its fold, and the
+    /// report's `closed` is `None`.
+    ///
+    /// After [`LoonFs::shutdown`] begins, commits and deletes through every
+    /// clone of this handle fail with `shutting_down`, and a close doesn't
+    /// fail. Of this close and shutdown's close of the session, the one that
+    /// reaches the namespace's fold lock second waits for the other's fold
+    /// and then folds what that fold left, which is nothing when that fold
+    /// succeeded and the tail when it failed. A close after
+    /// shutdown has returned still folds what shutdown left.
+    pub async fn close(self) -> CloseNamespaceReport {
+        tracing::Instrument::instrument(
+            self.session().close(),
             operation_span!(self.core, "close", self.namespace_id),
-            async { Ok(self.session().close().await?) },
         )
         .await
     }

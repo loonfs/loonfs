@@ -19,13 +19,13 @@
 //! wait. The worker releases its publication slot while the commit waits.
 //!
 //! Admitted work continues if its caller is cancelled. Shutdown closes
-//! admission and drains the queues through
-//! [`LoonFs::shutdown`](crate::LoonFs::shutdown).
+//! admission, closes every session with its fold, and drains the queues
+//! through [`LoonFs::shutdown`](crate::LoonFs::shutdown).
 //! [`LoonFs::drain`](crate::LoonFs::drain) drains them without closing
 //! admission.
 //!
 //! The registry keeps one table of live sessions, for two reasons: an open
-//! returns the session a handle already has, and shutdown drains every
+//! returns the session a handle already has, and shutdown closes every
 //! session. The host sets how long a session stays open by keeping its
 //! writable [`Namespace`](crate::Namespace).
 
@@ -233,7 +233,9 @@ impl Drop for KeptLane<'_> {
 enum PublisherAdmissionStatus {
     Open,
     /// Set by the registry's admission close. Later admissions fail with
-    /// `shutting_down`; everything already queued keeps publishing.
+    /// `shutting_down`, everything already queued keeps publishing, and
+    /// every close of the session is admitted, so shutdown's close folds
+    /// the tail (see [`NamespaceSession::admit_close`]).
     Closed,
     /// Set by [`NamespaceSession::close`]. Later admissions fail with
     /// `writer_session_closed`; everything already queued keeps publishing.

@@ -2837,8 +2837,7 @@ async fn wal_folds_share_the_writer_concurrency_bound() {
     bounded(Duration::from_secs(10), closing)
         .await
         .expect("namespace close should settle")
-        .expect("join namespace close")
-        .expect("close namespace with a waiting fold");
+        .expect("join namespace close");
     assert_eq!(
         writer.execution_budget().stats(),
         crate::ExecutionBudgetStats::default()
@@ -3463,12 +3462,7 @@ async fn a_closed_session_hands_its_head_and_tail_to_the_read_cache() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let (store, writer) = wal_recording_writer(temp_dir.path(), &namespace_id).await;
     let mut namespaces = publish_once_into_each(&writer, std::slice::from_ref(&namespace_id)).await;
-    namespaces
-        .pop()
-        .expect("one namespace")
-        .close()
-        .await
-        .expect("close the session");
+    namespaces.pop().expect("one namespace").close().await;
     assert!(
         writer.core.writer_position(&namespace_id).is_none(),
         "the registry forgot the session"

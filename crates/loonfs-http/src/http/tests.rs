@@ -2805,7 +2805,9 @@ mod direct_download {
                 .await
                 .expect("publish inline content");
         }
-        writer.shutdown().await.expect("shutdown writer");
+        // The writer stops without closing its session, so the inline
+        // content stays in the WAL tail. A shutdown would fold it.
+        writer.drain().await.expect("drain writer");
         use tower::ServiceExt;
         let objects = object_router(store.clone());
         let transfers = DirectTransferIssuers {

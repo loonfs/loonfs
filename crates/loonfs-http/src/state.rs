@@ -303,7 +303,9 @@ pub trait WriterSessions: Send + Sync {
     /// leaves it for the host's maintenance to close or the next open to
     /// drop, and returns `None`. A session that its caller closed, or that
     /// found its namespace deleted, is ending, so the release closes it as an
-    /// open would, and the report shows that it wasn't open.
+    /// open would, and the report shows that it wasn't open. Once the
+    /// runtime's shutdown has begun, a release returns `shutting_down` and
+    /// starts no close, because the shutdown closes every session.
     fn release<'a>(
         &'a self,
         namespace_id: &'a NamespaceId,
@@ -434,11 +436,11 @@ impl<S: HostState> Namespaces<S> {
         let namespace_id = namespace_id.clone();
         let entry = Arc::downgrade(entry);
         let task = tokio::spawn(async move {
-            let result = close.await.unwrap_or_else(|payload| {
-                Err(loonfs::Error::RuntimeTask(format!(
+            let result = close.await.map_err(|payload| {
+                loonfs::Error::RuntimeTask(format!(
                     "closing the session panicked: {}",
                     loonfs_types::panic_message(payload.as_ref())
-                )))
+                ))
             });
             let mut handles = lock_table(&handles);
             if handles
@@ -461,6 +463,24 @@ impl<S: HostState> Namespaces<S> {
             .shared();
         held.closing = Some(closing.clone());
         closing
+    }
+
+    /// Starts the close of the session in `entry`, or joins the close that's
+    /// running (see [`Self::begin_close`]), unless the runtime's shutdown has
+    /// begun. Then it returns `shutting_down` and starts nothing, because the
+    /// runtime's shutdown closes every session (see [`LoonFs::shutdown`]). An
+    /// open, a release and the scheduler's close of a session each close it
+    /// through this.
+    fn close_unless_shutting_down(
+        &self,
+        namespace_id: &NamespaceId,
+        entry: &Arc<Mutex<HeldNamespace<S>>>,
+        held: &mut HeldNamespace<S>,
+    ) -> loonfs::Result<NamespaceClose> {
+        if self.runtime.is_shutting_down() {
+            return Err(loonfs::CoreError::ShuttingDown.into());
+        }
+        Ok(self.begin_close(namespace_id, entry, held))
     }
 
     /// Opens an existing namespace. An open waits for the work of a fenced
@@ -486,7 +506,7 @@ impl<S: HostState> Namespaces<S> {
                             None
                         }
                         HeldSession::Ending => {
-                            Some(self.begin_close(namespace_id, entry, &mut held))
+                            Some(self.close_unless_shutting_down(namespace_id, entry, &mut held)?)
                         }
                     }
                 } else if checked {
@@ -546,7 +566,7 @@ impl<S: HostState> Namespaces<S> {
             {
                 return Ok(None);
             }
-            self.begin_close(namespace_id, entry, &mut held)
+            self.close_unless_shutting_down(namespace_id, entry, &mut held)?
         };
         closing.await.map(Some)
     }
@@ -568,7 +588,7 @@ impl<S: HostState> Namespaces<S> {
             if let HeldSession::Fenced = held.session() {
                 return Ok(None);
             }
-            self.begin_close(namespace_id, entry, &mut held)
+            self.close_unless_shutting_down(namespace_id, entry, &mut held)?
         };
         closing.await.map(Some)
     }

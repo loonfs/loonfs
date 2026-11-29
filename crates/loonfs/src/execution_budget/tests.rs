@@ -447,12 +447,16 @@ async fn shutting_down_one_runtime_leaves_the_budget_usable() {
         runtime: leaving_runtime,
         ..
     } = leaving;
-    leaving_runtime.shutdown().await.expect("shut down");
-    drop(leaving_runtime);
+    // The shutdown's close of the leaving session folds its tail, so it
+    // waits for a fold permit that the holder releases.
+    let shutdown = tokio::spawn(async move {
+        leaving_runtime.shutdown().await.expect("shut down");
+    });
+    finish(vec![waiting]).await;
 
     holder.store.release();
     finish(held).await;
-    finish(vec![waiting]).await;
+    finish(vec![shutdown]).await;
     drop(leaving_root);
 
     other.store.arm();

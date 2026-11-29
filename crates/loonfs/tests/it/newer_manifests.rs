@@ -44,7 +44,11 @@ async fn a_read_succeeds_when_every_wal_get_is_followed_by_a_newer_manifest() {
             .await
             .expect("commit a file");
     }
-    writer.shutdown().await.expect("writer shutdown");
+    // The writer stops without closing its session, as a process that dies
+    // does, so the ten commits stay in the WAL tail.
+    writer.drain().await.expect("writer drain");
+    drop(namespace);
+    drop(writer);
 
     let store: SharedObjectStore = recording.clone();
     let reader = loonfs::LoonFs::builder_with_store(store, loonfs::Context::Service)

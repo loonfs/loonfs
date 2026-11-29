@@ -216,8 +216,7 @@ impl Fixture {
             .open_namespace(&self.namespace_id)
             .expect("a handle on the session")
             .close()
-            .await
-            .expect("close the session");
+            .await;
     }
 
     fn tail_replays(&self) -> u64 {
@@ -1659,8 +1658,7 @@ async fn a_strong_read_from_a_cached_head_below_a_claim_reads_the_newest_manifes
         .open_namespace(&fixture.namespace_id)
         .expect("a handle on the session")
         .close()
-        .await
-        .expect("close the session");
+        .await;
     fixture.recording.reset();
     let file = fixture
         .reader

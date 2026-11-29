@@ -413,8 +413,7 @@ async fn closing_and_draining_wait_for_commits_at_the_write_stop() {
     let report = bounded(Duration::from_secs(10), close)
         .await
         .expect("the close finishes")
-        .expect("join the close")
-        .expect("close the session");
+        .expect("join the close");
     assert_eq!(report.closed.map(|closed| closed.drained_commits), Some(1));
 
     let draining = fixture(|builder| {

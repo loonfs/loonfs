@@ -483,7 +483,7 @@ async fn requests_that_find_their_session_fenced_during_a_fold_wait_for_it_and_s
         .expect("new handle");
     assert_eq!(replacement.session_status(), NamespaceSessionStatus::Open);
     assert_eq!(old.session_status(), NamespaceSessionStatus::Fenced);
-    old.close().await.expect("close old clone");
+    old.close().await;
     create_directory(&router, &namespace_id, "/replacement-still-held").await;
     assert_eq!(
         replacement.last_published_seq(),

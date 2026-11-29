@@ -94,7 +94,9 @@ async fn fixture(configure: impl FnOnce(&mut TestOptions)) -> Fixture {
         .await
         .expect("revision 2");
     let entry = namespace.stat(PATH).await.expect("stat");
-    writer.shutdown().await.expect("writer shutdown");
+    // The seed writer stops without closing its session, so revision 2's
+    // pending pieces stay in the WAL tail. A shutdown would fold them.
+    writer.drain().await.expect("writer drain");
     let content_ref = entry.content_ref().expect("file content");
     let pool_id = loonfs_core::test_support::load_pool_id(&store, &namespace_id).await;
     let [folded_object] = <[String; 1]>::try_from(

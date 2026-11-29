@@ -326,11 +326,12 @@ impl LoonFs<Writable> {
             .narrow_segment_row_budget(max_rows_per_segment);
     }
 
-    /// Closes publication admission before shutdown drains, and cancels the
-    /// metadata compaction every session is running.
+    /// Closes publication admission before shutdown closes the sessions, and
+    /// cancels the metadata compaction every session is running.
     ///
-    /// Later mutations fail with `shutting_down`. Calling this more than once
-    /// has no additional effect.
+    /// Later mutations and opens fail with `shutting_down`. The sessions stay
+    /// in the runtime, with their admitted commits, until [`Self::shutdown`]
+    /// closes them. Calling this more than once has no additional effect.
     pub fn close_admission(&self) {
         self.mode.publisher.close_admission();
     }
@@ -361,11 +362,25 @@ impl LoonFs<Writable> {
         .await
     }
 
-    /// Stops publication, cancels session compactions, and drains accepted
+    /// Closes publication admission (see [`Self::close_admission`]), closes
+    /// every open writer session with its fold, and then drains accepted
     /// work.
+    ///
+    /// The closes run at once, and each one drains the session's admitted
+    /// commits and folds what is left of its tail, as [`Namespace::close`]
+    /// does, so the next writer's claim finds the tail folded. The folds
+    /// share the fold permits of the runtime's execution budget. A
+    /// [`Namespace::close`] that runs during shutdown doesn't fail, and the
+    /// second of it and shutdown's close to reach the session's fold lock
+    /// folds what the first one's fold left (see [`Namespace::close`]). A
+    /// close after this returns still folds what shutdown left. A caller that drops this future, such as a host whose shutdown
+    /// deadline passed, drops the closes that are still running, and their
+    /// sessions leave their tails unfolded, as a process that dies does.
+    /// [`Self::drain`] then waits for the admitted work without a fold.
     pub async fn shutdown(&self) -> Result<()> {
         trace::in_operation(operation_span!(self.core, "shutdown"), async {
             self.close_admission();
+            self.mode.publisher.close_sessions().await;
             self.mode.publisher.drain().await
         })
         .await
