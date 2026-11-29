@@ -154,16 +154,21 @@ pub(crate) struct StepRetry {
 /// A sweep runs at start and then every `sweep_interval_ms`, beside the
 /// session steps. It covers namespaces without held sessions and garbage
 /// still inside its grace window. For a namespace without a held session,
-/// the sweep first reads what maintenance is due (see
+/// or with one that's ending, the sweep first reads what maintenance is due (see
 /// [`Maintenance::due_maintenance`], and on a server with grep,
 /// [`GrepWorker::index_due`](loonfs_grep::GrepWorker::index_due)), and it
 /// opens a held session only for a namespace with a fold, a compaction
 /// unit, a retention advance, or index work due. The session claims the
 /// namespace at its first publication, so a sweep over a namespace with
-/// nothing due writes nothing to it. It runs the metadata, index, and retention steps of
+/// nothing due writes nothing to it. The open of a namespace whose held
+/// session is ending waits for the session's drain. It runs the metadata, index, and retention steps of
 /// every namespace that it holds a session for or opened one for, and it
 /// doesn't wait for a held entry's retry times. A namespace that the check or
-/// the metadata call finds deleted or missing gets only its collection. A
+/// a call finds deleted or missing gets only its collection. A fence means
+/// that another writer serves the namespace, so a sweep doesn't claim the
+/// namespace back. The sweep makes no writer call on a namespace whose held
+/// session is fenced, and after a call meets a fence it makes no more writer
+/// calls on the namespace. A
 /// namespace without a held entry keeps no retry state, because the next
 /// sweep is its retry.
 ///
@@ -177,7 +182,10 @@ pub(crate) struct StepRetry {
 /// steps are running, it leaves the advance to those steps, which make the
 /// advance after they finish. The sweep can't wait for steps that may be
 /// running a long compaction, and skipping the day's advance would make the
-/// window a day longer for exactly the namespaces that are busiest.
+/// window a day longer for exactly the namespaces that are busiest. The
+/// steps make the advance for the namespace as it is when they finish, as a
+/// sweep would, so an advance left to steps that closed the session is made
+/// in a new session when it's due.
 ///
 /// An advance whose floor moves folds the namespace through its writer
 /// session, and then pauses the session's commits for the fold of what
