@@ -462,13 +462,19 @@ async fn a_fenced_session_stays_fenced_and_leaves_the_head_alone() {
         .as_ref()
         .expect_err("the session stays fenced");
     assert_eq!(error.code(), ErrorCode::WriterFenced);
-    let head = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_read_state()
+    let manifest = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_current_manifest()
         .await
-        .expect("read head");
-    assert_eq!(head.writer_epoch, epoch_after_fencing);
+        .expect("read the current manifest");
+    let manifest = manifest.payload();
+    assert_eq!(manifest.writer_epoch, epoch_after_fencing);
     assert_eq!(
-        head.writer.expect("writer block").writer_id.as_str(),
+        manifest
+            .writer
+            .as_ref()
+            .expect("writer block")
+            .writer_id
+            .as_str(),
         "writer-b"
     );
 }

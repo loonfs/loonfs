@@ -11,6 +11,7 @@ use loonfs::{
     NamespaceId, ReadOnly, SharedObjectStore, StatOptions, Writable,
 };
 use loonfs_objectstore::keys::{metadata_manifest_prefix, wal_prefix};
+use loonfs_objectstore::ObjectStoreExtension;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::{namespace_id, page_limit};
 use loonfs_test_support::stores::{
@@ -424,13 +425,14 @@ async fn keeps_the_head(
 /// Checks that an eventual read after a strong read never reads an older
 /// head when the newer head is too large for the head cache.
 ///
-/// A commit can't change a namespace's root grants, so the head grows here
-/// the one way it can: a writer with a 128-byte writer ID takes the
-/// namespace over, and the head includes its writer's ID. The reader's
-/// head budget is the smallest that keeps the head from before the
-/// takeover, so the newer head is too large to cache. The takeover's
-/// WAL-tail projection goes to the tail cache, which has a budget of its
-/// own, so it doesn't evict the older head. A cache that kept the older
+/// A commit can't change a namespace's root grants, so the test grows the
+/// head another way. It writes the manifest boundary object at manifest 1,
+/// as a collection would, and the reader's next head includes the boundary
+/// object that its manifest check read. Then another writer takes the
+/// namespace over. The reader's head budget is the smallest that keeps the
+/// head from before the boundary object was written, so the newer head is
+/// too large to cache. The takeover's WAL-tail projection goes to the tail
+/// cache, which has a budget of its own, so it doesn't evict the older head. A cache that kept the older
 /// head after refusing the newer one would return the sequence from before
 /// the takeover to the eventual read at the end.
 #[tokio::test]
@@ -471,7 +473,24 @@ async fn an_eventual_read_after_a_strong_read_of_a_head_too_large_to_cache_loads
         .await
         .expect("strong read");
 
-    let peer = loonfs::test_support::writer(store.clone(), &format!("b{}", "x".repeat(127))).await;
+    store
+        .put_if_absent(
+            &loonfs_objectstore::keys::boundary(&namespace_id),
+            loonfs_types::format::control::encode_control_state(
+                loonfs_types::format::control::ControlObjectKind::Boundary,
+                &loonfs_types::format::control::BoundaryPayload {
+                    namespace_id: namespace_id.clone(),
+                    boundary: loonfs_types::format::control::ManifestBoundary::Manifest {
+                        manifest_no: loonfs_types::ManifestNo(1),
+                    },
+                },
+            )
+            .expect("encode the boundary")
+            .into(),
+        )
+        .await
+        .expect("write the boundary");
+    let peer = loonfs::test_support::writer(store.clone(), "b").await;
     let commit = peer
         .open_namespace(&namespace_id)
         .expect("open namespace")

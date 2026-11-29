@@ -508,7 +508,6 @@ pub(crate) fn head_from_manifest(
     NamespaceReadState {
         status: current_head.status,
         writer_epoch: current_head.writer_epoch,
-        writer: current_head.writer.clone(),
         ..NamespaceReadState::from(manifest.payload())
     }
 }

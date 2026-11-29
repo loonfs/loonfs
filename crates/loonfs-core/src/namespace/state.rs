@@ -1,6 +1,6 @@
 //! Current namespace state derived from a manifest and its numbered WAL.
 
-use loonfs_types::format::control::{ForkBasis, NamespaceStatus, WriterBlock};
+use loonfs_types::format::control::{ForkBasis, NamespaceStatus};
 use loonfs_types::format::manifest::NamespaceManifestPayload;
 use loonfs_types::{ActorId, CommitSeq, NamespaceId, PoolId, WalNo, WriterEpoch};
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,6 @@ pub struct NamespaceReadState {
     pub pool_id: PoolId,
     pub status: NamespaceStatus,
     pub writer_epoch: WriterEpoch,
-    pub writer: Option<WriterBlock>,
     pub seq: CommitSeq,
     pub wal_no: WalNo,
     pub folded_wal_no: WalNo,
@@ -49,7 +48,6 @@ impl From<&NamespaceManifestPayload> for NamespaceReadState {
             pool_id: manifest.pool_id.clone(),
             status: manifest.status,
             writer_epoch: manifest.writer_epoch,
-            writer: manifest.writer.clone(),
             seq: manifest.head_seq,
             wal_no: manifest.folded_wal_no,
             folded_wal_no: manifest.folded_wal_no,

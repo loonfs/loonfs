@@ -490,7 +490,6 @@ mod tests {
                 pool_id: loonfs_test_support::ids::numbered_pool_id(1),
                 status: NamespaceStatus::Active {},
                 writer_epoch: WriterEpoch(1),
-                writer: None,
                 seq: CommitSeq(seq),
                 wal_no: WalNo(seq),
                 folded_wal_no: WalNo(0),

@@ -644,12 +644,16 @@ async fn a_snapshot_whose_verification_finds_another_writers_claim_takes_it_agai
         loonfs_types::CommitSeq(2),
         "the snapshot covers the rival's commit"
     );
-    let head = loonfs_core::test_support::namespace_store(store.clone(), &namespace_id)
-        .load_read_state()
+    let manifest = loonfs_core::test_support::namespace_store(store.clone(), &namespace_id)
+        .load_current_manifest()
         .await
-        .expect("the head");
+        .expect("the current manifest");
     assert_eq!(
-        head.writer.map(|writer| writer.writer_id),
+        manifest
+            .payload()
+            .writer
+            .clone()
+            .map(|writer| writer.writer_id),
         Some(loonfs_test_support::ids::writer_id(
             "snapshot-claimed-other"
         )),

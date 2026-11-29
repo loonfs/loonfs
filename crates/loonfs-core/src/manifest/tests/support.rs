@@ -803,6 +803,21 @@ pub(crate) async fn build_namespace_manifest_from_metadata_state<S: ObjectStore 
         }]
     };
 
+    // The test's head is the namespace's current head, so when its writer
+    // epoch is above 0, the current manifest has that epoch's writer block.
+    let writer = if head.writer_epoch > loonfs_types::WriterEpoch(0) {
+        let current = crate::test_support::namespace_store(store, namespace_id)
+            .load_current_manifest()
+            .await?;
+        assert_eq!(
+            current.payload().writer_epoch,
+            head.writer_epoch,
+            "the test's head is the namespace's current head"
+        );
+        current.payload().writer.clone()
+    } else {
+        None
+    };
     Ok(encode_namespace_manifest_json(NamespaceManifestPayload {
         activity: Default::default(),
         created_at_ms: head.created_at_ms,
@@ -811,7 +826,7 @@ pub(crate) async fn build_namespace_manifest_from_metadata_state<S: ObjectStore 
         fork_basis: head.fork_basis.clone(),
         pool_id: head.pool_id.clone(),
         status: head.status,
-        writer: head.writer.clone(),
+        writer,
         folded_wal_no: head.wal_no,
         namespace_id: namespace_id.clone(),
         manifest_no,
