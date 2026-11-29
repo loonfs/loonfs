@@ -7,9 +7,7 @@
 //! publishes its entry through [`Namespace::publish_extension`], and its
 //! hosts drive it.
 
-use crate::maintenance::{
-    MaintainMetadataReport, MetadataCompactionReport, MetadataMaintenanceReport,
-};
+use crate::maintenance::MetadataMaintenanceReport;
 use crate::publisher::AdmittedMaintenance;
 use crate::publisher::{FoldWhen, NamespaceFold};
 use crate::trace::{self, operation_span};
@@ -25,60 +23,6 @@ use loonfs_types::format::manifest::ExtensionEntry;
 use loonfs_types::{CommitSeq, ExtensionName};
 
 impl Namespace<Writable> {
-    /// Runs [`Self::maintain_metadata_with_options`] with the default
-    /// thresholds.
-    pub async fn maintain_metadata(&self) -> Result<MaintainMetadataReport> {
-        self.maintain_metadata_with_options(&MaintainMetadataOptions::default())
-            .await
-    }
-
-    /// Folds the WAL tail at `max_wal_tail_objects` WAL objects, at
-    /// [`FOLD_AT_WAL_BYTES`](loonfs_core::limits::FOLD_AT_WAL_BYTES) of
-    /// unfolded WAL bytes, at a quarter of the inline tail limit in inline
-    /// content bytes (see
-    /// [`fold_at_inline_bytes`](loonfs_core::limits::fold_at_inline_bytes)),
-    /// or once the tail's oldest commit reaches the runtime's fold age (see
-    /// [`RuntimeConfig::fold_age_ms`](crate::RuntimeConfig::fold_age_ms)).
-    /// Then runs one size-tiered compaction unit when one is due, whatever
-    /// the number of rows its window lists.
-    ///
-    /// The checks read this session's position when it has one, and
-    /// otherwise the current manifest and the tail from the store, and they
-    /// claim nothing. A fold or a unit that is due runs as this session, so
-    /// a session without its writer epoch claims it first (format spec,
-    /// "Writer ownership"). A fold waits for a fold permit from the
-    /// runtime's execution budget, and a unit that finds work waits for a
-    /// compaction permit from it.
-    pub async fn maintain_metadata_with_options(
-        &self,
-        options: &MaintainMetadataOptions,
-    ) -> Result<MaintainMetadataReport> {
-        trace::in_operation(
-            operation_span!(self.core, "maintain_metadata", self.namespace_id),
-            async {
-                let admitted = self.session().admit()?;
-                let (wal_fold, observed) = match fold_when_due(&admitted, options).await? {
-                    NamespaceFold::NotDue { observed, .. } => (None, observed),
-                    NamespaceFold::Folded(folded) => (Some(folded.response), None),
-                };
-                let compaction = admitted
-                    .compact_once(observed, &MaintenanceCancellation::default())
-                    .await?;
-                tracing::debug!(
-                    ?wal_fold,
-                    ?compaction,
-                    "metadata maintenance step concluded"
-                );
-                Ok(MaintainMetadataReport {
-                    namespace_id: self.namespace_id.clone(),
-                    wal_fold,
-                    compaction,
-                })
-            },
-        )
-        .await
-    }
-
     /// Runs [`Self::maintain_metadata_while_due_with_options`] with the
     /// default thresholds.
     pub async fn maintain_metadata_while_due(
@@ -92,9 +36,24 @@ impl Namespace<Writable> {
         .await
     }
 
-    /// Folds the WAL tail when a fold is due, as
-    /// [`Self::maintain_metadata_with_options`] does, and then runs
-    /// size-tiered compaction units while a unit is due. The fold
+    /// Folds the WAL tail when a fold is due, and then runs size-tiered
+    /// compaction units while a unit is due.
+    ///
+    /// A fold is due at `max_wal_tail_objects` WAL objects, at
+    /// [`FOLD_AT_WAL_BYTES`](loonfs_core::limits::FOLD_AT_WAL_BYTES) of
+    /// unfolded WAL bytes, at a quarter of the inline tail limit in inline
+    /// content bytes (see
+    /// [`fold_at_inline_bytes`](loonfs_core::limits::fold_at_inline_bytes)),
+    /// or once the tail's oldest commit reaches the runtime's fold age (see
+    /// [`RuntimeConfig::fold_age_ms`](crate::RuntimeConfig::fold_age_ms)).
+    /// A unit is due when the namespace's run policy selects a window,
+    /// whatever the number of rows the window lists. The checks read this
+    /// session's position when it has one, and otherwise the current
+    /// manifest and the tail from the store, and they claim nothing. A fold
+    /// or a unit that is due runs as this session, so a session without its
+    /// writer epoch claims it first (format spec, "Writer ownership"). A fold
+    /// waits for a fold permit from the runtime's execution budget, and a
+    /// unit that finds work waits for a compaction permit from it. The fold
     /// waits for a fold of the namespace in progress, such as the session's
     /// own, and each unit waits for a unit in progress, so the call never
     /// repeats that work.
@@ -117,8 +76,8 @@ impl Namespace<Writable> {
     /// manifest or segments a collection deleted drops the session's
     /// position and loads it again, so a session that another writer
     /// displaced returns `writer_fenced`. A dropped call leaves what a crash would: unreferenced
-    /// segments, or a manifest the runtime learns of the way it learns of
-    /// another process's. Fails with the first error. Keeps no state between
+    /// segments, or a manifest the runtime loads as it loads another
+    /// process's. Fails with the first error. Keeps no state between
     /// calls.
     ///
     /// The response reports the compaction units the call published, and an
@@ -189,48 +148,15 @@ impl Namespace<Writable> {
         .await
     }
 
-    /// Runs one metadata compaction unit in the caller's task when one is
-    /// due under the namespace's run policy. The unit is the same size-tiered
-    /// unit that [`Self::maintain_metadata`] runs after its fold check, and
-    /// the call reports that no unit was needed when nothing is due. A unit
-    /// that is due runs as this session, so a session without its writer
-    /// epoch claims it first.
-    ///
-    /// Repeat the call while it publishes to compact every due window. The
-    /// unit waits for a compaction permit from the runtime's execution
-    /// budget.
-    ///
-    /// Cancelling `cancellation` ends the wait for a permit and reports the
-    /// unit cancelled. A running unit stops at its next block.
-    pub async fn compact_metadata(
-        &self,
-        cancellation: &MaintenanceCancellation,
-    ) -> Result<MetadataCompactionReport> {
-        trace::in_operation(
-            operation_span!(self.core, "compact_metadata", self.namespace_id),
-            async {
-                let compaction = self
-                    .session()
-                    .admit()?
-                    .compact_once(None, cancellation)
-                    .await?;
-                Ok(MetadataCompactionReport {
-                    namespace_id: self.namespace_id.clone(),
-                    compaction,
-                })
-            },
-        )
-        .await
-    }
-
     /// Folds the visible WAL tail into a new manifest as this session, which
     /// claims the writer epoch first when it has none.
     ///
     /// A namespace with no unfolded tail reports
     /// [`FoldWalOutcome::AlreadyCurrent`](crate::FoldWalOutcome::AlreadyCurrent)
     /// and publishes nothing. The fold waits for a fold permit from the
-    /// runtime's execution budget. This runs no compaction;
-    /// [`Self::maintain_metadata`] folds and then runs one compaction unit.
+    /// runtime's execution budget. This runs no compaction, and
+    /// [`Self::maintain_metadata_while_due`] folds and then runs compaction
+    /// units while one is due.
     ///
     /// The runtime runs one fold of a namespace at a time, so this fold waits
     /// for a fold in progress, such as the session's own, instead of folding

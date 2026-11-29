@@ -6,8 +6,7 @@ use loonfs::metrics::DefaultMetricsRecorder;
 use loonfs::test_support::counter;
 use loonfs::{
     AccessState, AttributeChanges, CreateSnapshotOptions, LoonFs, Maintenance,
-    MaintenanceCancellation, MetadataCompactionOutcome, Namespace, ReadOnly, SharedObjectStore,
-    Writable,
+    MaintenanceCancellation, Namespace, ReadOnly, SharedObjectStore, Writable,
 };
 use loonfs_objectstore::keys::{metadata_manifest_object, metadata_manifest_prefix, wal_prefix};
 use loonfs_test_support::clock::ManualClock;
@@ -19,7 +18,6 @@ use loonfs_types::{
     AccessGrants, AccessRight, AccessRights, ActorId, ChecksumAlgorithm, NamespaceId, PrincipalId,
     PrincipalSet, Subject,
 };
-use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -171,15 +169,13 @@ async fn fixture(name: &str) -> Fixture {
 
 impl Fixture {
     async fn compact(&self) {
-        let outcome = self
+        let compacted = self
             .service
-            .compact_metadata(&MaintenanceCancellation::new())
+            .maintain_metadata_while_due(&MaintenanceCancellation::new())
             .await
-            .expect("compact");
-        assert_matches!(
-            outcome.compaction,
-            MetadataCompactionOutcome::Published { .. }
-        );
+            .expect("compact")
+            .response;
+        assert!(compacted.compaction_units > 0, "{compacted:?}");
     }
 
     /// Commits one kind of change, and returns whether the user may read.

@@ -6,7 +6,7 @@ use loonfs::{
     ActorId, AdvanceRetentionFloorOptions, AdvanceRetentionResponse, Commit, CommitSeq,
     CompleteUploadBody, DeleteOptions, DirectoryPageCursor, Error, ErrorCode, FileBytes,
     FileRevisionsPager, FoldWalResponse, InodeChildrenPager, ListChangesResponse, LoonFs,
-    LoonFsBuilder, MaintainMetadataOptions, MaintainMetadataReport, Maintenance, Namespace,
+    LoonFsBuilder, MaintainMetadataOptions, Maintenance, MetadataMaintenanceReport, Namespace,
     NamespaceDiagnostics, NamespaceId, PathEntriesPager, PathEntry, PutFileOptions, ReadOnly,
     SharedObjectStore, Snapshot, UploadId, UploadSession, Writable,
 };
@@ -159,21 +159,27 @@ pub(crate) fn metadata_options(max_wal_tail_objects: u64) -> MaintainMetadataOpt
     }
 }
 
-/// Runs compaction units of `namespace` until no family group is due. Under
+/// Runs compaction units of `namespace` until no family group is due, after
+/// a fold of the tail when one is due. Under
 /// a run policy whose delta run limit is one, such as the writer of
 /// [`open_compacting_runtime_with_async`] has, every group ends in one base
 /// run and the retention floor's rules have been applied.
 pub(crate) async fn compact_until_done(namespace: &Namespace<Writable>) {
-    for _ in 0..32 {
-        let step = namespace
-            .compact_metadata(&loonfs::MaintenanceCancellation::new())
+    for _ in 0..2 {
+        let report = namespace
+            .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("compact metadata");
-        if step.compaction == loonfs::MetadataCompactionOutcome::NotNeeded {
+        // A tail below the fold thresholds leaves the outcome `Due` until the
+        // tail reaches its fold age. When no unit is due, the report sets
+        // `next_due_at_ms` to that time.
+        if report.response.outcome == loonfs::MetadataMaintenanceOutcome::CaughtUp
+            || report.next_due_at_ms.is_some()
+        {
             return;
         }
     }
-    panic!("compaction did not finish within 32 steps");
+    panic!("compaction did not finish within 32 units");
 }
 
 /// One handle set per test fixture: a writer, its derived reader, and its
@@ -481,10 +487,13 @@ impl TestRuntime {
         &self,
         namespace_id: &NamespaceId,
         options: MaintainMetadataOptions,
-    ) -> loonfs::Result<MaintainMetadataReport> {
+    ) -> loonfs::Result<MetadataMaintenanceReport> {
         block_on(
             self.namespace_writer(namespace_id)?
-                .maintain_metadata_with_options(&options),
+                .maintain_metadata_while_due_with_options(
+                    &loonfs::MaintenanceCancellation::new(),
+                    &options,
+                ),
         )
     }
 

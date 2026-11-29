@@ -2,6 +2,7 @@
 //! cancelled by close and shutdown.
 
 use super::*;
+use crate::test_support::compactions;
 use loonfs_core::control::LoadedManifest;
 use loonfs_types::format::manifest::RunTier;
 use loonfs_types::format::segment_blocks::DEFAULT_MIN_COMPACTION_RUNS;
@@ -86,14 +87,6 @@ fn delta_runs(manifest: &LoadedManifest) -> usize {
         .iter()
         .filter(|run| run.tier == RunTier::Delta)
         .count()
-}
-
-fn compactions(recorder: &DefaultMetricsRecorder, outcome: &str) -> u64 {
-    crate::test_support::counter(
-        &recorder.snapshot(),
-        "loonfs.maintenance.compactions",
-        &[("outcome", outcome)],
-    )
 }
 
 /// A session whose compaction unit is parked at its first segment write.

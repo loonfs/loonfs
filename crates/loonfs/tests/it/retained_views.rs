@@ -5,7 +5,7 @@ use loonfs::AccessState;
 use loonfs::AttributeChanges;
 use loonfs::{
     CreateDirectoryOptions, DestinationBehavior, FoldWalOutcome, FoldWalResponse,
-    InlineContentPolicy, LoonFs, MetadataCompactionOutcome, PutFileOptions, GC_GRACE_WINDOW_MS,
+    InlineContentPolicy, LoonFs, PutFileOptions, GC_GRACE_WINDOW_MS,
 };
 use loonfs_core::test_support::WriterAt;
 use loonfs_objectstore::keys::metadata_segment_object_key;
@@ -188,19 +188,19 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
     ] {
         match stage {
             "folded" => {
-                let step = runtime
+                let folded = runtime
                     .namespace_writer(&source)
                     .expect("open namespace")
-                    .maintain_metadata_with_options(&metadata_options(1))
+                    .fold_wal()
                     .await
                     .expect("fold WAL");
                 assert_matches!(
-                    step.wal_fold,
-                    Some(FoldWalResponse {
+                    folded,
+                    FoldWalResponse {
                         outcome: FoldWalOutcome::Published,
                         manifest_head_seq,
                         ..
-                    }) if manifest_head_seq == head_seq
+                    } if manifest_head_seq == head_seq
                 );
             }
             "forked" => {
@@ -222,7 +222,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
                 runtime
                     .namespace_writer(&source)
                     .expect("open namespace")
-                    .maintain_metadata_with_options(&metadata_options(1))
+                    .fold_wal()
                     .await
                     .expect("materialize source head before advancing retention");
                 let advanced = runtime
@@ -232,23 +232,18 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
                 assert_eq!(advanced.retention_floor_seq, head_seq);
             }
             "rebuilt" => {
-                let mut rebuilt = false;
-                let mut finished = false;
-                for _ in 0..32 {
-                    let step = runtime
-                        .namespace_writer(&source)
-                        .expect("open namespace")
-                        .compact_metadata(&loonfs::MaintenanceCancellation::new())
-                        .await
-                        .expect("rebuild metadata after retention");
-                    if step.compaction == MetadataCompactionOutcome::NotNeeded {
-                        finished = true;
-                        break;
-                    }
-                    assert_matches!(step.compaction, MetadataCompactionOutcome::Published { .. });
-                    rebuilt = true;
-                }
-                assert!(rebuilt && finished, "metadata must rebuild and finish");
+                let rebuilt = runtime
+                    .namespace_writer(&source)
+                    .expect("open namespace")
+                    .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+                    .await
+                    .expect("rebuild metadata after retention")
+                    .response;
+                assert!(
+                    rebuilt.compaction_units > 0
+                        && rebuilt.outcome == loonfs::MetadataMaintenanceOutcome::CaughtUp,
+                    "metadata must rebuild and finish: {rebuilt:?}"
+                );
                 let manifest =
                     loonfs_core::test_support::namespace_store(object_store.as_ref(), &source)
                         .load_current_manifest()

@@ -3,8 +3,8 @@
 use crate::common::*;
 use loonfs::publish::{parse_mutation_path, CommitIntent, FilesystemOperation};
 use loonfs::{
-    CommitId, CommitSeq, CreateSnapshotOptions, ErrorCode, FoldWalOutcome, FoldWalResponse,
-    ManifestNo, MetadataCompactionOutcome, NamespaceId, SharedObjectStore,
+    CommitId, CommitSeq, CreateSnapshotOptions, ErrorCode, FoldWalOutcome, ManifestNo,
+    MetadataMaintenanceOutcome, NamespaceId, SharedObjectStore,
 };
 use loonfs_objectstore::keys::{metadata_manifest_object, metadata_manifest_prefix};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
@@ -15,7 +15,6 @@ use loonfs_test_support::stores::{
     KeyPredicate, OperationSelector, RecordedOperation, RecordingStore,
 };
 use loonfs_types::format::manifest::decode_namespace_manifest_json;
-use std::assert_matches;
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -257,23 +256,17 @@ fn maintenance_step_at_wal_object_threshold_folds_the_wal() {
     )
     .expect("put file");
 
-    let response = fs
-        .maintain_metadata_blocking(&namespace_id, metadata_options(2))
+    fs.maintain_metadata_blocking(&namespace_id, metadata_options(2))
         .expect("maintenance pass");
-    assert_matches!(
-        response.wal_fold,
-        Some(FoldWalResponse {
-            outcome: FoldWalOutcome::Published,
-            manifest_head_seq: CommitSeq(1),
-            ..
-        })
-    );
 
     let status = fs
         .namespace_diagnostics_blocking(&namespace_id)
         .expect("status after wal fold");
     assert_eq!(status.current_manifest_no, Some(ManifestNo(4)));
-    assert_eq!(status.wal_tail_objects, 0);
+    assert_eq!(
+        (status.head_seq, status.wal_tail_objects),
+        (CommitSeq(1), 0)
+    );
 
     // Maintenance is record-less: folding the WAL must leave nothing
     // under `snapshots/`.
@@ -303,23 +296,16 @@ fn metadata_run_does_not_advance_retention() {
     )
     .expect("put file");
 
-    let response = fs
-        .maintain_metadata_blocking(&namespace_id, metadata_options(1))
+    fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
         .expect("step without retention");
-    assert_matches!(
-        response.wal_fold,
-        Some(FoldWalResponse {
-            outcome: FoldWalOutcome::Published,
-            manifest_head_seq: CommitSeq(1),
-            ..
-        })
-    );
+    let status = fs
+        .namespace_diagnostics_blocking(&namespace_id)
+        .expect("status");
     assert_eq!(
-        fs.namespace_diagnostics_blocking(&namespace_id)
-            .expect("status")
-            .retention_floor_seq,
-        CommitSeq(0)
+        (status.head_seq, status.wal_tail_objects),
+        (CommitSeq(1), 0)
     );
+    assert_eq!(status.retention_floor_seq, CommitSeq(0));
 
     let retention = fs
         .advance_retention_floor_blocking(&namespace_id)
@@ -380,11 +366,11 @@ fn the_typed_wrappers_are_single_action_steps() {
     let compaction = fs
         .maintain_metadata_blocking(&namespace_id, metadata_options(1))
         .expect("compaction step after the fold")
-        .compaction;
+        .response;
     assert_eq!(
-        compaction,
-        MetadataCompactionOutcome::NotNeeded,
-        "the upkeep pass reports its compaction half rather than hiding it"
+        (compaction.outcome, compaction.compaction_units),
+        (MetadataMaintenanceOutcome::CaughtUp, 0),
+        "the upkeep pass reports that no compaction unit was due"
     );
 
     fs.put_file_blocking(
@@ -394,16 +380,19 @@ fn the_typed_wrappers_are_single_action_steps() {
         &loonfs_test_support::test_actor(),
     )
     .expect("put second file");
-    let metadata = fs
-        .maintain_metadata_blocking(&namespace_id, metadata_options(1))
+    fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
         .expect("upkeep-only step");
-    assert_matches!(
-        metadata.wal_fold,
-        Some(FoldWalResponse {
-            outcome: FoldWalOutcome::Published,
-            manifest_head_seq: CommitSeq(2),
-            ..
-        }),
+    let status = fs
+        .namespace_diagnostics_blocking(&namespace_id)
+        .expect("status after the upkeep-only step");
+    assert_eq!(
+        (status.head_seq, status.wal_tail_objects),
+        (CommitSeq(2), 0),
+        "the metadata request folds the tail"
+    );
+    assert_eq!(
+        status.retention_floor_seq,
+        CommitSeq(0),
         "the metadata request runs only metadata maintenance"
     );
 
@@ -421,7 +410,7 @@ fn the_typed_wrappers_are_single_action_steps() {
     assert_eq!(retention.retention_floor_seq, advanced.retention_floor_seq);
 
     block_on(fs.maintenance.gc(&namespace_id)).expect("GC run");
-    block_on(handle.compact_metadata(&loonfs::MaintenanceCancellation::new()))
+    block_on(handle.maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new()))
         .expect("metadata compaction run");
     assert_eq!(
         fs.namespace_diagnostics_blocking(&namespace_id)
@@ -456,23 +445,17 @@ fn maintenance_step_after_existing_manifest_writes_delta_manifest() {
         &loonfs_test_support::test_actor(),
     )
     .expect("put second file");
-    let step = fs
-        .maintain_metadata_blocking(&namespace_id, metadata_options(1))
+    fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
         .expect("second maintenance pass");
-    assert_matches!(
-        step.wal_fold,
-        Some(FoldWalResponse {
-            outcome: FoldWalOutcome::Published,
-            manifest_head_seq: CommitSeq(2),
-            ..
-        })
-    );
 
     let status = fs
         .namespace_diagnostics_blocking(&namespace_id)
         .expect("status after delta wal fold");
     assert_eq!(status.current_manifest_no, Some(ManifestNo(5)));
-    assert_eq!(status.wal_tail_objects, 0);
+    assert_eq!(
+        (status.head_seq, status.wal_tail_objects),
+        (CommitSeq(2), 0)
+    );
 
     let raw_store = LocalFsStore::new(temp_dir.path()).expect("store");
     let root = block_on(
@@ -507,11 +490,13 @@ fn a_standalone_maintenance_drives_metadata_compaction_itself() {
     fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
         .expect("create namespace");
     let namespace = fs.namespace_writer(&namespace_id).expect("open namespace");
-    assert_eq!(
-        block_on(namespace.compact_metadata(&loonfs::MaintenanceCancellation::new()))
+    let compaction =
+        block_on(namespace.maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new()))
             .expect("compact an empty namespace")
-            .compaction,
-        MetadataCompactionOutcome::NotNeeded
+            .response;
+    assert_eq!(
+        (compaction.outcome, compaction.compaction_units),
+        (MetadataMaintenanceOutcome::CaughtUp, 0)
     );
 
     // Enough folds to put the manifest's delta run count over the compaction
@@ -531,20 +516,20 @@ fn a_standalone_maintenance_drives_metadata_compaction_itself() {
         .expect("status before the call")
         .current_manifest_no;
 
-    // The call publishes the unit that the planner chooses, as the next
-    // maintenance pass would.
-    assert_matches!(
-        block_on(namespace.compact_metadata(&loonfs::MaintenanceCancellation::new()))
+    // The call publishes the units that the run policy selects.
+    assert!(
+        block_on(namespace.maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new()))
             .expect("plan a compaction")
-            .compaction,
-        MetadataCompactionOutcome::Published { .. }
+            .response
+            .compaction_units
+            > 0
     );
     assert_ne!(
         fs.namespace_diagnostics_blocking(&namespace_id)
             .expect("status after the call")
             .current_manifest_no,
         manifest_before,
-        "the call must run the same planner a maintenance pass runs, and publish what it chose"
+        "the call must publish the units the run policy selected"
     );
 }
 
@@ -583,24 +568,26 @@ fn maintenance_step_counts_wal_objects_not_commits() {
     assert_eq!(status.head_seq, CommitSeq(2));
     assert_eq!(status.wal_tail_objects, 2);
 
-    let response = fs
-        .maintain_metadata_blocking(&namespace_id, metadata_options(3))
+    fs.maintain_metadata_blocking(&namespace_id, metadata_options(3))
         .expect("maintenance pass");
-    assert_eq!(response.wal_fold, None);
+    assert_eq!(
+        fs.namespace_diagnostics_blocking(&namespace_id)
+            .expect("status below the threshold")
+            .wal_tail_objects,
+        2
+    );
 
     fs.mutate_blocking(&namespace_id, create_directory_request("create-c", "/c"))
         .expect("second WAL object commit");
 
-    let response = fs
-        .maintain_metadata_blocking(&namespace_id, metadata_options(3))
+    fs.maintain_metadata_blocking(&namespace_id, metadata_options(3))
         .expect("maintenance pass at WAL object threshold");
-    assert_matches!(
-        response.wal_fold,
-        Some(FoldWalResponse {
-            outcome: FoldWalOutcome::Published,
-            manifest_head_seq: CommitSeq(3),
-            ..
-        })
+    let status = fs
+        .namespace_diagnostics_blocking(&namespace_id)
+        .expect("status at the threshold");
+    assert_eq!(
+        (status.head_seq, status.wal_tail_objects),
+        (CommitSeq(3), 0)
     );
 }
 

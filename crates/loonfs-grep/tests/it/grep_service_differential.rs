@@ -177,9 +177,12 @@ async fn planless_scan_returns_exact_materialized_and_wal_boundary_revisions_onc
         .maintenance
         .open_namespace(&fixture.namespace_id)
         .expect("open namespace")
-        .maintain_metadata_with_options(&MaintainMetadataOptions {
-            max_wal_tail_objects: std::num::NonZeroU64::MIN,
-        })
+        .maintain_metadata_while_due_with_options(
+            &loonfs::MaintenanceCancellation::new(),
+            &MaintainMetadataOptions {
+                max_wal_tail_objects: std::num::NonZeroU64::MIN,
+            },
+        )
         .await
         .expect("fold materialized commit");
     let materialized_manifest =
@@ -255,9 +258,12 @@ async fn planless_scan_deduplicates_an_inode_revised_across_materialization() {
         .maintenance
         .open_namespace(&fixture.namespace_id)
         .expect("open namespace")
-        .maintain_metadata_with_options(&MaintainMetadataOptions {
-            max_wal_tail_objects: std::num::NonZeroU64::MIN,
-        })
+        .maintain_metadata_while_due_with_options(
+            &loonfs::MaintenanceCancellation::new(),
+            &MaintainMetadataOptions {
+                max_wal_tail_objects: std::num::NonZeroU64::MIN,
+            },
+        )
         .await
         .expect("fold materialized revision");
     namespace

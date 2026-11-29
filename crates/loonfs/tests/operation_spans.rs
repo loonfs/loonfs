@@ -11,7 +11,7 @@
 mod capture;
 
 use capture::take_log;
-use loonfs::{LoonFs, MetadataCompactionOutcome};
+use loonfs::LoonFs;
 use loonfs_test_support::block_on::block_on;
 use loonfs_test_support::ids::namespace_id;
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
@@ -73,7 +73,7 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
         writer
             .open_namespace(&namespace_id)
             .expect("open the namespace")
-            .maintain_metadata()
+            .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("maintain metadata");
     });
@@ -85,7 +85,7 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
         "loonfs.stat",
         "loonfs.metadata",
         "loonfs.diagnostics",
-        "loonfs.maintain_metadata",
+        "loonfs.maintain_metadata_while_due",
     ] {
         let operation = span_name.trim_start_matches("loonfs.");
         assert!(
@@ -98,9 +98,9 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
     }
 }
 
-/// Checks that a compaction unit's manifest put, which the unit sends in its
-/// turn of the session's publication lane after it writes its output, is in
-/// the unit's `metadata_compaction_step` phase span, as its writes are.
+/// Checks that each compaction unit's manifest put, which the unit sends in
+/// its turn of the session's publication lane after it writes its output, is
+/// in the unit's `metadata_compaction_step` phase span, as its writes are.
 #[test]
 fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
     let temp_dir = tempdir().expect("tempdir");
@@ -127,28 +127,47 @@ fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
         }
         let _setup_log = take_log(&captured);
         let report = namespace
-            .maintain_metadata()
+            .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("maintain metadata");
         (report, take_log(&captured))
     });
 
     assert!(
-        matches!(
-            report.compaction,
-            MetadataCompactionOutcome::Published { .. }
-        ),
+        report.response.compaction_units > 0,
         "the call published no compaction unit: {report:?}"
     );
     let puts = manifest_put_ancestors(&log);
-    assert_eq!(puts.len(), 1, "one manifest put for the unit:\n{log}");
-    assert!(
-        puts[0]
-            .iter()
-            .any(|span| span["phase"] == "metadata_compaction_step"),
-        "the unit's manifest put is outside its compaction span: {:?}",
-        puts[0]
+    assert_eq!(
+        u64::try_from(puts.len()).expect("a put count"),
+        report.response.compaction_units,
+        "one manifest put for each unit:\n{log}"
     );
+    for put in &puts {
+        assert!(
+            put.iter()
+                .any(|span| span["phase"] == "metadata_compaction_step"),
+            "a unit's manifest put is outside its compaction span: {put:?}"
+        );
+    }
+    // The units run one after another, so each compaction span closes after
+    // its own put and before the next unit's put. One put between two closes
+    // means that the puts have distinct compaction spans as parents.
+    let mut puts_in_unit = 0;
+    let mut units = 0;
+    for event in closed_spans(&log, "loonfs.phase") {
+        match event["span"]["phase"].as_str() {
+            Some("publish_manifest") => puts_in_unit += 1,
+            Some("metadata_compaction_step") => {
+                assert_eq!(puts_in_unit, 1, "one manifest put in each unit:\n{log}");
+                puts_in_unit = 0;
+                units += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(puts_in_unit, 0, "a manifest put outside a unit:\n{log}");
+    assert_eq!(units, report.response.compaction_units);
 }
 
 /// Checks that the manifest of a retention advance, which folds what arrived
