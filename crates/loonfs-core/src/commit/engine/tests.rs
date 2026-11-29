@@ -271,14 +271,14 @@ async fn a_commit_that_cannot_check_its_manifest_returns_the_load_error() {
         .results
         .remove(0)
         .expect("first commit");
-    let folded = crate::test_support::namespace_store(&failing, &namespace_id)
-        .fold_wal_tail_in_new_lane(
+    crate::test_support::namespace_store(&failing, &namespace_id)
+        .fold_wal_tail_in_lane(
             &engine.writer_position().expect("a writer position"),
+            &engine.publication_lane(),
             &writer.clock(),
         )
         .await
         .expect("fold");
-    engine.move_position_onto(folded.current);
     let current = crate::test_support::namespace_store(&base, &namespace_id)
         .load_current_manifest()
         .await
@@ -751,31 +751,25 @@ async fn writer_after_own_compaction<'a>(
     for name in ["beta", "gamma", "delta"] {
         publish_one(&mut engine, &writer, name).await;
         let input = engine.writer_position().expect("retained tail");
-        let folded = crate::test_support::namespace_store(store, namespace_id)
-            .fold_wal_tail_in_new_lane(&input, &OperationClock::start(0, timer.clone()))
+        crate::test_support::namespace_store(store, namespace_id)
+            .fold_wal_tail_in_lane(
+                &input,
+                &engine.publication_lane(),
+                &OperationClock::start(0, timer.clone()),
+            )
             .await
             .expect("own fold");
-        engine.move_position_onto(folded.current);
     }
     let before = engine.writer_position().expect("re-anchored tail");
-    let compacted = {
-        let mut fixture = crate::test_support::NamespaceFixture::new(
-            store,
-            namespace_id,
-            &crate::test_support::writer_at("test-writer", 0),
-        );
-        fixture = crate::test_support::NamespaceFixture::writer(
-            crate::NamespaceStore {
-                segment_cache: Arc::clone(&engine.namespace.segment_cache),
-                run_policy: crate::test_support::one_delta_run_policy(),
-                ..fixture.namespace().clone()
-            },
-            fixture.writer_id().clone(),
-        );
-        fixture
-    }
-    .engine()
-    .compact_in_new_lane(&before)
+    let compacted = crate::NamespaceWriterEngine::writer(
+        crate::NamespaceStore {
+            segment_cache: Arc::clone(&engine.namespace.segment_cache),
+            run_policy: crate::test_support::one_delta_run_policy(),
+            ..crate::test_support::namespace_store(store, namespace_id)
+        },
+        writer.writer_id.clone(),
+    )
+    .compact_in_lane(&before, &engine.publication_lane())
     .await
     .expect("own compaction");
     let manifest = match compacted {
@@ -888,7 +882,6 @@ async fn a_writer_moved_after_its_own_compaction_keeps_its_tail() {
     let (mut engine, _timer, writer, manifest) =
         writer_after_own_compaction(&store, &namespace_id).await;
 
-    engine.move_position_onto(manifest.clone());
     store.reset();
     let published = publish_one(&mut engine, &writer, "epsilon").await;
     assert_eq!(
@@ -924,19 +917,34 @@ async fn a_writer_moved_to_a_fold_that_missed_its_newest_commit_keeps_that_commi
     let store = gated_store(&directory, KeyPredicate::new(|_| false));
     let (mut engine, timer, writer) = writer_after_one_publish(&store, &namespace_id).await;
     publish_one(&mut engine, &writer, "beta").await;
-    // The session folds the tail through beta from the position that reads
-    // start from, as a runtime's fold does beside the session's commits. The
-    // writer then commits gamma on the manifest that the fold replaced.
+    // The session's fold starts from a copy of the position through beta, as
+    // a runtime's fold starts from the position that the engine released.
+    // Gamma commits in the WAL while the fold runs, so the fold publishes a
+    // manifest that doesn't include gamma, and the session's position then
+    // follows the fold and keeps gamma in its tail.
     let input = engine.writer_position().expect("a position");
+    publish_one(&mut engine, &writer, "gamma").await;
     let folded = engine
         .namespace
-        .fold_wal_tail_in_new_lane(&input, &OperationClock::start(0, timer.clone()))
+        .fold_wal_tail_in_lane(
+            &input,
+            &engine.publication_lane(),
+            &OperationClock::start(0, timer.clone()),
+        )
         .await
         .expect("fold");
     let published = folded.published().expect("the fold publishes a manifest");
-    publish_one(&mut engine, &writer, "gamma").await;
+    assert!(
+        published.manifest().payload().head_seq
+            < engine
+                .stored_position()
+                .expect("the position after gamma")
+                .read_basis()
+                .head
+                .seq,
+        "the fold doesn't include gamma"
+    );
 
-    engine.move_position_onto(published.clone());
     let moved = engine.writer_position().expect("the position moved");
     assert_eq!(
         moved.read_basis().basis.manifest(),

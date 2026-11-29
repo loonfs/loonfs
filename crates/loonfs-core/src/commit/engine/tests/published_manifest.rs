@@ -29,18 +29,19 @@ async fn a_commit_planned_before_a_fold_is_in_the_tail_above_the_folds_manifest(
     );
     publish_one(&mut engine, &writer, "alpha").await;
     let planned = engine.writer_position().expect("the position after alpha");
-    let status = engine.session_status();
+    let lane = engine.publication_lane();
 
     store.block_next();
     let clock = writer.clock();
     let beta = engine.publish_batch_alone(vec![create_dir("beta", "beta")], &clock);
+    // The fold publishes in the session's lane, as the session's runtime does
+    // while a commit keeps the engine locked.
     let fold = async {
         store.wait_until_blocked().await;
         let folded = crate::test_support::namespace_store(&store, &namespace_id)
-            .fold_wal_tail_in_new_lane(&planned, &writer.clock())
+            .fold_wal_tail_in_lane(&planned, &lane, &writer.clock())
             .await
             .expect("fold");
-        status.record(&folded.current);
         store.release();
         folded
     };

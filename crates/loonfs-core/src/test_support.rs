@@ -480,9 +480,12 @@ pub(crate) async fn half_done_fork<S: ObjectStore + Clone>(
 /// manifest's writer epoch, with `folded_wal_no` set. Returns the planted
 /// manifest.
 ///
-/// Only a corrupt store has such a manifest, because only the session that
-/// claimed an epoch publishes under it. A test plants such a manifest with
-/// this function to check that LoonFS refuses the store. A real fold
+/// A test uses it for one of two states. As a manifest that no session of
+/// the epoch published, it stands for a corrupt store, because only the
+/// session that claimed an epoch publishes under it, and the test checks
+/// that LoonFS refuses the store. Taken out of the store and put again
+/// later, it stands for the session's own manifest put whose outcome the
+/// session hasn't recorded yet. A real fold
 /// computes the manifest's run in a copy of the store, whose objects are the
 /// files under `directory`, so the manifest lists the rows that a fold would,
 /// and the run's segments are copied into `store`.
@@ -826,6 +829,27 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 }
 
+/// An extension's publication that a test makes in a writer session's
+/// publication lane.
+impl<S: ObjectStore> NamespaceStore<S> {
+    /// Publishes an extension's change as one publication of `lane`, the
+    /// lane of a writer session that has its epoch (see
+    /// [`NamespaceStore::publish_extension_from`]).
+    pub async fn publish_extension_in_lane(
+        &self,
+        lane: &crate::publish::PublicationLane,
+        basis: &crate::ExtensionBasis,
+        name: &loonfs_types::ExtensionName,
+        entry: loonfs_types::format::manifest::ExtensionEntry,
+    ) -> crate::Result<crate::publish::UnitReport<crate::ExtensionPublication>> {
+        let guard = lane.lock().await;
+        let turn = guard
+            .turn()
+            .expect("an extension publishes in the lane of a session with its epoch");
+        self.publish_extension_from(turn, basis, name, entry).await
+    }
+}
+
 /// Returns a retention window one millisecond longer than the one that
 /// `payload` records, or twice the grace window when it records none, so a
 /// change to it always publishes a manifest at the same head.
@@ -838,64 +862,6 @@ fn next_retention_window(
             window.get() + 1
         });
     loonfs_types::RetentionWindow::new(window_ms).ok()
-}
-
-/// The publications of a test that publishes from a position outside the
-/// position's session, as another session of the position's writer epoch
-/// would: each is the one item of a new publication lane whose session has
-/// the position's epoch, with the position's manifest as its newest published
-/// manifest.
-impl<S: ObjectStore> NamespaceStore<S> {
-    /// Returns a new publication lane whose session has the writer epoch of
-    /// `position` and the position's manifest as its newest published
-    /// manifest.
-    async fn lane_at(
-        &self,
-        position: &crate::commit::publish_view::WriterPosition,
-    ) -> crate::Result<crate::publish::PublicationLane> {
-        let basis = self
-            .load_position_basis(position)
-            .await?
-            .expect("the position's manifest should be in the store");
-        let payload = basis.manifest().payload();
-        let writer = crate::namespace::writer_epoch::AcquiredWriter {
-            writer_id: payload.writer.as_ref().map_or_else(
-                || writer_at("test-writer", 0).writer_id,
-                |writer| writer.writer_id.clone(),
-            ),
-            writer_epoch: payload.writer_epoch,
-        };
-        let lane = crate::publish::PublicationLane::new();
-        lane.session_status().lock().acquire(writer, basis);
-        Ok(lane)
-    }
-
-    /// Folds the WAL tail from `position` (see
-    /// [`NamespaceStore::write_fold_segments`] and
-    /// [`NamespaceStore::publish_fold_in_turn`]).
-    pub async fn fold_wal_tail_in_new_lane(
-        &self,
-        position: &crate::commit::publish_view::WriterPosition,
-        clock: &crate::time::OperationClock,
-    ) -> crate::Result<crate::FoldedWalTail> {
-        let lane = self.lane_at(position).await?;
-        self.fold_wal_tail_in_lane(position, &lane, clock).await
-    }
-
-    /// Publishes an extension's change from `position` (see
-    /// [`NamespaceStore::publish_extension_from`]).
-    pub async fn publish_extension_in_new_lane(
-        &self,
-        position: &crate::commit::publish_view::WriterPosition,
-        basis: &crate::ExtensionBasis,
-        name: &loonfs_types::ExtensionName,
-        entry: loonfs_types::format::manifest::ExtensionEntry,
-    ) -> crate::Result<crate::publish::UnitReport<crate::ExtensionPublication>> {
-        let lane = self.lane_at(position).await?;
-        let guard = lane.lock().await;
-        self.publish_extension_from(guard.acquired_turn(), basis, name, entry)
-            .await
-    }
 }
 
 impl<S: ObjectStore + Clone> NamespaceStore<S> {
@@ -1218,12 +1184,12 @@ impl<S: ObjectStore + Clone> NamespaceStore<S> {
 
 impl<S: ObjectStore> NamespaceWriterEngine<S> {
     /// Runs one metadata compaction unit planned from `position`, and
-    /// publishes it in a new publication lane whose session has the
-    /// position's writer epoch and manifest, as another session of that
-    /// epoch would.
-    pub async fn compact_in_new_lane(
+    /// publishes it as one publication of `lane`, the lane of the writer
+    /// session that `position` belongs to, without a cancellation.
+    pub async fn compact_in_lane(
         &self,
         position: &crate::commit::publish_view::WriterPosition,
+        lane: &crate::publish::PublicationLane,
     ) -> crate::error::Result<crate::CompactionUnitOutcome> {
         let cancellation = crate::compaction::MaintenanceCancellation::default();
         let writes = match self
@@ -1233,10 +1199,17 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
             crate::CompactionWriteOutcome::Ended(outcome) => return Ok(outcome),
             crate::CompactionWriteOutcome::Written(writes) => writes,
         };
-        let lane = self.namespace.lane_at(position).await?;
         let guard = lane.lock().await;
+        let turn = guard
+            .turn()
+            .expect("a compaction unit publishes in the lane of a session with its epoch");
+        assert_eq!(
+            turn.writer_epoch(),
+            position.read_basis().head.writer_epoch,
+            "a compaction unit publishes in the lane of the session that its position belongs to"
+        );
         self.namespace
-            .publish_compaction_in_turn(guard.acquired_turn(), writes, &cancellation)
+            .publish_compaction_in_turn(turn, writes, &cancellation)
             .await
     }
 

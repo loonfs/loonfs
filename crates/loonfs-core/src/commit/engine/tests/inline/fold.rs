@@ -43,13 +43,13 @@ async fn an_own_fold_moves_a_position_loaded_again_during_the_fold() {
         .await
         .expect("during");
     let folded = crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
-        .fold_wal_tail_in_new_lane(
+        .fold_wal_tail_in_lane(
             &input,
+            &engine.publication_lane(),
             &OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
         )
         .await
         .expect("fold");
-    engine.move_position_onto(folded.current.clone());
     let moved = engine.writer_position().expect("the position moved");
     assert_eq!(
         moved.read_basis().basis.manifest(),
@@ -112,11 +112,14 @@ async fn an_own_fold_discovers_later_commits_after_the_projection_is_dropped() {
             .expect("during fold");
         engine.invalidate_projection();
         let folded = crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
-            .fold_wal_tail_in_new_lane(&input, &OperationClock::start(0, timer.clone()))
+            .fold_wal_tail_in_lane(
+                &input,
+                &engine.publication_lane(),
+                &OperationClock::start(0, timer.clone()),
+            )
             .await
             .expect("fold");
         assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
-        engine.move_position_onto(folded.current);
         timer.advance_ms(100);
         store.reset();
 
@@ -216,14 +219,14 @@ async fn a_takeover_after_an_own_fold_fences_the_writer_without_a_view() {
     let input = engine.writer_position().expect("fold input");
     engine.invalidate_projection();
     let folded = crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
-        .fold_wal_tail_in_new_lane(
+        .fold_wal_tail_in_lane(
             &input,
+            &engine.publication_lane(),
             &OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
         )
         .await
         .expect("fold");
     assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
-    engine.move_position_onto(folded.current);
     crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
         .acquire_writer(
             &WriterAt {
@@ -291,8 +294,9 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
     store.reset();
     assert!(matches!(
         crate::test_support::namespace_store(&failing, &engine.namespace.namespace_id)
-            .fold_wal_tail_in_new_lane(
+            .fold_wal_tail_in_lane(
                 &input,
+                &engine.publication_lane(),
                 &crate::time::OperationClock::start(0, Arc::new(StdMonotonicTimer::default()))
             )
             .await,
@@ -327,8 +331,9 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
     let timer = Arc::new(ManualClock::stepping(20 * 60 * 1000));
     assert!(matches!(
         crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
-            .fold_wal_tail_in_new_lane(
+            .fold_wal_tail_in_lane(
                 &input,
+                &engine.publication_lane(),
                 &crate::time::OperationClock::start(0, timer.clone())
             )
             .await,
@@ -347,8 +352,9 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
     );
     store.reset();
     let folded = crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
-        .fold_wal_tail_in_new_lane(
+        .fold_wal_tail_in_lane(
             &input,
+            &engine.publication_lane(),
             &crate::time::OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
         )
         .await
@@ -552,14 +558,14 @@ async fn a_fold_reanchors_with_only_the_commits_published_since_it_began() {
         segment_cache: Arc::clone(&engine.namespace.segment_cache),
         ..crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
     }
-    .fold_wal_tail_in_new_lane(
+    .fold_wal_tail_in_lane(
         &input,
+        &engine.publication_lane(),
         &OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
     )
     .await
     .expect("fold");
     assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
-    engine.move_position_onto(folded.current.clone());
     let position = engine.position.current.get().expect("retained position");
     assert_eq!(
         position.read_basis().basis.manifest(),
@@ -626,7 +632,6 @@ async fn a_published_fold_moves_the_position_with_its_tail() {
         .await
         .expect("commit after the fold");
 
-    engine.move_position_onto(published.clone());
     let moved = engine.writer_position().expect("the position moved");
     assert_eq!(
         moved.read_basis().basis.manifest(),
@@ -732,14 +737,14 @@ async fn new_commits_wait_at_the_inline_tail_limit_until_a_fold() {
             if reason.contains("at the write stop of 4 inline content bytes"),
         "{refused}"
     );
-    let folded = crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
-        .fold_wal_tail_in_new_lane(
+    crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
+        .fold_wal_tail_in_lane(
             &engine.writer_position().expect("a writer position"),
+            &engine.publication_lane(),
             &OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
         )
         .await
         .expect("fold");
-    engine.move_position_onto(folded.current);
     assert_eq!(engine.wal_tail_inline_bytes(), Some(0));
     publish(
         &mut engine,

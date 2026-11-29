@@ -1,13 +1,13 @@
 //! Shared test helpers for manifest, compaction, cache, and retention tests.
 
 pub(super) use super::super::error::ManifestLoadError;
+pub(super) use super::super::load;
 pub(super) use super::super::load::{
     append_rows_to_metadata, load_manifest_metadata_state_for_inspection_from_manifest,
     load_manifest_segments_for_inspection, load_manifest_state_for_inspection,
 };
 pub(super) use super::super::publish::ManifestPublicationOutcome;
 pub(super) use super::super::retention::RetentionTarget;
-pub(super) use super::super::{fold, load};
 pub(super) use crate::block_cache::ObjectStoreScope;
 pub(super) use crate::changes::list_changes_after;
 pub(super) use crate::compaction::group_compaction::run_metadata_compaction;

@@ -59,24 +59,21 @@ async fn fixture(name: &str, commits: usize) -> Fixture {
 /// session built from its position before the last two commits and hasn't
 /// put yet.
 ///
-/// The test builds the fold in the store, then takes its manifest out, so
-/// that the manifest arrives later as a put that the process started before
-/// the last two commits.
+/// The test plants the fold's manifest in the store, then takes it out, so
+/// that the manifest arrives later as a put that the session started before
+/// the last two commits and whose outcome the session hasn't recorded.
 async fn fixture_with_an_earlier_fold(name: &str) -> (Fixture, Rival) {
     let mut fixture = fixture(name, 2).await;
-    let namespace = namespace_store(fixture.store(), &fixture.namespace_id);
-    let position = fixture
-        .writer
-        .writer_position()
-        .expect("the writer's position");
-    let folded = namespace
-        .fold_wal_tail_in_new_lane(&position, &namespace.start_clock())
-        .await
-        .expect("fold WAL 1 to 3")
-        .response;
-    assert_eq!(folded.manifest_head_seq, CommitSeq(2));
-    let key = metadata_manifest_object(&fixture.namespace_id, &folded.manifest_no);
     let store = fixture.store();
+    let folded = crate::test_support::plant_a_fold_of_the_newest_epoch(
+        fixture.directory.path(),
+        &store,
+        &fixture.namespace_id,
+        WalNo(3),
+    )
+    .await;
+    assert_eq!(folded.manifest().payload().head_seq, CommitSeq(2));
+    let key = metadata_manifest_object(&fixture.namespace_id, &folded.manifest_no());
     let bytes = store
         .get(&key, None)
         .await

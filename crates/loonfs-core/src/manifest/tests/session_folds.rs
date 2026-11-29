@@ -1,11 +1,13 @@
 //! A writer session's fold: the requests that it sends, and where it
 //! leaves the session's position.
 
-use super::fold::{FoldWalResponse, FoldedWalTail};
 use super::*;
+use crate::commit::publish_view::WriterPosition;
+use crate::namespace::control::LoadedManifest;
+use crate::namespace::Held;
 use crate::publish::InlineContent;
 use crate::FoldWalOutcome;
-use loonfs_types::{ContentId, WalNo, WriterEpoch};
+use loonfs_types::{ContentId, WalNo, WriterId};
 
 pub(super) struct Writer {
     _directory: tempfile::TempDir,
@@ -123,7 +125,7 @@ async fn a_fold_from_a_fresh_position_puts_on_its_basis_with_no_request_first() 
     .expect("the session's manifest");
     writer.store.reset();
     let folded = namespace
-        .fold_wal_tail_in_new_lane(&input, &deadline())
+        .fold_wal_tail_in_lane(&input, &writer.engine.publication_lane(), &deadline())
         .await
         .expect("fold");
     assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
@@ -209,72 +211,176 @@ async fn a_session_fold_sends_these_requests_in_order() {
     }
 }
 
-/// Checks that a session's position moves to the manifest that covers its
-/// fold's tail under the session's writer epoch, whether the fold published
-/// that manifest or found it current, that a manifest of another epoch, or
-/// one that folds a WAL number past the session's head, drops the position,
-/// and that a failed fold leaves the position where it was.
+/// Checks the moves that `WriterPosition::move_to` refuses or skips, on a
+/// position from a real commit and a manifest given to it directly: a
+/// manifest at the position's own number leaves it where it is, and a
+/// tombstone, another writer's claim, a manifest that folds no WAL number
+/// above the position's folded one, one that folds past the position's
+/// tip, and one whose head isn't the end of a commit in the position's tail
+/// each drop it.
+///
+/// A session that publishes only through its lane reaches the first of
+/// these (a manifest it already has) and the tombstone and the claim (its
+/// own deletion and another writer's claim), and the other three guard
+/// against a store that the format didn't write.
 #[tokio::test]
-async fn a_fold_moves_the_position_only_to_a_fold_of_its_own_head_and_epoch() {
-    enum Position {
-        Moves,
-        Drops,
-        Stays,
+async fn a_position_moves_only_onto_a_later_fold_of_its_own_head_and_epoch() {
+    /// Returns a writer that committed once, its position, and the
+    /// manifest that the position plans on.
+    async fn committed(namespace: &str) -> (Writer, WriterPosition, Held<LoadedManifest>) {
+        let mut writer = Writer::open_namespace(namespace).await;
+        writer.commit("first", vec![directory("/a")], &[]).await;
+        let position = writer
+            .engine
+            .writer_position()
+            .expect("the session's position");
+        let manifest = crate::test_support::namespace_store(&*writer.store, &writer.namespace_id)
+            .load_current_basis(crate::test_support::observed_now())
+            .await
+            .expect("the position's manifest");
+        assert_eq!(
+            manifest.manifest_no(),
+            position.read_basis().basis.manifest_no()
+        );
+        (writer, position, manifest)
     }
-    for (epoch_after, wal_after, outcome, expected) in [
-        (0, 0, Some(FoldWalOutcome::Published), Position::Moves),
-        (1, 0, Some(FoldWalOutcome::Published), Position::Drops),
-        (0, 1, Some(FoldWalOutcome::Published), Position::Drops),
-        (0, 0, Some(FoldWalOutcome::AlreadyCurrent), Position::Moves),
-        (0, 1, Some(FoldWalOutcome::AlreadyCurrent), Position::Drops),
-        (0, 0, None, Position::Stays),
-    ] {
-        let mut writer = Writer::open().await;
-        writer.commit("first", Vec::new(), &["/a"]).await;
-        let input = writer.engine.writer_position().expect("tail");
-        let before = input.read_basis().basis.clone();
-        let folded = crate::test_support::namespace_store(&*writer.store, &writer.namespace_id)
-            .fold_wal_tail_in_new_lane(&input, &deadline())
+    fn directory(path: &str) -> FilesystemOperation {
+        FilesystemOperation::CreateDirectory {
+            path: loonfs_types::AbsolutePath::parse(path).expect("path"),
+            parents: false,
+        }
+    }
+    fn moved(position: &WriterPosition, manifest: &Held<LoadedManifest>) -> bool {
+        position.clone().move_to(manifest)
+    }
+
+    // The position's own manifest leaves it where it is.
+    let (_writer, position, own) = committed("own-manifest").await;
+    let mut unchanged = position.clone();
+    assert!(
+        unchanged.move_to(&own),
+        "a manifest at the position's number"
+    );
+    assert_eq!(
+        unchanged.read_basis().basis.manifest_no(),
+        position.read_basis().basis.manifest_no()
+    );
+    assert_eq!(unchanged.tail, position.tail);
+
+    // The session's own deletion publishes a tombstone.
+    let (writer, position, _) = committed("tombstone").await;
+    let namespace = crate::test_support::namespace_store(&*writer.store, &writer.namespace_id);
+    crate::NamespaceWriterEngine::writer(namespace.clone(), writer.context.writer_id.clone())
+        .delete_namespace(
+            &crate::test_support::administrator_of(&*writer.store, &writer.namespace_id),
+            Default::default(),
+        )
+        .await
+        .expect("delete the namespace");
+    let tombstone_no = namespace
+        .find_newest_manifest(crate::test_support::observed_now())
+        .await
+        .expect("find the tombstone");
+    let crate::namespace::control::NewestManifest::Manifest(tombstone) = tombstone_no else {
+        panic!("the namespace has a tombstone");
+    };
+    assert!(tombstone.manifest().payload().status.is_deleted());
+    assert!(!moved(&position, &tombstone), "a tombstone");
+
+    // Another writer's session claims the namespace.
+    let (writer, position, _) = committed("claim").await;
+    let mut other = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&*writer.store, &writer.namespace_id),
+        WriterId::parse("other-writer").expect("writer"),
+    );
+    other
+        .load_position_alone()
+        .await
+        .expect("the other writer claims");
+    let claim = crate::test_support::namespace_store(&*writer.store, &writer.namespace_id)
+        .load_current_basis(crate::test_support::observed_now())
+        .await
+        .expect("the claim's manifest");
+    assert!(claim.manifest().payload().writer_epoch > position.read_basis().head.writer_epoch);
+    assert!(!moved(&position, &claim), "another writer's claim");
+
+    // Manifests of the position's own epoch that only a store that the
+    // format didn't write has.
+    let (writer, position, _) = committed("no-fold").await;
+    let head = position.read_basis().head.clone();
+    let planted = crate::test_support::plant_a_fold_of_the_newest_epoch(
+        writer._directory.path(),
+        &*writer.store,
+        &writer.namespace_id,
+        head.folded_wal_no,
+    )
+    .await;
+    assert!(
+        !moved(&position, &planted),
+        "a manifest that folds no WAL number above the position's"
+    );
+
+    let (writer, position, _) = committed("past-the-tip").await;
+    let head = position.read_basis().head.clone();
+    let planted = crate::test_support::plant_a_fold_of_the_newest_epoch(
+        writer._directory.path(),
+        &*writer.store,
+        &writer.namespace_id,
+        WalNo(head.wal_no.0 + 1),
+    )
+    .await;
+    assert!(
+        !moved(&position, &planted),
+        "a manifest that folds past the position's tip"
+    );
+
+    let (mut writer, position, _) = committed("past-the-head").await;
+    let head = position.read_basis().head.clone();
+    writer.commit("second", vec![directory("/b")], &[]).await;
+    let planted = crate::test_support::plant_a_fold_of_the_newest_epoch(
+        writer._directory.path(),
+        &*writer.store,
+        &writer.namespace_id,
+        head.wal_no,
+    )
+    .await;
+    assert!(planted.manifest().payload().head_seq > head.seq);
+    assert!(
+        !moved(&position, &planted),
+        "a manifest whose head isn't the end of a commit in the position's tail"
+    );
+}
+
+/// Checks that the session's own position, which a read or the next unit
+/// gets, moves onto the manifest of a fold in the session's lane, both when
+/// the fold publishes that manifest and when a second fold from the moved
+/// position finds it current.
+#[tokio::test]
+async fn a_fold_in_the_sessions_lane_moves_its_position_onto_the_folds_manifest() {
+    let mut writer = Writer::open().await;
+    writer.commit("first", Vec::new(), &["/a"]).await;
+    let namespace = crate::test_support::namespace_store(&*writer.store, &writer.namespace_id);
+    let lane = writer.engine.publication_lane();
+    let mut folded_manifest = None;
+    for expected in [FoldWalOutcome::Published, FoldWalOutcome::AlreadyCurrent] {
+        let input = writer
+            .engine
+            .writer_position()
+            .expect("the session's position");
+        let folded = namespace
+            .fold_wal_tail_in_lane(&input, &lane, &deadline())
             .await
             .expect("fold");
-        let current = if (epoch_after, wal_after) == (0, 0) {
-            folded.current.clone()
-        } else {
-            let payload = folded.current.manifest().payload();
-            crate::test_support::held_manifest(
-                loonfs_types::format::manifest::NamespaceManifestPayload {
-                    writer_epoch: WriterEpoch(payload.writer_epoch.0 + epoch_after),
-                    folded_wal_no: WalNo(payload.folded_wal_no.0 + wal_after),
-                    ..payload.clone()
-                },
-                folded.current.checked().clone(),
-            )
-        };
-        let recorded = outcome.map(|outcome| FoldedWalTail {
-            response: FoldWalResponse {
-                outcome,
-                ..folded.response.clone()
-            },
-            current,
-        });
-        // As the publisher does, a fold that ended reports the manifest that
-        // covers its tail, and a fold that failed reports nothing.
-        if let Some(recorded) = recorded {
-            writer.engine.move_position_onto(recorded.current);
-        }
-        let position = writer.engine.writer_position();
-        let folded_manifest = folded.current.manifest().manifest();
-        let expected = match expected {
-            Position::Moves => Some(&folded_manifest),
-            Position::Drops => None,
-            Position::Stays => Some(before.manifest()),
-        };
+        assert_eq!(folded.response.outcome, expected);
+        let manifest = folded_manifest.get_or_insert_with(|| folded.current.clone());
+        assert_eq!(folded.current.manifest_no(), manifest.manifest_no());
         assert_eq!(
-            position
-                .as_ref()
-                .map(|position| position.read_basis().basis.manifest()),
-            expected,
-            "epoch +{epoch_after}, WAL number +{wal_after}, {outcome:?}"
+            writer
+                .engine
+                .writer_position()
+                .map(|position| position.read_basis().basis.manifest_no()),
+            Some(manifest.manifest_no()),
+            "{expected:?}"
         );
     }
 }

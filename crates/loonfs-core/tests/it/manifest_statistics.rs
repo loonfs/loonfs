@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 use tempfile::tempdir;
 
 /// Checks that a fold of a cached or a replayed tail counts each commit's
-/// activity once, that a repeated fold from the stale position reports the
-/// position behind, that a fresh engine's fold finds the activity covered,
-/// and that reading the activity uses only manifests.
+/// activity once, that the session's next fold publishes nothing and doesn't
+/// count the activity twice, that a fresh engine's fold finds the activity
+/// covered, and that reading the activity uses only manifests.
 #[tokio::test]
 async fn a_folds_activity_counts_each_commit_once_and_reads_use_only_manifests() {
     for cached in [false, true] {
@@ -118,19 +118,28 @@ async fn a_folds_activity_counts_each_commit_once_and_reads_use_only_manifests()
                 .activity,
             initial.activity
         );
-        let input = if cached {
-            engine.writer_position().expect("the position's tail")
-        } else {
-            // A new session claims the namespace and loads the tail from the
-            // store.
+        // The fold publishes in the lane of the session whose position it
+        // folds from: the committing session's, or a new session's that
+        // claims the namespace and loads the tail from the store.
+        let mut new_session = (!cached).then(|| {
             NamespaceCommitEngine::new(namespace_store(&store, &ns), context.writer_id.clone())
-                .load_position_alone()
-                .await
-                .expect("a new session's position")
+        });
+        let session = match new_session.as_mut() {
+            Some(session) => {
+                session
+                    .load_position_alone()
+                    .await
+                    .expect("a new session's position");
+                session
+            }
+            None => &mut engine,
         };
+        let input = session.writer_position().expect("the position's tail");
+        let lane = session.publication_lane();
         namespace_store(&store, &ns)
-            .fold_wal_tail_in_new_lane(
+            .fold_wal_tail_in_lane(
                 &input,
+                &lane,
                 &loonfs_core::time::OperationClock::start(
                     0,
                     std::sync::Arc::new(StdMonotonicTimer::default()),
@@ -151,23 +160,24 @@ async fn a_folds_activity_counts_each_commit_once_and_reads_use_only_manifests()
         assert_eq!(folded.manifest.head_seq, CommitSeq(4));
         assert_eq!(folded.inode_record_count, 5); // Root, two directories, two files.
 
-        // A stale position's fold in another lane of the session's epoch
-        // loses its put to the first fold instead of folding again, because
-        // no other process publishes under that epoch, and a fresh engine
-        // finds the activity covered.
+        // The session's next fold starts from its position, which the first
+        // fold's manifest covers, so it publishes nothing and doesn't count
+        // the activity twice. A new session's fold then finds the activity
+        // covered.
         let repeated = namespace_store(&store, &ns)
-            .fold_wal_tail_in_new_lane(
-                &input,
+            .fold_wal_tail_in_lane(
+                &session.writer_position().expect("the session's position"),
+                &lane,
                 &loonfs_core::time::OperationClock::start(
                     0,
                     std::sync::Arc::new(StdMonotonicTimer::default()),
                 ),
             )
             .await;
-        assert!(matches!(
-            repeated,
-            Err(loonfs_core::CoreError::NamespaceCorrupt(_))
-        ));
+        assert_eq!(
+            repeated.expect("the second fold").response.outcome,
+            loonfs_core::FoldWalOutcome::AlreadyCurrent
+        );
         namespace_engine(&store, &ns, &context)
             .fold_in_new_session()
             .await

@@ -526,11 +526,21 @@ async fn inline_tail_replay_matches_publication_and_materializes_before_metadata
     assert_no_writes(&store);
     let folded_wal_no = advanced.read_basis().head.wal_no;
     let mut published = None;
-    for (index, input) in [advanced, reloaded].into_iter().enumerate() {
+    drop(reloaded);
+    for index in 0..2 {
+        // The first fold starts from the position before the reload, and the
+        // second from the session's current position, as the session's next
+        // fold does.
+        let input = if index == 0 {
+            advanced.clone()
+        } else {
+            engine.writer_position().expect("the session's position")
+        };
         store.reset();
         let folded = crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
-            .fold_wal_tail_in_new_lane(
+            .fold_wal_tail_in_lane(
                 &input,
+                &engine.publication_lane(),
                 &crate::time::OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
             )
             .await;
@@ -551,11 +561,12 @@ async fn inline_tail_replay_matches_publication_and_materializes_before_metadata
                 );
             }
         } else {
-            // A fold of a held tail in another lane of the session's epoch
-            // builds on the held manifest without a request, so it writes
-            // the tail's objects again and loses its put to the first fold,
-            // and no other process publishes under the session's epoch.
-            assert!(matches!(folded, Err(CoreError::NamespaceCorrupt(_))));
+            // The session's next fold starts from its position, which the
+            // first fold's manifest already covers, so it writes nothing: no
+            // content object, no segment and no manifest.
+            let folded = folded.expect("the second fold");
+            assert_eq!(folded.response.outcome, FoldWalOutcome::AlreadyCurrent);
+            assert_eq!(store.counts().puts, 0);
             assert_eq!(store.counts().compare_and_swaps, 0);
         }
         let manifest = crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
