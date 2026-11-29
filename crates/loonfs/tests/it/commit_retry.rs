@@ -107,8 +107,7 @@ async fn compact_receipt_past_horizon(
         .expect("open namespace")
         .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
         .await
-        .expect("upkeep step")
-        .response;
+        .expect("upkeep step");
     assert_eq!(
         compacted.outcome,
         loonfs::MetadataMaintenanceOutcome::CaughtUp

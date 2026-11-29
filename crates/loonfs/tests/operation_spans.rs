@@ -134,13 +134,13 @@ fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
     });
 
     assert!(
-        report.response.compaction_units > 0,
+        report.compaction_units > 0,
         "the call published no compaction unit: {report:?}"
     );
     let puts = manifest_put_ancestors(&log);
     assert_eq!(
         u64::try_from(puts.len()).expect("a put count"),
-        report.response.compaction_units,
+        report.compaction_units,
         "one manifest put for each unit:\n{log}"
     );
     for put in &puts {
@@ -167,7 +167,7 @@ fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
         }
     }
     assert_eq!(puts_in_unit, 0, "a manifest put outside a unit:\n{log}");
-    assert_eq!(units, report.response.compaction_units);
+    assert_eq!(units, report.compaction_units);
 }
 
 /// Checks that the manifest of a retention advance, which folds what arrived

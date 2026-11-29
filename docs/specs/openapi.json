@@ -4442,6 +4442,12 @@
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The namespace that this job maintained."
           },
+          "next_due_at_ms": {
+            "description": "The time at which the WAL tail's oldest commit reaches the fold age, in Unix milliseconds\non the server's clock (the commit's `committed_at_ms` plus the fold age), when the outcome\nis `due` only because the tail waits for that age. It's absent when the outcome is\n`caught_up`, because nothing becomes due without a new commit, and when other work is due\nnow.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "outcome": {
             "$ref": "#/components/schemas/MetadataMaintenanceOutcome",
             "description": "Whether work is still due when the job returns."
@@ -4474,6 +4480,12 @@
           "namespace_id": {
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The namespace whose retention floor was advanced."
+          },
+          "next_due_at_ms": {
+            "description": "The earliest time, in Unix milliseconds on the server's clock, at which an advance under\nthe namespace's retention window would move the floor above `retention_floor_seq`, by what\nthe job read. It's the time at which the first commit above the floor becomes older than\nboth the window and the 24-hour grace window, and a time at or before the response means\nthat such an advance can move the floor now. It's absent when the namespace has no window,\nand when no such advance can move the floor before a commit that the job didn't read is\nfolded, such as a later commit. A caller sends the next job at a time in the future, and at\nonce for a time that isn't. When that job moves nothing and the time still isn't in the\nfuture, the commit above the floor is in the WAL tail, and a `metadata` job folds it first.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "retention_floor_seq": {
             "$ref": "#/components/schemas/CommitSeq",

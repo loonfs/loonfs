@@ -810,14 +810,26 @@ async fn a_window_advance_uses_the_namespace_window_and_keeps_the_floor_without_
 
     // Each step sets the namespace's window in a new session, then advances
     // at five grace windows. The cutoffs are five grace windows minus the
-    // window, and all three commits are at least a grace window old.
-    for (namespace_window_ms, expected_floor) in [
-        (None, CommitSeq(0)),
-        (Some(5 * grace_ms / 2), CommitSeq(1)),
-        (Some(3 * grace_ms / 2), CommitSeq(2)),
+    // window, and all three commits are at least a grace window old. The next
+    // advance under the window is due when the commit that stopped the walk
+    // is a window old. The last walk passes the head without a read of the
+    // tail, so the advance reports its own clock, and a namespace without a
+    // window reports no time.
+    for (namespace_window_ms, expected_floor, next_due_at_ms) in [
+        (None, CommitSeq(0), None),
+        (
+            Some(5 * grace_ms / 2),
+            CommitSeq(1),
+            Some(3 * grace_ms + 5 * grace_ms / 2),
+        ),
+        (
+            Some(3 * grace_ms / 2),
+            CommitSeq(2),
+            Some(4 * grace_ms + 3 * grace_ms / 2),
+        ),
         // Once the window is cleared, the floor stays where it is.
-        (None, CommitSeq(2)),
-        (Some(grace_ms), CommitSeq(3)),
+        (None, CommitSeq(2), None),
+        (Some(grace_ms), CommitSeq(3), Some(now_ms)),
     ] {
         let mut session = engine.commit_engine();
         let set = session
@@ -840,22 +852,29 @@ async fn a_window_advance_uses_the_namespace_window_and_keeps_the_floor_without_
         );
         assert_eq!(current_manifest_no(&store, &namespace_id).await, before);
         let target = RetentionTarget::Window;
-        let floor = crate::test_support::NamespaceFixture::new(
+        let advanced = crate::test_support::NamespaceFixture::new(
             &store,
             &namespace_id,
             &crate::test_support::writer_at("test-writer", now_ms),
         )
         .advance_retention_floor(target)
         .await
-        .expect("advance the floor")
-        .retention_floor_seq;
-        assert_eq!(floor, expected_floor, "{namespace_window_ms:?} {target:?}");
+        .expect("advance the floor");
+        assert_eq!(
+            advanced.retention_floor_seq, expected_floor,
+            "{namespace_window_ms:?} {target:?}"
+        );
+        assert_eq!(
+            advanced.next_due_at_ms, next_due_at_ms,
+            "{namespace_window_ms:?} {target:?}"
+        );
     }
 }
 
 /// Checks that a manifest that records a window shorter than the grace
 /// window, which a writer can't set, is read without an error, and that a
-/// window advance under that window stops at the grace window.
+/// window advance under that window stops at the grace window and reports
+/// the next advance when the commit that stopped it is a grace window old.
 #[tokio::test]
 async fn a_window_advance_under_a_recorded_window_shorter_than_the_grace_window_stops_at_the_grace_window(
 ) {
@@ -911,12 +930,16 @@ async fn a_window_advance_under_a_recorded_window_shorter_than_the_grace_window_
         .publish_manifest_from(payload, &fixture.namespace().start_clock(), Some(&basis))
         .await
         .expect("record a short window");
-    let floor = fixture
+    let advanced = fixture
         .advance_retention_floor(RetentionTarget::Window)
         .await
-        .expect("advance the floor")
-        .retention_floor_seq;
-    assert_eq!(floor, CommitSeq(1));
+        .expect("advance the floor");
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
+    assert_eq!(
+        advanced.next_due_at_ms,
+        Some(now_ms - 3 * grace_ms / 4 + grace_ms),
+        "the grace window is longer than the recorded window"
+    );
     assert_eq!(
         fixture
             .namespace()

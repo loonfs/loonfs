@@ -365,8 +365,7 @@ fn the_typed_wrappers_are_single_action_steps() {
     );
     let compaction = fs
         .maintain_metadata_blocking(&namespace_id, metadata_options(1))
-        .expect("compaction step after the fold")
-        .response;
+        .expect("compaction step after the fold");
     assert_eq!(
         (compaction.outcome, compaction.compaction_units),
         (MetadataMaintenanceOutcome::CaughtUp, 0),
@@ -492,8 +491,7 @@ fn a_standalone_maintenance_drives_metadata_compaction_itself() {
     let namespace = fs.namespace_writer(&namespace_id).expect("open namespace");
     let compaction =
         block_on(namespace.maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new()))
-            .expect("compact an empty namespace")
-            .response;
+            .expect("compact an empty namespace");
     assert_eq!(
         (compaction.outcome, compaction.compaction_units),
         (MetadataMaintenanceOutcome::CaughtUp, 0)
@@ -520,7 +518,6 @@ fn a_standalone_maintenance_drives_metadata_compaction_itself() {
     assert!(
         block_on(namespace.maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new()))
             .expect("plan a compaction")
-            .response
             .compaction_units
             > 0
     );

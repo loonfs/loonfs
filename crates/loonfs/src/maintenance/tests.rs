@@ -8,7 +8,7 @@ use loonfs_objectstore::keys::metadata_manifest_object;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStore;
 use loonfs_objectstore::ObjectStoreExtension;
-use loonfs_test_support::clock::ManualClock;
+use loonfs_test_support::clock::{bounded, ManualClock};
 use loonfs_test_support::ids::namespace_id;
 use loonfs_types::format::manifest::{
     decode_namespace_manifest_json, MetadataRowFamily, NamespaceManifestPayload, RunTier,
@@ -17,6 +17,7 @@ use loonfs_types::RunNo;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::tempdir;
 
 /// A writer over one store with a metrics recorder of its own, and the
@@ -295,7 +296,7 @@ async fn the_compaction_loop_compacts_a_tier_of_deltas_without_reading_a_larger_
         .await
         .expect("run the compaction loop");
     assert!(
-        report.response.compaction_units > 0,
+        report.compaction_units > 0,
         "the tier of delta runs is due, got {report:?}"
     );
     assert!(
@@ -350,7 +351,7 @@ async fn a_metadata_loop_call_stops_after_its_unit_cap() {
             .expect("run the metadata loop");
         if published.is_empty() {
             assert_eq!(
-                response.response.outcome,
+                response.outcome,
                 crate::MetadataMaintenanceOutcome::Due,
                 "the unit cap cannot establish completion"
             );
@@ -359,7 +360,7 @@ async fn a_metadata_loop_call_stops_after_its_unit_cap() {
             .await
             .manifest_no;
         assert_eq!(
-            response.response.compaction_units,
+            response.compaction_units,
             after.0 - before.0,
             "the response counts every unit the call published"
         );
@@ -460,7 +461,6 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
             .maintain_metadata_while_due(&cancelled)
             .await
             .expect("cancellation is not completion")
-            .response
             .outcome,
         crate::MetadataMaintenanceOutcome::Due
     );
@@ -507,7 +507,6 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
                 metadata
                     .as_ref()
                     .expect("idle metadata is caught up")
-                    .response
                     .outcome,
                 crate::MetadataMaintenanceOutcome::CaughtUp
             );
@@ -662,6 +661,291 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
             );
         }
     }
+}
+
+const DAY_MS: u64 = crate::GC_GRACE_WINDOW_MS;
+
+/// Builds a writer named `writer_id` on `store` whose wall clock is `clock`,
+/// and whose new namespaces get a retention window of two days.
+async fn windowed_writer(
+    store: SharedObjectStore,
+    clock: &Arc<ManualClock>,
+    writer_id: &str,
+) -> LoonFs<Writable> {
+    LoonFs::builder_with_store(store, crate::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id(writer_id))
+        .wall_clock(clock.clone() as Arc<dyn crate::WallClock>)
+        .config(crate::RuntimeConfig {
+            min_publish_interval_ms: 0,
+            default_retention_window_ms: crate::RetentionWindow::new(2 * DAY_MS).ok(),
+            ..crate::RuntimeConfig::default()
+        })
+        .build()
+        .await
+        .expect("writer")
+}
+
+/// Creates `namespace` in `writer`, commits one file at each time in
+/// `committed_at_ms`, folds the commits, and returns the session's handle,
+/// whose position records the tail from then on.
+async fn folded_history(
+    writer: &LoonFs<Writable>,
+    clock: &ManualClock,
+    namespace: &NamespaceId,
+    committed_at_ms: &[u64],
+) -> crate::Namespace<Writable> {
+    let actor = loonfs_test_support::test_actor();
+    writer
+        .create_namespace(namespace, &actor)
+        .await
+        .expect("create the namespace");
+    let session = writer.open_namespace(namespace).expect("open");
+    for (index, at_ms) in committed_at_ms.iter().enumerate() {
+        clock.set_ms(*at_ms);
+        session
+            .put_file(&format!("/file-{index}"), b"body", &actor)
+            .await
+            .expect("put");
+    }
+    session.fold_wal().await.expect("fold the commits");
+    session
+}
+
+/// Advances the floor of `session` toward `target`.
+async fn advance_toward(
+    session: &crate::Namespace<Writable>,
+    target: crate::RetentionTarget,
+) -> crate::AdvanceRetentionResponse {
+    session
+        .advance_retention_floor_with_options(&crate::AdvanceRetentionFloorOptions { target })
+        .await
+        .expect("advance the floor")
+}
+
+/// Checks that a window advance reports, on the wall clock, when an advance
+/// under the namespace's two-day window next moves the floor: when the
+/// commit that stopped the walk, or the earliest commit of the session's
+/// tail, is a window old, and no time when the namespace has no commit above
+/// the floor, no window, or a tail that a session without a position didn't
+/// read.
+#[tokio::test]
+async fn a_window_advance_reports_when_the_next_one_moves_the_floor() {
+    use crate::{CommitSeq, RetentionTarget};
+
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let clock = Arc::new(ManualClock::new(10 * DAY_MS));
+    let writer = windowed_writer(store.clone(), &clock, "writer").await;
+    let windowed = namespace_id("windowed");
+    let session = folded_history(&writer, &clock, &windowed, &[10 * DAY_MS, 11 * DAY_MS]).await;
+
+    // At day 12.5, the window's cutoff is day 10.5, so the walk passes
+    // commit 1 and stops at commit 2, which is a window old at day 13.
+    clock.set_ms(25 * DAY_MS / 2);
+    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
+    assert_eq!(advanced.next_due_at_ms, Some(13 * DAY_MS));
+    // A sequence target at the floor reads no commit, so the next advance
+    // may be due now.
+    let advanced = advance_toward(&session, RetentionTarget::Seq(CommitSeq(1))).await;
+    assert_eq!(advanced.next_due_at_ms, Some(25 * DAY_MS / 2));
+    // At day 13.5, the walk passes commit 2 and reaches the head, and the
+    // session's tail has no commit, so nothing is due before a new commit.
+    clock.set_ms(27 * DAY_MS / 2);
+    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
+    assert_eq!(advanced.next_due_at_ms, None);
+    // Commit 3 stays in the tail, and the advance dates it from the session's
+    // position, so it is a window old at day 15.5.
+    let actor = loonfs_test_support::test_actor();
+    session.put_file("/c", b"body", &actor).await.expect("put");
+    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
+    assert_eq!(advanced.next_due_at_ms, Some(31 * DAY_MS / 2));
+    // A session of another runtime has no position, so it plans from the
+    // newest manifest without the tail, and its floor stays at the head.
+    let other = windowed_writer(store, &clock, "other").await;
+    let unpositioned = other.open_namespace(&windowed).expect("open");
+    let advanced = advance_toward(&unpositioned, RetentionTarget::Window).await;
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
+    assert_eq!(advanced.next_due_at_ms, None, "the advance read no tail");
+    drop(unpositioned);
+    other.shutdown().await.expect("shutdown");
+
+    let unwindowed = folded_history(&writer, &clock, &namespace_id("unwindowed"), &[]).await;
+    unwindowed
+        .set_retention_window(None)
+        .await
+        .expect("clear the window");
+    unwindowed
+        .put_file("/a", b"body", &actor)
+        .await
+        .expect("put");
+    unwindowed.fold_wal().await.expect("fold");
+    assert_eq!(
+        advance_toward(&unwindowed, RetentionTarget::Head)
+            .await
+            .next_due_at_ms,
+        None,
+        "no advance under a window is due without a window"
+    );
+    drop((session, unwindowed));
+    writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that the other targets report the next advance under the window
+/// too: a sequence target below the head that moves the floor reads no
+/// commit above it and reports the advance's clock, and a cutoff or a head
+/// target whose walk stopped at a commit reports when that commit is a
+/// window old.
+#[tokio::test]
+async fn every_target_reports_the_next_advance_under_the_window() {
+    use crate::{CommitSeq, RetentionTarget};
+
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let clock = Arc::new(ManualClock::new(10 * DAY_MS));
+    let writer = windowed_writer(store, &clock, "writer").await;
+    let session = folded_history(
+        &writer,
+        &clock,
+        &namespace_id("targets"),
+        &[10 * DAY_MS, 11 * DAY_MS, 12 * DAY_MS],
+    )
+    .await;
+    // At day 12.5, the grace window's cutoff is day 11.5.
+    let now_ms = 25 * DAY_MS / 2;
+    clock.set_ms(now_ms);
+    for (target, floor, next_due_at_ms) in [
+        (RetentionTarget::Seq(CommitSeq(1)), CommitSeq(1), now_ms),
+        // Commit 2, at day 11, ends the walk after the cutoff at day 10.5.
+        (
+            RetentionTarget::Cutoff {
+                cutoff_at_ms: 21 * DAY_MS / 2,
+            },
+            CommitSeq(1),
+            13 * DAY_MS,
+        ),
+        // Commit 3, at day 12, is younger than the grace window.
+        (RetentionTarget::Head, CommitSeq(2), 14 * DAY_MS),
+    ] {
+        let advanced = advance_toward(&session, target).await;
+        assert_eq!(advanced.retention_floor_seq, floor, "{target:?}");
+        assert_eq!(advanced.next_due_at_ms, Some(next_due_at_ms), "{target:?}");
+    }
+    drop(session);
+    writer.shutdown().await.expect("shutdown");
+}
+
+/// A store over `root` that parks one selected request of a test: a HEAD of
+/// a metadata segment of `namespace`, which only an advance's check of its
+/// planned segments sends, or a read of the namespace's manifest boundary.
+type GatedStore = loonfs_test_support::stores::BlockingStore<
+    loonfs_test_support::stores::BlockingStore<LocalFsStore>,
+>;
+
+fn gated_store(root: &std::path::Path, namespace: &NamespaceId) -> Arc<GatedStore> {
+    use loonfs_test_support::stores::{BlockingStore, OperationKind};
+    let segments = loonfs_objectstore::keys::metadata_segment_prefix(namespace);
+    let boundary = loonfs_objectstore::keys::boundary(namespace);
+    Arc::new(BlockingStore::matching(
+        BlockingStore::matching(LocalFsStore::new(root).expect("store"), move |operation| {
+            matches!(operation.kind(), OperationKind::Head)
+                && operation.key().starts_with(&segments)
+        }),
+        move |operation| {
+            matches!(operation.kind(), OperationKind::GetWithMetadata)
+                && operation.key() == boundary
+        },
+    ))
+}
+
+/// Checks that an advance whose folds publish commits that arrived after its
+/// plan, which found no commit in the session's tail, reports its own clock,
+/// because it didn't read the commit above the floor.
+#[tokio::test]
+async fn an_advance_that_folds_commits_that_arrived_after_its_plan_reports_its_clock() {
+    use crate::{CommitSeq, RetentionTarget};
+
+    let directory = tempdir().expect("tempdir");
+    let namespace = namespace_id("arrivals");
+    let store = gated_store(directory.path(), &namespace);
+    let clock = Arc::new(ManualClock::new(10 * DAY_MS));
+    let writer = windowed_writer(store.clone(), &clock, "writer").await;
+    let session = folded_history(&writer, &clock, &namespace, &[10 * DAY_MS]).await;
+    let now_ms = 13 * DAY_MS;
+    clock.set_ms(now_ms);
+
+    store.inner().block_next();
+    let advancing = session.clone();
+    let advance =
+        tokio::spawn(async move { advance_toward(&advancing, RetentionTarget::Window).await });
+    bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
+        .await
+        .expect("the advance checks its planned segments");
+    session
+        .put_file("/arrived", b"body", &loonfs_test_support::test_actor())
+        .await
+        .expect("a commit during the advance");
+    store.inner().release();
+    let advanced = bounded(Duration::from_secs(10), advance)
+        .await
+        .expect("the advance settles")
+        .expect("the advance task");
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
+    assert_eq!(advanced.next_due_at_ms, Some(now_ms));
+    drop(session);
+    writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that an advance whose floor another advance raised past its target
+/// while it waited reports its own clock, because its plan didn't read the
+/// commit above that floor.
+#[tokio::test]
+async fn an_advance_whose_floor_another_advance_raised_reports_its_clock() {
+    use crate::{CommitSeq, RetentionTarget};
+
+    let directory = tempdir().expect("tempdir");
+    let namespace = namespace_id("raised");
+    let store = gated_store(directory.path(), &namespace);
+    let clock = Arc::new(ManualClock::new(10 * DAY_MS));
+    let writer = windowed_writer(store.clone(), &clock, "writer").await;
+    let session = folded_history(&writer, &clock, &namespace, &[10 * DAY_MS, 11 * DAY_MS]).await;
+    let now_ms = 13 * DAY_MS;
+    clock.set_ms(now_ms);
+    let spawn_advance = |target| {
+        let advancing = session.clone();
+        tokio::spawn(async move { advance_toward(&advancing, target).await })
+    };
+
+    // The first advance parks at its check of the segments, under the fold
+    // lock, and the second parks at its check of the position, after it
+    // loaded the manifest that it plans from.
+    store.inner().block_next();
+    let first = spawn_advance(RetentionTarget::Seq(CommitSeq(2)));
+    bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
+        .await
+        .expect("the first advance checks its planned segments");
+    store.block_next();
+    let second = spawn_advance(RetentionTarget::Seq(CommitSeq(1)));
+    bounded(Duration::from_secs(10), store.wait_until_blocked())
+        .await
+        .expect("the second advance checks its position");
+    store.inner().release();
+    let settle = |handle: tokio::task::JoinHandle<crate::AdvanceRetentionResponse>| async {
+        bounded(Duration::from_secs(10), handle)
+            .await
+            .expect("the advance settles")
+            .expect("the advance task")
+    };
+    let first = settle(first).await;
+    assert_eq!(first.retention_floor_seq, CommitSeq(2));
+    store.release();
+    let second = settle(second).await;
+    assert_eq!(second.retention_floor_seq, CommitSeq(2));
+    assert_eq!(second.next_due_at_ms, Some(now_ms));
+    drop(session);
+    writer.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -869,8 +1153,7 @@ async fn a_read_after_a_fold_or_a_compaction_unit_sends_no_segment_get() {
         .expect("open namespace")
         .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
         .await
-        .expect("compact the runs")
-        .response;
+        .expect("compact the runs");
     assert_eq!(
         compacted.outcome,
         crate::MetadataMaintenanceOutcome::CaughtUp

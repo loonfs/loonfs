@@ -178,6 +178,11 @@ pub(super) fn human_maintenance_ran(ran: &MaintenanceRan) -> String {
                 }
                 .to_owned()
             }));
+            lines.extend(
+                metadata
+                    .next_due_at_ms
+                    .map(|due_at_ms| format!("the fold comes due at {}", format_utc_ms(due_at_ms))),
+            );
             lines.join("\n")
         }
         RunMaintenanceJobResponse::Gc(gc) => {
@@ -192,10 +197,17 @@ pub(super) fn human_maintenance_ran(ran: &MaintenanceRan) -> String {
             } else {
                 "unchanged at"
             };
-            format!(
+            let summary = format!(
                 "retention for {}: floor {state} seq {}",
                 retention.namespace_id, retention.retention_floor_seq.0
-            )
+            );
+            match retention.next_due_at_ms {
+                Some(due_at_ms) => format!(
+                    "{summary}\nthe next advance under the window comes due at {}",
+                    format_utc_ms(due_at_ms)
+                ),
+                None => summary,
+            }
         }
         RunMaintenanceJobResponse::RetentionWindow(window) => match window.retention_window_ms {
             Some(window_ms) => format!(

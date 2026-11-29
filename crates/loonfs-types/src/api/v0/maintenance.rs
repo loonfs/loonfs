@@ -37,6 +37,18 @@ pub struct AdvanceRetentionResponse {
     /// replay. It's below the target when LoonFS reads a commit that's less than 24 hours old
     /// before it reaches the target.
     pub retention_floor_seq: CommitSeq,
+    /// The earliest time, in Unix milliseconds on the server's clock, at which an advance under
+    /// the namespace's retention window would move the floor above `retention_floor_seq`, by what
+    /// the job read. It's the time at which the first commit above the floor becomes older than
+    /// both the window and the 24-hour grace window, and a time at or before the response means
+    /// that such an advance can move the floor now. It's absent when the namespace has no window,
+    /// and when no such advance can move the floor before a commit that the job didn't read is
+    /// folded, such as a later commit. A caller sends the next job at a time in the future, and at
+    /// once for a time that isn't. When that job moves nothing and the time still isn't in the
+    /// future, the commit above the floor is in the WAL tail, and a `metadata` job folds it first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub next_due_at_ms: Option<u64>,
 }
 
 /// A request to set the namespace's retention window, or to clear it when the request doesn't
@@ -195,7 +207,7 @@ pub enum RunMaintenanceJobResponse {
 ///
 /// The job folds the WAL tail and compacts metadata until nothing is due, or until it reaches a
 /// work limit such as 16 compaction units. `Namespace::maintain_metadata_while_due` in the
-/// embedded runtime returns this result in the `response` field of a `MetadataMaintenanceReport`.
+/// embedded runtime returns this result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct MetadataMaintenanceResponse {
@@ -208,6 +220,14 @@ pub struct MetadataMaintenanceResponse {
     /// The work that this job skipped at a limit, by reason. Empty when the job skipped nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<MetadataSkippedWork>,
+    /// The time at which the WAL tail's oldest commit reaches the fold age, in Unix milliseconds
+    /// on the server's clock (the commit's `committed_at_ms` plus the fold age), when the outcome
+    /// is `due` only because the tail waits for that age. It's absent when the outcome is
+    /// `caught_up`, because nothing becomes due without a new commit, and when other work is due
+    /// now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub next_due_at_ms: Option<u64>,
 }
 
 /// A part of a metadata maintenance job that the job skipped.
@@ -241,8 +261,9 @@ pub enum MetadataMaintenanceOutcome {
 mod tests {
     use super::*;
 
-    /// Checks that a `metadata` job reports its outcome, compaction units, and skipped work as
-    /// flat fields next to the job kind, and leaves out `skipped` when the job skipped nothing.
+    /// Checks that a `metadata` job reports its outcome, compaction units, skipped work, and next
+    /// due time as flat fields next to the job kind, and leaves out `skipped` and
+    /// `next_due_at_ms` when the job has neither.
     #[test]
     fn a_metadata_job_reports_its_outcome_and_compaction_units() {
         let response = MetadataMaintenanceResponse {
@@ -250,6 +271,7 @@ mod tests {
             outcome: MetadataMaintenanceOutcome::Due,
             compaction_units: 16,
             skipped: Vec::new(),
+            next_due_at_ms: None,
         };
         assert_eq!(
             serde_json::to_value(RunMaintenanceJobResponse::Metadata(response.clone()))
@@ -263,6 +285,7 @@ mod tests {
         );
         let skipped = MetadataMaintenanceResponse {
             skipped: vec![MetadataSkippedWork::ExpiredRowRemovalWalkLimit],
+            next_due_at_ms: Some(1_752_624_900_000),
             ..response
         };
         let json = serde_json::to_value(RunMaintenanceJobResponse::Metadata(skipped.clone()))
@@ -270,6 +293,10 @@ mod tests {
         assert_eq!(
             json["skipped"],
             serde_json::json!(["expired_row_removal_walk_limit"])
+        );
+        assert_eq!(
+            json["next_due_at_ms"],
+            serde_json::json!(1_752_624_900_000u64)
         );
         assert_eq!(
             serde_json::from_value::<RunMaintenanceJobResponse>(json)
@@ -281,6 +308,46 @@ mod tests {
                 .expect("serialize metadata maintenance outcome"),
             serde_json::json!("caught_up")
         );
+    }
+
+    /// Checks that a `retention` job reports the time of the next advance under the window next to
+    /// the floor, and leaves it out when it has none.
+    #[test]
+    fn a_retention_job_reports_its_next_due_time_only_when_it_has_one() {
+        for (next_due_at_ms, json) in [
+            (
+                None,
+                serde_json::json!({
+                    "kind": "retention",
+                    "namespace_id": "demo",
+                    "retention_floor_seq": 7
+                }),
+            ),
+            (
+                Some(1_752_624_000_000),
+                serde_json::json!({
+                    "kind": "retention",
+                    "namespace_id": "demo",
+                    "retention_floor_seq": 7,
+                    "next_due_at_ms": 1_752_624_000_000u64
+                }),
+            ),
+        ] {
+            let response = RunMaintenanceJobResponse::Retention(AdvanceRetentionResponse {
+                namespace_id: NamespaceId::parse("demo").expect("namespace id"),
+                retention_floor_seq: CommitSeq(7),
+                next_due_at_ms,
+            });
+            assert_eq!(
+                serde_json::to_value(&response).expect("serialize a retention response"),
+                json
+            );
+            assert_eq!(
+                serde_json::from_value::<RunMaintenanceJobResponse>(json)
+                    .expect("decode a retention response"),
+                response
+            );
+        }
     }
 
     /// Checks that a client decodes a metadata maintenance outcome and a skipped reason from a

@@ -995,7 +995,6 @@ impl SchedulerServer {
             .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("the metadata call")
-            .response
             .outcome
             == loonfs::MetadataMaintenanceOutcome::CaughtUp
     }

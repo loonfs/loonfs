@@ -7,7 +7,6 @@
 //! publishes its entry through [`Namespace::publish_extension`], and its
 //! hosts drive it.
 
-use crate::maintenance::MetadataMaintenanceReport;
 use crate::publisher::AdmittedMaintenance;
 use crate::publisher::{FoldWhen, NamespaceFold};
 use crate::trace::{self, operation_span};
@@ -18,7 +17,7 @@ use crate::{
     SetRetentionWindowResponse, Writable,
 };
 use loonfs_core::control::LoadedManifest;
-use loonfs_core::{ExtensionBasis, ExtensionPublication, RetentionPlan};
+use loonfs_core::{ExtensionBasis, ExtensionPublication, PlannedFloor, RetentionTail};
 use loonfs_types::format::manifest::ExtensionEntry;
 use loonfs_types::{CommitSeq, ExtensionName};
 
@@ -28,7 +27,7 @@ impl Namespace<Writable> {
     pub async fn maintain_metadata_while_due(
         &self,
         cancellation: &MaintenanceCancellation,
-    ) -> Result<MetadataMaintenanceReport> {
+    ) -> Result<MetadataMaintenanceResponse> {
         self.maintain_metadata_while_due_with_options(
             cancellation,
             &MaintainMetadataOptions::default(),
@@ -94,12 +93,15 @@ impl Namespace<Writable> {
     /// [`MetadataMaintenanceOutcome::Due`] at a work limit, after abandoned units,
     /// on cancellation, when a compaction unit does not finish,
     /// or while a tail waits for the fold age. When the wait for the fold
-    /// age is the only work left, the report says when the fold comes due.
+    /// age is the only work left, the response's `next_due_at_ms` is the time
+    /// on the runtime's wall clock at which the tail's oldest commit reaches
+    /// the fold age, its `committed_at_ms` plus
+    /// [`RuntimeConfig::fold_age_ms`](crate::RuntimeConfig::fold_age_ms).
     pub async fn maintain_metadata_while_due_with_options(
         &self,
         cancellation: &MaintenanceCancellation,
         options: &MaintainMetadataOptions,
-    ) -> Result<MetadataMaintenanceReport> {
+    ) -> Result<MetadataMaintenanceResponse> {
         let maintained = async {
             let admitted = self.session().admit()?;
             // Only the host's token drops a fold in progress. The session's
@@ -108,13 +110,11 @@ impl Namespace<Writable> {
             let fold = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => {
-                    return Ok(MetadataMaintenanceReport {
-                        response: MetadataMaintenanceResponse {
-                            namespace_id: self.namespace_id.clone(),
-                            outcome: MetadataMaintenanceOutcome::Due,
-                            compaction_units: 0,
-                            skipped: Vec::new(),
-                        },
+                    return Ok(MetadataMaintenanceResponse {
+                        namespace_id: self.namespace_id.clone(),
+                        outcome: MetadataMaintenanceOutcome::Due,
+                        compaction_units: 0,
+                        skipped: Vec::new(),
                         next_due_at_ms: None,
                     });
                 }
@@ -128,15 +128,12 @@ impl Namespace<Writable> {
                 NamespaceFold::Folded(_) => (None, None),
             };
             let mut response = admitted.compact_namespace(observed, cancellation).await?;
-            let next_due_at_ms =
+            response.next_due_at_ms =
                 fold_due_at_ms.filter(|_| response.outcome == MetadataMaintenanceOutcome::CaughtUp);
             if fold_due_at_ms.is_some() {
                 response.outcome = MetadataMaintenanceOutcome::Due;
             }
-            Ok(MetadataMaintenanceReport {
-                response,
-                next_due_at_ms,
-            })
+            Ok(response)
         };
         // Boxing erases the loop's nested unit futures. Without it, a host
         // that awaits this call inside its own scheduling futures exceeds
@@ -236,6 +233,41 @@ impl Namespace<Writable> {
     /// advance, or, when the plan leaves the floor where it is, the floor
     /// that the call planned from (without a writer position, the current
     /// manifest's floor).
+    ///
+    /// Whatever the target, the response's `next_due_at_ms` is the earliest
+    /// time on the runtime's wall clock at which an advance toward
+    /// [`RetentionTarget::Window`](crate::RetentionTarget::Window) would move
+    /// the floor above the floor that the call reached, from the reads that
+    /// the call makes anyway. Such an advance passes the first commit above
+    /// the floor once that commit is folded and older than both the
+    /// namespace's window and the grace window, so the time is that commit's
+    /// `committed_at_ms` plus the longer of the two windows:
+    ///
+    /// - When the cutoff walk stopped at that commit, the time is exact.
+    /// - When the floor is at the planned manifest's head, the first commit
+    ///   above it is in the WAL tail, and the time comes from the earliest
+    ///   commit of the session position's tail. It is early by as much as
+    ///   the first commit is younger than the earliest one, and an advance at
+    ///   that time moves nothing until a fold publishes the commit. A session
+    ///   without a position reads no tail, so the time is `None` when the
+    ///   floor stays, because no advance moves it before a fold, and the
+    ///   runtime's clock when the advance folded the tail.
+    /// - When the call didn't read the commit above the floor (a sequence
+    ///   target below the head, a target at or below the floor, a floor that
+    ///   another advance raised past the target, or commits that arrived
+    ///   during the advance and that its folds published), the time is the
+    ///   runtime's clock, so the next advance reads that commit.
+    ///
+    /// The time is `None` when the namespace has no window, and when the call
+    /// read no commit above the floor, so nothing becomes due before a later
+    /// commit is folded.
+    ///
+    /// A caller calls again at a time in the future. A time that isn't in
+    /// the future means an advance is due now, and when such a call moved
+    /// nothing, the commit above the floor is still in the WAL tail, so the
+    /// caller runs [`Self::maintain_metadata_while_due`], whose fold
+    /// publishes it, before it calls again. Without a time, the caller calls
+    /// again only after the namespace has new commits or a window.
     pub async fn advance_retention_floor_with_options(
         &self,
         options: &AdvanceRetentionFloorOptions,
@@ -244,7 +276,7 @@ impl Namespace<Writable> {
             operation_span!(self.core, "advance_retention_floor", self.namespace_id),
             async {
                 let admitted = self.session().admit()?;
-                let retention_floor_seq = self
+                let raised = self
                     .core
                     .run_again_after_replaced_manifest(|| {
                         self.raise_retention_floor(&admitted, options)
@@ -252,7 +284,8 @@ impl Namespace<Writable> {
                     .await?;
                 Ok(AdvanceRetentionResponse {
                     namespace_id: self.namespace_id.clone(),
-                    retention_floor_seq,
+                    retention_floor_seq: raised.retention_floor_seq,
+                    next_due_at_ms: raised.next_due_at_ms,
                 })
             },
         )
@@ -261,7 +294,8 @@ impl Namespace<Writable> {
 
     /// Plans the retention floor of [`Self::advance_retention_floor_with_options`],
     /// raises it through the session when it moves, and returns the floor
-    /// after the advance.
+    /// after the advance with the time of the next advance toward the window
+    /// target.
     ///
     /// The plan and the check of the planned manifest's segments read the
     /// manifest that the advance plans from. That manifest can be the
@@ -274,40 +308,74 @@ impl Namespace<Writable> {
         &self,
         admitted: &AdmittedMaintenance<'_>,
         options: &AdvanceRetentionFloorOptions,
-    ) -> Result<CommitSeq> {
+    ) -> Result<RaisedFloor> {
         let store = self.core.namespace_store(&self.namespace_id);
-        let planned = self.load_retention_manifest(admitted).await?;
-        let target = match store.plan_retention_floor(&planned, options.target).await? {
-            RetentionPlan::Stays(retention_floor_seq) => return Ok(retention_floor_seq),
-            RetentionPlan::Moves(target) => target,
+        let (planned, tail) = self.load_retention_manifest(admitted).await?;
+        let plan = store
+            .plan_retention_floor(&planned, tail, options.target)
+            .await?;
+        let target = match plan.floor {
+            PlannedFloor::Stays(retention_floor_seq) => {
+                return Ok(RaisedFloor {
+                    retention_floor_seq,
+                    next_due_at_ms: plan.next_advance_at_ms,
+                })
+            }
+            PlannedFloor::Moves(target) => target,
         };
-        admitted.advance_retention_floor(&planned, target).await
+        let retention_floor_seq = admitted.advance_retention_floor(&planned, target).await?;
+        let planned = planned.payload();
+        // The plan didn't read the commit above the floor that the session
+        // reached when another advance raised the floor past the target while
+        // this one waited for the fold lock, or when the plan found no commit
+        // in the position's tail and the advance's folds published commits
+        // that arrived after the plan.
+        let unread = retention_floor_seq != target
+            || (plan.next_advance_at_ms.is_none()
+                && self.last_published_seq() > Some(planned.head_seq));
+        let next_due_at_ms = if unread {
+            planned.retention_window_ms.map(|_| self.core.now_ms())
+        } else {
+            plan.next_advance_at_ms
+        };
+        Ok(RaisedFloor {
+            retention_floor_seq,
+            next_due_at_ms,
+        })
     }
 
-    /// Returns the manifest that a retention advance plans from: the
-    /// manifest of the session's position after the check that confirms it
-    /// (see [`AdmittedMaintenance::load_confirmed`]), or the current manifest
-    /// of a live namespace for a session without a position.
+    /// Returns the manifest that a retention advance plans from, with the
+    /// earliest commit of the WAL tail above it when the advance has read
+    /// that tail: the manifest of the
+    /// session's position after the check that confirms it (see
+    /// [`AdmittedMaintenance::load_confirmed`]), with the position's tail, or
+    /// the current manifest of a live namespace for a session without a
+    /// position, whose tail the advance doesn't read.
     async fn load_retention_manifest(
         &self,
         admitted: &AdmittedMaintenance<'_>,
-    ) -> Result<LoadedManifest> {
+    ) -> Result<(LoadedManifest, RetentionTail)> {
         let store = self.core.namespace_store(&self.namespace_id);
         let newest = async {
-            Ok(store
+            let manifest = store
                 .load_live_basis(self.core.observation())
                 .await?
-                .into_manifest())
+                .into_manifest();
+            Ok((manifest, RetentionTail::Unread))
         };
         admitted
             .load_confirmed(
                 |position| {
                     let store = &store;
                     async move {
-                        Ok(store
+                        let tail = RetentionTail::Read {
+                            oldest_commit_at_ms: position.wal_tail_oldest_commit_at_ms(),
+                        };
+                        let manifest = store
                             .load_publication_basis(&position)
                             .await?
-                            .into_manifest())
+                            .into_manifest();
+                        Ok((manifest, tail))
                     }
                 },
                 newest,
@@ -447,6 +515,13 @@ impl<M: crate::Mode> Namespace<M> {
             .await
             .map_err(Error::from)
     }
+}
+
+/// The floor that a retention advance reached, and when an advance toward
+/// the window target next moves it.
+struct RaisedFloor {
+    retention_floor_seq: CommitSeq,
+    next_due_at_ms: Option<u64>,
 }
 
 /// Folds the namespace's WAL tail when a fold is due under `options`,

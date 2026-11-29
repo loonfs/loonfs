@@ -786,9 +786,9 @@ Because these routes read the current manifest, they reflect the index's last pu
 
 | `kind` | Fields | Result |
 | --- | --- | --- |
-| `metadata` | Optional `max_wal_tail_objects` | `outcome`, `compaction_units`, and optional `skipped` |
+| `metadata` | Optional `max_wal_tail_objects` | `outcome`, `compaction_units`, and optional `skipped` and `next_due_at_ms` |
 | `gc` | None | Collection summary |
-| `retention` | Optional `to_seq` or `cutoff_at_ms` | `retention_floor_seq` |
+| `retention` | Optional `to_seq` or `cutoff_at_ms` | `retention_floor_seq`, and optional `next_due_at_ms` |
 | `retention_window` | Optional `retention_window_ms` | `retention_window_ms` when set (omitting it in the request clears the window) |
 
 The `metadata`, `retention`, and `retention_window` jobs run as the namespace's writer on the server that receives them, which claims the namespace first when it isn't the writer (see [Writer topology and fencing](#53-writer-topology-and-fencing)). A `gc` job runs in any process and claims nothing. Responses echo `kind` and `namespace_id` alongside the job's result, and no job creates a snapshot:
@@ -813,8 +813,14 @@ The `metadata` response reports `compaction_units` (units published by this call
 - `caught_up`: nothing is due, and nothing can become due without a new commit.
 - `due`: more work remains or couldn't be confirmed (for example, the job stopped early, or the WAL tail is below the fold threshold and its oldest commit hasn't reached the [fold age](glossary.md#fold-age) yet). Callers run another `metadata` job later.
 
+When the outcome is `due` only because the tail waits for the fold age, the response includes `next_due_at_ms`, the Unix time in milliseconds at which the tail's oldest commit reaches that age (its `committed_at_ms` plus the fold age, on the server's clock), so a caller can send the next job then. The time is on the wall clock, because the process that reads it is usually another process. The field is omitted after `caught_up`, and after a `due` outcome with other work left, which a caller can run again at once.
+
 ```json
 {"kind":"metadata","namespace_id":"demo","outcome":"caught_up","compaction_units":2}
+```
+
+```json
+{"kind":"metadata","namespace_id":"demo","outcome":"due","compaction_units":0,"next_due_at_ms":1752624900000}
 ```
 
 If any published unit hit a limit and skipped part of its work, the response includes `skipped` (each reason listed once in order of first encounter, omitted when empty, and clients MUST tolerate unknown values):
@@ -842,6 +848,20 @@ Advancing the retention floor governs both revision history and trash expiration
 - **Trash expiration.** Once the floor reaches or passes a deletion's `deletion_seq`, that deletion expires and leaves the trash, and `restore_deleted` can't restore it (see [Expiring deletions](format.md#expiring-deletions) for what a restore returns). Expiration produces no commit and no change-feed event. Later base compactions of each family group remove the hidden rows, allowing GC to reclaim their content.
 
 To record a new floor, the job publishes it in a manifest as the namespace's writer. It first takes the namespace's fold lock and checks that every segment of the manifest that it planned from exists, so a fold of the namespace waits for the check and commits don't, and a second job that finds the floor at its target once it has the lock sends no segment request. It folds the tail as an ordinary fold while commits continue, and then pauses the writer session's commit queue for the fold of what arrived and one manifest put. The advance's manifest includes the fold of what arrived and records the new floor, even when nothing arrived. A commit acknowledged before the pause is in that manifest, and a commit still queued at the pause validates against the new floor. So commits pause once per advance, for at most about as long as an ordinary fold takes. A server that isn't the namespace's writer claims the namespace first, so a writer in another process is fenced, and a reference server's writer sends its next request once more in a new session. If the floor wouldn't move, the job writes nothing and reports the floor it planned from, and on a server that has a writer session for the namespace, the session's check of its position costs one HEAD of the manifest after the position's and one conditional read of the manifest boundary. Otherwise, `retention_floor_seq` in the response reports the new floor, as recorded in the manifest that the job published.
+
+Whatever the target, the response includes `next_due_at_ms` for a namespace with a [retention window](glossary.md#retention-window): the earliest Unix time in milliseconds, on the server's clock, at which an advance under that window would move the floor above `retention_floor_seq`, so a scheduler can send the next advance then. An advance under the window passes the first commit above the floor once that commit is folded and older than both the window and the grace window, so the time comes from that commit, and the job sends no request for it:
+
+- **The walk stopped at that commit.** The time is the commit's `committed_at_ms` plus the longer of the window and the grace window. For example, if the job stops at commit 4,801 under a 7-day window, the time is when commit 4,801 becomes 7 days old.
+- **The floor is at the manifest's folded head.** The first commit above the floor is in the WAL tail, and a writer session with a [writer position](glossary.md#writer-position) dates it by the earliest commit of the position's tail, which can make the time early by as much as the first commit is younger than the earliest one. An advance at that time moves the floor once a fold has published that commit. The server has no timer for the fold age, so that fold runs when a `metadata` job, the server's maintenance step, or the session's next publication finds the tail at the fold age. A session without a position (one that hasn't published since it opened) reads no tail for the plan, so the field is omitted when the floor stays at the head, and an advance can't move the floor until a fold publishes a commit above it.
+- **The job didn't read the commit above the floor.** After a `to_seq` below the folded head, a target at or below the floor, an advance that folded a tail that it hadn't read (including commits that arrived during the advance), or an advance whose floor a concurrent job raised past its target, the time is the job's own clock reading, so the next advance reads that commit.
+
+A caller schedules from the field this way:
+
+- **A time in the future.** Send the next `retention` job at that time.
+- **A time at or before the response.** An advance is due now, so send the next job at once. If that job moves nothing and reports a time that still isn't in the future, the commit above the floor is still in the WAL tail, so send a `metadata` job, whose fold publishes the commit, before the next `retention` job.
+- **No time.** The namespace has no window, or the job read no commit above the floor. Send the next job after the namespace gets new commits or a window, or at the scheduler's regular round.
+
+A time that turns out early costs one job that moves nothing. The time assumes the window that the job read, so a shorter window set later makes an advance due sooner.
 
 A `retention_window` job sets the namespace's [retention window](glossary.md#retention-window) to `retention_window_ms`, or clears it when the field is omitted. Values shorter than the 24-hour grace window (including 0) return `invalid_request` with `param` `/retention_window_ms`. The job publishes a manifest changing only the window (or publishes nothing if unchanged) and doesn't advance the floor itself. The reference server's sweep uses the new window on its next run and skips namespaces with no window (see [Deleting, retaining, and reclaiming](#deleting-retaining-and-reclaiming)).
 

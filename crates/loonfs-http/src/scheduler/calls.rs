@@ -167,13 +167,22 @@ impl Scheduler {
         )
         .await;
         let outcome = match &result {
-            Ok(report) => Ok(report.response.outcome),
+            Ok(response) => Ok(response.outcome),
             Err(failure) => Err(failure.code()),
         };
-        let next_due_at_ms = result
-            .as_ref()
-            .ok()
-            .and_then(|report| report.next_due_at_ms);
+        // The response dates the fold on the runtime's wall clock, and the
+        // scheduler's retry state is on its monotonic timer, so the due time
+        // moves onto the timer once, by its distance from the wall clock's
+        // reading. A wall clock that jumps after the call's check moves that
+        // time by the jump, and a step that runs early finds the fold not due
+        // and reports its time again.
+        let fold_wait_ms = result.as_ref().ok().and_then(|response| {
+            response
+                .next_due_at_ms
+                .map(|due_at_ms| due_at_ms.saturating_sub(inner.maintenance.now_ms()))
+        });
+        let fold_due_at_ms =
+            fold_wait_ms.map(|wait_ms| inner.timer.monotonic_now_ms().saturating_add(wait_ms));
         // A caught-up session whose position shows nothing due costs nothing
         // to ask again. A step without a position read the store, so
         // it waits for the retry interval. A tail that waits for its fold
@@ -182,18 +191,14 @@ impl Scheduler {
             let mut held = lock(entry);
             held.host_state.last_step_seq = seq.flatten();
             if outcome.is_ok() {
-                held.host_state.fold_due_at_ms = next_due_at_ms;
+                held.host_state.fold_due_at_ms = fold_due_at_ms;
             }
             held.handle.has_current_writer_position()
         });
         let interval_ms = inner.config.metadata_retry_interval_ms.get();
         let work_wait_ms = match outcome {
             Ok(MetadataMaintenanceOutcome::CaughtUp) if positioned => 0,
-            _ => next_due_at_ms.map_or(interval_ms, |due_at_ms| {
-                due_at_ms
-                    .saturating_sub(inner.timer.monotonic_now_ms())
-                    .min(interval_ms)
-            }),
+            _ => fold_wait_ms.map_or(interval_ms, |wait_ms| wait_ms.min(interval_ms)),
         };
         self.record_call(
             namespace_id,

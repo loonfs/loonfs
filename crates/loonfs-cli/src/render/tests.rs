@@ -647,3 +647,44 @@ fn human_merge_failure_lists_the_conflicts_and_the_fork_to_inspect() {
          its new forks"
     );
 }
+
+#[test]
+fn maintenance_results_report_when_more_work_comes_due() {
+    use super::human_maintenance::human_maintenance_ran;
+    use super::summaries::format_utc_ms;
+    use crate::commands::MaintenanceRan;
+    use loonfs_types::{
+        AdvanceRetentionResponse, MetadataMaintenanceOutcome, MetadataMaintenanceResponse,
+        RunMaintenanceJobResponse,
+    };
+
+    let namespace_id = NamespaceId::parse("demo").expect("namespace id");
+    let due_at_ms = 1_752_624_900_000;
+    for next_due_at_ms in [None, Some(due_at_ms)] {
+        let metadata = human_maintenance_ran(&MaintenanceRan::new(
+            RunMaintenanceJobResponse::Metadata(MetadataMaintenanceResponse {
+                namespace_id: namespace_id.clone(),
+                outcome: MetadataMaintenanceOutcome::Due,
+                compaction_units: 0,
+                skipped: Vec::new(),
+                next_due_at_ms,
+            }),
+        ));
+        let retention = human_maintenance_ran(&MaintenanceRan::after_retention(
+            RunMaintenanceJobResponse::Retention(AdvanceRetentionResponse {
+                namespace_id: namespace_id.clone(),
+                retention_floor_seq: CommitSeq(7),
+                next_due_at_ms,
+            }),
+            CommitSeq(3),
+        ));
+        assert!(retention.contains("floor advanced to seq 7"), "{retention}");
+        for text in [metadata, retention] {
+            assert_eq!(
+                text.contains(&format_utc_ms(due_at_ms)),
+                next_due_at_ms.is_some(),
+                "{text}"
+            );
+        }
+    }
+}

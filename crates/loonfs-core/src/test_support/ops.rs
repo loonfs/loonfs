@@ -400,10 +400,13 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
             .load_live_basis(crate::test_support::observed_now())
             .await?
             .into_manifest();
-        let retention_floor_seq = match self.namespace.plan_retention_floor(planned, target).await?
-        {
-            crate::manifest::RetentionPlan::Stays(retention_floor_seq) => retention_floor_seq,
-            crate::manifest::RetentionPlan::Moves(floor) => {
+        let plan = self
+            .namespace
+            .plan_retention_floor(planned, crate::manifest::RetentionTail::Unread, target)
+            .await?;
+        let retention_floor_seq = match plan.floor {
+            crate::manifest::PlannedFloor::Stays(retention_floor_seq) => retention_floor_seq,
+            crate::manifest::PlannedFloor::Moves(floor) => {
                 self.session()
                     .await
                     .advance_retention_floor_alone(planned, floor)
@@ -414,6 +417,7 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
         Ok(loonfs_types::AdvanceRetentionResponse {
             namespace_id: self.namespace.namespace_id.clone(),
             retention_floor_seq,
+            next_due_at_ms: plan.next_advance_at_ms,
         })
     }
 }

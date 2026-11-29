@@ -17,17 +17,16 @@ use crate::{
 };
 use loonfs_core::control::NamespaceStorageDiagnostics;
 use loonfs_core::{
-    NamespaceReaderEngine, RetentionPlan, RuntimeReadContext, SnapshotRecordPageCursor,
+    NamespaceReaderEngine, PlannedFloor, RetentionTail, RuntimeReadContext,
+    SnapshotRecordPageCursor,
 };
 use loonfs_types::{u64_from_usize, PageRequest};
 
 pub(crate) mod metrics;
-mod reports;
 #[cfg(test)]
 mod tests;
 
 pub use loonfs_core::MaintenanceCancellation;
-pub use reports::MetadataMaintenanceReport;
 
 /// Explicit maintenance that needs no writer session: namespace
 /// diagnostics, the check of what maintenance a namespace has due, the
@@ -159,11 +158,20 @@ impl Maintenance {
                 ) == FoldDue::Now;
                 let current = anchor.current_manifest();
                 let compaction = self.engine(namespace_id).metadata_compaction_due(current);
+                let retention_tail = RetentionTail::Read {
+                    oldest_commit_at_ms: NamespaceStorageDiagnostics::from(&anchor)
+                        .wal_tail_oldest_commit_at_ms,
+                };
                 let retention_advance = matches!(
                     namespace
-                        .plan_retention_floor(current, crate::RetentionTarget::Window)
-                        .await?,
-                    RetentionPlan::Moves(_)
+                        .plan_retention_floor(
+                            current,
+                            retention_tail,
+                            crate::RetentionTarget::Window
+                        )
+                        .await?
+                        .floor,
+                    PlannedFloor::Moves(_)
                 );
                 Ok(DueMaintenance {
                     fold,
