@@ -402,9 +402,9 @@ async fn the_floor_is_the_higher_of_the_old_floor_and_the_target() {
     let (_, arrived) = delete(&mut engine, "arrived").await;
 
     let lane = engine.publication_lane();
-    let guard = lane.lock().await;
+    let mut guard = lane.lock().await;
     let raised = engine
-        .raise_retention_floor(&guard, CommitSeq(old_floor.0 - 1))
+        .raise_retention_floor(&mut guard, CommitSeq(old_floor.0 - 1))
         .await
         .value
         .expect("an advance toward a lower target");

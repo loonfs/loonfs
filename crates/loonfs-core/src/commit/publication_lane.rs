@@ -102,17 +102,42 @@ impl LaneGuard<'_> {
     }
 
     /// Returns the turn of a publication, which builds on the session's
-    /// newest published manifest, or `None` when the session doesn't have
-    /// its writer epoch, so the publication claims first (see
+    /// newest published manifest, or returns this guard when the session
+    /// doesn't have its writer epoch, so the publication claims an epoch
+    /// with the guard first (see
     /// [`NamespaceCommitEngine::lane_turn`](crate::publish::NamespaceCommitEngine::lane_turn)).
-    pub fn turn(&self) -> Option<LaneTurn<'_>> {
-        let status = self.lane.0.status.lock();
-        let (writer, basis) = status.acquired()?;
-        Some(LaneTurn {
-            guard: self,
-            writer: writer.clone(),
-            basis: basis.clone(),
-        })
+    /// The error returns the guard so that the caller can claim with it,
+    /// because a caller that tried the turn and then borrowed the guard
+    /// again wouldn't compile.
+    ///
+    /// The turn borrows the guard mutably until the turn ends, so one guard
+    /// can't issue a second turn for the same manifest number:
+    ///
+    /// ```compile_fail,E0499
+    /// use loonfs_core::publish::LaneGuard;
+    ///
+    /// fn two_turns(guard: &mut LaneGuard<'_>) {
+    ///     let first = guard.turn();
+    ///     let second = guard.turn();
+    ///     drop((first, second));
+    /// }
+    /// ```
+    pub fn turn(&mut self) -> Result<LaneTurn<'_>, &mut Self> {
+        let acquired = self
+            .lane
+            .0
+            .status
+            .lock()
+            .acquired()
+            .map(|(writer, basis)| (writer.clone(), basis.clone()));
+        match acquired {
+            Some((writer, basis)) => Ok(LaneTurn {
+                guard: self,
+                writer,
+                basis,
+            }),
+            None => Err(self),
+        }
     }
 
     /// Returns the turn of a publication whose caller keeps the lane and
@@ -124,7 +149,7 @@ impl LaneGuard<'_> {
     /// Panics if the session doesn't have its writer epoch. While the caller
     /// keeps both queues, no put of the session is in flight, so the epoch
     /// that the load ran under is still the session's.
-    pub(crate) fn acquired_turn(&self) -> LaneTurn<'_> {
+    pub(crate) fn acquired_turn(&mut self) -> LaneTurn<'_> {
         self.turn()
             .expect("a session that keeps both queues keeps the epoch that it loaded under")
     }

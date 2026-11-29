@@ -789,7 +789,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             crate::FoldWriteOutcome::AlreadyFolded(folded) => return Ok(folded),
             crate::FoldWriteOutcome::Written(writes) => writes,
         };
-        let guard = lane.lock().await;
+        let mut guard = lane.lock().await;
         let turn = guard
             .turn()
             .expect("a fold publishes in the lane of a session with its epoch");
@@ -809,7 +809,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         &self,
         lane: &crate::publish::PublicationLane,
     ) -> Held<LoadedManifest> {
-        let guard = lane.lock().await;
+        let mut guard = lane.lock().await;
         let turn = guard
             .turn()
             .expect("a window change publishes in the lane of a session with its epoch");
@@ -842,7 +842,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         name: &loonfs_types::ExtensionName,
         entry: loonfs_types::format::manifest::ExtensionEntry,
     ) -> crate::Result<crate::publish::UnitReport<crate::ExtensionPublication>> {
-        let guard = lane.lock().await;
+        let mut guard = lane.lock().await;
         let turn = guard
             .turn()
             .expect("an extension publishes in the lane of a session with its epoch");
@@ -1199,7 +1199,7 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
             crate::CompactionWriteOutcome::Ended(outcome) => return Ok(outcome),
             crate::CompactionWriteOutcome::Written(writes) => writes,
         };
-        let guard = lane.lock().await;
+        let mut guard = lane.lock().await;
         let turn = guard
             .turn()
             .expect("a compaction unit publishes in the lane of a session with its epoch");
@@ -1230,7 +1230,7 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
             crate::CompactionWriteOutcome::Written(writes) => writes,
         };
         let lane = session.publication_lane();
-        let guard = lane.lock().await;
+        let mut guard = lane.lock().await;
         self.namespace
             .publish_compaction_in_turn(guard.acquired_turn(), writes, &cancellation)
             .await

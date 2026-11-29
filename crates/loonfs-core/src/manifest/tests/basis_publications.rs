@@ -50,7 +50,7 @@ async fn republish<S: ObjectStore + ?Sized>(
     lane: &crate::publish::PublicationLane,
     deadline: &OperationClock,
 ) -> (crate::Result<Held<LoadedManifest>>, bool) {
-    let guard = lane.lock().await;
+    let mut guard = lane.lock().await;
     let turn = guard.turn().expect("the session has its writer epoch");
     let payload = turn.basis().manifest().payload().clone();
     let published = crate::test_support::namespace_store(store, namespace_id)

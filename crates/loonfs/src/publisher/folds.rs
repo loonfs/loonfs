@@ -387,8 +387,8 @@ impl NamespacePublisher {
                 FoldWriteOutcome::AlreadyFolded(folded) => return Ok(folded),
                 FoldWriteOutcome::Written(writes) => writes,
             };
-            let lane = self.lock_lane().await;
-            let turn = self.lane_turn(&lane).await?;
+            let mut lane = self.lock_lane().await;
+            let turn = self.lane_turn(&mut lane).await?;
             Ok(namespace.publish_fold_in_turn(turn, writes, &clock).await?)
         }
         .instrument(fold_span.clone())
@@ -552,11 +552,12 @@ impl NamespacePublisher {
     ///
     /// The caller keeps the lane and then locks the engine, which is the
     /// order of the session's locks, so a claim keeps both queues.
-    pub(super) async fn lane_turn<'g>(&self, lane: &'g LaneGuard<'_>) -> Result<LaneTurn<'g>> {
+    pub(super) async fn lane_turn<'g>(&self, lane: &'g mut LaneGuard<'_>) -> Result<LaneTurn<'g>> {
         drop(self.live_session()?);
-        if let Some(turn) = lane.turn() {
-            return Ok(turn);
-        }
+        let lane = match lane.turn() {
+            Ok(turn) => return Ok(turn),
+            Err(lane) => lane,
+        };
         let mut engine = self.lock_engine().await;
         engine.lane_turn(lane).await.map_err(Error::from)
     }

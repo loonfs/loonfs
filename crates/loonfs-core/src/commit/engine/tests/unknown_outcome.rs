@@ -788,8 +788,8 @@ async fn a_fold_whose_session_claims_before_its_turn_builds_on_the_claim() {
                 .expect("another writer folds");
         }
         let lane = engine.publication_lane();
-        let guard = lane.lock().await;
-        let turn = engine.lane_turn(&guard).await.expect("the turn claims");
+        let mut guard = lane.lock().await;
+        let turn = engine.lane_turn(&mut guard).await.expect("the turn claims");
         let claim = turn.basis().manifest_no();
         let folded = engine
             .namespace

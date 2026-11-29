@@ -238,7 +238,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub(crate) async fn fold_while_paused(
         &self,
         position: &WriterPosition,
-        lane: &LaneGuard<'_>,
+        lane: &mut LaneGuard<'_>,
         clock: &OperationClock,
         change: impl FnOnce(&mut NamespaceManifestPayload),
     ) -> Result<Option<Held<LoadedManifest>>> {

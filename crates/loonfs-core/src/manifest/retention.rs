@@ -143,7 +143,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub(crate) async fn raise_retention_floor(
         &self,
         position: &WriterPosition,
-        lane: &LaneGuard<'_>,
+        lane: &mut LaneGuard<'_>,
         target: CommitSeq,
         clock: &OperationClock,
     ) -> Result<UnitReport<CommitSeq>> {

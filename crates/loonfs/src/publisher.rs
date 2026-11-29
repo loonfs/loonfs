@@ -214,6 +214,12 @@ impl<'a> std::ops::Deref for KeptLane<'a> {
     }
 }
 
+impl<'a> std::ops::DerefMut for KeptLane<'a> {
+    fn deref_mut(&mut self) -> &mut LaneGuard<'a> {
+        self.guard.as_mut().expect("a kept lane keeps its guard")
+    }
+}
+
 impl Drop for KeptLane<'_> {
     fn drop(&mut self) {
         drop(self.guard.take());

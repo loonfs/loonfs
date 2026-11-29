@@ -62,7 +62,7 @@ impl Writer {
     /// Publishes `writes` in the session's publication lane.
     async fn publish_unit(&self, writes: CompactionWrites) -> CompactionUnitOutcome {
         let lane = self.engine.publication_lane();
-        let guard = lane.lock().await;
+        let mut guard = lane.lock().await;
         self.namespace()
             .publish_compaction_in_turn(
                 guard.acquired_turn(),
@@ -104,7 +104,7 @@ async fn a_publication_refuses_a_turn_of_another_namespaces_lane() {
         ..basis.manifest().payload().clone()
     };
     let lane = source.engine.publication_lane();
-    let guard = lane.lock().await;
+    let mut guard = lane.lock().await;
     let _ = other
         .namespace()
         .publish_manifest_in_turn(guard.acquired_turn(), payload, &deadline())
@@ -134,7 +134,7 @@ async fn a_fold_publication_refuses_another_namespaces_writes() {
         .await
         .expect("the other session claims");
     let lane = other.engine.publication_lane();
-    let guard = lane.lock().await;
+    let mut guard = lane.lock().await;
     let _ = other
         .namespace()
         .publish_fold_in_turn(guard.acquired_turn(), writes, &deadline())
@@ -158,7 +158,7 @@ async fn a_compaction_publication_refuses_another_namespaces_output() {
         .await
         .expect("the other session claims");
     let lane = other.engine.publication_lane();
-    let guard = lane.lock().await;
+    let mut guard = lane.lock().await;
     let _ = other
         .namespace()
         .publish_compaction_in_turn(
