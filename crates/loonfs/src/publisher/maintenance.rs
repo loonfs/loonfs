@@ -9,7 +9,7 @@ use crate::{
     MetadataMaintenanceResponse, Result,
 };
 use loonfs_core::control::{Held, LoadedManifest};
-use loonfs_core::publish::{UnitBasis, UnitReport, WriterPosition};
+use loonfs_core::publish::{UnitBasis, WriterPosition};
 use loonfs_core::{Administrator, ExtensionBasis, ExtensionPublication};
 use loonfs_types::format::manifest::ExtensionEntry;
 use loonfs_types::{CommitSeq, ExtensionName, RetentionWindow, SetRetentionWindowResponse};
@@ -184,15 +184,16 @@ impl AdmittedMaintenance<'_> {
     }
 
     /// Loads what a result without a put starts from, such as an extension's
-    /// basis or the view that a retention advance plans from: `from_position`
-    /// of the session's position (see
-    /// [`NamespacePublisher::run_from_position`]), confirmed before the call
-    /// returns it (see [`NamespacePublisher::run_confirmed`]), or `newest`, a
-    /// fresh read of the newest manifest, for a session without a position
-    /// and when the check doesn't confirm the position, unless the check
-    /// found the session fenced, which returns `writer_fenced`. The load
-    /// claims nothing, and it publishes nothing, so it takes no turn in the
-    /// session's publication lane.
+    /// basis or the view that a retention advance plans from.
+    ///
+    /// Returns `from_position` of the session's position (see
+    /// [`NamespacePublisher::run_from_position`]) once the session's check
+    /// confirms the writer epoch that the value was computed under (see
+    /// [`NamespacePublisher::confirms`]). Otherwise, and for a session
+    /// without a position, it returns `newest`, a fresh read of the newest
+    /// manifest, which needs no check. A session that is fenced by then
+    /// returns `writer_fenced`. The load claims nothing, and it publishes
+    /// nothing, so it takes no turn in the session's publication lane.
     pub(crate) async fn load_confirmed<T, Fut>(
         &self,
         from_position: impl Fn(WriterPosition) -> Fut,
@@ -205,32 +206,21 @@ impl AdmittedMaintenance<'_> {
         if publisher.current_position().is_none() {
             return newest.await;
         }
-        let from_position = &from_position;
-        let mut newest = Some(newest);
-        let mut first = true;
-        publisher
-            .run_confirmed(move || {
-                let newest = if first { None } else { newest.take() };
-                first = false;
-                async move {
-                    if let Some(newest) = newest {
-                        drop(publisher.live_session()?);
-                        return Ok(UnitReport::from_store(newest.await?));
-                    }
-                    let (value, writer_epoch) = publisher
-                        .run_from_position(|position| {
-                            let writer_epoch = position.read_basis().head().writer_epoch;
-                            let value = from_position(position);
-                            async move { Ok((value.await?, writer_epoch)) }
-                        })
-                        .await?;
-                    Ok(UnitReport {
-                        value,
-                        basis: UnitBasis::Session { writer_epoch },
-                    })
-                }
+        let (value, writer_epoch) = publisher
+            .run_from_position(|position| {
+                let writer_epoch = position.read_basis().head().writer_epoch;
+                let value = from_position(position);
+                async move { Ok((value.await?, writer_epoch)) }
             })
-            .await
+            .await?;
+        if publisher
+            .confirms(UnitBasis::Session { writer_epoch })
+            .await?
+        {
+            return Ok(value);
+        }
+        drop(publisher.live_session()?);
+        newest.await
     }
 
     /// Publishes an extension's change (see
