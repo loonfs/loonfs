@@ -1114,8 +1114,8 @@ async fn a_scheduler_that_sweeps_nothing_closes_idle_and_ended_sessions_without_
     );
     assert_eq!(
         server.wal_tail_objects(&ended_ns).await,
-        2,
-        "the ended session's tail waits for its next writer (fence + commit)"
+        0,
+        "the caller's close folded the ended session's tail"
     );
     store.take();
     assert_eq!(
@@ -1268,12 +1268,12 @@ async fn a_release_whose_caller_is_dropped_still_removes_the_entry() {
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Pins what a server's sweep does after the server released a namespace
-/// whose tail it left unfolded: once the tail reaches the fold age, the
-/// sweep opens a session, claims the namespace back, and folds the tail. So
-/// a server that sweeps the store claims a namespace that it released.
+/// Pins what a server's sweep does after the server released a namespace:
+/// the release folded the tail, so a sweep finds no fold due, even after
+/// the fold age has passed since the last commit, and claims nothing. A
+/// sweep still claims a namespace that has work due.
 #[tokio::test]
-async fn a_sweep_after_a_release_claims_the_namespace_back_once_a_fold_is_due() {
+async fn a_sweep_after_a_release_finds_no_fold_due_and_claims_nothing() {
     let store: SharedObjectStore = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
     let config = scheduler_config(None);
     let server = SchedulerServer::start(store.clone(), &config, DAY_MS).await;
@@ -1291,26 +1291,94 @@ async fn a_sweep_after_a_release_claims_the_namespace_back_once_a_fold_is_due() 
         .put_file("/a", b"a", &test_actor())
         .await
         .expect("claim and commit");
-    assert!(namespaces
+    let report = namespaces
         .release(&namespace_id)
         .await
         .expect("release")
-        .is_some());
+        .expect("an open session");
+    assert!(
+        report.closed.is_some_and(|closed| closed.tail_folded),
+        "{report:?}"
+    );
+    assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
     let released_epoch = writer_epoch(&store, &namespace_id).await;
 
+    server.clock.advance_ms(fold_age_ms(&config));
     assert!(server.scheduler.run_sweep().await.complete);
     assert_eq!(
         writer_epoch(&store, &namespace_id).await,
         released_epoch,
-        "a sweep before the fold is due claims nothing"
+        "a sweep after the fold age claims nothing"
     );
-    server.clock.advance_ms(fold_age_ms(&config));
-    assert!(server.scheduler.run_sweep().await.complete);
-    assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
+    assert!(
+        held_ids(namespaces).is_empty(),
+        "the sweep opened no session"
+    );
+    server.runtime.shutdown().await.expect("shutdown");
+}
+
+/// Checks that an idle session whose metadata step keeps failing closes in
+/// the run whose failure brings the step's backoff to its cap, and that the
+/// close makes one fold attempt of its own beside the step's. Both fail at
+/// the manifest put, so the tail stays unfolded for the next sweep.
+#[tokio::test]
+async fn an_idle_close_at_the_metadata_backoff_cap_makes_one_fold_attempt() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("capped-fold");
+    let store = Arc::new(loonfs_test_support::stores::FailStore::new(
+        LocalFsStore::new(directory.path()).expect("local store"),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::PutCreateIfAbsent,
+        loonfs_test_support::stores::InjectedError::PermissionDenied(
+            "expired credentials".to_owned(),
+        ),
+    ));
+    let config = scheduler_config(None);
+    let server = SchedulerServer::start(store.clone(), &config, 0).await;
+    let namespaces = &server.scheduler.inner.namespaces;
+    server
+        .runtime
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create the namespace");
+    namespaces
+        .open(&namespace_id)
+        .await
+        .expect("open")
+        .put_file("/tail.txt", b"unfolded", &test_actor())
+        .await
+        .expect("claim and commit");
+    store.fail_all();
+
+    server.run_steps_after(fold_age_ms(&config) + 1).await;
     assert_eq!(
-        writer_epoch(&store, &namespace_id).await,
-        released_epoch + 1,
-        "the sweep claims the released namespace to fold its tail"
+        server.counter(
+            "loonfs.maintenance.sweep_failures",
+            &[("call", MaintenanceCall::Metadata.as_str())]
+        ),
+        1,
+        "the metadata step's fold fails"
     );
+    let mut runs = 0;
+    let attempts_in_last_run = loop {
+        assert!(
+            runs < 32,
+            "the session closes once the backoff reaches its cap"
+        );
+        runs += 1;
+        let before = store.attempts();
+        server
+            .run_steps_after(crate::scheduler::MAX_STEP_BACKOFF_MS)
+            .await;
+        if held_ids(namespaces).is_empty() {
+            break store.attempts() - before;
+        }
+        assert_eq!(store.attempts() - before, 1, "the step's fold alone");
+    };
+    assert_eq!(
+        attempts_in_last_run, 2,
+        "the step's fold and the close's one fold attempt"
+    );
+    assert_eq!(server.wal_tail_objects(&namespace_id).await, 2);
     server.runtime.shutdown().await.expect("shutdown");
 }

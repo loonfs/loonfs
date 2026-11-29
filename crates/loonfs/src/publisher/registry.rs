@@ -2,6 +2,7 @@
 //! outside the sessions leave out of date.
 
 use super::admission::{AdmissionPermit, PublicationAdmission};
+use super::maintenance::AdmittedClose;
 use super::{lock_state, NamespacePublisher, PublisherContext};
 use crate::publish::CommitCandidate;
 use crate::runtime_core::{HeadPositions, ReadPositionSlot, RuntimeCore};
@@ -20,11 +21,25 @@ use tokio::runtime::Handle;
 /// Result of closing one namespace writer session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CloseNamespaceReport {
-    /// Commits admitted before the close and published during the drain, or
-    /// `None` when the session had already stopped admitting work.
-    pub drained_commits: Option<usize>,
+    /// What the close did to the session, or `None` when the session had
+    /// already stopped admitting work, so another call closed it.
+    pub closed: Option<ClosedSession>,
     /// Whether the closed session had been fenced.
     pub fenced: bool,
+}
+
+/// What one close did to the session that it closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClosedSession {
+    /// Commits admitted before the close and published during the drain.
+    pub drained_commits: usize,
+    /// Whether the close left the namespace's WAL tail folded, which is when
+    /// the close's fold published the commits above the manifest of the
+    /// session's position, or when that tail had no commit. `false` when the
+    /// fold failed, when the session had no position or lost its writer
+    /// epoch to a put whose outcome is unknown, and when the session was
+    /// fenced or found its namespace deleted.
+    pub tail_folded: bool,
 }
 
 /// Current state of one namespace writer session.
@@ -161,18 +176,45 @@ impl NamespaceSession {
     }
 
     /// Refuses new work from every handle that shares this session, cancels
-    /// its compaction, waits for admitted work, the running fold, and the
-    /// compaction, and removes the session's entry.
+    /// its compaction, waits for the admitted commits, folds what is left of
+    /// the tail, waits for the rest of the session's work, and removes the
+    /// session's entry.
     ///
-    /// The worker, the fold task, and the compaction task remove the session's entry
-    /// too when they exit, so a cancelled close still leaves the table clean.
+    /// The close's fold is admitted as the session's maintenance under the
+    /// lock that refuses new work (see [`Self::admit_close`]), so the
+    /// session's entry and position last until the fold ends. The fold waits
+    /// for a running fold of the session at the fold lock, and it folds only
+    /// a tail of the session's position that has a commit (see
+    /// [`AdmittedMaintenance::fold_after_close`](super::AdmittedMaintenance::fold_after_close)),
+    /// so the close of a session without a position, of a fenced session, of
+    /// a deleted namespace, and of a session whose tail has no commit sends
+    /// no store request, and no close claims the namespace (see
+    /// [`FoldWhen::PositionHasCommit`](super::FoldWhen::PositionHasCommit)). A close of a session that already stopped admitting
+    /// work waits for the earlier close's fold and folds nothing.
+    ///
+    /// The worker, the fold task, the compaction task and the end of the
+    /// close's fold remove the session's entry too, so a cancelled close
+    /// still leaves the table clean.
     pub(crate) async fn close(&self) -> std::result::Result<CloseNamespaceReport, CoreError> {
         let publisher = &self.publisher;
-        let drained_commits = publisher.close_session()?;
+        let admitted = self.admit_close()?;
         publisher.stop.cancel();
+        let closed = match admitted {
+            Some(AdmittedClose {
+                drained_commits,
+                fold,
+            }) => {
+                publisher.wait_for_worker().await;
+                Some(ClosedSession {
+                    drained_commits,
+                    tail_folded: fold.fold_after_close().await,
+                })
+            }
+            None => None,
+        };
         publisher.end_session_work().await;
         Ok(CloseNamespaceReport {
-            drained_commits,
+            closed,
             fenced: publisher.session_is_fenced(),
         })
     }

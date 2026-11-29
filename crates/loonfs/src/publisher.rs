@@ -61,7 +61,7 @@ use loonfs_types::{CommitId, CommitSeq, NamespaceId, WriterId};
 pub(crate) use maintenance::AdmittedMaintenance;
 use queue::{InFlightRequest, OpenBatch};
 use registry::RegistryShared;
-pub use registry::{CloseNamespaceReport, NamespaceSessionStatus};
+pub use registry::{CloseNamespaceReport, ClosedSession, NamespaceSessionStatus};
 pub(crate) use registry::{MergeReservation, NamespaceSession, PublisherRegistry};
 use session_tasks::{SessionTask, WorkerHandle};
 use std::collections::{HashMap, VecDeque};
@@ -340,29 +340,6 @@ impl NamespacePublisher {
             state.admission = PublisherAdmissionStatus::Closed;
         }
         self.stop.cancel();
-    }
-
-    /// Closes admission for every handle that shares this session and
-    /// returns how many commits were admitted before the close, or `None`
-    /// when the session no longer admitted work. Fails with `shutting_down`
-    /// after shutdown begins.
-    pub(super) fn close_session(&self) -> std::result::Result<Option<usize>, CoreError> {
-        // A writable handle keeps the runtime's registry until its close
-        // returns, and only that close calls this.
-        let shared = self
-            .shared
-            .upgrade()
-            .expect("a handle that closes its session keeps the session's registry");
-        let registry = shared.lock_state();
-        if registry.closed {
-            return Err(CoreError::ShuttingDown);
-        }
-        let mut state = self.lock_state();
-        if !matches!(state.admission, PublisherAdmissionStatus::Open) {
-            return Ok(None);
-        }
-        state.admission = PublisherAdmissionStatus::SessionClosed;
-        Ok(Some(state.in_flight.len()))
     }
 
     pub(super) fn session_closed(&self) -> bool {

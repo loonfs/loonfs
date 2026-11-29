@@ -254,7 +254,7 @@ pub use pagers::{
     ChangesPager, FileRevisionsPager, InodeChildrenPager, NamespacesPager, PathEntriesPager,
     RetainedRevisionsPager, SnapshotFilesPager, SnapshotRecordsPager, SnapshotsPager, TrashPager,
 };
-pub use publisher::{CloseNamespaceReport, NamespaceSessionStatus};
+pub use publisher::{CloseNamespaceReport, ClosedSession, NamespaceSessionStatus};
 pub use read_view::ReadView;
 pub(crate) use runtime::WriterState;
 pub use runtime::{LoonFs, LoonFsBuilder, Mode, ReadOnly, Writable};

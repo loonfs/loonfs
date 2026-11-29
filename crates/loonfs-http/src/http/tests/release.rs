@@ -74,9 +74,10 @@ async fn a_release_returns_released_for_an_open_session_and_not_writer_otherwise
 
 /// Pins the store requests of the first commit that a second server sends
 /// after the first server released the namespace: the existence check of
-/// the second server's open, the claim, and the commit's put. The existence
-/// check and the claim's discovery each read the tail that the first server
-/// left, so a planned move costs two reads of the tail.
+/// the second server's open, the claim, and the commit's put. The release
+/// folded the first server's tail, so the existence check and the claim's
+/// discovery each read one missing WAL number, and the commit sends 14
+/// reads and 3 puts.
 #[tokio::test]
 async fn the_next_servers_first_commit_after_a_release_sends_these_requests_in_order() {
     let directory = tempdir().expect("tempdir");
@@ -106,62 +107,32 @@ async fn the_next_servers_first_commit_after_a_release_sends_these_requests_in_o
 
     recording.reset();
     create_directory(&second, &namespace_id, "/moved").await;
-    // The first server left manifest 3 and a tail of WAL objects 1 to 3 (its
-    // fence and two commits). Each read of the tail sends windows of 1, 2 and
-    // 4 WAL numbers, and the third window finds 4 to 7 missing.
-    let tail = [1, 2, 3, 4, 5, 6, 7].map(|wal_no| format!("get moved WalObject {wal_no:020}"));
+    // The first server's fence and two commits are WAL objects 1 to 3, and
+    // the release folded them into manifest 4, so each read of the tail
+    // finds WAL 4 missing in its first window.
     let expected = [
         // The open's existence check reads the head, which reads the tail,
         // and confirms it with a successor HEAD and a boundary read.
-        &["get moved Boundary", "list namespaces/moved/manifests/"][..],
-        &[
-            "get moved MetadataManifest 00000000000000000003",
-            "get moved Boundary",
-        ],
-        &tail.each_ref().map(String::as_str),
-        &[
-            "head moved MetadataManifest 00000000000000000004",
-            "get moved Boundary",
-        ],
-        // The claim finds the newest manifest, puts claim manifest 4, reads
+        "get moved Boundary",
+        "list namespaces/moved/manifests/",
+        "get moved MetadataManifest 00000000000000000004",
+        "get moved Boundary",
+        "get moved WalObject 00000000000000000004",
+        "head moved MetadataManifest 00000000000000000005",
+        "get moved Boundary",
+        // The claim finds the newest manifest, puts claim manifest 5, reads
         // the tail again, and puts its fence at WAL 4.
-        &[
-            "get moved Boundary",
-            "list namespaces/moved/manifests/",
-            "get moved Boundary",
-        ],
-        &[
-            "put moved MetadataManifest 00000000000000000004",
-            "get moved Boundary",
-        ],
-        &tail.each_ref().map(String::as_str),
-        &["put moved WalObject 00000000000000000004"],
+        "get moved Boundary",
+        "list namespaces/moved/manifests/",
+        "get moved Boundary",
+        "put moved MetadataManifest 00000000000000000005",
+        "get moved Boundary",
+        "get moved WalObject 00000000000000000004",
+        "put moved WalObject 00000000000000000004",
         // The check after the fence, and the commit's put.
-        &[
-            "head moved MetadataManifest 00000000000000000005",
-            "get moved Boundary",
-        ],
-        &["put moved WalObject 00000000000000000005"],
-    ]
-    .concat();
-    assert_eq!(
-        sorted_tail_reads(request_lines(&recording.take())),
-        expected
-    );
-}
-
-/// Sorts each run of consecutive WAL object reads, which a tail read sends
-/// concurrently, so their order in the recording varies.
-fn sorted_tail_reads(mut lines: Vec<String>) -> Vec<String> {
-    let is_wal_read = |line: &String| line.starts_with("get ") && line.contains(" WalObject ");
-    let mut start = 0;
-    while start < lines.len() {
-        let length = lines[start..]
-            .iter()
-            .take_while(|line| is_wal_read(line))
-            .count();
-        lines[start..start + length].sort();
-        start += length.max(1);
-    }
-    lines
+        "head moved MetadataManifest 00000000000000000006",
+        "get moved Boundary",
+        "put moved WalObject 00000000000000000005",
+    ];
+    assert_eq!(request_lines(&recording.take()), expected);
 }

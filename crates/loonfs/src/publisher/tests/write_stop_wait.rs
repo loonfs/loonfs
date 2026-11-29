@@ -415,7 +415,7 @@ async fn closing_and_draining_wait_for_commits_at_the_write_stop() {
         .expect("the close finishes")
         .expect("join the close")
         .expect("close the session");
-    assert_eq!(report.drained_commits, Some(1));
+    assert_eq!(report.closed.map(|closed| closed.drained_commits), Some(1));
 
     let draining = fixture(|builder| {
         builder.config(crate::RuntimeConfig {

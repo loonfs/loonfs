@@ -225,14 +225,16 @@ async fn folds_of_a_namespace_wait_for_its_sessions_fold() {
 /// Checks that each operation that folds a fork without a session in the
 /// runtime folds the fork's tail itself, once, after the new session's claim
 /// of the fork. The fork writes one file
-/// fewer than its fold trigger, so its session ends with the whole tail
-/// unfolded. A snapshot needs the fork's session, and a fork of the fork
-/// folds the tail into itself, so neither is one of the operations.
+/// fewer than its fold trigger, and its session drops its position before
+/// its close, which then folds nothing, so the session ends with the whole
+/// tail unfolded. A snapshot needs the fork's session, and a fork of the
+/// fork folds the tail into itself, so neither is one of the operations.
 #[tokio::test]
 async fn folds_of_a_namespace_without_a_session_fold_its_tail_once() {
     for operation in [Operation::FoldWal, Operation::Metadata] {
         let family = family().await;
         family.write_fork(FILES - 1).await;
+        loonfs::test_support::drop_namespace_view(&family.runtime, family.fork.id()).await;
         family
             .fork
             .clone()

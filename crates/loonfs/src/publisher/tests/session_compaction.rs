@@ -309,7 +309,7 @@ async fn closing_a_session_cancels_its_compaction_and_returns() {
         .expect("close returns once the job reaches its next block")
         .expect("close the session");
 
-    assert!(report.drained_commits.is_some());
+    assert!(report.closed.is_some());
     assert_eq!(compactions(&parked.recorder, "cancelled"), 1);
     assert_eq!(compactions(&parked.recorder, "completed"), 0);
     assert_eq!(
@@ -449,7 +449,7 @@ async fn closing_a_session_does_not_wait_for_another_sessions_compaction() {
         .await
         .expect("close does not wait for the other session's compaction")
         .expect("close the session");
-    assert!(report.drained_commits.is_some());
+    assert!(report.closed.is_some());
     assert_eq!(
         current_manifest(store.inner(), compacting.id())
             .await
