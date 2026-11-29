@@ -6,6 +6,7 @@ use crate::http::error::ApiResponseError;
 use crate::{Namespaces, WriterSessions};
 use axum::http::Method;
 use axum::response::IntoResponse;
+use loonfs::CloseNamespaceReport;
 use loonfs::NamespaceSessionStatus;
 use loonfs_test_support::stores::BlockingStore;
 use std::assert_matches;
@@ -131,10 +132,16 @@ async fn a_deleted_namespace_leaves_no_writer_handle_in_the_host() {
         StatusCode::OK
     );
 
-    let closed = namespaces.close(&deleted).await.expect("close");
-    assert!(closed.is_none(), "the host kept a handle: {closed:?}");
-    let closed = namespaces.close(&kept).await.expect("close");
-    assert!(closed.is_some(), "the host holds the written namespace");
+    assert_eq!(
+        namespaces.release(&deleted).await.expect("release"),
+        None,
+        "the host kept a handle"
+    );
+    assert_matches!(
+        namespaces.release(&kept).await.expect("release"),
+        Some(_),
+        "the host holds the written namespace"
+    );
 }
 
 #[tokio::test]
@@ -196,8 +203,11 @@ async fn a_create_request_with_a_naming_field_is_rejected_and_leaves_no_writer_h
         send(&router, Method::GET, &uri, String::new()).await.0,
         StatusCode::NOT_FOUND
     );
-    let closed = namespaces.close(&named).await.expect("close");
-    assert!(closed.is_none(), "the host kept a handle: {closed:?}");
+    assert_eq!(
+        namespaces.release(&named).await.expect("release"),
+        None,
+        "the host kept a handle"
+    );
 }
 
 #[tokio::test]
@@ -214,8 +224,11 @@ async fn a_request_for_a_missing_namespace_leaves_no_writer_handle_in_the_host()
         StatusCode::NOT_FOUND
     );
 
-    let closed = namespaces.close(&missing).await.expect("close");
-    assert!(closed.is_none(), "the host kept a handle: {closed:?}");
+    assert_eq!(
+        namespaces.release(&missing).await.expect("release"),
+        None,
+        "the host kept a handle"
+    );
 }
 
 #[tokio::test]
@@ -233,8 +246,11 @@ async fn a_rejected_upload_for_an_existing_namespace_keeps_its_writer_handle() {
         )
     );
 
-    let closed = namespaces.close(&existing).await.expect("close");
-    assert!(closed.is_some(), "the host holds the existing namespace");
+    assert_matches!(
+        namespaces.release(&existing).await.expect("release"),
+        Some(_),
+        "the host holds the existing namespace"
+    );
 }
 
 #[tokio::test]
@@ -266,8 +282,11 @@ async fn a_close_during_an_open_existence_read_leaves_an_open_writer_handle_in_t
         .open(&namespace_id)
         .await
         .expect("open while the first open waits");
-    let closed = namespaces.close(&namespace_id).await.expect("close");
-    assert!(closed.is_some(), "the host holds the opened namespace");
+    assert_matches!(
+        namespaces.release(&namespace_id).await.expect("release"),
+        Some(_),
+        "the host holds the opened namespace"
+    );
     blocking.release();
     paused
         .await
@@ -590,8 +609,12 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
                 namespaces
                     .close_if_idle(&namespace_id, seq, 1, |_| true)
                     .await
+                    .map(|closed| closed.is_some())
             } else {
-                namespaces.close(&namespace_id).await
+                namespaces
+                    .release(&namespace_id)
+                    .await
+                    .map(|report| report.is_some())
             }
         });
         assert!(futures::poll!(closing.as_mut()).is_pending());
@@ -624,7 +647,7 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
         } else {
             store.release();
             let fresh = opening.await.expect("open finishes the drain");
-            assert!(closing.await.expect("close").is_some());
+            assert!(closing.await.expect("close"), "the close ended the session");
             fresh
         };
         assert_eq!(fresh.last_published_seq(), None);
@@ -639,6 +662,280 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
         assert_eq!(writer_epoch(&state, &namespace_id).await, epoch + 1);
         let also_fresh = also_opening.await.expect("all waiting opens finish");
         assert_eq!(also_fresh.last_published_seq(), fresh.last_published_seq());
+        state.runtime.shutdown().await.expect("shutdown");
+    }
+}
+
+#[tokio::test]
+async fn a_release_refuses_held_handles_drains_admitted_commits_and_makes_a_waiting_open_start_a_new_session(
+) {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("released");
+    let blocking = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::family(loonfs_objectstore::layout::DurableObjectFamily::WalObject),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let (_, state, namespaces) = test_app_with_sessions(
+        test_options(directory.path(), "releasing-host"),
+        options_with_store(blocking.clone()),
+    )
+    .await
+    .expect("host");
+    let actor = loonfs_test_support::test_actor();
+    create_namespace(&state, &namespace_id).await;
+    let held = state.namespaces.open(&namespace_id).await.expect("open");
+    held.create_directory("/first", &actor)
+        .await
+        .expect("claim and commit");
+    let epoch = writer_epoch(&state, &namespace_id).await;
+    blocking.block_next();
+    let admitted = tokio::spawn({
+        let held = held.clone();
+        let actor = actor.clone();
+        async move { held.create_directory("/drained", &actor).await }
+    });
+    blocking.wait_until_blocked().await;
+
+    let mut releasing = Box::pin(namespaces.release(&namespace_id));
+    assert!(futures::poll!(releasing.as_mut()).is_pending());
+    wait_until_closed(&held).await;
+    let error = held
+        .create_directory("/refused", &actor)
+        .await
+        .expect_err("a held handle during the release");
+    assert_eq!(error.code(), ErrorCode::WriterSessionClosed);
+    let mut opening = Box::pin(state.namespaces.open(&namespace_id));
+    assert!(futures::poll!(opening.as_mut()).is_pending());
+
+    blocking.release();
+    assert_eq!(
+        releasing.await.expect("release"),
+        Some(CloseNamespaceReport {
+            drained_commits: Some(1),
+            fenced: false,
+        })
+    );
+    admitted
+        .await
+        .expect("join the admitted commit")
+        .expect("the drain publishes the admitted commit");
+    let fresh = opening.await.expect("the waiting open");
+    assert_eq!(fresh.session_status(), NamespaceSessionStatus::Open);
+    assert_eq!(fresh.last_published_seq(), None, "a new session");
+    assert_eq!(writer_epoch(&state, &namespace_id).await, epoch);
+    fresh
+        .create_directory("/after", &actor)
+        .await
+        .expect("the new session commits");
+    assert_eq!(
+        writer_epoch(&state, &namespace_id).await,
+        epoch + 1,
+        "the new session's first commit claims the namespace back"
+    );
+}
+
+#[tokio::test]
+async fn a_release_without_an_open_session_changes_nothing() {
+    let (directory, router, state, namespaces) = host("fenced-release-host").await;
+    let (_, other) = test_app(
+        test_options(directory.path(), "winning-host"),
+        TestAppOptions::default(),
+    )
+    .await
+    .expect("other host");
+    let actor = loonfs_test_support::test_actor();
+    let never_opened = namespace_id("never-opened");
+    let fenced = namespace_id("fenced");
+    for namespace_id in [&never_opened, &fenced] {
+        create_namespace(&state, namespace_id).await;
+    }
+    create_directory(&router, &fenced, "/first").await;
+    let old = state.namespaces.open(&fenced).await.expect("old session");
+    other
+        .namespaces
+        .open(&fenced)
+        .await
+        .expect("winner")
+        .create_directory("/winner", &actor)
+        .await
+        .expect("take over");
+    old.create_directory("/refused", &actor)
+        .await
+        .expect_err("the old session is fenced");
+    assert_eq!(old.session_status(), NamespaceSessionStatus::Fenced);
+    let winning_epoch = writer_epoch(&state, &fenced).await;
+
+    for namespace_id in [&never_opened, &fenced, &fenced] {
+        assert_eq!(
+            namespaces.release(namespace_id).await.expect("release"),
+            None
+        );
+    }
+    assert_eq!(
+        namespaces.held_ids(),
+        std::slice::from_ref(&fenced),
+        "the fenced entry stays"
+    );
+    assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch);
+    let replacement = state.namespaces.open(&fenced).await.expect("replacement");
+    assert_eq!(replacement.session_status(), NamespaceSessionStatus::Open);
+}
+
+/// Waits until the close that a test began has refused new work through
+/// `handle`. The close runs in its own task, so it starts after the call
+/// that began it returns.
+pub(super) async fn wait_until_closed(handle: &loonfs::Namespace<Writable>) {
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
+        while handle.session_status() != NamespaceSessionStatus::Closed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the close refuses new work");
+}
+
+/// Starts a session's fold whose manifest put `blocking` keeps waiting, so a
+/// close of the session waits for the fold. Returns the host's state and
+/// table, the store, and the session's last published seq, with the
+/// session's last open older than 1 ms on the table's clock.
+async fn host_with_a_parked_fold(
+    directory: &tempfile::TempDir,
+    namespace_id: &NamespaceId,
+) -> (
+    HttpState,
+    Arc<Namespaces<()>>,
+    Arc<BlockingStore<LocalFsStore>>,
+    Option<loonfs_types::CommitSeq>,
+) {
+    let blocking = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::manifest(namespace_id),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let timer = Arc::new(loonfs_test_support::clock::ManualClock::new(0));
+    // The claim's fence and the first directory leave two WAL objects, so
+    // the third, the put's, starts the session's fold.
+    let (_, state, namespaces) = test_app_with_sessions(
+        test_options(directory.path(), "parked-fold-host"),
+        TestAppOptions {
+            monotonic_timer: Some(timer.clone()),
+            session_fold_at_wal_objects: NonZeroU64::new(3),
+            ..options_with_store(blocking.clone())
+        },
+    )
+    .await
+    .expect("host");
+    create_namespace(&state, namespace_id).await;
+    let handle = state.namespaces.open(namespace_id).await.expect("open");
+    let actor = loonfs_test_support::test_actor();
+    handle
+        .create_directory("/first", &actor)
+        .await
+        .expect("first publish");
+    blocking.block_next();
+    handle
+        .put_file("/fold", b"body", &actor)
+        .await
+        .expect("publish");
+    blocking.wait_until_blocked().await;
+    let seq = handle.last_published_seq();
+    drop(handle);
+    timer.advance_ms(2);
+    (state, namespaces, blocking, seq)
+}
+
+/// Checks that a release that arrives while a close of the same session
+/// runs joins that close and returns its report, whichever close began
+/// first, and that an idle close that arrives during a release finds the
+/// session held by the release's close and does nothing. Each case ends
+/// with one close and the entry gone.
+#[tokio::test]
+async fn a_release_during_a_close_of_the_session_shares_that_close() {
+    for first_is_idle in [false, true] {
+        let directory = tempdir().expect("tempdir");
+        let namespace_id = namespace_id("shared-close");
+        let (state, namespaces, blocking, seq) =
+            host_with_a_parked_fold(&directory, &namespace_id).await;
+        let mut first = Box::pin(async {
+            if first_is_idle {
+                namespaces
+                    .close_if_idle(&namespace_id, seq, 1, |_| true)
+                    .await
+            } else {
+                namespaces.release(&namespace_id).await
+            }
+        });
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let mut joining = Box::pin(namespaces.release(&namespace_id));
+        assert!(futures::poll!(joining.as_mut()).is_pending());
+        assert_eq!(
+            namespaces
+                .close_if_idle(&namespace_id, seq, 1, |_| true)
+                .await
+                .expect("an idle close during the close"),
+            None,
+            "the running close keeps a clone of the handle"
+        );
+
+        blocking.release();
+        let report = first.await.expect("the first close");
+        assert_eq!(
+            report,
+            Some(CloseNamespaceReport {
+                drained_commits: Some(0),
+                fenced: false,
+            })
+        );
+        assert_eq!(joining.await.expect("the joining release"), report);
+        assert!(
+            namespaces.held_ids().is_empty(),
+            "first is idle: {first_is_idle}"
+        );
+        state.runtime.shutdown().await.expect("shutdown");
+    }
+}
+
+/// Checks that a release of a session that never claimed the namespace,
+/// and of one that claimed it and has nothing in flight, sends no store
+/// request: no put, and no claim.
+#[tokio::test]
+async fn a_release_sends_no_store_request_of_its_own() {
+    for claimed in [false, true] {
+        let directory = tempdir().expect("tempdir");
+        let store = Arc::new(loonfs_test_support::stores::RecordingStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::any(),
+        ));
+        let (_, state, namespaces) = test_app_with_sessions(
+            test_options(directory.path(), "quiet-release-host"),
+            options_with_store(store.clone()),
+        )
+        .await
+        .expect("host");
+        let namespace_id = namespace_id("quiet-release");
+        create_namespace(&state, &namespace_id).await;
+        let handle = state.namespaces.open(&namespace_id).await.expect("open");
+        if claimed {
+            handle
+                .create_directory("/first", &loonfs_test_support::test_actor())
+                .await
+                .expect("claim and commit");
+        }
+        drop(handle);
+        store.reset();
+        assert_eq!(
+            namespaces.release(&namespace_id).await.expect("release"),
+            Some(CloseNamespaceReport {
+                drained_commits: Some(0),
+                fenced: false,
+            }),
+            "claimed: {claimed}"
+        );
+        assert!(
+            store.take().is_empty(),
+            "claimed: {claimed}, a release sends no request"
+        );
         state.runtime.shutdown().await.expect("shutdown");
     }
 }
