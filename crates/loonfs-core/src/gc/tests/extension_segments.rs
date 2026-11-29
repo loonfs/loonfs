@@ -15,19 +15,18 @@ fn grep() -> ExtensionName {
 
 /// Publishes the grep entry with one run of `segment` over the current
 /// manifest.
-async fn publish_run(
-    store: &LocalFsStore,
-    namespace_id: &NamespaceId,
+async fn publish_run<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
     segment: ExtensionSegmentRef,
 ) {
-    let engine =
-        crate::test_support::NamespaceFixture::new(store, namespace_id, &context(1_000)).engine();
-    let basis = engine.load_extension_basis().await.expect("basis");
-    let published = engine
-        .namespace
-        .fixture_writer_session()
+    let basis = fixture
+        .engine()
+        .load_extension_basis()
         .await
-        .expect("the fixture's writer session")
+        .expect("basis");
+    let published = fixture
+        .session()
+        .await
         .publish_extension(
             &basis,
             &grep(),
@@ -70,24 +69,19 @@ async fn an_extension_segment_goes_once_no_root_lists_it() {
     let store = LocalFsStore::new(directory.path()).expect("store");
     let namespace_id = NamespaceId::parse("extension-gc").expect("namespace");
     let setup = context(1_000);
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
-        .create()
-        .await
-        .expect("create");
-    write_test_file(&store, &namespace_id, "/one", "one", &setup).await;
-    crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_as_test_writer()
-        .await
-        .expect("fold");
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    fixture.create().await.expect("create");
+    write_test_file(&fixture, "/one", "one").await;
+    fixture.folded_manifest().await.expect("fold");
     let first = extension_segment(&namespace_id, 1);
     let first_key = write_segment(&store, &first).await;
-    publish_run(&store, &namespace_id, first).await;
-    let snapshot = create_snapshot(&store, &namespace_id, &setup)
+    publish_run(&fixture, first).await;
+    let snapshot = create_snapshot(&fixture)
         .await
         .expect("take a snapshot of the first entry");
     let second = extension_segment(&namespace_id, 2);
     let second_key = write_segment(&store, &second).await;
-    publish_run(&store, &namespace_id, second).await;
+    publish_run(&fixture, second).await;
     let orphan_key = write_segment(&store, &extension_segment(&namespace_id, 3)).await;
     let unrecognized = format!("{}hint.json", extension_prefix(&namespace_id, &grep()));
     store
@@ -111,7 +105,7 @@ async fn an_extension_segment_goes_once_no_root_lists_it() {
     assert!(store.head(&first_key).await.expect("first").is_none());
     assert!(store.head(&second_key).await.expect("second").is_some());
 
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
+    fixture
         .engine()
         .delete_namespace(
             &crate::test_support::administrator_of(&store, &namespace_id),
@@ -141,19 +135,13 @@ async fn an_inherited_extension_segment_stays_until_no_fork_snapshot_keeps_it() 
     let source = NamespaceId::parse("extension-source").expect("namespace");
     let fork = NamespaceId::parse("extension-fork").expect("namespace");
     let setup = context(1_000);
-    crate::test_support::NamespaceFixture::new(&store, &source, &setup)
-        .create()
-        .await
-        .expect("create");
-    write_test_file(&store, &source, "/one", "one", &setup).await;
-    crate::test_support::namespace_store(&store, &source)
-        .fold_as_test_writer()
-        .await
-        .expect("fold");
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &setup);
+    fixture.create().await.expect("create");
+    write_test_file(&fixture, "/one", "one").await;
+    fixture.folded_manifest().await.expect("fold");
     let inherited = extension_segment(&source, 1);
     let inherited_key = write_segment(&store, &inherited).await;
-    publish_run(&store, &source, inherited.clone()).await;
-    let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &setup);
+    publish_run(&fixture, inherited.clone()).await;
     fixture
         .engine()
         .fork_namespace(
@@ -164,9 +152,7 @@ async fn an_inherited_extension_segment_stays_until_no_fork_snapshot_keeps_it() 
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -182,7 +168,7 @@ async fn an_inherited_extension_segment_stays_until_no_fork_snapshot_keeps_it() 
     );
     let replacement = extension_segment(&source, 2);
     write_segment(&store, &replacement).await;
-    publish_run(&store, &source, replacement).await;
+    publish_run(&fixture, replacement).await;
 
     for namespace_id in [&source, &fork] {
         let report = collect(&store, namespace_id).await;

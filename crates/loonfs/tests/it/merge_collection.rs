@@ -204,11 +204,12 @@ impl Family {
             .await
             .expect("advance the fork's retention floor");
         assert_eq!(advanced.retention_floor_seq, self.v2_seq);
-        loonfs_core::test_support::drain_compaction(
+        loonfs_core::test_support::NamespaceFixture::new(
             self.store.as_ref(),
             &self.fork_id,
-            loonfs_core::test_support::one_delta_run_policy(),
+            &loonfs_core::test_support::writer_at("test-writer", 0),
         )
+        .compact_every_group()
         .await;
         assert_eq!(
             fork_revisions(&self.store, &self.fork_id)

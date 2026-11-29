@@ -604,7 +604,8 @@ async fn merge_a_forks_file() -> (tempfile::TempDir, MergedFile) {
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&main_fixture.namespace)
+            main_fixture
+                .fold_before_fork()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -774,16 +775,14 @@ async fn advance_floor_and_compact(
             crate::test_support::grace_elapsed_after(1_000),
         ),
     );
-    other_writer.namespace.run_policy = crate::test_support::one_delta_run_policy();
+    other_writer = other_writer.with_run_policy(crate::test_support::one_delta_run_policy());
     let advanced = other_writer
-        .engine()
         .advance_retention_floor(target)
         .await
         .expect("advance the floor");
     let mut compacted = false;
     for _ in 0..32 {
         let outcome = other_writer
-            .engine()
             .compact_from_current()
             .await
             .expect("compact a family group");

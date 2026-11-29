@@ -912,10 +912,7 @@ mod tests {
                 .expect("update the attributes");
             seqs.push(commit.committed_seq);
             if number == 3 {
-                crate::test_support::namespace_store(&store, &namespace_id)
-                    .fold_as_test_writer()
-                    .await
-                    .expect("fold commits");
+                fixture.folded_manifest().await.expect("fold commits");
             }
         }
 

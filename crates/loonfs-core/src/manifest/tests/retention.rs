@@ -148,7 +148,6 @@ async fn retention_advancement_uses_published_manifest_and_updates_floor_only() 
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("initial manifest already covers floor zero");
@@ -160,26 +159,31 @@ async fn retention_advancement_uses_published_manifest_and_updates_floor_only() 
     );
 
     // The test folds three commits with one row per segment, so the segments
-    // that the advance reads show which commit rows the advance read.
+    // that the advance reads show which commit rows the advance read. One
+    // writer session commits, folds and advances the floor, on a wall clock
+    // that the test moves past the grace window before the advance.
+    let clock = Arc::new(ManualClock::new(context.now_ms));
+    let fixture = crate::test_support::NamespaceFixture::writer(
+        crate::NamespaceStore {
+            run_policy: MetadataRunPolicy {
+                max_rows_per_segment: NonZeroUsize::MIN,
+                ..MetadataRunPolicy::default()
+            },
+            ..crate::test_support::namespace_store_with_wall_clock(
+                &store,
+                &namespace_id,
+                clock.clone(),
+            )
+        },
+        context.writer_id.clone(),
+    );
     for path in ["/docs/a.txt", "/docs/b.txt", "/docs/c.txt"] {
-        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+        fixture
             .write_file_bytes(path, b"body\n", None)
             .await
             .expect("write a file");
     }
-    crate::NamespaceStore {
-        run_policy: MetadataRunPolicy {
-            max_rows_per_segment: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
-        ..crate::test_support::namespace_store(&store, &namespace_id)
-    }
-    .fixture_writer_session()
-    .await
-    .expect("the writer's session")
-    .fold()
-    .await
-    .expect("fold the commits");
+    fixture.folded_manifest().await.expect("fold the commits");
     let manifest = crate::test_support::namespace_store(&store, &namespace_id)
         .load_current_manifest()
         .await
@@ -215,19 +219,12 @@ async fn retention_advancement_uses_published_manifest_and_updates_floor_only() 
         .list_prefix(&wal_objects_prefix)
         .await
         .expect("list wal");
+    clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
     store.reset();
-    let advanced = crate::test_support::NamespaceFixture::new(
-        &store,
-        &namespace_id,
-        &crate::test_support::writer_at(
-            "test-writer",
-            crate::test_support::grace_elapsed_after(context.now_ms),
-        ),
-    )
-    .engine()
-    .advance_retention_floor(RetentionTarget::Head)
-    .await
-    .expect("advance retention");
+    let advanced = fixture
+        .advance_retention_floor(RetentionTarget::Head)
+        .await
+        .expect("advance retention");
     assert_eq!(advanced.retention_floor_seq, head_seq);
     assert_eq!(
         store.count(OperationSelector::Head),
@@ -279,9 +276,13 @@ async fn a_targeted_advance_stops_at_the_cutoff_or_the_sequence_and_never_lowers
             .await
             .expect("commit");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the commits");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the commits");
 
     for (target, expected_floor) in [
         (
@@ -316,7 +317,6 @@ async fn a_targeted_advance_stops_at_the_cutoff_or_the_sequence_and_never_lowers
                 crate::test_support::grace_elapsed_after(5_000),
             ),
         )
-        .engine()
         .advance_retention_floor(target)
         .await
         .expect("advance the floor")
@@ -363,9 +363,13 @@ async fn an_advance_stops_below_the_first_commit_younger_than_the_grace_window()
             .await
             .expect("commit");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the commits");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the commits");
 
     for (target, advance_at_ms, expected_floor) in [
         // A cutoff more than a window old stops where it would without the
@@ -398,7 +402,6 @@ async fn an_advance_stops_below_the_first_commit_younger_than_the_grace_window()
             &namespace_id,
             &crate::test_support::writer_at("test-writer", advance_at_ms),
         )
-        .engine()
         .advance_retention_floor(target)
         .await
         .expect("advance the floor")
@@ -635,10 +638,15 @@ async fn an_advance_sends_one_get_for_each_refill_of_commit_blocks_up_to_where_i
                 &history.namespace_id,
                 &crate::test_support::writer_at("test-writer", now_ms),
             );
-            fixture.namespace.segment_cache = Arc::new(cache_for_a_walk());
+            fixture = crate::test_support::NamespaceFixture::writer(
+                crate::NamespaceStore {
+                    segment_cache: Arc::new(cache_for_a_walk()),
+                    ..fixture.namespace().clone()
+                },
+                fixture.writer_id().clone(),
+            );
             fixture
         }
-        .engine()
         .advance_retention_floor(target)
         .await
         .expect("advance the floor")
@@ -679,10 +687,15 @@ async fn an_advance_reads_one_commit_row_when_the_first_commit_above_the_floor_i
                     &history.namespace_id,
                     &crate::test_support::writer_at("test-writer", now_ms),
                 );
-                fixture.namespace.segment_cache = Arc::new(cache_for_a_walk());
+                fixture = crate::test_support::NamespaceFixture::writer(
+                    crate::NamespaceStore {
+                        segment_cache: Arc::new(cache_for_a_walk()),
+                        ..fixture.namespace().clone()
+                    },
+                    fixture.writer_id().clone(),
+                );
                 fixture
             }
-            .engine()
             .advance_retention_floor(RetentionTarget::Head)
             .await
             .expect("advance the floor");
@@ -724,23 +737,20 @@ async fn a_cutoff_or_a_window_older_than_the_grace_window_reads_the_commits_once
         let history =
             LongCommitHistory::new(&[(64, now_ms - 3 * grace_ms), (64, now_ms - 2 * grace_ms)])
                 .await;
-        let engine = crate::test_support::NamespaceFixture::new(
+        let fixture = crate::test_support::NamespaceFixture::new(
             &history.store,
             &history.namespace_id,
             &crate::test_support::writer_at("test-writer", now_ms),
         )
-        .with_segment_cache()
-        .engine();
-        engine
-            .namespace
-            .fixture_writer_session()
+        .with_segment_cache();
+        fixture
+            .session()
             .await
-            .expect("the fixture's writer session")
             .set_retention_window(retention_window_ms)
             .await
             .expect("set the window");
         history.store.reset();
-        let floor = engine
+        let floor = fixture
             .advance_retention_floor(target)
             .await
             .expect("advance the floor")
@@ -781,9 +791,13 @@ async fn a_window_advance_uses_the_namespace_window_and_keeps_the_floor_without_
             .await
             .expect("commit");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the commits");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the commits");
     let window = |window_ms: u64| {
         loonfs_types::RetentionWindow::new(window_ms).expect("a window at least the grace window")
     };
@@ -831,7 +845,6 @@ async fn a_window_advance_uses_the_namespace_window_and_keeps_the_floor_without_
             &namespace_id,
             &crate::test_support::writer_at("test-writer", now_ms),
         )
-        .engine()
         .advance_retention_floor(target)
         .await
         .expect("advance the floor")
@@ -873,37 +886,40 @@ async fn a_window_advance_under_a_recorded_window_shorter_than_the_grace_window_
         .await
         .expect("commit");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the commits");
-    let engine = crate::test_support::NamespaceFixture::new(
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the commits");
+    let fixture = crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
         &crate::test_support::writer_at("test-writer", now_ms),
-    )
-    .engine();
+    );
     let short_ms = std::num::NonZeroU64::new(grace_ms / 2);
-    let basis = engine
-        .namespace
+    let basis = fixture
+        .namespace()
         .load_current_basis(crate::test_support::observed_now())
         .await
         .expect("the current manifest");
     let mut payload = basis.manifest().payload().clone();
     payload.retention_window_ms = short_ms;
-    engine
-        .namespace
-        .publish_manifest_from(payload, &engine.namespace.start_clock(), Some(&basis))
+    fixture
+        .namespace()
+        .publish_manifest_from(payload, &fixture.namespace().start_clock(), Some(&basis))
         .await
         .expect("record a short window");
-    let floor = engine
+    let floor = fixture
         .advance_retention_floor(RetentionTarget::Window)
         .await
         .expect("advance the floor")
         .retention_floor_seq;
     assert_eq!(floor, CommitSeq(1));
     assert_eq!(
-        engine
-            .namespace
+        fixture
+            .namespace()
             .load_metadata()
             .await
             .expect("metadata")
@@ -926,9 +942,13 @@ async fn retention_floor_does_not_advance_past_a_missing_basis_segment() {
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
 
     let manifest = crate::test_support::namespace_store(&store, &namespace_id)
         .load_current_manifest()
@@ -964,7 +984,6 @@ async fn retention_floor_does_not_advance_past_a_missing_basis_segment() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect_err("missing basis segment blocks floor advancement");
@@ -994,9 +1013,13 @@ async fn retention_floor_does_not_advance_when_a_basis_segment_cannot_be_checked
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    create_snapshot(&setup_store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &setup_store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
 
     let manifest = crate::test_support::namespace_store(&setup_store, &namespace_id)
         .load_current_manifest()
@@ -1042,7 +1065,6 @@ async fn retention_floor_does_not_advance_when_a_basis_segment_cannot_be_checked
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect_err("failed basis probe blocks floor advancement");
@@ -1227,7 +1249,8 @@ async fn a_views_floor_is_its_manifests_floor_after_an_advance_a_fold_a_claim_an
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&namespace)
+            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &test_context())
+                .fold_before_fork()
                 .await
                 .expect("fold the WAL tail"),
         )
@@ -1338,9 +1361,13 @@ async fn deleting_a_snapshot_never_reuses_its_id() {
         .write_file_bytes("/docs/file.txt", b"body\n", None)
         .await
         .expect("write");
-    let first = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    let first = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     assert!(
         !read_snapshot_files(&store, &namespace_id, &first.snapshot_id)
             .await
@@ -1356,7 +1383,8 @@ async fn deleting_a_snapshot_never_reuses_its_id() {
     .engine();
     let administrator = crate::test_support::administrator(&engine);
     let delete = engine.delete_snapshot(&administrator, &first.snapshot_id);
-    let recreate = create_snapshot(&store, &namespace_id, &context);
+    let recreator = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
+    let recreate = create_snapshot(&recreator);
     let (delete, second) = tokio::join!(delete, recreate);
     assert_eq!(delete.expect("delete").snapshot_id, first.snapshot_id);
     let second = second.expect("a concurrent create takes a fresh snapshot");
@@ -1425,7 +1453,8 @@ async fn each_create_mints_its_own_record_and_carries_its_own_expiry() {
     let first = namespace
         .create_snapshot_record(
             owner(Some(10_000)),
-            crate::test_support::folded_manifest(&namespace)
+            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &context.clock(),
@@ -1443,7 +1472,8 @@ async fn each_create_mints_its_own_record_and_carries_its_own_expiry() {
         let next = namespace
             .create_snapshot_record(
                 owner(expiry),
-                crate::test_support::folded_manifest(&namespace)
+                crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+                    .folded_manifest()
                     .await
                     .expect("fold the WAL tail"),
                 &later_context.clock(),
@@ -1502,7 +1532,8 @@ async fn an_expired_snapshot_serves_no_reads_but_stays_until_a_collection_delete
                 expires_at_ms: Some(context.now_ms),
                 deleted_at_ms: None,
             },
-            crate::test_support::folded_manifest(&namespace)
+            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &context.clock(),
@@ -1555,9 +1586,13 @@ async fn a_snapshot_without_a_ttl_is_kept_until_it_is_deleted() {
         .write_file_bytes("/docs/file.txt", b"body\n", None)
         .await
         .expect("write");
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     assert_eq!(snapshot.expires_at_ms, None);
 
     let mut distant = test_context();
@@ -1627,7 +1662,6 @@ async fn snapshot_creation_deletes_its_snapshot_when_the_floor_passed_its_manife
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("advance floor");
@@ -1681,9 +1715,13 @@ async fn snapshot_verification_rejects_a_deleted_namespace() {
         .write_file_bytes("/docs/file.txt", b"body\n", None)
         .await
         .expect("write");
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let record = crate::test_support::namespace_store(&store, &namespace_id)
         .load_snapshot_record(&snapshot.snapshot_id)
         .await
@@ -1963,20 +2001,17 @@ async fn snapshots_append_past_the_threshold_and_compaction_drains() {
     // own manifest, so the manifest chain is the progress record.
     let mut units = 0usize;
     let mut last_manifest_no = None;
+    let fixture = crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
+    )
+    .with_run_policy(policy);
     loop {
-        let report = {
-            let mut fixture = crate::test_support::NamespaceFixture::new(
-                &store,
-                &namespace_id,
-                &crate::test_support::writer_at("test-writer", 0),
-            );
-            fixture.namespace.run_policy = policy;
-            fixture
-        }
-        .engine()
-        .compact_from_current()
-        .await
-        .expect("compaction step");
+        let report = fixture
+            .compact_from_current()
+            .await
+            .expect("compaction step");
         match report {
             super::CompactionUnitOutcome::Published { manifest, .. } => {
                 let manifest_no = manifest.manifest().manifest().manifest_no;
@@ -2055,8 +2090,13 @@ async fn a_unit_whose_replaced_basis_lost_an_input_segment_returns_manifest_repl
         let lost = if replaced {
             // Another writer compacts the same runs, and a collection deletes
             // the segments that only the replaced manifest lists.
-            let (_, published) =
-                crate::test_support::compact_every_group(&store, &namespace_id).await;
+            let (_, published) = crate::test_support::NamespaceFixture::new(
+                &store,
+                &namespace_id,
+                &crate::test_support::writer_at("test-writer", 0),
+            )
+            .compact_every_group()
+            .await;
             assert!(published > 0, "the other process compacts the runs");
             let current = namespace
                 .load_current_manifest()
@@ -2109,9 +2149,13 @@ async fn a_unit_honors_its_run_budget_and_reads_only_the_selected_runs() {
             .write_file_bytes(&format!("/docs/file-{index}.txt"), b"body\n", None)
             .await
             .expect("write file");
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("create snapshot");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("create snapshot");
     }
 
     let policy = MetadataRunPolicy {
@@ -2126,10 +2170,9 @@ async fn a_unit_honors_its_run_budget_and_reads_only_the_selected_runs() {
             &namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.run_policy = policy;
+        fixture = fixture.with_run_policy(policy);
         fixture
     }
-    .engine()
     .compact_from_current()
     .await
     .expect("admitted unit");
@@ -2173,9 +2216,13 @@ async fn bounded_compaction_reaches_the_unbounded_state_and_preserves_intermedia
             )
             .await
             .expect("write file");
-        create_snapshot(&bounded_store, &namespace_id, &context)
-            .await
-            .expect("create snapshot");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &bounded_store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("create snapshot");
     }
     // The two compactions start from the same objects, so their results have
     // the same inode IDs.
@@ -2198,10 +2245,9 @@ async fn bounded_compaction_reaches_the_unbounded_state_and_preserves_intermedia
             &namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.run_policy = bounded_policy;
+        fixture = fixture.with_run_policy(bounded_policy);
         fixture
     }
-    .engine()
     .compact_from_current()
     .await
     .expect("first compaction unit");
@@ -2218,15 +2264,26 @@ async fn bounded_compaction_reaches_the_unbounded_state_and_preserves_intermedia
     ));
 
     let (bounded_manifest_no, bounded_steps_after_first) =
-        drain_compaction(&bounded_store, &namespace_id, bounded_policy).await;
+        crate::test_support::NamespaceFixture::new(
+            &bounded_store,
+            &namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        )
+        .drain_compaction(bounded_policy)
+        .await;
     let unbounded_policy = MetadataRunPolicy {
         max_delta_runs: NonZeroUsize::new(4).expect("test trigger should be nonzero"),
         max_input_runs_per_step: unlimited,
         max_decoded_input_bytes_per_step: unlimited,
         ..MetadataRunPolicy::default()
     };
-    let (unbounded_manifest_no, unbounded_steps) =
-        drain_compaction(&unbounded_store, &namespace_id, unbounded_policy).await;
+    let (unbounded_manifest_no, unbounded_steps) = crate::test_support::NamespaceFixture::new(
+        &unbounded_store,
+        &namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
+    )
+    .drain_compaction(unbounded_policy)
+    .await;
     assert!(
         bounded_steps_after_first < 128,
         "compaction did not converge"
@@ -2263,19 +2320,22 @@ async fn bounded_compaction_reaches_the_unbounded_state_and_preserves_intermedia
         .write_file_bytes("/docs/later.txt", b"later\n", Some(&later_commit))
         .await
         .expect("write later file");
-    create_snapshot(&unbounded_store, &namespace_id, &context)
-        .await
-        .expect("snapshot later file");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &unbounded_store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot later file");
     let below_trigger = {
         let mut fixture = crate::test_support::NamespaceFixture::new(
             &unbounded_store,
             &namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.run_policy = unbounded_policy;
+        fixture = fixture.with_run_policy(unbounded_policy);
         fixture
     }
-    .engine()
     .compact_from_current()
     .await
     .expect("below-trigger step");
@@ -2322,17 +2382,22 @@ async fn whole_run_compaction_rewrites_base_segments() {
         .write_file_bytes("/hot/after-compact.txt", b"hot 3\n", None)
         .await
         .expect("write hot compact");
-    let compacted = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("compacted snapshot");
-    let compacted_manifest_no = drain_compaction(
+    let compacted = create_snapshot(&crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..policy
-        },
+        &context,
+    ))
+    .await
+    .expect("compacted snapshot");
+    let compacted_manifest_no = crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..policy
+    })
     .await
     .0;
     let compacted_materialized =
@@ -2398,10 +2463,9 @@ async fn compaction_resumes_from_the_manifest_after_interruption() {
             &namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.run_policy = policy;
+        fixture = fixture.with_run_policy(policy);
         fixture
     }
-    .engine()
     .compact_from_current()
     .await
     .expect("first unit");
@@ -2418,20 +2482,14 @@ async fn compaction_resumes_from_the_manifest_after_interruption() {
     // A fresh sequence of steps reads the live manifest and finishes the
     // job, including the delta the interleaved snapshot added.
     let mut compacted_groups = vec![first_group];
+    let fixture = crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
+    )
+    .with_run_policy(policy);
     loop {
-        let report = {
-            let mut fixture = crate::test_support::NamespaceFixture::new(
-                &store,
-                &namespace_id,
-                &crate::test_support::writer_at("test-writer", 0),
-            );
-            fixture.namespace.run_policy = policy;
-            fixture
-        }
-        .engine()
-        .compact_from_current()
-        .await
-        .expect("resumed unit");
+        let report = fixture.compact_from_current().await.expect("resumed unit");
         match report {
             super::CompactionUnitOutcome::Published { group, .. } => {
                 compacted_groups.push(group);
@@ -2578,11 +2636,16 @@ async fn over_budget_compaction_aborts_without_publishing() {
             &namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.run_policy = compact_everything;
-        fixture.namespace.timer = Arc::new(ManualClock::stepping(20 * 60 * 1000));
+        fixture = crate::test_support::NamespaceFixture::writer(
+            crate::NamespaceStore {
+                run_policy: compact_everything,
+                timer: Arc::new(ManualClock::stepping(20 * 60 * 1000)),
+                ..fixture.namespace().clone()
+            },
+            fixture.writer_id().clone(),
+        );
         fixture
     }
-    .engine()
     .compact_from_current()
     .await
     .expect_err("over-budget compaction must abort");
@@ -2604,10 +2667,9 @@ async fn over_budget_compaction_aborts_without_publishing() {
             &namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.run_policy = compact_everything;
+        fixture = fixture.with_run_policy(compact_everything);
         fixture
     }
-    .engine()
     .compact_from_current()
     .await
     .expect("in-budget retry compacts the unit");
@@ -2657,10 +2719,9 @@ async fn compact_with<S: ObjectStore + ?Sized>(
             namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         );
-        fixture.namespace.run_policy = policy;
+        fixture = fixture.with_run_policy(policy);
         fixture
     }
-    .engine()
     .compact_from_current()
     .await
     .expect("run a compaction unit")
@@ -2694,14 +2755,15 @@ async fn a_base_comparable_to_its_deltas_is_rebuilt_whole_with_them() {
     for index in 1..=4 {
         write_file_and_create_snapshot(&store, &namespace_id, &context, index).await;
     }
-    drain_compaction(
+    crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy::default()
+    })
     .await;
     for index in 5..=8 {
         write_file_and_create_snapshot(&store, &namespace_id, &context, index).await;
@@ -2795,17 +2857,22 @@ async fn a_compaction_above_the_base_keeps_the_rows_that_shadow_it() {
             .await
             .expect("grow the base");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("snapshot the seed");
-    drain_compaction(
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
+        &context,
+    ))
+    .await
+    .expect("snapshot the seed");
+    crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy::default()
+    })
     .await;
 
     // One delta run cancels a binding the base holds, more delta runs are written
@@ -2815,17 +2882,25 @@ async fn a_compaction_above_the_base_keeps_the_rows_that_shadow_it() {
         .delete_path("/docs/gone.txt", None)
         .await
         .expect("delete");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("snapshot the delete");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot the delete");
     for extra in 1..MetadataRunPolicy::default().min_compaction_runs.get() {
         crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
             .write_file_bytes(&format!("/docs/extra-{extra}.txt"), b"body\n", None)
             .await
             .expect("write extra");
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("snapshot the extra file");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("snapshot the extra file");
     }
     crate::test_support::NamespaceFixture::new(
         &store,
@@ -2835,7 +2910,6 @@ async fn a_compaction_above_the_base_keeps_the_rows_that_shadow_it() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("advance the floor");
@@ -2963,18 +3037,26 @@ async fn repeated_churn_under_small_budgets_leaves_one_base_run_per_group() {
                 .await
                 .expect("write file");
         }
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("snapshot the writes");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("snapshot the writes");
         for file in 0..3u64 {
             crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
                 .delete_path(&format!("/d{cycle}/f{file}.txt"), None)
                 .await
                 .expect("delete a file");
         }
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("snapshot the deletions");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("snapshot the deletions");
         crate::test_support::NamespaceFixture::new(
             &store,
             &namespace_id,
@@ -2983,7 +3065,6 @@ async fn repeated_churn_under_small_budgets_leaves_one_base_run_per_group() {
                 crate::test_support::grace_elapsed_after(context.now_ms),
             ),
         )
-        .engine()
         .advance_retention_floor(RetentionTarget::Head)
         .await
         .expect("advance the floor past the deletions");
@@ -3052,9 +3133,13 @@ async fn a_floor_past_a_snapshot_keeps_its_manifest_and_runs_readable_until_dele
         .write_file_bytes("/first", b"first", None)
         .await
         .expect("first write");
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot");
     let snapshot_files = read_snapshot_files(&store, &namespace_id, &snapshot.snapshot_id)
         .await
         .expect("snapshot files");
@@ -3082,7 +3167,6 @@ async fn a_floor_past_a_snapshot_keeps_its_manifest_and_runs_readable_until_dele
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("advance floor");

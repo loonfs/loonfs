@@ -261,10 +261,7 @@ async fn revision_pages_list_each_revision_once_when_the_tail_has_more_rows_than
         .write_files_bytes(&folded, b"one\n")
         .await
         .expect("write the files that the fold moves into the manifest");
-    crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_as_test_writer()
-        .await
-        .expect("fold");
+    fixture.folded_manifest().await.expect("fold");
     // The tail has two more revisions of each folded file, whose rows sort
     // among the manifest's rows, and the first revision of four more files.
     let unfolded = paths("unfolded");
@@ -763,10 +760,7 @@ async fn inode_pages_list_each_inode_once_when_the_tail_has_more_rows_than_a_pag
         .write_files_bytes(&folded, b"folded\n")
         .await
         .expect("write the files that the fold moves into the manifest");
-    crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_as_test_writer()
-        .await
-        .expect("fold");
+    fixture.folded_manifest().await.expect("fold");
     let unfolded = [paths("first"), paths("second")].concat();
     for commit in unfolded.chunks(4) {
         fixture
@@ -878,10 +872,7 @@ async fn directory_pages_list_each_child_once_when_the_tail_has_more_rows_than_a
         .write_files_bytes(&paths("m"), b"one\n")
         .await
         .expect("write the files that the fold moves into the manifest");
-    crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_as_test_writer()
-        .await
-        .expect("fold");
+    fixture.folded_manifest().await.expect("fold");
     for path in ["/dir/m-1", "/dir/m-3", "/dir/m-5"] {
         fixture
             .delete_path(path, None)

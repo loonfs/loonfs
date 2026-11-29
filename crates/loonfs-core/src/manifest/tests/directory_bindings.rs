@@ -111,9 +111,13 @@ async fn a_cold_snapshot_files_page_bounds_its_parent_binding_reads() {
         },
     )
     .await;
-    let snapshot = create_snapshot(&inner, &namespace_id, &context)
-        .await
-        .expect("take a snapshot of the compacted manifest");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &inner,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("take a snapshot of the compacted manifest");
     let binding_segments: BTreeSet<_> = crate::test_support::namespace_store(&inner, &namespace_id)
         .load_current_manifest()
         .await
@@ -211,9 +215,13 @@ async fn slot_versions_preserve_moves_name_reuse_and_snapshot_reads() {
         .write_file_bytes("/a", b"first", None)
         .await
         .expect("bind a");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("take a snapshot of the first binding");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("take a snapshot of the first binding");
     let original = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_anchor(crate::test_support::observed_now())
         .await
@@ -266,9 +274,13 @@ async fn slot_versions_preserve_moves_name_reuse_and_snapshot_reads() {
         .await
         .expect("moved tail");
     assert_names(&moved_tail, &[("/b", inode_id)]).await;
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("take a snapshot of the moved binding");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("take a snapshot of the moved binding");
     let moved = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_anchor(crate::test_support::observed_now())
         .await
@@ -281,18 +293,18 @@ async fn slot_versions_preserve_moves_name_reuse_and_snapshot_reads() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("floor at move");
-    let (manifest_no, _) = drain_compaction(
+    let (manifest_no, _) = crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy::default()
+    })
     .await;
     let rebuilt = load_manifest_state_for_inspection(&store, &namespace_id, manifest_no)
         .await
@@ -333,9 +345,13 @@ async fn slot_versions_preserve_moves_name_reuse_and_snapshot_reads() {
         .inode_id;
     assert_ne!(replacement, inode_id);
     assert_names(&current, &[("/a", replacement), ("/b", inode_id)]).await;
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold reuse");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold reuse");
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let current = namespace
         .load_current_metadata_view()
@@ -369,9 +385,13 @@ async fn a_lower_numbered_child_reusing_a_slot_survives_a_base_compaction() {
             .await
             .expect("create");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the creates");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the creates");
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let created = namespace
         .load_current_metadata_view()
@@ -402,9 +422,13 @@ async fn a_lower_numbered_child_reusing_a_slot_survives_a_base_compaction() {
         .move_path(moved_path, replaced_path, None)
         .await
         .expect("move the other child into the slot");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the move");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the move");
     crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
@@ -413,18 +437,18 @@ async fn a_lower_numbered_child_reusing_a_slot_survives_a_base_compaction() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("floor at the move");
-    let (manifest_no, _) = drain_compaction(
+    let (manifest_no, _) = crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy::default()
+    })
     .await;
 
     let rebuilt = load_manifest_state_for_inspection(&store, &namespace_id, manifest_no)
@@ -498,9 +522,13 @@ async fn a_child_moved_through_several_parents_keeps_its_current_edge_after_a_ba
         .write_file_bytes(&reports[0], b"body", None)
         .await
         .expect("create the child");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the creates");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the creates");
     let last_parent = parents[2].0;
     let child = crate::test_support::visible_inode_id(&store, &namespace_id, &reports[0]).await;
     let access = ReadAccess::live(Authorizer::Service);
@@ -511,9 +539,13 @@ async fn a_child_moved_through_several_parents_keeps_its_current_edge_after_a_ba
             .await
             .expect("move the child");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold the moves");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold the moves");
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let moved = namespace
         .load_current_metadata_view()
@@ -534,18 +566,18 @@ async fn a_child_moved_through_several_parents_keeps_its_current_edge_after_a_ba
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("floor at the last move");
-    let (manifest_no, _) = drain_compaction(
+    let (manifest_no, _) = crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy::default()
+    })
     .await;
 
     let rebuilt = load_manifest_state_for_inspection(&store, &namespace_id, manifest_no)
@@ -613,9 +645,13 @@ async fn a_listing_reads_only_the_slot_binding_family() {
         .move_path("/a", "/b", None)
         .await
         .expect("unbind and bind");
-    create_snapshot(&inner, &namespace_id, &context)
-        .await
-        .expect("fold");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &inner,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("fold");
     let manifest = crate::test_support::namespace_store(&inner, &namespace_id)
         .load_current_manifest()
         .await

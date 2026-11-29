@@ -284,7 +284,9 @@ async fn a_tombstone_put_whose_outcome_the_deletion_learns_leaves_the_session_go
             LearnedTombstonePut::Created => store,
         };
         let mut engine = NamespaceCommitEngine::new(
-            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context).namespace,
+            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+                .namespace()
+                .clone(),
             context.writer_id.clone(),
         );
         let administrator = crate::test_support::administrator_of(&store, &namespace_id);
@@ -577,9 +579,9 @@ async fn work_started_before_the_sessions_own_deletion_gets_no_turn_on_the_tombs
     let context = context();
     let mut fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
     fixture.create().await.expect("bootstrap");
-    fixture.namespace.run_policy = crate::test_support::one_delta_run_policy();
+    fixture = fixture.with_run_policy(crate::test_support::one_delta_run_policy());
     let mut engine =
-        NamespaceCommitEngine::new(fixture.namespace.clone(), context.writer_id.clone());
+        NamespaceCommitEngine::new(fixture.namespace().clone(), context.writer_id.clone());
     let clock = OperationClock::start(context.now_ms, crate::test_support::std_timer());
     for name in ["alpha", "beta"] {
         engine
@@ -595,7 +597,7 @@ async fn work_started_before_the_sessions_own_deletion_gets_no_turn_on_the_tombs
     // written before the deletion, as work that waits for its turn is.
     let position = engine.load_position_alone().await.expect("position");
     let extension = fixture
-        .namespace
+        .namespace()
         .load_position_extension_basis(&position)
         .await
         .expect("extension basis");

@@ -163,25 +163,34 @@ async fn seed_compacted_base_with_a_delta_run(store: &LocalFsStore, namespace_id
         .write_file_bytes("/docs/first.txt", b"first\n", None)
         .await
         .expect("write the seed file");
-    create_snapshot(store, namespace_id, &context)
-        .await
-        .expect("snapshot the seed");
-    drain_compaction(
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
         store,
         namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
+        &context,
+    ))
+    .await
+    .expect("snapshot the seed");
+    crate::test_support::NamespaceFixture::new(
+        store,
+        namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy::default()
+    })
     .await;
     crate::test_support::NamespaceFixture::new(store, namespace_id, &context)
         .write_file_bytes("/docs/second.txt", b"second\n", None)
         .await
         .expect("write a file above the base");
-    create_snapshot(store, namespace_id, &context)
-        .await
-        .expect("snapshot a delta run above the base");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        store,
+        namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot a delta run above the base");
 }
 
 /// Loads a copy of the current manifest payload.
@@ -222,9 +231,13 @@ async fn a_base_rebuild_drops_what_the_floor_covers_and_keeps_what_it_does_not()
         .delete_path("/docs/tmp.txt", None)
         .await
         .expect("delete tmp");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let advanced = crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
@@ -233,7 +246,6 @@ async fn a_base_rebuild_drops_what_the_floor_covers_and_keeps_what_it_does_not()
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("advance floor");
@@ -249,20 +261,25 @@ async fn a_base_rebuild_drops_what_the_floor_covers_and_keeps_what_it_does_not()
             .write_file_bytes(&format!("/docs/file-{round}.txt"), b"body\n", None)
             .await
             .expect("write");
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("create snapshot");
+        create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context,
+        ))
+        .await
+        .expect("create snapshot");
     }
     // Snapshots only append; dropping happens when compaction rewrites
     // the runs against the advanced floor.
-    let compacted_manifest_no = drain_compaction(
+    let compacted_manifest_no = crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy::default()
+    })
     .await
     .0;
     let materialized =
@@ -511,9 +528,13 @@ async fn manifest_load_rejects_a_child_index_with_more_rows_than_the_slot_index(
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
 
     // The file's revision wrote a summary row to the slot index alone.
     let manifest = load_manifest_state_for_inspection(&store, &namespace_id, snapshot.manifest_no)
@@ -577,9 +598,13 @@ async fn manifest_load_rejects_unequal_commit_and_receipt_counts() {
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let manifest = load_manifest_state_for_inspection(&store, &namespace_id, snapshot.manifest_no)
         .await
         .expect("load manifest")
@@ -684,9 +709,13 @@ async fn manifest_load_names_the_segment_codec_for_a_pre_commit_id_row() {
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    let snapshot = create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot");
     let materialized =
         load_manifest_state_for_inspection(&store, &namespace_id, snapshot.manifest_no)
             .await
@@ -955,9 +984,13 @@ async fn manifest_validation_rejects_unsupported_segment_encoding() {
         .write_file_bytes("/hello.txt", b"hello", None)
         .await
         .expect("write file");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("snapshot");
     let manifest = crate::test_support::namespace_store(&store, &namespace_id)
         .load_current_manifest()
         .await
@@ -1005,9 +1038,13 @@ async fn manifest_load_rejects_descriptors_off_the_frozen_segment_layout() {
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let manifest_number = current_manifest_number(&store, &namespace_id).await;
     let segments =
         load_manifest_segments_for_inspection(&store, None, &namespace_id, &manifest_number)
@@ -1087,9 +1124,13 @@ async fn an_extent_filter_belongs_to_layout_segments_alone() {
         .write_file_bytes("/docs/hello.txt", b"hello\n", None)
         .await
         .expect("write hello");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace_id,
+        &context,
+    ))
+    .await
+    .expect("create snapshot");
     let manifest_number = current_manifest_number(&store, &namespace_id).await;
     let payload =
         load_manifest_segments_for_inspection(&store, None, &namespace_id, &manifest_number)

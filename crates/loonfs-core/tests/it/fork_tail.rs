@@ -4,13 +4,11 @@
 //! replaced revisions until the fork is retired.
 
 use crate::common::*;
-use loonfs_core::test_support::{
-    compact_every_group, folded_manifest, namespace_store, pool_store, NamespaceFixture,
-};
+use loonfs_core::test_support::{namespace_store, pool_store, NamespaceFixture};
 use loonfs_core::{CoreError, RetentionTarget};
 use loonfs_objectstore::keys::{
     content_blob, metadata_manifest_object, metadata_manifest_prefix, snapshot_prefix,
-    snapshot_record, wal_prefix,
+    snapshot_record,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStore;
@@ -32,9 +30,7 @@ async fn source_with_a_replaced_revision<S: ObjectStore>(store: &S, source: &Nam
         .write_file_bytes("/kept.txt", b"kept", None)
         .await
         .expect("a folded file");
-    folded_manifest(&fixture.namespace)
-        .await
-        .expect("fold the source");
+    fixture.folded_manifest().await.expect("fold the source");
     fixture
         .write_file_bytes_with_content_id("/file.txt", b"first", numbered_content_id(1))
         .await
@@ -148,17 +144,17 @@ async fn a_fork_that_stopped_after_manifest_1_folds_the_sources_tail_again() {
             manifests(&store, &target).await,
             (1, NamespaceStatus::Initializing {})
         );
-        folded_manifest(&namespace_store(&store, &source))
+        namespace_fixture(&store, &source, &default_writer())
+            .folded_manifest()
             .await
             .expect("the source folds its tail");
         if wal_object_gone {
-            // The newest WAL object has the tail's last commit.
-            let newest = store
-                .list_prefix(&wal_prefix(&source))
+            // The newest commit object has the tail's last commit. The fold's
+            // session claimed the source, so a fence follows it.
+            let newest = loonfs_core::test_support::commit_wal_keys(&store, &source)
                 .await
-                .expect("list the source's WAL")
                 .pop()
-                .expect("a WAL object");
+                .expect("a commit object");
             store
                 .delete(&newest)
                 .await
@@ -210,15 +206,23 @@ async fn a_fork_point_snapshot_keeps_a_replaced_revisions_content_until_the_fork
     // Neither namespace's current view keeps the first revision: each one's
     // floor passes the replacement, and a compaction of its two runs removes
     // the revision.
-    folded_manifest(&namespace_store(&store, &source))
+    let source_fixture = namespace_fixture(&store, &source, &default_writer());
+    source_fixture
+        .folded_manifest()
         .await
         .expect("the source folds its tail");
-    namespace_engine(&store, &source, &default_writer())
+    source_fixture
         .advance_retention_floor(RetentionTarget::Head)
         .await
         .expect("advance the source's floor");
     for namespace_id in [&source, &fork] {
-        compact_every_group(&store, namespace_id).await;
+        loonfs_core::test_support::NamespaceFixture::new(
+            &store,
+            namespace_id,
+            &loonfs_core::test_support::writer_at("test-writer", 0),
+        )
+        .compact_every_group()
+        .await;
     }
     let mut aged = default_writer();
     aged.now_ms = u64::MAX / 4;

@@ -126,7 +126,8 @@ async fn a_creation_whose_puts_were_lost_leaves_a_deleted_snapshot_that_refuses_
             .await
             .expect("bootstrap");
         let namespace = crate::test_support::namespace_store(&store, &namespace_id);
-        let basis = crate::test_support::folded_manifest(&namespace)
+        let basis = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+            .folded_manifest()
             .await
             .expect("fold the WAL tail");
         let owner = SnapshotOwner::User {
@@ -284,9 +285,13 @@ async fn snapshot_removed_after_listing_does_not_make_a_collected_basis_corrupti
     bootstrap_namespace(&base, &namespace_id, &setup)
         .await
         .expect("bootstrap");
-    let snapshot = create_snapshot(&base, &namespace_id, &setup)
-        .await
-        .expect("snapshot");
+    let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+        &base,
+        &namespace_id,
+        &setup,
+    ))
+    .await
+    .expect("snapshot");
     crate::test_support::NamespaceFixture::new(&base, &namespace_id, &setup)
         .write_file_bytes("/new", b"data", None)
         .await
@@ -458,12 +463,10 @@ async fn a_creation_whose_budget_ends_after_a_lost_put_sends_no_second_put() {
     bootstrap_namespace(&setup, &namespace_id, &context)
         .await
         .expect("bootstrap");
-    let basis = crate::test_support::folded_manifest(&crate::test_support::namespace_store(
-        &setup,
-        &namespace_id,
-    ))
-    .await
-    .expect("fold the WAL tail");
+    let basis = crate::test_support::NamespaceFixture::new(&setup, &namespace_id, &context)
+        .folded_manifest()
+        .await
+        .expect("fold the WAL tail");
     let store = lost_put_store(directory.path(), &namespace_id);
     let timer = Arc::new(loonfs_test_support::clock::ManualClock::new(0));
     let clock = crate::time::OperationClock::start(context.now_ms, timer.clone());

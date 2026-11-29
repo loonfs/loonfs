@@ -34,7 +34,7 @@ pub(super) use crate::segment::runs::{
 };
 pub(super) use crate::segment::{data_block_load, index_block_load, row, scan};
 pub(super) use crate::storage::content::prepare_stored_content;
-pub(super) use crate::test_support::{drain_compaction, WriterAt};
+pub(super) use crate::test_support::WriterAt;
 pub(super) use crate::time::{OperationClock, StdMonotonicTimer};
 pub(super) use async_trait::async_trait;
 pub(super) use bytes::Bytes;
@@ -101,14 +101,12 @@ pub(super) async fn load_manifest_projection_metadata_state<S: ObjectStore + ?Si
 /// Every lifecycle test in this file takes snapshots as one user owner; owner-specific
 /// behavior (fork owners, distinct-owner records) is exercised explicitly
 /// where it matters.
-pub(crate) async fn create_snapshot<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
-    context: &WriterAt,
+pub(crate) async fn create_snapshot<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
 ) -> crate::error::Result<loonfs_types::SnapshotRecord> {
-    let namespace = crate::test_support::namespace_store(store, namespace_id);
-    let manifest = crate::test_support::folded_manifest(&namespace).await?;
-    namespace
+    let manifest = fixture.folded_manifest().await?;
+    fixture
+        .namespace()
         .create_snapshot_record(
             loonfs_types::format::control::SnapshotOwner::User {
                 name: Some("test-snapshot".to_owned()),
@@ -116,7 +114,7 @@ pub(crate) async fn create_snapshot<S: ObjectStore + ?Sized>(
                 deleted_at_ms: None,
             },
             manifest,
-            &context.clock(),
+            &fixture.namespace().start_clock(),
         )
         .await
         .map(|(record, _)| crate::snapshot::snapshot_record_summary(record))
@@ -124,29 +122,26 @@ pub(crate) async fn create_snapshot<S: ObjectStore + ?Sized>(
 
 pub(crate) use crate::test_support::writer_at;
 
-pub(crate) async fn write_test_file<S: ObjectStore>(
-    store: &S,
-    namespace_id: &NamespaceId,
+/// Puts a new file at `path` under `commit_id` through `fixture`'s writer
+/// session, with the content `body\n` stored as a content object first.
+pub(crate) async fn write_test_file<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
     path: &str,
     commit_id: &str,
-    context: &WriterAt,
 ) {
-    let stored = crate::test_support::namespace_store(store, namespace_id)
+    let namespace = fixture.namespace();
+    let stored = namespace
         .store_bytes_as_content(b"body\n")
         .await
         .expect("store content");
     let content_ref = stored.content_ref().clone();
-    let live_context = crate::test_support::namespace_store(store, namespace_id)
+    let live_context = namespace
         .load_manifest_context()
         .await
         .expect("load the namespace's read context");
     let prepared = prepare_stored_content(&live_context, stored);
-    NamespaceCommitEngine::new(
-        crate::test_support::namespace_store(store, namespace_id),
-        context.writer_id.clone(),
-    )
-    .publish_batch_alone(
-        vec![CommitCandidate::prepared(
+    fixture
+        .publish_candidates(vec![CommitCandidate::prepared(
             CommitIntent::single(
                 CommitId::parse(commit_id).expect("commit id"),
                 loonfs_test_support::test_actor(),
@@ -160,14 +155,11 @@ pub(crate) async fn write_test_file<S: ObjectStore>(
                 },
             ),
             vec![prepared],
-        )],
-        &context.clock(),
-    )
-    .await
-    .results
-    .pop()
-    .expect("one result")
-    .expect("write file");
+        )])
+        .await
+        .pop()
+        .expect("one result")
+        .expect("write file");
 }
 
 #[derive(Debug)]
@@ -214,22 +206,19 @@ pub(super) async fn advance_floor_through<S: ObjectStore + ?Sized>(
     deletion_seq: CommitSeq,
     context: &WriterAt,
 ) {
-    crate::test_support::namespace_store(store, namespace_id)
-        .fold_as_test_writer()
+    // One writer session folds and advances, on a wall clock that moves one
+    // grace window on between the two.
+    let clock = Arc::new(loonfs_test_support::clock::ManualClock::new(context.now_ms));
+    let fixture = crate::test_support::NamespaceFixture::writer(
+        crate::test_support::namespace_store_with_wall_clock(store, namespace_id, clock.clone()),
+        crate::test_support::writer_at("test-writer", 0).writer_id,
+    );
+    fixture.folded_manifest().await.expect("fold the deletion");
+    clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
+    let advanced = fixture
+        .advance_retention_floor(RetentionTarget::Seq(deletion_seq))
         .await
-        .expect("fold the deletion");
-    let advanced = crate::test_support::NamespaceFixture::new(
-        store,
-        namespace_id,
-        &crate::test_support::writer_at(
-            "test-writer",
-            crate::test_support::grace_elapsed_after(context.now_ms),
-        ),
-    )
-    .engine()
-    .advance_retention_floor(RetentionTarget::Seq(deletion_seq))
-    .await
-    .expect("advance the floor to the deletion");
+        .expect("advance the floor to the deletion");
     assert_eq!(advanced.retention_floor_seq, deletion_seq);
 }
 
@@ -244,19 +233,15 @@ pub(super) async fn snapshot_then_compact<S: ObjectStore + ?Sized>(
     context: &WriterAt,
     policy: MetadataRunPolicy,
 ) -> ManifestNo {
-    create_snapshot(store, namespace_id, context)
-        .await
-        .expect("create snapshot");
-    drain_compaction(
-        store,
-        namespace_id,
-        MetadataRunPolicy {
+    let fixture = crate::test_support::NamespaceFixture::new(store, namespace_id, context);
+    create_snapshot(&fixture).await.expect("create snapshot");
+    fixture
+        .drain_compaction(MetadataRunPolicy {
             max_delta_runs: NonZeroUsize::MIN,
             ..policy
-        },
-    )
-    .await
-    .0
+        })
+        .await
+        .0
 }
 
 pub(super) fn compact_rows_with_retention(
@@ -357,8 +342,11 @@ pub(super) async fn run_planned_compaction_under<S: ObjectStore + ?Sized>(
     };
     drop(segments);
     publish_compaction_over_current(
-        store,
-        namespace_id,
+        &crate::test_support::NamespaceFixture::new(
+            store,
+            namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
         CompactionWrites {
             namespace_id: namespace_id.clone(),
             spec: spec.clone(),
@@ -372,23 +360,24 @@ pub(super) async fn run_planned_compaction_under<S: ObjectStore + ?Sized>(
     .expect("publish the planned unit")
 }
 
-/// Publishes `writes`, a compaction unit's output, over the current
-/// manifest, as one item of a new publication lane whose session has the
-/// manifest's writer epoch.
-pub(super) async fn publish_compaction_over_current<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+/// Publishes `writes`, a compaction unit's output, as one publication of
+/// the lane of `fixture`'s writer session, which claims the namespace first
+/// when it has no epoch.
+pub(super) async fn publish_compaction_over_current<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
     writes: CompactionWrites,
     cancellation: &MaintenanceCancellation,
 ) -> crate::error::Result<CompactionUnitOutcome> {
-    let namespace = crate::test_support::namespace_store(store, namespace_id);
-    let basis = namespace
-        .load_current_basis(crate::test_support::observed_now())
-        .await?;
-    let lane = crate::test_support::lane_at_manifest(basis);
+    let mut session = fixture.session().await;
+    if session.kept_start()?.is_none() {
+        session.load_position_alone().await?;
+    }
+    let lane = session.publication_lane();
     let guard = lane.lock().await;
-    namespace
-        .publish_compaction_in_turn(guard.acquired_turn(), writes, cancellation)
+    let turn = guard.turn().expect("the session has its writer epoch");
+    fixture
+        .namespace()
+        .publish_compaction_in_turn(turn, writes, cancellation)
         .await
 }
 
@@ -714,11 +703,12 @@ pub(super) async fn write_file_and_create_snapshot(
 ) -> CommitSeq {
     let path = format!("/docs/file-{index}.txt");
     let bytes = format!("file {index}\n");
-    crate::test_support::NamespaceFixture::new(store, namespace_id, context)
+    let fixture = crate::test_support::NamespaceFixture::new(store, namespace_id, context);
+    fixture
         .write_file_bytes(&path, bytes.as_bytes(), None)
         .await
         .expect("write file");
-    create_snapshot(store, namespace_id, context)
+    create_snapshot(&fixture)
         .await
         .expect("create snapshot")
         .captured_seq

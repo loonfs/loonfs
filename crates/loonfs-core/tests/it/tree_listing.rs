@@ -3,8 +3,8 @@
 //! costs.
 
 use crate::common::{
-    create_snapshot, default_writer, namespace_engine, read_context, submit_commit,
-    submit_operation,
+    create_snapshot, default_writer, namespace_engine, namespace_fixture, read_context,
+    submit_commit, submit_operation,
 };
 use loonfs_core::publish::{CommitIntent, FilesystemOperation};
 use loonfs_core::test_support::{namespace_store, NamespaceFixture};
@@ -350,7 +350,7 @@ async fn a_recursive_page_costs_the_store_requests_of_one_directory_page() {
     }
     let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
     seed(&store, &namespace_id, &paths).await;
-    create_snapshot(&store, &namespace_id, &default_writer())
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &default_writer()))
         .await
         .expect("fold the tree into segments");
 

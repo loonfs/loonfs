@@ -54,7 +54,8 @@ async fn snapshot_named<S: ObjectStore + ?Sized>(
                 expires_at_ms,
                 deleted_at_ms: None,
             },
-            crate::test_support::folded_manifest(&namespace)
+            crate::test_support::NamespaceFixture::new(store, namespace_id, context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &context.clock(),
@@ -536,7 +537,8 @@ async fn the_snapshot_listing_returns_user_snapshots_and_leaves_out_fork_snapsho
         namespace
             .create_snapshot_record(
                 fork_owner.clone(),
-                crate::test_support::folded_manifest(&namespace)
+                crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+                    .folded_manifest()
                     .await
                     .expect("fold the WAL tail"),
                 &context.clock(),
@@ -612,7 +614,8 @@ async fn a_refused_owner_writes_no_record_to_find() {
         let error = namespace
             .create_snapshot_record(
                 owner.clone(),
-                crate::test_support::folded_manifest(&namespace)
+                crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+                    .folded_manifest()
                     .await
                     .expect("fold the WAL tail"),
                 &context.clock(),
@@ -652,7 +655,8 @@ async fn a_snapshot_read_by_id_matches_its_listed_row_and_a_read_through_it_chec
             SnapshotOwner::Fork {
                 target_namespace_id: NamespaceId::parse("clone").expect("namespace id"),
             },
-            crate::test_support::folded_manifest(&namespace)
+            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &context.clock(),
@@ -777,7 +781,8 @@ async fn a_repeated_delete_writes_nothing_and_a_fork_snapshot_is_not_a_user_snap
             SnapshotOwner::Fork {
                 target_namespace_id: NamespaceId::parse("clone").expect("namespace id"),
             },
-            crate::test_support::folded_manifest(&namespace)
+            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &context.clock(),
@@ -856,11 +861,11 @@ async fn a_deleted_snapshot_is_refused_by_a_host_whose_clock_is_behind() {
     .expect("delete snapshot");
 
     let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &behind);
-    let head = fixture.namespace.load_read_state().await.expect("head");
+    let head = fixture.namespace().load_read_state().await.expect("head");
     let engine = fixture.engine();
     assert_eq!(
         fixture
-            .namespace
+            .namespace()
             .load_snapshot_read_basis(&head, &snapshot)
             .await
             .expect_err("read through a deleted snapshot")

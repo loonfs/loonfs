@@ -70,9 +70,7 @@ async fn only_a_pool_collection_heads_a_successor() {
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -121,13 +119,12 @@ async fn a_collection_keeps_an_unfolded_tail_without_reading_it() {
     let namespace_id = NamespaceId::parse("unfolded-tail").expect("namespace");
     folded_namespace_with_two_files(&store, &namespace_id).await;
     let setup = context(1_000);
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
     for name in ["three", "four", "five"] {
         write_test_file(
-            &store,
-            &namespace_id,
+            &fixture,
             &format!("/docs/{name}.txt"),
             &format!("gc-{name}"),
-            &setup,
         )
         .await;
     }
@@ -181,13 +178,12 @@ async fn a_fold_during_a_collection_keeps_what_the_new_manifest_needs() {
     let namespace_id = NamespaceId::parse("fold-during-gc").expect("namespace");
     folded_namespace_with_two_files(&seed, &namespace_id).await;
     let setup = context(1_000);
+    let fixture = crate::test_support::NamespaceFixture::new(&seed, &namespace_id, &setup);
     for name in ["three", "four", "five"] {
         write_test_file(
-            &seed,
-            &namespace_id,
+            &fixture,
             &format!("/docs/{name}.txt"),
             &format!("gc-{name}"),
-            &setup,
         )
         .await;
     }
@@ -224,10 +220,7 @@ async fn a_fold_during_a_collection_keeps_what_the_new_manifest_needs() {
     let collection_clock = clock.clock();
     let (report, segments) = tokio::join!(namespace.gc(&collection_clock), async {
         gated.wait_until_blocked().await;
-        crate::test_support::namespace_store(&seed, &namespace_id)
-            .fold_as_test_writer()
-            .await
-            .expect("fold the tail");
+        fixture.folded_manifest().await.expect("fold the tail");
         let segments =
             crate::manifest::tests::segment_keys_of_the_current_manifest(&seed, &namespace_id)
                 .await;
@@ -324,30 +317,17 @@ async fn snapshot_views_add_segment_reads_only_for_uncovered_layout_segments() {
             KeyPredicate::any(),
         ));
         let setup = context(1_000);
-        let pool_id = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
-            .create()
-            .await
-            .expect("namespace")
-            .pool_id;
+        let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+        let pool_id = fixture.create().await.expect("namespace").pool_id;
         for name in ["one", "two"] {
-            write_test_file(
-                &store,
-                &namespace_id,
-                &format!("/docs/{name}"),
-                name,
-                &setup,
-            )
-            .await;
-            crate::test_support::namespace_store(&store, &namespace_id)
-                .fold_as_test_writer()
-                .await
-                .expect("fold");
+            write_test_file(&fixture, &format!("/docs/{name}"), name).await;
+            fixture.folded_manifest().await.expect("fold");
         }
         let previous = crate::test_support::namespace_store(&store, &namespace_id)
             .load_current_manifest()
             .await
             .expect("previous");
-        let snapshot = create_snapshot(&store, &namespace_id, &setup)
+        let snapshot = create_snapshot(&fixture)
             .await
             .expect("take a snapshot of the previous manifest");
         if own_runs {
@@ -358,11 +338,7 @@ async fn snapshot_views_add_segment_reads_only_for_uncovered_layout_segments() {
             )
             .with_run_policy(crate::test_support::one_delta_run_policy());
             for _ in 0..16 {
-                let outcome = fixture
-                    .engine()
-                    .compact_from_current()
-                    .await
-                    .expect("compact");
+                let outcome = fixture.compact_from_current().await.expect("compact");
                 if matches!(
                     outcome,
                     CompactionUnitOutcome::Published {
@@ -434,24 +410,14 @@ async fn a_collection_reads_each_extent_filter_once_however_many_snapshot_views_
     ));
     let setup_store = store.inner().inner();
     let setup = context(1_000);
-    let pool_id = crate::test_support::NamespaceFixture::new(setup_store, &namespace_id, &setup)
-        .create()
-        .await
-        .expect("namespace")
-        .pool_id;
+    let fixture = crate::test_support::NamespaceFixture::new(setup_store, &namespace_id, &setup);
+    let pool_id = fixture.create().await.expect("namespace").pool_id;
     let mut segments = BTreeSet::new();
     let mut base = BTreeSet::new();
     for index in 0..=DELTA_RUNS {
         let path = format!("/docs/{index}");
-        write_test_file(
-            setup_store,
-            &namespace_id,
-            &path,
-            &format!("file-{index}"),
-            &setup,
-        )
-        .await;
-        create_snapshot(setup_store, &namespace_id, &setup)
+        write_test_file(&fixture, &path, &format!("file-{index}")).await;
+        create_snapshot(&fixture)
             .await
             .expect("fold and take a snapshot");
         let folded = crate::test_support::namespace_store(setup_store, &namespace_id)
@@ -473,11 +439,7 @@ async fn a_collection_reads_each_extent_filter_once_however_many_snapshot_views_
     )
     .with_run_policy(crate::test_support::one_delta_run_policy());
     while !matches!(
-        fixture
-            .engine()
-            .compact_from_current()
-            .await
-            .expect("compact"),
+        fixture.compact_from_current().await.expect("compact"),
         CompactionUnitOutcome::Published {
             group: loonfs_types::MetadataFamilyGroup::ContentLayouts,
             ..

@@ -224,10 +224,6 @@ async fn a_failed_segment_put_prevents_fold_publication() {
     let namespace_id = NamespaceId::parse("failed-segment-wave").expect("namespace id");
     let local = LocalFsStore::new(directory.path()).expect("store");
     seed_tail(&local, &namespace_id).await;
-    let before = crate::test_support::namespace_store(&local, &namespace_id)
-        .load_current_manifest()
-        .await
-        .expect("current manifest");
     let segment_prefix = metadata_segment_prefix(&namespace_id);
     let puts = AtomicUsize::new(0);
     let failing = FailStore::matching(
@@ -244,18 +240,29 @@ async fn a_failed_segment_put_prevents_fold_publication() {
         ConcurrencyWatchStore::new(failing, KeyPredicate::metadata_segment()),
         KeyPredicate::any(),
     );
-    let result = crate::NamespaceStore {
-        run_policy: MetadataRunPolicy {
-            max_rows_per_segment: NonZeroUsize::new(2).expect("row limit"),
-            ..MetadataRunPolicy::default()
+    // The session claims the namespace before the test counts, so the fold
+    // is its next publication. The claim puts no segment, so the armed
+    // fault is left for the fold.
+    let mut session = crate::publish::NamespaceCommitEngine::new(
+        crate::NamespaceStore {
+            run_policy: MetadataRunPolicy {
+                max_rows_per_segment: NonZeroUsize::new(2).expect("row limit"),
+                ..MetadataRunPolicy::default()
+            },
+            ..crate::test_support::namespace_store(&store, &namespace_id)
         },
-        ..crate::test_support::namespace_store(&store, &namespace_id)
-    }
-    .fixture_writer_session()
-    .await
-    .expect("the writer's session")
-    .fold()
-    .await;
+        WriterId::parse("segment-writes").expect("writer id"),
+    );
+    session
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    let before = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("current manifest");
+    store.reset();
+    let result = session.fold().await;
     assert!(matches!(
         result,
         Err(CoreError::Store {

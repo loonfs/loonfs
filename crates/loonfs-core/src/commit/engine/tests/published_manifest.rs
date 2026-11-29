@@ -103,23 +103,21 @@ async fn two_publications_during_a_put_move_the_position_onto_the_second() {
     );
     publish_one(&mut engine, &writer, "alpha").await;
     let planned = engine.writer_position().expect("the position after alpha");
-    let status = engine.session_status();
+    let lane = engine.publication_lane();
 
     store.block_next();
     let clock = writer.clock();
     let beta = engine.publish_batch_alone(vec![create_dir("beta", "beta")], &clock);
+    // The fold and the window change are publications of the session's lane,
+    // which the session's runtime publishes while the commit has the engine.
     let publications = async {
         store.wait_until_blocked().await;
-        let folded = crate::test_support::namespace_store(&store, &namespace_id)
-            .fold_wal_tail_in_new_lane(&planned, &writer.clock())
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+        let folded = namespace
+            .fold_wal_tail_in_lane(&planned, &lane, &writer.clock())
             .await
             .expect("fold");
-        status.record(&folded.current);
-        let changed = crate::test_support::change_retention_window(
-            &crate::test_support::NamespaceFixture::new(&store, &namespace_id, &writer).engine(),
-        )
-        .await;
-        status.record(&changed);
+        let changed = namespace.change_retention_window_in_lane(&lane).await;
         store.release();
         (folded.current, changed)
     };
@@ -221,31 +219,29 @@ impl ObjectStore for HeldManifestHead {
 
 /// Publishes `beta` through `engine` while `store` keeps back the answer to
 /// the HEAD request that [`HeldManifestHead::hold_next`] selected, and
-/// meanwhile folds the tail from `local` and records the fold's manifest as
-/// the session's runtime does. Returns the fold's manifest.
+/// meanwhile folds the tail from `released`, the position that the engine
+/// released, through `local` as a publication of the session's lane, as the
+/// session's runtime does. Returns the fold's manifest.
 async fn publish_while_a_fold_publishes(
     engine: &mut NamespaceCommitEngine<&HeldManifestHead>,
     store: &HeldManifestHead,
     local: &LocalFsStore,
     writer: &WriterAt,
+    released: &crate::publish::WriterPosition,
 ) -> Held<LoadedManifest> {
     let namespace_id = engine.namespace.namespace_id.clone();
-    let status = engine.session_status();
+    let lane = engine.publication_lane();
     let clock = writer.clock();
     let beta = engine.publish_batch_alone(vec![create_dir("beta", "beta")], &clock);
     let fold = async {
         store.held.notified().await;
-        // The runtime's fold, as a session of the writer's epoch that
+        // The runtime's fold, a publication of the session's lane that
         // doesn't wait for `engine`.
         let folded = crate::test_support::namespace_store(local, &namespace_id)
-            .fixture_writer_session()
-            .await
-            .expect("the writer's session")
-            .fold()
+            .fold_wal_tail_in_lane(released, &lane, &writer.clock())
             .await
             .expect("fold");
         assert_eq!(folded.response.outcome, crate::FoldWalOutcome::Published);
-        status.record(&folded.current);
         store.release.notify_one();
         folded.current
     };
@@ -280,18 +276,15 @@ async fn a_fold_published_while_a_unit_loads_moves_the_loaded_position() {
         writer.writer_id.clone(),
     );
     publish_one(&mut engine, &writer, "alpha").await;
-    let loaded = engine
-        .writer_position()
-        .expect("the position after alpha")
-        .read_basis()
-        .basis()
-        .manifest_no();
+    let released = engine.writer_position().expect("the position after alpha");
+    let loaded = released.read_basis().basis().manifest_no();
     engine.invalidate_projection();
     store.hold_next(
         &namespace_id,
         loaded.successor().expect("a next manifest number"),
     );
-    let folded = publish_while_a_fold_publishes(&mut engine, &store, &local, &writer).await;
+    let folded =
+        publish_while_a_fold_publishes(&mut engine, &store, &local, &writer, &released).await;
 
     // The position that the next unit plans from.
     let position = engine
@@ -344,8 +337,9 @@ async fn session_with_a_kept_position<'a>(
 
 /// Checks that a snapshot planned outside the lane writes its record on the
 /// newer of the manifest it planned from and the session's newest published
-/// manifest, whatever the engine keeps: a position that can't follow that
-/// manifest, no position, or a position above it.
+/// manifest, whatever the engine keeps: a position that follows that
+/// manifest, or no position, and on the planned manifest when another
+/// session published above the newest published one.
 #[tokio::test]
 async fn a_snapshot_planned_outside_the_lane_writes_on_the_newest_published_manifest() {
     let directory = tempdir().expect("tempdir");
@@ -360,27 +354,29 @@ async fn a_snapshot_planned_outside_the_lane_writes_on_the_newest_published_mani
         .await
         .expect("load the position's manifest")
         .expect("the position's manifest exists");
-    // A fold that folds past the kept position's tip, recorded in the lane
-    // as a publication of the lane records its manifest.
-    let mut other = namespace
-        .fixture_writer_session()
-        .await
-        .expect("a session of the writer's epoch");
-    publish_one(&mut other, &writer, "beta").await;
-    let folded = other.fold().await.expect("fold").current;
+    // A fold of the session's lane from the position that the engine kept,
+    // as the session's runtime folds from the position that the engine
+    // released.
     let lane = engine.publication_lane();
-    lane.session_status().record(&folded);
+    let folded = namespace
+        .fold_wal_tail_in_lane(&position, &lane, &writer.clock())
+        .await
+        .expect("fold")
+        .current;
     assert!(folded.manifest_no() > planned.manifest_no());
 
     let basis_over = |lane: &LaneGuard<'_>| lane.basis_over(planned.clone()).manifest_no();
-    assert!(
-        engine.writer_position().is_none(),
-        "the kept position can't follow a fold past its tip"
+    assert_eq!(
+        engine
+            .writer_position()
+            .map(|position| position.basis.manifest_no()),
+        Some(folded.manifest_no()),
+        "the kept position follows the fold"
     );
     assert_eq!(
         basis_over(&lane.lock().await),
         folded.manifest_no(),
-        "a dropped position"
+        "a position that follows the newest published manifest"
     );
     engine.invalidate_projection();
     assert_eq!(
@@ -388,26 +384,28 @@ async fn a_snapshot_planned_outside_the_lane_writes_on_the_newest_published_mani
         folded.manifest_no(),
         "no position"
     );
-    let above = crate::test_support::change_retention_window(
-        &crate::test_support::NamespaceFixture::new(&store, &namespace_id, &writer).engine(),
-    )
-    .await;
-    engine
-        .load_position_alone()
+
+    // A second session claims the namespace and publishes, so a snapshot
+    // planned from the store plans above what this session recorded, and
+    // writes on the manifest it planned from.
+    let other = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &writer);
+    let other_manifest = other.change_retention_window().await;
+    let planned_from_the_store = namespace
+        .load_current_basis(crate::test_support::observed_now())
         .await
-        .expect("load the position");
-    follow_as_the_release_does(&mut engine);
+        .expect("the other session's manifest");
     assert_eq!(
-        engine
-            .writer_position()
-            .map(|position| position.basis.manifest_no()),
-        Some(above.manifest_no()),
-        "the kept position is above the newest published manifest"
+        planned_from_the_store.manifest_no(),
+        other_manifest.manifest_no()
     );
+    assert!(other_manifest.manifest_no() > folded.manifest_no());
     assert_eq!(
-        basis_over(&lane.lock().await),
-        folded.manifest_no(),
-        "a position above the newest published manifest"
+        lane.lock()
+            .await
+            .basis_over(planned_from_the_store)
+            .manifest_no(),
+        other_manifest.manifest_no(),
+        "a planned manifest above the newest published one"
     );
 }
 
@@ -471,12 +469,8 @@ async fn a_load_beside_a_lane_publication_installs_a_position_on_its_manifest() 
         writer.writer_id.clone(),
     );
     publish_one(&mut engine, &writer, "alpha").await;
-    let loaded = engine
-        .writer_position()
-        .expect("the position after alpha")
-        .read_basis()
-        .basis()
-        .manifest_no();
+    let released = engine.writer_position().expect("the position after alpha");
+    let loaded = released.read_basis().basis().manifest_no();
     engine.invalidate_projection();
     store.hold_next(
         &namespace_id,
@@ -486,14 +480,10 @@ async fn a_load_beside_a_lane_publication_installs_a_position_on_its_manifest() 
     let publication = async {
         store.held.notified().await;
         let folded = crate::test_support::namespace_store(&local, &namespace_id)
-            .fixture_writer_session()
-            .await
-            .expect("the writer's session")
-            .fold()
+            .fold_wal_tail_in_lane(&released, &lane, &writer.clock())
             .await
             .expect("fold");
         assert_eq!(folded.response.outcome, crate::FoldWalOutcome::Published);
-        lane.session_status().record(&folded.current);
         store.release.notify_one();
         folded.current
     };

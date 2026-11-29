@@ -16,12 +16,9 @@ async fn upload_gc_aborts_an_expired_session_then_reaps_it() {
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("namespace id");
     let setup = context(1_000);
-    let pool_id = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
-        .create()
-        .await
-        .expect("bootstrap")
-        .pool_id;
-    write_test_file(&store, &namespace_id, "/docs/one.txt", "gc-one", &setup).await;
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    let pool_id = fixture.create().await.expect("bootstrap").pool_id;
+    write_test_file(&fixture, "/docs/one.txt", "gc-one").await;
     let (upload_id, content_ref) = stage_upload(&store, &namespace_id, &setup).await;
     let session_key = loonfs_objectstore::keys::upload_session(&pool_id, &upload_id);
     let content_key = loonfs_objectstore::keys::content_blob(&pool_id, &content_ref.content_id);

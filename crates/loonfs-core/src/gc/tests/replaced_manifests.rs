@@ -14,26 +14,29 @@ const NOW_MS: u64 = GC_GRACE_WINDOW_MS + 1;
 
 /// Writes and folds two files over `store`, whose objects all report an
 /// ancient age, then collects every manifest before the current one, and
-/// returns the current manifest.
-async fn seed_segments<S: ObjectStore>(store: &S, namespace_id: &NamespaceId) -> LoadedManifest {
-    let setup = context(1_000);
-    crate::test_support::NamespaceFixture::new(store, namespace_id, &setup)
-        .create()
-        .await
-        .expect("bootstrap");
+/// returns the fixture that wrote them, whose run policy has a delta run
+/// limit of one, and the current manifest.
+async fn seed_segments<S: ObjectStore + Clone>(
+    store: S,
+    namespace_id: &NamespaceId,
+) -> (crate::test_support::NamespaceFixture<S>, LoadedManifest) {
+    let fixture =
+        crate::test_support::NamespaceFixture::new(store.clone(), namespace_id, &context(1_000))
+            .with_run_policy(crate::test_support::one_delta_run_policy());
+    fixture.create().await.expect("bootstrap");
     for name in ["one", "two"] {
-        write_test_file(store, namespace_id, &format!("/docs/{name}"), name, &setup).await;
-        crate::test_support::namespace_store(store, namespace_id)
-            .fold_as_test_writer()
+        fixture
+            .write_file_bytes(&format!("/docs/{name}"), b"body\n", None)
             .await
-            .expect("fold");
+            .expect("write a file");
+        fixture.folded_manifest().await.expect("fold");
     }
     assert!(store
         .list_prefix(&snapshot_prefix(namespace_id))
         .await
         .expect("list snapshots")
         .is_empty());
-    let namespace = crate::test_support::namespace_store(store, namespace_id);
+    let namespace = crate::test_support::namespace_store(&store, namespace_id);
     namespace
         .gc(&context(NOW_MS).clock())
         .await
@@ -49,20 +52,18 @@ async fn seed_segments<S: ObjectStore>(store: &S, namespace_id: &NamespaceId) ->
             .expect("list manifests"),
         std::slice::from_ref(&previous.object_key)
     );
-    previous
+    (fixture, previous)
 }
 
-async fn compact_bindings<S: ObjectStore>(store: &S, namespace_id: &NamespaceId) -> LoadedManifest {
-    let outcome = crate::test_support::NamespaceFixture::new(
-        store,
-        namespace_id,
-        &crate::test_support::writer_at("test-writer", 0),
-    )
-    .with_run_policy(crate::test_support::one_delta_run_policy())
-    .engine()
-    .compact_from_current()
-    .await
-    .expect("compact bindings");
+/// Compacts the bindings group through `fixture`'s writer session, and
+/// returns the manifest that the unit published.
+async fn compact_bindings<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
+) -> LoadedManifest {
+    let outcome = fixture
+        .compact_from_current()
+        .await
+        .expect("compact bindings");
     assert_matches!(
         outcome,
         CompactionUnitOutcome::Published {
@@ -70,8 +71,8 @@ async fn compact_bindings<S: ObjectStore>(store: &S, namespace_id: &NamespaceId)
             ..
         }
     );
-    let namespace = crate::test_support::namespace_store(store, namespace_id);
-    namespace
+    fixture
+        .namespace()
         .load_current_manifest()
         .await
         .expect("compacted manifest")
@@ -104,7 +105,7 @@ async fn a_replaced_manifest_and_its_own_segments_go_at_the_first_pass_once_old_
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     );
-    let previous = seed_segments(&store, &namespace_id).await;
+    let (fixture, previous) = seed_segments(&store, &namespace_id).await;
     // Load without shared caches and leave path reads until after the
     // collection, so resolving /docs/one needs the bindings that the
     // compaction drops.
@@ -113,7 +114,7 @@ async fn a_replaced_manifest_and_its_own_segments_go_at_the_first_pass_once_old_
         .load_current_metadata_view()
         .await
         .expect("retain the previous view");
-    let current = compact_bindings(&store, &namespace_id).await;
+    let current = compact_bindings(&fixture).await;
     assert_eq!(
         current.manifest().manifest_no.0,
         previous.manifest().manifest_no.0 + 1
@@ -161,8 +162,8 @@ async fn a_replaced_manifest_and_its_segments_stay_within_their_grace_windows() 
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     );
-    let previous = seed_segments(&store, &namespace_id).await;
-    let current = compact_bindings(&store, &namespace_id).await;
+    let (fixture, previous) = seed_segments(&store, &namespace_id).await;
+    let current = compact_bindings(&fixture).await;
     let dropped = dropped_segments(&previous, &current);
 
     // The replaced manifest and its dropped segments report the time of
@@ -222,11 +223,11 @@ async fn a_replaced_manifest_kept_by_a_snapshot_keeps_its_segments_until_the_sna
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     );
-    let previous = seed_segments(&store, &namespace_id).await;
-    let snapshot = create_snapshot(&store, &namespace_id, &context(1_000))
+    let (fixture, previous) = seed_segments(&store, &namespace_id).await;
+    let snapshot = create_snapshot(&fixture)
         .await
         .expect("take a snapshot of the previous manifest");
-    let current = compact_bindings(&store, &namespace_id).await;
+    let current = compact_bindings(&fixture).await;
     let dropped = dropped_segments(&previous, &current);
 
     let report = crate::test_support::namespace_store(&store, &namespace_id)
@@ -264,13 +265,11 @@ async fn a_pass_reads_no_replaced_manifest() {
     let namespace_id = NamespaceId::parse("replaced-reads").expect("namespace");
     let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let setup = context(1_000);
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
-        .create()
-        .await
-        .expect("bootstrap");
-    write_test_file(&store, &namespace_id, "/docs/one", "one", &setup).await;
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    fixture.create().await.expect("bootstrap");
+    write_test_file(&fixture, "/docs/one", "one").await;
+    fixture.folded_manifest().await.expect("fold");
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
-    namespace.fold_as_test_writer().await.expect("fold");
     let first = namespace
         .load_current_manifest()
         .await

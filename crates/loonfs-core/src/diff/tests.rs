@@ -409,7 +409,6 @@ async fn a_floor_advance_between_two_pages_fails_the_later_page() {
             crate::test_support::grace_elapsed_after(COMMITTED_AT_MS),
         ),
     )
-    .engine()
     .advance_retention_floor(crate::manifest::RetentionTarget::Head)
     .await
     .expect("advance the floor")

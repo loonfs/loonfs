@@ -16,11 +16,16 @@ async fn compact_below_the_floor<S: ObjectStore>(store: &S, namespace_id: &Names
         crate::test_support::grace_elapsed_after(1_000),
     );
     crate::test_support::NamespaceFixture::new(store, namespace_id, &floor_writer)
-        .engine()
         .advance_retention_floor(RetentionTarget::Head)
         .await
         .expect("advance floor");
-    crate::test_support::compact_every_group(store, namespace_id).await;
+    crate::test_support::NamespaceFixture::new(
+        store,
+        namespace_id,
+        &crate::test_support::writer_at("test-writer", 0),
+    )
+    .compact_every_group()
+    .await;
 }
 
 async fn read_context<S: ObjectStore + ?Sized>(
@@ -66,12 +71,9 @@ async fn an_unpublished_completed_upload_loses_its_record_then_its_object() {
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("namespace id");
     let setup = context(1_000);
-    let pool_id = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
-        .create()
-        .await
-        .expect("bootstrap")
-        .pool_id;
-    write_test_file(&store, &namespace_id, "/docs/other.txt", "gc-other", &setup).await;
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    let pool_id = fixture.create().await.expect("bootstrap").pool_id;
+    write_test_file(&fixture, "/docs/other.txt", "gc-other").await;
     let (upload_id, content_ref) =
         complete_upload_for_gc(&store, &namespace_id, b"unpublished\n", &setup).await;
     let content_key = loonfs_objectstore::keys::content_blob(&pool_id, &content_ref.content_id);
@@ -105,12 +107,9 @@ async fn a_revision_compacted_away_below_the_floor_loses_its_object_after_the_gr
     let temp_dir = tempdir().expect("tempdir");
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("namespace id");
-    let pool_id =
-        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context(1_000))
-            .create()
-            .await
-            .expect("bootstrap")
-            .pool_id;
+    let fixture =
+        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context(1_000));
+    let pool_id = fixture.create().await.expect("bootstrap").pool_id;
     let first = put_file_content_with_id(
         &store,
         &namespace_id,
@@ -119,8 +118,8 @@ async fn a_revision_compacted_away_below_the_floor_loses_its_object_after_the_gr
         loonfs_types::ContentId::parse("con_00000000000000000000000001").expect("first id"),
     )
     .await;
-    crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_as_test_writer()
+    fixture
+        .folded_manifest()
         .await
         .expect("fold the first revision into the base run");
     let second = put_file_content_with_id(
@@ -179,11 +178,8 @@ async fn content_an_expired_deletion_hid_is_deleted_once_its_rows_are_removed() 
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("namespace id");
     let setup = context(1_000);
-    let pool_id = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
-        .create()
-        .await
-        .expect("bootstrap")
-        .pool_id;
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    let pool_id = fixture.create().await.expect("bootstrap").pool_id;
     let hidden = put_file_content_with_id(
         &store,
         &namespace_id,
@@ -200,14 +196,11 @@ async fn content_an_expired_deletion_hid_is_deleted_once_its_rows_are_removed() 
         numbered_content_id(2),
     )
     .await;
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
+    fixture
         .delete_path("/old", None)
         .await
         .expect("delete /old");
-    crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_as_test_writer()
-        .await
-        .expect("fold the deletion");
+    fixture.folded_manifest().await.expect("fold the deletion");
     crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
@@ -216,7 +209,6 @@ async fn content_an_expired_deletion_hid_is_deleted_once_its_rows_are_removed() 
             crate::test_support::grace_elapsed_after(setup.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("move the floor past the deletion");
@@ -261,11 +253,8 @@ async fn content_only_a_snapshot_manifest_names_stays_until_the_snapshot_is_rele
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("namespace id");
     let setup = context(1_000);
-    let pool_id = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
-        .create()
-        .await
-        .expect("bootstrap")
-        .pool_id;
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    let pool_id = fixture.create().await.expect("bootstrap").pool_id;
     let kept = put_file_content_with_id(
         &store,
         &namespace_id,
@@ -274,9 +263,7 @@ async fn content_only_a_snapshot_manifest_names_stays_until_the_snapshot_is_rele
         loonfs_types::ContentId::parse("con_00000000000000000000000001").expect("kept id"),
     )
     .await;
-    let snapshot = create_snapshot(&store, &namespace_id, &setup)
-        .await
-        .expect("snapshot");
+    let snapshot = create_snapshot(&fixture).await.expect("snapshot");
     put_file_content_with_id(
         &store,
         &namespace_id,
@@ -349,9 +336,7 @@ async fn a_source_keeps_content_its_fork_inherited_while_the_fork_snapshot_exist
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -420,16 +405,10 @@ async fn an_unlisted_span_object_is_kept_while_young_and_deleted_once_old() {
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("namespace id");
     let setup = context(1_000);
-    let pool_id = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
-        .create()
-        .await
-        .expect("bootstrap")
-        .pool_id;
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    let pool_id = fixture.create().await.expect("bootstrap").pool_id;
     let content_id = publish_inline(&store, &namespace_id, 0, &setup).await;
-    crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_as_test_writer()
-        .await
-        .expect("fold");
+    fixture.folded_manifest().await.expect("fold");
     let [listed] = <[String; 1]>::try_from(
         crate::test_support::span_object_keys(&store, &pool_id, &content_id).await,
     )

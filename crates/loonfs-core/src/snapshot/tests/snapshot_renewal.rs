@@ -25,7 +25,8 @@ async fn snapshot_expiry_after_the_renewal_cas_starts_preserves_success() {
                     expires_at_ms: Some(1_001),
                     deleted_at_ms: None,
                 },
-                crate::test_support::folded_manifest(&namespace)
+                crate::test_support::NamespaceFixture::new(&inner, &namespace_id, &context)
+                    .folded_manifest()
                     .await
                     .expect("fold the WAL tail"),
                 &context.clock(),
@@ -54,7 +55,13 @@ async fn snapshot_expiry_after_the_renewal_cas_starts_preserves_success() {
         let namespace = {
             let mut fixture =
                 crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
-            fixture.namespace.timer = clock.clone();
+            fixture = crate::test_support::NamespaceFixture::writer(
+                crate::NamespaceStore {
+                    timer: clock.clone(),
+                    ..fixture.namespace().clone()
+                },
+                fixture.writer_id().clone(),
+            );
             fixture
         }
         .engine();
@@ -111,7 +118,8 @@ async fn snapshot_expiring_during_renewal_load_cannot_be_extended_or_reported_li
                     expires_at_ms: Some(1_001),
                     deleted_at_ms: None,
                 },
-                crate::test_support::folded_manifest(&namespace)
+                crate::test_support::NamespaceFixture::new(&inner, &namespace_id, &context)
+                    .folded_manifest()
                     .await
                     .expect("fold the WAL tail"),
                 &context.clock(),
@@ -129,7 +137,13 @@ async fn snapshot_expiring_during_renewal_load_cannot_be_extended_or_reported_li
         let namespace = {
             let mut fixture =
                 crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
-            fixture.namespace.timer = clock.clone();
+            fixture = crate::test_support::NamespaceFixture::writer(
+                crate::NamespaceStore {
+                    timer: clock.clone(),
+                    ..fixture.namespace().clone()
+                },
+                fixture.writer_id().clone(),
+            );
             fixture
         }
         .engine();
@@ -187,7 +201,8 @@ async fn snapshot_renewal_contention_does_not_restart_the_expiry_clock() {
                 expires_at_ms: Some(1_001),
                 deleted_at_ms: None,
             },
-            crate::test_support::folded_manifest(&namespace)
+            crate::test_support::NamespaceFixture::new(&inner, &namespace_id, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &context.clock(),
@@ -205,7 +220,13 @@ async fn snapshot_renewal_contention_does_not_restart_the_expiry_clock() {
     let namespace = {
         let mut fixture =
             crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
-        fixture.namespace.timer = clock.clone();
+        fixture = crate::test_support::NamespaceFixture::writer(
+            crate::NamespaceStore {
+                timer: clock.clone(),
+                ..fixture.namespace().clone()
+            },
+            fixture.writer_id().clone(),
+        );
         fixture
     }
     .engine();
@@ -217,7 +238,13 @@ async fn snapshot_renewal_contention_does_not_restart_the_expiry_clock() {
         {
             let mut fixture =
                 crate::test_support::NamespaceFixture::new(&inner, &namespace_id, &context);
-            fixture.namespace.timer = clock.clone();
+            fixture = crate::test_support::NamespaceFixture::writer(
+                crate::NamespaceStore {
+                    timer: clock.clone(),
+                    ..fixture.namespace().clone()
+                },
+                fixture.writer_id().clone(),
+            );
             fixture
         }
         .engine()
@@ -266,7 +293,8 @@ async fn an_extension_past_its_publication_budget_writes_nothing() {
                 expires_at_ms: Some(expires_at_ms),
                 deleted_at_ms: None,
             },
-            crate::test_support::folded_manifest(&namespace)
+            crate::test_support::NamespaceFixture::new(&inner, &namespace_id, &context)
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &context.clock(),
@@ -285,7 +313,13 @@ async fn an_extension_past_its_publication_budget_writes_nothing() {
     let namespace = {
         let mut fixture =
             crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
-        fixture.namespace.timer = clock.clone();
+        fixture = crate::test_support::NamespaceFixture::writer(
+            crate::NamespaceStore {
+                timer: clock.clone(),
+                ..fixture.namespace().clone()
+            },
+            fixture.writer_id().clone(),
+        );
         fixture
     }
     .engine();

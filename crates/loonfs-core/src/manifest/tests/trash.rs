@@ -243,48 +243,34 @@ fn the_compaction_drops_cancelled_pairs_and_expired_deletions_and_keeps_the_rest
     );
 }
 
-async fn submit_operation_for_test<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+/// Publishes `operation` under `commit_id` through `fixture`'s writer
+/// session, and returns the commit.
+async fn submit_operation_for_test<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
     commit_id: &str,
     operation: FilesystemOperation,
-    context: &WriterAt,
 ) -> loonfs_types::Commit {
-    NamespaceCommitEngine::new(
-        crate::test_support::namespace_store(store, namespace_id),
-        context.writer_id.clone(),
-    )
-    .publish_batch_alone(
-        vec![CommitCandidate::prepared(
-            CommitIntent::single(
-                CommitId::parse(commit_id).expect("commit id"),
-                loonfs_test_support::test_actor(),
-                None,
-                operation,
-            ),
+    fixture
+        .submit_operation(
+            CommitId::parse(commit_id).expect("commit id"),
+            operation,
             Vec::new(),
-        )],
-        &context.clock(),
-    )
-    .await
-    .results
-    .pop()
-    .expect("one result")
-    .expect("commit accepted")
+        )
+        .await
+        .expect("commit accepted")
 }
 
-async fn restore_deleted<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+/// Restores the deletion of `inode_id` at `deletion_seq` to `absolute_path`
+/// through `fixture`'s writer session.
+async fn restore_deleted<S: ObjectStore + Clone>(
+    fixture: &crate::test_support::NamespaceFixture<S>,
     commit_id: &str,
     inode_id: InodeId,
     deletion_seq: CommitSeq,
     absolute_path: &str,
-    context: &WriterAt,
 ) -> loonfs_types::Commit {
     submit_operation_for_test(
-        store,
-        namespace_id,
+        fixture,
         commit_id,
         FilesystemOperation::RestoreDeleted {
             inode_id,
@@ -293,7 +279,6 @@ async fn restore_deleted<S: ObjectStore + ?Sized>(
                 AbsolutePath::parse(absolute_path).expect("path"),
             ),
         },
-        context,
     )
     .await
 }
@@ -536,34 +521,24 @@ async fn the_family_backed_listing_equals_the_old_tombstone_walk_on_every_step()
         std::collections::HashMap::new();
     for (step, action) in script.into_iter().enumerate() {
         context = writer_at("writer-1", 5_000 + step as u64);
+        // Each step runs as a new writer session at the step's time, which
+        // claims the namespace, as the script's floor advances do.
+        let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
         let commit_id = format!("com_step{step:028}");
         match action {
             HistoryStep::Create(path) => {
-                write_test_file(&store, &namespace_id, path, &commit_id, &context).await;
+                write_test_file(&fixture, path, &commit_id).await;
             }
             HistoryStep::Delete(path) => {
                 let deleted_inode_id = inode_id_of(&store, &namespace_id, path).await;
-                let response =
-                    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
-                        .delete_path(path, None)
-                        .await
-                        .expect("delete path");
+                let response = fixture.delete_path(path, None).await.expect("delete path");
                 deletions.insert(path.to_owned(), (deleted_inode_id, response.committed_seq));
             }
             HistoryStep::RestoreDeleted(deleted_path, restored_path) => {
                 let (inode_id, deletion_seq) = deletions
                     .remove(deleted_path)
                     .expect("restore follows a recorded delete");
-                restore_deleted(
-                    &store,
-                    &namespace_id,
-                    &commit_id,
-                    inode_id,
-                    deletion_seq,
-                    restored_path,
-                    &context,
-                )
-                .await;
+                restore_deleted(&fixture, &commit_id, inode_id, deletion_seq, restored_path).await;
             }
             HistoryStep::AdvanceFloorThrough(deleted_path) => {
                 let (_, deletion_seq) = deletions
@@ -576,9 +551,7 @@ async fn the_family_backed_listing_equals_the_old_tombstone_walk_on_every_step()
         // Half the steps materialize into a manifest, so the comparison sees
         // both a WAL-tail-only listing and a durable one.
         if step % 2 == 1 {
-            create_snapshot(&store, &namespace_id, &context)
-                .await
-                .expect("create snapshot");
+            create_snapshot(&fixture).await.expect("create snapshot");
             assert_listing_matches_the_old_walk(&store, &namespace_id, step).await;
         }
     }
@@ -586,14 +559,15 @@ async fn the_family_backed_listing_equals_the_old_tombstone_walk_on_every_step()
     // Compact everything, then compare once more: the cancelled pairs and the
     // expired deletions are gone from the family and the answer is
     // unchanged.
-    drain_compaction(
+    crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy::default()
+    })
     .await;
     assert_listing_matches_the_old_walk(&store, &namespace_id, usize::MAX).await;
     assert!(
@@ -611,35 +585,24 @@ async fn the_listing_is_ordered_oldest_deletion_first() {
     bootstrap_namespace(&store, &namespace_id, &context)
         .await
         .expect("bootstrap namespace");
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
 
     for (index, name) in ["/a.txt", "/b.txt", "/c.txt"].into_iter().enumerate() {
-        write_test_file(
-            &store,
-            &namespace_id,
-            name,
-            &format!("com_make{index:026}"),
-            &context,
-        )
-        .await;
+        write_test_file(&fixture, name, &format!("com_make{index:026}")).await;
     }
     submit_operation_for_test(
-        &store,
-        &namespace_id,
+        &fixture,
         "c_create_docs",
         FilesystemOperation::CreateDirectory {
             path: loonfs_types::AbsolutePath::parse("/docs").expect("directory path"),
             parents: false,
         },
-        &context,
     )
     .await;
     // Delete newest-inode first so root-inode order and deletion order
     // disagree.
     for name in ["/c.txt", "/a.txt", "/b.txt", "/docs"] {
-        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
-            .delete_path(name, None)
-            .await
-            .expect("delete path");
+        fixture.delete_path(name, None).await.expect("delete path");
     }
 
     let entries = trash_entries(&store, &namespace_id, 10).await;
@@ -669,9 +632,7 @@ async fn the_listing_is_ordered_oldest_deletion_first() {
             EntryInodeKind::Directory
         ]
     );
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("fold deletions");
+    create_snapshot(&fixture).await.expect("fold deletions");
     assert_eq!(trash_entries(&store, &namespace_id, 10).await, entries);
     assert!(
         entries
@@ -691,23 +652,20 @@ async fn trash_pages_resume_after_the_position_the_cursor_names() {
     bootstrap_namespace(&store, &namespace_id, &context)
         .await
         .expect("bootstrap namespace");
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
     for index in 0..5u32 {
         write_test_file(
-            &store,
-            &namespace_id,
+            &fixture,
             &format!("/file-{index}.txt"),
             &format!("com_page{index:028}"),
-            &context,
         )
         .await;
-        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+        fixture
             .delete_path(&format!("/file-{index}.txt"), None)
             .await
             .expect("delete path");
     }
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&fixture).await.expect("create snapshot");
 
     let first = trash_page(&store, &namespace_id, 2, None).await;
     assert_eq!(
@@ -809,32 +767,22 @@ async fn delete_below_the_floor<S: ObjectStore>(
     namespace_id: &NamespaceId,
     context: &WriterAt,
 ) -> (InodeId, loonfs_types::Commit) {
-    write_test_file(
-        store,
-        namespace_id,
-        "/old.txt",
-        "com_floorseed0000000000000001",
-        context,
-    )
-    .await;
+    let fixture = crate::test_support::NamespaceFixture::new(store, namespace_id, context);
+    write_test_file(&fixture, "/old.txt", "com_floorseed0000000000000001").await;
     let deleted_inode_id = inode_id_of(store, namespace_id, "/old.txt").await;
-    let deleted = crate::test_support::NamespaceFixture::new(store, namespace_id, context)
+    let deleted = fixture
         .delete_path("/old.txt", None)
         .await
         .expect("delete path");
     for index in 0..6u32 {
         write_test_file(
-            store,
-            namespace_id,
+            &fixture,
             &format!("/later-{index}.txt"),
             &format!("com_floorfill{index:022}"),
-            context,
         )
         .await;
     }
-    create_snapshot(store, namespace_id, context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&fixture).await.expect("create snapshot");
     crate::test_support::NamespaceFixture::new(
         store,
         namespace_id,
@@ -843,7 +791,6 @@ async fn delete_below_the_floor<S: ObjectStore>(
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .engine()
     .advance_retention_floor(RetentionTarget::Head)
     .await
     .expect("advance retention floor");
@@ -885,14 +832,15 @@ async fn a_deletion_below_the_floor_leaves_the_trash_and_its_row_is_removed() {
     .await;
     assert_eq!(error.code(), ErrorCode::NotDeleted, "{error:?}");
 
-    drain_compaction(
+    crate::test_support::NamespaceFixture::new(
         &store,
         &namespace_id,
-        MetadataRunPolicy {
-            max_delta_runs: NonZeroUsize::MIN,
-            ..MetadataRunPolicy::default()
-        },
+        &crate::test_support::writer_at("test-writer", 0),
     )
+    .drain_compaction(MetadataRunPolicy {
+        max_delta_runs: NonZeroUsize::MIN,
+        ..MetadataRunPolicy::default()
+    })
     .await;
     assert_eq!(
         stored_trash_rows(&store, &namespace_id).await,
@@ -915,19 +863,13 @@ async fn a_trash_cursor_resumes_above_a_floor_that_passed_it() {
     bootstrap_namespace(&store, &namespace_id, &context)
         .await
         .expect("bootstrap namespace");
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
     let mut deletion_seqs = Vec::new();
     for index in 0..6u32 {
         let path = format!("/file-{index}.txt");
-        write_test_file(
-            &store,
-            &namespace_id,
-            &path,
-            &format!("com_cursor{index:026}"),
-            &context,
-        )
-        .await;
+        write_test_file(&fixture, &path, &format!("com_cursor{index:026}")).await;
         deletion_seqs.push(
-            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+            fixture
                 .delete_path(&path, None)
                 .await
                 .expect("delete path")
@@ -974,32 +916,22 @@ async fn a_trash_page_costs_the_page_not_the_namespaces_deletion_history() {
         bootstrap_namespace(&store, &namespace_id, &context)
             .await
             .expect("bootstrap namespace");
+        let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
         for index in 0..deletions {
             let path = format!("/doomed-{index}.txt");
-            write_test_file(
-                &store,
-                &namespace_id,
-                &path,
-                &format!("com_bounded{index:022}"),
-                &context,
-            )
-            .await;
-            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
-                .delete_path(&path, None)
-                .await
-                .expect("delete path");
+            write_test_file(&fixture, &path, &format!("com_bounded{index:022}")).await;
+            fixture.delete_path(&path, None).await.expect("delete path");
         }
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("create snapshot");
-        drain_compaction(
+        create_snapshot(&fixture).await.expect("create snapshot");
+        crate::test_support::NamespaceFixture::new(
             &store,
             &namespace_id,
-            MetadataRunPolicy {
-                max_delta_runs: NonZeroUsize::MIN,
-                ..MetadataRunPolicy::default()
-            },
+            &crate::test_support::writer_at("test-writer", 0),
         )
+        .drain_compaction(MetadataRunPolicy {
+            max_delta_runs: NonZeroUsize::MIN,
+            ..MetadataRunPolicy::default()
+        })
         .await;
 
         store.reset();
@@ -1034,32 +966,17 @@ async fn a_deletion_committed_after_the_last_manifest_lists_immediately() {
     bootstrap_namespace(&store, &namespace_id, &context)
         .await
         .expect("bootstrap namespace");
-    write_test_file(
-        &store,
-        &namespace_id,
-        "/durable.txt",
-        "com_tail000000000000000000001",
-        &context,
-    )
-    .await;
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
+    write_test_file(&fixture, "/durable.txt", "com_tail000000000000000000001").await;
+    fixture
         .delete_path("/durable.txt", None)
         .await
         .expect("delete path");
-    create_snapshot(&store, &namespace_id, &context)
-        .await
-        .expect("create snapshot");
+    create_snapshot(&fixture).await.expect("create snapshot");
 
     // This pair is committed after the manifest and is only in the WAL tail.
-    write_test_file(
-        &store,
-        &namespace_id,
-        "/fresh.txt",
-        "com_tail000000000000000000002",
-        &context,
-    )
-    .await;
-    let fresh = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+    write_test_file(&fixture, "/fresh.txt", "com_tail000000000000000000002").await;
+    let fresh = fixture
         .delete_path("/fresh.txt", None)
         .await
         .expect("delete path");
@@ -1075,13 +992,11 @@ async fn a_deletion_committed_after_the_last_manifest_lists_immediately() {
     let durable_inode_id = entries[0].inode_id;
     let durable_seq = entries[0].deletion_seq;
     restore_deleted(
-        &store,
-        &namespace_id,
+        &fixture,
         "com_tail000000000000000000003",
         durable_inode_id,
         durable_seq,
         "/durable-back.txt",
-        &context,
     )
     .await;
     let entries = trash_entries(&store, &namespace_id, 10).await;
@@ -1150,20 +1065,24 @@ async fn trash_pages_list_each_deletion_once_when_the_tail_has_more_rows_than_a_
         let deletion = fixture.delete_path(path, None).await.expect("delete path");
         deletion_seqs.insert(path, deletion.committed_seq);
     }
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&fixture)
         .await
         .expect("fold the deletions into the manifest");
 
-    restore_deleted(
-        &store,
-        &namespace_id,
-        "restore-m-1",
-        restored,
-        deletion_seqs["/m-1"],
-        "/m-1-back",
-        &context,
-    )
-    .await;
+    fixture
+        .submit_operation(
+            CommitId::parse("restore-m-1").expect("commit id"),
+            FilesystemOperation::RestoreDeleted {
+                inode_id: restored,
+                deletion_seq: deletion_seqs["/m-1"],
+                destination: loonfs_types::options::RestoreDeletedDestination::Path(
+                    AbsolutePath::parse("/m-1-back").expect("path"),
+                ),
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("restore the deletion");
     let inside_seq = fixture
         .delete_path("/m-4", None)
         .await
@@ -1232,28 +1151,22 @@ async fn a_change_feed_page_costs_the_page_not_the_namespaces_history() {
         bootstrap_namespace(&store, &namespace_id, &context)
             .await
             .expect("bootstrap namespace");
+        let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
         for index in 0..commits {
             write_test_file(
-                &store,
-                &namespace_id,
+                &fixture,
                 &format!("/file-{index}.txt"),
                 &format!("com_change{index:023}"),
-                &context,
             )
             .await;
         }
-        create_snapshot(&store, &namespace_id, &context)
-            .await
-            .expect("create snapshot");
-        drain_compaction(
-            &store,
-            &namespace_id,
-            MetadataRunPolicy {
+        create_snapshot(&fixture).await.expect("create snapshot");
+        fixture
+            .drain_compaction(MetadataRunPolicy {
                 max_delta_runs: NonZeroUsize::MIN,
                 ..MetadataRunPolicy::default()
-            },
-        )
-        .await;
+            })
+            .await;
         let read_context = fresh_read_context(&store, &namespace_id).await;
         let engine =
             NamespaceEngine::reader(crate::test_support::namespace_store(&store, &namespace_id));
@@ -1297,27 +1210,21 @@ async fn a_page_crossing_the_fold_boundary_reads_folded_then_tail_commits() {
     bootstrap_namespace(&store, &namespace_id, &context)
         .await
         .expect("bootstrap namespace");
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
     for index in 1..=5u32 {
         write_test_file(
-            &store,
-            &namespace_id,
+            &fixture,
             &format!("/file-{index}.txt"),
             &format!("com_fold{index:025}"),
-            &context,
         )
         .await;
     }
-    crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_as_test_writer()
-        .await
-        .expect("fold commits");
+    fixture.folded_manifest().await.expect("fold commits");
     for index in 6..=8u32 {
         write_test_file(
-            &store,
-            &namespace_id,
+            &fixture,
             &format!("/file-{index}.txt"),
             &format!("com_tail{index:025}"),
-            &context,
         )
         .await;
     }
@@ -1384,16 +1291,17 @@ async fn expire_docs<S: ObjectStore>(
     bootstrap_namespace(store, namespace_id, context)
         .await
         .expect("bootstrap namespace");
-    write_test_file(store, namespace_id, "/docs/notes.txt", "c_notes", context).await;
-    write_test_file(store, namespace_id, "/keep.txt", "c_keep", context).await;
+    let fixture = crate::test_support::NamespaceFixture::new(store, namespace_id, context);
+    write_test_file(&fixture, "/docs/notes.txt", "c_notes").await;
+    write_test_file(&fixture, "/keep.txt", "c_keep").await;
     let docs = inode_id_of(store, namespace_id, "/docs").await;
     let notes = inode_id_of(store, namespace_id, "/docs/notes.txt").await;
-    let deletion_seq = crate::test_support::NamespaceFixture::new(store, namespace_id, context)
+    let deletion_seq = fixture
         .delete_path("/docs", None)
         .await
         .expect("delete the directory")
         .committed_seq;
-    let keep_seq = crate::test_support::NamespaceFixture::new(store, namespace_id, context)
+    let keep_seq = fixture
         .delete_path("/keep.txt", None)
         .await
         .expect("delete the file")
@@ -1420,14 +1328,15 @@ async fn an_expired_deletion_leaves_the_trash_refuses_a_restore_and_stays_hidden
 
     for compacted in [false, true] {
         if compacted {
-            drain_compaction(
+            crate::test_support::NamespaceFixture::new(
                 &store,
                 &namespace_id,
-                MetadataRunPolicy {
-                    max_delta_runs: NonZeroUsize::MIN,
-                    ..MetadataRunPolicy::default()
-                },
+                &crate::test_support::writer_at("test-writer", 0),
             )
+            .drain_compaction(MetadataRunPolicy {
+                max_delta_runs: NonZeroUsize::MIN,
+                ..MetadataRunPolicy::default()
+            })
             .await;
         }
         let entries = trash_entries(&store, &namespace_id, 10).await;

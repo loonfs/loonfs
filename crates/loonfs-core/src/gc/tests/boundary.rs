@@ -151,9 +151,13 @@ async fn a_collection_deletes_only_the_manifests_that_it_chose() {
     blocked.block_next();
     let (report_a, ()) = tokio::join!(collection_a.gc(&clock_a), async {
         blocked.wait_until_blocked().await;
-        let snapshot = create_snapshot(&store, &namespace_id, &context(1_000))
-            .await
-            .expect("snapshot on manifest 2");
+        let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
+            &store,
+            &namespace_id,
+            &context(1_000),
+        ))
+        .await
+        .expect("snapshot on manifest 2");
         assert_eq!(snapshot.snapshot_id.manifest_no(), ManifestNo(2));
         publish_more(&store, &namespace_id, 4).await;
         let report_b = collect(&store, &namespace_id, &context(NOW_MS)).await;
@@ -189,9 +193,18 @@ async fn the_boundary_ends_at_the_highest_deleted_manifest() {
             metadata
         },
     ));
-    publish_manifests(&store, &namespace_id, 3).await;
-    // The snapshot's fold publishes manifest 4, and the snapshot keeps it.
-    let snapshot = create_snapshot(&store, &namespace_id, &context(1_000))
+    publish_manifests(&store, &namespace_id, 2).await;
+    // The snapshot's session claims the namespace in manifest 3, its fold
+    // publishes manifest 4, and the snapshot keeps manifest 4.
+    let snapshotter =
+        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context(1_000));
+    snapshotter
+        .session()
+        .await
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    let snapshot = create_snapshot(&snapshotter)
         .await
         .expect("snapshot on manifest 4");
     assert_eq!(snapshot.snapshot_id.manifest_no(), ManifestNo(4));
@@ -347,13 +360,16 @@ async fn deleted_fork<S: ObjectStore>(
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
-    write_test_file(store, target, "/owned.txt", "target-write", &setup).await;
+    write_test_file(
+        &crate::test_support::NamespaceFixture::new(store, target, &setup),
+        "/owned.txt",
+        "target-write",
+    )
+    .await;
     crate::test_support::NamespaceFixture::new(store, target, &setup)
         .engine()
         .delete_namespace(
@@ -476,9 +492,7 @@ async fn every_request_to_a_retired_namespace_returns_namespace_deleted() {
     let setup = context(1_000);
     let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &setup);
     fixture.create().await.expect("create the source");
-    let held = crate::test_support::fold_before_fork(&fixture.namespace)
-        .await
-        .expect("fold the WAL tail");
+    let held = fixture.fold_before_fork().await.expect("fold the WAL tail");
     fixture
         .engine()
         .fork_namespace(

@@ -569,23 +569,21 @@ async fn swap_accepts_any_valid_matching_proof_and_expired_receipt_replays_witho
         store.snapshot()
     );
     engine.fold().await.expect("fold commits");
-    loop {
-        let outcome = {
-            let mut fixture = crate::test_support::NamespaceFixture::new(
-                &store,
-                &namespace_id,
-                &crate::test_support::writer_at("test-writer", 0),
-            );
-            fixture.namespace.run_policy = MetadataRunPolicy {
+    let compaction = crate::NamespaceWriterEngine::writer(
+        crate::NamespaceStore {
+            run_policy: MetadataRunPolicy {
                 max_delta_runs: NonZeroUsize::MIN,
                 ..MetadataRunPolicy::default()
-            };
-            fixture
-        }
-        .engine()
-        .compact_from_current()
-        .await
-        .expect("compact metadata");
+            },
+            ..crate::test_support::namespace_store(&store, &namespace_id)
+        },
+        publication.writer_id.clone(),
+    );
+    loop {
+        let outcome = compaction
+            .compact_in_session(&mut engine)
+            .await
+            .expect("compact metadata");
         if matches!(outcome, CompactionUnitOutcome::Published { .. }) {
             continue;
         }

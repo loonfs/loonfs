@@ -56,9 +56,7 @@ async fn fork<S: ObjectStore + Clone>(store: S, source: &NamespaceId, target: &N
                 .await
                 .expect("find the fork target"),
             &loonfs_test_support::test_actor(),
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -286,9 +284,11 @@ async fn a_pool_collection_reads_no_snapshot_record() {
         referenced.push(plant(&store, &pool_id, &content_id).await);
         publish_layout(&store, member, &content_id).await;
         for _ in 0..snapshots {
-            create_snapshot(&store, member, &setup)
-                .await
-                .expect("snapshot");
+            create_snapshot(&crate::test_support::NamespaceFixture::new(
+                &store, member, &setup,
+            ))
+            .await
+            .expect("snapshot");
         }
     }
     // The current manifest refers to none of the snapshots' content.
@@ -376,7 +376,8 @@ async fn a_fork_installed_during_the_collection_is_not_read() {
             SnapshotOwner::Fork {
                 target_namespace_id: pending.clone(),
             },
-            crate::test_support::folded_manifest(&namespace)
+            crate::test_support::NamespaceFixture::new(&store, first, &context(1_000))
+                .folded_manifest()
                 .await
                 .expect("fold the WAL tail"),
             &context(1_000).clock(),
@@ -459,9 +460,14 @@ async fn a_snapshot_whose_manifest_is_missing_makes_its_member_unreadable_unless
                 namespace
                     .create_snapshot_record(
                         owner,
-                        crate::test_support::folded_manifest(&namespace)
-                            .await
-                            .expect("fold the WAL tail"),
+                        crate::test_support::NamespaceFixture::new(
+                            &store,
+                            &member,
+                            &context(1_000),
+                        )
+                        .folded_manifest()
+                        .await
+                        .expect("fold the WAL tail"),
                         &context(1_000).clock(),
                     )
                     .await

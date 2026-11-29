@@ -28,12 +28,13 @@ use std::sync::Arc;
 /// number could keep a hidden inode's row by a false positive. Choosing the
 /// seed makes every compaction remove every hidden row, so an assertion after it
 /// doesn't depend on the IDs that a run of the test drew.
-pub async fn compact_groups_without_false_positives<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+pub async fn compact_groups_without_false_positives<S: ObjectStore + Clone>(
+    fixture: &super::NamespaceFixture<S>,
     groups: &[MetadataFamilyGroup],
     hidden: &[InodeId],
 ) {
+    let store = &fixture.namespace().store;
+    let namespace_id = &fixture.namespace().namespace_id;
     // Each compaction takes at most the default policy's fan-in, so a group
     // with more runs needs more than one compaction.
     let max_runs = MetadataRunPolicy::default().max_input_runs_per_step.get();
@@ -52,7 +53,7 @@ pub async fn compact_groups_without_false_positives<S: ObjectStore + ?Sized>(
             }
             let spec = whole_group_spec(&current, group);
             let seed = seed_keeping_none_of(store, namespace_id, payload.next_run_no, hidden).await;
-            compact_with_seed(store, namespace_id, &spec, seed).await;
+            compact_with_seed(fixture, &spec, seed).await;
             if compacted_every_run {
                 break;
             }
@@ -153,16 +154,16 @@ pub(crate) fn seeded_manifest(
 }
 
 /// Compacts `spec`'s window over the current manifest with its kept inode filter seeded
-/// by `seed`, and publishes the output.
-pub(crate) async fn compact_with_seed<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+/// by `seed`, and publishes the output through `fixture`'s writer session.
+pub(crate) async fn compact_with_seed<S: ObjectStore + Clone>(
+    fixture: &super::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
     seed: RunNo,
 ) {
-    let rewritten = rewrite_with_seed(store, namespace_id, spec, seed).await;
+    let namespace = fixture.namespace();
+    let rewritten = rewrite_with_seed(&namespace.store, &namespace.namespace_id, spec, seed).await;
     assert_matches!(
-        publish_rewritten(store, namespace_id, spec, rewritten).await,
+        publish_rewritten(fixture, spec, rewritten).await,
         CompactionUnitOutcome::Published { .. }
     );
 }
@@ -207,26 +208,28 @@ pub(crate) async fn rewrite_with_seed<S: ObjectStore + ?Sized>(
     }
 }
 
-/// Publishes `rewritten`, the output of `spec`'s window, over the current
-/// manifest.
-pub(crate) async fn publish_rewritten<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
+/// Publishes `rewritten`, the output of `spec`'s window, as one publication
+/// of the lane of `fixture`'s writer session, which claims the namespace
+/// first when it has no epoch.
+pub(crate) async fn publish_rewritten<S: ObjectStore + Clone>(
+    fixture: &super::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
     rewritten: RewrittenUnit,
 ) -> CompactionUnitOutcome {
-    let namespace = super::namespace_store(store, namespace_id);
-    let basis = namespace
-        .load_current_basis(super::observed_now())
+    let mut session = fixture.session().await;
+    session
+        .load_position_alone()
         .await
-        .expect("load the current manifest");
-    let lane = super::lane_at_manifest(basis);
+        .expect("load the session's position");
+    let lane = session.publication_lane();
     let guard = lane.lock().await;
+    let turn = guard.turn().expect("the session has its writer epoch");
+    let namespace = fixture.namespace();
     namespace
         .publish_compaction_in_turn(
-            guard.acquired_turn(),
+            turn,
             CompactionWrites {
-                namespace_id: namespace_id.clone(),
+                namespace_id: namespace.namespace_id.clone(),
                 spec: spec.clone(),
                 input_keys: rewritten.input_keys,
                 report: rewritten.compacted,

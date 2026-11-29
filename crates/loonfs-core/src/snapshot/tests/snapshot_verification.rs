@@ -29,32 +29,29 @@ async fn a_snapshot_of_a_manifest_replaced_before_verification_is_refused_and_de
         bootstrap_namespace(&store, &namespace_id, &context)
             .await
             .expect("bootstrap");
+        let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
         for path in ["/one", "/two"] {
-            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+            fixture
                 .write_file_bytes(path, b"data", None)
                 .await
                 .expect("write");
-            crate::test_support::namespace_store(&store, &namespace_id)
-                .fold_as_test_writer()
-                .await
-                .expect("fold");
+            fixture.folded_manifest().await.expect("fold");
         }
         let selected = crate::test_support::namespace_store(&store, &namespace_id)
             .load_current_manifest()
             .await
             .expect("selected manifest");
+        let snapshotter =
+            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
         store.block_next();
-        let (created, ()) = tokio::join!(create_snapshot(&store, &namespace_id, &context), async {
+        let (created, ()) = tokio::join!(create_snapshot(&snapshotter), async {
             store.wait_until_blocked().await;
             if advance_head {
-                crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+                fixture
                     .write_file_bytes("/three", b"data", None)
                     .await
                     .expect("advance head");
-                crate::test_support::namespace_store(&store, &namespace_id)
-                    .fold_as_test_writer()
-                    .await
-                    .expect("fold newer head");
+                fixture.folded_manifest().await.expect("fold newer head");
             }
             let current =
                 compact_and_collect_replaced_segments(&store, &namespace_id, &selected).await;
@@ -99,16 +96,11 @@ async fn a_snapshot_without_a_fold_is_verified_on_a_current_manifest_and_replace
         .expect("write");
     // The fold's session claims before the snapshot reads its basis, so the
     // manifest that replaces the basis below is the fold's, not the claim's.
-    let acquired = crate::test_support::namespace_store(&store, &namespace_id)
-        .acquire_writer(&context.writer_id)
-        .await
-        .expect("claim");
-    let mut session = crate::publish::NamespaceCommitEngine::with_acquired_session(
+    let mut session = crate::publish::NamespaceCommitEngine::new(
         crate::test_support::namespace_store(&store, &namespace_id),
         context.writer_id.clone(),
-        acquired.writer,
-        acquired.anchor.held().clone(),
     );
+    session.load_position_alone().await.expect("claim");
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let clock = context.clock();
     let basis = namespace
@@ -184,7 +176,6 @@ pub(super) async fn compact_and_collect_replaced_segments<S: ObjectStore>(
         &crate::test_support::writer_at("test-writer", 0),
     )
     .with_run_policy(crate::test_support::one_delta_run_policy())
-    .engine()
     .compact_from_current()
     .await
     .expect("compact");
@@ -328,12 +319,10 @@ async fn snapshot_verification_sends_a_successor_head_and_a_boundary_read_and_re
                 .write_file_bytes(path, b"data", None)
                 .await
                 .expect("write");
-            crate::test_support::folded_manifest(&crate::test_support::namespace_store(
-                store,
-                namespace_id,
-            ))
-            .await
-            .expect("fold the WAL tail")
+            crate::test_support::NamespaceFixture::new(store, namespace_id, context)
+                .folded_manifest()
+                .await
+                .expect("fold the WAL tail")
         }
     };
     let basis = write_and_fold("/one").await;
@@ -435,7 +424,8 @@ async fn a_snapshot_write_that_is_stored_and_fails_its_read_back_leaves_a_delete
             .await
             .expect("bootstrap");
         let namespace = crate::test_support::namespace_store(&store, &namespace_id);
-        let basis = crate::test_support::folded_manifest(&namespace)
+        let basis = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+            .folded_manifest()
             .await
             .expect("fold the WAL tail");
         let owner = SnapshotOwner::User {
@@ -475,11 +465,9 @@ async fn a_fork_snapshot_id_is_read_like_a_user_snapshot_and_refused_by_every_ot
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("namespace id");
     let setup = writer_at("gc-test", 1_000);
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
-        .create()
-        .await
-        .expect("bootstrap");
-    write_test_file(&store, &namespace_id, "/docs/one.txt", "gc-one", &setup).await;
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    fixture.create().await.expect("bootstrap");
+    write_test_file(&fixture, "/docs/one.txt", "gc-one").await;
     let mut snapshots = Vec::new();
     for owner in [
         SnapshotOwner::User {
@@ -500,9 +488,7 @@ async fn a_fork_snapshot_id_is_read_like_a_user_snapshot_and_refused_by_every_ot
         let created = namespace
             .create_snapshot_record(
                 owner,
-                crate::test_support::folded_manifest(&namespace)
-                    .await
-                    .expect("fold the WAL tail"),
+                fixture.folded_manifest().await.expect("fold the WAL tail"),
                 &setup.clock(),
             )
             .await
@@ -517,8 +503,9 @@ async fn a_fork_snapshot_id_is_read_like_a_user_snapshot_and_refused_by_every_ot
         .load_read_state()
         .await
         .expect("head");
-    let namespace =
-        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup).namespace;
+    let namespace = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup)
+        .namespace()
+        .clone();
     let snapshot_read = |id| namespace.load_snapshot_read_basis(&head, id);
     snapshot_read(user)
         .await
@@ -588,12 +575,10 @@ async fn a_snapshot_creation_past_its_publication_budget_writes_nothing() {
     bootstrap_namespace(&inner, &namespace_id, &context)
         .await
         .expect("bootstrap");
-    let basis = crate::test_support::folded_manifest(&crate::test_support::namespace_store(
-        &inner,
-        &namespace_id,
-    ))
-    .await
-    .expect("fold the WAL tail");
+    let basis = crate::test_support::NamespaceFixture::new(&inner, &namespace_id, &context)
+        .folded_manifest()
+        .await
+        .expect("fold the WAL tail");
     let store = RecordingStore::new(inner, KeyPredicate::prefix(snapshot_prefix(&namespace_id)));
     let timer = Arc::new(loonfs_test_support::clock::ManualClock::new(0));
     let clock = crate::time::OperationClock::start(context.now_ms, timer.clone());

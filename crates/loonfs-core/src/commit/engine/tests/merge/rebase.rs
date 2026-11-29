@@ -44,9 +44,7 @@ async fn fork_for_rebase(
             &loonfs_test_support::test_actor(),
             &fork(),
             FORK_POINT,
-            crate::test_support::fold_before_fork(&fixture.namespace)
-                .await
-                .expect("fold the WAL tail"),
+            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .map(|outcome| {

@@ -611,11 +611,13 @@ async fn a_published_fold_moves_the_position_with_its_tail() {
     )
     .await
     .expect("commit before the fold");
+    // A fold of the session's lane from the position that the engine kept,
+    // as the session's runtime folds.
+    let position = engine
+        .writer_position()
+        .expect("the position before the fold");
     let folded = crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
-        .fixture_writer_session()
-        .await
-        .expect("the writer's session")
-        .fold()
+        .fold_wal_tail_in_lane(&position, &engine.publication_lane(), &context.clock())
         .await
         .expect("a maintenance fold");
     let published = folded.published().expect("the fold publishes a manifest");

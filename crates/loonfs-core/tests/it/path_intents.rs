@@ -373,7 +373,7 @@ async fn query_driven_stat_and_list_use_metadata_view_with_delta_run_and_wal_ove
         )
         .await
         .expect("put dead");
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &context))
         .await
         .expect("base snapshot");
 
@@ -398,7 +398,7 @@ async fn query_driven_stat_and_list_use_metadata_view_with_delta_run_and_wal_ove
         .delete_path("/dead", Some(&commit_id("delete-dead")))
         .await
         .expect("delete dead");
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &context))
         .await
         .expect("delta snapshot");
 
@@ -484,7 +484,7 @@ async fn query_driven_stat_uses_exact_name_key_for_dash_containing_siblings() {
         )
         .await
         .expect("put report-2024");
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &context))
         .await
         .expect("snapshot");
 
@@ -559,7 +559,7 @@ async fn wide_directory_listing_resolves_tail_unbinds_cross_directory_renames_an
             .await
             .expect("rebind file");
     }
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &context))
         .await
         .expect("snapshot wide dir");
 
@@ -687,7 +687,7 @@ async fn query_driven_directory_page_merges_manifest_and_tail_visible_children()
         .delete_path("/docs/dead", Some(&commit_id("delete-dead")))
         .await
         .expect("delete dead");
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &context))
         .await
         .expect("snapshot manifest children");
 
@@ -822,7 +822,7 @@ async fn revision_history_and_change_feed_name_the_same_supplied_commit() {
         )
         .await
         .expect("commit file mutation");
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &context))
         .await
         .expect("snapshot committed row");
 
@@ -2537,7 +2537,7 @@ async fn listed_revisions_follow_moves_writes_and_restores_across_a_fold() {
     );
     assert!(unfolded[0].content_ref().is_some());
 
-    create_snapshot(&store, &namespace_id, &context)
+    create_snapshot(&namespace_fixture(&store, &namespace_id, &context))
         .await
         .expect("fold the tail");
     let revision_keys: std::collections::BTreeSet<String> = namespace_store(&store, &namespace_id)
@@ -2593,10 +2593,7 @@ async fn a_view_below_the_manifest_head_lists_every_revision_of_a_file_once() {
         // The manifest holds revisions 1 to 8, and the WAL tail holds 9
         // and 10.
         if revision == 8 {
-            namespace_engine(&store, &namespace_id, &context)
-                .fold_in_new_session()
-                .await
-                .expect("fold");
+            fixture.folded_manifest().await.expect("fold");
         }
     }
     let inode_id = resolve_path(&store, &namespace_id, "/docs/rev.txt")

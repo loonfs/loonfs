@@ -2,7 +2,9 @@
 //! against the merged-into namespace's head under the conflict rule, and the
 //! commit that applies it in the order that its changes need.
 
-use crate::common::{default_writer, namespace_engine, read_context, resolve_path, submit_commit};
+use crate::common::{
+    default_writer, namespace_engine, namespace_fixture, read_context, resolve_path, submit_commit,
+};
 use loonfs_core::publish::{CommitIntent, FilesystemOperation};
 use loonfs_core::test_support::{
     administrator_of, namespace_store_with_segment_cache, NamespaceFixture, WriterAt,
@@ -108,11 +110,10 @@ impl Family {
                     .await
                     .expect("find the fork target"),
                 &loonfs_test_support::test_actor(),
-                loonfs_core::test_support::fold_before_fork(
-                    &loonfs_core::test_support::namespace_store(&self.store, &self.main),
-                )
-                .await
-                .expect("fold the WAL tail"),
+                self.main()
+                    .fold_before_fork()
+                    .await
+                    .expect("fold the WAL tail"),
             )
             .await
             .expect("fork main");
@@ -297,9 +298,9 @@ impl Family {
     /// Advances `namespace_id`'s retention floor to its folded head, and
     /// returns the floor.
     async fn advance_floor(&self, namespace_id: &NamespaceId) -> CommitSeq {
-        let engine = namespace_engine(&self.store, namespace_id, &self.writer);
-        engine.fold_in_new_session().await.expect("fold");
-        engine
+        let fixture = namespace_fixture(&self.store, namespace_id, &self.writer);
+        fixture.folded_manifest().await.expect("fold");
+        fixture
             .advance_retention_floor(RetentionTarget::Head)
             .await
             .expect("advance the floor")
@@ -1848,6 +1849,9 @@ async fn replace_old_and_keep_its_file(family: &Family) {
         .commit(&family.fork, create_directory("/old"))
         .await
         .expect("create the new directory");
+    // The commit above claimed the fork in a session of its own, so the
+    // fork's later commits go through a new fixture's session.
+    let fork = family.fork();
     fork.move_path("/old.prev/x.txt", "/old/x.txt", None)
         .await
         .expect("keep the file");

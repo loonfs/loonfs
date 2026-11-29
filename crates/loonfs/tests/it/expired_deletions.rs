@@ -24,7 +24,7 @@ async fn advance_floor_through(
     // engine's clock is that far ahead of the writer's.
     let clock = Arc::new(ManualClock::at_system_time());
     clock.advance_ms(loonfs::GC_GRACE_WINDOW_MS);
-    let other_writer = loonfs_core::NamespaceWriterEngine::writer(
+    let other_writer = loonfs_core::test_support::NamespaceFixture::writer(
         loonfs_core::test_support::namespace_store_with_wall_clock(
             store.clone(),
             namespace_id,
@@ -33,7 +33,7 @@ async fn advance_floor_through(
         writer_id("other-writer"),
     );
     other_writer
-        .fold_in_new_session()
+        .folded_manifest()
         .await
         .expect("fold the deletion");
     let advanced = other_writer
