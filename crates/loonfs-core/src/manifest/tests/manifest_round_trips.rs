@@ -64,30 +64,22 @@ async fn a_publish_projection_fold_writes_the_replayed_tail_rows() {
             .expect("load store projection")
             .tail_state,
     );
-    let head = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_read_state()
+    // The writer's session claims the namespace and loads its position, as
+    // its first unit does.
+    let mut session = crate::publish::NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        context.writer_id.clone(),
+    );
+    let position = session
+        .load_position_alone()
         .await
-        .expect("load head");
-    let acquired_writer = crate::namespace::writer_epoch::AcquiredWriter {
-        writer_id: context.writer_id.clone(),
-        writer_epoch: head.writer_epoch,
-    };
-    // The view's discovery confirms its basis after this observation.
-    let basis_checked = crate::test_support::observed_now();
-    let position = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_publish_metadata_view(
-            acquired_writer,
-            crate::commit::publish_view::ViewStart::Load,
-            basis_checked,
-        )
-        .await
-        .expect("load publish position")
-        .into_position();
+        .expect("load publish position");
 
     let input = position;
     let response = crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_wal_tail_in_new_lane(
+        .fold_wal_tail_in_lane(
             &input,
+            &session.publication_lane(),
             &crate::time::OperationClock::start(
                 0,
                 Arc::new(crate::time::StdMonotonicTimer::default()),

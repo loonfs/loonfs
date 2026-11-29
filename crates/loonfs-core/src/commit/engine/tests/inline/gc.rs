@@ -76,7 +76,8 @@ async fn gc_keeps_inline_wal_until_fold_publication_then_reads_use_objects() {
     let deadline = crate::time::OperationClock::start(0, timer.clone());
     let namespace = crate::test_support::namespace_store(&blocked, namespace_id);
     let position = engine.writer_position().expect("a writer position");
-    let fold = namespace.fold_wal_tail_in_new_lane(&position, &deadline);
+    let lane = engine.publication_lane();
+    let fold = namespace.fold_wal_tail_in_lane(&position, &lane, &deadline);
     let collect_during_fold = async {
         blocked.wait_until_blocked().await;
         assert!(crate::test_support::span_object_keys(
@@ -134,7 +135,8 @@ async fn a_fenced_fold_leaves_the_new_writers_fold_of_its_tail_readable() {
     blocked.block_next();
     let deadline = crate::time::OperationClock::start(0, Arc::new(StdMonotonicTimer::default()));
     let namespace = crate::test_support::namespace_store(&blocked, namespace_id);
-    let fenced = namespace.fold_wal_tail_in_new_lane(&input, &deadline);
+    let lane = engine.publication_lane();
+    let fenced = namespace.fold_wal_tail_in_lane(&input, &lane, &deadline);
     let new_writer = async {
         blocked.wait_until_blocked().await;
         let folded = crate::test_support::namespace_store(&store, namespace_id)

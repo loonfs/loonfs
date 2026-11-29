@@ -719,24 +719,6 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
             .value
     }
 
-    /// Moves the position onto `manifest`, a manifest above it that a test
-    /// published outside the session's lane, or drops the position when it
-    /// can't move there (see `WriterPosition::move_to` for the rule). Only
-    /// the session's queues move the position in a runtime: a commit, a
-    /// publication of the lane, and the writer's load.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn move_position_onto(&mut self, manifest: Held<LoadedManifest>) {
-        let state = &mut self.position;
-        let Some(mut position) = state.current.take() else {
-            return;
-        };
-        if position.move_to(&manifest) {
-            state.current.set(position);
-        } else {
-            state.invalidate_projection();
-        }
-    }
-
     /// Brings the stored position up to the manifest that a publication of
     /// the session's lane recorded, as the runtime's release of the engine
     /// does, so the engine keeps no part of the tail that the publication

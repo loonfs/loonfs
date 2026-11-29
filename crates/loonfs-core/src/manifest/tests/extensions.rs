@@ -227,19 +227,6 @@ async fn fold<S: ObjectStore + Clone>(fixture: &NamespaceFixture<S>) {
     assert_eq!(folded.response.outcome, crate::FoldWalOutcome::Published);
 }
 
-/// Returns the position of the namespace's writer session, which an
-/// extension's change publishes from.
-async fn session_position<S: ObjectStore + Clone>(
-    fixture: &NamespaceFixture<S>,
-) -> crate::publish::WriterPosition {
-    fixture
-        .session()
-        .await
-        .load_position_alone()
-        .await
-        .expect("the session's position")
-}
-
 /// Checks that an extension's publication whose entry the session's own
 /// later change replaced, such as a disable, publishes nothing and returns
 /// `Superseded`, and that the next one builds on the winner.
@@ -260,11 +247,18 @@ async fn an_extension_publication_whose_entry_the_session_replaced_publishes_not
     let won = publish_entry(&fixture, "won").await;
     let winner = current_manifest(&store, &namespace_id).await;
     // The session's position follows its own publication of `won`.
-    let position = session_position(&fixture).await;
+    let lane = {
+        let mut session = fixture.session().await;
+        session
+            .load_position_alone()
+            .await
+            .expect("the session's position");
+        session.publication_lane()
+    };
 
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let lost = namespace
-        .publish_extension_in_new_lane(&position, &stale, &grep(), entry_after(&stale, "lost"))
+        .publish_extension_in_lane(&lane, &stale, &grep(), entry_after(&stale, "lost"))
         .await
         .expect("publish");
     assert!(matches!(lost.value, ExtensionPublication::Superseded));

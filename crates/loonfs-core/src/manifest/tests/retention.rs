@@ -2114,14 +2114,14 @@ async fn a_unit_whose_replaced_basis_lost_an_input_segment_returns_manifest_repl
         for key in &lost {
             store.delete(key).await.expect("delete a segment");
         }
-        let unit = crate::test_support::NamespaceFixture::new(
-            &store,
-            &namespace_id,
-            &crate::test_support::writer_at("test-writer", 0),
+        let unit = crate::NamespaceWriterEngine::writer(
+            crate::NamespaceStore {
+                run_policy: crate::test_support::one_delta_run_policy(),
+                ..crate::test_support::namespace_store(&store, &namespace_id)
+            },
+            test_context().writer_id,
         )
-        .with_run_policy(crate::test_support::one_delta_run_policy())
-        .engine()
-        .compact_in_new_lane(&position)
+        .compact_in_lane(&position, &writer.publication_lane())
         .await;
         if replaced {
             assert_matches!(unit, Err(CoreError::ManifestReplaced { .. }));
@@ -2538,13 +2538,15 @@ async fn over_budget_wal_fold_aborts_without_publishing() {
         )
         .await
         .expect("seed file");
-    let position = NamespaceCommitEngine::new(
+    let mut session = NamespaceCommitEngine::new(
         crate::test_support::namespace_store(&store, &namespace_id),
         context.writer_id.clone(),
-    )
-    .load_position_alone()
-    .await
-    .expect("the session's position");
+    );
+    let position = session
+        .load_position_alone()
+        .await
+        .expect("the session's position");
+    let lane = session.publication_lane();
     let manifest_before = crate::test_support::namespace_store(&store, &namespace_id)
         .load_current_manifest()
         .await
@@ -2567,7 +2569,7 @@ async fn over_budget_wal_fold_aborts_without_publishing() {
     );
     let overrun = OperationClock::start(0, clock);
     let Err(error) = crate::test_support::namespace_store(&store, &namespace_id)
-        .fold_wal_tail_in_new_lane(&position, &overrun)
+        .fold_wal_tail_in_lane(&position, &lane, &overrun)
         .await
     else {
         panic!("over-budget publication must abort");
