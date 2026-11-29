@@ -289,10 +289,11 @@ impl LoonFs<Writable> {
     /// `writer_session_closed`. Returns at once when the runtime has no such
     /// session for the namespace.
     ///
-    /// A host that sends a fenced request once more in a new session waits
-    /// here first. The session's stop is already set, so the wait ends once
-    /// the commits and the maintenance that the session admitted and a
-    /// running fold end.
+    /// The host's table of writer sessions in `loonfs-http` waits here when
+    /// its open finds no held session, such as after it dropped a fenced
+    /// one, before it opens a new session. The session's stop is already
+    /// set, so the wait ends once the commits and the maintenance that the
+    /// session admitted and a running fold end.
     pub async fn wait_for_ended_session(&self, namespace_id: &NamespaceId) {
         tracing::Instrument::instrument(
             self.mode.publisher.wait_for_ended_session(namespace_id),

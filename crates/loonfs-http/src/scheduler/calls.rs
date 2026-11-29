@@ -12,6 +12,7 @@ use crate::scheduler::Scheduler;
 use crate::scheduler::SchedulerInner;
 use crate::scheduler::SchedulerState;
 use crate::scheduler::MAX_GREP_STEPS_PER_INDEX_STEP;
+use crate::state::HeldSession;
 use crate::{HeldNamespace, WriterSessions};
 use futures::FutureExt as _;
 use loonfs::SharedObjectStore;
@@ -23,7 +24,6 @@ use loonfs_grep::{
     GrepBuildOutcome, GrepError, GrepProgress, GrepPublishOutcome, GrepReorganizeOutcome, GrepSteps,
 };
 
-use std::collections::hash_map::Entry;
 use std::sync::Mutex;
 use tokio::sync::SemaphorePermit;
 
@@ -32,65 +32,90 @@ impl Scheduler {
     /// its collection, or `None` when the collection failed or didn't run.
     ///
     /// The metadata, index, and retention steps run on the namespace's
-    /// writable handle: the held one, or for a namespace without a held
-    /// session, one that the sweep opens only when reads show maintenance
-    /// due (see [`Self::sweep_writer`]). A namespace that the check or the
-    /// metadata call finds deleted or missing gets only its collection.
+    /// writable handle (see [`Self::sweep_writer`]). After a call finds the
+    /// namespace deleted or missing, or the session fenced, the sweep makes
+    /// no more writer calls on the namespace and runs only its collection. A
+    /// namespace whose held session another writer fenced gets only its
+    /// collection too. While a held session's steps are running, the
+    /// sweep makes only the retention advance, beside those steps, without a
+    /// slot, and no collection.
     pub(super) async fn sweep_namespace(
         &self,
         maintenance: &Maintenance,
         namespace_id: NamespaceId,
     ) -> Option<Collected> {
         let inner = &self.inner;
-        let (claim, _permit) = self
-            .claim(&namespace_id, Overlap::LeaveRetentionAdvance)
-            .await?;
+        let Some(_claim) = self.claim(&namespace_id) else {
+            // The writer session orders the advance with the steps' fold and
+            // compaction, so the advance waits for a running fold, and for a
+            // compaction unit only while the unit publishes.
+            if let Ok(Some(writer)) = self.sweep_writer(maintenance, &namespace_id).await {
+                self.advance_retention(&writer, &namespace_id, None).await;
+            }
+            return None;
+        };
+        let _permit = self.slot().await?;
         let writer = self.sweep_writer(maintenance, &namespace_id).await;
         let entry = inner.namespaces.entry(&namespace_id);
         let entry = entry.as_deref();
         let seq = entry.and_then(|entry| lock(entry).handle.last_published_seq());
-        // The call records its own failure. The index call and the advance
-        // of a namespace that the call finds gone can only find it gone too.
+        // Each call records its own failure. After a call that finds the
+        // namespace gone or the session fenced, a later writer call can only
+        // find the same.
+        let ends_writer_calls = |result: Result<(), ErrorCode>| {
+            result.is_err_and(|code| code.is_namespace_gone() || code == ErrorCode::WriterFenced)
+        };
         if let Ok(Some(writer)) = &writer {
-            let gone = self
-                .maintain_metadata(writer, &namespace_id, entry)
-                .await
-                .is_err_and(|code| code.is_namespace_gone());
-            if !gone {
+            let mut ended = ends_writer_calls(
+                self.maintain_metadata(writer, &namespace_id, entry)
+                    .await
+                    .map(|_| ()),
+            );
+            if !ended {
                 if let Some(grep) = &inner.grep {
-                    self.maintain_index(grep, writer, &namespace_id, entry, seq)
-                        .await;
+                    ended = ends_writer_calls(
+                        self.maintain_index(grep, writer, &namespace_id, entry, seq)
+                            .await,
+                    );
                 }
+            }
+            if !ended {
                 // The advance reads only folded commits, so it runs after the
                 // metadata call, which can fold a tail at its fold age.
                 self.advance_retention(writer, &namespace_id, entry).await;
             }
         }
         drop(writer);
-        let collected = match self.gc(maintenance, &namespace_id, entry, seq).await {
+        match self.gc(maintenance, &namespace_id, entry, seq).await {
             Ok(collected) => Some(collected),
             Err(code) => code.is_namespace_gone().then(Collected::default),
-        };
-        self.finish_claim(claim).await;
-        collected
+        }
     }
 
     /// Returns the writable handle that a sweep runs a namespace's steps on:
-    /// the held session's, or for a namespace without a held session, a
-    /// session that the table opens once
-    /// [`Maintenance::due_maintenance`] shows maintenance due, or the grep
-    /// worker shows index work (see [`GrepWorker::index_due`](loonfs_grep::GrepWorker::index_due)). Returns
-    /// `None` for a namespace with nothing due, so the sweep writes nothing
-    /// to it, and the code that the check or the open failed with
-    /// otherwise, after it records the failure as a metadata call's.
+    /// the held session's while that session is open, or otherwise a session
+    /// that the table opens once [`Maintenance::due_maintenance`] shows
+    /// maintenance due, or the grep worker shows index work (see
+    /// [`GrepWorker::index_due`](loonfs_grep::GrepWorker::index_due)). The
+    /// open of a namespace whose held session is ending waits for the
+    /// session's drain.
+    ///
+    /// For a held session that another writer fenced, returns
+    /// `writer_fenced` and records no failure. For a namespace with nothing
+    /// due, returns `None`, so the sweep writes nothing to it. When the check
+    /// or the open fails, records the failure as a metadata call's and
+    /// returns its code.
     async fn sweep_writer(
         &self,
         maintenance: &Maintenance,
         namespace_id: &NamespaceId,
     ) -> Result<Option<Namespace<Writable>>, ErrorCode> {
         let inner = &self.inner;
-        if let Some(entry) = inner.namespaces.entry(namespace_id) {
-            return Ok(Some(lock(&entry).handle.clone()));
+        let held = inner.namespaces.entry(namespace_id);
+        match held.as_deref().map(|entry| lock(entry).session()) {
+            Some(HeldSession::Open(writer)) => return Ok(Some(writer)),
+            Some(HeldSession::Fenced) => return Err(ErrorCode::WriterFenced),
+            Some(HeldSession::Ending) | None => {}
         }
         let failure = |error: loonfs::Error| CallFailure::error(error.code(), error);
         let opened = async {
@@ -186,7 +211,7 @@ impl Scheduler {
     }
 
     /// Makes one index call on `writer`, the namespace's writable handle,
-    /// and returns whether it found the namespace gone.
+    /// and returns the code that it failed with, if it failed.
     pub(super) async fn maintain_index(
         &self,
         grep: &GrepIndexing,
@@ -194,7 +219,7 @@ impl Scheduler {
         namespace_id: &NamespaceId,
         entry: Option<&Mutex<HeldNamespace<SchedulerState>>>,
         seq: Option<CommitSeq>,
-    ) -> bool {
+    ) -> Result<(), ErrorCode> {
         if let Some(entry) = entry {
             lock(entry).index_dirty = false;
         }
@@ -210,10 +235,7 @@ impl Scheduler {
                 .map(|result| result.map_err(|error| CallFailure::error(error.code(), error))),
         )
         .await;
-        let gone = result
-            .as_ref()
-            .err()
-            .is_some_and(CallFailure::namespace_gone);
+        let failed = result.as_ref().err().map(CallFailure::code);
         build.caught_up = self
             .record_call(namespace_id, entry, MaintenanceCall::GrepIndex, result, 0)
             .unwrap_or(false);
@@ -222,59 +244,29 @@ impl Scheduler {
                 lock(entry).host_state.indexed_seq = seq;
             }
         }
-        gone
+        failed.map_or(Ok(()), Err)
     }
 
-    /// Claims the namespace for one run of its steps and waits for a slot.
-    /// Returns `None` when other steps have the namespace, which `overlap`
-    /// may leave the retention advance to, or when the scheduler stops
-    /// first.
-    pub(super) async fn claim<'a>(
-        &'a self,
-        namespace_id: &NamespaceId,
-        overlap: Overlap,
-    ) -> Option<(ClaimedNamespace<'a>, SemaphorePermit<'a>)> {
+    /// Claims the namespace for one run of its steps. Returns `None` when
+    /// other steps of the namespace are running.
+    pub(super) fn claim(&self, namespace_id: &NamespaceId) -> Option<ClaimedNamespace<'_>> {
         let inner = &self.inner;
-        match lock(&inner.claims).entry(namespace_id.clone()) {
-            Entry::Occupied(mut claim) => {
-                if overlap == Overlap::LeaveRetentionAdvance {
-                    claim.insert(Claim::RetentionAdvanceLeft);
-                }
-                return None;
-            }
-            Entry::Vacant(free) => {
-                free.insert(Claim::Claimed);
-            }
-        }
-        let claimed = ClaimedNamespace {
-            inner,
-            namespace_id: namespace_id.clone(),
-            released: false,
-        };
-        let permit = tokio::select! {
-            biased;
-            () = inner.stop.cancelled() => return None,
-            permit = inner.slots.acquire() => permit.ok()?,
-        };
-        Some((claimed, permit))
+        lock(&inner.claims)
+            .insert(namespace_id.clone())
+            .then(|| ClaimedNamespace {
+                inner,
+                namespace_id: namespace_id.clone(),
+            })
     }
 
-    /// Makes the retention advance that sweeps left to the claim's steps,
-    /// then releases the namespace. The check and the release share the
-    /// claims lock with a sweep's claim, so a sweep either leaves its advance
-    /// before the release or claims the namespace itself after it.
-    pub(super) async fn finish_claim(&self, mut claimed: ClaimedNamespace<'_>) {
-        // Each turn makes the advance that one sweep left while these steps
-        // had the namespace, so the loop turns once for each sweep that
-        // overlaps the steps. Only the steps of a held session overlap a
-        // sweep, so the advance runs on the held session's handle.
-        while claimed.release_unless_retention_due() {
-            let Some(entry) = self.inner.namespaces.entry(&claimed.namespace_id) else {
-                continue;
-            };
-            let writer = lock(&entry).handle.clone();
-            self.advance_retention(&writer, &claimed.namespace_id, Some(&entry))
-                .await;
+    /// Waits for one of the slots that sweeps and session steps share.
+    /// Returns `None` when the scheduler stops first.
+    pub(super) async fn slot(&self) -> Option<SemaphorePermit<'_>> {
+        let inner = &self.inner;
+        tokio::select! {
+            biased;
+            () = inner.stop.cancelled() => None,
+            permit = inner.slots.acquire() => permit.ok(),
         }
     }
 
@@ -457,58 +449,14 @@ impl Drop for IndexBuild<'_> {
     }
 }
 
-/// How the scheduler's claims map records a namespace whose steps are
-/// running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Claim {
-    /// Steps have the namespace.
-    Claimed,
-    /// Steps have the namespace, and a sweep that reached it left its
-    /// retention advance to those steps.
-    RetentionAdvanceLeft,
-}
-
-/// What a claim does when other steps have the namespace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Overlap {
-    /// Skip the namespace.
-    Skip,
-    /// Skip the namespace, and let the steps in progress make the retention
-    /// advance.
-    LeaveRetentionAdvance,
-}
-
-/// One claim on a namespace. Dropping it releases the namespace, and
-/// [`Scheduler::finish_claim`] releases it after the advances that sweeps
-/// left.
+/// One claim on a namespace. Dropping it releases the namespace.
 pub(super) struct ClaimedNamespace<'scheduler> {
     inner: &'scheduler SchedulerInner,
     namespace_id: NamespaceId,
-    released: bool,
-}
-
-impl ClaimedNamespace<'_> {
-    /// Releases the namespace, unless a sweep left its retention advance to
-    /// these steps. Then clears that mark, keeps the namespace, and returns
-    /// `true`.
-    fn release_unless_retention_due(&mut self) -> bool {
-        let mut claims = lock(&self.inner.claims);
-        let claim = claims
-            .get_mut(&self.namespace_id)
-            .expect("a claimed namespace should stay in the claims map until it's released");
-        if std::mem::replace(claim, Claim::Claimed) == Claim::RetentionAdvanceLeft {
-            return true;
-        }
-        claims.remove(&self.namespace_id);
-        self.released = true;
-        false
-    }
 }
 
 impl Drop for ClaimedNamespace<'_> {
     fn drop(&mut self) {
-        if !self.released {
-            lock(&self.inner.claims).remove(&self.namespace_id);
-        }
+        lock(&self.inner.claims).remove(&self.namespace_id);
     }
 }

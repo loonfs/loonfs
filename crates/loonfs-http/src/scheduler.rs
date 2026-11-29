@@ -1,7 +1,6 @@
 //! The maintenance scheduler: the due steps of each open session, and the
 //! sweeps that list every namespace and every pool in the store.
 
-use crate::scheduler::calls::Claim;
 use crate::scheduler::metrics::SchedulerMetrics;
 use crate::scheduler::retries::CallFailure;
 use crate::{HostState, Namespaces};
@@ -12,7 +11,7 @@ use loonfs_grep::{GramIndexBuildPolicy, GrepWorker};
 use loonfs_objectstore::layout::{list_namespace_ids, list_pool_ids, MAX_NAMESPACE_IDS_PER_PAGE};
 use loonfs_objectstore::ObjectStoreError;
 use loonfs_types::{panic_message, EffectiveLimit, MonotonicTimer};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::panic::AssertUnwindSafe;
@@ -154,16 +153,21 @@ pub(crate) struct StepRetry {
 /// A sweep runs at start and then every `sweep_interval_ms`, beside the
 /// session steps. It covers namespaces without held sessions and garbage
 /// still inside its grace window. For a namespace without a held session,
-/// the sweep first reads what maintenance is due (see
+/// or with one that's ending, the sweep first reads what maintenance is due (see
 /// [`Maintenance::due_maintenance`], and on a server with grep,
 /// [`GrepWorker::index_due`](loonfs_grep::GrepWorker::index_due)), and it
 /// opens a held session only for a namespace with a fold, a compaction
 /// unit, a retention advance, or index work due. The session claims the
 /// namespace at its first publication, so a sweep over a namespace with
-/// nothing due writes nothing to it. It runs the metadata, index, and retention steps of
+/// nothing due writes nothing to it. The open of a namespace whose held
+/// session is ending waits for the session's drain. It runs the metadata, index, and retention steps of
 /// every namespace that it holds a session for or opened one for, and it
 /// doesn't wait for a held entry's retry times. A namespace that the check or
-/// the metadata call finds deleted or missing gets only its collection. A
+/// a call finds deleted or missing gets only its collection. A fence means
+/// that another writer serves the namespace, so a sweep doesn't claim the
+/// namespace back. The sweep makes no writer call on a namespace whose held
+/// session is fenced, and after a call meets a fence it makes no more writer
+/// calls on the namespace. A
 /// namespace without a held entry keeps no retry state, because the next
 /// sweep is its retry.
 ///
@@ -174,10 +178,11 @@ pub(crate) struct StepRetry {
 /// publishes a manifest, and a window measured in days needs no finer
 /// schedule than the sweep. A namespace whose floor already reached its
 /// cutoff publishes nothing. When a sweep reaches a namespace whose session
-/// steps are running, it leaves the advance to those steps, which make the
-/// advance after they finish. The sweep can't wait for steps that may be
-/// running a long compaction, and skipping the day's advance would make the
-/// window a day longer for exactly the namespaces that are busiest.
+/// steps are running, it makes only the advance, beside those steps, on the
+/// namespace's writer session and without a slot. The session orders the
+/// advance with the steps' fold and compaction, so the sweep doesn't wait
+/// for a long compaction, and the busiest namespaces don't miss the day's
+/// advance.
 ///
 /// An advance whose floor moves folds the namespace through its writer
 /// session, and then pauses the session's commits for the fold of what
@@ -317,7 +322,7 @@ struct SchedulerInner {
     timer: Arc<dyn MonotonicTimer>,
     config: SchedulerConfig,
     /// The namespaces whose steps are running.
-    claims: Mutex<HashMap<NamespaceId, Claim>>,
+    claims: Mutex<HashSet<NamespaceId>>,
     slots: Semaphore,
     page_limit: EffectiveLimit,
     stop: MaintenanceCancellation,
@@ -397,7 +402,8 @@ impl Scheduler {
     /// pool doesn't stop the sweep, and a listing failure stops it from
     /// starting more namespaces or pools. The report isn't complete after a
     /// failed listing, a listing that the stop cut short, a failed
-    /// collection, or a namespace that the sweep left to its running steps.
+    /// collection, or a namespace whose session steps were running, which the
+    /// sweep doesn't collect.
     /// After the [`Scheduler`] is stopped, no namespace starts its steps, no
     /// pool starts its collection, and a running compaction unit stops at its
     /// next block.

@@ -1,15 +1,13 @@
 //! The steps that the scheduler runs for each held session, and the two
 //! host intervals.
 
-use super::calls::Overlap;
 use super::retries::{CallFailure, MaintenanceCall};
 use super::{contain, lock, RunningScheduler, Scheduler, SchedulerState};
+use crate::state::HeldSession;
 use crate::HeldNamespace;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
-use loonfs::{
-    CommitSeq, ErrorCode, MetadataMaintenanceOutcome, NamespaceId, NamespaceSessionStatus,
-};
+use loonfs::{CommitSeq, ErrorCode, MetadataMaintenanceOutcome, NamespaceId};
 use std::collections::HashSet;
 use std::time::Duration;
 use tokio::time::MissedTickBehavior;
@@ -55,17 +53,19 @@ impl Scheduler {
         held_ids(&self.inner.namespaces)
     }
 
-    /// Runs the session's due steps, then the retention advance that a sweep
-    /// left to these steps, if it left one.
+    /// Runs the session's due steps, unless other steps of the namespace are
+    /// running.
     async fn run_session(&self, namespace_id: NamespaceId) {
-        let Some((claim, _permit)) = self.claim(&namespace_id, Overlap::Skip).await else {
+        let Some(_claim) = self.claim(&namespace_id) else {
+            return;
+        };
+        let Some(_permit) = self.slot().await else {
             return;
         };
         // Boxed for the same reason as the retention advance: the spawned
         // scheduler's `Send` check overflows on the unboxed due step inside
         // this future.
         self.run_session_steps(&namespace_id).boxed().await;
-        self.finish_claim(claim).await;
     }
 
     /// Runs the session's metadata step, and then the first due step of
@@ -81,8 +81,8 @@ impl Scheduler {
     /// with a commit at every interval has index work at every interval. A
     /// session that was closed or fenced, or whose namespace is gone, closes as
     /// soon as no caller has its handle. The metadata and collection steps
-    /// run on the session's writable handle, which the step clones and drops
-    /// before the close step.
+    /// run on the session's writable handle, which the step clones only while
+    /// the session is open and drops before the close step.
     ///
     /// A close that fails or panics counts as a failed `close` call, and the
     /// next maintenance interval tries again.
@@ -91,25 +91,27 @@ impl Scheduler {
         let Some(entry) = inner.namespaces.entry(namespace_id) else {
             return;
         };
-        let (writer, seq, open, positioned, metadata_due) = {
+        let (writer, seq, positioned, metadata_due) = {
             let held = lock(&entry);
             let positioned = held.handle.has_current_writer_position();
             (
-                held.handle.clone(),
+                match held.session() {
+                    HeldSession::Open(writer) => Some(writer),
+                    HeldSession::Fenced | HeldSession::Ending => None,
+                },
                 held.handle.last_published_seq(),
-                held.handle.session_status() == NamespaceSessionStatus::Open,
                 positioned,
                 metadata_due(&held, positioned, inner.timer.monotonic_now_ms()),
             )
         };
-        let metadata = if open && metadata_due {
-            Some(
-                self.maintain_metadata(&writer, namespace_id, Some(&entry))
+        let metadata = match &writer {
+            Some(writer) if metadata_due => Some(
+                self.maintain_metadata(writer, namespace_id, Some(&entry))
                     .await,
-            )
-        } else {
-            None
+            ),
+            _ => None,
         };
+        let open = writer.is_some();
         // The close step checks that the table's handle is the only one.
         drop(writer);
         let due = match metadata {
@@ -144,15 +146,17 @@ impl Scheduler {
                 .await
                 .is_err_and(ErrorCode::is_namespace_gone)
                 .then_some(Close::Ended),
-            Due::Index => match &inner.grep {
-                Some(grep) => {
-                    let writer = lock(&entry).handle.clone();
-                    self.maintain_index(grep, &writer, namespace_id, Some(&entry), seq)
+            Due::Index => {
+                let session = lock(&entry).session();
+                match (&inner.grep, session) {
+                    (Some(grep), HeldSession::Open(writer)) => self
+                        .maintain_index(grep, &writer, namespace_id, Some(&entry), seq)
                         .await
-                        .then_some(Close::Ended)
+                        .is_err_and(ErrorCode::is_namespace_gone)
+                        .then_some(Close::Ended),
+                    _ => None,
                 }
-                None => None,
-            },
+            }
             Due::Close(close) => Some(close),
         };
         if let Some(close) = close {
