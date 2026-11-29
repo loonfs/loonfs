@@ -1,7 +1,47 @@
 //! Derived retirement deadlines and outstanding multipart uploads.
 
 use super::*;
+use crate::gc::families::CandidateFamily;
+use crate::namespace::control::LoadedManifest;
 use loonfs_types::format::control::ManifestBoundary;
+
+/// Returns the earliest provider timestamp among the objects that a
+/// collection of a deleted namespace, whose current manifest is `tombstone`,
+/// keeps only for their age: the manifests, data WAL objects and segments
+/// under the namespace's prefix, without the tombstone, the segments that it
+/// lists, and the fences. (A deleted namespace protects no data WAL object,
+/// and a namespace without snapshots keeps no other manifest as a root.)
+async fn oldest_unreferenced_candidate_at_ms<S: ObjectStore>(
+    store: &S,
+    namespace_id: &NamespaceId,
+    tombstone: &LoadedManifest,
+) -> u64 {
+    let referenced = crate::manifest::tests::segment_keys(tombstone);
+    let entries: Vec<_> = store
+        .list_entries_from_stream(
+            &loonfs_objectstore::keys::namespace_prefix(namespace_id),
+            None,
+        )
+        .collect()
+        .await;
+    entries
+        .into_iter()
+        .map(|entry| entry.expect("list namespace"))
+        .filter(|entry| {
+            entry.key != tombstone.object_key
+                && !referenced.contains(&entry.key)
+                && CandidateFamily::ALL
+                    .into_iter()
+                    .any(|family| family.recognizes(&entry.key) && !family.is_fence(entry))
+        })
+        .map(|entry| {
+            entry
+                .last_modified_at_ms
+                .expect("local fs provides timestamps")
+        })
+        .min()
+        .expect("the namespace has an unreferenced candidate")
+}
 
 #[tokio::test]
 async fn deleted_namespace_uses_its_deletion_clock_without_publishing_a_manifest() {
@@ -16,6 +56,7 @@ async fn deleted_namespace_uses_its_deletion_clock_without_publishing_a_manifest
         .load_current_manifest()
         .await
         .expect("tombstone");
+    let oldest_at_ms = oldest_unreferenced_candidate_at_ms(&store, &namespace_id, &before).await;
     store.reset();
     let waiting = crate::test_support::namespace_store(&store, &namespace_id)
         .gc(&context(deadline.now_ms - 1).clock())
@@ -27,7 +68,13 @@ async fn deleted_namespace_uses_its_deletion_clock_without_publishing_a_manifest
         .gc(&deadline.clock())
         .await
         .expect("at deadline");
-    assert_eq!(reclaimed.next_reclamation_at_ms, None);
+    // The provider's timestamps are later than the test's clock, so the
+    // collection reports when the oldest object that it kept becomes old
+    // enough, and no longer the deadline.
+    assert_eq!(
+        reclaimed.next_reclamation_at_ms,
+        Some(oldest_at_ms + GC_GRACE_WINDOW_MS)
+    );
     // A namespace created without a source has no fork snapshot, so its
     // retirement deletes only its member entry, and its content stays for the
     // pool's collection.

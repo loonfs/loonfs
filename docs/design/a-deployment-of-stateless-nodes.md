@@ -89,13 +89,13 @@ The way a worker finds the namespaces that have work is the deployment's own. A 
 | The build | None | The worker's build call. |
 | The install | None | The `install` job. |
 | The collection | The `gc` jobs of a namespace and of a pool | Unchanged. |
-| What remains due after a call, and the earliest time at which more becomes due | The `metadata` job's `outcome` (`due` or `caught_up`). The library's `MetadataMaintenanceReport::next_due_at_ms`, on the runtime's monotonic timer, when a tail that waits for its fold age is the only work left. The collection's `next_reclamation_at_ms`, which leaves out objects kept for their provider age and fork snapshots. | Every job's response reports what remains due and `next_due_at_ms`, the earliest time at which more becomes due. |
+| What remains due after a call, and the earliest time at which more becomes due | The `metadata` job's `outcome` (`due` or `caught_up`). The library's `MetadataMaintenanceReport::next_due_at_ms`, on the runtime's monotonic timer, when a tail that waits for its fold age is the only work left. The collection's `next_reclamation_at_ms`, the earliest time at which a later collection can reclaim something that the collection kept, which leaves out fork snapshots. | Every job's response reports what remains due and `next_due_at_ms`, the earliest time at which more becomes due. |
 
 The earliest time at which more becomes due is a Unix time in milliseconds on the wall clock, because the process that reads it is another process, whose monotonic timer has no relation to the node's. Each one comes from reads that the call already makes:
 
 - **A fold that waits for the tail's age.** The oldest unfolded commit's `committed_at_ms` plus the fold age.
 - **The next retention advance.** The `committed_at_ms` of the first commit above the new floor plus the namespace's window. (No advance passes a commit younger than the 24-hour [grace window](../specs/glossary.md#grace-window), but a window is at least as long as the grace window, so that bound is never later.) The advance's cutoff walk stops at that commit, so the advance has already read it.
-- **The next object that becomes reclaimable.** The earliest provider timestamp among the objects that the collection kept for their age (`within_grace_window`), plus the grace window, together with the timed windows that `next_reclamation_at_ms` covers today. The listing returns those timestamps, so this costs no request.
+- **The next object that becomes reclaimable.** The collection's `next_reclamation_at_ms`, which is the earliest provider timestamp among the objects that the collection kept for their age (`within_grace_window`), plus the grace window, together with the timed windows of snapshots, retirement, initializing namespaces and upload sessions. The listing returns those timestamps, so this costs no request.
 
 ## The collection pass
 

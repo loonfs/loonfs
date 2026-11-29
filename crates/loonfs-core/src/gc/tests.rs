@@ -469,15 +469,13 @@ async fn a_retired_namespace_keeps_its_boundary_fences_and_unrecognized_keys() {
     let young = collect(&store, &namespace_id, &within_window).await;
     assert_eq!(young.deleted.manifests, 0);
     assert_eq!(young.retained.within_grace_window, 1);
-    let later =
-        context(now_after_newest_object(&store, &namespace_id, GC_GRACE_WINDOW_MS + 1).await);
-    assert_eq!(
-        collect(&store, &namespace_id, &later)
-            .await
-            .deleted
-            .manifests,
-        1
-    );
+    // The late object's provider age reaches the grace window one
+    // millisecond later, and a collection at that time deletes it.
+    let reclaimable_at_ms = within_window.now_ms + 1;
+    assert_eq!(young.next_reclamation_at_ms, Some(reclaimable_at_ms));
+    let reclaimed = collect(&store, &namespace_id, &context(reclaimable_at_ms)).await;
+    assert_eq!(reclaimed.deleted.manifests, 1);
+    assert_eq!(reclaimed.next_reclamation_at_ms, None);
     assert_eq!(keys().await, remaining);
 }
 
