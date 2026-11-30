@@ -62,8 +62,8 @@ impl NamespacePublisher {
     /// a close, a fence or a delete of the session does, after
     /// [`MAX_REFUSED_COMPACTION_UNITS`] refused units in a row, or after it
     /// publishes [`MAX_COMPACTION_UNITS_PER_CALL`] units. `cancellation`
-    /// stops the loop before its next unit, and a unit in progress at its
-    /// next block. The response's
+    /// stops the loop before its next unit, and a unit in progress before its
+    /// turn in the publication lane (see [`Self::compact_once`]). The response's
     /// outcome is [`MetadataMaintenanceOutcome::CaughtUp`] only when the call
     /// stopped because no unit was due.
     pub(super) async fn compact_namespace(
@@ -176,6 +176,11 @@ impl NamespacePublisher {
     /// [`Self::install_verified`]). A unit's refusal isn't confirmed by the
     /// session's check, because the loop that runs the unit returns only how
     /// many units published.
+    /// `cancellation` ends those HEADs and the wait for the lane too, so a
+    /// unit cancelled before its turn returns `Cancelled` without waiting for
+    /// a slow store or for the session's other publications. In its turn,
+    /// the install checks `cancellation` once more before it publishes, and
+    /// a publication that has started runs to its end.
     pub(super) async fn compact_once(
         &self,
         observed: Option<Held<LoadedManifest>>,
