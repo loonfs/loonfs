@@ -26,7 +26,7 @@ use loonfs_types::format::manifest::{
 use loonfs_types::{Checksum, NamespaceId, RunNo};
 use std::collections::BTreeSet;
 
-pub use loonfs_types::InstallRefusal;
+pub use loonfs_types::{InstallRefusal, InstallRefusedError};
 
 /// Returns the refusal for `error`, an error of the publication of an
 /// install's manifest, when the publication sent no put because the build's

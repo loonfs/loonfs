@@ -410,8 +410,10 @@ pub(super) fn log_unit_outcome(
 
 /// A token that stops the maintenance that takes it.
 ///
-/// It stops a compaction unit at its next block, and it ends the waits of a
-/// unit, a fold or a snapshot for a lock or a permit. A host's call has one,
+/// It stops a compaction unit's build at its next block, it ends the HEADs
+/// of the unit's install and its wait for its turn in the publication lane,
+/// and it ends the waits of a unit, a fold or a snapshot for a lock or a
+/// permit. A host's call has one,
 /// and so does a writer session, whose stop the session's close, its fence
 /// and the runtime's shutdown set. Clones share one state.
 #[derive(Debug, Clone, Default)]

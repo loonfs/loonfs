@@ -120,8 +120,11 @@ impl Namespace<Writable> {
     /// of its position means that another process claimed the namespace,
     /// and the check returns `writer_fenced`. When a manifest that another
     /// writer published is in the way of the put, the call returns
-    /// `writer_fenced` too. A session that is closed, fenced or shutting down
-    /// by the install's turn returns its refusal.
+    /// `writer_fenced` too. A close, a fence or the runtime's shutdown ends
+    /// the output HEADs and the wait for the lane at once, and the call
+    /// returns the session's refusal (`writer_session_closed`,
+    /// `writer_fenced` or `shutting_down`), as it does when the session is
+    /// stopped by the install's turn.
     ///
     /// An install that publishes reports the reference of the manifest that
     /// it published and whether a compaction unit is due on it, so a caller

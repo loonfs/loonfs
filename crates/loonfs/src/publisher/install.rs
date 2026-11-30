@@ -17,8 +17,8 @@ use loonfs_core::{
 pub(super) enum TurnInstall {
     /// The install published its manifest or refused the result.
     Ended(InstallTurnOutcome),
-    /// The install's cancellation was set by its turn, so it published
-    /// nothing.
+    /// The install's cancellation was set during its checks of the outputs,
+    /// its wait for its turn, or by its turn, so it published nothing.
     Cancelled,
 }
 
@@ -55,9 +55,13 @@ impl NamespacePublisher {
     /// a host's reads never hold up an install. A build of another namespace
     /// returns `invalid_request` there, before anything is claimed. The
     /// install then publishes in one turn of the lane, after a claim when the
-    /// session has no writer epoch (see [`Self::lane_turn`]), and publishes
-    /// nothing when `cancellation` is set by the turn (see
+    /// session has no writer epoch (see [`Self::lane_turn`]). `cancellation`
+    /// ends the HEADs and the wait for the lane at once, so a slow store or
+    /// the session's other publications don't hold up a close or the
+    /// runtime's shutdown, and the install publishes nothing when
+    /// `cancellation` is set by its turn (see
     /// [`NamespaceStore::install_in_turn`](loonfs_core::NamespaceStore::install_in_turn)).
+    /// A publication that has started runs to its end.
     /// The lane orders this install after every other publication of the
     /// session, so of two installs of results with the same inputs, the
     /// second finds its inputs gone.
@@ -90,9 +94,16 @@ impl NamespacePublisher {
         cancellation: &MaintenanceCancellation,
         confirmation: Confirmation,
     ) -> Result<TurnInstall> {
-        let verified = match self.namespace_store().verify_build(build).await? {
-            Ok(verified) => verified,
-            Err(refusal) => return Ok(TurnInstall::Ended(InstallTurnOutcome::Refused(refusal))),
+        let namespace = self.namespace_store();
+        let verified = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(TurnInstall::Cancelled),
+            verified = namespace.verify_build(build) => match verified? {
+                Ok(verified) => verified,
+                Err(refusal) => {
+                    return Ok(TurnInstall::Ended(InstallTurnOutcome::Refused(refusal)))
+                }
+            },
         };
         let verified = &verified;
         match confirmation {
@@ -116,7 +127,11 @@ impl NamespacePublisher {
         verified: &VerifiedBuild,
         cancellation: &MaintenanceCancellation,
     ) -> Result<UnitReport<TurnInstall>> {
-        let mut lane = self.lock_lane().await;
+        let mut lane = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Ok(UnitReport::from_store(TurnInstall::Cancelled)),
+            lane = self.lock_lane() => lane,
+        };
         let turn = self.lane_turn(&mut lane).await?;
         if cancellation.is_cancelled() {
             return Ok(UnitReport::from_store(TurnInstall::Cancelled));
@@ -187,8 +202,10 @@ impl AdmittedMaintenance<'_> {
     /// maintenance (see [`crate::Namespace::install`]), and confirms a
     /// refusal from the install's turn with the session's check before it
     /// returns it, so a session that another writer fenced returns
-    /// `writer_fenced`. A session whose stop is set by the turn returns its
-    /// refusal, such as `writer_session_closed`.
+    /// `writer_fenced`. The session's stop stands for the install's
+    /// cancellation, so a session whose stop is set before the install's
+    /// publication starts returns its refusal, such as
+    /// `writer_session_closed`, without waiting for the HEADs or the lane.
     pub(crate) async fn install(&self, build: Build) -> Result<InstallOutcome> {
         let publisher = self.publisher();
         let account = InstallAccount {

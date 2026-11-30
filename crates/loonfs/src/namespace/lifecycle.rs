@@ -140,8 +140,10 @@ impl Namespace<Writable> {
     /// session's fold and compaction, and ends the session.
     ///
     /// The compaction stops at once while it waits for a compaction permit,
-    /// and at its next block while it runs a unit, so close never waits for
-    /// another session's compaction. From the moment this is called, commits
+    /// at its next block while it builds a unit, and at once while the unit's
+    /// install checks its outputs or waits for its turn in the publication
+    /// lane, so close never waits for another session's compaction or for a
+    /// slow store's HEAD. From the moment this is called, commits
     /// and deletes through every clone of this handle fail with
     /// `writer_session_closed`, and so does [`LoonFs::open_namespace`] for
     /// this namespace until the drain and the fold finish.

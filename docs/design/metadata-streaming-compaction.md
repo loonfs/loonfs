@@ -88,6 +88,6 @@ Unreferenced output follows the same collection age rule whether the unit failed
 
 Every unit uses one of the compaction permits in the runtime's execution budget (two by default) while it runs. An embedding application sets the limit with `ExecutionBudgetBuilder::max_concurrent_compactions`, and it can share one budget across runtimes.
 
-Shutdown cancels a unit between blocks and at finalization, so a fetch or write that's in progress finishes first. A replacement process plans again from the current manifest, instead of resuming the partial output.
+Shutdown cancels a unit's build between blocks, so a fetch or write that's in progress finishes first. It cancels the unit's install at once while the install sends its HEADs or waits for its turn in the publication lane, so a slow store doesn't delay the shutdown, and it lets an install that has started its publication run to its end. A replacement process plans again from the current manifest, instead of resuming the partial output.
 
 Why doesn't a replacement process resume the partial output? Resuming would need a record of compaction progress in the durable format. Planning again keeps that progress out of the format, and the cost is the repeated I/O.
