@@ -33,6 +33,7 @@ mod admission;
 mod compaction;
 mod deletion;
 mod folds;
+mod install;
 mod maintenance;
 pub(crate) mod metrics;
 mod position;

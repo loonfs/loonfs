@@ -4,7 +4,7 @@
 use crate::compaction::group_compaction::{run_metadata_compaction, GroupCompactionReport};
 use crate::compaction::kept_inodes::{load_kept_inode_filter, KeptInodeFilter};
 use crate::compaction::plan::{group_run_descriptors, CompactionPlacement, MetadataCompactionSpec};
-use crate::compaction::publication::input_segment_keys;
+use crate::compaction::publication::input_segments;
 use crate::compaction::{CompactionBuild, CompactionUnitOutcome, MaintenanceCancellation};
 use crate::manifest::metadata_basis_from_manifest;
 use crate::manifest::publish::encode_manifest;
@@ -17,7 +17,6 @@ use loonfs_types::{
     CommitId, CommitSeq, InodeId, InodeKind, MetadataFamilyGroup, NamespaceId, RunNo,
 };
 use std::assert_matches;
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Compacts every run of each of `groups` into one base run, with each compaction's
@@ -171,7 +170,7 @@ pub(crate) async fn compact_with_seed<S: ObjectStore + Clone>(
 /// the input segments it replaces and the manifest that it planned from.
 pub(crate) struct RewrittenUnit {
     planned_from: loonfs_types::format::control::ManifestRef,
-    input_keys: BTreeSet<String>,
+    input_keys: Vec<loonfs_types::format::manifest::MetadataSegmentRef>,
     compacted: GroupCompactionReport,
 }
 
@@ -190,7 +189,7 @@ pub(crate) async fn rewrite_with_seed<S: ObjectStore + ?Sized>(
     let mut basis = metadata_basis_from_manifest(store, None, &current).segments;
     basis.manifest = seeded_manifest(&current, seed);
     let input_keys =
-        input_segment_keys(&basis.scan_runs, spec.group(), spec.inputs()).expect("the spec's runs");
+        input_segments(&basis.scan_runs, spec.group(), spec.inputs()).expect("the spec's runs");
     let cancellation = MaintenanceCancellation::default();
     let compacted = run_metadata_compaction(
         &basis,
@@ -223,6 +222,8 @@ pub(crate) async fn publish_rewritten<S: ObjectStore + Clone>(
         .load_position_alone()
         .await
         .expect("load the session's position");
+    let (output_segments, report) =
+        crate::compaction::step::split_group_report(rewritten.compacted);
     fixture
         .namespace()
         .install_compaction_in_lane(
@@ -230,8 +231,9 @@ pub(crate) async fn publish_rewritten<S: ObjectStore + Clone>(
                 rewritten.planned_from,
                 spec,
                 rewritten.input_keys,
-                rewritten.compacted,
+                output_segments,
             ),
+            report,
             &session.publication_lane(),
         )
         .await

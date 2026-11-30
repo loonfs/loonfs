@@ -1,12 +1,15 @@
 //! The compaction loop of a writer session: compaction units under the
 //! namespace's compaction lock, planned from the session's position.
 
+use super::install::{Confirmation, InstallAccount, TurnInstall};
 use super::NamespacePublisher;
 use crate::trace::phase_span;
 use crate::Result;
 use crate::{MetadataMaintenanceOutcome, MetadataMaintenanceResponse, SharedObjectStore};
 use loonfs_core::control::{Held, LoadedManifest};
-use loonfs_core::{CompactionBuildOutcome, CompactionUnitOutcome, MaintenanceCancellation, Phase};
+use loonfs_core::{
+    Build, CompactionBuildOutcome, CompactionUnitOutcome, MaintenanceCancellation, Phase,
+};
 use tracing::Instrument;
 
 /// Refused compaction units in a row after which
@@ -168,8 +171,11 @@ impl NamespacePublisher {
     /// and at or below the manifest boundary returns `head_moved`, and the
     /// session loads its position again (see [`Self::run_from_position`]).
     /// The install then sends one HEAD for each output, still outside the
-    /// lane, and publishes in one turn of the lane (see
-    /// [`Self::lane_turn`]), with its fold and its other publications.
+    /// lane, and publishes in one turn of the lane, the session's one install
+    /// that a result built elsewhere takes too (see
+    /// [`Self::install_verified`]). A unit's refusal isn't confirmed by the
+    /// session's check, because the loop that runs the unit returns only how
+    /// many units published.
     pub(super) async fn compact_once(
         &self,
         observed: Option<Held<LoadedManifest>>,
@@ -204,35 +210,55 @@ impl NamespacePublisher {
         let started_at_ms = core.timer().monotonic_now_ms();
         let engine = self.compaction_engine();
         let unit_span = phase_span!(core, Phase::MetadataCompactionStep, namespace_id);
-        let outcome: Result<CompactionUnitOutcome> = async {
-            let namespace = core.namespace_store(namespace_id);
-            let built = self
-                .run_from_position(|position| {
-                    let (engine, namespace) = (&engine, &namespace);
-                    async move {
-                        let basis = namespace.load_publication_basis(&position).await?;
-                        engine
-                            .build_metadata_compaction_unit(basis.manifest(), cancellation)
-                            .await
-                    }
-                })
-                .await?;
-            let build = match built {
-                CompactionBuildOutcome::Ended(outcome) => return Ok(outcome),
-                CompactionBuildOutcome::Built(build) => build,
-            };
-            let verified = match namespace.verify_compaction_outputs(build).await? {
-                Ok(verified) => verified,
-                Err(refused) => return Ok(refused),
-            };
-            let mut lane = self.lock_lane().await;
-            let turn = self.lane_turn(&mut lane).await?;
-            Ok(namespace
-                .install_compaction_in_turn(turn, verified, cancellation)
-                .await?)
-        }
-        .instrument(unit_span)
-        .await;
+        let namespace = core.namespace_store(namespace_id);
+        let built = self
+            .run_from_position(|position| {
+                let (engine, namespace) = (&engine, &namespace);
+                async move {
+                    let basis = namespace.load_publication_basis(&position).await?;
+                    engine
+                        .build_metadata_compaction_unit(basis.manifest(), cancellation)
+                        .await
+                }
+            })
+            .instrument(unit_span.clone())
+            .await;
+        // The install records the outcome of a unit that reaches it, and the
+        // unit records one that ends before it.
+        let (build, report) = match built {
+            Ok(CompactionBuildOutcome::Built { build, report }) => (build, report),
+            Ok(CompactionBuildOutcome::Ended(outcome)) => {
+                return self.record_unit_end(Ok(outcome), started_at_ms)
+            }
+            Err(error) => return self.record_unit_end(Err(error), started_at_ms),
+        };
+        let account = InstallAccount {
+            started_at_ms,
+            report: report.clone(),
+        };
+        let installed = self
+            .install_build(
+                Build::MetadataCompaction(build.clone()),
+                account,
+                cancellation,
+                Confirmation::Unconfirmed,
+            )
+            .instrument(unit_span)
+            .await?;
+        Ok(match installed {
+            TurnInstall::Ended(turn) => CompactionUnitOutcome::installed(&build, report, &turn),
+            TurnInstall::Cancelled => CompactionUnitOutcome::Cancelled,
+        })
+    }
+
+    /// Records `outcome`, how a unit that started at `started_at_ms` ended
+    /// before its install, in the compaction metric, and returns it.
+    fn record_unit_end(
+        &self,
+        outcome: Result<CompactionUnitOutcome>,
+        started_at_ms: u64,
+    ) -> Result<CompactionUnitOutcome> {
+        let core = &self.context.runtime_core;
         let elapsed_ms = core
             .timer()
             .monotonic_now_ms()

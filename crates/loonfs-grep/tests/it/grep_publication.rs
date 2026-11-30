@@ -721,3 +721,90 @@ async fn an_enable_or_disable_whose_put_loses_its_response_reads_back_whose_mani
         drop(held);
     }
 }
+
+/// Checks that a builder, a runtime other than the namespace's writer,
+/// builds a grep step through a read-only handle, writes the step's index
+/// segments and nothing else (no WAL object, no manifest), and that the
+/// writer installs the step's change, after which a query reads the index.
+#[tokio::test]
+async fn a_builder_builds_a_grep_step_through_a_reader_and_the_writer_installs_it() {
+    let directory = tempfile::tempdir().expect("directory");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let namespace_id = namespace_id("builder-step");
+    let _writer = seed(&store, &namespace_id, &["/a", "/b"]).await;
+    let host = GrepHost::new(&store).await;
+    let session = writer_session(&store, &namespace_id);
+    assert_matches!(
+        host.enable_of(&namespace_id).await,
+        Ok(GrepEnableOutcome::Enabled { .. })
+    );
+    let recorded = Arc::new(RecordingStore::new(store.clone(), KeyPredicate::any()));
+    let builder_store: SharedObjectStore = recorded.clone();
+    let reader = LoonFs::builder_with_store(builder_store.clone(), loonfs::Context::Service)
+        .read_only()
+        .config(loonfs::RuntimeConfig {
+            manifest_revalidation_interval_ms: 0,
+            ..loonfs::RuntimeConfig::default()
+        })
+        .build()
+        .await
+        .expect("the builder's reader");
+    let builder = loonfs_grep::GrepWorker::new(
+        builder_store,
+        reader,
+        loonfs_grep::GrepStepBudget::default(),
+    );
+
+    let build = builder
+        .build(&namespace_id, GramIndexBuildPolicy::default())
+        .await
+        .expect("build")
+        .expect("the backfill has work");
+    let segments = extension_segment_prefix(&namespace_id, &grep_extension_name());
+    let writes = loonfs_test_support::stores::write_keys(&recorded.take(), &KeyPredicate::any());
+    assert!(!writes.is_empty(), "the step writes index segments");
+    assert!(
+        writes.iter().all(|key| key.starts_with(&segments)),
+        "the builder writes index segments alone: {writes:?}"
+    );
+    assert_matches!(
+        host.worker.lifecycle(&namespace_id).await,
+        Ok(GrepIndexStatus::Backfilling { .. }),
+        "the build publishes nothing"
+    );
+
+    let installed = session.install(build).await.expect("install");
+    assert_matches!(installed, loonfs::InstallOutcome::Installed { .. });
+    assert_matches!(
+        host.worker.lifecycle(&namespace_id).await,
+        Ok(GrepIndexStatus::Active { .. })
+    );
+    let found = host
+        .grep(&namespace_id, &needle(), page_request(None, 10))
+        .await
+        .expect("grep reads the installed index");
+    assert_eq!(found.matches.len(), 2, "{found:?}");
+
+    // Once the index is active, a builder's step indexes a later commit from
+    // the change feed, and the writer installs that step too.
+    session
+        .put_file("/c", b"needle\n", &loonfs_test_support::test_actor())
+        .await
+        .expect("a file after the backfill");
+    let build = builder
+        .build(&namespace_id, GramIndexBuildPolicy::default())
+        .await
+        .expect("build")
+        .expect("the active index has a commit to index");
+    let installed = session.install(build).await.expect("install");
+    assert_matches!(installed, loonfs::InstallOutcome::Installed { .. });
+    let found = host
+        .grep(&namespace_id, &needle(), page_request(None, 10))
+        .await
+        .expect("grep reads the installed index");
+    assert_eq!(found.matches.len(), 3, "{found:?}");
+    assert_eq!(
+        found.built_through_seq, found.head_seq,
+        "the index covers the later commit"
+    );
+}

@@ -13,7 +13,7 @@ pub(super) use crate::changes::list_changes_after;
 pub(super) use crate::compaction::group_compaction::run_metadata_compaction;
 pub(super) use crate::compaction::plan;
 pub(super) use crate::compaction::plan::MetadataCompactionSpec;
-pub(super) use crate::compaction::publication::input_segment_keys;
+pub(super) use crate::compaction::publication::input_segments;
 pub(super) use crate::compaction::retention::retention_clusters;
 pub(super) use crate::compaction::run_iterator::locality_of;
 pub(super) use crate::compaction::step::MaintenanceCancellation;
@@ -324,8 +324,7 @@ pub(super) async fn run_planned_compaction_under<S: ObjectStore + ?Sized>(
         .await
         .expect("load the current manifest");
     let segments = crate::manifest::metadata_basis_from_manifest(store, None, &current).segments;
-    let Some(input_keys) = input_segment_keys(&segments.scan_runs, spec.group(), spec.inputs())
-    else {
+    let Some(input_keys) = input_segments(&segments.scan_runs, spec.group(), spec.inputs()) else {
         return CompactionUnitOutcome::Refused(crate::InstallRefusal::InputsGone);
     };
     let compacted = match run_metadata_compaction(
@@ -343,42 +342,56 @@ pub(super) async fn run_planned_compaction_under<S: ObjectStore + ?Sized>(
         Err(stopped) => return stopped,
     };
     drop(segments);
+    let (output_segments, report) = crate::compaction::step::split_group_report(compacted);
     publish_compaction_over_current(
         &crate::test_support::NamespaceFixture::new(
             store,
             namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         ),
-        CompactionBuild::new(current.manifest(), spec, input_keys, compacted),
+        CompactionBuild::new(current.manifest(), spec, input_keys, output_segments),
+        report,
         cancellation,
     )
     .await
     .expect("publish the planned unit")
 }
 
-/// Installs `build`, a compaction unit's build result, as one publication of
-/// the lane of `fixture`'s writer session, which claims the namespace first
-/// when it has no epoch.
+/// Installs `build`, a compaction unit's build result whose build wrote
+/// `report`, as one publication of the lane of `fixture`'s writer session,
+/// which claims the namespace first when it has no epoch. A unit that
+/// `cancellation` cancelled by its turn publishes nothing, as a session's
+/// unit doesn't.
 pub(super) async fn publish_compaction_over_current<S: ObjectStore + Clone>(
     fixture: &crate::test_support::NamespaceFixture<S>,
     build: CompactionBuild,
+    report: crate::CompactionBuildReport,
     cancellation: &MaintenanceCancellation,
 ) -> crate::error::Result<CompactionUnitOutcome> {
     let mut session = fixture.session().await;
     if session.kept_start()?.is_none() {
         session.load_position_alone().await?;
     }
-    let verified = match fixture.namespace().verify_compaction_outputs(build).await? {
+    let verified = match fixture
+        .namespace()
+        .verify_build(crate::Build::MetadataCompaction(build.clone()))
+        .await?
+    {
         Ok(verified) => verified,
-        Err(refused) => return Ok(refused),
+        Err(refusal) => return Ok(CompactionUnitOutcome::Refused(refusal)),
     };
     let lane = session.publication_lane();
     let mut guard = lane.lock().await;
     let turn = guard.turn().expect("the session has its writer epoch");
-    fixture
-        .namespace()
-        .install_compaction_in_turn(turn, verified, cancellation)
-        .await
+    if cancellation.is_cancelled() {
+        return Ok(CompactionUnitOutcome::Cancelled);
+    }
+    let installed = fixture.namespace().install_in_turn(turn, &verified).await?;
+    Ok(CompactionUnitOutcome::installed(
+        &build,
+        report,
+        &installed.value,
+    ))
 }
 
 /// What a reader sees right now: every visible inode, resolved the way a

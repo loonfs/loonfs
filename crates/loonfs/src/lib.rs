@@ -93,12 +93,12 @@ pub use loonfs_core::limits::{
 };
 pub use loonfs_core::time::WallClock;
 pub use loonfs_core::{
-    classify_store_failure, CoreError, CreateNamespaceOptions, CurrentFile, CurrentFileState,
-    DeleteNamespaceOptions, ErrorCode, ErrorKind, FileBytes, FileContentStream, FoldWalOutcome,
-    FoldWalResponse, ListSnapshotFilesOptions, PermitCounts, RetainedRevisionsPage,
-    RetainedRevisionsPageCursor, RetentionTarget, SnapshotFile, SnapshotFilesPage,
-    SnapshotFilesPageCursor, SnapshotPageCursor, SnapshotRecordPageCursor, StreamRange,
-    WriterFence, CONTENT_READ_CHUNK_BYTES, MAX_CURRENT_FILES_PER_STAT,
+    classify_store_failure, Build, CompactionBuild, CoreError, CreateNamespaceOptions, CurrentFile,
+    CurrentFileState, DeleteNamespaceOptions, ErrorCode, ErrorKind, FileBytes, FileContentStream,
+    FoldWalOutcome, FoldWalResponse, InstallOutcome, ListSnapshotFilesOptions, PermitCounts,
+    RetainedRevisionsPage, RetainedRevisionsPageCursor, RetentionTarget, SnapshotFile,
+    SnapshotFilesPage, SnapshotFilesPageCursor, SnapshotPageCursor, SnapshotRecordPageCursor,
+    StreamRange, WriterFence, CONTENT_READ_CHUNK_BYTES, MAX_CURRENT_FILES_PER_STAT,
 };
 pub use loonfs_types::{
     AbsolutePath, AccessRevisionNo, ActorId, AdvanceRetentionResponse, AttributeKey,
@@ -141,8 +141,7 @@ pub mod engine {
     pub use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
     pub use loonfs_core::{
         refill_iterators, select_next_iterator, BudgetPermit, ExtensionBasis, ExtensionBuild,
-        ExtensionPublication, InstallRefusal, PermitCounts, Permits, SegmentBlockLoader,
-        SegmentRowIterator,
+        InstallRefusal, PermitCounts, Permits, SegmentBlockLoader, SegmentRowIterator,
     };
     pub use loonfs_types::format::manifest::{ExtensionEntry, ExtensionRunRef};
     pub use loonfs_types::{ExtensionName, RunNo};

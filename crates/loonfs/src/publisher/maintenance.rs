@@ -10,13 +10,13 @@ use crate::{
 };
 use loonfs_core::control::{Held, LoadedManifest};
 use loonfs_core::publish::{UnitBasis, WriterPosition};
-use loonfs_core::{Administrator, ExtensionBuild, ExtensionPublication, Phase};
+use loonfs_core::{Administrator, Phase};
 use loonfs_types::{CommitSeq, RetentionWindow, SetRetentionWindowResponse};
 use std::future::Future;
 
 /// Maintenance that a host drives through a writer session, such as a fold,
-/// a compaction unit, a window change, an extension's entry, a snapshot, a
-/// retention advance or a namespace deletion, admitted to the session as a
+/// a compaction unit, a window change, an install, a snapshot, a retention
+/// advance or a namespace deletion, admitted to the session as a
 /// commit is (see [`NamespaceSession::admit`]).
 ///
 /// Every maintenance call of a writable handle runs its work through one of
@@ -91,7 +91,7 @@ impl NamespaceSession {
 }
 
 impl AdmittedMaintenance<'_> {
-    fn publisher(&self) -> &NamespacePublisher {
+    pub(super) fn publisher(&self) -> &NamespacePublisher {
         &self.session.publisher
     }
 
@@ -278,42 +278,11 @@ impl AdmittedMaintenance<'_> {
         drop(publisher.live_session()?);
         newest.await
     }
-
-    /// Installs an extension's build result. The install checks its outputs with one
-    /// HEAD each before the lane (see
-    /// [`NamespaceStore::verify_extension_outputs`](loonfs_core::NamespaceStore::verify_extension_outputs)),
-    /// and publishes its change as a publication of the session's lane (see
-    /// [`NamespaceStore::install_extension_in_turn`](loonfs_core::NamespaceStore::install_extension_in_turn)),
-    /// the way [`Self::set_retention_window`] publishes a window change. An
-    /// install that is refused against the session's newest published
-    /// manifest is confirmed by the session's check before the call returns
-    /// it. A build of another namespace returns `invalid_request` before
-    /// anything is claimed (see [`ExtensionBuild::ensure_for`]).
-    pub(crate) async fn install_extension(
-        &self,
-        build: ExtensionBuild,
-    ) -> Result<ExtensionPublication> {
-        let publisher = self.publisher();
-        build.ensure_for(&publisher.namespace_id)?;
-        let namespace = &publisher.namespace_store();
-        let verified = match namespace.verify_extension_outputs(build).await? {
-            Ok(verified) => verified,
-            Err(refused) => return Ok(refused),
-        };
-        let verified = &verified;
-        publisher
-            .run_confirmed(move || async move {
-                let mut lane = publisher.lock_lane().await;
-                let turn = publisher.lane_turn(&mut lane).await?;
-                Ok(namespace.install_extension_in_turn(turn, verified).await?)
-            })
-            .await
-    }
 }
 
 impl NamespacePublisher {
     /// Returns this session's namespace in the store.
-    fn namespace_store(&self) -> loonfs_core::NamespaceStore<crate::SharedObjectStore> {
+    pub(super) fn namespace_store(&self) -> loonfs_core::NamespaceStore<crate::SharedObjectStore> {
         self.context
             .runtime_core
             .namespace_store(&self.namespace_id)

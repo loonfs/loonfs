@@ -1883,9 +1883,8 @@ async fn a_window_change_and_an_extension_entry_during_a_commits_put_do_not_wait
             .expect("the extension's basis");
         let published = bounded(
             NO_WAIT,
-            fixture
-                .namespace
-                .install_extension(loonfs::engine::ExtensionBuild::new(
+            fixture.namespace.install(loonfs::Build::Extension(
+                loonfs::engine::ExtensionBuild::new(
                     &basis,
                     loonfs_types::ExtensionName::parse("grep").expect("extension name"),
                     loonfs_types::format::manifest::ExtensionEntry::new(
@@ -1893,14 +1892,15 @@ async fn a_window_change_and_an_extension_entry_during_a_commits_put_do_not_wait
                         Vec::new(),
                         serde_json::Map::new(),
                     ),
-                )),
+                ),
+            )),
         )
         .await
         .expect("the extension's entry doesn't wait for the commit")
         .expect("the extension's entry");
         assert!(matches!(
             published,
-            loonfs::engine::ExtensionPublication::Published { .. }
+            loonfs::InstallOutcome::Installed { .. }
         ));
         gate.release();
     });
