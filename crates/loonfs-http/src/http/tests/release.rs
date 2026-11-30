@@ -169,13 +169,10 @@ enum Departure {
 }
 
 /// Pins the store requests of the first commit that a second server sends
-/// after the first server left the namespace: the existence check of the
-/// second server's open, the claim, and the commit's put. A release and a
-/// shutdown fold the first server's tail, so the existence check and the
-/// claim's discovery each read one missing WAL number, and the commit sends
-/// 14 reads and 3 puts. After a death, each of the two reads finds the tail
-/// of 3 WAL objects in windows of 1, 2 and 4 WAL numbers (7 GETs), so the
-/// commit sends 26 reads and 3 puts.
+/// after the first server left the namespace. The open reads nothing. After
+/// a release or shutdown the claim finds an empty tail, and the commit sends
+/// 8 reads and 3 puts. After a death the claim reads the three WAL objects
+/// in windows of 1, 2 and 4, for a total of 14 reads and 3 puts.
 #[tokio::test]
 async fn the_next_servers_first_commit_after_a_release_a_shutdown_or_a_death_sends_these_requests()
 {
@@ -194,7 +191,7 @@ async fn the_next_servers_first_commit_after_a_release_a_shutdown_or_a_death_sen
                 let puts = lines.iter().filter(|line| line.starts_with("put ")).count();
                 assert_eq!(
                     (lines.len() - puts, puts),
-                    (26, 3),
+                    (14, 3),
                     "{departure:?}: {lines:?}"
                 );
             }
@@ -205,22 +202,14 @@ async fn the_next_servers_first_commit_after_a_release_a_shutdown_or_a_death_sen
 /// The requests of the second server's first commit when the first server
 /// left the namespace folded. The first server's fence and two commits are
 /// WAL objects 1 to 3, and the release or the shutdown folded them into
-/// manifest 4, so each read of the tail finds WAL 4 missing in its first
+/// manifest 4, so the claim finds WAL 4 missing in its first
 /// window.
-const FIRST_COMMIT_AFTER_A_FOLDED_TAIL: [&str; 17] = [
-    // The open's existence check reads the head, which reads the tail,
-    // and confirms it with a successor HEAD and a boundary read.
+const FIRST_COMMIT_AFTER_A_FOLDED_TAIL: [&str; 11] = [
+    // The claim finds the newest manifest, puts claim manifest 5, reads
+    // the tail, and puts its fence at WAL 4.
     "get moved Boundary",
     "list namespaces/moved/manifests/",
     "get moved MetadataManifest 00000000000000000004",
-    "get moved Boundary",
-    "get moved WalObject 00000000000000000004",
-    "head moved MetadataManifest 00000000000000000005",
-    "get moved Boundary",
-    // The claim finds the newest manifest, puts claim manifest 5, reads
-    // the tail again, and puts its fence at WAL 4.
-    "get moved Boundary",
-    "list namespaces/moved/manifests/",
     "get moved Boundary",
     "put moved MetadataManifest 00000000000000000005",
     "get moved Boundary",

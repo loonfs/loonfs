@@ -21,7 +21,7 @@ use loonfs_core::limits::READ_REVALIDATION_BOUND_MS;
 use loonfs_core::time::Observation;
 use loonfs_core::Phase;
 use loonfs_core::{MetadataProjectionLoadError, RuntimeReadContext};
-use loonfs_types::format::control::SnapshotPayload;
+use loonfs_types::format::control::{NamespaceStatus, SnapshotPayload};
 use std::sync::Arc;
 use tracing::Instrument;
 
@@ -364,14 +364,26 @@ impl RuntimeCore {
     }
 
     /// Returns the namespace's current head as [`HeadConfirmation::View`]
-    /// confirms it, whatever the head's status. An upload's abort uses it,
-    /// because LoonFS aborts uploads in a deleted namespace.
-    pub(crate) async fn current_head_of_any_status(
+    /// confirms it, for an active or a deleted namespace, `namespace_not_found`
+    /// for a namespace that's missing or initializing, and `namespace_deleted`
+    /// for a retired namespace.
+    /// An upload's abort and a snapshot's deletion use it, because LoonFS
+    /// still aborts uploads and deletes snapshots in a deleted namespace.
+    pub(crate) async fn current_head_of_created_namespace(
         &self,
         namespace_id: &NamespaceId,
     ) -> Result<ReadBasis> {
-        self.with_current_head(namespace_id, HeadConfirmation::View, |basis, _| {
-            Ok(basis.read_basis().clone())
+        self.with_current_head(namespace_id, HeadConfirmation::View, |basis, _| match basis
+            .read_basis()
+            .head()
+            .status
+        {
+            NamespaceStatus::Initializing {} => Err(Error::from(CoreError::NamespaceNotFound {
+                namespace_id: namespace_id.clone(),
+            })),
+            NamespaceStatus::Active {} | NamespaceStatus::Deleted { .. } => {
+                Ok(basis.read_basis().clone())
+            }
         })
         .await
     }

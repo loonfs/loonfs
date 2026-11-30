@@ -797,6 +797,78 @@ async fn session_steps_close_a_fenced_session_and_the_session_of_a_deleted_names
     server.runtime.shutdown().await.expect("shutdown");
 }
 
+/// Checks that commits to namespaces that don't exist, sent through the HTTP
+/// API over the scheduler's table, return `namespace_not_found` and leave
+/// no session in the table, so the session steps that follow find nothing
+/// and send no request.
+#[tokio::test]
+async fn a_request_for_a_missing_namespace_leaves_no_session_for_the_steps() {
+    use tower::ServiceExt as _;
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    let config = scheduler_config(None);
+    let server = SchedulerServer::start(store.clone(), &config, 0).await;
+    let namespaces = &server.scheduler.inner.namespaces;
+    let state = crate::HttpState::new(
+        crate::HttpConfig {
+            serves_maintenance: false,
+            max_download_bytes: None,
+            max_upload_bytes: None,
+            max_concurrent_uploads: 1,
+            max_concurrent_downloads: 1,
+            max_in_flight_requests: None,
+            content_token_secret: "test-content-token-secret".into(),
+            request_deadline_ms: 60_000,
+            auth_policy: crate::AuthPolicy::Open,
+        },
+        crate::HttpHandles {
+            runtime: server.runtime.clone(),
+            namespaces: Arc::clone(namespaces) as Arc<dyn crate::WriterSessions>,
+            maintenance: server.runtime.maintenance(),
+            direct_transfers: None,
+            grep_service: None,
+            grep_worker: None,
+            metrics: crate::HttpMetrics::new(),
+            usage_recorder: None,
+        },
+    );
+    let router = crate::router(state);
+    for index in 0..8 {
+        let body = r#"{"commit_id":"c","operations":[{"kind":"create_directory","path":"/a"}]}"#;
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(format!("/v0/namespaces/missing-{index}/commits"))
+            .header("content-type", "application/json")
+            .header("Loonfs-Actor", "test-actor")
+            .header(
+                loonfs_types::headers::CONTEXT,
+                loonfs_types::headers::SERVICE_CONTEXT,
+            )
+            .body(axum::body::Body::from(body))
+            .expect("request");
+        let response = router.clone().oneshot(request).await.expect("response");
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+    // Each request's end starts its session's close, which runs in its own
+    // task and removes the entry.
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
+        while !held_ids(namespaces).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the requests leave nothing");
+    store.reset();
+    server
+        .run_steps_after(config.scheduler.maintenance_interval_ms.get())
+        .await;
+    assert!(store.take().is_empty(), "the steps find no session");
+    server.runtime.shutdown().await.expect("shutdown");
+}
+
 /// Checks that a session whose namespace another runtime deleted closes
 /// after its index step finds the deleting runtime's claim, though its
 /// position shows no metadata work, so the metadata step doesn't see the

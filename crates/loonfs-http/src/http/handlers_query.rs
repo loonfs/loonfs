@@ -215,13 +215,17 @@ pub(super) async fn enable_grep_index(
     AppQuery(_): AppQuery<NoQuery>,
     NoBody: NoBody,
 ) -> Result<Json<GrepIndex>, ApiResponseError> {
-    let worker_ref = &worker;
+    let (worker_ref, state_ref, namespace_ref) = (&worker, &state, &namespace_id);
+    // The mark comes before the request ends, so the end leaves the
+    // session for the host's index work even when the call published
+    // nothing.
     let outcome = state
         .run_as_writer(&namespace_id, Context::Service, |session| async move {
-            worker_ref.enable(&session).await.map_err(map_grep_error)
+            let outcome = worker_ref.enable(&session).await.map_err(map_grep_error)?;
+            state_ref.namespaces.mark_index_dirty(namespace_ref);
+            Ok(outcome)
         })
         .await?;
-    state.namespaces.mark_index_dirty(&namespace_id);
     match outcome {
         GrepEnableOutcome::Enabled { .. } | GrepEnableOutcome::AlreadyEnabled { .. } => {}
         GrepEnableOutcome::Superseded => {
@@ -317,13 +321,17 @@ pub(super) async fn disable_grep_index(
     AppQuery(_): AppQuery<NoQuery>,
     NoBody: NoBody,
 ) -> Result<Json<GrepIndex>, ApiResponseError> {
-    let worker_ref = &worker;
+    let (worker_ref, state_ref, namespace_ref) = (&worker, &state, &namespace_id);
+    // The mark comes before the request ends, so the end leaves the
+    // session for the host's index work even when the call published
+    // nothing.
     let outcome = state
         .run_as_writer(&namespace_id, Context::Service, |session| async move {
-            worker_ref.disable(&session).await.map_err(map_grep_error)
+            let outcome = worker_ref.disable(&session).await.map_err(map_grep_error)?;
+            state_ref.namespaces.mark_index_dirty(namespace_ref);
+            Ok(outcome)
         })
         .await?;
-    state.namespaces.mark_index_dirty(&namespace_id);
     match outcome {
         GrepDisableOutcome::Disabled | GrepDisableOutcome::NotEnabled => {}
         GrepDisableOutcome::Superseded => {

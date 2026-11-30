@@ -192,6 +192,19 @@ impl Namespace<Writable> {
         self.session().has_current_writer_position()
     }
 
+    /// Returns whether this session has its writer epoch, which the session's
+    /// first publication claims.
+    ///
+    /// A session without its epoch never claimed the namespace, or lost the
+    /// epoch to another writer's claim, to a put whose outcome is unknown, or
+    /// to the namespace's deletion, so its next publication claims. A session
+    /// can keep its epoch after it loses its position. Reads memory only.
+    /// This is a hook for a host that keeps sessions open, such as the
+    /// `loonfs-http` table, which closes an unused session without its epoch.
+    pub fn has_writer_epoch(&self) -> bool {
+        self.session().has_writer_epoch()
+    }
+
     /// Returns whether this is the only handle on its writer session.
     ///
     /// Hosts must prevent concurrent opens while using this check to close it.

@@ -51,8 +51,9 @@ pub enum NamespaceSessionStatus {
     /// `writer_fenced` for the rest of the session.
     Fenced,
     /// The session is finished. It was closed, its namespace was deleted
-    /// through it, its last publish found its namespace deleted or missing,
-    /// or the runtime is shutting down.
+    /// through it, its last publish found its namespace deleted, or the
+    /// runtime is shutting down. A publish that finds no namespace leaves the
+    /// session open, because the namespace can still be created.
     Closed,
 }
 
@@ -169,6 +170,11 @@ impl NamespaceSession {
     /// Whether the session has a writer position.
     pub(crate) fn has_current_writer_position(&self) -> bool {
         self.publisher.current_position().is_some()
+    }
+
+    /// Whether the session has its writer epoch.
+    pub(crate) fn has_writer_epoch(&self) -> bool {
+        self.publisher.has_writer_epoch()
     }
 
     pub(crate) async fn wait_for_fold(&self) -> Result<()> {

@@ -178,12 +178,28 @@ impl Namespace<Writable> {
     ///
     /// In the service context, deletion works after the namespace is deleted,
     /// so a snapshot without an expiry can still be released. A handle with
-    /// a subject gets `namespace_deleted` on a deleted namespace.
+    /// a subject gets `namespace_deleted` on a deleted namespace. A namespace
+    /// that is missing or initializing returns `namespace_not_found`.
     pub async fn delete_snapshot(
         &self,
         snapshot_id: &SnapshotId,
     ) -> Result<DeleteSnapshotResponse> {
         trace::in_operation(operation_span!(self.core, "delete_snapshot", self.namespace_id, snapshot_id = %snapshot_id), async {
+        // A subject's check reads the head and returns `namespace_not_found`
+        // or `namespace_deleted` for a namespace that isn't active. The
+        // service context's check reads nothing, so the call reads the head
+        // to return `namespace_not_found` for a namespace that was never
+        // created.
+        if self
+            .core
+            .reader_engine(&self.namespace_id)
+            .find_administrator_without_read()
+            .is_some()
+        {
+            self.core
+                .current_head_of_created_namespace(&self.namespace_id)
+                .await?;
+        }
         let administrator = self.administrator().await?;
         let result = self.engine()
             .delete_snapshot(&administrator, snapshot_id)

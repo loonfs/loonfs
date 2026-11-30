@@ -207,10 +207,9 @@ impl Namespace<Writable> {
         trace::in_operation(
             operation_span!(self.core, "abort_upload", self.namespace_id),
             async {
-                // LoonFS still aborts the sessions of a deleted namespace.
                 let head = self
                     .core
-                    .current_head_of_any_status(&self.namespace_id)
+                    .current_head_of_created_namespace(&self.namespace_id)
                     .await?;
                 Ok(self.engine().abort_upload(&head, upload_id, actor).await?)
             },

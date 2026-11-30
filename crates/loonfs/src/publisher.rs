@@ -433,6 +433,13 @@ impl NamespacePublisher {
         }
     }
 
+    pub(super) fn has_writer_epoch(&self) -> bool {
+        matches!(
+            *self.lane.session_status().lock(),
+            WriterSessionStatus::Acquired { .. }
+        )
+    }
+
     pub(super) fn session_is_fenced(&self) -> bool {
         matches!(
             *self.lane.session_status().lock(),
