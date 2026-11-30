@@ -149,6 +149,8 @@ Embedded CLI profiles don't run any index work after a write. `loonfs maintenanc
 - `--no-wait` returns after the index is enabled.
 - `--max-steps` and `--deadline-ms` limit the wait. When either one runs out, the command prints its progress and exits with a nonzero status.
 
+The writer can refuse to install a step's change, as it refuses any build result. When another publication changed the index's entry first, the next step plans from that entry. Any other refusal (an output segment that the store returns without a checksum, for example) would refuse every later step the same way, so the command fails with the refusal, as the scheduler's index step does.
+
 Running the command again brings an index that has fallen behind up to the namespace head.
 
 Building and reorganizing the index don't collect garbage. Grep garbage collection is a separate call (see [Grep garbage collection](#grep-garbage-collection)).

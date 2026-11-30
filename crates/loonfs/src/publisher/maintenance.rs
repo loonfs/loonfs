@@ -288,7 +288,10 @@ impl AdmittedMaintenance<'_> {
     /// install that is refused against the session's newest published
     /// manifest is confirmed by the session's check before the call returns
     /// it. A build of another namespace returns `invalid_request` before
-    /// anything is claimed (see [`ExtensionBuild::ensure_for`]).
+    /// anything is claimed (see [`ExtensionBuild::ensure_for`]). The
+    /// session's stop ends the HEADs and the wait for the lane with the
+    /// session's refusal (see [`NamespacePublisher::unless_stopped`]), as it
+    /// ends a host's wait for a lock or a permit.
     pub(crate) async fn install_extension(
         &self,
         build: ExtensionBuild,
@@ -296,14 +299,17 @@ impl AdmittedMaintenance<'_> {
         let publisher = self.publisher();
         build.ensure_for(&publisher.namespace_id)?;
         let namespace = &publisher.namespace_store();
-        let verified = match namespace.verify_extension_outputs(build).await? {
+        let verified = match publisher
+            .unless_stopped(namespace.verify_extension_outputs(build))
+            .await??
+        {
             Ok(verified) => verified,
             Err(refused) => return Ok(refused),
         };
         let verified = &verified;
         publisher
             .run_confirmed(move || async move {
-                let mut lane = publisher.lock_lane().await;
+                let mut lane = publisher.unless_stopped(publisher.lock_lane()).await?;
                 let turn = publisher.lane_turn(&mut lane).await?;
                 Ok(namespace.install_extension_in_turn(turn, verified).await?)
             })

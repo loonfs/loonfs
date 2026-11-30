@@ -278,6 +278,12 @@ impl From<loonfs_grep::GrepError> for CliError {
     }
 }
 
+impl From<loonfs::engine::InstallRefusedError> for CliError {
+    fn from(error: loonfs::engine::InstallRefusedError) -> Self {
+        Self::new(error.code().as_str(), error.to_string())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::CliErrorCode;

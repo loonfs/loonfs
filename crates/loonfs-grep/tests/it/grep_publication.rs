@@ -261,6 +261,50 @@ async fn a_publication_sends_one_head_for_each_segment_that_it_adds() {
     assert_eq!(heads(), 0, "a disable adds no segment");
 }
 
+/// Checks that a close of the writer session while a publication's install
+/// waits for a HEAD of a segment that it adds ends the install at once with
+/// the session's refusal, so the close doesn't wait for a slow store.
+#[tokio::test]
+async fn a_close_during_a_publications_heads_returns_the_sessions_refusal() {
+    let directory = tempfile::tempdir().expect("directory");
+    let base: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let namespace_id = namespace_id("closed-heads");
+    let _writer = seed(&base, &namespace_id, &["/a"]).await;
+    let gate = Arc::new(BlockingStore::new(
+        base.clone(),
+        KeyPredicate::prefix(extensions_prefix(&namespace_id)),
+        OperationSelector::Head,
+    ));
+    let gated: SharedObjectStore = gate.clone();
+    let host = GrepHost::new(&gated).await;
+    host.enable_of(&namespace_id).await.expect("enable");
+    let before = manifest_no(&base, &namespace_id).await;
+    let mut steps = host.steps_of(&namespace_id, u64::MAX);
+    assert!(build_until_up_to_date(&mut steps).await > 0);
+
+    gate.block_next();
+    let (published, ()) = tokio::join!(steps.publish(), async {
+        gate.wait_until_blocked().await;
+        let closed = loonfs_test_support::clock::bounded(
+            std::time::Duration::from_secs(10),
+            writer_session(&gated, &namespace_id).close(),
+        )
+        .await
+        .expect("the close returns while the HEAD is held");
+        assert!(closed.closed.is_some());
+    });
+    assert_eq!(
+        published.expect_err("the closed session refuses").code(),
+        ErrorCode::WriterSessionClosed
+    );
+    gate.release();
+    assert_eq!(
+        manifest_no(&base, &namespace_id).await,
+        before,
+        "the install published nothing"
+    );
+}
+
 /// Checks that a rebootstrap and the backfill that it starts publish in one
 /// manifest when the backfill finishes within the publish interval, so the
 /// published entry follows its predecessor with a later build.

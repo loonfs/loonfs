@@ -200,11 +200,10 @@ impl Scheduler {
     ///
     /// A publication that the install refused because its inputs are gone
     /// ends the index step without a failure, and the next step plans from
-    /// the current entry. A refusal for any other reason, such as a missing
-    /// output or a candidate that readers refuse, is likely to repeat, and
-    /// each attempt writes segments that no manifest lists, so it fails the
-    /// step with `server_error`, the code of the enable and disable routes
-    /// for the same reasons, and the step's failure backoff applies.
+    /// the current entry. A refusal for any other reason fails the step with
+    /// `server_error` and the refusal, and the step's failure backoff
+    /// applies. The enable and disable routes and the CLI's wait for the
+    /// index apply the same rule, [`InstallRefusal::ensure_retryable`].
     async fn build_index(
         &self,
         grep: &GrepIndexing,
@@ -228,12 +227,9 @@ impl Scheduler {
                 return Ok(caught_up)
             }
         };
-        match refusal {
-            InstallRefusal::InputsGone => Ok(false),
-            refusal => Err(CallFailure::error(
-                ErrorCode::ServerError,
-                format!("the grep index publication was refused: {refusal:?}"),
-            )),
+        match refusal.ensure_retryable() {
+            Ok(()) => Ok(false),
+            Err(error) => Err(CallFailure::error(error.code(), error)),
         }
     }
 

@@ -412,7 +412,10 @@ impl Namespace<Writable> {
     /// [`ExtensionPublication::Refused`]. When a manifest that another writer
     /// published is in the way, the call returns `writer_fenced`. A build
     /// planned from another namespace returns `invalid_request` before
-    /// anything is claimed. After a publication, this runtime's next read of
+    /// anything is claimed. A close, a fence or the runtime's shutdown ends
+    /// the HEADs and the wait for the lane at once, and the call returns the
+    /// session's refusal (`writer_session_closed`, `writer_fenced` or
+    /// `shutting_down`). After a publication, this runtime's next read of
     /// the namespace starts from the published manifest or a newer one. See
     /// [Extensions](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#124-extensions).
     pub async fn install_extension(&self, build: ExtensionBuild) -> Result<ExtensionPublication> {

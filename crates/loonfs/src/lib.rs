@@ -141,8 +141,8 @@ pub mod engine {
     pub use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
     pub use loonfs_core::{
         refill_iterators, select_next_iterator, BudgetPermit, ExtensionBasis, ExtensionBuild,
-        ExtensionPublication, InstallRefusal, PermitCounts, Permits, SegmentBlockLoader,
-        SegmentRowIterator,
+        ExtensionPublication, InstallRefusal, InstallRefusedError, PermitCounts, Permits,
+        SegmentBlockLoader, SegmentRowIterator,
     };
     pub use loonfs_types::format::manifest::{ExtensionEntry, ExtensionRunRef};
     pub use loonfs_types::{ExtensionName, RunNo};
