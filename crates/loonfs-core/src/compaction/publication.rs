@@ -6,17 +6,17 @@
 //! install's, an extension's included (see [`crate::manifest::extension`]).
 
 use super::plan::{group_run_descriptors, installed_placement, CompactionPlacement};
-use super::step::{
-    log_unit_outcome, CompactionBuild, CompactionUnitOutcome, MaintenanceCancellation,
-};
+use super::step::CompactionBuild;
 use crate::commit::publication_lane::LaneTurn;
+use crate::commit::unit_report::{UnitBasis, UnitReport};
 use crate::error::{CoreError, Result};
 use crate::in_flight::STORE_READS_IN_FLIGHT;
 use crate::manifest::fold::{next_run_no_after, no_manifest_after};
 use crate::manifest::publish::AddedSegments;
+use crate::namespace::control::LoadedManifest;
+use crate::namespace::held::Held;
 use crate::namespace::store::NamespaceStore;
 use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup, MetadataRunManifest};
-use crate::time::OperationClock;
 use futures::{stream, StreamExt};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
@@ -41,7 +41,10 @@ pub enum InstallRefusal {
     InputsGone,
     /// The build planned from a manifest whose head is above the head of
     /// the manifest that the install publishes over, so a base output would
-    /// be a run above that manifest's head.
+    /// be a run above that manifest's head. A writer session's newest
+    /// published manifest is behind such a manifest only when another writer
+    /// has claimed the namespace, so the session's check of its position
+    /// returns `writer_fenced` before a caller sees this refusal.
     PlannedAheadOfBasis {
         planned_head_seq: CommitSeq,
         basis_head_seq: CommitSeq,
@@ -143,10 +146,10 @@ pub(crate) struct BuildOutput {
 
 /// A compaction unit's build result whose outputs one HEAD each found with
 /// the checksums that their descriptors record, from
-/// [`NamespaceStore::verify_compaction_outputs`].
+/// [`NamespaceStore::verify_build`].
 ///
 /// An install takes only this value, so no install skips the HEADs.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VerifiedCompactionBuild {
     build: CompactionBuild,
     /// The outputs' oldest provider timestamp, which the publication checks
@@ -159,23 +162,22 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// this namespace, with one HEAD request each, before the unit's turn in
     /// the writer session's publication lane, and returns the result with
     /// the oldest provider timestamp among its outputs (see
-    /// [`Self::verify_build_outputs`]). The call returns `Refused` for the
+    /// [`Self::verify_build_outputs`]). The call returns the refusal for the
     /// first output that fails a check.
     ///
     /// # Panics
     ///
-    /// Panics if `build` is a build of another namespace, which is a bug in
-    /// the calling process.
-    pub async fn verify_compaction_outputs(
+    /// Panics if `build` planned from a manifest of another namespace, which
+    /// a caller checks first with [`Build::ensure_for`](crate::Build::ensure_for).
+    pub(crate) async fn verify_compaction_outputs(
         &self,
         build: CompactionBuild,
-    ) -> Result<std::result::Result<VerifiedCompactionBuild, CompactionUnitOutcome>> {
+    ) -> Result<std::result::Result<VerifiedCompactionBuild, InstallRefusal>> {
         assert_eq!(
             build.planned_from.owner_namespace_id, self.namespace_id,
-            "a compaction unit installs the output that it built for its own namespace"
+            "an install checks the outputs of a build of its own namespace"
         );
         let outputs = build
-            .report
             .output_segments
             .iter()
             .map(|output| BuildOutput {
@@ -186,7 +188,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .collect();
         match self.verify_build_outputs(outputs).await? {
             Ok(added) => Ok(Ok(VerifiedCompactionBuild { build, added })),
-            Err(refusal) => Ok(Err(self.refused(build.group, refusal))),
+            Err(refusal) => Ok(Err(refusal)),
         }
     }
 
@@ -293,52 +295,59 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// adds no run, and the replacement keeps every other run of the basis.
     /// A basis that fails a check, an output that is too old immediately
     /// before the put, and a replacement that a reader would refuse publish
-    /// nothing and return `Refused` with the reason (see
-    /// [`InstallRefusal`]), and a cancelled unit returns `Cancelled`.
-    pub async fn install_compaction_in_turn(
+    /// nothing and return the refusal (see [`InstallRefusal`]). A refusal
+    /// puts nothing, so its report's basis is `UnitBasis::Session` with the
+    /// turn's writer epoch.
+    pub(crate) async fn install_compaction_in_turn(
         &self,
         turn: LaneTurn<'_>,
-        verified: VerifiedCompactionBuild,
-        cancellation: &MaintenanceCancellation,
-    ) -> Result<CompactionUnitOutcome> {
+        verified: &VerifiedCompactionBuild,
+    ) -> Result<UnitReport<std::result::Result<Held<LoadedManifest>, InstallRefusal>>> {
         let publication = self.start_clock();
         let VerifiedCompactionBuild { build, added } = verified;
-        if cancellation.is_cancelled() {
-            let outcome = CompactionUnitOutcome::Cancelled;
-            log_unit_outcome(&self.namespace_id, build.group, &outcome);
-            return Ok(outcome);
-        }
+        let writer_epoch = turn.writer_epoch();
+        let refused = |refusal| UnitReport {
+            value: Err(refusal),
+            basis: UnitBasis::Session { writer_epoch },
+        };
         let basis = turn.basis().manifest().payload();
         let runs = runs_newest_first(basis);
-        let refusal = if input_segment_keys(&runs, build.group, &build.input_runs).as_ref()
-            != Some(&build.input_segment_keys)
+        if input_segments(&runs, build.group, &build.input_runs).as_ref()
+            != Some(&build.input_segments)
         {
-            InstallRefusal::InputsGone
-        } else if build.planned_from.head_seq > basis.head_seq {
-            InstallRefusal::PlannedAheadOfBasis {
+            return Ok(refused(InstallRefusal::InputsGone));
+        }
+        if build.planned_from.head_seq > basis.head_seq {
+            return Ok(refused(InstallRefusal::PlannedAheadOfBasis {
                 planned_head_seq: build.planned_from.head_seq,
                 basis_head_seq: basis.head_seq,
-            }
-        } else {
-            return self
-                .publish_install(turn, &runs, build, added, &publication)
-                .await;
-        };
-        Ok(self.refused(build.group, refusal))
+            }));
+        }
+        let manifest =
+            self.replacement_manifest(turn.basis().manifest().payload(), &runs, build)?;
+        match self
+            .publish_manifest_in_turn(turn, manifest, *added, &publication)
+            .await
+        {
+            Ok(manifest) => Ok(UnitReport::from_store(Ok(manifest))),
+            Err(error) => Ok(refused(InstallRefusal::from_publication_error(error)?)),
+        }
     }
 
-    /// Publishes the replacement of a verified build whose inputs `turn`'s
-    /// basis lists (see [`Self::install_compaction_in_turn`]).
-    async fn publish_install(
+    /// Returns the manifest that replaces `build`'s input runs in
+    /// `previous`, whose runs `runs` lists newest first, with the run that
+    /// the build's outputs make up (see [`Self::install_compaction_in_turn`]).
+    fn replacement_manifest(
         &self,
-        turn: LaneTurn<'_>,
+        previous: &NamespaceManifestPayload,
         runs: &[MetadataRunManifest],
-        build: CompactionBuild,
-        added: AddedSegments,
-        publication: &OperationClock,
-    ) -> Result<CompactionUnitOutcome> {
-        let previous = turn.basis().manifest().payload();
-        let input_segment_keys = &build.input_segment_keys;
+        build: &CompactionBuild,
+    ) -> Result<NamespaceManifestPayload> {
+        let input_segment_keys: BTreeSet<String> = build
+            .input_segments
+            .iter()
+            .map(metadata_segment_object_key)
+            .collect();
         let surviving = previous
             .runs
             .iter()
@@ -350,13 +359,12 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 (!run.segments.is_empty()).then_some(run)
             })
             .collect();
-        let report = build.report;
-        let manifest = build_replacement_manifest(
+        build_replacement_manifest(
             &self.namespace_id,
             previous,
             surviving,
             ReplacementOutput {
-                segments: report.output_segments.clone(),
+                segments: build.output_segments.clone(),
                 // The build dropped rows by the placement that it planned,
                 // and the install places the output from its basis. The two
                 // agree whenever the build planned a base, because a run
@@ -371,62 +379,41 @@ impl<S: ObjectStore> NamespaceStore<S> {
                     build.planned_from.head_seq,
                 ),
             },
-        )?;
-        let refusal = match self
-            .publish_manifest_in_turn(turn, manifest, added, publication)
-            .await
-        {
-            Ok(manifest) => {
-                let outcome = CompactionUnitOutcome::Published {
-                    group: build.group,
-                    manifest,
-                    input_runs: build.input_runs.len(),
-                    rows_read: report.rows_read,
-                    rows_written: report.rows_written,
-                    input_bytes: report.input_bytes,
-                    output_bytes: report.output_bytes,
-                    output_segments: report.output_segments.len(),
-                    skipped: report.skipped,
-                };
-                log_unit_outcome(&self.namespace_id, build.group, &outcome);
-                return Ok(outcome);
-            }
-            Err(error) => InstallRefusal::from_publication_error(error)?,
-        };
-        Ok(self.refused(build.group, refusal))
-    }
-
-    /// Returns the outcome of an install of `group`'s unit that `refusal`
-    /// refused, after logging it.
-    fn refused(
-        &self,
-        group: MetadataFamilyGroup,
-        refusal: InstallRefusal,
-    ) -> CompactionUnitOutcome {
-        let outcome = CompactionUnitOutcome::Refused(refusal);
-        log_unit_outcome(&self.namespace_id, group, &outcome);
-        outcome
+        )
     }
 }
 
-/// The object keys of `group`'s segments in `inputs`, runs that `runs`
-/// lists, or `None` when `runs` no longer lists one of those runs at all.
+/// The descriptors of `group`'s segments in `inputs`, runs that `runs`
+/// lists, in the order of `inputs` and then of each run's descriptors, or
+/// `None` when `runs` no longer lists one of those runs at all.
 ///
-/// Segments are immutable and their keys are generated, so two manifests
-/// agreeing on this set agree on every row the unit read. Runs the manifest
-/// gained meanwhile are not in it (the unit never read them), and they
-/// survive the publication untouched.
+/// Segments are immutable and their IDs are generated, so two manifests
+/// agreeing on these descriptors agree on every row the unit read. Runs the
+/// manifest gained meanwhile are not in it (the unit never read them), and
+/// they survive the publication untouched.
+pub(crate) fn input_segments(
+    runs: &[MetadataRunManifest],
+    group: MetadataFamilyGroup,
+    inputs: &[RunNo],
+) -> Option<Vec<MetadataSegmentRef>> {
+    let mut segments = Vec::new();
+    for run_no in inputs {
+        let run = runs.iter().find(|run| run.run_no == *run_no)?;
+        segments.extend(group_run_descriptors(run, group).cloned());
+    }
+    Some(segments)
+}
+
+/// The object keys of the segments that [`input_segments`] returns, for a
+/// test that compares them with a listing.
+#[cfg(test)]
 pub(crate) fn input_segment_keys(
     runs: &[MetadataRunManifest],
     group: MetadataFamilyGroup,
     inputs: &[RunNo],
 ) -> Option<BTreeSet<String>> {
-    let mut keys = BTreeSet::new();
-    for run_no in inputs {
-        let run = runs.iter().find(|run| run.run_no == *run_no)?;
-        keys.extend(group_run_descriptors(run, group).map(metadata_segment_object_key));
-    }
-    Some(keys)
+    input_segments(runs, group, inputs)
+        .map(|segments| segments.iter().map(metadata_segment_object_key).collect())
 }
 
 pub(super) struct ReplacementOutput {

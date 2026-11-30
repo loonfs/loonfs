@@ -741,21 +741,20 @@ async fn a_failing_index_check_leaves_the_round_to_send_the_fold() {
         .await
         .expect("load the basis");
     let published = namespace
-        .install_extension(loonfs::engine::ExtensionBuild::new(
-            &basis,
-            grep_extension_name(),
-            loonfs_types::format::manifest::ExtensionEntry::new(
-                3,
-                Vec::new(),
-                serde_json::Map::new(),
+        .install(loonfs::Build::Extension(
+            loonfs::engine::ExtensionBuild::new(
+                &basis,
+                grep_extension_name(),
+                loonfs_types::format::manifest::ExtensionEntry::new(
+                    3,
+                    Vec::new(),
+                    serde_json::Map::new(),
+                ),
             ),
         ))
         .await
         .expect("publish an entry of a newer version");
-    assert_matches!(
-        published,
-        loonfs::engine::ExtensionPublication::Published { .. }
-    );
+    assert_matches!(published, loonfs::InstallOutcome::Installed { .. });
     // A commit after the entry's publication leaves a tail for the round's
     // fold, and a writer that stops without its shutdown's close leaves the
     // tail as a process that dies does.

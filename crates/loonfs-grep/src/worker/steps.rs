@@ -1,13 +1,14 @@
 //! A run of grep steps over one namespace: the change to grep's entry that
 //! the steps make, which is kept in memory, and its install, which publishes
-//! it in a manifest of its own.
+//! it in a manifest of its own, or the build result that a builder's run
+//! returns for the namespace's writer to install.
 
 use super::reorganize::reorganize_due;
 use super::{GramIndexBuildPolicy, GrepBuildOutcome, GrepReorganizeOutcome, GrepWorker};
 use crate::entry::{grep_extension_name, GrepEntry, GrepEntryError, GrepIndexStatus};
 use crate::{GrepError, Result};
-use loonfs::engine::{ExtensionBasis, ExtensionBuild, ExtensionPublication, InstallRefusal};
-use loonfs::{Namespace, Writable};
+use loonfs::engine::{ExtensionBasis, ExtensionBuild, InstallRefusal};
+use loonfs::{Build, InstallOutcome, Namespace, ReadOnly, Writable};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::NamespaceId;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -181,6 +182,15 @@ impl PendingEntry {
     fn is_changed(&self) -> bool {
         self.entry != self.published
     }
+
+    /// Returns the change as an extension's build result.
+    fn build(&self) -> ExtensionBuild {
+        let entry = self
+            .entry
+            .as_ref()
+            .expect("a changed pending change should have an entry");
+        ExtensionBuild::new(&self.basis, grep_extension_name(), entry.encode())
+    }
 }
 
 /// Decodes the grep entry that `basis` lists.
@@ -219,13 +229,38 @@ fn invalid_entry(basis: &ExtensionBasis, error: GrepEntryError) -> GrepError {
 /// next step plans from the session's position. When another writer claimed
 /// the namespace, the install returns `writer_fenced`. A run that's dropped
 /// before it publishes leaves its segments to the collector.
+///
+/// A builder's run (see [`GrepWorker::build`]) plans from a read-only handle
+/// instead, publishes nothing, and returns its change as a build result.
 pub struct GrepSteps<'w, S> {
     pub(super) worker: &'w GrepWorker<S>,
-    /// The namespace's writer session, which publishes the run's changes.
-    namespace: Namespace<Writable>,
+    namespace: StepsNamespace,
     pub(super) namespace_id: NamespaceId,
     publish_interval_ms: u64,
     pending: Option<PendingEntry>,
+}
+
+/// The handle that a run of steps plans from, and what the run does with its
+/// changes.
+enum StepsNamespace {
+    /// The namespace's writer session, which installs the run's changes and
+    /// whose position the run plans from.
+    Writer(Namespace<Writable>),
+    /// A read-only handle, from whose current manifest a builder's run plans.
+    /// The run returns its change as a build result (see
+    /// [`GrepSteps::into_build`]).
+    Builder(Namespace<ReadOnly>),
+}
+
+impl StepsNamespace {
+    /// Returns the writer session of a run that installs its changes, or
+    /// `None` in a builder's run.
+    fn find_writer(&self) -> Option<&Namespace<Writable>> {
+        match self {
+            Self::Writer(namespace) => Some(namespace),
+            Self::Builder(_) => None,
+        }
+    }
 }
 
 impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
@@ -236,11 +271,30 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
     ) -> Self {
         Self {
             worker,
-            namespace: namespace.clone(),
+            namespace: StepsNamespace::Writer(namespace.clone()),
             namespace_id: namespace.id().clone(),
             publish_interval_ms,
             pending: None,
         }
+    }
+
+    /// Starts a builder's run over `namespace`, which keeps its change in
+    /// memory until [`Self::into_build`].
+    pub(super) fn builder(worker: &'w GrepWorker<S>, namespace: &Namespace<ReadOnly>) -> Self {
+        Self {
+            worker,
+            namespace: StepsNamespace::Builder(namespace.clone()),
+            namespace_id: namespace.id().clone(),
+            publish_interval_ms: u64::MAX,
+            pending: None,
+        }
+    }
+
+    /// Returns the change that a builder's run made as an extension's build
+    /// result, or `None` when the run changed nothing.
+    pub(super) fn into_build(self) -> Option<Build> {
+        let pending = self.pending.filter(PendingEntry::is_changed)?;
+        Some(Build::Extension(pending.build()))
     }
 
     /// Runs the run's next step, which is a reorganize step when the pending
@@ -291,13 +345,17 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
     /// Returns the pending change, and when nothing is pending, starts one
     /// with `start` from the manifest of the writer session's position (see
     /// [`Namespace::load_extension_basis`]), the manifest that the change's
-    /// publication builds on.
+    /// publication builds on, or, in a builder's run, from the namespace's
+    /// current manifest.
     async fn pending_from(
         &mut self,
         start: fn(ExtensionBasis) -> Result<PendingEntry>,
     ) -> Result<&mut PendingEntry> {
         if self.pending.is_none() {
-            let basis = self.namespace.load_extension_basis().await?;
+            let basis = match &self.namespace {
+                StepsNamespace::Writer(namespace) => namespace.load_extension_basis().await?,
+                StepsNamespace::Builder(namespace) => namespace.load_extension_basis().await?,
+            };
             self.pending = Some(start(basis)?);
         }
         Ok(self
@@ -310,16 +368,17 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
     /// has passed since the change loaded its basis, and returns the outcome
     /// that `refused` makes of the refusal instead of `outcome` when the
     /// change's install was refused, such as after a disable through the
-    /// same session.
+    /// same session. A builder's run publishes nothing here.
     pub(super) async fn finish_step<T>(
         &mut self,
         outcome: T,
         refused: fn(InstallRefusal) -> T,
     ) -> Result<T> {
-        let due = self
-            .pending
-            .as_ref()
-            .is_some_and(|pending| pending.basis.elapsed_ms() >= self.publish_interval_ms);
+        let due = self.namespace.find_writer().is_some()
+            && self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| pending.basis.elapsed_ms() >= self.publish_interval_ms);
         if due {
             if let GrepPublishOutcome::Refused(refusal) = self.publish().await? {
                 return Ok(refused(refusal));
@@ -330,9 +389,10 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
 
     /// Publishes the pending change, if the steps changed anything since the
     /// last publication, as an install of the extension build result that
-    /// the change makes (see [`Namespace::install_extension`]).
+    /// the change makes (see [`Namespace::install`]).
     ///
-    /// After a publication, the next step starts from the published manifest.
+    /// After a publication, the next step loads the manifest of the
+    /// session's position, the published manifest or a newer one.
     /// After a refused install, or after an error, the next step loads the
     /// manifest of the session's position. A change that's published or
     /// refused is recorded in
@@ -345,20 +405,19 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
             self.pending = Some(pending);
             return Ok(GrepPublishOutcome::NothingPending);
         }
-        let entry = pending
-            .entry
-            .as_ref()
-            .expect("a changed pending change should have an entry");
-        let build = ExtensionBuild::new(&pending.basis, grep_extension_name(), entry.encode());
-        let publication = self.namespace.install_extension(build).await?;
+        let installed = self
+            .namespace
+            .find_writer()
+            .expect("a builder's run returns its change instead of publishing it")
+            .install(Build::Extension(pending.build()))
+            .await?;
         let counts = &self.worker.publications;
-        match publication {
-            ExtensionPublication::Published { basis } => {
+        match installed {
+            InstallOutcome::Installed { .. } => {
                 counts.published.fetch_add(1, Ordering::Relaxed);
-                self.pending = Some(PendingEntry::new(basis)?);
                 Ok(GrepPublishOutcome::Published)
             }
-            ExtensionPublication::Refused(refusal) => {
+            InstallOutcome::Refused(refusal) => {
                 counts.refused.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(
                     namespace_id = %self.namespace_id,

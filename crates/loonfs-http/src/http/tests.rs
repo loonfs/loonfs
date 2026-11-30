@@ -2571,16 +2571,14 @@ async fn publish_grep_entry(
         .await
         .expect("load the basis");
     let published = namespace
-        .install_extension(loonfs::engine::ExtensionBuild::new(
-            &basis,
-            grep_extension_name(),
-            entry,
+        .install(loonfs::Build::Extension(
+            loonfs::engine::ExtensionBuild::new(&basis, grep_extension_name(), entry),
         ))
         .await
         .expect("publish the entry");
     assert!(matches!(
         published,
-        loonfs::engine::ExtensionPublication::Published { .. }
+        loonfs::InstallOutcome::Installed { .. }
     ));
 }
 
