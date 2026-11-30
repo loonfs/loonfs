@@ -783,7 +783,7 @@ fn openapi_publishes_the_due_report_as_an_idempotent_admin_read() {
         BTreeSet::from(["compaction", "fold", "namespace_id", "retention_advance"])
     );
     for (name, states) in [
-        ("FoldDue", vec!["at", "now", "on_commit"]),
+        ("FoldDue", vec!["at", "now", "on_wal_growth"]),
         (
             "RetentionAdvanceDue",
             vec!["at", "no_window", "now", "on_commit"],

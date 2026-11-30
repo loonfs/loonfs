@@ -12,14 +12,11 @@ use crate::runtime_core::RuntimeCore;
 use crate::trace::{self, operation_span};
 use crate::{
     DueMaintenance, ListSnapshotRecordsResponse, MaintainMetadataOptions, NamespaceDiagnostics,
-    NamespaceId, PoolId, RetentionAdvanceDue, SharedObjectStore, SnapshotId, SnapshotRecord,
+    NamespaceId, PoolId, SharedObjectStore, SnapshotId, SnapshotRecord,
 };
 use crate::{Error, Result};
 use loonfs_core::control::NamespaceStorageDiagnostics;
-use loonfs_core::{
-    NamespaceReaderEngine, PlannedFloor, RetentionPlan, RetentionTail, RuntimeReadContext,
-    SnapshotRecordPageCursor,
-};
+use loonfs_core::{NamespaceReaderEngine, RuntimeReadContext, SnapshotRecordPageCursor};
 use loonfs_types::{u64_from_usize, PageRequest};
 
 pub(crate) mod metrics;
@@ -138,11 +135,14 @@ impl Maintenance {
     /// due when the namespace's run policy selects one on the current
     /// manifest. An advance of the retention floor is due when an advance
     /// toward [`RetentionTarget::Window`](crate::RetentionTarget::Window)
-    /// would move the floor, which reads commits upward from the floor only
-    /// for a namespace with a window, and otherwise becomes due at the time
-    /// that the advance's plan reports. The check writes nothing and claims
-    /// nothing. It returns `namespace_not_found` for a missing or
-    /// initializing namespace and `namespace_deleted` for a deleted one.
+    /// would move the floor, and otherwise becomes due at the time that the
+    /// advance's plan reports. The check reads at most one commit for it, the
+    /// first one above the floor, and only for a namespace with a window
+    /// (see `NamespaceStore::retention_advance_due` in `loonfs-core`), so
+    /// its cost doesn't grow with the commits that an advance would pass.
+    /// The check writes nothing and claims nothing. It returns
+    /// `namespace_not_found` for a missing or initializing namespace and
+    /// `namespace_deleted` for a deleted one.
     pub async fn due_maintenance(&self, namespace_id: &NamespaceId) -> Result<DueMaintenance> {
         trace::in_operation(
             operation_span!(self.core, "due_maintenance", namespace_id),
@@ -162,31 +162,12 @@ impl Maintenance {
                 );
                 let current = anchor.current_manifest();
                 let compaction = self.engine(namespace_id).metadata_compaction_due(current);
-                let retention_tail = RetentionTail::Read {
-                    oldest_commit_at_ms: NamespaceStorageDiagnostics::from(&anchor)
-                        .wal_tail_oldest_commit_at_ms,
-                };
-                let plan = namespace
-                    .plan_retention_floor(current, retention_tail, crate::RetentionTarget::Window)
+                let retention_advance = namespace
+                    .retention_advance_due(
+                        current,
+                        NamespaceStorageDiagnostics::from(&anchor).wal_tail_oldest_commit_at_ms,
+                    )
                     .await?;
-                let retention_advance = match (current.payload().retention_window_ms, plan) {
-                    (None, _) => RetentionAdvanceDue::NoWindow,
-                    (
-                        Some(_),
-                        RetentionPlan {
-                            floor: PlannedFloor::Moves(_),
-                            ..
-                        },
-                    ) => RetentionAdvanceDue::Now,
-                    (
-                        Some(_),
-                        RetentionPlan {
-                            next_advance_at_ms: Some(due_at_ms),
-                            ..
-                        },
-                    ) => RetentionAdvanceDue::At { due_at_ms },
-                    (Some(_), _) => RetentionAdvanceDue::OnCommit,
-                };
                 Ok(DueMaintenance {
                     fold,
                     compaction,

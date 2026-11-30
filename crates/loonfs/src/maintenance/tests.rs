@@ -819,7 +819,7 @@ async fn the_due_report_states_when_each_item_becomes_due() {
     // At day 12.5, commit 1 is older than the two-day window.
     clock.set_ms(25 * DAY_MS / 2);
     let report = due(&windowed).await;
-    assert_eq!(report.fold, FoldDue::OnCommit, "the fold left no tail");
+    assert_eq!(report.fold, FoldDue::OnWalGrowth, "the fold left no tail");
     assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
     assert!(report.any());
     let advanced = advance_toward(&session, RetentionTarget::Window).await;
@@ -930,10 +930,58 @@ async fn an_old_unfolded_commit_makes_the_fold_due_now_and_the_advance_due_in_th
         .due_maintenance(&windowed)
         .await
         .expect("report");
-    assert_eq!(report.fold, FoldDue::OnCommit);
+    assert_eq!(report.fold, FoldDue::OnWalGrowth);
     assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
     assert!(report.any(), "the advance is due");
     drop(session);
+    writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that the due report's retention state comes from the first commit
+/// above the floor alone: a backlog of commits that are all older than the
+/// window reports an advance due now, and when the first commit is young and
+/// a later one is old (commit times needn't increase with sequence), it
+/// reports the first commit's time, which a window advance's response
+/// reports too, because the advance's walk stops at that commit.
+#[tokio::test]
+async fn the_due_report_dates_the_retention_advance_by_the_first_commit_above_the_floor() {
+    use crate::{CommitSeq, RetentionAdvanceDue, RetentionTarget};
+
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let clock = Arc::new(ManualClock::new(DAY_MS));
+    let writer = windowed_writer(store, &clock, "writer").await;
+    let backlog = namespace_id("backlog");
+    let backlog_times = (1..=8).map(|day| day * DAY_MS).collect::<Vec<_>>();
+    let backlog_session = folded_history(&writer, &clock, &backlog, &backlog_times).await;
+    let unordered = namespace_id("unordered");
+    let unordered_session =
+        folded_history(&writer, &clock, &unordered, &[11 * DAY_MS, 9 * DAY_MS]).await;
+    let maintenance = writer.maintenance();
+
+    // At day 12.5, the window's cutoff is day 10.5.
+    clock.set_ms(25 * DAY_MS / 2);
+    let report = maintenance.due_maintenance(&backlog).await.expect("report");
+    assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
+    let advanced = advance_toward(&backlog_session, RetentionTarget::Window).await;
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(8));
+
+    // Commit 1 is dated day 11 and commit 2 day 9, so the advance stops at
+    // commit 1, which is a window old at day 13.
+    let report = maintenance
+        .due_maintenance(&unordered)
+        .await
+        .expect("report");
+    assert_eq!(
+        report.retention_advance,
+        RetentionAdvanceDue::At {
+            due_at_ms: 13 * DAY_MS
+        }
+    );
+    let advanced = advance_toward(&unordered_session, RetentionTarget::Window).await;
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(0));
+    assert_eq!(advanced.next_due_at_ms, Some(13 * DAY_MS));
+    drop((backlog_session, unordered_session));
     writer.shutdown().await.expect("shutdown");
 }
 

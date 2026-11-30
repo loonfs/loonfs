@@ -297,11 +297,10 @@ pub enum FoldDue {
         /// `committed_at_ms` plus the fold age.
         due_at_ms: u64,
     },
-    /// The tail has no commit (it's empty, or it has fences alone) and is below every fold
-    /// threshold, so no fold becomes due by age. The tail reaches a threshold only as it grows,
-    /// through a commit, which adds to every threshold, or a claim's fence, which adds a WAL object
-    /// toward the object threshold.
-    OnCommit,
+    /// The tail has no commit (it's empty, or it has fences alone), so no fold becomes due by age.
+    /// A fold becomes due once the tail grows to a fold threshold, through a commit or a claim's
+    /// fence.
+    OnWalGrowth,
     /// A state from a newer server.
     #[serde(other)]
     Unknown,
@@ -487,14 +486,14 @@ mod tests {
             ),
             (
                 DueMaintenance {
-                    fold: FoldDue::OnCommit,
+                    fold: FoldDue::OnWalGrowth,
                     compaction: true,
                     retention_advance: RetentionAdvanceDue::Now,
                 },
                 Some(true),
                 serde_json::json!({
                     "namespace_id": "demo",
-                    "fold": {"due": "on_commit"},
+                    "fold": {"due": "on_wal_growth"},
                     "compaction": true,
                     "retention_advance": {"due": "now"},
                     "index": true

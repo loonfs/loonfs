@@ -524,7 +524,7 @@ async fn the_due_report_of_an_idle_namespace_costs_the_same_with_or_without_a_se
         let report = |index: Option<bool>| {
             let mut report = serde_json::json!({
                 "namespace_id": "idle",
-                "fold": {"due": "on_commit"},
+                "fold": {"due": "on_wal_growth"},
                 "compaction": false,
                 "retention_advance": {"due": "no_window"},
             });

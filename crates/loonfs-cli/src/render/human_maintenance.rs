@@ -305,7 +305,7 @@ pub(super) fn human_due_maintenance(response: &DueMaintenanceResponse) -> String
     let fold = match fold {
         FoldDue::Now => "due now".to_owned(),
         FoldDue::At { due_at_ms } => format!("due at {}", format_utc_ms(due_at_ms)),
-        FoldDue::OnCommit => "not due by age (no commit in the tail)".to_owned(),
+        FoldDue::OnWalGrowth => "due once the WAL tail grows (no commit in the tail)".to_owned(),
         FoldDue::Unknown => "state unknown to this CLI".to_owned(),
     };
     let retention_advance = match retention_advance {

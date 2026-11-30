@@ -174,6 +174,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "not_idempotent",
     "not_writer",
     "on_commit",
+    "on_wal_growth",
     "operation_id",
     "operation_index",
     "publication_budget",

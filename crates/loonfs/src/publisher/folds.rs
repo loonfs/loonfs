@@ -188,7 +188,7 @@ pub(crate) fn fold_due(
         _ if due_now => FoldDue::Now,
         Some(due_at_ms) if now_ms >= due_at_ms => FoldDue::Now,
         Some(due_at_ms) => FoldDue::At { due_at_ms },
-        None => FoldDue::OnCommit,
+        None => FoldDue::OnWalGrowth,
     }
 }
 
@@ -556,7 +556,7 @@ impl NamespacePublisher {
             FoldDue::At { due_at_ms } => Some(due_at_ms),
             // The runtime's own check never returns the state of a newer
             // server, which a client decodes.
-            FoldDue::OnCommit | FoldDue::Unknown => None,
+            FoldDue::OnWalGrowth | FoldDue::Unknown => None,
         };
         Ok(Some(NamespaceFold::NotDue {
             fold_due_at_ms,
