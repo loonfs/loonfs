@@ -17,7 +17,9 @@ use loonfs::{ConfiguredObjectStoreKind, LoonFs, NamespaceId, SharedObjectStore, 
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::bounded;
 use loonfs_test_support::ids::namespace_id;
-use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector, RecordingStore};
+use loonfs_test_support::stores::{
+    BlockingStore, KeyPredicate, OperationSelector, RecordedOperation, RecordingStore,
+};
 use loonfs_test_support::test_actor;
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
 use std::sync::Arc;
@@ -391,7 +393,11 @@ async fn shutdown_abandons_a_parked_round_at_its_deadline_and_settles_the_runtim
 /// the shutdown deadline is dropped. The host settles without waiting for
 /// the fold's manifest put, and the commit stays in the namespace's WAL
 /// tail for the next writer to replay, as it does after a process dies.
-#[tokio::test]
+///
+/// The Tokio clock is paused, and the test moves it past the deadline once
+/// the fold's manifest put is parked, so the deadline never races the disk
+/// that the fold writes its segments to.
+#[tokio::test(start_paused = true)]
 async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = namespace_id("parked-close");
@@ -400,7 +406,9 @@ async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
         KeyPredicate::manifest(&namespace_id),
         OperationSelector::PutCreateIfAbsent,
     ));
-    let shutdown_deadline_ms = 25;
+    // Longer than each bound that the test waits under, so the paused clock
+    // can't reach the deadline before the test moves it there.
+    let shutdown_deadline_ms = 60_000;
     let config = SchedulerConfig {
         collection_pass: false,
         send_operations: false,
@@ -428,6 +436,11 @@ async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
     bounded(Duration::from_secs(10), store.wait_until_blocked())
         .await
         .expect("the close's fold reaches its parked manifest put");
+    assert!(
+        !server.is_finished(),
+        "the shutdown waits for the close until its deadline"
+    );
+    tokio::time::advance(Duration::from_millis(shutdown_deadline_ms)).await;
     bounded(Duration::from_secs(10), server)
         .await
         .expect("shutdown does not wait for a parked close past its deadline")
@@ -445,6 +458,86 @@ async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
         stored.wal_tail_oldest_commit_at_ms.is_some(),
         "the dropped close leaves the commit in the tail"
     );
+}
+
+/// The number of rounds that the scheduler of `host` finished without a
+/// failure.
+fn finished_rounds(host: &TestHost) -> u64 {
+    let snapshot = host.state.metrics.snapshot();
+    let rounds = snapshot
+        .by_name("loonfs.maintenance.rounds")
+        .find(|entry| entry.labels == [("result", "ok")])
+        .map(|entry| entry.value.clone());
+    match rounds {
+        Some(MetricValue::Counter(rounds)) => rounds,
+        _ => 0,
+    }
+}
+
+/// Moves the paused clock in steps of 1 ms until the scheduler of `host`
+/// has finished `rounds` rounds.
+async fn wait_for_rounds(host: &TestHost, rounds: u64) {
+    bounded(Duration::from_secs(60), async {
+        while finished_rounds(host) < rounds {
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the scheduler finishes its round");
+}
+
+/// Checks that a host whose serving future is dropped leaves no scheduler
+/// loop running: after the test aborts the task that serves, three round
+/// intervals pass on the paused clock without a request to the store. The
+/// same state and scheduler then serve again, and the second call's
+/// scheduler makes its round at start.
+#[tokio::test(start_paused = true)]
+async fn dropping_the_serving_future_stops_the_scheduler_and_the_host_can_serve_again() {
+    let temp_dir = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    let round_interval_ms = 1_000;
+    let config = SchedulerConfig {
+        round_interval_ms: std::num::NonZeroU64::new(round_interval_ms).expect("nonzero"),
+        ..SchedulerConfig::default()
+    };
+    let host = test_host(store.clone(), "dropped-host", config).await;
+
+    let (_shutdown_tx, server) = spawn_host(&host, 60_000);
+    wait_for_rounds(&host, 1).await;
+    assert!(
+        store
+            .snapshot()
+            .iter()
+            .any(|operation| matches!(operation, RecordedOperation::List { .. })),
+        "a round lists the store"
+    );
+    server.abort();
+    server
+        .await
+        .expect_err("the aborted task returns no result");
+    store.reset();
+    for _ in 0..3 * round_interval_ms {
+        tokio::time::advance(Duration::from_millis(1)).await;
+    }
+    let requests = store.snapshot();
+    assert!(
+        requests.is_empty(),
+        "no scheduler loop runs after the serving future is dropped: {requests:?}"
+    );
+    assert_eq!(finished_rounds(&host), 1);
+    assert!(!host.state.runtime.is_shutting_down());
+
+    let (shutdown_tx, server) = spawn_host(&host, 60_000);
+    wait_for_rounds(&host, 2).await;
+    shutdown_tx.send(()).expect("trigger shutdown");
+    bounded(Duration::from_secs(10), server)
+        .await
+        .expect("the second call shuts down")
+        .expect("join the server task")
+        .expect("shutdown settles the host");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

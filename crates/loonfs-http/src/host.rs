@@ -58,6 +58,11 @@ use std::time::Duration;
 /// A host that needs the connections ended at the deadline uses a listener
 /// that ends them when it's dropped, or aborts their tasks itself.
 ///
+/// A host that drops this call's future before `shutdown` resolves, such as
+/// one that aborts the task that serves, stops the scheduler's loops with it
+/// and leaves the runtime open, so the host can serve again with the same
+/// state and scheduler.
+///
 /// Returns the error of the runtime's shutdown or drain, or of the
 /// scheduler's stop.
 #[expect(

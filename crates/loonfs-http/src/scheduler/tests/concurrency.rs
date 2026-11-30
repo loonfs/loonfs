@@ -361,7 +361,7 @@ async fn a_step_parked_in_one_session_does_not_stop_another_sessions_fold_on_the
         .expect("create");
     let namespaces = &server.scheduler.inner.namespaces;
     let parked_handle = namespaces.open(&parked).await.expect("open");
-    let running = server.scheduler.start();
+    let mut running = server.scheduler.start();
     // The first round starts with the loop. It finishes before the gate is
     // armed, so the gate parks the session steps and not the round.
     loonfs_test_support::clock::bounded(Duration::from_secs(60), async {
@@ -406,7 +406,7 @@ async fn a_step_parked_in_one_session_does_not_stop_another_sessions_fold_on_the
 
     store.release();
     server.scheduler.cancel();
-    running.task.await.expect("the scheduler stops");
+    (&mut running.task).await.expect("the scheduler stops");
     drop((parked_handle, folded_handle));
     server.runtime.shutdown().await.expect("shutdown");
 }
