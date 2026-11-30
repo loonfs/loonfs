@@ -35,7 +35,7 @@ prune_generated() {
         # Fern cannot omit these generator-level model tests.
         for name in capabilities changes commits diff files inodes namespaces snapshots trash types uploads \
             maintenance/snapshots maintenance/diagnostics maintenance/grep_index maintenance/jobs \
-            maintenance/pools/jobs; do
+            maintenance/pools/jobs maintenance/due maintenance/writer_session; do
             rm "generated/go/${name}_test.go"
         done
         rm -r generated/go/*/*_test generated/go/*/*/*_test generated/go/*/*/*/*_test
