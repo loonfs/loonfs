@@ -359,11 +359,11 @@ One maintenance API request (`POST .../jobs`) and the work it executes, selected
 
 ### Step
 
-One bounded unit of background maintenance work on a namespace (a metadata fold/compaction step, a collection step, or a grep index step). The reference server runs due steps for open sessions every maintenance interval (5 seconds by default) and for all namespaces during a [sweep](#sweep).
+One bounded unit of background maintenance work on a namespace (a metadata fold/compaction step, a grep index step, or the close of an idle session). The reference server runs due steps for open sessions every maintenance interval (5 seconds by default) and for all namespaces during a [sweep](#sweep).
 
 ### Sweep
 
-The reference server's full store maintenance pass (at startup and every 24 hours by default): lists every namespace (including deleted and retired ones) to run due steps, collections, and retention-window advances, then lists every [pool](#pool) to run pool collections. Idle namespaces and pool content are maintained only during sweeps. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
+The reference server's full store maintenance pass (at startup and every 24 hours by default): lists every namespace (including deleted and retired ones) to run due steps, collections, and retention-window advances, then lists every [pool](#pool) to run pool collections. Idle namespaces are maintained, and namespaces and pools are collected, only during sweeps. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
 
 ### Compare-and-swap (CAS)
 

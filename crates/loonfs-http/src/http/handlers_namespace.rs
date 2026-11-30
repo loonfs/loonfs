@@ -7,6 +7,7 @@ use super::query_params::{at_consistency, effective_page_limit, required_query_p
 use crate::state::WriterRequestHandle;
 
 use super::{AppJson, AppQuery, HttpState, NamespaceIdPath, NoQuery, OptionalAppJson};
+use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::Json;
 use futures::FutureExt;
@@ -434,14 +435,18 @@ pub(super) async fn delete_namespace(
         expected_head_seq: query.expected_head_seq,
     };
     let options = &options;
-    let response = state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    let response = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             namespace
                 .delete_with_options(options)
                 .await
                 .map_err(ApiResponseError::runtime)
-        })
-        .await?;
+        },
+    )
+    .await?;
     state.namespaces.forget(&namespace_id);
     Ok(Json(response))
 }
@@ -755,7 +760,7 @@ pub(super) async fn replay_fork(
 }
 
 /// Runs a merge or a replay commit of `request` through
-/// [`HttpState::run_as_writer`], and runs a second attempt with the request
+/// [`run_as_writer`], and runs a second attempt with the request
 /// that the first attempt's [`MergeReport`] returned, so that the second plan
 /// applies the range that the first plan resolved.
 async fn run_merge_as_writer<T, F>(
@@ -771,24 +776,23 @@ where
     let commit_id = request.commit_id.clone();
     let request = Mutex::new(request);
     let (request, merge) = (&request, &merge);
-    state
-        .run_as_writer(namespace_id, context, |namespace| {
-            // Boxed so the router's `Send` check doesn't recurse through
-            // every engine future that the merge awaits.
-            let attempt = merge(namespace, lock_request(request).clone()).boxed();
-            async move {
-                let report = attempt.await;
-                // `run_as_writer` runs a second attempt only after
-                // `writer_fenced`, and that attempt sends the request as the
-                // first plan resolved it.
-                *lock_request(request) = report.request;
-                report.result.map_err(|error| {
-                    ApiResponseError::runtime(error).with_body_field_params(MERGE_BODY_FIELDS)
-                })
-            }
-        })
-        .await
-        .map_err(|error| error.with_commit_id(&commit_id))
+    run_as_writer(&state.namespaces, namespace_id, context, |namespace| {
+        // Boxed so the router's `Send` check doesn't recurse through
+        // every engine future that the merge awaits.
+        let attempt = merge(namespace, lock_request(request).clone()).boxed();
+        async move {
+            let report = attempt.await;
+            // `run_as_writer` runs a second attempt only after
+            // `writer_fenced`, and that attempt sends the request as the
+            // first plan resolved it.
+            *lock_request(request) = report.request;
+            report.result.map_err(|error| {
+                ApiResponseError::runtime(error).with_body_field_params(MERGE_BODY_FIELDS)
+            })
+        }
+    })
+    .await
+    .map_err(|error| error.with_commit_id(&commit_id))
 }
 
 /// Locks the request that a merge's attempts share.

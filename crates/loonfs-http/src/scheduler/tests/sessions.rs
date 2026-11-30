@@ -1,8 +1,8 @@
-//! Metadata retry, collection, and close costs for held sessions.
+//! Metadata retry and close costs for held sessions.
 
 use super::{
-    fold_age_ms, held_ids, list_count, scheduler_config, seed_unfolded_tail, seed_writer,
-    SchedulerServer, SweepReport, DAY_MS, LONG_FOLD_AGE_MS, MINUTE_MS,
+    fold_age_ms, held_ids, scheduler_config, seed_unfolded_tail, seed_writer, SchedulerServer,
+    SweepReport, DAY_MS, LONG_FOLD_AGE_MS, MINUTE_MS,
 };
 use crate::scheduler::retries::MaintenanceCall;
 use crate::WriterSessions as _;
@@ -538,8 +538,11 @@ async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_p
     server.runtime.shutdown().await.expect("shutdown");
 }
 
+/// Checks that the session steps never collect: an hour after a commit, a
+/// run of an idle open session's steps sends no request, and the next sweep
+/// collects the namespace, listing its WAL, segment and extension prefixes.
 #[tokio::test]
-async fn collection_runs_hourly_only_when_the_session_moved() {
+async fn session_steps_never_collect_and_the_next_sweep_collects_an_open_session() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
@@ -548,29 +551,19 @@ async fn collection_runs_hourly_only_when_the_session_moved() {
     let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
     config.runtime.fold_age_ms = LONG_FOLD_AGE_MS;
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
-    let moved = namespace_id("moved");
-    let quiet = namespace_id("quiet");
-    for id in [&moved, &quiet] {
-        server
-            .runtime
-            .create_namespace(id, &test_actor())
-            .await
-            .expect("create");
-    }
+    let namespace_id = namespace_id("moved");
+    server
+        .runtime
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create");
     let held = server
         .scheduler
         .inner
         .namespaces
-        .open(&moved)
+        .open(&namespace_id)
         .await
         .expect("open");
-    let _quiet = server
-        .scheduler
-        .inner
-        .namespaces
-        .open(&quiet)
-        .await
-        .expect("hold quiet");
     held.put_file("/note", b"data", &test_actor())
         .await
         .expect("publish");
@@ -579,45 +572,32 @@ async fn collection_runs_hourly_only_when_the_session_moved() {
         .await;
     server.scheduler.run_due_steps().await;
     store.reset();
-    server
-        .run_steps_after(
-            config.scheduler.gc_interval_ms.get()
-                - config.scheduler.maintenance_interval_ms.get()
-                - 1,
-        )
-        .await;
-    assert!(store.take().is_empty());
-    server.run_steps_after(1).await;
-    let operations = store.take();
-    assert_eq!(
-        list_count(&operations),
-        6,
-        "collection finds the newest manifest with one listing and lists the namespace's \
-         garbage without listing namespaces"
-    );
-    assert!(operations.iter().all(|op| op
-        .key()
-        .starts_with(&loonfs_objectstore::keys::namespace_prefix(&moved))));
-    server
-        .run_steps_after(config.scheduler.gc_interval_ms.get())
-        .await;
-    assert!(
-        store.take().is_empty(),
-        "an unchanged session is never collected by the session steps"
-    );
-    held.put_file("/again", b"data", &test_actor())
-        .await
-        .expect("publish");
-    store.reset();
-    server
-        .run_steps_after(config.scheduler.maintenance_interval_ms.get())
-        .await;
-    assert_eq!(
-        list_count(&store.take()),
-        6,
-        "the first run after the commit collects, because collection comes before the \
-         index step"
-    );
+    // Every hour until the tail is near its fold age.
+    for _ in 0..11 {
+        server.run_steps_after(60 * MINUTE_MS).await;
+        assert!(
+            store.take().is_empty(),
+            "a run of an idle open session's steps sends no request"
+        );
+    }
+    assert!(server.scheduler.run_sweep().await.complete);
+    let listed: BTreeSet<_> = store
+        .take()
+        .into_iter()
+        .filter(|operation| matches!(operation, RecordedOperation::List { .. }))
+        .map(|operation| operation.key().to_owned())
+        .collect();
+    for prefix in [
+        loonfs_objectstore::keys::wal_prefix(&namespace_id),
+        loonfs_objectstore::keys::metadata_segment_prefix(&namespace_id),
+        loonfs_objectstore::keys::extensions_prefix(&namespace_id),
+    ] {
+        assert!(
+            listed.contains(prefix.as_str()),
+            "the sweep's collection lists {prefix}: {listed:?}"
+        );
+    }
+    drop(held);
     server.runtime.shutdown().await.expect("shutdown");
 }
 

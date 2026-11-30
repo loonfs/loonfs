@@ -7,6 +7,7 @@ use super::{
     AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoBody, NoQuery, UploadBodyStream,
     MAX_COMPLETION_BODY_BYTES, MAX_UPLOAD_CONTROL_BODY_BYTES,
 };
+use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::Json;
 use loonfs::content_tokens::{
@@ -89,8 +90,11 @@ pub(super) async fn create_upload(
     AppJson(request): AppJson<CreateUploadBody, MAX_UPLOAD_CONTROL_BODY_BYTES>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
     let (state_ref, request, actor_id) = (&*state, &request, &actor_id);
-    state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             // Decoding the body settled which transport this is and that it
             // includes that transport's fields and no other's, so there is
             // nothing left here to check before dispatching on it.
@@ -110,8 +114,9 @@ pub(super) async fn create_upload(
                     Ok(Json(response))
                 }
             }
-        })
-        .await
+        },
+    )
+    .await
 }
 
 async fn begin_direct_put_upload(
@@ -262,14 +267,18 @@ pub(super) async fn sign_upload_parts(
     };
 
     let (upload_id_ref, parts, actor_id) = (&upload_id, &request.parts, &actor_id);
-    let targets = state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    let targets = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             namespace
                 .sign_upload_parts(upload_id_ref, parts, actor_id)
                 .await
                 .map_err(ApiResponseError::runtime)
-        })
-        .await?;
+        },
+    )
+    .await?;
     let parts = sign_parts(issuer, &targets).await?;
 
     Ok(Json(SignUploadPartsResponse {
@@ -474,13 +483,13 @@ pub(super) async fn put_upload_content(
 ) -> Result<Json<UploadSession>, ApiResponseError> {
     // A streamed body can't be sent twice, so only the open goes through
     // the retry, and the upload streams once in the session it returns.
-    let namespace = state
-        .run_as_writer(
-            &namespace_id,
-            context,
-            |namespace| async move { Ok(namespace) },
-        )
-        .await?;
+    let namespace = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move { Ok(namespace) },
+    )
+    .await?;
     let (stream, outcome) = body.into_stream();
     // Dropping `namespace` at the end of the request, or with the request
     // future, closes the session if the request left it unused.
@@ -543,14 +552,18 @@ pub(super) async fn complete_upload(
     AppJson(completion): AppJson<CompleteUploadBody, MAX_COMPLETION_BODY_BYTES>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
     let (upload_id, completion, actor_id) = (&upload_id, &completion, &actor_id);
-    let completed = state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    let completed = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             namespace
                 .complete_upload(upload_id, completion.clone(), actor_id)
                 .await
                 .map_err(ApiResponseError::runtime)
-        })
-        .await?;
+        },
+    )
+    .await?;
     Ok(Json(with_content_token(
         completed.response,
         state.options.content_token_secret.expose(),
@@ -601,14 +614,18 @@ pub(super) async fn get_upload(
     AppQuery(_): AppQuery<NoQuery>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
     let (upload_id, actor_id) = (&upload_id, &actor_id);
-    let mut view = state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    let mut view = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             namespace
                 .get_upload(upload_id, actor_id)
                 .await
                 .map_err(ApiResponseError::runtime)
-        })
-        .await?;
+        },
+    )
+    .await?;
     if let Some(object_key) = &view.direct_put_object_key {
         let issuer = direct_put_issuer(&state).ok_or_else(|| {
             ApiResponseError::not_supported(
@@ -669,14 +686,18 @@ pub(super) async fn abort_upload(
     NoBody: NoBody,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
     let (upload_id, actor_id) = (&upload_id, &actor_id);
-    let response = state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    let response = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             namespace
                 .abort_upload(upload_id, actor_id)
                 .await
                 .map_err(ApiResponseError::runtime)
-        })
-        .await?;
+        },
+    )
+    .await?;
     Ok(Json(response))
 }
 

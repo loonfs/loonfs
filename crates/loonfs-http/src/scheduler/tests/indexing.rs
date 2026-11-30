@@ -213,55 +213,6 @@ async fn a_session_written_at_every_interval_is_indexed_at_every_interval_and_st
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a session with a commit at every interval still collects on its
-/// collection interval, because a collection that's due runs before the
-/// index step.
-#[tokio::test]
-async fn a_session_written_at_every_interval_still_collects_on_its_interval() {
-    let directory = tempdir().expect("tempdir");
-    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
-    config.scheduler.gc_interval_ms = config
-        .scheduler
-        .maintenance_interval_ms
-        .saturating_mul(const { std::num::NonZeroU64::new(3).unwrap() });
-    let server = SchedulerServer::start(store, &config, 0).await;
-    let namespaces = &server.scheduler.inner.namespaces;
-    let namespace_id = namespace_id("steady-collected");
-    server
-        .runtime
-        .create_namespace(&namespace_id, &test_actor())
-        .await
-        .expect("create");
-    server.enable_index(&namespace_id).await;
-    let collected_seq = || {
-        with_held(namespaces, &namespace_id, |held| {
-            held.host_state.collected_seq
-        })
-        .expect("a held session")
-    };
-    let mut collections = 0;
-    for index in 0..12 {
-        namespaces
-            .open(&namespace_id)
-            .await
-            .expect("open")
-            .put_file(&format!("/note-{index}"), b"needle", &test_actor())
-            .await
-            .expect("publish");
-        let before = collected_seq();
-        server
-            .run_steps_after(config.scheduler.maintenance_interval_ms.get())
-            .await;
-        collections += usize::from(collected_seq() != before);
-    }
-    assert_eq!(
-        collections, 4,
-        "60 seconds of session steps collect once every 15 seconds"
-    );
-    server.runtime.shutdown().await.expect("shutdown");
-}
-
 #[tokio::test]
 async fn session_steps_finish_a_backfill_without_a_local_commit_before_closing() {
     let directory = tempdir().expect("tempdir");

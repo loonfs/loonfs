@@ -15,7 +15,6 @@ use tokio::time::MissedTickBehavior;
 
 /// The step that the scheduler runs after the session's metadata step.
 enum Due {
-    Collection,
     Index,
     Close(Close),
 }
@@ -68,23 +67,20 @@ impl Scheduler {
     }
 
     /// Runs the session's metadata step, and then the first due step of
-    /// collection, index, and close. Returns what [`Scheduler::finish_claim`]
-    /// does with an advance that a sweep left to these steps: it skips the
-    /// advance after the steps end a session that can't maintain its
-    /// namespace.
+    /// index and close. Returns what [`Scheduler::finish_claim`] does with an
+    /// advance that a sweep left to these steps: it skips the advance after
+    /// the steps end a session that can't maintain its namespace.
     ///
     /// The metadata step runs when its retry time has come and the session has
     /// a writer position, and once when the session's tail reaches the
     /// fold age that its last step reported, whatever the position (see
     /// [`metadata_due`]). A session without a position isn't writing,
     /// so otherwise the sweep maintains its namespace's metadata, as it does
-    /// for a namespace without a session. Collection comes before the index
-    /// step because it's due at most once per `gc_interval_ms`, and a session
-    /// with a commit at every interval has index work at every interval. A
-    /// session that was closed or fenced, or whose namespace is gone, closes as
-    /// soon as no caller has its handle. The metadata and collection steps
-    /// run on the session's writable handle, which the step clones only while
-    /// the session is open and drops before the close step.
+    /// for a namespace without a session. A session that was closed or
+    /// fenced, or whose namespace is gone, closes as soon as no caller has its
+    /// handle. The metadata step runs on the session's writable handle, which
+    /// the step clones only while the session is open and drops before the
+    /// close step.
     ///
     /// A close that fails or panics counts as a failed `close` call, and the
     /// next maintenance interval tries again.
@@ -125,11 +121,7 @@ impl Scheduler {
                 });
                 let held = lock(&entry);
                 let now_ms = inner.timer.monotonic_now_ms();
-                if self.collection_pending(&held, seq)
-                    && now_ms >= held.host_state.gc_retry.retry_at_ms
-                {
-                    Due::Collection
-                } else if self.index_pending(&held, seq)
+                if self.index_pending(&held, seq)
                     && now_ms >= held.host_state.index_retry.retry_at_ms
                 {
                     Due::Index
@@ -140,14 +132,9 @@ impl Scheduler {
                 }
             }
         };
-        // A collection or an index step that finds the namespace gone ends
-        // the session, as the metadata step does.
+        // An index step that finds the namespace gone ends the session, as
+        // the metadata step does.
         let close = match due {
-            Due::Collection => self
-                .gc(&inner.maintenance, namespace_id, Some(&entry), seq)
-                .await
-                .is_err_and(ErrorCode::is_namespace_gone)
-                .then_some(Close::Ended),
             Due::Index => {
                 let session = lock(&entry).session();
                 match (&inner.grep, session) {
@@ -179,25 +166,6 @@ impl Scheduler {
             }
         }
         LeftAdvance::Make
-    }
-
-    /// Whether a collection step is pending for a held session at `seq`:
-    /// this host sweeps the store, the session has published, its seq moved
-    /// since the last collection, and `gc_interval_ms` passed since that
-    /// collection.
-    fn collection_pending(
-        &self,
-        held: &HeldNamespace<SchedulerState>,
-        seq: Option<CommitSeq>,
-    ) -> bool {
-        let inner = &self.inner;
-        inner.config.sweep_store
-            && seq.is_some()
-            && held.host_state.collection_pending(
-                seq,
-                inner.timer.monotonic_now_ms(),
-                inner.config.gc_interval_ms.get(),
-            )
     }
 
     /// Whether an index step is pending for a held session at `seq`: this
@@ -246,8 +214,6 @@ impl Scheduler {
                             (metadata_settled || at_cap(MaintenanceCall::Metadata))
                                 && (!self.index_pending(held, seq)
                                     || at_cap(MaintenanceCall::GrepIndex))
-                                && (!self.collection_pending(held, seq)
-                                    || at_cap(MaintenanceCall::Gc))
                         },
                     )
                     .await
@@ -266,7 +232,6 @@ impl Scheduler {
         tracing::info!(
             maintenance_interval_ms = config.maintenance_interval_ms.get(),
             metadata_retry_interval_ms = config.metadata_retry_interval_ms.get(),
-            gc_interval_ms = config.gc_interval_ms.get(),
             sweep_interval_ms = config.sweep_interval_ms.get(),
             max_concurrent_maintenance = config.max_concurrent_maintenance.get(),
             sweep_store = config.sweep_store,

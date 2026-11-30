@@ -1,6 +1,6 @@
 //! Concurrent steps preserve session progress and share the host's slots.
 
-use super::{scheduler_config, with_held, SchedulerServer, LONG_FOLD_AGE_MS};
+use super::{scheduler_config, with_held, SchedulerServer};
 use crate::WriterSessions as _;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::namespace_id;
@@ -14,7 +14,7 @@ use std::time::Duration;
 use tempfile::tempdir;
 
 #[tokio::test]
-async fn a_sweep_and_the_session_steps_never_run_on_the_same_namespace_together() {
+async fn a_sweep_and_the_session_steps_never_make_writer_calls_on_the_same_namespace_together() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = namespace_id("one-claim");
     let store = Arc::new(BlockingStore::new(
@@ -76,28 +76,34 @@ async fn a_sweep_and_the_session_steps_never_run_on_the_same_namespace_together(
             let report = server.scheduler.run_sweep().await;
             assert_eq!(report.namespaces, 1);
             assert!(
-                !report.complete,
-                "the session steps have claimed the namespace, so the sweep skips its collection"
+                report.complete,
+                "the sweep collects the namespace whose steps have claimed it"
             );
             let operations = store.inner().take();
             assert_matches!(&operations[0], RecordedOperation::List { .. });
             assert_eq!(operations[0].key(), "namespaces/");
-            // The sweep's collection of the pool reads the namespace's roots,
-            // which lists its manifests to find the newest one, and lists its
-            // snapshots. A collection of the namespace would also list these
-            // three prefixes, and the sweep runs none of the namespace's
-            // steps.
+            // The sweep's collection of the namespace lists its WAL, segment
+            // and extension prefixes, and the sweep makes no writer call, so
+            // it puts no manifest and no WAL object.
             let own_prefixes = [
                 loonfs_objectstore::keys::wal_prefix(&namespace_id),
                 loonfs_objectstore::keys::metadata_segment_prefix(&namespace_id),
                 loonfs_objectstore::keys::extensions_prefix(&namespace_id),
             ];
+            for prefix in &own_prefixes {
+                assert!(
+                    operations.iter().any(|operation| {
+                        matches!(operation, RecordedOperation::List { .. })
+                            && operation.key().starts_with(prefix.as_str())
+                    }),
+                    "the collection lists {prefix}: {operations:?}"
+                );
+            }
             assert!(
                 !operations.iter().any(|operation| {
-                    matches!(operation, RecordedOperation::List { .. })
-                        && own_prefixes
-                            .iter()
-                            .any(|prefix| operation.key().starts_with(prefix.as_str()))
+                    matches!(operation, RecordedOperation::Put { .. })
+                        && (operation.key().contains("/manifests/")
+                            || operation.key().contains("/wal/"))
                 }),
                 "{operations:?}"
             );
@@ -310,74 +316,6 @@ async fn cancelled_index_work_and_a_lifecycle_change_during_a_build_stay_dirty()
         assert!(store.inner().take().is_empty());
         server.runtime.shutdown().await.expect("shutdown");
     }
-}
-
-#[tokio::test]
-async fn a_collection_finishing_after_close_does_not_update_the_replacement_entry() {
-    let directory = tempdir().expect("tempdir");
-    let namespace_id = namespace_id("replacement-during-collection");
-    let store = Arc::new(BlockingStore::new(
-        RecordingStore::new(
-            LocalFsStore::new(directory.path()).expect("store"),
-            KeyPredicate::any(),
-        ),
-        KeyPredicate::prefix(loonfs_objectstore::keys::namespace_prefix(&namespace_id)),
-        OperationSelector::Any,
-    ));
-    let mut config = scheduler_config(None);
-    config.runtime.fold_age_ms = LONG_FOLD_AGE_MS;
-    let server = SchedulerServer::start(store.clone(), &config, 0).await;
-    server
-        .runtime
-        .create_namespace(&namespace_id, &test_actor())
-        .await
-        .expect("create");
-    let namespaces = &server.scheduler.inner.namespaces;
-    let held = namespaces.open(&namespace_id).await.expect("open");
-    held.put_file("/note", b"data", &test_actor())
-        .await
-        .expect("publish");
-    let seq = held.last_published_seq();
-    drop(held);
-    server
-        .run_steps_after(config.scheduler.maintenance_interval_ms.get())
-        .await;
-    server
-        .clock
-        .advance_ms(config.scheduler.gc_interval_ms.get());
-    store.block_next();
-    let steps = tokio::spawn({
-        let scheduler = server.scheduler.clone();
-        async move { scheduler.run_due_steps().await }
-    });
-    store.wait_until_blocked().await;
-    namespaces
-        .close_if_idle(&namespace_id, seq, 0, |_| true)
-        .await
-        .expect("close during collection")
-        .expect("the idle session closes");
-    let fresh = namespaces
-        .open(&namespace_id)
-        .await
-        .expect("open replacement");
-    assert_eq!(fresh.last_published_seq(), None);
-    store.release();
-    steps.await.expect("finish collection");
-    assert_eq!(
-        with_held(namespaces, &namespace_id, |held| held
-            .host_state
-            .collected_seq),
-        Some(None)
-    );
-    store.inner().reset();
-    server
-        .run_steps_after(config.scheduler.gc_interval_ms.get())
-        .await;
-    assert!(
-        store.inner().take().is_empty(),
-        "the replacement never published and owes no collection"
-    );
-    server.runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(start_paused = true)]

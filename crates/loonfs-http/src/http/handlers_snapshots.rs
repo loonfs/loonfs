@@ -6,6 +6,7 @@ use super::handlers_filesystem::PageQuery;
 
 use super::query_params::effective_page_limit;
 use super::{AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoQuery, OptionalAppJson};
+use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::Json;
 
@@ -59,16 +60,20 @@ pub(super) async fn create_snapshot(
         name: request.name,
         ttl_ms: request.ttl_ms,
     };
-    let snapshot = state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    let snapshot = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             namespace
                 .create_snapshot_with_options(options)
                 .await
                 .map_err(|error| {
                     ApiResponseError::runtime(error).with_body_field_params(&["/name"])
                 })
-        })
-        .await?;
+        },
+    )
+    .await?;
     Ok(Json(snapshot))
 }
 
@@ -164,14 +169,18 @@ pub(super) async fn extend_snapshot(
     AppJson(request): AppJson<ExtendSnapshotRequest>,
 ) -> Result<Json<Snapshot>, ApiResponseError> {
     let (snapshot_id, ttl_ms) = (&snapshot_id, request.ttl_ms);
-    let response = state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    let response = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             namespace
                 .extend_snapshot(snapshot_id, ttl_ms)
                 .await
                 .map_err(ApiResponseError::runtime)
-        })
-        .await?;
+        },
+    )
+    .await?;
     Ok(Json(response))
 }
 
@@ -263,14 +272,18 @@ pub(super) async fn delete_snapshot(
     AppQuery(_): AppQuery<NoQuery>,
 ) -> Result<Json<DeleteSnapshotResponse>, ApiResponseError> {
     let snapshot_id = &snapshot_id;
-    let response = state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    let response = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             namespace
                 .delete_snapshot(snapshot_id)
                 .await
                 .map_err(ApiResponseError::runtime)
-        })
-        .await?;
+        },
+    )
+    .await?;
     Ok(Json(response))
 }
 
