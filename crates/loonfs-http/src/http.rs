@@ -9,6 +9,7 @@ mod handlers_filesystem;
 mod handlers_inodes;
 mod handlers_maintenance;
 mod handlers_namespace;
+mod handlers_probes;
 mod handlers_query;
 mod handlers_snapshots;
 mod handlers_store;
@@ -31,7 +32,7 @@ pub(crate) use self::error::ApiResponseError;
 pub use self::middleware::{authenticate_routes, observe_routes, panic_message};
 #[cfg(feature = "openapi")]
 pub use self::openapi::openapi_document;
-pub use self::router::router;
+pub use self::router::{probe_routes, router};
 
 use self::extractors::{
     acquire_download_permit, AppJson, AppPath, AppQuery, NamespaceIdPath, NoBody, NoQuery,

@@ -6136,7 +6136,7 @@
         "type": "integer"
       },
       "WriterId": {
-        "description": "The label of a writer, which a manifest's writer block records when the\nwriter claims a namespace.\n\nThe reference server adds an ID that it generates at start to the\nwriter ID in its config, so each run of the server has its own writer\nID. An embedded caller supplies the whole writer ID, so two runs can use\nthe same writer ID.",
+        "description": "The label of a writer, which a manifest's writer block records when the\nwriter claims a namespace.\n\nA host that builds its writer ID with `WriterId::generate` adds an ID\nthat it generates at start, such as `srv_3s0drmj8em84yb4mnetqkz2j0x`,\nto a label, so each run of the host has its own writer ID. An embedded\ncaller can supply the whole writer ID instead, and then two runs can\nuse the same writer ID.",
         "type": "string"
       }
     },

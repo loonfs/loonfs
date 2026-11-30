@@ -19,8 +19,8 @@ use loonfs::{
 };
 use loonfs_grep::{GrepBlockCache, GrepService, GrepWorker};
 use loonfs_http::{
-    GrepIndexing, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces, RequestLimit,
-    Scheduler, SchedulerState,
+    GrepIndexing, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces, Scheduler,
+    SchedulerState,
 };
 use loonfs_objectstore::presign::DirectTransferIssuers;
 use loonfs_objectstore::{run_store_contract_probe, StoreProbeReport};
@@ -28,7 +28,7 @@ use loonfs_types::config::ConfigFieldError;
 use std::ffi::OsString;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::{pin, Pin};
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
@@ -454,17 +454,12 @@ impl BuiltServer {
             max_connections,
             state.http.metrics.recorder().as_ref(),
         );
-        let settlement = Settlement {
-            requests: state.http.request_limit().cloned(),
-            runtime: state.http.runtime,
-            scheduler: state.scheduler,
-            deadline_ms: shutdown_deadline_ms,
-        };
         serve_and_settle(
             listener,
             router,
             connection_idle_timeout_ms,
-            settlement,
+            &state,
+            shutdown_deadline_ms,
             shutdown,
         )
         .await
@@ -486,137 +481,34 @@ pub(super) fn set_nodelay(stream: &mut TcpStream) {
     }
 }
 
-/// What a server settles after it stops serving, and how long the drain, the
-/// scheduler's stop and the close of the writer sessions may take, counted
-/// from the shutdown signal.
-pub(super) struct Settlement {
-    /// The admitted requests the drain waits for. An HTTP API without a request
-    /// limit drains nothing before the listener closes.
-    pub(super) requests: Option<RequestLimit>,
-    pub(super) runtime: LoonFs<Writable>,
-    pub(super) scheduler: Scheduler,
-    pub(super) deadline_ms: u64,
-}
-
-/// Starts `scheduler`, serves until the shutdown trigger fires, then settles
-/// what this process owns, in the order it has to be settled in.
+/// Serves each connection that `listener` accepts with `router` until the
+/// shutdown trigger fires, then shuts the server down in the order of
+/// [`loonfs_http::serve_until_shutdown`], within `shutdown_deadline_ms`.
 ///
-/// Kept apart from [`BuiltServer::serve_on`] so the settling order is a thing
-/// a test can drive with handles it keeps.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "monotonic time is used only to limit graceful shutdown"
-)]
+/// Kept apart from [`BuiltServer::serve_on`] so a test can drive the
+/// shutdown with a router and handles it keeps.
 pub(super) async fn serve_and_settle<L>(
     listener: L,
     router: Router,
     connection_idle_timeout_ms: u64,
-    settlement: Settlement,
+    state: &AppState,
+    shutdown_deadline_ms: u64,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> Result<()>
 where
     L: axum::serve::Listener<Addr = SocketAddr>,
 {
-    let Settlement {
-        requests,
-        runtime,
-        scheduler,
-        deadline_ms,
-    } = settlement;
-    let running = scheduler.start();
-    let (listener_close_tx, listener_close_rx) = tokio::sync::oneshot::channel();
-    let mut server = Box::pin(serve_connections(
-        listener,
-        router,
-        connection_idle_timeout_ms,
-        async move {
-            let _ = listener_close_rx.await;
-        },
-    ));
-    let mut shutdown = Box::pin(shutdown);
-    // The budget starts when shutdown fires. It does not limit uptime.
-    let deadline_from_now = || {
-        Box::pin(tokio::time::sleep_until(
-            tokio::time::Instant::now() + Duration::from_millis(deadline_ms),
-        ))
-    };
-    let mut deadline = tokio::select! {
-        () = server.as_mut() => deadline_from_now(),
-        () = shutdown.as_mut() => {
-            // This is synchronous so readiness changes before the drain waits.
-            // The scheduler stops first, so none of its runs finds the sessions
-            // closed by the admission close and tries to close them itself.
-            scheduler.cancel();
-            runtime.close_admission();
-            let mut deadline = deadline_from_now();
-            drain_with_deadline(
-                server.as_mut(),
-                requests.as_ref(),
-                listener_close_tx,
-                deadline.as_mut(),
-                deadline_ms,
-            )
-            .await;
-            deadline
-        }
-    };
-    // Dropping the server aborts the connection tasks that a passed deadline
-    // left behind, and with them their requests.
-    drop(server);
-    // The scheduler waits under the same deadline, and is aborted when the
-    // deadline ends.
-    let stopped = running.stop(deadline.as_mut(), deadline_ms).await;
-    // The runtime closes its sessions, each with its fold, under what is left
-    // of the deadline. A close still running at the deadline is dropped and
-    // leaves its tail for the next writer's claim, as a process that dies
-    // does, and the drain then waits for the admitted work without a fold.
-    let runtime_settled = tokio::select! {
-        biased;
-        settled = runtime.shutdown() => settled,
-        () = deadline.as_mut() => {
-            tracing::warn!(
-                shutdown_deadline_ms = deadline_ms,
-                "shutdown deadline passed before the writer sessions closed; the tails they \
-                 hadn't folded stay unfolded"
-            );
-            runtime.drain().await
-        }
-    };
-    // Nothing reads through the cache any more, so the SSD tier can write
-    // the blocks it queued and stop.
-    runtime.metadata_cache().close().await;
-    runtime_settled.and(stopped).map_err(ServerError::Shutdown)
-}
-
-async fn drain_with_deadline<S>(
-    mut server: Pin<&mut S>,
-    requests: Option<&RequestLimit>,
-    listener_close_tx: tokio::sync::oneshot::Sender<()>,
-    mut deadline: Pin<&mut tokio::time::Sleep>,
-    shutdown_deadline_ms: u64,
-) where
-    S: Future<Output = ()> + ?Sized,
-{
-    let deadline_passed = tokio::select! {
-        () = server.as_mut() => return,
-        () = async {
-            if let Some(requests) = requests {
-                requests.settle().await;
-            }
-        } => false,
-        () = deadline.as_mut() => true,
-    };
-    let _ = listener_close_tx.send(());
-    if !deadline_passed {
-        tokio::select! {
-            () = server.as_mut() => return,
-            () = deadline.as_mut() => {}
-        }
-    }
-    tracing::warn!(
+    loonfs_http::serve_until_shutdown(
+        &state.http,
+        &state.scheduler,
         shutdown_deadline_ms,
-        "graceful drain deadline passed; remaining requests are abandoned"
-    );
+        |stop_accepting| {
+            serve_connections(listener, router, connection_idle_timeout_ms, stop_accepting)
+        },
+        shutdown,
+    )
+    .await
+    .map_err(ServerError::Shutdown)
 }
 
 /// Serves each connection that `listener` accepts in its own task until

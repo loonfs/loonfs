@@ -322,11 +322,11 @@ fn default_serve_maintenance_api() -> bool {
 }
 
 fn default_collection_pass() -> bool {
-    true
+    loonfs_http::SchedulerConfig::default().collection_pass
 }
 
 fn default_send_operations() -> bool {
-    true
+    loonfs_http::SchedulerConfig::default().send_operations
 }
 
 fn default_writer_builds() -> bool {
@@ -369,7 +369,7 @@ fn default_max_upload_bytes() -> NonZeroU64 {
 }
 
 fn default_max_in_flight_requests() -> NonZeroUsize {
-    const { NonZeroUsize::new(256).unwrap() }
+    loonfs_http::DEFAULT_MAX_IN_FLIGHT_REQUESTS
 }
 
 fn default_max_connections() -> NonZeroUsize {

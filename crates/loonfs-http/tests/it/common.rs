@@ -16,18 +16,13 @@ use loonfs_grep::{
 };
 use loonfs_http::{
     AuthPolicy, GrepIndexing, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces,
-    Scheduler, SchedulerConfig, SchedulerState, DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
-    DEFAULT_MAINTENANCE_INTERVAL_MS, DEFAULT_MAX_CONCURRENT_DOWNLOADS,
-    DEFAULT_MAX_CONCURRENT_MAINTENANCE, DEFAULT_MAX_CONCURRENT_UPLOADS,
-    DEFAULT_METADATA_RETRY_INTERVAL_MS, DEFAULT_REQUEST_DEADLINE_MS, DEFAULT_ROUND_INTERVAL_MS,
+    Scheduler, SchedulerConfig, SchedulerState,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStoreConfig;
 use loonfs_objectstore::StoreConfig;
 use loonfs_types::{
-    generated_id, ErrorCode, ListPathEntriesResponse, ListSnapshotRecordsResponse, NamespaceId,
-    WriterId,
+    ErrorCode, ListPathEntriesResponse, ListSnapshotRecordsResponse, NamespaceId, WriterId,
 };
-use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -94,8 +89,8 @@ pub(crate) enum GrepMode {
 /// server's defaults, with the exceptions that its documentation lists.
 pub(crate) struct HostConfig {
     pub(crate) store: StoreConfig,
-    /// The start of the host's writer ID, to which the host adds a hyphen
-    /// and an ID that it generates, as the reference server does.
+    /// The label of the host's writer ID, to which the host adds a hyphen
+    /// and an ID that it generates (see [`WriterId::generate`]).
     pub(crate) writer_id: WriterId,
     pub(crate) auth_token: String,
     pub(crate) content_token_secret: String,
@@ -126,12 +121,8 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
         .expect("build the configured store");
     let direct_transfers = configured.direct_transfers();
     let store = configured.into_shared();
-    let writer_id = WriterId::parse(format!(
-        "{}-{}",
-        config.writer_id.as_str(),
-        generated_id("srv")
-    ))
-    .expect("a test writer ID takes the generated ID");
+    let writer_id =
+        WriterId::generate(&config.writer_id).expect("a test writer label takes the generated ID");
     let runtime = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .writer_id(writer_id)
         .config(config.runtime.clone())
@@ -167,15 +158,12 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
     );
     let http = HttpState::new(
         HttpConfig {
-            serves_maintenance: true,
             max_download_bytes: Some(config.runtime.max_read_content_bytes),
             max_upload_bytes: Some(config.max_upload_bytes),
-            max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_UPLOADS.get(),
-            max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_DOWNLOADS.get(),
-            max_in_flight_requests: Some(MAX_IN_FLIGHT_REQUESTS),
-            content_token_secret: config.content_token_secret.into(),
-            request_deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
-            auth_policy: AuthPolicy::BearerToken(config.auth_token.into()),
+            ..HttpConfig::new(
+                config.content_token_secret.into(),
+                AuthPolicy::BearerToken(config.auth_token.into()),
+            )
         },
         HttpHandles {
             maintenance: runtime.maintenance(),
@@ -197,9 +185,6 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
         },
     )
 }
-
-/// The reference server's default of its `max_in_flight_requests` setting.
-const MAX_IN_FLIGHT_REQUESTS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 pub(crate) struct TestServer {
     pub(crate) client: Client,
@@ -296,15 +281,7 @@ pub(crate) fn test_config(
         },
         max_upload_bytes: loonfs::DEFAULT_MAX_READ_CONTENT_BYTES,
         grep: GrepMode::IndexAndQueries,
-        scheduler: SchedulerConfig {
-            max_concurrent_maintenance: DEFAULT_MAX_CONCURRENT_MAINTENANCE,
-            maintenance_interval_ms: DEFAULT_MAINTENANCE_INTERVAL_MS,
-            metadata_retry_interval_ms: DEFAULT_METADATA_RETRY_INTERVAL_MS,
-            round_interval_ms: DEFAULT_ROUND_INTERVAL_MS,
-            idle_session_close_after_ms: DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
-            collection_pass: true,
-            send_operations: true,
-        },
+        scheduler: SchedulerConfig::default(),
     }
 }
 

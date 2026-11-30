@@ -237,8 +237,10 @@ impl Scheduler {
 
     /// Starts the scheduler's two loops on the current Tokio runtime: a round
     /// at start and then every `round_interval_ms`, and the due steps of each
-    /// held session every `maintenance_interval_ms`. The reference server
-    /// starts them when it serves.
+    /// held session every `maintenance_interval_ms`.
+    /// [`serve_until_shutdown`](crate::serve_until_shutdown) starts them when
+    /// the host starts serving. The loops run until the returned handle is
+    /// stopped or dropped.
     pub fn start(&self) -> RunningScheduler {
         let inner = &self.inner;
         let config = &inner.config;

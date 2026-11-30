@@ -253,15 +253,7 @@ fn scheduler_config(grep: Option<GrepWorkerConfig>) -> TestConfig {
             trace_mode: loonfs::TraceMode::Remote,
             ..loonfs::RuntimeConfig::default()
         },
-        scheduler: SchedulerConfig {
-            max_concurrent_maintenance: crate::DEFAULT_MAX_CONCURRENT_MAINTENANCE,
-            maintenance_interval_ms: crate::DEFAULT_MAINTENANCE_INTERVAL_MS,
-            metadata_retry_interval_ms: crate::DEFAULT_METADATA_RETRY_INTERVAL_MS,
-            round_interval_ms: crate::DEFAULT_ROUND_INTERVAL_MS,
-            idle_session_close_after_ms: crate::DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
-            collection_pass: true,
-            send_operations: true,
-        },
+        scheduler: SchedulerConfig::default(),
         grep,
     }
 }

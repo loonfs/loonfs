@@ -1,5 +1,5 @@
-//! The host routes the server adds to the contract routes: health,
-//! readiness, and metrics.
+//! The host routes the server adds to the contract routes: the probe routes
+//! of `loonfs-http`, and metrics.
 
 use super::metrics;
 use super::serve::AppState;
@@ -8,39 +8,18 @@ use axum::http::header::CONTENT_TYPE;
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
-use loonfs_http::{authenticate_routes, error_response, observe_routes};
-use loonfs_types::{ErrorCode, ErrorResponse};
+use loonfs_http::{authenticate_routes, observe_routes, probe_routes};
 
 pub(super) fn router(state: AppState) -> Router {
     let http = loonfs_http::router(state.http.clone());
-    let public = Router::new()
-        .route("/health", get(get_health))
-        .route("/readiness", get(get_readiness))
-        .with_state(state.clone());
     let authenticated = authenticate_routes(
         Router::new()
             .route("/metrics", get(get_metrics))
             .with_state(state.clone()),
         &state.http,
     );
-    http.merge(observe_routes(public.merge(authenticated), &state.http))
-}
-
-async fn get_health() -> &'static str {
-    "ok"
-}
-
-async fn get_readiness(State(state): State<AppState>) -> Response {
-    if state.http.runtime.is_shutting_down() {
-        return error_response(
-            ErrorCode::ShuttingDown,
-            ErrorResponse::new(
-                ErrorCode::ShuttingDown,
-                "the server is shutting down and no longer admits new work",
-            ),
-        );
-    }
-    "ready".into_response()
+    http.merge(probe_routes(&state.http))
+        .merge(observe_routes(authenticated, &state.http))
 }
 
 async fn get_metrics(State(state): State<AppState>) -> Response {

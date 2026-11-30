@@ -28,8 +28,8 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
         description = "This static OpenAPI document describes the LoonFS v0 HTTP API."
     ),
     paths(
-        host::get_health,
-        host::get_readiness,
+        crate::http::handlers_probes::get_health,
+        crate::http::handlers_probes::get_readiness,
         host::get_metrics,
         crate::http::handlers_namespace::get_capabilities,
         crate::http::handlers_namespace::create_namespace,

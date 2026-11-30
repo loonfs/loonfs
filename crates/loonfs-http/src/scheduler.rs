@@ -301,6 +301,27 @@ pub struct SchedulerConfig {
     pub send_operations: bool,
 }
 
+impl Default for SchedulerConfig {
+    /// Returns the `DEFAULT_*` constants of this crate, with both halves of
+    /// the round on, which is the setting of a store with one host.
+    ///
+    /// A deployment of several nodes turns `send_operations` off on every
+    /// node, because a node that sends operations claims the namespaces that
+    /// other nodes write, and leaves `collection_pass` on in at most one
+    /// process, because a second pass doubles the pass's requests.
+    fn default() -> Self {
+        Self {
+            max_concurrent_maintenance: DEFAULT_MAX_CONCURRENT_MAINTENANCE,
+            maintenance_interval_ms: DEFAULT_MAINTENANCE_INTERVAL_MS,
+            metadata_retry_interval_ms: DEFAULT_METADATA_RETRY_INTERVAL_MS,
+            round_interval_ms: DEFAULT_ROUND_INTERVAL_MS,
+            idle_session_close_after_ms: DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
+            collection_pass: true,
+            send_operations: true,
+        }
+    }
+}
+
 struct SchedulerInner {
     store: SharedObjectStore,
     /// The maintenance of the runtime that `namespaces` was built from, which
@@ -642,10 +663,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// The loops of a scheduler that [`Scheduler::start`] started. Stop them
-/// before the runtime shuts down.
+/// with [`Self::stop`] before the runtime shuts down.
+///
+/// Dropping this value aborts the loops, which drops the steps still
+/// running, as a stop at its deadline does. So a host whose serving future
+/// is dropped, such as a listener that its process stops and starts again,
+/// leaves no loop running. The drop doesn't cancel the scheduler, so
+/// [`Scheduler::start`] can start its loops again.
 pub struct RunningScheduler {
     scheduler: Scheduler,
     task: JoinHandle<()>,
+}
+
+impl Drop for RunningScheduler {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 impl RunningScheduler {
@@ -655,21 +688,20 @@ impl RunningScheduler {
     /// that includes `shutdown_deadline_ms`. A dropped step leaves what a
     /// crash leaves. Like an expired request drain, that is not an error.
     pub async fn stop(
-        self,
+        mut self,
         deadline: Pin<&mut Sleep>,
         shutdown_deadline_ms: u64,
     ) -> loonfs::Result<()> {
         self.scheduler.cancel();
-        let mut task = self.task;
         tokio::select! {
             biased;
-            joined = &mut task => joined.map_err(|error| {
+            joined = &mut self.task => joined.map_err(|error| {
                 loonfs::Error::RuntimeTask(format!("maintenance scheduler failed: {error}"))
             }),
             () = deadline => {
-                task.abort();
+                self.task.abort();
                 // The dropped steps are gone before the runtime shuts down.
-                let _ = task.await;
+                let _ = (&mut self.task).await;
                 tracing::warn!(
                     shutdown_deadline_ms,
                     "shutdown deadline passed before the scheduler stopped; its running steps \

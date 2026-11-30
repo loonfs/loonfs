@@ -40,6 +40,9 @@ pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: NonZeroUsize = NonZeroUsize::new(16)
 /// The default of [`HttpConfig::request_deadline_ms`], which the reference
 /// server's config and the CLI's embedded profile use.
 pub const DEFAULT_REQUEST_DEADLINE_MS: u64 = 60_000;
+/// The default of [`HttpConfig::max_in_flight_requests`], which the
+/// reference server's config uses.
+pub const DEFAULT_MAX_IN_FLIGHT_REQUESTS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// The options that a host sets for the HTTP API: the API groups it serves,
 /// its transfer and request limits, its content token secret, and its
@@ -85,6 +88,34 @@ pub struct HttpConfig {
     pub request_deadline_ms: u64,
     /// How the HTTP API authenticates requests.
     pub auth_policy: AuthPolicy,
+}
+
+impl HttpConfig {
+    /// Builds the options of an HTTP API that signs content tokens with
+    /// `content_token_secret` and authenticates requests under `auth_policy`,
+    /// with the library's defaults for everything else.
+    ///
+    /// The two inputs have no default, because a secret and an
+    /// authentication policy are the host's decisions. The defaults serve the
+    /// maintenance API group, cap proxied reads and uploads at
+    /// [`loonfs::DEFAULT_MAX_READ_CONTENT_BYTES`], the runtime's default read
+    /// cap, and take the other limits from the `DEFAULT_*` constants of this
+    /// crate. A host whose runtime has another read cap
+    /// ([`RuntimeConfig::max_read_content_bytes`](loonfs::RuntimeConfig::max_read_content_bytes))
+    /// sets [`Self::max_download_bytes`] to that cap.
+    pub fn new(content_token_secret: SecretString, auth_policy: AuthPolicy) -> Self {
+        Self {
+            serves_maintenance: true,
+            max_download_bytes: Some(loonfs::DEFAULT_MAX_READ_CONTENT_BYTES),
+            max_upload_bytes: Some(loonfs::DEFAULT_MAX_READ_CONTENT_BYTES),
+            max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_UPLOADS.get(),
+            max_concurrent_downloads: DEFAULT_MAX_CONCURRENT_DOWNLOADS.get(),
+            max_in_flight_requests: Some(DEFAULT_MAX_IN_FLIGHT_REQUESTS),
+            content_token_secret,
+            request_deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+            auth_policy,
+        }
+    }
 }
 
 /// The handles that a host supplies to the HTTP API: one runtime over one

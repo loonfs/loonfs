@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 description = "The LoonFS HTTP API as a library: routes, handlers, and the OpenAPI document."
 repository.workspace = true
+readme = "README.md"
 homepage.workspace = true
 keywords = ["filesystem", "object-storage", "http", "axum"]
 categories = ["filesystem"]
