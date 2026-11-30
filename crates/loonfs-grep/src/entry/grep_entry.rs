@@ -109,6 +109,31 @@ impl GrepEntry {
         Self::new(state.status, state.reorganize, entry.runs.clone())
     }
 
+    /// Checks a change to grep's entry that another process built: `entry`,
+    /// the new entry, and `started_from`, the entry that the change started
+    /// from (`None` when the namespace had none), decode as grep's entry at
+    /// the version that this build reads, and `entry` can follow
+    /// `started_from` by the rule between two of grep's entries (see
+    /// [`Self::is_followed_by`]).
+    ///
+    /// A host calls this before it installs a change that arrives from
+    /// another process, because the install checks only the segments that
+    /// an entry lists. A change that grep's own steps made passes it.
+    pub fn validate_change(
+        started_from: Option<&ExtensionEntry>,
+        entry: &ExtensionEntry,
+    ) -> Result<(), GrepEntryError> {
+        let later = Self::decode(entry)?;
+        let earlier = match started_from {
+            Some(started_from) => Self::decode(started_from)?,
+            None => Self::disabled(),
+        };
+        if !earlier.is_followed_by(&later) {
+            return Err(GrepEntryError::NotAFollowingEntry);
+        }
+        Ok(())
+    }
+
     /// Encodes the entry as the core entry that a manifest lists.
     pub fn encode(&self) -> ExtensionEntry {
         let state = GrepEntryState {

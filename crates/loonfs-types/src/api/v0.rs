@@ -35,7 +35,8 @@ pub use gc::{
 };
 pub use maintenance::{
     AdvanceRetentionRequest, AdvanceRetentionResponse, DueMaintenance, DueMaintenanceResponse,
-    FoldDue, MetadataMaintenanceOutcome, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
+    FoldDue, InstallBuild, InstallJobOutcome, InstallRefusal, InstallRequest, InstallResponse,
+    MetadataMaintenanceOutcome, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
     MetadataSkippedWork, ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse,
     RetentionAdvanceDue, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
     RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse, SetRetentionWindowRequest,

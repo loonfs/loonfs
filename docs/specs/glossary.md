@@ -245,7 +245,7 @@ A process that builds outside the namespace's writer, through a read-only handle
 
 ### Install
 
-The one publication of a [build](#build) result, by the namespace's writer, in a turn of its [publication lane](#publication-lane). The install checks each output with a HEAD before the turn, refuses the result when its inputs are gone or an output is missing, too old or unreadable, and otherwise publishes the manifest that lists the outputs in place of the inputs. The writer's own compaction units and grep steps install the same way as a builder's results. See [Streaming compaction](format.md#104-streaming-compaction).
+The one publication of a [build](#build) result, by the namespace's writer, in a turn of its [publication lane](#publication-lane). The install checks each output with a HEAD before the turn, refuses the result when its inputs are gone or an output is missing, too old or unreadable, and otherwise publishes the manifest that lists the outputs in place of the inputs. The writer's own compaction units and grep steps install the same way as a builder's results, which a builder sends to the writer's server as an `install` maintenance job. See [Streaming compaction](format.md#104-streaming-compaction).
 
 ### Retention floor
 
@@ -371,7 +371,7 @@ A commitless WAL object written by a new writer session at the next WAL number t
 
 ### Job
 
-One maintenance API request (`POST .../jobs`) and the work it executes, selected by `kind` (`metadata`, `retention`, `retention_window`, or `gc` on namespaces, or `gc` on pools). Jobs run to completion, return a report, and never create snapshots. See [Maintenance jobs](api.md#maintenance-jobs).
+One maintenance API request (`POST .../jobs`) and the work it executes, selected by `kind` (`metadata`, `retention`, `retention_window`, `install`, or `gc` on namespaces, or `gc` on pools). Jobs run to completion, return a report, and never create snapshots. See [Maintenance jobs](api.md#maintenance-jobs).
 
 ### Step
 

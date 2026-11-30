@@ -29,6 +29,9 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     named.tagged::<ObjectTransfer>("kind", Some("unknown"));
     named.tagged::<RunMaintenanceJobRequest>("kind", None);
     named.tagged::<RunMaintenanceJobResponse>("kind", Some("unknown"));
+    named.tagged::<InstallBuild>("kind", None);
+    named.tagged::<InstallJobOutcome>("kind", Some("unknown"));
+    named.tagged::<InstallRefusal>("kind", Some("unknown"));
     named.tagged::<RunPoolMaintenanceJobRequest>("kind", None);
     named.tagged::<RunPoolMaintenanceJobResponse>("kind", Some("unknown"));
     named.tagged::<CompleteUploadBody>("mode", None);

@@ -1132,7 +1132,16 @@ fn openapi_names_tagged_one_of_alternatives() {
                 "RunMaintenanceJobRequestGc",
                 "RunMaintenanceJobRequestRetention",
                 "RunMaintenanceJobRequestRetentionWindow",
+                "RunMaintenanceJobRequestInstall",
             ][..],
+        ),
+        (
+            "InstallBuild",
+            &["InstallBuildMetadataCompaction", "InstallBuildExtension"][..],
+        ),
+        (
+            "InstallJobOutcome",
+            &["InstallJobOutcomeInstalled", "InstallJobOutcomeRefused"][..],
         ),
         (
             "RunMaintenanceJobResponse",
@@ -1141,6 +1150,7 @@ fn openapi_names_tagged_one_of_alternatives() {
                 "RunMaintenanceJobResponseGc",
                 "RunMaintenanceJobResponseRetention",
                 "RunMaintenanceJobResponseRetentionWindow",
+                "RunMaintenanceJobResponseInstall",
             ][..],
         ),
         ("PathEntry", &["PathEntryDirectory", "PathEntryFile"][..]),

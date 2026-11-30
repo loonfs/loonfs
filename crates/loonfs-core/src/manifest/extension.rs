@@ -4,7 +4,9 @@
 
 use crate::commit::publication_lane::LaneTurn;
 use crate::commit::unit_report::{UnitBasis, UnitReport};
-use crate::compaction::publication::{BuildOutput, InstallRefusal};
+use crate::compaction::publication::{
+    ensure_segments_listed_once, refusal_from_publication_error, BuildOutput, InstallRefusal,
+};
 use crate::engine::{NamespaceEngine, RuntimeReadContext};
 use crate::error::Result;
 use crate::manifest::publish::AddedSegments;
@@ -85,20 +87,27 @@ impl ExtensionBuild {
     /// from `started_from` (`None` when that manifest has none) to `entry`,
     /// as a process that receives a result from another process decodes it.
     ///
-    /// Every check of the result is its install's, which refuses a result
-    /// whose starting entry is gone or whose outputs or entry fail a check.
+    /// A new entry that lists a segment twice returns `invalid_request`,
+    /// before an install sends a HEAD for it. Every other check of the
+    /// result is its install's, which refuses a result whose starting entry
+    /// is gone or whose outputs or entry fail a check.
     pub fn from_parts(
         planned_from: ManifestRef,
         name: ExtensionName,
         started_from: Option<ExtensionEntry>,
         entry: ExtensionEntry,
-    ) -> Self {
-        Self {
+    ) -> Result<Self> {
+        ensure_segments_listed_once(
+            entry
+                .segments()
+                .map(|segment| extension_segment_object_key(&name, segment)),
+        )?;
+        Ok(Self {
             planned_from,
             name,
             started_from,
             entry,
-        }
+        })
     }
 
     /// Returns the reference of the manifest that the build planned from.
@@ -272,7 +281,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .await
         {
             Ok(published) => Ok(UnitReport::from_store(Ok(published))),
-            Err(error) => Ok(refused(InstallRefusal::from_publication_error(error)?)),
+            Err(error) => Ok(refused(refusal_from_publication_error(error)?)),
         }
     }
 }

@@ -156,6 +156,11 @@ pub enum CoreError {
     CompactionBuildWithoutInputs {
         namespace_id: loonfs_types::NamespaceId,
     },
+    /// A build result listed one segment twice among its inputs or among its
+    /// outputs, so an install would check the segment more than once and
+    /// publish a manifest that readers refuse.
+    #[error("build lists segment `{object_key}` twice")]
+    BuildListsSegmentTwice { object_key: String },
     /// The requested range starts at or past the end of the file. No data
     /// was read.
     #[error(
@@ -565,7 +570,8 @@ impl CoreError {
             | CoreError::ResumedPrefix(_)
             | CoreError::PrefixForRangedRead
             | CoreError::BuildOfAnotherNamespace { .. }
-            | CoreError::CompactionBuildWithoutInputs { .. } => ErrorCode::InvalidRequest,
+            | CoreError::CompactionBuildWithoutInputs { .. }
+            | CoreError::BuildListsSegmentTwice { .. } => ErrorCode::InvalidRequest,
             CoreError::RangeNotSatisfiable { .. } => ErrorCode::RangeNotSatisfiable,
             CoreError::SnapshotNotFound { .. } | CoreError::SnapshotManifestMissing { .. } => {
                 ErrorCode::SnapshotNotFound
@@ -787,6 +793,7 @@ impl CoreError {
             | CoreError::PrefixForRangedRead
             | CoreError::BuildOfAnotherNamespace { .. }
             | CoreError::CompactionBuildWithoutInputs { .. }
+            | CoreError::BuildListsSegmentTwice { .. }
             | CoreError::RangeNotSatisfiable { .. }
             | CoreError::ExpectedFile { .. }
             | CoreError::ExpectedDirectory { .. }

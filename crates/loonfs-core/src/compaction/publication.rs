@@ -23,77 +23,45 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{
     MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload,
 };
-use loonfs_types::{Checksum, CommitSeq, NamespaceId, RunNo};
+use loonfs_types::{Checksum, NamespaceId, RunNo};
 use std::collections::BTreeSet;
 
-/// Why an install of a build result published nothing.
-///
-/// A refusal isn't a failure of the writer. Nothing references the build's
-/// outputs, so a collection deletes them by age, and the build's caller
-/// plans again from its current manifest.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum InstallRefusal {
-    /// The manifest that the install publishes over doesn't have the
-    /// build's inputs, whatever replaced them, such as an earlier install of
-    /// the same result. The inputs are a compaction unit's input runs with the segments
-    /// that the build read, or the extension entry that the build started
-    /// from.
-    InputsGone,
-    /// The build planned from a manifest whose head is above the head of
-    /// the manifest that the install publishes over, so a base output would
-    /// be a run above that manifest's head. A writer session's newest
-    /// published manifest is behind such a manifest only when another writer
-    /// has claimed the namespace, so the session's check of its position
-    /// returns `writer_fenced` before a caller sees this refusal.
-    PlannedAheadOfBasis {
-        planned_head_seq: CommitSeq,
-        basis_head_seq: CommitSeq,
-    },
-    /// An output's descriptor records another namespace as the segment's
-    /// owner. `object_key` is the output's key.
-    OutputOfAnotherNamespace { object_key: String },
-    /// An output's HEAD found no segment.
-    OutputMissing { object_key: String },
-    /// An output's stored checksum differs from the checksum that its
-    /// descriptor records.
-    OutputChecksumMismatch { object_key: String },
-    /// An output's HEAD returned no modification time, so nothing shows that
-    /// a collection can't have deleted the output.
-    OutputWithoutTimestamp { object_key: String },
-    /// The oldest output's provider timestamp, `oldest_written_at_ms`, is
-    /// more than
-    /// [`MAX_BUILD_OUTPUT_AGE_MS`](crate::limits::MAX_BUILD_OUTPUT_AGE_MS)
-    /// before the writer's clock, `now_ms`, immediately before the put.
-    OutputTooOld {
-        oldest_written_at_ms: u64,
-        now_ms: u64,
-    },
-    /// The replacement manifest fails the validation that a reader applies
-    /// when it decodes a manifest. The message is the reader's error.
-    InvalidCandidate { message: String },
+pub use loonfs_types::InstallRefusal;
+
+/// Returns the refusal for `error`, an error of the publication of an
+/// install's manifest, when the publication sent no put because the build's
+/// oldest output is too old or a reader would refuse the candidate, and
+/// returns any other error unchanged.
+pub(crate) fn refusal_from_publication_error(error: CoreError) -> Result<InstallRefusal> {
+    match error {
+        CoreError::BuildOutputTooOld {
+            oldest_written_at_ms,
+            now_ms,
+            ..
+        } => Ok(InstallRefusal::OutputTooOld {
+            oldest_written_at_ms,
+            now_ms,
+        }),
+        CoreError::InvalidManifestCandidate { message, .. } => {
+            Ok(InstallRefusal::InvalidCandidate { message })
+        }
+        error => Err(error),
+    }
 }
 
-impl InstallRefusal {
-    /// Returns the refusal for `error`, an error of the publication of an
-    /// install's manifest, when the publication sent no put because the
-    /// build's oldest output is too old or a reader would refuse the
-    /// candidate, and returns any other error unchanged.
-    pub(crate) fn from_publication_error(error: CoreError) -> Result<Self> {
-        match error {
-            CoreError::BuildOutputTooOld {
-                oldest_written_at_ms,
-                now_ms,
-                ..
-            } => Ok(Self::OutputTooOld {
-                oldest_written_at_ms,
-                now_ms,
-            }),
-            CoreError::InvalidManifestCandidate { message, .. } => {
-                Ok(Self::InvalidCandidate { message })
-            }
-            error => Err(error),
+/// Returns `invalid_request` when `object_keys`, the keys of the segments
+/// that one list of a build result lists, has a key twice, which a result
+/// that a build made never has.
+pub(crate) fn ensure_segments_listed_once(
+    object_keys: impl IntoIterator<Item = String>,
+) -> Result<()> {
+    let mut listed = BTreeSet::new();
+    for object_key in object_keys {
+        if !listed.insert(object_key.clone()) {
+            return Err(CoreError::BuildListsSegmentTwice { object_key });
         }
     }
+    Ok(())
 }
 
 /// One output segment of a build result, as an install checks it with a
@@ -294,7 +262,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .await
         {
             Ok(manifest) => Ok(UnitReport::from_store(Ok(manifest))),
-            Err(error) => Ok(refused(InstallRefusal::from_publication_error(error)?)),
+            Err(error) => Ok(refused(refusal_from_publication_error(error)?)),
         }
     }
 
