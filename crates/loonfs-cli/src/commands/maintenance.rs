@@ -188,6 +188,7 @@ async fn run_maintenance_retention_advance(
             &AdvanceRetentionRequest {
                 to_seq: args.to_seq,
                 cutoff_at_ms: args.before,
+                window: args.window,
             },
         )
         .await

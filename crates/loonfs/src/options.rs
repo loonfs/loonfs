@@ -74,17 +74,25 @@ pub struct AdvanceRetentionFloorOptions {
 }
 
 impl AdvanceRetentionFloorOptions {
-    /// Resolves a wire-level retention request, which names at most one
-    /// target.
+    /// Resolves a wire-level retention request, which sets at most one
+    /// target, and targets the folded manifest head when it sets none.
     pub fn from_request(request: AdvanceRetentionRequest) -> Result<Self> {
-        let target = match (request.to_seq, request.cutoff_at_ms) {
-            (None, None) => RetentionTarget::Head,
-            (Some(seq), None) => RetentionTarget::Seq(seq),
-            (None, Some(cutoff_at_ms)) => RetentionTarget::Cutoff { cutoff_at_ms },
-            (Some(_), Some(_)) => {
+        let target = match (request.to_seq, request.cutoff_at_ms, request.window) {
+            (None, None, false) => RetentionTarget::Head,
+            (Some(seq), None, false) => RetentionTarget::Seq(seq),
+            (None, Some(cutoff_at_ms), false) => RetentionTarget::Cutoff { cutoff_at_ms },
+            (None, None, true) => RetentionTarget::Window,
+            (Some(_), Some(_), _) => {
                 return Err(Error::InvalidRequest {
                     message: "`to_seq` cannot be combined with `cutoff_at_ms`".to_owned(),
                     param: "cutoff_at_ms",
+                })
+            }
+            (Some(_), None, true) | (None, Some(_), true) => {
+                return Err(Error::InvalidRequest {
+                    message: "`window` cannot be combined with `to_seq` or `cutoff_at_ms`"
+                        .to_owned(),
+                    param: "window",
                 })
             }
         };
@@ -121,6 +129,7 @@ impl Default for ReadFileStreamOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loonfs_types::CommitSeq;
 
     #[test]
     fn a_useless_fold_threshold_is_rejected() {
@@ -129,5 +138,45 @@ mod tests {
         })
         .expect_err("the threshold is out of range");
         assert_eq!(error.code(), crate::ErrorCode::InvalidRequest);
+    }
+
+    /// Checks that a retention request maps each of its three targets, and
+    /// no target, to the runtime's target, and that a request with two
+    /// targets returns `invalid_request` with the later field as its
+    /// parameter.
+    #[test]
+    fn a_retention_request_sets_at_most_one_target() {
+        let seq = Some(CommitSeq(4));
+        let cutoff_at_ms = Some(1_752_624_000_000);
+        for (to_seq, cutoff_at_ms, window, expected) in [
+            (None, None, false, Ok(RetentionTarget::Head)),
+            (seq, None, false, Ok(RetentionTarget::Seq(CommitSeq(4)))),
+            (
+                None,
+                cutoff_at_ms,
+                false,
+                Ok(RetentionTarget::Cutoff {
+                    cutoff_at_ms: 1_752_624_000_000,
+                }),
+            ),
+            (None, None, true, Ok(RetentionTarget::Window)),
+            (seq, cutoff_at_ms, false, Err("cutoff_at_ms")),
+            (seq, cutoff_at_ms, true, Err("cutoff_at_ms")),
+            (seq, None, true, Err("window")),
+            (None, cutoff_at_ms, true, Err("window")),
+        ] {
+            let resolved = AdvanceRetentionFloorOptions::from_request(AdvanceRetentionRequest {
+                to_seq,
+                cutoff_at_ms,
+                window,
+            });
+            match (resolved, expected) {
+                (Ok(options), Ok(target)) => assert_eq!(options.target, target),
+                (Err(Error::InvalidRequest { param, .. }), Err(expected)) => {
+                    assert_eq!(param, expected);
+                }
+                (resolved, expected) => panic!("{resolved:?} for {expected:?}"),
+            }
+        }
     }
 }

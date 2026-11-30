@@ -361,6 +361,28 @@ async fn http_maintenance_snapshot_and_retention_are_idempotent_and_soft() {
     .expect_err("a request names at most one target");
     assert_eq!(both.code, "invalid_request");
     assert_eq!(both.param.as_deref(), Some("/cutoff_at_ms"));
+    for other in [
+        serde_json::json!({ "to_seq": 1, "window": true }),
+        serde_json::json!({ "cutoff_at_ms": 0, "window": true }),
+    ] {
+        let both = post_retention_advance_with(&server_url, namespace.as_str(), other)
+            .expect_err("the window is a third target");
+        assert_eq!(both.code, "invalid_request");
+        assert_eq!(both.param.as_deref(), Some("/window"));
+    }
+    // The namespace has no retention window, so an advance under its window
+    // keeps the floor and reports no time for the next one.
+    let windowless = post_retention_advance_with(
+        &server_url,
+        namespace.as_str(),
+        serde_json::json!({ "window": true }),
+    )
+    .expect("advance retention under the window");
+    let loonfs_types::RunMaintenanceJobResponse::Retention(windowless) = windowless else {
+        panic!("a retention job returned another job's response");
+    };
+    assert_eq!(windowless.retention_floor_seq, CommitSeq(0));
+    assert_eq!(windowless.next_due_at_ms, None);
     // Every commit is stamped after the epoch, so this cutoff passes none.
     let unmoved = post_retention_advance_with(
         &server_url,
@@ -404,6 +426,76 @@ async fn http_maintenance_snapshot_and_retention_are_idempotent_and_soft() {
         .expect("changes after floor");
     assert_eq!(empty.changes, Vec::new());
 
+    harness.server.abort();
+}
+
+/// Checks that a `retention` job with the window target moves the floor past
+/// a commit older than the namespace's window, stops at a commit that the
+/// window keeps, and reports when that commit is a window old.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_retention_under_the_window_moves_the_floor_and_reports_the_next_advance() {
+    const WINDOW_MS: u64 = 7 * 86_400_000;
+    let temp_dir = tempdir().expect("tempdir");
+    let store_root = temp_dir.path().join("store");
+    let key_prefix = "http-retention-window";
+    let namespace = namespace_id("windowed");
+    seed_with_a_departed_writer(
+        &store_root,
+        key_prefix,
+        &namespace,
+        "/old.txt",
+        b"old\n",
+        DEPARTED_WRITER_NOW_MS,
+    )
+    .await;
+    let harness = start_server(test_config(
+        store_root,
+        "loonfs-server-retention-window",
+        key_prefix,
+    ))
+    .await;
+    let client = harness.client.clone();
+    let server_url = harness.server_url.clone();
+    let jobs = format!("{server_url}/v0/maintenance/namespaces/windowed/jobs");
+    post_maintenance_json_body::<loonfs_types::RunMaintenanceJobResponse>(
+        &jobs,
+        "test-token",
+        serde_json::json!({"kind": "retention_window", "retention_window_ms": WINDOW_MS}),
+    )
+    .expect("set a 7-day window");
+    // Commit 2 is dated on the server's clock, so the window keeps it.
+    let before_ms = loonfs_types::WallClock::now_ms(&loonfs_types::SystemWallClock);
+    let target = NamespacePath::parse("windowed", "/new.txt").expect("target");
+    client
+        .put_file_with_options(&target, b"new\n", &replace_file_options())
+        .await
+        .expect("write a new file");
+    let after_ms = loonfs_types::WallClock::now_ms(&loonfs_types::SystemWallClock);
+    // The advance reads folded commits only, so a forced fold publishes both.
+    post_maintenance_json_body::<loonfs_types::RunMaintenanceJobResponse>(
+        &jobs,
+        "test-token",
+        serde_json::json!({"kind": "metadata", "max_wal_tail_objects": 1}),
+    )
+    .expect("fold the tail");
+
+    let advanced = post_retention_advance_with(
+        &server_url,
+        namespace.as_str(),
+        serde_json::json!({ "window": true }),
+    )
+    .expect("advance under the window");
+    let loonfs_types::RunMaintenanceJobResponse::Retention(advanced) = advanced else {
+        panic!("a retention job returned another job's response");
+    };
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
+    let next_due_at_ms = advanced
+        .next_due_at_ms
+        .expect("commit 2 is above the floor");
+    assert!(
+        (before_ms + WINDOW_MS..=after_ms + WINDOW_MS).contains(&next_due_at_ms),
+        "commit 2 is a window old at {next_due_at_ms}"
+    );
     harness.server.abort();
 }
 

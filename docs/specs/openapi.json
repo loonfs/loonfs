@@ -4301,7 +4301,7 @@
         "description": "A job that advances the retention floor toward the folded manifest head, or toward the\ntarget that the request sets.\n\nThe floor doesn't pass a commit that's less than 24 hours old.",
         "properties": {
           "cutoff_at_ms": {
-            "description": "A Unix time in milliseconds. The floor advances to the last commit made at or before this\ntime. LoonFS reads commits upward from the floor, and the first commit made after this time\nends the advance. This field can't be combined with `to_seq`.",
+            "description": "A Unix time in milliseconds. The floor advances to the last commit made at or before this\ntime. LoonFS reads commits upward from the floor, and the first commit made after this time\nends the advance. This field can't be combined with `to_seq` or `window`.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -4314,7 +4314,11 @@
           },
           "to_seq": {
             "$ref": "#/components/schemas/CommitSeq",
-            "description": "The sequence to advance the floor to. If the folded manifest head is lower, the floor\nadvances to the head instead. This field can't be combined with `cutoff_at_ms`."
+            "description": "The sequence to advance the floor to. If the folded manifest head is lower, the floor\nadvances to the head instead. This field can't be combined with `cutoff_at_ms` or\n`window`."
+          },
+          "window": {
+            "description": "Whether the floor advances under the namespace's own retention window, to the last commit\nmade at or before the server's current time minus the window, as `cutoff_at_ms` would for\nthat time. The job reads the window from the manifest that it plans from, and a namespace\nwithout a window keeps its floor. This field can't be combined with `to_seq` or\n`cutoff_at_ms`.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -4482,7 +4486,7 @@
             "description": "The namespace whose retention floor was advanced."
           },
           "next_due_at_ms": {
-            "description": "The earliest time, in Unix milliseconds on the server's clock, at which an advance under\nthe namespace's retention window would move the floor above `retention_floor_seq`, by what\nthe job read, whatever this job's own target was. It's the time at which the first commit above the floor becomes older than\nboth the window and the 24-hour grace window, and a time at or before the response means\nthat such an advance can move the floor now. It's absent when the namespace has no window,\nand when no such advance can move the floor before a commit that the job didn't read is\nfolded, such as a later commit. The job to send at that time, or at once for a time that\nisn't in the future, is a `retention` job with `cutoff_at_ms` set to the caller's clock\nminus the namespace's `retention_window_ms`, computed again for each job. Sending the\nprevious request again is wrong: a job with no target advances as far as the grace window\nallows, past commits that the window keeps, and a fixed `to_seq` can report a time that\nisn't in the future on every call. When such a job moves nothing and the time still isn't\nin the future, the commit above the floor is in the WAL tail, and a `metadata` job folds it\nfirst.",
+            "description": "The earliest time, in Unix milliseconds on the server's clock, at which an advance under\nthe namespace's retention window would move the floor above `retention_floor_seq`, by what\nthe job read, whatever this job's own target was. It's the time at which the first commit above the floor becomes older than\nboth the window and the 24-hour grace window, and a time at or before the response means\nthat such an advance can move the floor now. It's absent when the namespace has no window,\nand when no such advance can move the floor before a commit that the job didn't read is\nfolded, such as a later commit. The job to send at that time, or at once for a time that\nisn't in the future, is a `retention` job with `window`. A job with no target or with a\nfixed `to_seq` is wrong at that time, because a job with no target advances as far as the\ngrace window allows, past commits that the window keeps, and a fixed `to_seq` can report a\ntime that isn't in the future on every call. When a job with `window` moves nothing and the time still isn't\nin the future, the commit above the floor is in the WAL tail, and a `metadata` job folds it\nfirst.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -5929,7 +5933,7 @@
     },
     "/v0/maintenance/namespaces/{namespace_id}/jobs": {
       "post": {
-        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, or `retention_window`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, and `retention_window` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq` or `cutoff_at_ms` sets. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field.",
+        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, or `retention_window`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, and `retention_window` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field.",
         "operationId": "run_maintenance_job",
         "parameters": [
           {
