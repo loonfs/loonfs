@@ -177,7 +177,7 @@ pub(super) async fn grep_queries_not_served() -> ApiResponseError {
 pub(super) async fn grep_index_not_maintained() -> ApiResponseError {
     ApiResponseError::not_supported(
         FEATURE_MAINTENANCE_GREP_INDEX,
-        "this deployment does not maintain the grep index; add a `[grep]` table to its config",
+        "this deployment does not maintain the grep index",
     )
 }
 

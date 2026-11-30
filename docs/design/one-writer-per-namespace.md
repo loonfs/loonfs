@@ -78,7 +78,7 @@ A snapshot's record is a side record, so a snapshot of the current head needs a 
 
 ## The reply and one retry
 
-A request that finds a newer writer gets `writer_fenced`, whose details include the fenced epoch, the newer epoch, and the newer writer's writer block: its writer ID and when it claimed. The server's writer ID is unique to the process, because the server adds an ID that it generates at start to the configured `writer_id`.
+A request that finds a newer writer gets `writer_fenced`, whose details include the fenced epoch, the newer epoch, and the newer writer's writer block: its writer ID and when it claimed. The server's writer ID is unique to the process, because the server adds an ID that it generates at start.
 
 When a session finds that it's fenced, it cancels its compaction unit, so its drain ends once the requests in flight and any running fold finish. The server then retries the fenced request once in a new session, whose first publication claims again. A request is safe to send again when the fenced attempt wrote nothing that the retry could repeat, and the retry checks the request's identity or preconditions against the new state. That's true of every request that can be fenced:
 
@@ -110,7 +110,7 @@ A single server that maintains its whole store needs no control plane. Its round
 
 A "build" is the work of a compaction unit or a grep step, and an "install" is its one publication. A control plane can run builds in "builders", processes other than the writer, and chooses where and when they run. A builder calls the runtime's build call (`Namespace::build_compaction_unit` on a read-only handle, and `GrepWorker::build` for the grep index), and the writer's install is `Namespace::install`.
 
-A runtime setting, `writer_builds` (default `true`), controls whether the writer builds its own compaction output and index segments, and the server's config sets it under the same name. With `writer_builds = false`, builders build and the writer only installs. Folding stays with the writer either way, because the writer folds from its session's position without reading the WAL, and the fold's publication has its place in the lane against the floor advance and the deletion. If the setting is off and no builder hands anything back, runs accumulate and the planner reports a compaction unit as due. The writer doesn't start building after a delay.
+A runtime setting, `writer_builds` (default `true`), controls whether the writer builds its own compaction output and index segments. With `writer_builds = false`, builders build and the writer only installs. Folding stays with the writer either way, because the writer folds from its session's position without reading the WAL, and the fold's publication has its place in the lane against the floor advance and the deletion. If the setting is off and no builder hands anything back, runs accumulate and the planner reports a compaction unit as due. The writer doesn't start building after a delay.
 
 A build needs no claim. A builder reads the namespace as any reader does, plans a unit from the manifest that it read with the planner the writer uses, writes the output segments with fresh IDs as a compaction unit does, and publishes nothing. Its "build result" lists:
 

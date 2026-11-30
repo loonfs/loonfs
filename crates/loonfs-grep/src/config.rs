@@ -88,7 +88,7 @@ pub enum GrepWorkerConfigError {
     /// One field cannot safely drive the worker.
     #[error("invalid `{field}`: {reason}")]
     InvalidField {
-        /// Field within the `[grep]` table.
+        /// The field.
         field: &'static str,
         /// Human-readable rejection reason.
         reason: String,

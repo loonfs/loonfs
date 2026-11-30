@@ -227,7 +227,7 @@ pub enum ObjectKeyKind {
     MetadataSegment,
     /// Groups immutable extension segments, such as the grep index's.
     ExtensionSegment,
-    /// Groups snapshots and retained-history floors consulted by garbage collection.
+    /// Groups snapshots consulted by garbage collection.
     GcControl,
     /// Groups unrecognized keys and coarse listing prefixes.
     Unknown,

@@ -35,9 +35,8 @@ pub use merges::MergeReport;
 ///
 /// A `Namespace<ReadOnly>` comes from [`LoonFs::namespace`] or from
 /// [`Self::read_only`]. It owns no writer session and no writer epoch, so
-/// creating one does no IO and clones are cheap. Each read checks the cached
-/// namespace head against the store, so read-only handles on many nodes need
-/// no coordination with the node that writes.
+/// creating one does no IO and clones are cheap. Read-only handles on many
+/// nodes need no coordination with the node that writes.
 ///
 /// A `Namespace<Writable>` comes from [`LoonFs::open_namespace`] and is the
 /// namespace's writer session: one publication queue, one WAL-tail fold, one
@@ -184,11 +183,11 @@ impl Namespace<Writable> {
     /// Returns whether this session has a writer position.
     ///
     /// A session has no position before its first publish, and loses it
-    /// after a fork of its namespace, a change that it can't follow, or a
-    /// check that finds its manifest at or below the manifest boundary. A fold or a compaction that the
+    /// after a change that it can't follow, or a check that finds its
+    /// manifest at or below the manifest boundary. A fold or a compaction that the
     /// session's position shows to be not due costs no store requests. Reads
     /// memory only. This is a hook for a host that runs its own maintenance
-    /// steps, such as the `loonfs-server` scheduler's session steps.
+    /// steps.
     pub fn has_current_writer_position(&self) -> bool {
         self.session().has_current_writer_position()
     }

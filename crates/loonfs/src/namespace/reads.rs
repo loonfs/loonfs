@@ -221,10 +221,8 @@ impl<M: crate::Mode> Namespace<M> {
     /// it sees a deletion by another process at once. A cached head, even
     /// one confirmed as a `strong` read confirms it, sees a new manifest only
     /// at its manifest check, which runs at most once per
-    /// `manifest_revalidation_interval_ms`. A host checks that a namespace
-    /// exists with this read before it opens a writer session. Use
-    /// [`Self::head_metadata`] to read through the runtime's cached head at
-    /// this handle's consistency.
+    /// `manifest_revalidation_interval_ms`. Use [`Self::head_metadata`] to
+    /// read through the runtime's cached head at this handle's consistency.
     pub async fn metadata(&self) -> Result<crate::NamespaceMetadata> {
         trace::in_operation(
             operation_span!(self.core, "metadata", self.namespace_id),

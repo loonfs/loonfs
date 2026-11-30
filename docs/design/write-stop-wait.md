@@ -34,8 +34,6 @@ Why keep waiting commits in the queue and not in a list of their own? The queue 
 
 `CommitOptions` has no deadline, and the HTTP API's `request_deadline_ms` (60 s by default) cancels the request handler, but the cancellation doesn't remove the queued commit, which can still publish after the server returns `outcome_unknown` with the cause `deadline`. So the runtime needs one setting, the write-stop wait, in its publication policy.
 
-The reference server sets the write-stop wait to half its `request_deadline_ms`, and gains no setting. A commit that waits for the whole write-stop wait then receives `maintenance_required` (the commit didn't happen) before the server's deadline would return `outcome_unknown` with the cause `deadline` (the commit might still take effect).
-
 ## Costs
 
 - The latency tail replaces the retry loop. A commit at the stop takes as long as the fold that frees room, about what the lab's clients spent waiting, without their round trips or guessed backoff.
