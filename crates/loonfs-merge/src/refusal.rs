@@ -19,12 +19,14 @@ pub(crate) enum Refusal {
 /// the case when the request's outcome isn't known (an `outcome_unknown`
 /// error), when the server published nothing because it lost its race or
 /// ran out of its publication budget on every attempt (a `store_contention`
-/// error), or when the client would retry the error for a request that's
-/// safe to send twice (see
-/// [`ClientError::retryable_without_operator_action`]).
+/// error), when another writer took the namespace from both of the server's
+/// attempts (a `writer_fenced` error, whose fenced attempts wrote nothing),
+/// or when the client would retry the error for a request that's safe to
+/// send twice (see [`ClientError::retryable_without_operator_action`]).
 pub(crate) fn sends_again(error: &ClientError) -> bool {
     error.code().is_some_and(|code| {
-        code.kind() == ErrorKind::OutcomeUnknown || code == ErrorCode::StoreContention
+        code.kind() == ErrorKind::OutcomeUnknown
+            || matches!(code, ErrorCode::StoreContention | ErrorCode::WriterFenced)
     }) || error.retryable_without_operator_action()
 }
 
@@ -73,7 +75,7 @@ mod tests {
     use loonfs_types::ErrorResponse;
 
     #[test]
-    fn sends_again_on_an_unknown_outcome_a_lost_race_and_what_the_client_retries() {
+    fn sends_again_on_an_unknown_outcome_a_lost_race_a_fence_and_what_the_client_retries() {
         let api = |code: &str| ClientError::Api {
             status: 503,
             response: Box::new(ErrorResponse {
@@ -93,6 +95,7 @@ mod tests {
         assert!(sends_again(&api("outcome_unknown")));
         assert!(sends_again(&api("server_busy")));
         assert!(sends_again(&api("store_contention")));
+        assert!(sends_again(&api("writer_fenced")));
         assert!(sends_again(&ClientError::Http("reset".to_owned())));
         for retried in [408, 429, 502] {
             assert!(sends_again(&status(retried)), "{retried}");
