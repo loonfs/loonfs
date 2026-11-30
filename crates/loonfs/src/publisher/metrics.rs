@@ -7,14 +7,26 @@ use crate::metrics::{
 };
 use std::sync::Arc;
 
-/// Bucket upper bounds for the segments that a fold's manifest lists. By
-/// estimate from the format spec's example of a compacted namespace (about
-/// 700 segments in a 440 KiB manifest), a manifest at the 512 MiB manifest
-/// limit lists about 830,000 segments, so the last bound is above it. Many
-/// small runs reach the limit with fewer segments.
-const FOLD_MANIFEST_SEGMENT_BOUNDARIES: &[f64] = &[
-    64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0,
+/// Bucket upper bounds, in bytes, for the document of a manifest that a
+/// writer session published: 64 KiB to 512 MiB, the manifest limit
+/// (`MAX_NAMESPACE_MANIFEST_BYTES`), and one bound above it, so a document at
+/// the limit falls in a bucket of its own.
+const MANIFEST_DOCUMENT_BYTES_BOUNDARIES: &[f64] = &[
+    65536.0,
+    262144.0,
+    1048576.0,
+    4194304.0,
+    16777216.0,
+    67108864.0,
+    134217728.0,
+    268435456.0,
+    402653184.0,
+    536870912.0,
+    1073741824.0,
 ];
+
+// The second-to-last bound is the manifest limit.
+const _: () = assert!(loonfs_types::format::manifest::MAX_NAMESPACE_MANIFEST_BYTES == 536_870_912);
 
 /// The closed outcome vocabulary for a publication delivered to its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,7 +58,7 @@ pub(crate) struct PublisherInstruments {
     batches: Arc<dyn CounterHandle>,
     wal_folds: Arc<dyn CounterHandle>,
     wal_fold_seconds: Arc<dyn HistogramHandle>,
-    fold_manifest_segments: Arc<dyn HistogramHandle>,
+    manifest_document_bytes: Arc<dyn HistogramHandle>,
     write_stop_waits: Arc<dyn CounterHandle>,
     write_stop_wait_seconds: Arc<dyn HistogramHandle>,
     write_stop_refusals: Arc<dyn CounterHandle>,
@@ -79,11 +91,11 @@ impl PublisherInstruments {
                 &[],
                 LATENCY_SECONDS_BOUNDARIES,
             ),
-            fold_manifest_segments: recorder.register_histogram(
-                "loonfs.publisher.fold_manifest_segments",
-                "Segments that the manifest of an ordinary fold that published lists",
+            manifest_document_bytes: recorder.register_histogram(
+                "loonfs.publisher.manifest_document_bytes",
+                "Decompressed document bytes of a manifest that a writer session published",
                 &[],
-                FOLD_MANIFEST_SEGMENT_BOUNDARIES,
+                MANIFEST_DOCUMENT_BYTES_BOUNDARIES,
             ),
             write_stop_waits: recorder.register_counter(
                 "loonfs.publisher.write_stop_waits",
@@ -190,12 +202,10 @@ impl PublisherInstruments {
         self.wal_fold_seconds.record(seconds_from_ms(elapsed_ms));
     }
 
-    /// Reports the segments that the manifest of one ordinary fold that
-    /// published lists. The fold of what arrived, which a retention advance
-    /// or a deletion publishes while commits pause, isn't reported, because
-    /// the ordinary fold just before it reports nearly the same manifest.
-    pub(crate) fn fold_manifest_segments(&self, segments: usize) {
-        self.fold_manifest_segments.record(segments as f64);
+    /// Reports the decompressed document bytes of one manifest that a writer
+    /// session published, the length that the manifest limit applies to.
+    pub(crate) fn manifest_document_bytes(&self, document_bytes: usize) {
+        self.manifest_document_bytes.record(document_bytes as f64);
     }
 
     /// Reports commits that waited in the queue at the write stop for the

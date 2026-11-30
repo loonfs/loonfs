@@ -384,15 +384,32 @@ async fn an_install_on_a_closed_session_returns_its_refusal_and_sends_nothing() 
     fixture.writer.shutdown().await.expect("shutdown");
 }
 
+/// Returns the observation count and the sum of the histogram of the
+/// document bytes of each manifest that a writer session published.
+fn manifest_document_bytes(recorder: &loonfs::metrics::DefaultMetricsRecorder) -> (u64, f64) {
+    let snapshot = recorder.snapshot();
+    let entry = snapshot
+        .by_name("loonfs.publisher.manifest_document_bytes")
+        .next()
+        .expect("the histogram is registered");
+    match entry.value {
+        loonfs::metrics::MetricValue::Histogram { count, sum, .. } => (count, sum),
+        ref other => panic!("expected a histogram, found {other:?}"),
+    }
+}
+
 /// Checks that a writer whose sessions don't build installs a compaction
-/// unit that a read-only runtime built, reports whether another unit is due
-/// as the due report does, and builds nothing in a metadata call of its own.
+/// unit that a read-only runtime built, records the installed manifest's
+/// document bytes, reports whether another unit is due as the due report
+/// does, and builds nothing in a metadata call of its own.
 #[tokio::test]
 async fn a_writer_that_doesnt_build_installs_a_builders_result() {
     let store = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
     let namespace_id = namespace_id("built-elsewhere");
+    let recorder = Arc::new(loonfs::metrics::DefaultMetricsRecorder::new());
     let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .writer_id(writer_id("installs-only"))
+        .metrics_recorder(recorder.clone())
         .config(loonfs::RuntimeConfig {
             writer_builds: false,
             ..loonfs::RuntimeConfig::default()
@@ -434,10 +451,22 @@ async fn a_writer_that_doesnt_build_installs_a_builders_result() {
         .expect("build")
         .expect("a compaction unit is due");
 
+    let (manifests_before, bytes_before) = manifest_document_bytes(&recorder);
     let outcome = session.install(build).await.expect("install");
     let InstallOutcome::Installed { compaction_due, .. } = outcome else {
         panic!("the install publishes, found {outcome:?}");
     };
+    let installed = loonfs_core::test_support::namespace_store(&store, &namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("the installed manifest");
+    let (manifests, bytes) = manifest_document_bytes(&recorder);
+    assert_eq!(manifests, manifests_before + 1);
+    assert_eq!(
+        bytes - bytes_before,
+        installed.envelope().document_bytes() as f64,
+        "the histogram records the document bytes of the installed manifest"
+    );
     let due = writer
         .maintenance()
         .due_maintenance(&namespace_id)

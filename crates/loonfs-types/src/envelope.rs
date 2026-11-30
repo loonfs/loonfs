@@ -189,6 +189,9 @@ struct JsonEnvelopeDocument {
 pub struct VerifiedEnvelope<T> {
     pub(crate) payload_checksum: PayloadChecksum,
     pub(crate) payload: T,
+    /// The length of the envelope's document before any compression, as the
+    /// codec encoded or decoded it.
+    pub(crate) document_bytes: usize,
 }
 
 impl<T> VerifiedEnvelope<T> {
@@ -206,6 +209,11 @@ impl<T> VerifiedEnvelope<T> {
     pub fn into_payload(self) -> T {
         self.payload
     }
+    /// Returns the length of the envelope's document before any compression,
+    /// the length that a family's document limit applies to.
+    pub fn document_bytes(&self) -> usize {
+        self.document_bytes
+    }
 }
 
 /// One encoding and the envelope derived from those exact bytes.
@@ -216,13 +224,12 @@ impl<T> VerifiedEnvelope<T> {
 pub struct EncodedEnvelope<T> {
     pub(crate) envelope: VerifiedEnvelope<T>,
     pub(crate) bytes: Vec<u8>,
-    pub(crate) document_bytes: usize,
 }
 
 impl<T> EncodedEnvelope<T> {
     /// Returns the document length before any compression.
     pub fn document_bytes(&self) -> usize {
-        self.document_bytes
+        self.envelope.document_bytes
     }
 
     /// Returns the envelope derived while encoding, without decoding or serializing
@@ -270,8 +277,8 @@ pub fn encode_json_envelope<T: Serialize>(
         envelope: VerifiedEnvelope {
             payload_checksum,
             payload,
+            document_bytes: bytes.len(),
         },
-        document_bytes: bytes.len(),
         bytes,
     })
 }
@@ -295,11 +302,12 @@ pub fn decode_json_envelope<T: DeserializeOwned>(
     ensure_version(&probe.kind, probe.format_version, supported_version)?;
     let document: JsonEnvelopeDocument = serde_json::from_slice(bytes)
         .map_err(|err| EnvelopeCodecError::EnvelopeDecode(err.to_string()))?;
-    decode_json_envelope_payload(document)
+    decode_json_envelope_payload(document, bytes.len())
 }
 
 fn decode_json_envelope_payload<T: DeserializeOwned>(
     document: JsonEnvelopeDocument,
+    document_bytes: usize,
 ) -> Result<VerifiedEnvelope<T>, EnvelopeCodecError> {
     verify_payload_checksum(
         &document.payload_checksum,
@@ -311,6 +319,7 @@ fn decode_json_envelope_payload<T: DeserializeOwned>(
     Ok(VerifiedEnvelope {
         payload_checksum: document.payload_checksum,
         payload,
+        document_bytes,
     })
 }
 

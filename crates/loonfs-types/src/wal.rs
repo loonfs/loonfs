@@ -695,9 +695,9 @@ pub fn encode_wal_object_envelope_zstd(
                 envelope: crate::envelope::VerifiedEnvelope {
                     payload_checksum,
                     payload,
+                    document_bytes: encoded.len(),
                 },
                 bytes,
-                document_bytes: encoded.len(),
             });
         }
         let padding_bytes =
@@ -761,6 +761,7 @@ fn decode_wal_object_envelope_zstd_with_limit(
     Ok(WalObjectEnvelope {
         payload_checksum: document.payload_checksum,
         payload,
+        document_bytes: decompressed.len(),
     })
 }
 

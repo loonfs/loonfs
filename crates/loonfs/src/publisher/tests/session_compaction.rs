@@ -406,11 +406,11 @@ async fn a_session_unit_after_a_fold_heads_each_output_then_puts_its_manifest() 
 }
 
 /// Returns the observation count and the sum of the histogram of the
-/// segments that each published fold's manifest lists.
-fn fold_manifest_segments(recorder: &DefaultMetricsRecorder) -> (u64, f64) {
+/// document bytes of each manifest that a session published.
+fn manifest_document_bytes(recorder: &DefaultMetricsRecorder) -> (u64, f64) {
     let snapshot = recorder.snapshot();
     let entry = snapshot
-        .by_name("loonfs.publisher.fold_manifest_segments")
+        .by_name("loonfs.publisher.manifest_document_bytes")
         .next()
         .expect("the histogram is registered");
     match entry.value {
@@ -458,7 +458,7 @@ async fn a_session_that_doesnt_build_folds_and_leaves_its_compaction_unit_due() 
             .collect::<std::collections::BTreeSet<_>>()
     };
     let before = current_manifest(store.inner(), &namespace_id).await;
-    let (folds_before, segments_before) = fold_manifest_segments(&recorder);
+    let (manifests_before, bytes_before) = manifest_document_bytes(&recorder);
 
     store.reset();
     write_and_settle(&writer, &namespace, "/file-due").await;
@@ -495,12 +495,12 @@ async fn a_session_that_doesnt_build_folds_and_leaves_its_compaction_unit_due() 
     segment_puts.sort();
     assert_eq!(segment_puts, added, "only the fold's segments are put");
     assert_eq!(compactions(&recorder, "completed"), 0);
-    let (folds, segments) = fold_manifest_segments(&recorder);
-    assert_eq!(folds, folds_before + 1);
+    let (manifests, bytes) = manifest_document_bytes(&recorder);
+    assert_eq!(manifests, manifests_before + 1);
     assert_eq!(
-        segments - segments_before,
-        segment_keys(&after).len() as f64,
-        "the histogram records the segments of the fold's manifest"
+        bytes - bytes_before,
+        after.envelope().document_bytes() as f64,
+        "the histogram records the document bytes of the fold's manifest"
     );
 
     store.reset();

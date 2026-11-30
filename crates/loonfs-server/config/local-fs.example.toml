@@ -76,8 +76,8 @@ memory_limit_bytes = 4294967296
 # build outside the writer) send it as `install` jobs, and builds nothing
 # itself. If no builder runs, runs accumulate until a fold's manifest
 # passes the 512 MiB manifest limit, and then commits stop at the write
-# stop. Alert on growth of the
-# `loonfs.publisher.fold_manifest_segments` histogram. Defaults to true.
+# stop. The `loonfs.publisher.manifest_document_bytes` histogram records the
+# document bytes of each manifest against that limit. Defaults to true.
 #writer_builds = true
 
 # Largest request body accepted for service-proxied upload content, in
