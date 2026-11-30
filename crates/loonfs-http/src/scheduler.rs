@@ -315,6 +315,12 @@ struct SchedulerInner {
 
 /// The grep worker of a host that builds the grep index of the namespaces
 /// that it writes, and the build policy of its steps.
+///
+/// The host passes one `GrepIndexing` value to its [`Scheduler`], whose index steps run
+/// under the policy, and to its HTTP API ([`HttpHandles::grep_indexing`](crate::HttpHandles::grep_indexing)),
+/// whose grep index routes run on the worker and whose due report checks
+/// index work under the same policy.
+#[derive(Clone)]
 pub struct GrepIndexing {
     worker: GrepWorker<SharedObjectStore>,
     policy: GramIndexBuildPolicy,
@@ -324,6 +330,28 @@ impl GrepIndexing {
     /// Builds the indexing of `worker`, whose steps run under `policy`.
     pub fn new(worker: GrepWorker<SharedObjectStore>, policy: GramIndexBuildPolicy) -> Self {
         Self { worker, policy }
+    }
+
+    /// Returns the worker that builds the index.
+    pub fn worker(&self) -> &GrepWorker<SharedObjectStore> {
+        &self.worker
+    }
+
+    /// Returns whether the namespace's grep index has work that an index
+    /// step under this indexing's policy would do (see
+    /// [`GrepWorker::index_due`]). The check reads the namespace's newest
+    /// manifest, and for an active index the change feed above the index,
+    /// and writes nothing.
+    ///
+    /// The method returns the worker's future itself rather than awaiting it
+    /// in a future of its own, because one more nested future takes the
+    /// sweep's future past the compiler's recursion limit for its `Send`
+    /// check.
+    pub fn index_due<'a>(
+        &'a self,
+        namespace_id: &'a NamespaceId,
+    ) -> impl std::future::Future<Output = loonfs_grep::Result<bool>> + Send + 'a {
+        self.worker.index_due(namespace_id, self.policy)
     }
 }
 

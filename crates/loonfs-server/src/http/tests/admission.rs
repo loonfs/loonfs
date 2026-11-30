@@ -121,7 +121,7 @@ async fn full_request_admission_refuses_an_unsent_body_and_keeps_probes_availabl
             maintenance: http.maintenance.clone(),
             direct_transfers: http.direct_transfers.clone(),
             grep_service: http.grep_service.clone(),
-            grep_worker: http.grep_worker.clone(),
+            grep_indexing: http.grep_indexing.clone(),
             metrics: Arc::clone(&http.metrics),
             usage_recorder: http.usage_recorder.clone(),
         },

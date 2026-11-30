@@ -10,10 +10,10 @@ use crate::render::{store_probe_run_outcome, StoreProbeRunOutcome};
 use loonfs_merge::{MergeSessionOutcome, MergeSessionState, MergeSessionStatus};
 use loonfs_types::{
     AbsolutePath, CapabilityDocument, Commit, CommitId, CommitSeq, DeleteNamespaceResponse,
-    DeleteSnapshotResponse, FileRevision, GrepIndex, GrepMatch, InodeId, ListChangesResponse,
-    ListNamespacesResponse, ListSnapshotRecordsResponse, ListSnapshotsResponse, NamespaceId,
-    NamespaceMetadata, PathEntry, ProbeStoreResponse, RunMaintenanceJobResponse,
-    RunPoolMaintenanceJobResponse, Snapshot,
+    DeleteSnapshotResponse, DueMaintenanceResponse, FileRevision, GrepIndex, GrepMatch, InodeId,
+    ListChangesResponse, ListNamespacesResponse, ListSnapshotRecordsResponse,
+    ListSnapshotsResponse, NamespaceId, NamespaceMetadata, PathEntry, ProbeStoreResponse,
+    RunMaintenanceJobResponse, RunPoolMaintenanceJobResponse, Snapshot,
 };
 use serde::{Deserialize, Serialize};
 
@@ -221,6 +221,8 @@ pub(crate) enum CommandData {
     StoreProbed(ProbeStoreResponse),
     GrepIndexDisabled(GrepIndex),
     GrepIndexStatus(GrepIndex),
+    /// The maintenance that a namespace's writer has due.
+    DueMaintenance(DueMaintenanceResponse),
     Changes(ListChangesResponse),
     Trash(TrashListing),
     PathEntries {

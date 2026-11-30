@@ -1012,6 +1012,11 @@ async fn retry_policy_sets_how_often_each_client_method_sends() {
             attempts(async |client| client.get_namespace_diagnostics(namespace_id).await).await,
             2,
         ),
+        (
+            "get_due_maintenance",
+            attempts(async |client| client.get_due_maintenance(namespace_id).await).await,
+            2,
+        ),
     ];
     for (name, actual, expected) in cases {
         assert_eq!(actual, expected, "{name}");

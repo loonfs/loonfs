@@ -1,14 +1,16 @@
 //! Runtime handles, options and requests for HTTP API tests.
 
 use crate::{
-    AuthPolicy, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces, UsageRecorder,
+    AuthPolicy, GrepIndexing, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces,
+    UsageRecorder,
 };
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use loonfs::{InlineContentPolicy, LoonFs, SharedObjectStore, TraceMode};
 use loonfs_client::{Client, ClientConfig};
 use loonfs_grep::{
-    GrepBlockCache, GrepService, GrepWorker, DEFAULT_GREP_BLOCK_CACHE_DECODED_BYTES,
+    GramIndexBuildPolicy, GrepBlockCache, GrepService, GrepWorker,
+    DEFAULT_GREP_BLOCK_CACHE_DECODED_BYTES,
 };
 use loonfs_objectstore::{
     local_fs_store::LocalFsStore, presign::DirectTransferIssuers, ConfiguredObjectStoreKind,
@@ -163,7 +165,12 @@ pub(super) async fn test_app_with_sessions(
         Arc::new(GrepService::new(cache))
     };
     let grep_service = config.grep.serves().then(grep_service);
-    let grep_worker = config.grep.builds().then(grep_worker);
+    // The test apps build the index under the default policy, as the
+    // scheduler's test servers do.
+    let grep_indexing = config
+        .grep
+        .builds()
+        .then(|| GrepIndexing::new(grep_worker(), GramIndexBuildPolicy::default()));
     let namespaces = Arc::new(Namespaces::<()>::new(runtime.clone()));
     let state = HttpState::new(
         options,
@@ -173,7 +180,7 @@ pub(super) async fn test_app_with_sessions(
             maintenance,
             direct_transfers: inputs.direct_transfers,
             grep_service,
-            grep_worker,
+            grep_indexing,
             metrics,
             usage_recorder: inputs.usage_recorder,
         },

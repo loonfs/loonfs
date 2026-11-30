@@ -255,6 +255,105 @@ pub enum MetadataSkippedWork {
     Unknown,
 }
 
+/// What maintenance the writer of one namespace has due, read from the namespace's current
+/// manifest and WAL tail, with the time at which each item that isn't due yet becomes due.
+///
+/// `Maintenance::due_maintenance` in the embedded runtime returns this value, and the due report
+/// of the maintenance API includes its fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DueMaintenance {
+    /// When a fold of the WAL tail is due.
+    pub fold: FoldDue,
+    /// Whether a metadata compaction unit is due on the current manifest. A unit becomes due only
+    /// when a publication changes the manifest's runs, such as a fold's, so this item has no time.
+    pub compaction: bool,
+    /// When an advance of the retention floor under the namespace's retention window moves the
+    /// floor.
+    pub retention_advance: RetentionAdvanceDue,
+}
+
+impl DueMaintenance {
+    /// Returns whether any maintenance is due now.
+    pub fn any(&self) -> bool {
+        self.fold == FoldDue::Now
+            || self.compaction
+            || self.retention_advance == RetentionAdvanceDue::Now
+    }
+}
+
+/// When a fold of a namespace's WAL tail is due.
+///
+/// A newer server can return a state that isn't listed here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "due", rename_all = "snake_case")]
+pub enum FoldDue {
+    /// The tail has reached a fold threshold, or its oldest commit has reached the fold age.
+    Now,
+    /// The tail's oldest commit reaches the fold age at `due_at_ms`.
+    At {
+        /// A Unix time in milliseconds on the server's clock, which is the oldest commit's
+        /// `committed_at_ms` plus the fold age.
+        due_at_ms: u64,
+    },
+    /// The tail has no commit (it's empty, or it has fences alone), so no fold becomes due by age.
+    /// A fold becomes due once the tail grows to a fold threshold, through a commit or a claim's
+    /// fence.
+    OnWalGrowth,
+    /// A state from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
+/// When an advance of a namespace's retention floor under its retention window moves the floor.
+///
+/// A newer server can return a state that isn't listed here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "due", rename_all = "snake_case")]
+pub enum RetentionAdvanceDue {
+    /// An advance under the window moves the floor now.
+    Now,
+    /// An advance under the window doesn't move the floor before `due_at_ms`, the time at which
+    /// the first commit above the floor that the read found becomes older than both the window and
+    /// the 24-hour grace window, as a `retention` job's `next_due_at_ms` reports it. When that
+    /// commit is in the WAL tail, the time comes from the tail's earliest-dated commit.
+    At {
+        /// A Unix time in milliseconds on the server's clock. A time that isn't in the future
+        /// means that a commit in the WAL tail is old enough, so an advance can move the floor
+        /// once a fold publishes the tail.
+        due_at_ms: u64,
+    },
+    /// The namespace has no commit above its floor, so no advance becomes due before the
+    /// namespace's next commit.
+    OnCommit,
+    /// The namespace has no retention window, so no advance under a window moves its floor until
+    /// a `retention_window` job sets one.
+    NoWindow,
+    /// A state from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
+/// The maintenance that the writer of a namespace has due, from the due report of the maintenance
+/// API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct DueMaintenanceResponse {
+    /// The namespace that the report describes.
+    pub namespace_id: NamespaceId,
+    /// The fold, compaction and retention work that the namespace has due.
+    #[serde(flatten)]
+    pub maintenance: DueMaintenance,
+    /// Whether the namespace's grep index has work that the server's index step would do: a
+    /// backfill, a reorganization, or a build of commits that the index doesn't cover yet. It's
+    /// absent on a server that doesn't build the grep index.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub index: Option<bool>,
+}
+
 /// Whether metadata maintenance left work due for a namespace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -360,6 +459,75 @@ mod tests {
                 response
             );
         }
+    }
+
+    /// Checks that the due report lists each item flat beside the namespace, tags each timed item
+    /// with `due`, leaves out `index` on a server that doesn't build the grep index, and decodes a
+    /// state from a newer server as `Unknown`.
+    #[test]
+    fn a_due_report_tags_each_item_and_leaves_out_index_work_it_has_none_of() {
+        let namespace_id = NamespaceId::parse("demo").expect("namespace id");
+        for (maintenance, index, json) in [
+            (
+                DueMaintenance {
+                    fold: FoldDue::At {
+                        due_at_ms: 1_752_624_900_000,
+                    },
+                    compaction: false,
+                    retention_advance: RetentionAdvanceDue::NoWindow,
+                },
+                None,
+                serde_json::json!({
+                    "namespace_id": "demo",
+                    "fold": {"due": "at", "due_at_ms": 1_752_624_900_000u64},
+                    "compaction": false,
+                    "retention_advance": {"due": "no_window"}
+                }),
+            ),
+            (
+                DueMaintenance {
+                    fold: FoldDue::OnWalGrowth,
+                    compaction: true,
+                    retention_advance: RetentionAdvanceDue::Now,
+                },
+                Some(true),
+                serde_json::json!({
+                    "namespace_id": "demo",
+                    "fold": {"due": "on_wal_growth"},
+                    "compaction": true,
+                    "retention_advance": {"due": "now"},
+                    "index": true
+                }),
+            ),
+        ] {
+            let response = DueMaintenanceResponse {
+                namespace_id: namespace_id.clone(),
+                maintenance,
+                index,
+            };
+            assert_eq!(
+                serde_json::to_value(&response).expect("serialize a due report"),
+                json
+            );
+            assert_eq!(
+                serde_json::from_value::<DueMaintenanceResponse>(json)
+                    .expect("decode a due report"),
+                response
+            );
+        }
+        let newer: DueMaintenanceResponse = serde_json::from_value(serde_json::json!({
+            "namespace_id": "demo",
+            "fold": {"due": "after_install"},
+            "compaction": false,
+            "retention_advance": {"due": "paused", "until_ms": 1},
+            "install": true
+        }))
+        .expect("a newer server's due report decodes");
+        assert_eq!(newer.maintenance.fold, FoldDue::Unknown);
+        assert_eq!(
+            newer.maintenance.retention_advance,
+            RetentionAdvanceDue::Unknown
+        );
     }
 
     /// Checks that a client decodes a metadata maintenance outcome and a skipped reason from a

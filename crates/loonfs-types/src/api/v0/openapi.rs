@@ -21,6 +21,8 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     let mut named = NamedSchemas::default();
     named.tagged::<CreateUploadBody>("mode", None);
     named.tagged::<SnapshotRecordOwner>("kind", Some("unknown"));
+    named.tagged::<FoldDue>("due", Some("unknown"));
+    named.tagged::<RetentionAdvanceDue>("due", Some("unknown"));
     named.tagged::<CommitPrecondition>("kind", None);
     named.tagged::<FilesystemEvent>("kind", Some("unknown"));
     named.tagged::<FilesystemOperation>("kind", None);
@@ -47,6 +49,7 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     named.plain::<MetadataSkippedWork>("unknown");
     named.plain::<UploadMode>("unknown");
     named.object::<ErrorDetails>();
+    named.object::<DueMaintenanceResponse>();
     named.object::<MergeConflictVersion>();
 
     // These are implementation fields flattened into the named payloads. The

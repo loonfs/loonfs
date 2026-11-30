@@ -12,7 +12,7 @@ use crate::namespace::control::LoadedManifest;
 use crate::namespace::store::NamespaceStore;
 use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::{CommitSeq, RetentionWindow, SetRetentionWindowResponse};
+use loonfs_types::{CommitSeq, RetentionAdvanceDue, RetentionWindow, SetRetentionWindowResponse};
 use std::num::NonZeroU64;
 
 /// Where a retention advance moves the floor.
@@ -190,6 +190,68 @@ impl<S: ObjectStore> NamespaceStore<S> {
         Ok(RetentionPlan {
             floor,
             next_advance_at_ms,
+        })
+    }
+
+    /// Returns when an advance toward [`RetentionTarget::Window`] next moves
+    /// the floor of `current`, from at most one commit read, for a report of
+    /// due work that plans no advance.
+    ///
+    /// The advance's walk stops at the first commit committed after its
+    /// cutoff, so the first commit above the floor settles the state: the
+    /// advance moves the floor once that commit is older than both the
+    /// manifest's window and the grace window, whatever the ages of later
+    /// commits. So the state is the one that [`Self::plan_retention_floor`]
+    /// reports for that target (now when the plan moves the floor, and its
+    /// next advance time otherwise), and its cost doesn't grow with the
+    /// number of commits that an advance would pass:
+    ///
+    /// - Without a window in the manifest, no window.
+    /// - With a commit above the floor in the manifest, the one read of the
+    ///   `commits` family that the walk makes first, and now when that
+    ///   commit is old enough, or the time at which it becomes old enough.
+    /// - With no commit above the floor in the manifest, no read. The time
+    ///   comes from `tail_oldest_commit_at_ms`, the earliest commit of the
+    ///   WAL tail above `current`, which can be in the past because a fold
+    ///   has to publish the commit first, and on-commit for a tail without a
+    ///   commit.
+    pub async fn retention_advance_due(
+        &self,
+        current: &LoadedManifest,
+        tail_oldest_commit_at_ms: Option<u64>,
+    ) -> Result<RetentionAdvanceDue> {
+        let manifest = current.payload();
+        let Some(window_ms) = manifest.retention_window_ms else {
+            return Ok(RetentionAdvanceDue::NoWindow);
+        };
+        let now_ms = self.start_clock().request_at_ms();
+        if manifest.head_seq <= manifest.retention_floor_seq {
+            return Ok(
+                tail_oldest_commit_at_ms.map_or(RetentionAdvanceDue::OnCommit, |at_ms| {
+                    RetentionAdvanceDue::At {
+                        due_at_ms: window_advance_due_at_ms(window_ms, at_ms),
+                    }
+                }),
+            );
+        }
+        let basis = self.current_segments(current);
+        let first =
+            commits_after_page(&basis.segments, manifest.retention_floor_seq, 1, usize::MAX)
+                .await?
+                .pop();
+        Ok(match first {
+            Some(commit) => {
+                let due_at_ms = window_advance_due_at_ms(window_ms, commit.committed_at_ms);
+                if due_at_ms <= now_ms {
+                    RetentionAdvanceDue::Now
+                } else {
+                    RetentionAdvanceDue::At { due_at_ms }
+                }
+            }
+            // For a manifest whose head is above its floor without a commit
+            // row above the floor, the plan reports its clock reading, so
+            // the next advance reads the family again, and so does this.
+            None => RetentionAdvanceDue::At { due_at_ms: now_ms },
         })
     }
 

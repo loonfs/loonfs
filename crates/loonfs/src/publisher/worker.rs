@@ -2,7 +2,7 @@
 //! each batch, delivers the results, and paces the publications.
 
 use super::admission::AdmissionPermit;
-use super::folds::{fold_due, FoldDue, WalTailState};
+use super::folds::{fold_due, WalTailState};
 use super::metrics::PublishOutcome;
 use super::queue::{queued_candidates, BatchCandidate, OpenBatch};
 use super::session_tasks::WorkerHandle;
@@ -10,6 +10,7 @@ use super::{NamespacePublisher, NamespacePublisherState};
 use crate::metrics::RESULT_OK;
 use crate::publish::CommitCandidate;
 use crate::trace::{phase_event, phase_span};
+use crate::FoldDue;
 use crate::{CoreError, Error, Result};
 use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
 use loonfs_core::publish::{settle_publish_attempt, TailSource, UnitReport, WalPublishError};

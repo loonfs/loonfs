@@ -50,7 +50,7 @@ use admission::PublicationAdmission;
 #[cfg(test)]
 pub(crate) use compaction::MAX_COMPACTION_UNITS_PER_CALL;
 use folds::NamespaceTurns;
-pub(crate) use folds::{fold_due, FoldDue, FoldWhen, NamespaceFold, WalTailState, WhenStopped};
+pub(crate) use folds::{fold_due, FoldWhen, NamespaceFold, WalTailState, WhenStopped};
 use loonfs_core::publish::{
     LaneGuard, LockedWriterSessionStatus, NamespaceCommitEngine, PublicationLane, UnitStart,
     WriterSessionStatus,

@@ -2,14 +2,14 @@
 //! writer sessions that a host keeps open.
 
 use crate::http::ApiResponseError;
-use crate::{HttpMetrics, RequestLimit, UsageRecorder};
+use crate::{GrepIndexing, HttpMetrics, RequestLimit, UsageRecorder};
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt as _;
 use loonfs::{
     CloseNamespaceReport, CommitSeq, LoonFs, Maintenance, Namespace, NamespaceSessionStatus,
-    SharedObjectStore, Writable,
+    Writable,
 };
-use loonfs_grep::{GrepService, GrepWorker};
+use loonfs_grep::GrepService;
 use loonfs_objectstore::presign::DirectTransferIssuers;
 use loonfs_types::{Context, ErrorCode, MonotonicTimer, NamespaceId, SecretString};
 use std::collections::BTreeMap;
@@ -114,10 +114,12 @@ pub struct HttpHandles {
     pub direct_transfers: Option<DirectTransferIssuers>,
     /// The service that serves grep queries, or `None` when the HTTP API doesn't serve grep.
     pub grep_service: Option<Arc<GrepService>>,
-    /// The worker that builds the grep index of each namespace as the
-    /// namespace's writer, or `None` when the HTTP API serves no grep index
-    /// routes.
-    pub grep_worker: Option<GrepWorker<SharedObjectStore>>,
+    /// The worker and build policy with which the host builds the grep index
+    /// of each namespace as the namespace's writer, or `None` when the HTTP
+    /// API serves no grep index routes. The grep index routes run on its
+    /// worker, and the due report includes index work under its policy, the
+    /// policy of the host's index steps (see [`GrepIndexing`]).
+    pub grep_indexing: Option<GrepIndexing>,
     /// The metrics that the HTTP API records each served request and each
     /// `server_busy` refusal in. A host that passes [`HttpMetrics::recorder`]
     /// to its runtime records the runtime's metrics in the same place.
@@ -142,8 +144,8 @@ pub struct HttpState {
     pub direct_transfers: Option<DirectTransferIssuers>,
     /// The [`HttpHandles::grep_service`] that the host passed.
     pub grep_service: Option<Arc<GrepService>>,
-    /// The [`HttpHandles::grep_worker`] that the host passed.
-    pub grep_worker: Option<GrepWorker<SharedObjectStore>>,
+    /// The [`HttpHandles::grep_indexing`] that the host passed.
+    pub grep_indexing: Option<GrepIndexing>,
     /// The [`HttpHandles::metrics`] that the host passed.
     pub metrics: Arc<HttpMetrics>,
     /// The [`HttpHandles::usage_recorder`] that the host passed.
@@ -163,7 +165,7 @@ impl HttpState {
             maintenance,
             direct_transfers,
             grep_service,
-            grep_worker,
+            grep_indexing,
             metrics,
             usage_recorder,
         } = handles;
@@ -178,7 +180,7 @@ impl HttpState {
             maintenance,
             direct_transfers,
             grep_service,
-            grep_worker,
+            grep_indexing,
             metrics,
             usage_recorder,
         }
