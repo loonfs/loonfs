@@ -41,4 +41,9 @@ pub enum GrepEntryError {
          and run number"
     )]
     ReorganizeOutputDescriptorMismatch { segment_id: IndexSegmentId },
+    #[error(
+        "grep entry can't follow the entry that its change started from, because it moves the \
+         index's build or its indexing position back"
+    )]
+    NotAFollowingEntry,
 }

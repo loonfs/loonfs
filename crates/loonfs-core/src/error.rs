@@ -19,7 +19,7 @@ pub use loonfs_types::MergeBound;
 use loonfs_types::{ActiveWriter, CommittedReceipt, MergeConflict};
 use loonfs_types::{
     BindingVersion, CommitId, CommitSeq, ErrorCause, ErrorDetails, InodeId, InodeKind, ManifestNo,
-    NamespaceId, PathError, PoolId, RevisionNo, UploadId, WriterEpoch,
+    NamespaceId, PathError, PoolId, RevisionNo, RunNo, UploadId, WriterEpoch,
 };
 use thiserror::Error;
 
@@ -156,6 +156,16 @@ pub enum CoreError {
     CompactionBuildWithoutInputs {
         namespace_id: loonfs_types::NamespaceId,
     },
+    /// A build result listed one segment twice among its inputs or among its
+    /// outputs, so an install would check the segment more than once and
+    /// publish a manifest that readers refuse.
+    #[error("build lists segment `{object_key}` twice")]
+    BuildListsSegmentTwice { object_key: String },
+    /// A compaction unit's build result listed one input run twice, so an
+    /// install would collect the run's descriptors more than once in the
+    /// session's publication lane.
+    #[error("compaction build lists input run `{run_no}` twice")]
+    BuildListsRunTwice { run_no: RunNo },
     /// The requested range starts at or past the end of the file. No data
     /// was read.
     #[error(
@@ -565,7 +575,9 @@ impl CoreError {
             | CoreError::ResumedPrefix(_)
             | CoreError::PrefixForRangedRead
             | CoreError::BuildOfAnotherNamespace { .. }
-            | CoreError::CompactionBuildWithoutInputs { .. } => ErrorCode::InvalidRequest,
+            | CoreError::CompactionBuildWithoutInputs { .. }
+            | CoreError::BuildListsSegmentTwice { .. }
+            | CoreError::BuildListsRunTwice { .. } => ErrorCode::InvalidRequest,
             CoreError::RangeNotSatisfiable { .. } => ErrorCode::RangeNotSatisfiable,
             CoreError::SnapshotNotFound { .. } | CoreError::SnapshotManifestMissing { .. } => {
                 ErrorCode::SnapshotNotFound
@@ -787,6 +799,8 @@ impl CoreError {
             | CoreError::PrefixForRangedRead
             | CoreError::BuildOfAnotherNamespace { .. }
             | CoreError::CompactionBuildWithoutInputs { .. }
+            | CoreError::BuildListsSegmentTwice { .. }
+            | CoreError::BuildListsRunTwice { .. }
             | CoreError::RangeNotSatisfiable { .. }
             | CoreError::ExpectedFile { .. }
             | CoreError::ExpectedDirectory { .. }

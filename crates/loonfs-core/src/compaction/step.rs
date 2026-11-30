@@ -14,17 +14,19 @@
 
 use super::group_compaction::{run_metadata_compaction, GroupCompactionReport};
 use super::plan::{plan_compaction, select_family_group, MetadataCompactionSpec};
-use super::publication::{input_segments, InstallRefusal};
+use super::publication::{ensure_segments_listed_once, input_segments, InstallRefusal};
 use crate::engine::NamespaceEngine;
 use crate::error::{CoreError, Result};
 use crate::install::InstallTurnOutcome;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
 use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup};
+use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::ManifestRef;
 use loonfs_types::format::manifest::MetadataSegmentRef;
 use loonfs_types::{MetadataSkippedWork, NamespaceId, RunNo};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -162,7 +164,9 @@ impl CompactionBuild {
     ///
     /// A result that lists no input run or no input segment returns
     /// `invalid_request`, because it replaces nothing and an install would
-    /// have no run to place its output beside. Every other check of a result
+    /// have no run to place its output beside, and so does a result that
+    /// lists an input run twice, or a segment twice among its inputs or
+    /// among its outputs, before an install sends a HEAD for it. Every other check of a result
     /// is its install's, which refuses a result whose inputs or outputs fail
     /// it.
     pub fn from_parts(
@@ -176,6 +180,16 @@ impl CompactionBuild {
             return Err(CoreError::CompactionBuildWithoutInputs {
                 namespace_id: planned_from.owner_namespace_id,
             });
+        }
+        let mut listed_runs = BTreeSet::new();
+        if let Some(run_no) = input_runs
+            .iter()
+            .find(|run_no| !listed_runs.insert(**run_no))
+        {
+            return Err(CoreError::BuildListsRunTwice { run_no: *run_no });
+        }
+        for segments in [&input_segments, &output_segments] {
+            ensure_segments_listed_once(segments.iter().map(metadata_segment_object_key))?;
         }
         Ok(Self {
             planned_from,

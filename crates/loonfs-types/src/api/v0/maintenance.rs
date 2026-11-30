@@ -1,7 +1,10 @@
 //! Maintenance job requests and responses for the v0 HTTP API.
 
 use super::{GcRequest, GcResponse, PoolGcResponse};
-use crate::{CommitSeq, NamespaceId, RetentionWindow};
+use crate::control::ManifestRef;
+use crate::manifest::{ExtensionEntry, MetadataSegmentRef};
+use crate::metadata_rows::MetadataFamilyGroup;
+use crate::{CommitSeq, ErrorCode, ExtensionName, ManifestNo, NamespaceId, RetentionWindow, RunNo};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
@@ -116,6 +119,202 @@ pub enum RunMaintenanceJobRequest {
     Retention(AdvanceRetentionRequest),
     /// A job that sets or clears the namespace's retention window.
     RetentionWindow(SetRetentionWindowRequest),
+    /// A job that installs a build result that another process built.
+    Install(InstallRequest),
+}
+
+/// A request to install one build result, the work of a compaction unit or of an extension's
+/// steps that a builder did outside the namespace's writer (see [Building outside the
+/// writer](https://github.com/loonfs/loonfs/blob/main/docs/design/one-writer-per-namespace.md#building-outside-the-writer)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct InstallRequest {
+    /// The build result to install.
+    pub build: InstallBuild,
+}
+
+/// A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded
+/// runtime return it.
+///
+/// The result records the manifest that the build planned from, its inputs and its outputs, and
+/// no time, floor, placement or run number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum InstallBuild {
+    /// A metadata compaction unit's result.
+    MetadataCompaction {
+        /// The reference of the manifest that the build planned from, whose `head_seq` a base
+        /// output is placed at.
+        planned_from: ManifestRef,
+        /// The family group that the unit compacted.
+        group: MetadataFamilyGroup,
+        /// The input runs, in compaction order.
+        input_runs: Vec<RunNo>,
+        /// The descriptors of the group's segments in the input runs, as the manifest that the
+        /// build planned from lists them, which the manifest that the install publishes over
+        /// must still list.
+        input_segments: Vec<MetadataSegmentRef>,
+        /// The descriptors of the output segments, which the build wrote with fresh IDs. Each
+        /// records the namespace as its owner.
+        output_segments: Vec<MetadataSegmentRef>,
+    },
+    /// An extension's result, such as grep's, which changes the extension's entry from the
+    /// entry that the build started from to a new entry.
+    Extension {
+        /// The reference of the manifest that the build planned from.
+        planned_from: ManifestRef,
+        /// The extension's name, such as `grep`.
+        name: ExtensionName,
+        /// The extension's entry in the manifest that the build planned from, which the manifest
+        /// that the install publishes over must still have. It's absent when that manifest has
+        /// no entry for the extension.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        started_from: Option<ExtensionEntry>,
+        /// The extension's new entry. Its outputs are the segments that it lists with a
+        /// descriptor that `started_from` doesn't list.
+        entry: ExtensionEntry,
+    },
+}
+
+/// The result of one `install` maintenance job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct InstallResponse {
+    /// The namespace that the job installed the result in.
+    pub namespace_id: NamespaceId,
+    /// Whether the job published the result's manifest or refused the result.
+    pub outcome: InstallJobOutcome,
+}
+
+/// Whether an `install` job published the build result's manifest or refused the result.
+///
+/// A newer server can return an outcome that isn't listed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InstallJobOutcome {
+    /// The job published the manifest that lists the result's outputs in place of its inputs.
+    Installed {
+        /// The number of the manifest that the job published.
+        manifest_no: ManifestNo,
+        /// Whether a metadata compaction unit is due on that manifest, as the due report's
+        /// `compaction` reports it. A builder of compaction units builds again while it's
+        /// `true`.
+        compaction_due: bool,
+    },
+    /// The job published nothing. Nothing references the result's outputs, so a collection
+    /// deletes them by age, and the reason shows whether the builder plans again or builds
+    /// again.
+    Refused {
+        /// Why the job refused the result.
+        reason: InstallRefusal,
+    },
+    /// An outcome from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Why an install of a build result published nothing.
+///
+/// A refusal isn't a failure of the writer, and a newer server can return a reason that isn't
+/// listed here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InstallRefusal {
+    /// The manifest that the install publishes over doesn't have the result's inputs, whatever
+    /// replaced them, such as an earlier install of the same result. The inputs are a compaction
+    /// unit's input runs with the segments that the build read, or the extension entry that the
+    /// build started from.
+    InputsGone,
+    /// The build planned from a manifest whose head is above the head of the manifest that the
+    /// install publishes over. The writer's newest manifest is behind such a manifest only after
+    /// another writer's claim, so a writer that was fenced returns `writer_fenced` instead.
+    PlannedAheadOfBasis {
+        /// The head of the manifest that the build planned from.
+        planned_head_seq: CommitSeq,
+        /// The head of the manifest that the install publishes over.
+        basis_head_seq: CommitSeq,
+    },
+    /// An output's descriptor records another namespace as the segment's owner.
+    OutputOfAnotherNamespace {
+        /// The output's object key.
+        object_key: String,
+    },
+    /// An output's HEAD found no segment.
+    OutputMissing {
+        /// The output's object key.
+        object_key: String,
+    },
+    /// An output's stored checksum differs from the checksum that its descriptor records.
+    OutputChecksumMismatch {
+        /// The output's object key.
+        object_key: String,
+    },
+    /// An output's HEAD returned no modification time, so nothing shows that a collection can't
+    /// have deleted the output.
+    OutputWithoutTimestamp {
+        /// The output's object key.
+        object_key: String,
+    },
+    /// The oldest output is more than 11 hours and 55 minutes old by the writer's clock
+    /// immediately before the put.
+    OutputTooOld {
+        /// The oldest output's provider timestamp, in Unix milliseconds.
+        oldest_written_at_ms: u64,
+        /// The writer's clock immediately before the put, in Unix milliseconds.
+        now_ms: u64,
+    },
+    /// The replacement manifest fails the validation that a reader applies when it decodes a
+    /// manifest.
+    InvalidCandidate {
+        /// The reader's error.
+        message: String,
+    },
+    /// A reason from a newer server.
+    #[serde(other)]
+    Unknown,
+}
+
+impl InstallRefusal {
+    /// Returns `Ok` when the install found the build's inputs gone, and
+    /// otherwise the refusal as an [`InstallRefusedError`].
+    ///
+    /// A build planned again from the current manifest starts from what
+    /// replaced the gone inputs, so its install can succeed, and the caller
+    /// goes on: an index step plans its next step, and a route returns
+    /// `store_contention` for the client to send again. Any other refusal,
+    /// such as an output that the store returns without a modification time,
+    /// would refuse a build planned again in the same way, and each attempt
+    /// writes segments that no manifest lists, so the caller returns the
+    /// error with the refusal.
+    pub fn ensure_retryable(self) -> Result<(), InstallRefusedError> {
+        match self {
+            Self::InputsGone => Ok(()),
+            refusal => Err(InstallRefusedError { refusal }),
+        }
+    }
+}
+
+/// The error of an install that a refusal other than
+/// [`InstallRefusal::InputsGone`] refused, which a build planned again would
+/// meet too (see [`InstallRefusal::ensure_retryable`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("install refused: {refusal:?}")]
+pub struct InstallRefusedError {
+    /// Why the install published nothing.
+    pub refusal: InstallRefusal,
+}
+
+impl InstallRefusedError {
+    /// Returns `server_error`, because a client can't change the outcome by
+    /// sending the request again.
+    pub fn code(&self) -> ErrorCode {
+        ErrorCode::ServerError
+    }
 }
 
 /// One maintenance job for one pool.
@@ -211,6 +410,8 @@ pub enum RunMaintenanceJobResponse {
     Retention(AdvanceRetentionResponse),
     /// The namespace's retention window after the job.
     RetentionWindow(SetRetentionWindowResponse),
+    /// Whether the job installed the build result or refused it.
+    Install(InstallResponse),
     /// A job kind from a newer server. This variant doesn't include the job's own fields.
     #[serde(other)]
     Unknown,
@@ -660,6 +861,161 @@ mod tests {
                     decoded.expect_err(&format!("invalid maintenance request decoded: {body}"));
                 }
             }
+        }
+    }
+
+    /// A metadata segment descriptor as a manifest lists it.
+    fn descriptor(segment_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "owner_namespace_id": "demo",
+            "segment_id": segment_id,
+            "checksum": {"algorithm": "crc64nvme", "value": "11c3e7e0ee02a4d1"},
+            "family": "revisions",
+            "encoding": 1,
+            "row_count": 16,
+            "min_row_key": "a",
+            "max_row_key": "b",
+            "index_block": {"offset": 1166, "stored_bytes": 155, "decoded_bytes": 189, "crc32c": 1},
+            "filter_block": {"offset": 1132, "stored_bytes": 34, "decoded_bytes": 34, "crc32c": 2}
+        })
+    }
+
+    /// Checks that an `install` job's build result of each kind round trips,
+    /// and that the request rejects an unknown field at any depth, an unknown
+    /// build `kind` and a build without its inputs.
+    #[test]
+    fn install_requests_round_trip_and_decode_strictly() {
+        let planned_from = serde_json::json!({
+            "owner_namespace_id": "demo",
+            "manifest_no": 43,
+            "head_seq": 5119,
+            "payload_checksum": format!("sha256:{}", "a".repeat(64))
+        });
+        let compaction = serde_json::json!({"kind": "install", "build": {
+            "kind": "metadata_compaction",
+            "planned_from": planned_from,
+            "group": "revisions",
+            "input_runs": [7, 8],
+            "input_segments": [descriptor("seg_0abyddpw169d8tkf93hd8tcxzr")],
+            "output_segments": [descriptor("seg_3s0drmj8em84yb4mnetqkz2j0x")]
+        }});
+        let extension = serde_json::json!({"kind": "install", "build": {
+            "kind": "extension",
+            "planned_from": planned_from,
+            "name": "grep",
+            "entry": {"version": 1, "runs": [], "status": "backfilling"}
+        }});
+        for body in [&compaction, &extension] {
+            let decoded = serde_json::from_value::<RunMaintenanceJobRequest>(body.clone())
+                .expect("an install request decodes");
+            assert_eq!(
+                &serde_json::to_value(decoded).expect("encode an install request"),
+                body
+            );
+        }
+        let mut unknown_descriptor_field = compaction.clone();
+        unknown_descriptor_field["build"]["output_segments"][0]["bogus"] = serde_json::json!(1);
+        let mut unknown_build_field = compaction.clone();
+        unknown_build_field["build"]["bogus"] = serde_json::json!(1);
+        let mut without_inputs = compaction.clone();
+        without_inputs["build"]
+            .as_object_mut()
+            .expect("a build object")
+            .remove("input_segments");
+        for body in [
+            unknown_descriptor_field,
+            unknown_build_field,
+            without_inputs,
+            serde_json::json!({"kind": "install", "build": {"kind": "vector_index"}}),
+            serde_json::json!({"kind": "install"}),
+        ] {
+            serde_json::from_value::<RunMaintenanceJobRequest>(body.clone())
+                .expect_err(&format!("an invalid install request decoded: {body}"));
+        }
+    }
+
+    /// Checks that an `install` job reports `installed` with the manifest
+    /// number and `compaction_due`, or `refused` with its reason alone, and that a client decodes an outcome and a reason from
+    /// a newer server as `Unknown`.
+    #[test]
+    fn an_install_job_reports_its_outcome_and_tolerates_newer_values() {
+        let namespace_id = NamespaceId::parse("demo").expect("namespace id");
+        for (outcome, json) in [
+            (
+                InstallJobOutcome::Installed {
+                    manifest_no: ManifestNo(45),
+                    compaction_due: false,
+                },
+                serde_json::json!({
+                    "kind": "install",
+                    "namespace_id": "demo",
+                    "outcome": {
+                        "kind": "installed",
+                        "manifest_no": 45,
+                        "compaction_due": false
+                    }
+                }),
+            ),
+            (
+                InstallJobOutcome::Refused {
+                    reason: InstallRefusal::OutputMissing {
+                        object_key: "segment".to_owned(),
+                    },
+                },
+                serde_json::json!({
+                    "kind": "install",
+                    "namespace_id": "demo",
+                    "outcome": {
+                        "kind": "refused",
+                        "reason": {"kind": "output_missing", "object_key": "segment"}
+                    }
+                }),
+            ),
+        ] {
+            let response = RunMaintenanceJobResponse::Install(InstallResponse {
+                namespace_id: namespace_id.clone(),
+                outcome,
+            });
+            assert_eq!(
+                serde_json::to_value(&response).expect("encode an install response"),
+                json
+            );
+            assert_eq!(
+                serde_json::from_value::<RunMaintenanceJobResponse>(json)
+                    .expect("decode an install response"),
+                response
+            );
+        }
+        for (json, expected) in [
+            (
+                serde_json::json!({
+                    "kind": "install",
+                    "namespace_id": "demo",
+                    "outcome": {"kind": "deferred", "until_ms": 1}
+                }),
+                InstallJobOutcome::Unknown,
+            ),
+            (
+                serde_json::json!({
+                    "kind": "install",
+                    "namespace_id": "demo",
+                    "outcome": {
+                        "kind": "refused",
+                        "reason": {"kind": "output_too_large", "bytes": 1}
+                    }
+                }),
+                InstallJobOutcome::Refused {
+                    reason: InstallRefusal::Unknown,
+                },
+            ),
+        ] {
+            let RunMaintenanceJobResponse::Install(response) =
+                serde_json::from_value::<RunMaintenanceJobResponse>(json)
+                    .expect("a newer server's install response decodes")
+            else {
+                panic!("an install response decodes as an install");
+            };
+            assert_eq!(response.outcome, expected);
         }
     }
 

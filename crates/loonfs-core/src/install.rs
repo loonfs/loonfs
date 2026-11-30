@@ -17,7 +17,7 @@ use crate::segment::runs::runs_newest_first;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::ManifestRef;
 use loonfs_types::format::manifest::NamespaceManifestPayload;
-use loonfs_types::NamespaceId;
+use loonfs_types::{InstallBuild, InstallJobOutcome, NamespaceId};
 
 /// The result of a build, the work of a compaction unit or of an
 /// extension's steps, which an install publishes.
@@ -56,6 +56,79 @@ impl Build {
             namespace_id: namespace_id.clone(),
             planned_namespace_id: planned_namespace_id.clone(),
         })
+    }
+}
+
+impl Build {
+    /// Returns the build result that `request`, an `install` job's build
+    /// result, records, or `invalid_request` for a compaction unit's result
+    /// without an input run or an input segment and for a result that lists
+    /// a segment twice (see [`CompactionBuild::from_parts`] and
+    /// [`ExtensionBuild::from_parts`]).
+    pub fn from_request(request: InstallBuild) -> Result<Self> {
+        Ok(match request {
+            InstallBuild::MetadataCompaction {
+                planned_from,
+                group,
+                input_runs,
+                input_segments,
+                output_segments,
+            } => Self::MetadataCompaction(CompactionBuild::from_parts(
+                planned_from,
+                group,
+                input_runs,
+                input_segments,
+                output_segments,
+            )?),
+            InstallBuild::Extension {
+                planned_from,
+                name,
+                started_from,
+                entry,
+            } => Self::Extension(ExtensionBuild::from_parts(
+                planned_from,
+                name,
+                started_from,
+                entry,
+            )?),
+        })
+    }
+}
+
+impl From<&Build> for InstallBuild {
+    /// Returns `build` as an `install` job's build result, with no loss.
+    fn from(build: &Build) -> Self {
+        match build {
+            Build::MetadataCompaction(build) => Self::MetadataCompaction {
+                planned_from: build.planned_from().clone(),
+                group: build.group(),
+                input_runs: build.input_runs().to_vec(),
+                input_segments: build.input_segments().to_vec(),
+                output_segments: build.output_segments().to_vec(),
+            },
+            Build::Extension(build) => Self::Extension {
+                planned_from: build.planned_from().clone(),
+                name: build.name().clone(),
+                started_from: build.started_from().cloned(),
+                entry: build.entry().clone(),
+            },
+        }
+    }
+}
+
+impl From<InstallOutcome> for InstallJobOutcome {
+    /// Returns `outcome` as an `install` job reports it.
+    fn from(outcome: InstallOutcome) -> Self {
+        match outcome {
+            InstallOutcome::Installed {
+                manifest,
+                compaction_due,
+            } => Self::Installed {
+                manifest_no: manifest.manifest_no,
+                compaction_due,
+            },
+            InstallOutcome::Refused(reason) => Self::Refused { reason },
+        }
     }
 }
 

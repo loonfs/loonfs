@@ -35,11 +35,12 @@ pub use gc::{
 };
 pub use maintenance::{
     AdvanceRetentionRequest, AdvanceRetentionResponse, DueMaintenance, DueMaintenanceResponse,
-    FoldDue, MetadataMaintenanceOutcome, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
-    MetadataSkippedWork, ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse,
-    RetentionAdvanceDue, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
-    RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse, SetRetentionWindowRequest,
-    SetRetentionWindowResponse,
+    FoldDue, InstallBuild, InstallJobOutcome, InstallRefusal, InstallRefusedError, InstallRequest,
+    InstallResponse, MetadataMaintenanceOutcome, MetadataMaintenanceRequest,
+    MetadataMaintenanceResponse, MetadataSkippedWork, ReleaseWriterSessionOutcome,
+    ReleaseWriterSessionResponse, RetentionAdvanceDue, RunMaintenanceJobRequest,
+    RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
+    SetRetentionWindowRequest, SetRetentionWindowResponse,
 };
 pub use merges::{
     ForkNamespaceForRebaseRequest, MergeBound, MergeConflict, MergeConflictKind,
