@@ -9,19 +9,16 @@
     reason = "test helpers preserve the client's structured error type"
 )]
 
-use loonfs::SharedObjectStore;
-use loonfs_client::{Client, ClientConfig, ClientError, ListOptions, NamespacePath};
-use loonfs_objectstore::local_fs_store::LocalFsStoreConfig;
+use loonfs_client::{Client, ClientConfig, ListOptions, NamespacePath};
 use loonfs_server::{
     serve_with_shutdown, AppConfig, AuthConfig, ServerConfig, ServerError, StoreConfig,
     TlsServerConfig, TransportConfig,
 };
 use loonfs_test_support::http::raw_agent;
-use loonfs_types::{ErrorCode, ListPathEntriesResponse, ListSnapshotRecordsResponse, NamespaceId};
+use loonfs_types::ListPathEntriesResponse;
 use std::collections::BTreeMap;
 use std::io::Read as _;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 
 pub(crate) async fn collect_path_entries(
     client: &Client,
@@ -34,20 +31,6 @@ pub(crate) async fn collect_path_entries(
         let page = page?;
         response.head_seq = page.head_seq;
         response.entries.extend(page.entries);
-        response.next_cursor = page.next_cursor;
-    }
-    Ok(response)
-}
-
-pub(crate) async fn collect_snapshot_records(
-    client: &Client,
-    namespace_id: &NamespaceId,
-) -> loonfs_client::Result<ListSnapshotRecordsResponse> {
-    let mut pager = client.list_snapshot_records(namespace_id);
-    let mut response = pager.next().await.expect("first page")?;
-    while let Some(page) = pager.next().await {
-        let page = page?;
-        response.snapshots.extend(page.snapshots);
         response.next_cursor = page.next_cursor;
     }
     Ok(response)
@@ -97,32 +80,9 @@ pub(crate) fn series(scrape: &BTreeMap<String, f64>, name: &str) -> f64 {
         .unwrap_or_else(|| panic!("no series `{name}` in the scrape"))
 }
 
-/// Asserts that `result` failed with an API error of `expected_status` and
-/// `code`.
-pub(crate) fn assert_api_code<T: std::fmt::Debug>(
-    result: Result<T, ClientError>,
-    expected_status: u16,
-    code: ErrorCode,
-) {
-    match result.expect_err("request should fail") {
-        ClientError::Api {
-            status, response, ..
-        } => {
-            assert_eq!(status, expected_status);
-            assert_eq!(response.code, code.as_str());
-        }
-        other => panic!("expected API error, got {other:?}"),
-    }
-}
-
 pub(crate) struct TestServer {
     pub(crate) client: Client,
     pub(crate) server_url: String,
-    /// The object store the server reads and writes, for a test that opens
-    /// its own handles beside the server.
-    pub(crate) store: SharedObjectStore,
-    pub(crate) store_root: Option<PathBuf>,
-    pub(crate) store_key_prefix: Option<String>,
     pub(crate) server: tokio::task::JoinHandle<()>,
 }
 
@@ -138,35 +98,24 @@ pub(crate) struct TestServer {
 pub(crate) async fn start_server(mut config: ServerConfig) -> TestServer {
     config.collection_pass = false;
     config.send_operations = false;
-    let (store_root, store_key_prefix) = match &config.store {
-        StoreConfig::LocalFs(LocalFsStoreConfig { root, key_prefix }) => {
-            (Some(PathBuf::from(root)), key_prefix.clone())
-        }
-        _ => (None, None),
-    };
     let auth_token = bearer_token(&config);
     let (listener, addr) = bind_loopback().await;
-    let configured = config.object_store().expect("build the configured store");
-    let direct_transfers = configured.direct_transfers();
-    let store = configured.into_shared();
     let config = config.validate().expect("validate the test config");
-    let options = AppConfig {
-        store: Some(store.clone()),
-        direct_transfers,
-    };
     let server = tokio::spawn(async move {
-        serve_with_shutdown(config, options, listener, std::future::pending())
-            .await
-            .expect("serve app");
+        serve_with_shutdown(
+            config,
+            AppConfig::default(),
+            listener,
+            std::future::pending(),
+        )
+        .await
+        .expect("serve app");
     });
     let server_url = format!("http://{addr}");
 
     TestServer {
         client: client(&server_url, auth_token, None),
         server_url,
-        store,
-        store_root,
-        store_key_prefix,
         server,
     }
 }
@@ -369,16 +318,11 @@ root = "unused"
 }
 
 pub(crate) mod http_split_support {
-    use loonfs_client::{Client, PutFileOptions};
-    use loonfs_types::{
-        CompleteUploadBody, ContentRef, ContentToken, CreateUploadBody, DestinationBehavior,
-        NamespaceId, UploadSessionStatus,
-    };
+    use loonfs_client::PutFileOptions;
+    use loonfs_types::DestinationBehavior;
 
     use loonfs_objectstore::local_fs_store::LocalFsStoreConfig;
     use loonfs_server::{ServerConfig, StoreConfig};
-
-    use loonfs_test_support::http::raw_agent;
 
     pub(crate) const TEST_CONTENT_TOKEN_SECRET: &str = "test-content-token-secret";
 
@@ -403,68 +347,5 @@ pub(crate) mod http_split_support {
             TEST_CONTENT_TOKEN_SECRET,
             writer_id,
         )
-    }
-
-    pub(crate) fn send_commit_json(
-        server_url: &str,
-        namespace_id: &NamespaceId,
-        request: &impl serde::Serialize,
-    ) -> Result<ureq::Response, Box<ureq::Error>> {
-        raw_agent()
-            .post(&format!(
-                "{server_url}/v0/namespaces/{namespace_id}/commits"
-            ))
-            .set("authorization", "Bearer test-token")
-            .set("Loonfs-Context", "service")
-            .set("Loonfs-Actor", "test-actor")
-            .send_json(request)
-            .map_err(Box::new)
-    }
-
-    pub(crate) struct StagedUpload {
-        pub(crate) content_ref: ContentRef,
-        pub(crate) content_token: Option<ContentToken>,
-    }
-
-    pub(crate) async fn stage_uploaded_content(
-        client: &Client,
-        namespace_id: &NamespaceId,
-        file_bytes: &[u8],
-    ) -> StagedUpload {
-        let begin = client
-            .create_upload(namespace_id, &CreateUploadBody::ServiceProxied {})
-            .await
-            .expect("begin upload");
-        client
-            .put_upload_content(namespace_id, &begin.upload_id, file_bytes)
-            .await
-            .expect("upload content");
-        let complete = client
-            .complete_upload(
-                namespace_id,
-                &begin.upload_id,
-                &CompleteUploadBody::ServiceProxied {},
-            )
-            .await
-            .expect("complete upload");
-        let UploadSessionStatus::Completed {
-            content_ref,
-            content_token,
-            ..
-        } = complete.status
-        else {
-            panic!("completion reports a completed session")
-        };
-        StagedUpload {
-            content_ref,
-            content_token,
-        }
-    }
-
-    pub(crate) fn content_token(completed: &StagedUpload) -> ContentToken {
-        completed
-            .content_token
-            .clone()
-            .expect("completed upload carries token")
     }
 }

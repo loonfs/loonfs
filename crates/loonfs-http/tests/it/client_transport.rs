@@ -1,6 +1,7 @@
 //! Client operations through the server router without a socket.
 
 use crate::common::http_split_support::test_config;
+use crate::common::{app, GrepMode};
 use bytes::Bytes;
 use futures::StreamExt as _;
 use http_body_util::BodyExt as _;
@@ -15,15 +16,10 @@ async fn client_streams_uploads_and_downloads_through_the_server_router() {
         "client-router",
         "client-router",
     );
-    config.collection_pass = false;
-    config.send_operations = false;
-    config.grep = None;
-    let (router, state) = loonfs_server::app(
-        config.validate().expect("validate the test config"),
-        loonfs_server::AppConfig::default(),
-    )
-    .await
-    .expect("app");
+    config.scheduler.collection_pass = false;
+    config.scheduler.send_operations = false;
+    config.grep = GrepMode::Disabled;
+    let (router, state) = app(config).await;
     let service = tower::service_fn(move |request: http::Request<Body>| {
         let router = router.clone();
         async move {

@@ -189,7 +189,7 @@ HEAD requests compute CRC-64/NVME in bounded chunks and return ETag `local-fs-v1
 
 [^46]: Google Cloud Storage, "XML API multipart uploads": [https://cloud.google.com/storage/docs/multipart-uploads](https://cloud.google.com/storage/docs/multipart-uploads)
 
-[^47]: Verified by credentialed live runs of `crates/loonfs-objectstore/tests/it/objectstore_conformance.rs` and `crates/loonfs-server/tests/it/direct_put_real_provider.rs` (round trip and scoped, bounded, single-use capability checks).
+[^47]: Verified by credentialed live runs of `crates/loonfs-objectstore/tests/it/objectstore_conformance.rs` and `crates/loonfs-http/tests/it/direct_put_real_provider.rs` (round trip and scoped, bounded, single-use capability checks).
 
 [^48]: AWS S3 User Guide, "Checking object integrity for data uploads in Amazon S3": [https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html)
 
