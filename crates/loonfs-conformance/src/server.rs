@@ -131,11 +131,6 @@ pub async fn start_server(shape: StoreShape) -> Result<ConformanceServer, Confor
     };
 
     let provider_router = transfer_router(shared_store.clone(), multipart_store);
-    let provider_task = tokio::spawn(async move {
-        axum::serve(provider_listener, provider_router)
-            .await
-            .expect("the conformance transfer server should serve until it is aborted");
-    });
     let issuer = Arc::new(LoopbackIssuer {
         base_url: format!("http://{provider_address}"),
     });
@@ -149,6 +144,11 @@ pub async fn start_server(shape: StoreShape) -> Result<ConformanceServer, Confor
     };
 
     let (api_router, scheduler) = host(shared_store, transfers).await?;
+    let provider_task = tokio::spawn(async move {
+        axum::serve(provider_listener, provider_router)
+            .await
+            .expect("the conformance transfer server should serve until it is aborted");
+    });
     let server_task = tokio::spawn(async move {
         // The loops stop when the task is aborted, which drops their handle.
         let _scheduler = scheduler.start();
@@ -165,16 +165,18 @@ pub async fn start_server(shape: StoreShape) -> Result<ConformanceServer, Confor
             .expect("the conformance API server should serve until it is aborted");
     });
 
-    health_check(api_address)
-        .await
-        .map_err(|source| ConformanceServerError::HealthCheck { source })?;
-
-    Ok(ConformanceServer {
+    // The server exists before the health check, so a failed check drops it
+    // and its drop aborts both tasks.
+    let server = ConformanceServer {
         base_url: format!("http://{api_address}"),
         server_task,
         provider_task,
         _temp_dir: temp_dir,
-    })
+    };
+    health_check(api_address)
+        .await
+        .map_err(|source| ConformanceServerError::HealthCheck { source })?;
+    Ok(server)
 }
 
 async fn health_check(address: std::net::SocketAddr) -> Result<(), reqwest::Error> {
