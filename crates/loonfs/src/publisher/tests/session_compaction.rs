@@ -178,7 +178,7 @@ async fn a_session_streaming_compaction_survives_its_own_next_fold() {
     parked.store.release();
     parked.writer.drain().await.expect("the compaction settles");
     assert!(compactions(&parked.recorder, "completed") >= 1);
-    for outcome in ["abandoned", "cancelled", "failed"] {
+    for outcome in ["refused", "cancelled", "failed"] {
         assert_eq!(
             compactions(&parked.recorder, outcome),
             0,
@@ -289,6 +289,111 @@ async fn a_session_compaction_reads_no_wal_objects() {
         store.take_get_keys(),
         Vec::<String>::new(),
         "the compaction loop reads no WAL objects"
+    );
+    writer.shutdown().await.expect("shut down writer");
+}
+
+/// Checks that the session's own compaction unit after a fold goes through
+/// the install that a result built elsewhere takes. After the unit reads
+/// its inputs and writes its outputs, it sends one HEAD for each output and
+/// nothing else, then its manifest put and one read of the manifest
+/// boundary.
+#[tokio::test]
+async fn a_session_unit_after_a_fold_heads_each_output_then_puts_its_manifest() {
+    use loonfs_test_support::stores::RecordedOperation;
+
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("unit-install-requests").expect("namespace id");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+        .session_fold_at_wal_objects(FOLD_EVERY_WRITE)
+        .build()
+        .await
+        .expect("build writer");
+    let namespace = session_one_fold_short(&writer, store.inner(), namespace_id.as_str()).await;
+
+    // The unit waits for a permit while the test records the store's
+    // requests, so the requests that follow are the unit's alone.
+    let mut permits = Vec::new();
+    for _ in 0..crate::DEFAULT_MAX_CONCURRENT_COMPACTIONS.get() {
+        permits.push(writer.execution_budget().compaction_permit().await);
+    }
+    namespace
+        .put_file("/file-due", b"body", &loonfs_test_support::test_actor())
+        .await
+        .expect("put the file whose fold makes compaction due");
+    namespace.wait_for_fold().await.expect("the fold settles");
+    let before = current_manifest(store.inner(), &namespace_id).await;
+    store.reset();
+    drop(permits);
+    bounded(Duration::from_secs(30), writer.drain())
+        .await
+        .expect("the unit settles")
+        .expect("drain");
+    // The session may run more units after the first, so the test reads the
+    // first unit's requests, which end at its boundary read.
+    let requests = store.take();
+    let segments = loonfs_objectstore::keys::metadata_segment_prefix(&namespace_id);
+    let first_head = requests
+        .iter()
+        .position(|operation| matches!(operation, RecordedOperation::Head { .. }))
+        .expect("the install heads its outputs");
+    let (build, install) = requests.split_at(first_head);
+    assert!(
+        build.iter().all(|operation| {
+            operation.key().starts_with(&segments)
+                && matches!(
+                    operation,
+                    RecordedOperation::Get { .. }
+                        | RecordedOperation::GetWithMetadata { .. }
+                        | RecordedOperation::Put { .. }
+                )
+        }),
+        "the build reads its inputs and writes its outputs, and nothing else: {build:?}"
+    );
+    let mut outputs = build
+        .iter()
+        .filter(|operation| matches!(operation, RecordedOperation::Put { .. }))
+        .map(|operation| operation.key().to_owned())
+        .collect::<Vec<_>>();
+    outputs.sort();
+    assert!(!outputs.is_empty(), "the unit wrote output segments");
+    let heads = install
+        .iter()
+        .take_while(|operation| matches!(operation, RecordedOperation::Head { .. }))
+        .count();
+    let (heads, publication) = install.split_at(heads);
+    let mut headed = heads
+        .iter()
+        .map(|operation| operation.key().to_owned())
+        .collect::<Vec<_>>();
+    headed.sort();
+    assert_eq!(headed, outputs, "one HEAD for each output");
+    let publication = &publication[..publication.len().min(2)];
+    let manifest_key = loonfs_objectstore::keys::metadata_manifest_object(
+        &namespace_id,
+        &before
+            .manifest()
+            .manifest_no
+            .successor()
+            .expect("next number"),
+    );
+    let boundary_key = loonfs_objectstore::keys::boundary(&namespace_id);
+    assert_matches!(
+        publication,
+        [
+            RecordedOperation::Put {
+                key: put,
+                mode: PutMode::CreateIfAbsent,
+                ..
+            },
+            RecordedOperation::GetWithMetadata { key: read, .. },
+        ] if *put == manifest_key && *read == boundary_key,
+        "{install:?}"
     );
     writer.shutdown().await.expect("shut down writer");
 }
@@ -481,46 +586,41 @@ async fn closing_a_session_does_not_wait_for_another_sessions_compaction() {
     writer.shutdown().await.expect("shut down writer");
 }
 
-/// Checks that the session's compaction loop stops after three abandoned
-/// units in a row. Each unit here passes its time bound while it writes its
-/// output, as a unit over a slow store would, and the next unit plans the
-/// same window from the same position, so without the limit the loop would
-/// run units without end.
+/// Checks that the session's compaction loop stops after three refused
+/// units in a row. Each unit's outputs are older than an install takes, as
+/// the outputs of a build over a slow store would be, here because the
+/// store reports every segment as written at time zero, and the next unit
+/// plans the same window from the same position, so without the limit the
+/// loop would run units without end.
 #[tokio::test]
-async fn the_compaction_loop_stops_after_three_units_past_their_time_bound() {
+async fn the_compaction_loop_stops_after_three_refused_units() {
     let temp_dir = tempdir().expect("tempdir");
-    let timer = Arc::new(ManualClock::new(0));
-    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let store = Arc::new(FailStore::matching(
+    let aged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let store = Arc::new(loonfs_test_support::stores::MetadataMapStore::new(
         LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::metadata_segment(),
         {
-            let (timer, slow) = (Arc::clone(&timer), Arc::clone(&slow));
-            let segments = KeyPredicate::metadata_segment();
-            move |operation| {
-                if slow.load(AtomicOrdering::SeqCst)
-                    && segments.matches(operation.key())
-                    && OperationSelector::Put.matches(operation.kind())
-                {
-                    timer.advance_ms(loonfs_core::limits::METADATA_COMPACTION_BUDGET_MS + 1);
+            let aged = Arc::clone(&aged);
+            move |mut metadata| {
+                if aged.load(AtomicOrdering::SeqCst) {
+                    metadata.last_modified_at_ms = Some(0);
                 }
-                false
+                metadata
             }
         },
-        InjectedError::Transport("never injected".to_owned()),
     ));
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
         .session_fold_at_wal_objects(FOLD_EVERY_WRITE)
-        .monotonic_timer(timer)
         .metrics_recorder(recorder.clone())
         .build()
         .await
         .expect("build writer");
     let namespace = session_one_fold_short(&writer, store.inner(), "slow-compaction").await;
 
-    // The unit waits for a permit until the store turns slow, so the fold's
-    // own segment writes take no time.
+    // The unit waits for a permit until the store dates every segment at
+    // time zero, so only the unit's HEADs of its outputs see that date.
     let mut permits = Vec::new();
     for _ in 0..crate::DEFAULT_MAX_CONCURRENT_COMPACTIONS.get() {
         permits.push(writer.execution_budget().compaction_permit().await);
@@ -531,22 +631,22 @@ async fn the_compaction_loop_stops_after_three_units_past_their_time_bound() {
         .expect("put the file whose fold makes compaction due");
     namespace.wait_for_fold().await.expect("the fold settles");
     let due = current_manifest(store.inner(), namespace.id()).await;
-    slow.store(true, AtomicOrdering::SeqCst);
+    aged.store(true, AtomicOrdering::SeqCst);
     drop(permits);
     bounded(Duration::from_secs(30), writer.drain())
         .await
         .expect("the compaction loop stops")
         .expect("drain");
 
-    assert_eq!(compactions(&recorder, "abandoned"), 3);
+    assert_eq!(compactions(&recorder, "refused"), 3);
     assert_eq!(compactions(&recorder, "completed"), 0);
     assert_eq!(
         current_manifest(store.inner(), namespace.id())
             .await
             .manifest(),
         due.manifest(),
-        "an abandoned unit publishes nothing"
+        "a refused unit publishes nothing"
     );
-    slow.store(false, AtomicOrdering::SeqCst);
+    aged.store(false, AtomicOrdering::SeqCst);
     writer.shutdown().await.expect("shut down writer");
 }

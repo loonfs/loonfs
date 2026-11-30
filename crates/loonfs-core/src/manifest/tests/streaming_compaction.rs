@@ -14,7 +14,6 @@ use crate::segment::row::manifest_row_commit_seq;
 use crate::segment::runs::MetadataFamilyGroup;
 use crate::segment::scan::VerifiedMetadataSegments;
 use crate::test_support::kept_inodes::{compact_with_seed, whole_group_spec};
-use crate::time::{OperationClock, StdMonotonicTimer};
 use loonfs_objectstore::keys::metadata_segment_prefix;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::stores::{
@@ -364,18 +363,44 @@ async fn run_compaction<S: ObjectStore + ?Sized>(
     .expect("run the streaming compaction")
 }
 
-/// The segments the group's input runs hold right now, which is what
-/// finalization compares the manifest against.
+/// What a unit planned now reads, which is the current manifest that the
+/// plan planned from and the segments that the group's input runs list in
+/// it, which the install compares its basis against.
+struct PlannedInputs {
+    planned_from: loonfs_types::format::control::ManifestRef,
+    segment_keys: BTreeSet<String>,
+}
+
+/// The inputs of `spec` as the current manifest lists them.
 async fn input_keys_now<S: ObjectStore + ?Sized>(
     store: &S,
     namespace_id: &NamespaceId,
     spec: &MetadataCompactionSpec,
-) -> BTreeSet<String> {
+) -> PlannedInputs {
     let segments = load_current_manifest_segments(store, namespace_id).await;
-    input_segment_keys(&segments.scan_runs, spec).expect("the input must be present")
+    PlannedInputs {
+        planned_from: segments.loaded_manifest().manifest(),
+        segment_keys: input_segment_keys(&segments.scan_runs, spec.group(), spec.inputs())
+            .expect("the input must be present"),
+    }
 }
 
-/// The production finalizer, called the way the job driver calls it.
+/// The build result of a unit that ran `spec` over `inputs` and wrote
+/// `result`.
+fn build_of(
+    spec: &MetadataCompactionSpec,
+    inputs: &PlannedInputs,
+    result: &GroupCompactionReport,
+) -> CompactionBuild {
+    CompactionBuild::new(
+        inputs.planned_from.clone(),
+        spec,
+        inputs.segment_keys.clone(),
+        result.clone(),
+    )
+}
+
+/// The production install, called the way the job driver calls it.
 ///
 /// The driver runs the rebuild and this together. These tests split the two so
 /// they can assert on what the rebuild produced before it is published, and on
@@ -383,7 +408,7 @@ async fn input_keys_now<S: ObjectStore + ?Sized>(
 async fn finalize_streaming_compaction<S: ObjectStore + Clone>(
     fixture: &crate::test_support::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
-    input_keys: &BTreeSet<String>,
+    input_keys: &PlannedInputs,
     result: &GroupCompactionReport,
 ) -> CompactionUnitOutcome {
     finalize_streaming_compaction_under(
@@ -396,11 +421,10 @@ async fn finalize_streaming_compaction<S: ObjectStore + Clone>(
     .await
 }
 
-/// The same, with the token the tests that cancel a finalization set.
 async fn finalize_streaming_compaction_under<S: ObjectStore + Clone>(
     fixture: &crate::test_support::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
-    input_keys: &BTreeSet<String>,
+    input_keys: &PlannedInputs,
     result: &GroupCompactionReport,
     cancellation: &MaintenanceCancellation,
 ) -> CompactionUnitOutcome {
@@ -413,29 +437,18 @@ async fn finalize_streaming_compaction_under<S: ObjectStore + Clone>(
 async fn try_finalize_streaming_compaction<S: ObjectStore + Clone>(
     fixture: &crate::test_support::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
-    input_keys: &BTreeSet<String>,
+    input_keys: &PlannedInputs,
     result: &GroupCompactionReport,
     cancellation: &MaintenanceCancellation,
 ) -> crate::Result<CompactionUnitOutcome> {
-    publish_compaction_over_current(
-        fixture,
-        CompactionWrites {
-            namespace_id: fixture.namespace().namespace_id.clone(),
-            spec: spec.clone(),
-            input_keys: input_keys.clone(),
-            report: result.clone(),
-            compaction: OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
-        },
-        cancellation,
-    )
-    .await
+    publish_compaction_over_current(fixture, build_of(spec, input_keys, result), cancellation).await
 }
 
 /// The same, for the tests where anything but a publication is a failure.
 async fn publish_streaming_compaction<S: ObjectStore + Clone>(
     fixture: &crate::test_support::NamespaceFixture<S>,
     spec: &MetadataCompactionSpec,
-    input_keys: &BTreeSet<String>,
+    input_keys: &PlannedInputs,
     result: &GroupCompactionReport,
 ) -> ManifestNo {
     match finalize_streaming_compaction(fixture, spec, input_keys, result).await {
@@ -2180,7 +2193,7 @@ async fn a_backlogged_job_limits_input_and_preserves_unselected_runs() {
     let input = input_keys_now(&store, &namespace, &spec).await;
     let untouched = referenced_segment_keys(&store, &namespace)
         .await
-        .difference(&input)
+        .difference(&input.segment_keys)
         .cloned()
         .collect::<BTreeSet<_>>();
     assert!(!untouched.is_empty());
@@ -2204,20 +2217,68 @@ async fn a_backlogged_job_limits_input_and_preserves_unselected_runs() {
     assert!(metadata_states_equivalent(&before, &after));
 }
 
+/// A store over `local` that reports every metadata segment with the
+/// modification time and the stored checksum that `dated` returns for its
+/// HEAD's metadata, and a fixture of `namespace_id` over it whose wall
+/// clock and monotonic timer are `clock`, which moves only when the test
+/// moves it, so a test sets an output's age by the writer's clock exactly.
+fn dated_segments<F>(
+    local: LocalFsStore,
+    namespace_id: &NamespaceId,
+    clock: &Arc<ManualClock>,
+    dated: F,
+) -> crate::test_support::NamespaceFixture<
+    Arc<
+        loonfs_test_support::stores::RecordingStore<
+            loonfs_test_support::stores::MetadataMapStore<LocalFsStore>,
+        >,
+    >,
+>
+where
+    F: Fn(loonfs_objectstore::ObjectMetadata) -> loonfs_objectstore::ObjectMetadata
+        + Send
+        + Sync
+        + 'static,
+{
+    let store = Arc::new(loonfs_test_support::stores::RecordingStore::new(
+        loonfs_test_support::stores::MetadataMapStore::new(
+            local,
+            KeyPredicate::metadata_segment(),
+            dated,
+        ),
+        KeyPredicate::any(),
+    ));
+    crate::test_support::NamespaceFixture::writer(
+        crate::NamespaceStore {
+            timer: clock.clone(),
+            ..crate::test_support::namespace_store_with_wall_clock(
+                store,
+                namespace_id,
+                clock.clone(),
+            )
+        },
+        crate::test_support::writer_at("test-writer", clock.now_ms()).writer_id,
+    )
+}
+
+/// Checks that an install publishes a build whose oldest output is
+/// `MAX_BUILD_OUTPUT_AGE_MS` old by the writer's clock, and refuses one whose
+/// oldest output is one millisecond older without a put, as the
+/// publication's check immediately before the put finds it.
 #[tokio::test]
-async fn an_expired_job_prevents_publication() {
-    use crate::limits::METADATA_COMPACTION_BUDGET_MS;
-    use loonfs_test_support::stores::RecordingStore;
+async fn an_output_one_millisecond_past_the_age_bound_is_refused() {
+    use crate::limits::{GC_GRACE_WINDOW_MS, MAX_BUILD_OUTPUT_AGE_MS};
+    const NOW_MS: u64 = 100 * GC_GRACE_WINDOW_MS;
 
     let directory = tempdir().expect("tempdir");
-    let store = LocalFsStore::new(directory.path()).expect("store");
-    let namespace = NamespaceId::parse("abandoned-publication").expect("namespace");
-    seed_bindings_workload(&store, &namespace).await;
-    let spec = compaction_spec_for_group(&store, &namespace, MetadataFamilyGroup::Bindings).await;
-    let input = input_keys_now(&store, &namespace, &spec).await;
+    let local = LocalFsStore::new(directory.path()).expect("store");
+    let namespace = NamespaceId::parse("output-age").expect("namespace");
+    seed_bindings_workload(&local, &namespace).await;
+    let spec = compaction_spec_for_group(&local, &namespace, MetadataFamilyGroup::Bindings).await;
+    let input = input_keys_now(&local, &namespace, &spec).await;
     let cancellation = MaintenanceCancellation::default();
     let result = run_compaction(
-        &store,
+        &local,
         &namespace,
         &spec,
         small_segment_policy(),
@@ -2225,41 +2286,493 @@ async fn an_expired_job_prevents_publication() {
     )
     .await
     .expect("compact");
-    let store = RecordingStore::new(store, KeyPredicate::any());
-    // The session claims the namespace before the test counts puts.
-    let fixture = crate::test_support::NamespaceFixture::new(
-        &store,
-        &namespace,
-        &crate::test_support::writer_at("test-writer", 0),
-    );
+    let written_at_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let fixture = dated_segments(local, &namespace, &Arc::new(ManualClock::new(NOW_MS)), {
+        let written_at_ms = Arc::clone(&written_at_ms);
+        move |mut metadata| {
+            metadata.last_modified_at_ms = Some(written_at_ms.load(Ordering::SeqCst));
+            metadata
+        }
+    });
+    let store = Arc::clone(&fixture.namespace().store);
     fixture
         .session()
         .await
         .load_position_alone()
         .await
         .expect("claim the namespace");
-    store.reset();
-    let timer = Arc::new(ManualClock::stepping(1_000));
-    let writes = || CompactionWrites {
-        namespace_id: namespace.clone(),
-        spec: spec.clone(),
-        input_keys: input.clone(),
-        report: result.clone(),
-        compaction: OperationClock::start(0, timer.clone()),
-    };
-    let expired = writes();
-    timer.set_ms(METADATA_COMPACTION_BUDGET_MS + 1);
-    let outcome = publish_compaction_over_current(&fixture, expired, &cancellation)
+    for age_ms in [MAX_BUILD_OUTPUT_AGE_MS + 1, MAX_BUILD_OUTPUT_AGE_MS] {
+        written_at_ms.store(NOW_MS - age_ms, Ordering::SeqCst);
+        store.reset();
+        let outcome =
+            try_finalize_streaming_compaction(&fixture, &spec, &input, &result, &cancellation)
+                .await
+                .expect("install the build");
+        if age_ms > MAX_BUILD_OUTPUT_AGE_MS {
+            assert_eq!(
+                outcome,
+                CompactionUnitOutcome::Refused(crate::InstallRefusal::OutputTooOld {
+                    oldest_written_at_ms: NOW_MS - age_ms,
+                    now_ms: NOW_MS,
+                })
+            );
+            assert_eq!(store.counts().puts, 0, "a refused install puts nothing");
+        } else {
+            assert_matches!(outcome, CompactionUnitOutcome::Published { .. });
+        }
+    }
+}
+
+/// Checks that an install refuses an output that its HEAD finds missing,
+/// with a stored checksum that differs from its descriptor's, or without a
+/// modification time, and that it publishes nothing.
+#[tokio::test]
+async fn an_install_refuses_an_output_that_its_head_does_not_show_written() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Head {
+        Missing,
+        OtherChecksum,
+        NoTimestamp,
+    }
+    for head in [Head::OtherChecksum, Head::NoTimestamp, Head::Missing] {
+        let directory = tempdir().expect("tempdir");
+        let local = LocalFsStore::new(directory.path()).expect("store");
+        let namespace = NamespaceId::parse("unwritten-output").expect("namespace");
+        seed_bindings_workload(&local, &namespace).await;
+        let spec =
+            compaction_spec_for_group(&local, &namespace, MetadataFamilyGroup::Bindings).await;
+        let input = input_keys_now(&local, &namespace, &spec).await;
+        let cancellation = MaintenanceCancellation::default();
+        let result = run_compaction(
+            &local,
+            &namespace,
+            &spec,
+            small_segment_policy(),
+            &cancellation,
+        )
         .await
-        .expect("elapsed bound");
-    assert_eq!(outcome, CompactionUnitOutcome::Abandoned);
-    assert_eq!(store.counts().puts, 0);
+        .expect("compact");
+        let output = result.output_segments[0].clone();
+        let output_key = metadata_segment_object_key(&output);
+        if head == Head::Missing {
+            local.delete(&output_key).await.expect("delete the output");
+        }
+        let before = current_manifest_number(&local, &namespace).await;
+        let fixture = dated_segments(
+            local,
+            &namespace,
+            &Arc::new(ManualClock::new(test_context().now_ms)),
+            move |mut metadata| {
+                match head {
+                    Head::OtherChecksum => {
+                        metadata.checksum = Some(loonfs_types::Checksum::crc64nvme(b"other"));
+                    }
+                    Head::NoTimestamp => metadata.last_modified_at_ms = None,
+                    Head::Missing => {}
+                }
+                metadata
+            },
+        );
+        let outcome =
+            try_finalize_streaming_compaction(&fixture, &spec, &input, &result, &cancellation)
+                .await
+                .expect("install the build");
+        let segment_id = output.segment_id.clone();
+        let expected = match head {
+            Head::Missing => crate::InstallRefusal::OutputMissing { segment_id },
+            Head::OtherChecksum => crate::InstallRefusal::OutputChecksumMismatch { segment_id },
+            Head::NoTimestamp => crate::InstallRefusal::OutputWithoutTimestamp { segment_id },
+        };
+        // Every output has the same metadata here except the deleted one, so
+        // the first refusal that a response shows is the expected one.
+        if head == Head::Missing {
+            assert_eq!(
+                outcome,
+                CompactionUnitOutcome::Refused(expected),
+                "{head:?}"
+            );
+        } else {
+            assert_matches!(
+                outcome,
+                CompactionUnitOutcome::Refused(refusal)
+                    if std::mem::discriminant(&refusal) == std::mem::discriminant(&expected),
+                "{head:?}"
+            );
+        }
+        assert_eq!(
+            current_manifest_number(fixture.namespace().store.inner().inner(), &namespace).await,
+            before.successor().expect("the claim's number"),
+            "{head:?}: the install publishes nothing after the session's claim"
+        );
+    }
+}
+
+/// A bindings unit built from the current manifest of a seeded namespace in
+/// a new directory, with its plan, its inputs and its output.
+struct BuiltBindings {
+    _directory: tempfile::TempDir,
+    store: LocalFsStore,
+    namespace: NamespaceId,
+    spec: MetadataCompactionSpec,
+    input: PlannedInputs,
+    result: GroupCompactionReport,
+}
+
+async fn built_bindings(name: &str) -> BuiltBindings {
+    let directory = tempdir().expect("tempdir");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let namespace = NamespaceId::parse(name).expect("namespace");
+    seed_bindings_workload(&store, &namespace).await;
+    let spec = compaction_spec_for_group(&store, &namespace, MetadataFamilyGroup::Bindings).await;
+    let input = input_keys_now(&store, &namespace, &spec).await;
+    let result = run_compaction(
+        &store,
+        &namespace,
+        &spec,
+        small_segment_policy(),
+        &MaintenanceCancellation::default(),
+    )
+    .await
+    .expect("compact");
+    BuiltBindings {
+        _directory: directory,
+        store,
+        namespace,
+        spec,
+        input,
+        result,
+    }
+}
+
+/// Checks that a second install of a result that installed is refused
+/// because its inputs are gone, and publishes nothing.
+#[tokio::test]
+async fn a_second_install_of_one_result_is_refused_because_its_inputs_are_gone() {
+    let built = built_bindings("second-install").await;
+    let fixture = maintenance(&built.store, &built.namespace);
+    let installed =
+        publish_streaming_compaction(&fixture, &built.spec, &built.input, &built.result).await;
+    assert_eq!(
+        finalize_streaming_compaction(&fixture, &built.spec, &built.input, &built.result).await,
+        CompactionUnitOutcome::Refused(crate::InstallRefusal::InputsGone)
+    );
+    assert_eq!(
+        current_manifest_number(&built.store, &built.namespace).await,
+        installed
+    );
+}
+
+/// Checks that an install of a result planned from a manifest whose head is
+/// above the session's newest published manifest is refused, and publishes
+/// nothing, because a base output would stand above that manifest's head.
+#[tokio::test]
+async fn an_install_planned_ahead_of_its_basis_is_refused() {
+    let mut built = built_bindings("planned-ahead").await;
+    let fixture = maintenance(&built.store, &built.namespace);
+    fixture
+        .session()
+        .await
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    let claimed = load_current_manifest_segments(&built.store, &built.namespace)
+        .await
+        .loaded_manifest()
+        .manifest();
+    built.input.planned_from.head_seq = CommitSeq(claimed.head_seq.0 + 1);
+    assert_eq!(
+        finalize_streaming_compaction(&fixture, &built.spec, &built.input, &built.result).await,
+        CompactionUnitOutcome::Refused(crate::InstallRefusal::PlannedAheadOfBasis {
+            planned_head_seq: CommitSeq(claimed.head_seq.0 + 1),
+            basis_head_seq: claimed.head_seq,
+        })
+    );
+    assert_eq!(
+        current_manifest_number(&built.store, &built.namespace).await,
+        claimed.manifest_no
+    );
+}
+
+/// Checks that an install whose replacement manifest a reader would refuse
+/// (here, an output that is a segment that another run lists) is refused with
+/// the reader's error, and publishes nothing.
+#[tokio::test]
+async fn an_install_whose_candidate_readers_refuse_is_refused() {
+    let built = built_bindings("refused-candidate").await;
+    let fixture = maintenance(&built.store, &built.namespace);
+    let listed = load_current_manifest_segments(&built.store, &built.namespace)
+        .await
+        .manifest()
+        .payload()
+        .runs
+        .iter()
+        .flat_map(|run| &run.segments)
+        .find(|segment| {
+            !built
+                .input
+                .segment_keys
+                .contains(&metadata_segment_object_key(segment))
+        })
+        .cloned()
+        .expect("a segment outside the unit's inputs");
+    let mut result = built.result.clone();
+    result.output_segments.push(listed);
+    fixture
+        .session()
+        .await
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    let claimed = current_manifest_number(&built.store, &built.namespace).await;
+    let outcome = finalize_streaming_compaction(&fixture, &built.spec, &built.input, &result).await;
+    assert_matches!(
+        outcome,
+        CompactionUnitOutcome::Refused(crate::InstallRefusal::InvalidCandidate { message })
+            if message.contains("duplicate metadata segment id")
+    );
+    assert_eq!(
+        current_manifest_number(&built.store, &built.namespace).await,
+        claimed
+    );
+}
+
+/// Checks that the output age is checked immediately before the put, not at
+/// the HEADs: a build whose oldest output is at the bound when the HEADs
+/// run, and one millisecond past it when the turn publishes, is refused as
+/// too old and puts nothing.
+#[tokio::test]
+async fn an_output_that_ages_past_the_bound_after_its_heads_is_refused_at_the_put() {
+    use crate::limits::{GC_GRACE_WINDOW_MS, MAX_BUILD_OUTPUT_AGE_MS};
+    const NOW_MS: u64 = 100 * GC_GRACE_WINDOW_MS;
+
+    let built = built_bindings("aged-after-heads").await;
+    let clock = Arc::new(ManualClock::new(NOW_MS));
+    let fixture = dated_segments(
+        LocalFsStore::new(built._directory.path()).expect("store"),
+        &built.namespace,
+        &clock,
+        |mut metadata| {
+            metadata.last_modified_at_ms = Some(NOW_MS - MAX_BUILD_OUTPUT_AGE_MS);
+            metadata
+        },
+    );
+    let store = Arc::clone(&fixture.namespace().store);
+    let mut session = fixture.session().await;
+    session
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    let verified = fixture
+        .namespace()
+        .verify_compaction_outputs(build_of(&built.spec, &built.input, &built.result))
+        .await
+        .expect("head the outputs")
+        .expect("the outputs are at the bound when the HEADs run");
+    clock.advance_ms(1);
+    store.reset();
+    let lane = session.publication_lane();
+    let outcome = fixture
+        .namespace()
+        .install_compaction_in_turn(
+            lane.lock().await.acquired_turn(),
+            verified,
+            &MaintenanceCancellation::default(),
+        )
+        .await
+        .expect("install the build");
+    assert_eq!(
+        outcome,
+        CompactionUnitOutcome::Refused(crate::InstallRefusal::OutputTooOld {
+            oldest_written_at_ms: NOW_MS - MAX_BUILD_OUTPUT_AGE_MS,
+            now_ms: NOW_MS + 1,
+        })
+    );
+    assert_eq!(store.counts().puts, 0, "a refused install puts nothing");
+}
+
+/// Checks that an install refuses an output whose descriptor records
+/// another namespace as its owner, before any HEAD.
+#[tokio::test]
+async fn an_install_refuses_an_output_of_another_namespace() {
+    let built = built_bindings("foreign-output").await;
+    let mut result = built.result.clone();
+    let segment_id = result.output_segments[0].segment_id.clone();
+    result.output_segments[0].owner_namespace_id =
+        NamespaceId::parse("another-namespace").expect("namespace");
+    let store = RecordingStore::new(
+        LocalFsStore::new(built._directory.path()).expect("store"),
+        KeyPredicate::metadata_segment(),
+    );
+    let fixture = maintenance(&store, &built.namespace);
+    assert_eq!(
+        finalize_streaming_compaction(&fixture, &built.spec, &built.input, &result).await,
+        CompactionUnitOutcome::Refused(crate::InstallRefusal::OutputOfAnotherNamespace {
+            segment_id
+        })
+    );
+    assert_eq!(store.counts().heads, 0, "the install sends no HEAD");
+}
+
+/// Checks that a unit built from a session's position before a retention
+/// advance installs after the advance, keeps the advance's floor, and puts
+/// its run at a sequence no higher than the head of the manifest that it
+/// planned from (here the newest input's, which is that head).
+#[tokio::test]
+async fn a_unit_built_before_a_retention_advance_installs_after_it() {
+    let directory = tempdir().expect("tempdir");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let namespace = NamespaceId::parse("built-before-advance").expect("namespace");
+    seed_bindings_workload(&store, &namespace).await;
+    let engine = {
+        let fixture = maintenance(&store, &namespace);
+        crate::test_support::NamespaceFixture::writer(
+            crate::NamespaceStore {
+                run_policy: compact_everything_policy(),
+                ..fixture.namespace().clone()
+            },
+            fixture.writer_id().clone(),
+        )
+    }
+    .engine();
+    let position = engine
+        .commit_engine()
+        .load_position_alone()
+        .await
+        .expect("the session's position");
+    let planned_head_seq = position.read_basis().basis.manifest().head_seq;
+    let crate::CompactionBuildOutcome::Built(build) = engine
+        .build_compaction_from(&position)
+        .await
+        .expect("build a compaction unit")
+    else {
+        panic!("a compaction unit is due");
+    };
+    let planned_floor = read_floor_seq(&store, &namespace).await;
+    crate::test_support::NamespaceFixture::new(
+        &store,
+        &namespace,
+        &crate::test_support::writer_at(
+            "test-writer",
+            crate::test_support::grace_elapsed_after(test_context().now_ms),
+        ),
+    )
+    .advance_retention_floor(RetentionTarget::Head)
+    .await
+    .expect("advance the floor");
+    let raised_floor = read_floor_seq(&store, &namespace).await;
+    assert!(raised_floor > planned_floor, "the advance raises the floor");
+    let outcome = publish_compaction_over_current(
+        &maintenance(&store, &namespace),
+        build,
+        &MaintenanceCancellation::default(),
+    )
+    .await
+    .expect("install the build");
+    let CompactionUnitOutcome::Published { manifest, .. } = outcome else {
+        panic!("the build's inputs are still listed: {outcome:?}");
+    };
+    let installed = manifest.manifest().payload();
+    assert_eq!(installed.retention_floor_seq, raised_floor);
+    let unit = installed
+        .runs
+        .iter()
+        .max_by_key(|run| run.run_no)
+        .expect("the unit's run");
+    assert_eq!(unit.run_seq, planned_head_seq);
+}
+
+/// Checks that a unit built as a delta, whose group's older runs a rival
+/// install replaced before it (here with an empty output), installs as the
+/// group's base, and that readers see the same rows as when the delta
+/// installs first and the rival after it.
+#[tokio::test]
+async fn a_delta_whose_older_runs_were_replaced_installs_as_the_base_with_the_same_rows() {
+    let built = built_bindings("delta-becomes-base").await;
+    let group = MetadataFamilyGroup::Bindings;
+    let current = load_current_manifest_segments(&built.store, &built.namespace)
+        .await
+        .loaded_manifest();
+    let mut runs = input_runs_for_group(&current.envelope, group);
+    runs.reverse();
+    assert!(runs.len() >= 3, "a base and at least two delta runs");
+    let spec = |window: &[MetadataRunManifest], placement| {
+        MetadataCompactionSpec::new(
+            group,
+            window.iter().map(|run| run.run_no).collect(),
+            window
+                .iter()
+                .flat_map(|run| group_run_descriptors(run, group))
+                .map(|descriptor| descriptor.row_count)
+                .sum(),
+            placement,
+            current.payload().retention_floor_seq,
+        )
+    };
+    let rival = spec(
+        &runs[..1],
+        plan::CompactionPlacement::Base {
+            output_seq: current.payload().head_seq,
+        },
+    );
+    let delta = spec(
+        &runs[1..],
+        plan::CompactionPlacement::Delta {
+            output_seq: runs.iter().map(|run| run.run_seq).max().expect("runs"),
+        },
+    );
+    let rival_input = input_keys_now(&built.store, &built.namespace, &rival).await;
+    let delta_input = input_keys_now(&built.store, &built.namespace, &delta).await;
+    let delta_result = run_compaction(
+        &built.store,
+        &built.namespace,
+        &delta,
+        small_segment_policy(),
+        &MaintenanceCancellation::default(),
+    )
+    .await
+    .expect("compact the delta window");
+    let other_directory = tempdir().expect("tempdir");
+    copy_store_tree(built._directory.path(), other_directory.path());
+    let other = LocalFsStore::new(other_directory.path()).expect("store");
+    let empty = GroupCompactionReport::default();
+
+    let rival_first = maintenance(&built.store, &built.namespace);
+    publish_streaming_compaction(&rival_first, &rival, &rival_input, &empty).await;
+    let CompactionUnitOutcome::Published { manifest, .. } =
+        finalize_streaming_compaction(&rival_first, &delta, &delta_input, &delta_result).await
+    else {
+        panic!("the delta's inputs are still listed");
+    };
+    let installed = manifest.manifest().payload();
+    let unit = installed
+        .runs
+        .iter()
+        .max_by_key(|run| run.run_no)
+        .expect("the unit's run");
+    assert_eq!(
+        (unit.tier, unit.run_seq),
+        (RunTier::Base, current.payload().head_seq),
+        "the delta installs as the base at the head it planned from"
+    );
+
+    let delta_first = maintenance(&other, &built.namespace);
+    publish_streaming_compaction(&delta_first, &delta, &delta_input, &delta_result).await;
+    publish_streaming_compaction(&delta_first, &rival, &rival_input, &empty).await;
+    assert_eq!(
+        group_rows_of_current_manifest(&built.store, &built.namespace, group).await,
+        group_rows_of_current_manifest(&other, &built.namespace, group).await,
+    );
+    assert!(metadata_states_equivalent(
+        &current_metadata_state(&built.store, &built.namespace).await,
+        &current_metadata_state(&other, &built.namespace).await,
+    ));
 }
 
 /// Checks that a session's claim discovers the current manifest once, and
-/// that the finalization that follows in the session's lane reads nothing
+/// that the install that follows in the session's lane reads no manifest
 /// before its put, because the session keeps its newest published manifest,
-/// and reads the boundary once after the put, and nothing more.
+/// sends one HEAD for each output before its turn, and reads the boundary
+/// once after the put, and nothing more.
 #[tokio::test]
 async fn a_finalization_in_the_sessions_lane_sends_its_put_and_one_boundary_read() {
     use loonfs_test_support::stores::RecordingStore;
@@ -2296,8 +2809,18 @@ async fn a_finalization_in_the_sessions_lane_sends_its_put_and_one_boundary_read
     let mut expected = claim_requests(&namespace, current, claim);
     expected.extend(publication_requests(&namespace, next));
     assert_eq!(control_requests(&namespace, &operations), expected);
+    let heads = operations
+        .iter()
+        .filter(|operation| matches!(operation, RecordedOperation::Head { .. }))
+        .filter(|operation| {
+            operation
+                .key()
+                .starts_with(&metadata_segment_prefix(&namespace))
+        })
+        .count();
+    assert_eq!(heads, result.output_segments.len(), "{operations:?}");
     // The claim's read of the WAL number after the tail and its fence put
-    // there are the only other requests.
+    // there, and the HEADs of the outputs, are the only other requests.
     let wal_requests: Vec<_> = operations
         .iter()
         .filter(|operation| {
@@ -2314,7 +2837,11 @@ async fn a_finalization_in_the_sessions_lane_sends_its_put_and_one_boundary_read
         ] if read == fence,
         "{operations:?}"
     );
-    assert_eq!(operations.len(), expected.len() + 2, "{operations:?}");
+    assert_eq!(
+        operations.len(),
+        expected.len() + 2 + result.output_segments.len(),
+        "{operations:?}"
+    );
 }
 
 /// Returns the control requests of a claim over the newest manifest,
@@ -2353,16 +2880,17 @@ fn publication_requests(namespace: &NamespaceId, next: ManifestNo) -> Vec<(&'sta
     ]
 }
 
-/// Checks that a compaction unit loads nothing to plan, publishes on its
-/// session's newest published manifest in its turn with its put and no
-/// request before it, and reads the manifest boundary after the put.
+/// Checks that a compaction unit loads nothing to plan, that its install
+/// sends exactly one HEAD for each output and no other request before its
+/// put, publishes on its session's newest published manifest in its turn,
+/// and reads the manifest boundary after the put.
 ///
 /// The test installs a segment cache in the fixture's namespace, as a
 /// runtime has one, so the unit takes its position's manifest from the cache
 /// that the session's load filled. (A fixture's namespace has no segment
 /// cache by default.)
 #[tokio::test]
-async fn a_unit_loads_no_manifest_to_plan() {
+async fn a_unit_loads_no_manifest_to_plan_and_heads_each_output_once() {
     use loonfs_test_support::stores::RecordingStore;
 
     let directory = tempdir().expect("tempdir");
@@ -2403,27 +2931,61 @@ async fn a_unit_loads_no_manifest_to_plan() {
         .successor()
         .expect("next manifest number");
     store.reset();
-    let cancellation = MaintenanceCancellation::default();
-    let crate::CompactionWriteOutcome::Written(writes) = engine
-        .write_metadata_compaction_unit(&position, &cancellation)
+    let crate::CompactionBuildOutcome::Built(build) = engine
+        .build_compaction_from(&position)
         .await
-        .expect("write a compaction unit")
+        .expect("build a compaction unit")
     else {
         panic!("a compaction unit is due");
     };
-    let lane = session.publication_lane();
+    let built = store.take();
+    let mut heads = build
+        .report
+        .output_segments
+        .iter()
+        .map(|output| format!("head {}", metadata_segment_object_key(output)))
+        .collect::<Vec<_>>();
+    heads.sort();
+    assert!(!heads.is_empty(), "the unit writes output segments");
     let outcome = engine
         .namespace
-        .publish_compaction_in_turn(lane.lock().await.acquired_turn(), writes, &cancellation)
+        .install_compaction_in_lane(build, &session.publication_lane())
         .await
-        .expect("publish a compaction unit");
+        .expect("install a compaction unit");
     assert_matches!(
         outcome,
         CompactionUnitOutcome::Published { manifest, .. } if manifest.manifest().manifest().manifest_no == next
     );
+    let installed = store.take();
+    let (head_requests, after_heads) = installed.split_at(heads.len());
+    let mut head_lines = head_requests
+        .iter()
+        .map(|operation| format!("head {}", operation.key()))
+        .collect::<Vec<_>>();
+    head_lines.sort();
+    assert!(
+        head_requests
+            .iter()
+            .all(|operation| matches!(operation, RecordedOperation::Head { .. })),
+        "{installed:?}"
+    );
     assert_eq!(
-        control_requests(&namespace, &store.take()),
+        head_lines, heads,
+        "one HEAD for each output, before the put"
+    );
+    assert_eq!(
+        control_requests(&namespace, after_heads),
         publication_requests(&namespace, next)
+    );
+    assert_eq!(
+        after_heads.len(),
+        publication_requests(&namespace, next).len(),
+        "the install sends nothing but its HEADs, its put and its boundary read: {installed:?}"
+    );
+    assert_eq!(
+        control_requests(&namespace, &built),
+        Vec::new(),
+        "the build loads no manifest"
     );
 }
 
@@ -2701,9 +3263,10 @@ async fn layout_compactions_prune_absent_chains_only_at_the_base_even_past_the_f
 }
 
 /// Checks that a unit whose output has no segments, and whose manifest put
-/// is written but loses its acknowledgment, reports `Published`. The output
-/// adds no segment to the manifest, so the unit can recognize the manifest
-/// it reads back as its own only by the publication ID.
+/// is written but loses its acknowledgment, reports `Published`, and that
+/// its manifest drops the inputs and adds no run. The output adds no segment
+/// to the manifest, so the unit can recognize the manifest it reads back as
+/// its own only by the publication ID.
 #[tokio::test]
 async fn an_empty_output_whose_put_loses_its_acknowledgment_is_published() {
     use loonfs_test_support::stores::{FailStore, InjectedError};
@@ -2745,12 +3308,30 @@ async fn an_empty_output_whose_put_loses_its_acknowledgment_is_published() {
         .await
         .successor()
         .expect("next number");
+    let before_next_run_no = load_current_manifest_segments(&store, &namespace)
+        .await
+        .manifest()
+        .payload()
+        .next_run_no;
     store.fail_next(1);
     let outcome = finalize_streaming_compaction(&fixture, &spec, &input, &result).await;
-    assert_matches!(
-        outcome,
-        CompactionUnitOutcome::Published { manifest, output_segments: 0, .. }
-            if manifest.manifest().manifest().manifest_no == next
-    );
+    let CompactionUnitOutcome::Published {
+        manifest,
+        output_segments: 0,
+        ..
+    } = outcome
+    else {
+        panic!("an empty output installs: {outcome:?}");
+    };
+    assert_eq!(manifest.manifest().manifest().manifest_no, next);
     assert_eq!(current_manifest_number(&store, &namespace).await, next);
+    let published = manifest.manifest().payload();
+    assert_eq!(published.next_run_no, before_next_run_no, "no run is added");
+    assert!(published
+        .runs
+        .iter()
+        .flat_map(|run| &run.segments)
+        .all(|segment| !input
+            .segment_keys
+            .contains(&metadata_segment_object_key(segment))));
 }

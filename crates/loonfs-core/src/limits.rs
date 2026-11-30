@@ -298,20 +298,36 @@ const _: () = assert!(
      last caller byte must complete before an aborted upload's record can be removed"
 );
 
-/// Elapsed monotonic time after which a compaction unit abandons instead of
-/// publishing.
+/// Longest time, with the clock allowance, from the write of a compaction
+/// unit's first output segment to the start of the put of the manifest that
+/// lists the output.
 ///
-/// A compaction unit writes its output under `segments/` as it goes and
-/// publishes at the end, so its earliest segment is unreferenced for the whole
-/// run, and a collection deletes an unreferenced segment once it is older than
-/// the grace window. The assertion below keeps the budget plus the
-/// publication completion bound shorter than the grace window, so a unit
-/// that starts its publication at this budget finishes before
-/// its earliest unreferenced segment is old enough to delete.
+/// A build writes its output under `segments/` as it goes, and an install
+/// publishes the output at the end, so the earliest output segment is
+/// unreferenced for the whole build, and a collection deletes an
+/// unreferenced segment once it is older than the grace window. An install
+/// enforces this budget with the provider timestamps of its outputs (see
+/// [`MAX_BUILD_OUTPUT_AGE_MS`]).
 pub const METADATA_COMPACTION_BUDGET_MS: u64 = 12 * 60 * 60 * 1000;
 
-const _: () =
-    assert!(METADATA_COMPACTION_BUDGET_MS + PUBLICATION_COMPLETION_BOUND_MS < GC_GRACE_WINDOW_MS);
+/// Greatest age of a compaction unit's oldest output segment, from its
+/// provider timestamp to the writer's clock, at which the manifest
+/// publication that lists the output still puts.
+///
+/// The publication checks this age immediately before its put. When the
+/// provider applies the put, within `PROVIDER_PUBLICATION_REQUEST_BOUND_MS`,
+/// a collector whose clock differs from the writer's by at most
+/// `GC_SAFETY_MARGIN_MS` finds the output at most 12 hours and 5 minutes old,
+/// below the grace window, so no collection deletes an output that a
+/// manifest lists. With the current values the age is 11 hours and 55
+/// minutes.
+pub const MAX_BUILD_OUTPUT_AGE_MS: u64 = METADATA_COMPACTION_BUDGET_MS - GC_SAFETY_MARGIN_MS;
+
+const _: () = assert!(MAX_BUILD_OUTPUT_AGE_MS == 42_900_000);
+const _: () = assert!(
+    MAX_BUILD_OUTPUT_AGE_MS + PROVIDER_PUBLICATION_REQUEST_BOUND_MS + GC_SAFETY_MARGIN_MS
+        < GC_GRACE_WINDOW_MS
+);
 
 /// Lifetime of a direct download or direct put presigned URL.
 ///

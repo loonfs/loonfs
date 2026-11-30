@@ -824,8 +824,8 @@ Pools use a separate route, `POST /v0/maintenance/pools/{pool_id}/jobs`, which s
 A `metadata` job [folds](glossary.md#fold) the WAL tail when due and then [compacts](glossary.md#compaction) metadata in units:
 
 - Each unit compacts a window of up to 8 runs in one [family group](glossary.md#family-group) selected by size tier ([Compaction windows](format.md#102-compaction-windows)) and publishes the next manifest with one put, over the writer session's newest published manifest.
-- A unit is abandoned if an input run changed or its elapsed-time bound expired (leaving any newly written segments unreferenced for later GC). A unit whose put loses to another writer's claim returns `writer_fenced`.
-- The job stops early after publishing 16 units, or after 3 consecutive abandoned units.
+- A unit's install is refused if an input run changed, if an output segment is missing, has another stored checksum than its descriptor records or has no modification time, or if the oldest output is older than 11 hours and 55 minutes by the writer's clock (see [Streaming compaction](format.md#104-streaming-compaction)), which leaves the newly written segments unreferenced for later GC. A unit whose put loses to another writer's claim returns `writer_fenced`.
+- The job stops early after publishing 16 units, or after 3 consecutive refused units.
 - The server runs at most one fold and at most one compaction unit per namespace at a time. If one is already running (for example, started by the writer session), the job waits for it instead of duplicating work.
 
 The `metadata` response reports `compaction_units` (units published by this call) and `outcome`:

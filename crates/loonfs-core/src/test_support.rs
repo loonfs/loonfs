@@ -566,7 +566,12 @@ pub(crate) async fn plant_a_fold_of_the_newest_epoch<S: ObjectStore>(
         ..newest.manifest().payload().clone()
     };
     match namespace
-        .publish_manifest_from(payload, &namespace.start_clock(), Some(&newest))
+        .publish_manifest_from(
+            payload,
+            crate::manifest::publish::AddedSegments::WrittenUnderClock,
+            &namespace.start_clock(),
+            Some(&newest),
+        )
         .await
         .expect("plant the fold's manifest")
     {
@@ -1103,7 +1108,7 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
                 .expect("compaction step");
             match outcome {
                 crate::CompactionUnitOutcome::Published { .. } => published += 1,
-                crate::CompactionUnitOutcome::Abandoned => continue,
+                crate::CompactionUnitOutcome::Refused(_) => continue,
                 other => {
                     std::assert_matches!(
                         other,
@@ -1183,21 +1188,35 @@ impl<S: ObjectStore + Clone> NamespaceStore<S> {
 }
 
 impl<S: ObjectStore> NamespaceWriterEngine<S> {
+    /// Builds one metadata compaction unit planned from the manifest of
+    /// `position`, without a cancellation.
+    pub async fn build_compaction_from(
+        &self,
+        position: &crate::commit::publish_view::WriterPosition,
+    ) -> crate::error::Result<crate::CompactionBuildOutcome> {
+        let basis = self.namespace.load_publication_basis(position).await?;
+        self.build_metadata_compaction_unit(
+            basis.manifest(),
+            &crate::compaction::MaintenanceCancellation::default(),
+        )
+        .await
+    }
+
     /// Runs one metadata compaction unit planned from `position`, and
-    /// publishes it as one publication of `lane`, the lane of the writer
+    /// installs it as one publication of `lane`, the lane of the writer
     /// session that `position` belongs to, without a cancellation.
     pub async fn compact_in_lane(
         &self,
         position: &crate::commit::publish_view::WriterPosition,
         lane: &crate::publish::PublicationLane,
     ) -> crate::error::Result<crate::CompactionUnitOutcome> {
-        let cancellation = crate::compaction::MaintenanceCancellation::default();
-        let writes = match self
-            .write_metadata_compaction_unit(position, &cancellation)
-            .await?
-        {
-            crate::CompactionWriteOutcome::Ended(outcome) => return Ok(outcome),
-            crate::CompactionWriteOutcome::Written(writes) => writes,
+        let build = match self.build_compaction_from(position).await? {
+            crate::CompactionBuildOutcome::Ended(outcome) => return Ok(outcome),
+            crate::CompactionBuildOutcome::Built(build) => build,
+        };
+        let verified = match self.namespace.verify_compaction_outputs(build).await? {
+            Ok(verified) => verified,
+            Err(refused) => return Ok(refused),
         };
         let mut guard = lane.lock().await;
         let turn = guard
@@ -1209,31 +1228,53 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
             "a compaction unit publishes in the lane of the session that its position belongs to"
         );
         self.namespace
-            .publish_compaction_in_turn(turn, writes, &cancellation)
+            .install_compaction_in_turn(
+                turn,
+                verified,
+                &crate::compaction::MaintenanceCancellation::default(),
+            )
             .await
     }
 
     /// Runs one metadata compaction unit planned from the position of
-    /// `session`, a writer session of this namespace, and publishes it in the
+    /// `session`, a writer session of this namespace, and installs it in the
     /// session's publication lane, without a cancellation.
     pub async fn compact_in_session<T: ObjectStore>(
         &self,
         session: &mut crate::publish::NamespaceCommitEngine<T>,
     ) -> crate::error::Result<crate::CompactionUnitOutcome> {
         let position = session.load_position_alone().await?;
-        let cancellation = crate::compaction::MaintenanceCancellation::default();
-        let writes = match self
-            .write_metadata_compaction_unit(&position, &cancellation)
-            .await?
-        {
-            crate::CompactionWriteOutcome::Ended(outcome) => return Ok(outcome),
-            crate::CompactionWriteOutcome::Written(writes) => writes,
+        let build = match self.build_compaction_from(&position).await? {
+            crate::CompactionBuildOutcome::Ended(outcome) => return Ok(outcome),
+            crate::CompactionBuildOutcome::Built(build) => build,
         };
-        let lane = session.publication_lane();
-        let mut guard = lane.lock().await;
         self.namespace
-            .publish_compaction_in_turn(guard.acquired_turn(), writes, &cancellation)
+            .install_compaction_in_lane(build, &session.publication_lane())
             .await
+    }
+}
+
+impl<S: ObjectStore> NamespaceStore<S> {
+    /// Installs `build` as one publication of `lane`, the lane of a writer
+    /// session of this namespace that keeps its writer epoch, by checking
+    /// the build's outputs with their HEADs and publishing in a turn of the
+    /// lane, without a cancellation.
+    pub async fn install_compaction_in_lane(
+        &self,
+        build: crate::CompactionBuild,
+        lane: &crate::publish::PublicationLane,
+    ) -> crate::error::Result<crate::CompactionUnitOutcome> {
+        let verified = match self.verify_compaction_outputs(build).await? {
+            Ok(verified) => verified,
+            Err(refused) => return Ok(refused),
+        };
+        let mut guard = lane.lock().await;
+        self.install_compaction_in_turn(
+            guard.acquired_turn(),
+            verified,
+            &crate::compaction::MaintenanceCancellation::default(),
+        )
+        .await
     }
 }
 

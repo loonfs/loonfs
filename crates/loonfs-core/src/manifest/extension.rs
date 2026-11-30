@@ -143,7 +143,12 @@ impl<S: ObjectStore> NamespaceStore<S> {
         }
         payload.extensions.insert(name.clone(), entry);
         let published = self
-            .publish_manifest_in_turn(turn, payload, &basis.clock)
+            .publish_manifest_in_turn(
+                turn,
+                payload,
+                crate::manifest::publish::AddedSegments::WrittenUnderClock,
+                &basis.clock,
+            )
             .await?;
         Ok(UnitReport::from_store(ExtensionPublication::Published {
             basis: ExtensionBasis {

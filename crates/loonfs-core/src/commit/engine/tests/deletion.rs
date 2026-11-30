@@ -603,13 +603,10 @@ async fn work_started_before_the_sessions_own_deletion_gets_no_turn_on_the_tombs
         .expect("extension basis");
     let compaction = fixture
         .engine()
-        .write_metadata_compaction_unit(
-            &position,
-            &crate::compaction::MaintenanceCancellation::default(),
-        )
+        .build_compaction_from(&position)
         .await
         .expect("compaction unit");
-    assert_matches!(compaction, crate::CompactionWriteOutcome::Written(_));
+    assert_matches!(compaction, crate::CompactionBuildOutcome::Built(_));
 
     engine
         .delete_namespace_alone(

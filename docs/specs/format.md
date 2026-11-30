@@ -350,6 +350,7 @@ An object store MUST provide (within its configured storage scope):
 - Full and ranged reads, with mutable-object reads returning bytes and opaque compare token together atomically.
 - Version-conditional reads returning no body when unchanged (or full GET with local comparison where the provider lacks conditional reads, see [Provider matrix](object-storage-providers.md#2-provider-matrix)).
 - Deletion.
+- A HEAD of an object that returns its size, its stored checksum, and its modification time (an install of a compaction unit dates its outputs by their HEADs, see [Streaming compaction](#104-streaming-compaction)).
 - Strongly consistent prefix listings (from start or after a key) in ascending lexicographic order returning key, size, and modification time (GC identifies fences by listed size alone, [Candidate and age rules](#113-candidate-and-age-rules)), plus paginated child-prefix listings (one page per request) for discovering namespaces without listing their contents.
 
 Successful writes and deletes MUST be strongly consistent. Providers MUST also apply any request that takes effect within `PROVIDER_PUBLICATION_REQUEST_BOUND_MS` of operation start ([Clock and operation assumptions](#114-clock-and-operation-assumptions), [Publication and collection timing](#c1-publication-and-collection-timing)). The format assumes no multi-object transactions or atomic reads across control objects.
@@ -832,7 +833,7 @@ A publisher MUST publish only a manifest that keeps these rules against its basi
 - If the basis isn't `initializing`, the manifest isn't `initializing` either.
 - If the basis is `initializing`, the manifest is one of three: a fork's initializing manifest 2 that folds the source's WAL tail ([Forking a namespace](#92-forking-a-namespace), step 4), the basis's activation, or the basis's namespace tombstone. The activation is the basis with the status set to `active`, and for a fork, with the retention floor raised to the fork point ([Forking a namespace](#92-forking-a-namespace), step 7). The tombstone is the basis with the status set to `deleted` with its `deleted_at_ms`, and with the runs of each extension entry emptied ([Extensions](#124-extensions)). Neither changes any other field except the manifest number and `publication_id`.
 
-Before the put, a publisher MUST check the manifest against every rule that a reader checks when it decodes a manifest, except the rules that need the segments' bytes, so that no publication puts a manifest that readers refuse (for example, one that lists a segment in two runs).
+Before the put, a publisher MUST check the manifest against every rule that a reader checks when it decodes a manifest, except the rules that need the segments' bytes, so that no publication puts a manifest that readers refuse (for example, one that lists a segment in two runs). A publication whose manifest fails the check puts nothing and returns an error, and an install reports it as a refusal (see [Streaming compaction](#104-streaming-compaction)).
 
 #### Extent assembly and the doubling rule
 
@@ -1210,22 +1211,29 @@ Compaction MUST preserve visible metadata at every retained sequence. It publish
 
 The namespace's writer runs every compaction: a compaction unit plans from the writer session's position, so a process that isn't the writer claims the namespace before its first unit (see [Writer ownership](#61-writer-ownership)). Compaction rewrites its selected runs as a stream without keeping all rows in memory. It writes new segments with fresh IDs under `segments/`, then publishes them in the next manifest. Readers keep using the previous manifest until that publication succeeds.
 
-A compaction plans from the writer session's position and writes its output before it takes its turn in the session's [publication lane](glossary.md#publication-lane). In its turn, it checks its elapsed monotonic time, and its selected input segments MUST still be present and unchanged in the session's newest published manifest, which it builds on (see [Publishing a manifest](#72-publishing-a-manifest)). Changed inputs return `abandoned` without a put, and otherwise the compaction puts once. For example, if another compaction already published a manifest that replaces those runs, the compaction finds its inputs gone and returns `abandoned`. A lost put returns `writer_fenced`, like every publication of the lane.
+A compaction unit has two steps. Its "build" plans the unit from a manifest, writes the output segments, and publishes nothing. The build's result records the [manifest reference](#25-manifest-references) of the manifest that it planned from, the family group, the input runs with the segments that the build read from them, and the descriptors of the output segments, and no clock, retention floor, placement or run number. Its "install" publishes the result, and the writer session's own units go through the same install. To install a result, the writer:
 
-Compaction enforces two deadlines:
+1. Sends one HEAD for each output segment, before the install takes its turn in the session's [publication lane](glossary.md#publication-lane). Each output's descriptor MUST record the namespace as the segment's owner, and the HEAD MUST find the segment with the stored checksum that the descriptor records and with a modification time.
+2. In its turn, checks the session's newest published manifest, which the install builds on (see [Publishing a manifest](#72-publishing-a-manifest)). That manifest MUST still list the input runs with the same segments, and its `head_seq` MUST NOT be below the `head_seq` of the manifest that the build planned from.
+3. Places the output as a base run at the planned manifest's `head_seq` when the window includes the group's oldest run in the manifest that the install builds on, and otherwise a delta run at its newest input's `run_seq`, with that manifest's `next_run_no` as its `run_no`. An empty output drops the inputs and adds no run.
+4. Immediately before the put, MUST NOT put when the oldest provider timestamp among the outputs is more than `MAX_BUILD_OUTPUT_AGE_MS` (11 hours and 55 minutes) before the writer's clock, or when readers would refuse the manifest (see [Basis, collision, and boundary checks for every manifest publication](#basis-collision-and-boundary-checks-for-every-manifest-publication)), and otherwise puts once.
 
-| Deadline | Starts | Limit | Past the limit |
+An install that fails a check is refused without a put. For example, if another compaction already published a manifest that replaces the result's input runs, the install finds its inputs gone and is refused, and so is a second install of the same result. A lost put returns `writer_fenced`, like every publication of the lane.
+
+Two bounds limit the publication:
+
+| Bound | Starts | Limit | Past the limit |
 | --- | --- | --- | --- |
-| Compaction deadline | Before reading input | The publication starts within `METADATA_COMPACTION_BUDGET_MS`. | Returns `abandoned`. |
+| Output age | At the oldest output's provider timestamp | The put starts within `MAX_BUILD_OUTPUT_AGE_MS` by the writer's clock. | The install is refused. |
 | Publication deadline | When the publication starts | The publication runs within `METADATA_PUBLICATION_BUDGET_MS`. | Fails with the metadata publication budget error. |
 
-Unreferenced segments are protected until their provider age reaches the grace window (24 hours). The compaction deadline plus the publication completion bound (see [Clock and operation assumptions](#114-clock-and-operation-assumptions)) is strictly shorter than that window:
+Unreferenced segments are protected until their provider age reaches the grace window (24 hours). When the provider applies the put, within `PROVIDER_PUBLICATION_REQUEST_BOUND_MS`, a collector whose clock differs from the writer's by at most `GC_SAFETY_MARGIN_MS` (see [Clock and operation assumptions](#114-clock-and-operation-assumptions)) finds the oldest output at most this old, which is strictly shorter than that window:
 
 ```text
-compaction deadline + publication completion bound < grace window
+MAX_BUILD_OUTPUT_AGE_MS + PROVIDER_PUBLICATION_REQUEST_BOUND_MS + GC_SAFETY_MARGIN_MS < grace window
 ```
 
-With the current constants, the publication starts within 12 hours and finishes within 12 hours and 25 minutes, well before any unreferenced output becomes eligible for deletion. Cancelled or crashed compactions leave orphaned outputs for garbage collection to remove after the grace window. A restart simply plans fresh from the current manifest with no durable compaction cursor or protection record.
+With the current constants, a collector finds an installed output at most 12 hours and 5 minutes old, well before any unreferenced output becomes eligible for deletion. So a collection that runs between the install's HEADs and its put can't have deleted an output that the put lists. Cancelled or crashed compactions and refused installs leave orphaned outputs for garbage collection to remove after the grace window. A restart simply plans fresh from the current manifest with no durable compaction cursor or protection record.
 
 ## 11. Garbage collection
 
@@ -1272,7 +1280,7 @@ The segments a manifest lists include both its metadata run segments and the ext
 
 Because the manifest number is embedded in the snapshot key, root gathering doesn't need snapshot bodies (bodies are read later for owner and expiry checks). If a snapshot's manifest is missing, the collector reads the snapshot body. The snapshot doesn't require the missing manifest if the body is gone (for example, another collection deleted the snapshot), if the snapshot is a user snapshot, or if the namespace is deleted and the snapshot is the namespace's own fork point snapshot. A user snapshot whose manifest is missing is a candidate that was never verified (a verified snapshot protects its manifest from the moment it's acknowledged), and garbage collection deletes it under the snapshot cleanup rules, or once the record's provider age is at least `T` (see [Snapshot cleanup](#117-snapshot-cleanup)). Any other snapshot pointing to a missing manifest is corruption. Invalid or unreadable manifests always fail the collection. Any listed snapshot whose manifest exists protects its segments for the entire collection, even if that collection later deletes the snapshot.
 
-A manifest below the newest manifest isn't a root unless a snapshot keeps it, no matter how recently it was replaced. Protecting recently replaced manifests would force every collection to list and load them. Instead, reads, writes, and maintenance operations that hit a missing segment on a replaced manifest run again on the current manifest, and a compaction unit is abandoned (see [Replaying the visible WAL](#42-replaying-the-visible-wal)), and operations that need a stable older manifest take a snapshot (see [Snapshots](#8-snapshots)).
+A manifest below the newest manifest isn't a root unless a snapshot keeps it, no matter how recently it was replaced. Protecting recently replaced manifests would force every collection to list and load them. Instead, reads, writes, and maintenance operations that hit a missing segment on a replaced manifest run again on the current manifest, and a compaction unit's build fails and plans again (see [Replaying the visible WAL](#42-replaying-the-visible-wal)), and operations that need a stable older manifest take a snapshot (see [Snapshots](#8-snapshots)).
 
 Advancing the retention floor past a snapshot's folded head doesn't remove the snapshot's protection, and reads through the snapshot read that manifest's runs directly (see [Creating and verifying a snapshot](#82-creating-and-verifying-a-snapshot) and [Reads, deletion, and expiry](#83-reads-deletion-and-expiry)).
 
@@ -1308,13 +1316,13 @@ Because garbage collection measures age as `now_ms.saturating_sub(last_modified_
 
 `GC_SAFETY_MARGIN_MS` (300,000 ms, or 5 minutes) is one combined allowance covering relative clock skew, timestamp precision, and scheduling delays together, not 5 minutes per participant. A provider clock ahead of the collector merely delays cleanup rather than risking premature deletion. The same allowance bounds the difference between the clocks of any two hosts, because LoonFS compares one host's clock with a time that another host recorded (a creation, expiry, completion, deletion, or commit time). For example, once the collector's clock passes a user snapshot's expiry plus `T`, every host finds the snapshot expired, and a retention advance compares the advancing host's clock with the `committed_at_ms` that a writer recorded.
 
-Publication budgets track monotonic elapsed time on a clock that advances while the host sleeps. A forward wall-clock jump of 1 second or more also counts as elapsed time, so a frozen process (such as a restored VM snapshot) detects an expired budget once its clock syncs. The **publication completion bound** (`PUBLICATION_COMPLETION_BOUND_MS`) is the metadata publication budget plus the provider publication request bound plus the safety margin, and the grace window `T` is at least that long. Compaction reserves this bound inside `T` (see [Publication and collection timing](#c1-publication-and-collection-timing)).
+Publication budgets track monotonic elapsed time on a clock that advances while the host sleeps. A forward wall-clock jump of 1 second or more also counts as elapsed time, so a frozen process (such as a restored VM snapshot) detects an expired budget once its clock syncs. The **publication completion bound** (`PUBLICATION_COMPLETION_BOUND_MS`) is the metadata publication budget plus the provider publication request bound plus the safety margin, and the grace window `T` is at least that long. An install keeps a compaction unit's outputs inside `T` with its own bound, the output age plus the provider publication request bound plus the safety margin (see [Publication and collection timing](#c1-publication-and-collection-timing)).
 
 A client timeout never proves a remote write failed (see [Timing assumptions](#33-timing-assumptions)). A WAL put with an unknown outcome returns `outcome_unknown`, and the caller reloads and replans from the current state.
 
 Neither WAL puts nor manifest puts depend on how late the provider applies them for ordering safety: fences are never deleted, after a fence put succeeds, the writer checks that no manifest is newer than its claim manifest (see [A summary of the log protocol](#26-a-summary-of-the-log-protocol), [Publication and group commit](#63-publication-and-group-commit), and [Writer ownership](#61-writer-ownership)), a writer session claims a new epoch and writes a fence after any of its puts whose outcome it doesn't know, and a manifest publisher checks the [manifest boundary](glossary.md#manifest-boundary) after its put so any write into a recycled number counts as lost (see [Publishing a manifest](#72-publishing-a-manifest)). That fence is what keeps this true for a writer session's own put. A put whose outcome is unknown may be written long after the session moved on, even at a number that GC emptied, but only at or below the fence's number. So it either collides or is written where no reader replays it, and the session never acknowledged it.
 
-Manifest publications (including epoch claims) check `METADATA_PUBLICATION_BUDGET_MS` right before their put, not after. That check ensures new segments written by a fold or compaction are referenced before their age reaches `T`. Every put that creates a user snapshot, fork snapshot, or fork point snapshot record, a pool member entry, or an upload session record also checks the budget, including each retry after a put whose outcome was unknown, and so does every CAS that extends a user snapshot. So every put that makes one of those records live, or keeps a snapshot live longer, starts within the budget (see [Creating and verifying a snapshot](#82-creating-and-verifying-a-snapshot) and [Extending a snapshot](#84-extending-a-snapshot)). A put that marks a snapshot deleted doesn't check it, because a deleted record keeps no snapshot usable. Both checks rely on one operational requirement that LoonFS can't enforce itself: if a provider applies a request at all, it MUST do so within `PROVIDER_PUBLICATION_REQUEST_BOUND_MS` of when the client started that operation.
+Manifest publications (including epoch claims) check `METADATA_PUBLICATION_BUDGET_MS` right before their put, not after. That check ensures new segments written by a fold are referenced before their age reaches `T`. An install also checks, right before its put, that the oldest provider timestamp among a compaction unit's outputs is at most `MAX_BUILD_OUTPUT_AGE_MS` before its clock, which ensures the same for those outputs (see [Streaming compaction](#104-streaming-compaction)). Every put that creates a user snapshot, fork snapshot, or fork point snapshot record, a pool member entry, or an upload session record also checks the budget, including each retry after a put whose outcome was unknown, and so does every CAS that extends a user snapshot. So every put that makes one of those records live, or keeps a snapshot live longer, starts within the budget (see [Creating and verifying a snapshot](#82-creating-and-verifying-a-snapshot) and [Extending a snapshot](#84-extending-a-snapshot)). A put that marks a snapshot deleted doesn't check it, because a deleted record keeps no snapshot usable. Both checks rely on one operational requirement that LoonFS can't enforce itself: if a provider applies a request at all, it MUST do so within `PROVIDER_PUBLICATION_REQUEST_BOUND_MS` of when the client started that operation.
 
 Direct expiry checks don't add `T` to the requested lifetime. A host whose clock is `E` milliseconds ahead may reject an expired upload or user snapshot up to `E` milliseconds early, and `E` is within the clock allowance. The grace window doesn't make hosts agree on the moment of expiry. It keeps the record until every host finds it expired.
 
@@ -1324,7 +1332,7 @@ LoonFS acknowledges a new snapshot from the current head only after re-checking 
 
 After probing for a manifest's successor, a process reads the manifest boundary and discards any manifest at or below it, so a deleted successor can't masquerade as the end of the chain (see [Replaying the visible WAL](#42-replaying-the-visible-wal)). Metadata segments have no equivalent check (see [Reference roots](#112-reference-roots)).
 
-New metadata and extension segments are protected by `T` while being written and verified. Streaming compaction MUST start publication before its budget expires and verify its inputs before publishing.
+New metadata and extension segments are protected by `T` while being written and verified. Every segment that a publication adds, one that its basis doesn't list, MUST be a segment that the publication wrote under a clock that it checks before its put, or a segment whose provider timestamp it read with a HEAD and checks before its put, so that no collection deletes a segment before a manifest lists it. (The segments that the publication copies from its basis are listed already.) An install of a compaction unit MUST check its outputs' provider timestamps immediately before its put and verify its inputs before publishing (see [Streaming compaction](#104-streaming-compaction)).
 
 Any failed read of a required root aborts garbage collection, except in pool collection, where a member whose roots can't be read, or an extent filter that can't be loaded, makes the collection skip content deletion (see [Content roots](#119-content-roots)). Every cleanup step MUST keep the durable evidence it needs to retry safely after a crash.
 
@@ -2204,7 +2212,8 @@ Publication and garbage collection rely on the timing relationships below. [C.4]
 | `PUBLICATION_COMPLETION_BOUND_MS` | 1,500,000 | Publication completion bound: `METADATA_PUBLICATION_BUDGET_MS + PROVIDER_PUBLICATION_REQUEST_BOUND_MS + GC_SAFETY_MARGIN_MS`. |
 | `READ_REVALIDATION_BOUND_MS` | 1,200,000 | Max staleness a read can request, max manifest check interval an operator can configure, and max cached-view age before an `eventual` read rechecks. Doesn't bound publication bases or writer positions. |
 | `GC_GRACE_WINDOW_MS` | 86,400,000 | Shared grace window (`T`, 24 hours). Unreferenced segments MUST be at least `T` old before deletion, tombstones retire after `T`, and retention advances never pass commits younger than `T`. |
-| `METADATA_COMPACTION_BUDGET_MS` | 43,200,000 | Max time before a compaction starts its publication. |
+| `METADATA_COMPACTION_BUDGET_MS` | 43,200,000 | Max time, with the clock allowance, from a compaction unit's first output write to the start of the put that lists its output. |
+| `MAX_BUILD_OUTPUT_AGE_MS` | 42,900,000 | Max provider age of a compaction unit's oldest output, by the writer's clock, at the start of the put that lists it: `METADATA_COMPACTION_BUDGET_MS - GC_SAFETY_MARGIN_MS`. |
 | `DIRECT_TRANSFER_URL_TTL_MS` | 900,000 | Lifetime of presigned download URLs and whole-object upload URLs (multipart part URLs last 1 hour). |
 | `OPERATION_SNAPSHOT_TTL_MS` | 300,000 | Lifetime of internal operation snapshots (merge/rebase fork snapshots and temporary fork source snapshots) and their plan content proofs. |
 | `POOL_ROOTS_READ_BUDGET_MS` | 43,200,000 | Monotonic deadline for a pool collection to finish reading all members' roots before skipping the content sweep. |
@@ -2221,10 +2230,11 @@ PUBLICATION_COMPLETION_BOUND_MS
       + GC_SAFETY_MARGIN_MS
 ```
 
-Compaction safety (12 hours 25 minutes < 24 hours, see [Streaming compaction](#104-streaming-compaction)):
+Compaction safety (12 hours 5 minutes < 24 hours, see [Streaming compaction](#104-streaming-compaction)):
 
 ```text
-METADATA_COMPACTION_BUDGET_MS + PUBLICATION_COMPLETION_BOUND_MS
+MAX_BUILD_OUTPUT_AGE_MS + PROVIDER_PUBLICATION_REQUEST_BOUND_MS
+    + GC_SAFETY_MARGIN_MS
     < GC_GRACE_WINDOW_MS
 ```
 

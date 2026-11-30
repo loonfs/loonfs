@@ -927,7 +927,12 @@ async fn a_window_advance_under_a_recorded_window_shorter_than_the_grace_window_
     payload.retention_window_ms = short_ms;
     fixture
         .namespace()
-        .publish_manifest_from(payload, &fixture.namespace().start_clock(), Some(&basis))
+        .publish_manifest_from(
+            payload,
+            crate::manifest::publish::AddedSegments::WrittenUnderClock,
+            &fixture.namespace().start_clock(),
+            Some(&basis),
+        )
         .await
         .expect("record a short window");
     let advanced = fixture

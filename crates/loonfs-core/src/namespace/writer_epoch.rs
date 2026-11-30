@@ -3,7 +3,7 @@
 use crate::control_object::ControlObjectLoadError;
 use crate::error::{CoreError, Result};
 use crate::limits::MAX_CONTENTION_ATTEMPTS;
-use crate::manifest::publish::ManifestPublicationOutcome;
+use crate::manifest::publish::{AddedSegments, ManifestPublicationOutcome};
 use crate::namespace::control::{ensure_namespace_live, LoadedManifest};
 use crate::namespace::held::Checked;
 use crate::namespace::held::Held;
@@ -76,7 +76,12 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 writer_epoch: payload.writer_epoch,
             };
             let claim = match self
-                .publish_manifest_from(payload, &clock, Some(&basis))
+                .publish_manifest_from(
+                    payload,
+                    AddedSegments::WrittenUnderClock,
+                    &clock,
+                    Some(&basis),
+                )
                 .await?
             {
                 ManifestPublicationOutcome::Published(claim) => claim,

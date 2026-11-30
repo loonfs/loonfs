@@ -277,6 +277,31 @@ pub enum CoreError {
         document_bytes: usize,
         max_bytes: usize,
     },
+    /// The candidate of a manifest publication fails the validation that a
+    /// reader applies when it decodes a manifest, so the publication sent no
+    /// put. The message is the reader's error.
+    #[error(
+        "the next manifest of namespace `{namespace_id}` would fail a reader's validation: \
+         {message}"
+    )]
+    InvalidManifestCandidate {
+        namespace_id: NamespaceId,
+        message: String,
+    },
+    /// A manifest publication would list a build's output segment whose
+    /// provider timestamp is more than
+    /// [`MAX_BUILD_OUTPUT_AGE_MS`](crate::limits::MAX_BUILD_OUTPUT_AGE_MS)
+    /// before the writer's clock, so the publication sent no put.
+    #[error(
+        "the oldest output of a build for namespace `{namespace_id}` was written at \
+         {oldest_written_at_ms}, more than {max_age_ms}ms before {now_ms}"
+    )]
+    BuildOutputTooOld {
+        namespace_id: NamespaceId,
+        oldest_written_at_ms: u64,
+        now_ms: u64,
+        max_age_ms: u64,
+    },
     /// The preparation of a commit in a publish batch panicked, so the
     /// commit failed before its batch's WAL put and nothing of it was
     /// committed. The string is the panic's message, which the runtime logs
@@ -575,6 +600,16 @@ impl CoreError {
             // The namespace's segment descriptors don't fit in one manifest
             // document, and a retry doesn't change that.
             CoreError::ManifestTooLarge { .. } => ErrorCode::ServerError,
+            // A fold, an advance or a deletion builds its candidate from
+            // the manifest that its session published, so only a bug in the
+            // server makes the candidate invalid, and the same request
+            // would build the same candidate again. An install reports its
+            // invalid candidate as a refusal instead.
+            CoreError::InvalidManifestCandidate { .. } => ErrorCode::ServerError,
+            // Only an install publishes a build's outputs, and it reports an
+            // output that is too old as a refusal. A retry can't succeed,
+            // because the outputs only get older.
+            CoreError::BuildOutputTooOld { .. } => ErrorCode::ServerError,
             // A bug in the server stopped the commit, and the same request
             // would reach the same bug again.
             CoreError::CommitPreparationPanicked(_) => ErrorCode::ServerError,
@@ -782,6 +817,8 @@ impl CoreError {
             | CoreError::Forbidden { .. }
             | CoreError::LiveSetExceedsCollectionMemory { .. }
             | CoreError::ManifestTooLarge { .. }
+            | CoreError::InvalidManifestCandidate { .. }
+            | CoreError::BuildOutputTooOld { .. }
             | CoreError::CommitPreparationPanicked(_)
             | CoreError::StaleHeadPrecondition { .. }
             | CoreError::ManifestReplaced { .. } => None,

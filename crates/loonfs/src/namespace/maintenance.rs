@@ -90,7 +90,7 @@ impl Namespace<Writable> {
     /// window change, an index change or a retention advance), or its close,
     /// and the server closes an idle session after
     /// `idle_session_close_after_ms`. It is
-    /// [`MetadataMaintenanceOutcome::Due`] at a work limit, after abandoned units,
+    /// [`MetadataMaintenanceOutcome::Due`] at a work limit, after refused units,
     /// on cancellation, when a compaction unit does not finish,
     /// or while a tail waits for the fold age. When the wait for the fold
     /// age is the only work left, the response's `next_due_at_ms` is the time

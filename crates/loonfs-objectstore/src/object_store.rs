@@ -66,8 +66,11 @@ pub struct ObjectMetadata {
     pub size_bytes: u64,
     /// Provider last-modified time in unix milliseconds, when available.
     ///
-    /// Advisory: garbage collection uses it for grace/reap age checks and
-    /// treats an absent value as "young" (retain). Never a validity input.
+    /// Garbage collection uses it for its age checks and keeps an object
+    /// without one. An install of a compaction unit's build result proves
+    /// from a HEAD's value that each output is young enough to list, and
+    /// refuses an output whose HEAD returns none (format spec, "Publication
+    /// during collection").
     pub last_modified_at_ms: Option<u64>,
     /// The provider's stored full-object checksum in its declared algorithm.
     pub checksum: Option<Checksum>,

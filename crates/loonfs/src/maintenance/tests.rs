@@ -1354,7 +1354,7 @@ async fn a_read_after_a_fold_or_a_compaction_unit_sends_no_segment_get() {
         compacted.compaction_units > 0,
         "the second fold leaves runs to compact"
     );
-    assert_eq!(compactions(&recorder, "abandoned"), 0);
+    assert_eq!(compactions(&recorder, "refused"), 0);
     assert_eq!(
         compactions(&recorder, "completed"),
         compacted.compaction_units

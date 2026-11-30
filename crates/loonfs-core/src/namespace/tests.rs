@@ -1456,6 +1456,7 @@ async fn a_finisher_whose_manifest_two_put_loses_to_another_finisher_returns_suc
         namespace
             .publish_manifest_from(
                 current.manifest().payload().activated(),
+                crate::manifest::publish::AddedSegments::WrittenUnderClock,
                 &context().clock(),
                 Some(&current),
             )

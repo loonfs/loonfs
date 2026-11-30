@@ -3,6 +3,7 @@
 use super::validate::validate_namespace_manifest;
 use crate::commit::publication_lane::LaneTurn;
 use crate::error::{CoreError, Result};
+use crate::limits::MAX_BUILD_OUTPUT_AGE_MS;
 use crate::namespace::boundary::KeptBoundary;
 use crate::namespace::control::{LoadedManifest, NewestManifest};
 use crate::namespace::held::Held;
@@ -36,6 +37,46 @@ pub(crate) enum ManifestPublicationOutcome {
 enum ManifestKind {
     Installable,
     Settled(ManifestPublicationOutcome),
+}
+
+/// How a manifest publication shows that the segments it adds are young
+/// enough that no collection has deleted them (format spec, "Publication
+/// during collection").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddedSegments {
+    /// The caller states that the publication adds only segments that it
+    /// wrote after its clock started, or none. Nothing checks the statement.
+    /// It is true because each such publication builds its candidate from
+    /// its basis and the segments that it wrote itself, so the publication
+    /// budget bounds the age of what it adds.
+    WrittenUnderClock,
+    /// The publication adds a build's output segments, the oldest of which
+    /// has this provider timestamp, from the HEADs that the install sent
+    /// before its turn in the lane.
+    Built { oldest_written_at_ms: u64 },
+}
+
+impl AddedSegments {
+    /// Returns [`CoreError::BuildOutputTooOld`] when a build's oldest output
+    /// is more than [`MAX_BUILD_OUTPUT_AGE_MS`] before `now_ms`, the writer's
+    /// clock.
+    fn ensure_young_enough(self, namespace_id: &NamespaceId, now_ms: u64) -> Result<()> {
+        let Self::Built {
+            oldest_written_at_ms,
+        } = self
+        else {
+            return Ok(());
+        };
+        if now_ms.saturating_sub(oldest_written_at_ms) <= MAX_BUILD_OUTPUT_AGE_MS {
+            return Ok(());
+        }
+        Err(CoreError::BuildOutputTooOld {
+            namespace_id: namespace_id.clone(),
+            oldest_written_at_ms,
+            now_ms,
+            max_age_ms: MAX_BUILD_OUTPUT_AGE_MS,
+        })
+    }
 }
 
 pub(crate) fn encode_manifest(
@@ -85,6 +126,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         &self,
         turn: LaneTurn<'_>,
         payload: NamespaceManifestPayload,
+        added: AddedSegments,
         clock: &OperationClock,
     ) -> Result<Held<LoadedManifest>> {
         assert_eq!(
@@ -94,7 +136,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         );
         let outcome = turn
             .epoch(self)
-            .send_put(self.publish_manifest_from(payload, clock, Some(turn.basis())))
+            .send_put(self.publish_manifest_from(payload, added, clock, Some(turn.basis())))
             .await?;
         let winner = match outcome {
             ManifestPublicationOutcome::Published(published) => {
@@ -133,7 +175,12 @@ impl<S: ObjectStore> NamespaceStore<S> {
         next: impl Fn(&NamespaceManifestPayload) -> NamespaceManifestPayload,
     ) -> Result<ManifestPublicationOutcome> {
         let outcome = self
-            .publish_manifest_from(next(current.manifest().payload()), clock, Some(&current))
+            .publish_manifest_from(
+                next(current.manifest().payload()),
+                AddedSegments::WrittenUnderClock,
+                clock,
+                Some(&current),
+            )
             .await?;
         match outcome {
             ManifestPublicationOutcome::Lost(winner)
@@ -142,8 +189,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
                     NamespaceStatus::Initializing {}
                 ) =>
             {
-                self.publish_manifest_from(next(winner.manifest().payload()), clock, Some(&winner))
-                    .await
+                self.publish_manifest_from(
+                    next(winner.manifest().payload()),
+                    AddedSegments::WrittenUnderClock,
+                    clock,
+                    Some(&winner),
+                )
+                .await
             }
             settled => Ok(settled),
         }
@@ -215,7 +267,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
         payload: NamespaceManifestPayload,
         clock: &OperationClock,
     ) -> Result<Held<LoadedManifest>> {
-        match self.publish_manifest_from(payload, clock, None).await? {
+        match self
+            .publish_manifest_from(payload, AddedSegments::WrittenUnderClock, clock, None)
+            .await?
+        {
             ManifestPublicationOutcome::Published(basis) => Ok(basis),
             ManifestPublicationOutcome::Lost(current) => Err(existing_namespace(
                 self.namespace_id.clone(),
@@ -245,14 +300,19 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// that leaves the put's outcome unknown, and every other result shows
     /// the outcome.
     ///
+    /// Before any request, the call returns
+    /// [`CoreError::InvalidManifestCandidate`] when the candidate fails the
+    /// validation that a reader applies when it decodes a manifest, such as
+    /// a candidate that lists a segment in two runs or two base runs in one
+    /// family group. Immediately before the put, after the publication
+    /// budget's check, it returns [`CoreError::BuildOutputTooOld`] when
+    /// `added` dates a build's oldest output more than
+    /// [`MAX_BUILD_OUTPUT_AGE_MS`] before the clock's current wall time.
+    ///
     /// # Panics
     ///
-    /// Panics before any request if the candidate manifest fails the
-    /// validation that a reader applies when it decodes a manifest, such as
-    /// for a payload of another namespace or one that lists a segment in two
-    /// runs, or if the candidate isn't a legal successor of `current`. Every
-    /// candidate is built by this process, so either failure is a bug in the
-    /// process.
+    /// Panics before any request if the candidate isn't a legal successor
+    /// of `current`, which is a bug in the process.
     #[tracing::instrument(
         level = "debug",
         name = "loonfs.phase",
@@ -263,6 +323,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub(crate) async fn publish_manifest_from(
         &self,
         mut payload: NamespaceManifestPayload,
+        added: AddedSegments,
         clock: &OperationClock,
         current: Option<&Held<LoadedManifest>>,
     ) -> Result<ManifestPublicationOutcome> {
@@ -276,7 +337,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
         let namespace_id = &self.namespace_id;
         let object_key = metadata_manifest_object(namespace_id, &manifest_no);
         validate_namespace_manifest(namespace_id, manifest_no, &object_key, manifest.envelope())
-            .expect("a candidate manifest should pass the validation of a reader's decoding");
+            .map_err(|error| CoreError::InvalidManifestCandidate {
+                namespace_id: namespace_id.clone(),
+                message: error.to_string(),
+            })?;
         // A reader refuses a larger document, so publishing one would leave the
         // namespace unreadable.
         if manifest.document_bytes() > MAX_NAMESPACE_MANIFEST_BYTES {
@@ -298,6 +362,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         };
         assert_legal_successor(manifest.envelope().payload(), current);
         clock.ensure_metadata_publication_budget(namespace_id)?;
+        added.ensure_young_enough(namespace_id, clock.now_ms())?;
         self.put_manifest(manifest, &candidate, current, expected_predecessor, clock)
             .await
     }

@@ -1,11 +1,11 @@
-//! Runs one metadata compaction unit.
+//! Builds one metadata compaction unit.
 //!
-//! A unit selects one family group and a window of at most
-//! `max_input_runs_per_step` complete runs from the current manifest's
-//! descriptors (see [`super::plan`]), rewrites the whole window into one run
-//! with [`super::group_compaction`] whatever the number of rows its runs list,
-//! and the unit's turn in the writer session's publication lane publishes the
-//! replacement manifest through [`super::publication`]. A base compaction may apply retention,
+//! A unit's build selects one family group and a window of at most
+//! `max_input_runs_per_step` complete runs from a manifest's descriptors
+//! (see [`super::plan`]), and rewrites the whole window into one run with
+//! [`super::group_compaction`] whatever the number of rows its runs list. The
+//! unit's install publishes the replacement manifest in a turn of the writer
+//! session's publication lane (see [`super::publication`]). A base compaction may apply retention,
 //! and a delta compaction drops only superseded layouts. The namespace's
 //! [`MetadataRunPolicy`](crate::segment::MetadataRunPolicy) sets which runs a
 //! group compacts, and when: a tier of similar-size runs once it has
@@ -14,16 +14,15 @@
 
 use super::group_compaction::{run_metadata_compaction, GroupCompactionReport};
 use super::plan::{plan_compaction, select_family_group, MetadataCompactionSpec};
-use super::publication::input_segment_keys;
-use crate::commit::publish_view::WriterPosition;
-use crate::engine::{NamespaceEngine, Writable};
+use super::publication::{input_segment_keys, InstallRefusal};
+use crate::engine::NamespaceEngine;
 use crate::error::Result;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
 use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup};
-use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::{MetadataSkippedWork, NamespaceId};
+use loonfs_types::format::control::ManifestRef;
+use loonfs_types::{MetadataSkippedWork, NamespaceId, RunNo};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -39,7 +38,7 @@ pub enum CompactionUnitOutcome {
     /// No family group has eligible input.
     NotNeeded,
     /// The unit compacted one family group's window and published the next
-    /// manifest. The new run is the group's base when the window started at
+    /// manifest. The new run is the group's base when the window included
     /// the group's oldest run, and a bigger delta run otherwise.
     Published {
         /// The group this unit compacted. Its families are
@@ -58,8 +57,11 @@ pub enum CompactionUnitOutcome {
     },
     /// The caller cancelled the unit before it published.
     Cancelled,
-    /// The unit's inputs changed or its time bound passed.
-    Abandoned,
+    /// The install of the unit's build result published nothing, for the
+    /// reason that the refusal records. Nothing references the build's
+    /// outputs, so a collection deletes them by age, and the caller plans
+    /// again from its current manifest.
+    Refused(InstallRefusal),
 }
 
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
@@ -76,81 +78,101 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     }
 }
 
-/// How the writes of a compaction unit before its turn in the session's
-/// publication lane ended (see
-/// [`NamespaceEngine::write_metadata_compaction_unit`]).
+/// How the build of a compaction unit ended (see
+/// [`NamespaceEngine::build_metadata_compaction_unit`]).
 #[derive(Debug)]
-pub enum CompactionWriteOutcome {
-    /// The unit ended without output to publish: nothing was due, or the
-    /// unit was cancelled or abandoned while it wrote.
+pub enum CompactionBuildOutcome {
+    /// The build ended without a result to install, because nothing was due
+    /// or the build was cancelled while it wrote.
     Ended(CompactionUnitOutcome),
-    /// The unit wrote its output segments.
-    Written(CompactionWrites),
+    /// The build wrote its output segments.
+    Built(CompactionBuild),
 }
 
-/// The output segments that a compaction unit wrote from the runs of a
-/// writer position's manifest, which the unit's publication lists in its
-/// turn (see [`NamespaceStore::publish_compaction_in_turn`](crate::NamespaceStore::publish_compaction_in_turn)).
+/// The result of a compaction unit's build, which an install of the unit
+/// publishes (see
+/// [`NamespaceStore::verify_compaction_outputs`](crate::NamespaceStore::verify_compaction_outputs)).
+///
+/// It records the manifest that the build planned from, the family group,
+/// the input runs with the segments that the build read from them, and the
+/// output segments. It records no clock, retention floor, placement or run
+/// number, because the install dates the outputs by their provider
+/// timestamps and places the output run in the manifest that it publishes
+/// over.
 #[derive(Debug)]
-pub struct CompactionWrites {
-    /// The namespace whose runs the unit compacted.
-    pub(crate) namespace_id: NamespaceId,
-    pub(crate) spec: MetadataCompactionSpec,
-    /// The segments of the input runs, which the manifest that the unit
-    /// publishes over must still list.
-    pub(crate) input_keys: BTreeSet<String>,
+pub struct CompactionBuild {
+    /// The manifest that the build planned from, whose head a base output
+    /// is placed at.
+    pub(crate) planned_from: ManifestRef,
+    pub(crate) group: MetadataFamilyGroup,
+    /// The input runs, in compaction order.
+    pub(crate) input_runs: Vec<RunNo>,
+    /// The object keys of the group's segments in the input runs, which the
+    /// manifest that the install publishes over must still list.
+    pub(crate) input_segment_keys: BTreeSet<String>,
+    /// What the build read and wrote, with the output segments
+    /// (`output_segments`), which the build wrote with fresh IDs.
     pub(crate) report: GroupCompactionReport,
-    /// Started before the unit planned, for the unit's time bound.
-    pub(crate) compaction: OperationClock,
 }
 
-impl<S: ObjectStore> NamespaceEngine<S, Writable> {
-    /// Plans one metadata compaction unit of a writer session from the
-    /// manifest of `position`, the session's position, and writes its output
-    /// segments, before the unit takes its turn in the session's publication
-    /// lane.
+impl CompactionBuild {
+    /// Returns the result of a build that ran `spec`, planned from the
+    /// manifest that `planned_from` refers to, read the segments that
+    /// `input_segment_keys` lists, and wrote `report`.
+    pub(crate) fn new(
+        planned_from: ManifestRef,
+        spec: &MetadataCompactionSpec,
+        input_segment_keys: BTreeSet<String>,
+        report: GroupCompactionReport,
+    ) -> Self {
+        Self {
+            planned_from,
+            group: spec.group(),
+            input_runs: spec.inputs().to_vec(),
+            input_segment_keys,
+            report,
+        }
+    }
+}
+
+impl<S: ObjectStore, M> NamespaceEngine<S, M> {
+    /// Builds one metadata compaction unit of the namespace from `basis`, a
+    /// manifest of the namespace, by planning the unit from `basis`'s
+    /// descriptors and writing its output segments, and publishes nothing.
     ///
-    /// A position whose manifest is missing from the store and at or below
-    /// the manifest boundary returns `head_moved`, and a missing input
+    /// The build reads its input runs without the cache. The walk that
+    /// builds a base compaction's kept inode filter reads through the cache.
+    /// The build compacts the whole window that the namespace's run policy
+    /// selects, whatever the number of rows its runs list, and the
+    /// compaction checks `cancellation` between blocks. A missing input
     /// segment of a manifest that a newer manifest replaced returns
     /// `manifest_replaced` (see
-    /// [`SegmentKeeper::load_error`](crate::segment::SegmentKeeper::load_error)),
-    /// as a fold's writes do. Either way the session drops its position and
-    /// loads it again under its writer epoch, which returns `writer_fenced`
-    /// when another writer claimed the namespace. The unit reads its input runs
-    /// without the cache. The walk that builds a base compaction's kept inode
-    /// filter reads through the cache. The unit compacts the whole window
-    /// that the namespace's run policy selects, whatever the number of rows
-    /// its runs list, and the compaction checks `cancellation` between
-    /// blocks. The unit's time bound starts at the start of the call (see
-    /// `METADATA_COMPACTION_BUDGET_MS`).
-    pub async fn write_metadata_compaction_unit(
+    /// [`SegmentKeeper::load_error`](crate::segment::SegmentKeeper::load_error)).
+    pub async fn build_metadata_compaction_unit(
         &self,
-        position: &WriterPosition,
+        basis: &LoadedManifest,
         cancellation: &MaintenanceCancellation,
-    ) -> Result<CompactionWriteOutcome> {
-        let compaction = self.namespace.start_clock();
-        let basis = self.namespace.load_publication_basis(position).await?;
-        let current = basis.manifest();
-        let payload = current.payload();
+    ) -> Result<CompactionBuildOutcome> {
+        let payload = basis.payload();
         // The unit reads its input runs without the cache, and the compaction inserts
         // its output into the cache. The walk that builds the kept inode filter
         // scans one directory at a time. A scan keeps the data blocks it fetches
         // in the cache, not in its own memo, so the walk reads through the
         // cache, and a block that contains the rows of many directories is
         // fetched once.
-        let segments = self.namespace.current_segments(current).segments;
+        let segments = self.namespace.current_segments(basis).segments;
         let Some(spec) = plan_compaction(payload, &segments.scan_runs, self.namespace.run_policy)
         else {
-            return Ok(CompactionWriteOutcome::Ended(
+            return Ok(CompactionBuildOutcome::Ended(
                 CompactionUnitOutcome::NotNeeded,
             ));
         };
         // What the unit is about to read, recorded before it reads anything.
-        // The publication compares the manifest against this, so the run it
+        // The install compares the manifest against this, so the run it
         // publishes stands in for exactly the segments it compacted.
-        let input_keys = input_segment_keys(&segments.scan_runs, &spec)
-            .expect("a plan should list runs of the manifest it was made from");
+        let input_segment_keys =
+            input_segment_keys(&segments.scan_runs, spec.group(), spec.inputs())
+                .expect("a plan should list runs of the manifest it was made from");
         tracing::debug!(
             namespace_id = self.namespace.namespace_id.as_str(),
             job_id = spec.job_id().as_str(),
@@ -168,30 +190,28 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
             self.namespace.run_policy,
             cancellation,
         )
-        .await;
-        let stopped = match ran {
-            Ok(Ok(report)) => {
-                return Ok(CompactionWriteOutcome::Written(CompactionWrites {
-                    namespace_id: self.namespace.namespace_id.clone(),
-                    spec,
-                    input_keys,
-                    report,
-                    compaction,
-                }))
+        .await?;
+        match ran {
+            Ok(report) => Ok(CompactionBuildOutcome::Built(CompactionBuild::new(
+                basis.manifest(),
+                &spec,
+                input_segment_keys,
+                report,
+            ))),
+            Err(stopped) => {
+                log_unit_outcome(&self.namespace.namespace_id, spec.group(), &stopped);
+                Ok(CompactionBuildOutcome::Ended(stopped))
             }
-            Ok(Err(stopped)) => stopped,
-            Err(error) => return Err(error),
-        };
-        log_unit_outcome(&self.namespace.namespace_id, &spec, &stopped);
-        Ok(CompactionWriteOutcome::Ended(stopped))
+        }
     }
 }
 
 pub(super) fn log_unit_outcome(
     namespace_id: &NamespaceId,
-    spec: &MetadataCompactionSpec,
+    group: MetadataFamilyGroup,
     outcome: &CompactionUnitOutcome,
 ) {
+    let families = group.families();
     match outcome {
         CompactionUnitOutcome::Published {
             manifest,
@@ -205,8 +225,7 @@ pub(super) fn log_unit_outcome(
             ..
         } => tracing::info!(
             namespace_id = namespace_id.as_str(),
-            job_id = spec.job_id().as_str(),
-            families = ?spec.families(),
+            ?families,
             input_runs,
             rows_read,
             rows_written,
@@ -219,15 +238,14 @@ pub(super) fn log_unit_outcome(
         ),
         CompactionUnitOutcome::Cancelled => tracing::info!(
             namespace_id = namespace_id.as_str(),
-            job_id = spec.job_id().as_str(),
-            families = ?spec.families(),
+            ?families,
             "metadata compaction unit cancelled"
         ),
-        CompactionUnitOutcome::Abandoned => tracing::info!(
+        CompactionUnitOutcome::Refused(refusal) => tracing::info!(
             namespace_id = namespace_id.as_str(),
-            job_id = spec.job_id().as_str(),
-            families = ?spec.families(),
-            "metadata compaction unit abandoned"
+            ?families,
+            ?refusal,
+            "metadata compaction unit refused"
         ),
         CompactionUnitOutcome::NotNeeded => {}
     }
