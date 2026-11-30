@@ -1,6 +1,6 @@
 # Releasing LoonFS
 
-Each release uses one version number for the CLI, the server, the Helm chart, and the Rust crates.
+Each release uses one version number for the CLI, the server, and the Rust crates.
 
 ## Prepare the version
 
@@ -28,7 +28,7 @@ To publish the release:
 
    Publishing starts the release workflow, which builds and publishes the release artifacts and packages.
 
-3. Check the workflow result and the release assets. Archive checksums are in `SHA256SUMS`, and the server image and Helm chart digests are in `ARTIFACTS.txt`.
+3. Check the workflow result and the release assets. Archive checksums are in `SHA256SUMS`, and `ARTIFACTS.txt` lists the archives.
 
 ## Format compatibility
 

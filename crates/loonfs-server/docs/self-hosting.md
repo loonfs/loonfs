@@ -1,6 +1,6 @@
 # Self-hosting LoonFS
 
-This guide describes how to run `loonfs-server` on your own infrastructure, with Docker or Kubernetes, and how to size, monitor, upgrade, and maintain it.
+This guide describes how to build `loonfs-server`, run it on your own infrastructure, and size, monitor, upgrade, and maintain it.
 
 A LoonFS deployment is one server connected to an object store. All durable data is stored in the object store, and the server keeps only temporary state, in memory and in an optional cache on local disk.
 
@@ -14,7 +14,7 @@ To deploy a server, follow these steps (the numbered sections below describe the
 2. Create an API token and a content-token secret.
 3. Configure TLS in LoonFS or in a proxy in front of it.
 4. Validate the config.
-5. Deploy the container or the Helm chart.
+5. Build the server and start it.
 6. Check the API, the object store, and a file round trip.
 
 ## 1. Create a config
@@ -71,7 +71,7 @@ For S3, configure the bucket to remove incomplete multipart uploads. S3 calls th
 
 This section describes how the server sizes its memory budgets from one memory limit.
 
-Set the top-level `memory_limit_bytes` to the pod's memory limit:
+Set the top-level `memory_limit_bytes` to the memory limit of the server's host or cgroup:
 
 ```toml
 memory_limit_bytes = 4294967296
@@ -116,7 +116,7 @@ You can still set each budget's setting to override its share. The sum check use
 
 Sizing doesn't change the counts, which keep their defaults: 8 publications, 2 folds, 2 compactions, 32 content writes, 64 reads, 256 requests, 1,024 connections, 8 uploads, and 16 downloads. Count settings you set explicitly still apply. The formula uses the final connection, transfer, read, publication, fold, compaction, maintenance, and content write counts, and it divides compaction input by the final compaction count.
 
-Why is the headroom 200 MiB plus a quarter of the budgets? In the lab, the server's peak memory on Linux with the three glibc settings below was 10% to 32% above the same workload's memory on macOS, and a quiet phase stayed about 200 MiB above it. With glibc's defaults, the peaks were up to about three times the macOS figures (769 MiB against 256 MiB for one workload), which is more than the headroom covers. So for a Linux deployment, set these environment variables (the published image already sets them):
+Why is the headroom 200 MiB plus a quarter of the budgets? In the lab, the server's peak memory on Linux with the three glibc settings below was 10% to 32% above the same workload's memory on macOS, and a quiet phase stayed about 200 MiB above it. With glibc's defaults, the peaks were up to about three times the macOS figures (769 MiB against 256 MiB for one workload), which is more than the headroom covers. So for a Linux deployment, set these environment variables:
 
 - `MALLOC_ARENA_MAX=2` limits glibc to two arenas (separate heaps), instead of up to eight for each CPU core.
 - `MALLOC_TRIM_THRESHOLD_=131072` makes glibc return free memory at the top of a heap to the kernel once it's more than 128 KiB.
@@ -126,138 +126,33 @@ Why doesn't the formula include grep queries or the WAL tails of open writer ses
 
 ## 2. Validate the config
 
-Validate the config before you deploy it. If the server binary is installed locally, run:
+Validate the config before you deploy it:
 
 ```bash
 loonfs-server --config /etc/loonfs/server.toml --check-config
 ```
 
-To validate with the published container image, run:
-
-```bash
-docker run --rm \
-  --env LOONFS_AUTH_TOKEN \
-  --env LOONFS_CONTENT_TOKEN_SECRET \
-  --volume /etc/loonfs/server.toml:/etc/loonfs/config.toml:ro \
-  --volume /var/lib/loonfs/store:/var/lib/loonfs/store \
-  ghcr.io/loonfs/loonfs-server:vX.Y.Z \
-  --config /etc/loonfs/config.toml --check-config
-```
-
-Replace `X.Y.Z` with the release version you're deploying. If you use cloud storage, remove the local store volume, and pass any provider credentials that your config requires.
-
 This command validates the config and the TLS files, but it doesn't contact the object store. With an SSD tier, it also creates the tier's directory if it's missing, and checks that the server can write a file in it. Check object-store access after the server starts (see [4. Verify the deployment](#4-verify-the-deployment)).
 
 ## 3. Deploy
 
-Deploy the server with Docker, as described in [Running it in a container](#running-it-in-a-container), or with Kubernetes, as described in [Running it on Kubernetes](#running-it-on-kubernetes).
-
-## Running it in a container
-
-Every release publishes one image for `linux/amd64` and `linux/arm64`:
-
-```text
-ghcr.io/loonfs/loonfs-server:vX.Y.Z
-```
-
-There's no floating `latest` tag, so always choose a version.
-
-The image runs as uid and gid 10001. For a local filesystem store, create a data directory that this user can write to:
+Build the server from the repository root:
 
 ```bash
-sudo install -d -o 10001 -g 10001 /var/lib/loonfs/store
+cargo build --release -p loonfs-server
 ```
 
-Start the server:
+Copy `target/release/loonfs-server` to the host, and start it with the config. Pass the two secrets, and any provider credentials that the config requires, in the environment:
 
 ```bash
-docker run --detach \
-  --name loonfs-server \
-  --restart unless-stopped \
-  --stop-timeout 660 \
-  --env LOONFS_AUTH_TOKEN \
-  --env LOONFS_CONTENT_TOKEN_SECRET \
-  --volume /etc/loonfs/server.toml:/etc/loonfs/config.toml:ro \
-  --volume /var/lib/loonfs/store:/var/lib/loonfs/store \
-  --publish 9400:9400 \
-  ghcr.io/loonfs/loonfs-server:vX.Y.Z
+loonfs-server --config /etc/loonfs/server.toml
 ```
 
-For cloud storage, remove the local store volume, and pass the provider credentials that your config requires. If the server terminates TLS itself, mount the TLS files too.
-
-Check the startup logs and the health probe:
-
-```bash
-docker logs loonfs-server
-curl http://127.0.0.1:9400/health
-```
-
-Use `https://` when LoonFS or the route in front of it provides TLS.
-
-To build the image yourself, run this command from the repository root:
-
-```bash
-docker build -f crates/loonfs-server/Dockerfile -t loonfs-server:dev .
-```
-
-## Running it on Kubernetes
-
-Before you start, install `kubectl` and Helm. Use a cloud object store with the published chart, because the chart doesn't create persistent storage for a `local_fs` store.
-
-Create a namespace:
-
-```bash
-kubectl create namespace loonfs
-```
-
-Create a Secret that contains the server config:
-
-```bash
-kubectl --namespace loonfs create secret generic loonfs-server-config \
-  --from-file=config.toml=/etc/loonfs/server.toml
-```
-
-If the config refers to a TLS certificate, a key, or a provider credential file, add each file to this Secret. The chart mounts the files under `/etc/loonfs`.
-
-Create a second Secret for the environment variables:
-
-```bash
-kubectl --namespace loonfs create secret generic loonfs-server-secrets \
-  --from-literal=LOONFS_AUTH_TOKEN="$LOONFS_AUTH_TOKEN" \
-  --from-literal=LOONFS_CONTENT_TOKEN_SECRET="$LOONFS_CONTENT_TOKEN_SECRET"
-```
-
-If you pass provider credentials through environment variables, you can put them in the same Secret.
-
-Install the chart:
-
-```bash
-helm install loonfs-server oci://ghcr.io/loonfs/charts/loonfs-server \
-  --version X.Y.Z \
-  --namespace loonfs \
-  --set config.existingSecret=loonfs-server-config \
-  --set 'extraEnvFrom[0].secretRef.name=loonfs-server-secrets'
-```
-
-Wait for the pod:
-
-```bash
-kubectl --namespace loonfs rollout status deployment/loonfs-server
-```
-
-The chart creates one Deployment and one ClusterIP Service, but no ingress or load balancer. Add your own route and terminate TLS there, or configure TLS in the server and set the chart's `probeScheme` to `HTTPS`.
-
-The chart's [README](../deploy/helm/loonfs-server/README.md) lists all the values, including resources, scheduling, private registries, and the optional cache.
+Run the server under a process supervisor, such as a systemd service, that restarts it when it exits and sends `SIGTERM` to stop it. Allow at least 660 seconds between `SIGTERM` and `SIGKILL`, as [Shutdown and upgrades](#shutdown-and-upgrades) describes. For a local filesystem store, the user that runs the server needs write access to the store's root directory.
 
 ## 4. Verify the deployment
 
-Check that the server, the object store, and file transfers work. On Kubernetes, first forward the Service to your workstation:
-
-```bash
-kubectl --namespace loonfs port-forward service/loonfs-server 9400:9400
-```
-
-Check both probes:
+Check that the server, the object store, and file transfers work. Start with both probes:
 
 ```bash
 curl http://127.0.0.1:9400/health
@@ -273,14 +168,21 @@ LOONFS_AUTH_TOKEN="$LOONFS_AUTH_TOKEN" loonfs --no-input profile create remote s
 
 To check the complete network and TLS path, use the public `https://` URL instead.
 
-On Kubernetes, the smoke test checks the rollout, the health and readiness probes, and a file upload and download. Install `kubectl`, `curl`, and the `loonfs` CLI, and then run:
+The probes don't contact the object store, so check the store with the CLI. A wrong bucket, a wrong region, or an expired credential makes this command fail:
 
 ```bash
-export LOONFS_AUTH_TOKEN
-crates/loonfs-server/scripts/smoke-test.sh --namespace loonfs
+loonfs maintenance store probe
 ```
 
-The script creates a temporary LoonFS namespace and deletes it before it exits.
+Then write a file to a temporary namespace, read it back, and delete the namespace:
+
+```bash
+echo "hello" > hello.txt
+loonfs namespace create deploy-check
+loonfs put hello.txt /hello.txt --namespace deploy-check
+loonfs cat /hello.txt --namespace deploy-check
+loonfs namespace delete deploy-check --yes
+```
 
 ## Production checklist
 
@@ -289,12 +191,12 @@ Before you run a server in production, check this list:
 - Send each namespace's writes to one LoonFS server.
 - Require an auth token.
 - Use TLS in LoonFS or in a trusted proxy.
-- Keep secrets in a secret manager or a Kubernetes Secret.
+- Keep secrets in a secret manager.
 - Use a cloud object store. The local filesystem provider (`local_fs`) is a development and test provider (see [Local filesystem provider](../../../docs/specs/object-storage-providers.md#5-local-filesystem-provider)).
 - Configure S3 buckets to remove incomplete multipart uploads.
 - Allow at least 660 seconds for graceful shutdown.
 - Monitor health, readiness, metrics, and repeated error logs.
-- Run the smoke test after installation and after every upgrade.
+- Check the deployment, as [4. Verify the deployment](#4-verify-the-deployment) describes, after installation and after every upgrade.
 - Check the release notes for format compatibility before an upgrade. A copy of a namespace prefix, or a fork, isn't a complete backup.
 
 ## Probes and metrics
@@ -392,7 +294,7 @@ This section describes the limits on the server's requests, connections, memory,
 
 `connection_idle_timeout_ms` bounds how long a connection can wait for its TLS handshake and its first request, or for the head of its next request, before the server closes it, and it defaults to 60000 ms. It doesn't apply while a request is in flight. (`request_deadline_ms` bounds a metadata or query request.)
 
-`max_in_flight_requests` defaults to 256, and `max_connections` defaults to 1,024. Both must be positive. The sizing formula uses the configured connection count. Keep the pod's open-file limit above that count.
+`max_in_flight_requests` defaults to 256, and `max_connections` defaults to 1,024. Both must be positive. The sizing formula uses the configured connection count. Keep the server's open-file limit above that count.
 
 The server applies the request cap before authentication and before it reads the request body. A request over the cap receives `503 server_busy` with `Retry-After: 1`, the usual error envelope, and a request ID, and the server doesn't read its body or make any store call. Each admitted request keeps its slot until its response body yields its last frame, fails, or is dropped. Downloads, JSON pages, and error envelopes all use data frames of at most 64 KiB. Uploads and downloads also count against their existing transfer caps.
 
@@ -512,7 +414,7 @@ A [merge](../../../docs/specs/glossary.md#merge) counts as one request toward th
 
 If other merges, into any namespace, have reserved so much of the allowance that a merge can't make its first reservation or can't grow that reservation, the merge receives `server_busy` immediately. A retry is admitted once the allowance has room for the merge's reservation. A merge whose estimated memory exceeds the whole allowance receives `merge_too_large`, and the caller merges the fork's commits in several smaller ranges. The `loonfs.execution_budget.admitted_merges` gauge reports the number of admitted merges, the `loonfs.execution_budget.admitted_merge_bytes` gauge reports the bytes that those merges reserve, and `admission_rejections` doesn't count a merge that's refused because the allowance has no room for the merge. The server doesn't fold the namespace after a merge commits. The merge's WAL object counts toward the namespace's fold trigger like any other WAL object, so the namespace's writer session folds a large merge in its own folds.
 
-The allowance covers the memory of every admitted merge, from the merge's plan through its publication. The peak comes during publication, which builds the commit's deltas and encodes its WAL object while the merge's operations are still in memory. (In the measurements below, planning a merge of 100,000 file creates peaked at about 563 MB, and its publication at 855 MB.) So the server estimates the peak as five times the merge's planned WAL bytes, the bound that also decides whether the merge fits one WAL object. In measurements on S3, a merge's own memory (caches left out) grows by 2.5 to 4.3 bytes for each planned byte, depending on its operations (2.9 for file creates, 4.3 for file creates with edits, 3.9 for deletes, and 2.5 for directory renames). Five is above the steepest of these, 4.3, with a margin. The planned bytes allow for every name at its longest. In measurements of merges of file creates, taken when a file create planned about 4,850 bytes (before the bound grew), the peak was about 8,600 bytes for each create with 13-byte names (855 MB for 100,000 creates) and about 15,100 bytes with 255-byte names (1,665 MB for about 110,000 creates). A file create whose content has a layout of one extent now plans 5,418 bytes, so the allowance charges 27,090 bytes for each create, which covers both measured peaks. The default allowance of 512 MiB admits a merge of about 19,800 file creates. One WAL object fits about 99,100 creates, and an allowance of 2.5 GiB (five times the WAL object's 512 MiB) admits every merge that fits one WAL object. To raise the allowance, set `max_merge_bytes`, and size the pod for it, because the sizing formula reserves the whole allowance. The allowance must be positive, because every writable server accepts merges. If your callers never merge, set a small allowance, such as 1 MiB, to reserve less memory. The sizing formula then reserves 1 MiB for merges, and a merge whose estimate exceeds 1 MiB (a merge of more than about 38 file creates) returns `merge_too_large`.
+The allowance covers the memory of every admitted merge, from the merge's plan through its publication. The peak comes during publication, which builds the commit's deltas and encodes its WAL object while the merge's operations are still in memory. (In the measurements below, planning a merge of 100,000 file creates peaked at about 563 MB, and its publication at 855 MB.) So the server estimates the peak as five times the merge's planned WAL bytes, the bound that also decides whether the merge fits one WAL object. In measurements on S3, a merge's own memory (caches left out) grows by 2.5 to 4.3 bytes for each planned byte, depending on its operations (2.9 for file creates, 4.3 for file creates with edits, 3.9 for deletes, and 2.5 for directory renames). Five is above the steepest of these, 4.3, with a margin. The planned bytes allow for every name at its longest. In measurements of merges of file creates, taken when a file create planned about 4,850 bytes (before the bound grew), the peak was about 8,600 bytes for each create with 13-byte names (855 MB for 100,000 creates) and about 15,100 bytes with 255-byte names (1,665 MB for about 110,000 creates). A file create whose content has a layout of one extent now plans 5,418 bytes, so the allowance charges 27,090 bytes for each create, which covers both measured peaks. The default allowance of 512 MiB admits a merge of about 19,800 file creates. One WAL object fits about 99,100 creates, and an allowance of 2.5 GiB (five times the WAL object's 512 MiB) admits every merge that fits one WAL object. To raise the allowance, set `max_merge_bytes`, and size the server's memory limit for it, because the sizing formula reserves the whole allowance. The allowance must be positive, because every writable server accepts merges. If your callers never merge, set a small allowance, such as 1 MiB, to reserve less memory. The sizing formula then reserves 1 MiB for merges, and a merge whose estimate exceeds 1 MiB (a merge of more than about 38 file creates) returns `merge_too_large`.
 
 A commit at the write stop waits in its namespace's queue for the session's fold, for at most the write-stop wait, and it keeps its request slot while it waits. LoonFS releases the namespace's publication slot during the wait, so other namespaces keep publishing. One namespace's waiting commits can take every `max_in_flight_requests` slot, so other requests receive `server_busy` until the session's fold finishes, unless you set `max_requests_per_namespace` below `max_in_flight_requests`. The `loonfs.publisher.write_stop_waits` counter records the commits that waited, and `loonfs.publisher.write_stop_refusals` records the commits that waited for the whole write-stop wait.
 
@@ -576,26 +478,11 @@ The tier writes blocks to disk from a queue of up to 64 MiB, so a read doesn't w
 
 This section describes how the server shuts down, and how to upgrade it or roll it back.
 
-When the server receives `SIGTERM`, it stops accepting new requests, waits for active requests and running maintenance steps, and then closes each open writer session. A close waits for the commits that the session admitted and folds the session's WAL tail, so the next server that writes the namespace doesn't replay it. The closes run at once. The shutdown deadline (600 seconds by default) limits all three waits. A close that is still running at the deadline is dropped, and the next server replays the tail that it left, as it does after a crash. After the deadline, the server still waits for the commits that its sessions admitted and for the folds that are already running. Docker and the Helm chart should allow 660 seconds before they send `SIGKILL`.
+When the server receives `SIGTERM`, it stops accepting new requests, waits for active requests and running maintenance steps, and then closes each open writer session. A close waits for the commits that the session admitted and folds the session's WAL tail, so the next server that writes the namespace doesn't replay it. The closes run at once. The shutdown deadline (600 seconds by default) limits all three waits. A close that is still running at the deadline is dropped, and the next server replays the tail that it left, as it does after a crash. After the deadline, the server still waits for the commits that its sessions admitted and for the folds that are already running. The process supervisor should allow 660 seconds before it sends `SIGKILL`.
 
-For Docker, pull the new version and replace the container with one that uses the same config, secrets, and object store.
+To upgrade, stop the server, and then start the new release's binary with the same config, secrets, and object store. The API is unavailable in between. Check the deployment again after the upgrade.
 
-For Kubernetes, run:
-
-```bash
-helm upgrade loonfs-server oci://ghcr.io/loonfs/charts/loonfs-server \
-  --version X.Y.Z \
-  --namespace loonfs \
-  --reuse-values
-```
-
-The chart stops the old pod before it starts the new one, so the API is unavailable in between. Run the smoke test after the rollout.
-
-Roll back only to a release whose release notes say that it reads this release's durable format. To roll back the Helm release, run:
-
-```bash
-helm rollback loonfs-server --namespace loonfs
-```
+Roll back only to a release whose release notes say that it reads this release's durable format. To roll back, start the earlier release's binary in the same way.
 
 ## Background maintenance
 
@@ -703,8 +590,7 @@ An embedded host sets the fold age in `RuntimeConfig::fold_age_ms`, and every ma
 
 A self-hosted deployment currently has these limitations:
 
-- One process or pod serves the API.
+- One process serves the API.
 - Restarts and upgrades cause a short outage.
 - A second replica doesn't share traffic with the first.
 - There's no leader election or automatic failover.
-- The Helm chart creates only a Deployment and a ClusterIP Service.
