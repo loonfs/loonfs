@@ -7,17 +7,17 @@
 //! namespace's writer session, [`Namespace<Writable>`](crate::Namespace).
 
 use crate::pagers::{decode_page_request, encode_next_cursor, SnapshotRecordsPager};
-use crate::publisher::{fold_due, FoldDue, WalTailState};
+use crate::publisher::{fold_due, WalTailState};
 use crate::runtime_core::RuntimeCore;
 use crate::trace::{self, operation_span};
-use crate::{Error, Result};
 use crate::{
-    ListSnapshotRecordsResponse, MaintainMetadataOptions, NamespaceDiagnostics, NamespaceId,
-    PoolId, SharedObjectStore, SnapshotId, SnapshotRecord,
+    DueMaintenance, ListSnapshotRecordsResponse, MaintainMetadataOptions, NamespaceDiagnostics,
+    NamespaceId, PoolId, RetentionAdvanceDue, SharedObjectStore, SnapshotId, SnapshotRecord,
 };
+use crate::{Error, Result};
 use loonfs_core::control::NamespaceStorageDiagnostics;
 use loonfs_core::{
-    NamespaceReaderEngine, PlannedFloor, RetentionTail, RuntimeReadContext,
+    NamespaceReaderEngine, PlannedFloor, RetentionPlan, RetentionTail, RuntimeReadContext,
     SnapshotRecordPageCursor,
 };
 use loonfs_types::{u64_from_usize, PageRequest};
@@ -125,20 +125,24 @@ impl Maintenance {
     }
 
     /// Returns which maintenance the writer of `namespace_id` has due, from
-    /// reads alone, so a host can claim only the namespaces with work due
-    /// ("What a deployment uses" in the design note "One writer per
-    /// namespace").
+    /// reads alone, and when each item that isn't due yet becomes due, so a
+    /// host can claim only the namespaces with work due ("What a deployment
+    /// uses" in the design note "One writer per namespace").
     ///
     /// The check loads the namespace's current manifest and WAL tail as a
-    /// read does. A fold is due once the tail reaches the default fold
-    /// thresholds of [`MaintainMetadataOptions`] or its oldest commit reaches
-    /// the runtime's fold age. A compaction unit is due when the namespace's
-    /// run policy selects one on the current manifest. An advance of the
-    /// retention floor is due when an advance toward
-    /// [`RetentionTarget::Window`](crate::RetentionTarget::Window) would move
-    /// the floor, which reads commits upward from the floor only for a
-    /// namespace with a window. The check writes nothing and claims nothing,
-    /// and it returns `namespace_deleted` for a deleted namespace.
+    /// read does, whether or not the runtime has a writer session for the
+    /// namespace, so it costs the same either way (6 requests for an idle
+    /// namespace whose manifest is cached). A fold is due once the tail
+    /// reaches the default fold thresholds of [`MaintainMetadataOptions`] or
+    /// its oldest commit reaches the runtime's fold age. A compaction unit is
+    /// due when the namespace's run policy selects one on the current
+    /// manifest. An advance of the retention floor is due when an advance
+    /// toward [`RetentionTarget::Window`](crate::RetentionTarget::Window)
+    /// would move the floor, which reads commits upward from the floor only
+    /// for a namespace with a window, and otherwise becomes due at the time
+    /// that the advance's plan reports. The check writes nothing and claims
+    /// nothing. It returns `namespace_not_found` for a missing or
+    /// initializing namespace and `namespace_deleted` for a deleted one.
     pub async fn due_maintenance(&self, namespace_id: &NamespaceId) -> Result<DueMaintenance> {
         trace::in_operation(
             operation_span!(self.core, "due_maintenance", namespace_id),
@@ -155,24 +159,34 @@ impl Maintenance {
                         .get(),
                     &WalTailState::from(&anchor),
                     self.core.now_ms(),
-                ) == FoldDue::Now;
+                );
                 let current = anchor.current_manifest();
                 let compaction = self.engine(namespace_id).metadata_compaction_due(current);
                 let retention_tail = RetentionTail::Read {
                     oldest_commit_at_ms: NamespaceStorageDiagnostics::from(&anchor)
                         .wal_tail_oldest_commit_at_ms,
                 };
-                let retention_advance = matches!(
-                    namespace
-                        .plan_retention_floor(
-                            current,
-                            retention_tail,
-                            crate::RetentionTarget::Window
-                        )
-                        .await?
-                        .floor,
-                    PlannedFloor::Moves(_)
-                );
+                let plan = namespace
+                    .plan_retention_floor(current, retention_tail, crate::RetentionTarget::Window)
+                    .await?;
+                let retention_advance = match (current.payload().retention_window_ms, plan) {
+                    (None, _) => RetentionAdvanceDue::NoWindow,
+                    (
+                        Some(_),
+                        RetentionPlan {
+                            floor: PlannedFloor::Moves(_),
+                            ..
+                        },
+                    ) => RetentionAdvanceDue::Now,
+                    (
+                        Some(_),
+                        RetentionPlan {
+                            next_advance_at_ms: Some(due_at_ms),
+                            ..
+                        },
+                    ) => RetentionAdvanceDue::At { due_at_ms },
+                    (Some(_), _) => RetentionAdvanceDue::OnCommit,
+                };
                 Ok(DueMaintenance {
                     fold,
                     compaction,
@@ -305,25 +319,5 @@ impl Maintenance {
     /// subject the runtime has.
     fn engine(&self, namespace_id: &NamespaceId) -> NamespaceReaderEngine<SharedObjectStore> {
         NamespaceReaderEngine::reader(self.core.namespace_store(namespace_id))
-    }
-}
-
-/// Which maintenance the writer of one namespace has due, from
-/// [`Maintenance::due_maintenance`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DueMaintenance {
-    /// A fold of the WAL tail.
-    pub fold: bool,
-    /// A metadata compaction unit.
-    pub compaction: bool,
-    /// An advance of the retention floor under the namespace's retention
-    /// window.
-    pub retention_advance: bool,
-}
-
-impl DueMaintenance {
-    /// Returns whether any maintenance is due.
-    pub fn any(&self) -> bool {
-        self.fold || self.compaction || self.retention_advance
     }
 }

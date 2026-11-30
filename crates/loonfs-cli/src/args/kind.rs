@@ -75,6 +75,7 @@ command_kinds! {
     Doctor => "doctor",
     MaintenanceSnapshotList => "maintenance_snapshot_list",
     MaintenanceFold => "maintenance_fold",
+    MaintenanceDue => "maintenance_due",
     MaintenanceRetentionAdvance => "maintenance_retention_advance",
     MaintenanceRetentionWindow => "maintenance_retention_window",
     MaintenanceMetadata => "maintenance_metadata",
@@ -156,6 +157,7 @@ impl Command {
             Command::Maintenance { command } => match command {
                 MaintenanceCommand::Metadata(_) => CommandKind::MaintenanceMetadata,
                 MaintenanceCommand::Fold => CommandKind::MaintenanceFold,
+                MaintenanceCommand::Due => CommandKind::MaintenanceDue,
                 MaintenanceCommand::Snapshot { command } => match command {
                     MaintenanceSnapshotCommand::List(_) => CommandKind::MaintenanceSnapshotList,
                 },

@@ -15,7 +15,7 @@ An "API group" is a coherent set of endpoints with a shared area of responsibili
 | API group | Operations | Status |
 | --- | --- | --- |
 | `filesystem/v0` | Path and inode reads, path and inode mutations, uploads, namespace lifecycle, snapshots, the change feed, namespace state, capability discovery, and standard errors. Direct transfers are optional features. | Mandatory for any conforming deployment |
-| `maintenance/v0` | Namespace diagnostics, the snapshot inventory, one-shot metadata maintenance, retention-floor advancement, garbage collection, and grep index maintenance (as a feature). | Optional |
+| `maintenance/v0` | Namespace diagnostics, the due report, the snapshot inventory, one-shot metadata maintenance, retention-floor advancement, garbage collection, and grep index maintenance (as a feature). | Optional |
 | `query/v0` | Content search over derived indexes, gated by the `query.grep` feature. | Optional |
 
 API groups are client contracts and don't describe node roles or deployment topology:
@@ -741,6 +741,7 @@ The table below lists every v0 operation, its retry class, and its representativ
 | Replay a fork into a rebase's new fork | `replay_fork` | `replayable` | `POST /v0/namespaces/{ns}/replays`. Requires `Loonfs-Actor`. |
 | Delete a namespace | `delete_namespace` | `not_idempotent` | `DELETE /v0/namespaces/{ns}?expected_head_seq=418` (`expected_head_seq` is optional) |
 | Read namespace diagnostics | `get_namespace_diagnostics` | `idempotent` | `GET /v0/maintenance/namespaces/{ns}/diagnostics` |
+| Read the maintenance a namespace has due | `get_due_maintenance` | `idempotent` | `GET /v0/maintenance/namespaces/{ns}/due` (see [Due maintenance](#due-maintenance)) |
 | List snapshot records | `list_snapshot_records` | `idempotent` | `GET /v0/maintenance/namespaces/{ns}/snapshots?limit=100&cursor=...` |
 | Read a snapshot record | `get_snapshot_record` | `idempotent` | `GET /v0/maintenance/namespaces/{ns}/snapshots/{snapshot_id}` (returns any snapshot in the inventory, missing ID returns `snapshot_not_found`) |
 | Run one maintenance job | `run_maintenance_job` | `not_idempotent` | `POST /v0/maintenance/namespaces/{ns}/jobs`. Body selects one job via `kind`. |
@@ -780,6 +781,25 @@ Examples:
 ```
 
 Because these routes read the current manifest, they reflect the index's last publication (the reference server publishes progress roughly every maintenance interval, 5 seconds by default, and at the end of a run of steps). A client waiting for indexing to catch up should capture a target sequence first and stop once the index reaches it, rather than chasing a moving head.
+
+#### Due maintenance
+
+`GET /v0/maintenance/namespaces/{ns}/due` returns the maintenance that the namespace's writer has due, so a scheduler sends a job only to a namespace that has work due, and reads from the report when to read it again for one that doesn't. The report is a read. It claims nothing, opens no writer session, and writes nothing to the store. It reads the namespace's current manifest and WAL tail from the store whether or not the server has a writer session for the namespace, so it costs the same either way. For an idle namespace whose current manifest is in the server's manifest cache, the report costs 6 requests (4 GETs, a HEAD and a LIST). On a server that builds the grep index, the check of index work loads the namespace's newest manifest again, which adds 3 requests (2 GETs and a LIST, so 9 in all), and for an active index it also reads the change feed above the index's sequence. A missing or `initializing` namespace returns `404 namespace_not_found`, and a deleted or retired namespace returns `410 namespace_deleted`.
+
+The report has one field for each kind of work. An item with a time reports when it becomes due as a Unix time in milliseconds on the server's clock (`due_at_ms`), like a job's `next_due_at_ms`, and an item tagged `due` can have these states (clients MUST tolerate unknown values):
+
+| Field | States | Job that does the work |
+| --- | --- | --- |
+| `fold` | `now`: the WAL tail has reached a fold threshold or the [fold age](glossary.md#fold-age). `at`: the tail's oldest commit reaches the fold age at `due_at_ms`. `on_commit`: the tail has no commit and is below every fold threshold, so no fold becomes due by age. The tail reaches a threshold only as it grows, through a commit, which adds to every threshold, or a claim's fence, which adds a WAL object toward the object threshold. | `metadata` |
+| `compaction` | `true` when a metadata compaction unit is due on the current manifest. A unit becomes due only when a publication changes the manifest's runs, such as a fold's, so the item has no time. | `metadata` |
+| `retention_advance` | `now`: an advance under the namespace's [retention window](glossary.md#retention-window) moves the floor. `at`: such an advance doesn't move the floor before `due_at_ms`, the time at which the first commit above the floor that the report read becomes older than both the window and the grace window, as a `retention` job's `next_due_at_ms` reports it (see [Retention jobs](#retention-jobs)). `on_commit`: the namespace has no commit above its floor. `no_window`: the namespace has no retention window. | `retention` with `window` |
+| `index` | `true` when the namespace's grep index has a backfill, a reorganization, or commits to build. Present only on a server that builds the grep index. | The server's maintenance step, for a namespace that it has a writer session for |
+
+A `retention_advance` time that isn't in the future means that a commit in the WAL tail is old enough, so an advance can move the floor once a fold publishes the tail. The time comes from the tail's earliest-dated commit, and the first commit above the floor by sequence can be younger than that commit, so a `retention` job after the fold can still move nothing. That tail commit is older than the fold age, so `fold` is `now`, and a `metadata` job folds the tail first.
+
+```json
+{"namespace_id":"demo","fold":{"due":"at","due_at_ms":1752624900000},"compaction":false,"retention_advance":{"due":"at","due_at_ms":1753228800000},"index":false}
+```
 
 #### Jobs and outcomes
 

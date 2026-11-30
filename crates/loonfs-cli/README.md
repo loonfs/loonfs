@@ -429,6 +429,21 @@ Maintenance
     nothing is due. On an embedded profile, the command runs as the
     namespace's writer, so it fences a server that writes the namespace.
 
+  loonfs maintenance due
+    Show the maintenance that the namespace's writer has due: a fold of
+    the WAL tail, a metadata compaction unit, a retention advance under
+    the namespace's window, and, on a server that builds the grep index,
+    index work. Each item that isn't due yet shows when it becomes due,
+    or why it has no time. The command reads the namespace and writes
+    nothing, so it claims nothing, on an embedded profile too. For
+    example:
+
+      due maintenance for demo
+      fold: due at 2026-11-11 09:30:00Z
+      compaction: not due
+      retention advance: no retention window
+      index: not due
+
   loonfs maintenance retention advance [--to-seq <seq> | --before <unix-ms> | --window]
     Advance the retention floor and discard the change-feed replay history
     below it. A later base compaction keeps every file revision above the

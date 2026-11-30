@@ -1050,6 +1050,23 @@ fn maintenance_and_changes_commands_report_the_same_shapes_in_both_modes() {
             "invalid_usage"
         );
 
+        // The due report reads the namespace and claims nothing, and `demo`
+        // has no window.
+        let due = harness.run(&["--json", "maintenance", "due", "--profile", profile]);
+        assert_success(&due);
+        let due_data = json_data(&due);
+        assert_eq!(due_data["kind"], "due_maintenance");
+        assert_eq!(due_data["namespace_id"], "demo");
+        assert_eq!(
+            due_data["retention_advance"],
+            serde_json::json!({"due": "no_window"})
+        );
+        assert!(due_data["compaction"].is_boolean(), "{due_data}");
+        assert!(due_data["fold"]["due"].is_string(), "{due_data}");
+        let due_human = harness.run(&["maintenance", "due", "--profile", profile]);
+        assert_success(&due_human);
+        assert!(stdout_string(&due_human).starts_with("due maintenance for demo\nfold: "));
+
         let head_retention =
             harness.run(&["maintenance", "retention", "advance", "--profile", profile]);
         assert_success(&head_retention);

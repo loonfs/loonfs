@@ -1218,6 +1218,38 @@
         ],
         "type": "object"
       },
+      "DueMaintenanceResponse": {
+        "description": "The maintenance that the writer of a namespace has due, from the due report of the maintenance\nAPI.",
+        "properties": {
+          "compaction": {
+            "description": "Whether a metadata compaction unit is due on the current manifest. A unit becomes due only\nwhen a publication changes the manifest's runs, such as a fold's, so this item has no time.",
+            "type": "boolean"
+          },
+          "fold": {
+            "$ref": "#/components/schemas/FoldDue",
+            "description": "When a fold of the WAL tail is due."
+          },
+          "index": {
+            "description": "Whether the namespace's grep index has work that the server's index step would do: a\nbackfill, a reorganization, or a build of commits that the index doesn't cover yet. It's\nabsent on a server that doesn't build the grep index.",
+            "type": "boolean"
+          },
+          "namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "The namespace that the report describes."
+          },
+          "retention_advance": {
+            "$ref": "#/components/schemas/RetentionAdvanceDue",
+            "description": "When an advance of the retention floor under the namespace's retention window moves the\nfloor."
+          }
+        },
+        "required": [
+          "fold",
+          "compaction",
+          "retention_advance",
+          "namespace_id"
+        ],
+        "type": "object"
+      },
       "ErrorCause": {
         "description": "The cause of an error, for a code that two causes share because the client's remedy is the same\nfor both. A client branches on the code, and it can report or count the cause.\n\nA newer server can return a cause that isn't listed here.",
         "enum": [
@@ -2602,6 +2634,80 @@
         "required": [
           "inode_id",
           "kind"
+        ],
+        "type": "object"
+      },
+      "FoldDue": {
+        "description": "When a fold of a namespace's WAL tail is due.\n\nA newer server can return a state that isn't listed here.",
+        "discriminator": {
+          "mapping": {
+            "at": "#/components/schemas/FoldDueAt",
+            "now": "#/components/schemas/FoldDueNow",
+            "on_commit": "#/components/schemas/FoldDueOnCommit"
+          },
+          "propertyName": "due"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/FoldDueNow"
+          },
+          {
+            "$ref": "#/components/schemas/FoldDueAt"
+          },
+          {
+            "$ref": "#/components/schemas/FoldDueOnCommit"
+          }
+        ]
+      },
+      "FoldDueAt": {
+        "description": "The tail's oldest commit reaches the fold age at `due_at_ms`.",
+        "properties": {
+          "due": {
+            "enum": [
+              "at"
+            ],
+            "type": "string"
+          },
+          "due_at_ms": {
+            "description": "A Unix time in milliseconds on the server's clock, which is the oldest commit's\n`committed_at_ms` plus the fold age.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "due_at_ms",
+          "due"
+        ],
+        "type": "object"
+      },
+      "FoldDueNow": {
+        "description": "The tail has reached a fold threshold, or its oldest commit has reached the fold age.",
+        "properties": {
+          "due": {
+            "enum": [
+              "now"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "due"
+        ],
+        "type": "object"
+      },
+      "FoldDueOnCommit": {
+        "description": "The tail has no commit (it's empty, or it has fences alone) and is below every fold\nthreshold, so no fold becomes due by age. The tail reaches a threshold only as it grows,\nthrough a commit, which adds to every threshold, or a claim's fence, which adds a WAL object\ntoward the object threshold.",
+        "properties": {
+          "due": {
+            "enum": [
+              "on_commit"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "due"
         ],
         "type": "object"
       },
@@ -4228,6 +4334,99 @@
         ],
         "type": "object"
       },
+      "RetentionAdvanceDue": {
+        "description": "When an advance of a namespace's retention floor under its retention window moves the floor.\n\nA newer server can return a state that isn't listed here.",
+        "discriminator": {
+          "mapping": {
+            "at": "#/components/schemas/RetentionAdvanceDueAt",
+            "no_window": "#/components/schemas/RetentionAdvanceDueNoWindow",
+            "now": "#/components/schemas/RetentionAdvanceDueNow",
+            "on_commit": "#/components/schemas/RetentionAdvanceDueOnCommit"
+          },
+          "propertyName": "due"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RetentionAdvanceDueNow"
+          },
+          {
+            "$ref": "#/components/schemas/RetentionAdvanceDueAt"
+          },
+          {
+            "$ref": "#/components/schemas/RetentionAdvanceDueOnCommit"
+          },
+          {
+            "$ref": "#/components/schemas/RetentionAdvanceDueNoWindow"
+          }
+        ]
+      },
+      "RetentionAdvanceDueAt": {
+        "description": "An advance under the window doesn't move the floor before `due_at_ms`, the time at which\nthe first commit above the floor that the read found becomes older than both the window and\nthe 24-hour grace window, as a `retention` job's `next_due_at_ms` reports it. When that\ncommit is in the WAL tail, the time comes from the tail's earliest-dated commit.",
+        "properties": {
+          "due": {
+            "enum": [
+              "at"
+            ],
+            "type": "string"
+          },
+          "due_at_ms": {
+            "description": "A Unix time in milliseconds on the server's clock. A time that isn't in the future\nmeans that a commit in the WAL tail is old enough, so an advance can move the floor\nonce a fold publishes the tail.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "due_at_ms",
+          "due"
+        ],
+        "type": "object"
+      },
+      "RetentionAdvanceDueNoWindow": {
+        "description": "The namespace has no retention window, so no advance under a window moves its floor until\na `retention_window` job sets one.",
+        "properties": {
+          "due": {
+            "enum": [
+              "no_window"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "due"
+        ],
+        "type": "object"
+      },
+      "RetentionAdvanceDueNow": {
+        "description": "An advance under the window moves the floor now.",
+        "properties": {
+          "due": {
+            "enum": [
+              "now"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "due"
+        ],
+        "type": "object"
+      },
+      "RetentionAdvanceDueOnCommit": {
+        "description": "The namespace has no commit above its floor, so no advance becomes due before the\nnamespace's next commit.",
+        "properties": {
+          "due": {
+            "enum": [
+              "on_commit"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "due"
+        ],
+        "type": "object"
+      },
       "RevisionNo": {
         "description": "The number of one revision of a file's content. It increases with every new revision of the file, whether from a put, an append, a replacing copy, or a restore.",
         "format": "int64",
@@ -5508,6 +5707,115 @@
         "x-fern-sdk-group-name": [
           "maintenance",
           "diagnostics"
+        ],
+        "x-fern-sdk-method-name": "retrieve",
+        "x-loonfs-retry": "idempotent",
+        "x-loonfs-scope": "admin"
+      }
+    },
+    "/v0/maintenance/namespaces/{namespace_id}/due": {
+      "get": {
+        "description": "Returns the maintenance that the namespace's writer has due: a fold of the WAL tail, a metadata compaction unit, an advance of the retention floor under the namespace's retention window, and, on a server that builds the grep index, index work. Each item that isn't due yet reports when it becomes due, as a Unix time in milliseconds on the server's clock, as `on_commit` when the item has no time until the namespace's WAL tail grows, or as `no_window` for a retention advance on a namespace without a retention window. The report is a read. It reads the namespace's current manifest and WAL tail from the store, claims nothing, opens no writer session and writes nothing, so it costs the same whether or not the server has a writer session for the namespace (6 requests for an idle namespace whose manifest is cached). On a server that builds the grep index, the check of index work loads the namespace's newest manifest again (3 more requests), and for an active index it also reads the change feed above the index.",
+        "operationId": "get_due_maintenance",
+        "parameters": [
+          {
+            "description": "The namespace ID.",
+            "in": "path",
+            "name": "namespace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NamespaceId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DueMaintenanceResponse"
+                }
+              }
+            },
+            "description": "The namespace's due maintenance",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid namespace ID",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Namespace not found",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Namespace deleted",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/UnavailableResponse"
+          }
+        },
+        "summary": "Get the namespace's due maintenance",
+        "tags": [
+          "maintenance"
+        ],
+        "x-fern-request-name": "GetDueMaintenanceRequest",
+        "x-fern-sdk-group-name": [
+          "maintenance",
+          "due"
         ],
         "x-fern-sdk-method-name": "retrieve",
         "x-loonfs-retry": "idempotent",

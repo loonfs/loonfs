@@ -15,7 +15,7 @@ use super::handlers_inodes::{
     list_file_revisions_by_inode, list_inode_children,
 };
 use super::handlers_maintenance::{
-    release_writer_session, run_maintenance_job, run_pool_maintenance_job,
+    get_due_maintenance, release_writer_session, run_maintenance_job, run_pool_maintenance_job,
 };
 use super::handlers_namespace::{
     create_namespace, delete_namespace, fork_namespace, fork_namespace_for_rebase,
@@ -169,23 +169,24 @@ routes! {
 routes! {
     MAINTENANCE_ROUTES, add_maintenance_routes(state);
     "/v0/maintenance/namespaces/{namespace_id}/diagnostics" => { GET get_namespace_diagnostics },
+    "/v0/maintenance/namespaces/{namespace_id}/due" => { GET get_due_maintenance },
     "/v0/maintenance/namespaces/{namespace_id}/grep/index" => {
         GET get_grep_index = gated(
-            state.grep_worker.clone(),
+            state.grep_indexing.as_ref().map(|grep| grep.worker().clone()),
             get(get_grep_index),
             get(grep_index_not_maintained),
         ),
     },
     "/v0/maintenance/namespaces/{namespace_id}/grep/index/enable" => {
         POST enable_grep_index = gated(
-            state.grep_worker.clone(),
+            state.grep_indexing.as_ref().map(|grep| grep.worker().clone()),
             post(enable_grep_index),
             post(grep_index_not_maintained),
         ),
     },
     "/v0/maintenance/namespaces/{namespace_id}/grep/index/disable" => {
         POST disable_grep_index = gated(
-            state.grep_worker.clone(),
+            state.grep_indexing.as_ref().map(|grep| grep.worker().clone()),
             post(disable_grep_index),
             post(grep_index_not_maintained),
         ),

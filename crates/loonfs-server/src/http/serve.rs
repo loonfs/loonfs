@@ -130,14 +130,14 @@ pub async fn app(config: ValidatedServerConfig, options: AppConfig) -> Result<(R
         .grep
         .filter(|grep| grep.serve_queries)
         .map(|_| grep_service());
-    let grep_worker = config.grep.map(grep_worker);
+    let grep_indexing = config
+        .grep
+        .map(|grep| GrepIndexing::new(grep_worker(grep), grep_policy));
     let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
     let scheduler = Scheduler::new(
         config.scheduler_config(),
         Arc::clone(&namespaces),
-        grep_worker
-            .as_ref()
-            .map(|worker| GrepIndexing::new(worker.clone(), grep_policy)),
+        grep_indexing.clone(),
         metrics.recorder().as_ref(),
     );
     let http = HttpState::new(
@@ -158,7 +158,7 @@ pub async fn app(config: ValidatedServerConfig, options: AppConfig) -> Result<(R
             maintenance,
             direct_transfers,
             grep_service,
-            grep_worker,
+            grep_indexing,
             metrics,
             usage_recorder: None,
         },

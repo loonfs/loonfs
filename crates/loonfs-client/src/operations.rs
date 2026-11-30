@@ -86,6 +86,7 @@ pub(crate) const GET_NEXT_MERGE_RANGE: Operation = Operation::retry(Method::GET)
 pub(crate) const REPLAY_FORK: Operation = Operation::retry(Method::POST);
 pub(crate) const DELETE_NAMESPACE: Operation = Operation::once(Method::DELETE);
 pub(crate) const GET_NAMESPACE_DIAGNOSTICS: Operation = Operation::retry(Method::GET);
+pub(crate) const GET_DUE_MAINTENANCE: Operation = Operation::retry(Method::GET);
 pub(crate) const LIST_SNAPSHOT_RECORDS: Operation = Operation::retry(Method::GET);
 pub(crate) const GET_SNAPSHOT_RECORD: Operation = Operation::retry(Method::GET);
 pub(crate) const RUN_MAINTENANCE_JOB: Operation = Operation::once(Method::POST);
@@ -151,6 +152,7 @@ mod tests {
         ("replay_fork", REPLAY_FORK),
         ("delete_namespace", DELETE_NAMESPACE),
         ("get_namespace_diagnostics", GET_NAMESPACE_DIAGNOSTICS),
+        ("get_due_maintenance", GET_DUE_MAINTENANCE),
         ("list_snapshot_records", LIST_SNAPSHOT_RECORDS),
         ("get_snapshot_record", GET_SNAPSHOT_RECORD),
         ("run_maintenance_job", RUN_MAINTENANCE_JOB),

@@ -34,11 +34,12 @@ pub use gc::{
     RetainedCandidates, RetainedReason,
 };
 pub use maintenance::{
-    AdvanceRetentionRequest, AdvanceRetentionResponse, MetadataMaintenanceOutcome,
-    MetadataMaintenanceRequest, MetadataMaintenanceResponse, MetadataSkippedWork,
-    ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse, RunMaintenanceJobRequest,
-    RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
-    SetRetentionWindowRequest, SetRetentionWindowResponse,
+    AdvanceRetentionRequest, AdvanceRetentionResponse, DueMaintenance, DueMaintenanceResponse,
+    FoldDue, MetadataMaintenanceOutcome, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
+    MetadataSkippedWork, ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse,
+    RetentionAdvanceDue, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
+    RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse, SetRetentionWindowRequest,
+    SetRetentionWindowResponse,
 };
 pub use merges::{
     ForkNamespaceForRebaseRequest, MergeBound, MergeConflict, MergeConflictKind,

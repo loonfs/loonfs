@@ -6,9 +6,9 @@ use crate::render::write_stderr_warning;
 use http_body_util::BodyExt as _;
 use loonfs::{LoonFs, Maintenance, SharedObjectStore, Writable};
 use loonfs_client::{Body, Client, ClientConfig, TransportError};
-use loonfs_grep::{GrepService, GrepWorker};
+use loonfs_grep::{GramIndexBuildPolicy, GrepService, GrepWorker};
 use loonfs_http::{
-    AuthPolicy, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces,
+    AuthPolicy, GrepIndexing, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces,
     DEFAULT_MAX_CONCURRENT_DOWNLOADS, DEFAULT_MAX_CONCURRENT_UPLOADS, DEFAULT_REQUEST_DEADLINE_MS,
 };
 use loonfs_types::SecretString;
@@ -81,7 +81,13 @@ pub(crate) fn client(
             maintenance: host.maintenance.clone(),
             direct_transfers: None,
             grep_service: Some(Arc::new(grep_service)),
-            grep_worker: Some(host.grep_worker.clone()),
+            // The embedded profile builds the index under the default policy (see
+            // `wait_for_grep_index`), so its due report checks index work
+            // under that policy too.
+            grep_indexing: Some(GrepIndexing::new(
+                host.grep_worker.clone(),
+                GramIndexBuildPolicy::default(),
+            )),
             metrics: HttpMetrics::new(),
             usage_recorder: None,
         },

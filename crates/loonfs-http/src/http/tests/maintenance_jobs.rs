@@ -3,6 +3,7 @@
 //! jobs on a pool.
 
 use super::*;
+use crate::WriterSessions as _;
 use loonfs_objectstore::layout::{parse_object_key, DurableObjectFamily};
 use loonfs_test_support::ids::writer_id;
 use loonfs_test_support::stores::{RecordedOperation, RecordingStore};
@@ -31,6 +32,12 @@ async fn send(
         status,
         serde_json::from_slice(&bytes).expect("JSON response"),
     )
+}
+
+/// Reads the due report of `namespace_id`.
+async fn due(router: &axum::Router, namespace_id: &NamespaceId) -> (StatusCode, serde_json::Value) {
+    let uri = format!("/v0/maintenance/namespaces/{namespace_id}/due");
+    send(router, "GET", &uri, "").await
 }
 
 /// Writes enough folded commits to each namespace that a metadata
@@ -173,7 +180,8 @@ async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
 }
 
 #[tokio::test]
-async fn runtime_jobs_answer_a_missing_and_a_deleted_namespace_with_fixed_codes() {
+async fn runtime_jobs_and_the_due_report_return_fixed_codes_for_a_missing_and_a_deleted_namespace()
+{
     let directory = tempdir().expect("tempdir");
     let (router, state) = test_app(
         test_options(directory.path(), "maintenance-jobs"),
@@ -196,7 +204,7 @@ async fn runtime_jobs_answer_a_missing_and_a_deleted_namespace_with_fixed_codes(
         .await
         .expect("delete namespace");
 
-    let mut answers = Vec::new();
+    let mut results = Vec::new();
     for kind in ["metadata", "gc", "retention", "retention_window"] {
         for namespace_id in [&missing, &deleted] {
             let body = format!(r#"{{"kind":"{kind}"}}"#);
@@ -204,11 +212,16 @@ async fn runtime_jobs_answer_a_missing_and_a_deleted_namespace_with_fixed_codes(
             let code = body["code"]
                 .as_str()
                 .unwrap_or_else(|| body["kind"].as_str().expect("job kind"));
-            answers.push(format!("{kind} {namespace_id}: {} {code}", status.as_u16()));
+            results.push(format!("{kind} {namespace_id}: {} {code}", status.as_u16()));
         }
     }
+    for namespace_id in [&missing, &deleted] {
+        let (status, body) = due(&router, namespace_id).await;
+        let code = body["code"].as_str().expect("an error code");
+        results.push(format!("due {namespace_id}: {} {code}", status.as_u16()));
+    }
     assert_eq!(
-        answers,
+        results,
         [
             "metadata missing: 404 namespace_not_found",
             "metadata deleted: 410 namespace_deleted",
@@ -218,6 +231,8 @@ async fn runtime_jobs_answer_a_missing_and_a_deleted_namespace_with_fixed_codes(
             "retention deleted: 410 namespace_deleted",
             "retention_window missing: 404 namespace_not_found",
             "retention_window deleted: 410 namespace_deleted",
+            "due missing: 404 namespace_not_found",
+            "due deleted: 410 namespace_deleted",
         ]
     );
     state.runtime.shutdown().await.expect("shutdown writer");
@@ -460,4 +475,180 @@ async fn a_maintenance_job_for_a_namespace_another_runtime_writes_claims_it() {
         .await
         .expect_err("the displaced writer's next commit");
     assert_eq!(fenced.code(), loonfs::ErrorCode::WriterFenced);
+}
+
+/// The GET, HEAD and LIST requests, and the writes, that `store` recorded
+/// since its last reset.
+fn requests(store: &RecordingStore<LocalFsStore>) -> [usize; 4] {
+    let counts = store.counts();
+    [
+        counts.gets + counts.gets_with_metadata,
+        counts.heads,
+        counts.lists,
+        counts.puts + counts.deletes,
+    ]
+}
+
+/// Checks that the due report of an idle namespace reads the store, claims
+/// nothing and opens no session, and costs the same whether or not the
+/// server has a writer session for the namespace: 6 requests (4 GETs, a
+/// HEAD and a LIST), and 9 on a server that builds the grep index, whose
+/// check of index work loads the namespace's newest manifest again (2 GETs
+/// and a LIST). With the index enabled, the report shows its backfill due,
+/// which the check finds without a read of the change feed.
+#[tokio::test]
+async fn the_due_report_of_an_idle_namespace_costs_the_same_with_or_without_a_session() {
+    for (grep, idle_requests, enabled_requests) in [
+        (GrepHandles::Disabled, [4, 1, 1, 0], None),
+        (GrepHandles::ServeAndBuild, [6, 1, 2, 0], Some([6, 1, 2, 0])),
+    ] {
+        let directory = tempdir().expect("tempdir");
+        let store = Arc::new(RecordingStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::any(),
+        ));
+        let namespace = namespace_id("idle");
+        write_one_folded_commit(store.clone(), &namespace).await;
+        let mut options = test_options(directory.path(), "due-report");
+        options.grep = grep;
+        let (router, state, sessions) = fixtures::test_app_with_sessions(
+            options,
+            TestAppOptions {
+                store: Some(store.clone()),
+                ..TestAppOptions::default()
+            },
+        )
+        .await
+        .expect("app");
+        let index = grep.builds().then_some(false);
+        let report = |index: Option<bool>| {
+            let mut report = serde_json::json!({
+                "namespace_id": "idle",
+                "fold": {"due": "on_commit"},
+                "compaction": false,
+                "retention_advance": {"due": "no_window"},
+            });
+            if let Some(index) = index {
+                report["index"] = serde_json::json!(index);
+            }
+            report
+        };
+        // The first report loads the manifest into the manifest cache, as an
+        // earlier read does on a server that has run for a while.
+        assert_eq!(due(&router, &namespace).await.0, StatusCode::OK);
+
+        store.reset();
+        let (status, body) = due(&router, &namespace).await;
+        assert_eq!((status, &body), (StatusCode::OK, &report(index)));
+        assert_eq!(
+            requests(&store),
+            idle_requests,
+            "{grep:?} without a session"
+        );
+        assert!(
+            sessions.entry(&namespace).is_none(),
+            "the report opened a session"
+        );
+
+        // A session that commits and folds leaves the tail as the other
+        // runtime's fold did.
+        let writer = sessions.open(&namespace).await.expect("open the session");
+        writer
+            .put_file("/second", b"body", &loonfs_test_support::test_actor())
+            .await
+            .expect("put a file");
+        writer.fold_wal().await.expect("fold the tail");
+        assert_eq!(due(&router, &namespace).await.0, StatusCode::OK);
+        store.reset();
+        let (status, body) = due(&router, &namespace).await;
+        assert_eq!((status, &body), (StatusCode::OK, &report(index)));
+        assert_eq!(requests(&store), idle_requests, "{grep:?} with a session");
+        assert!(
+            writer.has_current_writer_position(),
+            "the session keeps its position"
+        );
+
+        if let Some(enabled_requests) = enabled_requests {
+            let uri = format!("/v0/maintenance/namespaces/{namespace}/grep/index/enable");
+            let (status, enabled) = send(&router, "POST", &uri, "").await;
+            assert_eq!(status, StatusCode::OK, "{enabled}");
+            assert_eq!(due(&router, &namespace).await.0, StatusCode::OK);
+            store.reset();
+            let (status, body) = due(&router, &namespace).await;
+            assert_eq!((status, &body), (StatusCode::OK, &report(Some(true))));
+            assert_eq!(
+                requests(&store),
+                enabled_requests,
+                "with a backfilling index"
+            );
+        }
+        drop(writer);
+        state.runtime.shutdown().await.expect("shutdown writer");
+    }
+}
+
+/// Writes one commit to a new namespace and folds it, through a runtime
+/// that shuts down before the test's app starts.
+async fn write_one_folded_commit(store: SharedObjectStore, namespace_id: &NamespaceId) {
+    let actor = loonfs_test_support::test_actor();
+    let writer = loonfs::test_support::writer(store, "history-writer").await;
+    writer
+        .create_namespace(namespace_id, &actor)
+        .await
+        .expect("create namespace");
+    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    namespace
+        .put_file("/file", b"body", &actor)
+        .await
+        .expect("put a file");
+    namespace.fold_wal().await.expect("fold the tail");
+    writer.shutdown().await.expect("shut down the writer");
+}
+
+/// Checks that the due report of an initializing namespace, whose creation
+/// stopped before its activation, returns `404 namespace_not_found`, as for a
+/// missing namespace.
+#[tokio::test]
+async fn the_due_report_of_an_initializing_namespace_is_not_found() {
+    use loonfs_test_support::stores::{FailStore, InjectedError, OperationSelector};
+
+    let directory = tempdir().expect("tempdir");
+    let namespace = namespace_id("half");
+    let store = Arc::new(FailStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::exact(loonfs_objectstore::keys::metadata_manifest_object(
+            &namespace,
+            &loonfs::ManifestNo(2),
+        )),
+        OperationSelector::Put,
+        InjectedError::Transport("activation".into()),
+    ));
+    let writer = loonfs::test_support::writer(store.clone(), "creator").await;
+    store.fail_all();
+    writer
+        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .await
+        .expect_err("the activation's put fails");
+    store.clear();
+    writer.shutdown().await.expect("shut down the creator");
+    let mut options = test_options(directory.path(), "due-initializing");
+    options.grep = GrepHandles::Disabled;
+    let (router, state) = test_app(
+        options,
+        TestAppOptions {
+            store: Some(store),
+            ..TestAppOptions::default()
+        },
+    )
+    .await
+    .expect("app");
+    let (status, body) = due(&router, &namespace).await;
+    assert_eq!(
+        (status, &body["code"]),
+        (
+            StatusCode::NOT_FOUND,
+            &serde_json::json!("namespace_not_found")
+        )
+    );
+    state.runtime.shutdown().await.expect("shutdown writer");
 }

@@ -435,6 +435,7 @@ fn command_kind_envelope_values_are_pinned() {
             "maintenance_snapshot_list",
         ),
         (CommandKind::MaintenanceFold, "maintenance_fold"),
+        (CommandKind::MaintenanceDue, "maintenance_due"),
         (
             CommandKind::MaintenanceRetentionAdvance,
             "maintenance_retention_advance",
@@ -504,6 +505,7 @@ fn management_command_model_uses_noun_families() {
         &[
             "metadata",
             "fold",
+            "due",
             "snapshot",
             "index",
             "retention",

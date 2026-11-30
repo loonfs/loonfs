@@ -1,5 +1,5 @@
-//! `loonfs maintenance` commands: the snapshot inventory, retention, GC,
-//! indexes, and the change feed.
+//! `loonfs maintenance` commands: the due report, the snapshot inventory,
+//! retention, GC, indexes, and the change feed.
 
 use super::context::{Invocation, NamespaceContext, ProfileContext};
 use super::output::{CommandData, CommandFailure, CommandOutput, MaintenanceRan};
@@ -25,6 +25,7 @@ pub(crate) async fn run_maintenance_command(
     match command {
         MaintenanceCommand::Metadata(args) => run_maintenance_metadata(invocation, args).await,
         MaintenanceCommand::Fold => run_maintenance_fold(invocation).await,
+        MaintenanceCommand::Due => run_maintenance_due(invocation).await,
         MaintenanceCommand::Snapshot { command } => match command {
             MaintenanceSnapshotCommand::List(args) => {
                 run_maintenance_snapshot_list(invocation, args).await
@@ -106,6 +107,18 @@ async fn maintain_metadata(
         &context,
         RunMaintenanceJobResponse::Metadata(response),
     ))
+}
+
+async fn run_maintenance_due(invocation: &Invocation) -> Result<CommandOutput, CommandFailure> {
+    let context = NamespaceContext::resolve(invocation, None).await?;
+    let response = context
+        .profile
+        .target
+        .client
+        .get_due_maintenance(context.namespace())
+        .await
+        .map_err(|error| context.fail(error))?;
+    Ok(context.output(CommandData::DueMaintenance(response)))
 }
 
 async fn run_maintenance_gc(invocation: &Invocation) -> Result<CommandOutput, CommandFailure> {

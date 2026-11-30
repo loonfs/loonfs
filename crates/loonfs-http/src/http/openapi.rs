@@ -71,6 +71,7 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
         crate::http::handlers_filesystem::list_diff,
         crate::http::handlers_snapshots::list_snapshot_records,
         crate::http::handlers_snapshots::get_snapshot_record,
+        crate::http::handlers_maintenance::get_due_maintenance,
         crate::http::handlers_maintenance::run_maintenance_job,
         crate::http::handlers_maintenance::run_pool_maintenance_job,
         crate::http::handlers_maintenance::release_writer_session,

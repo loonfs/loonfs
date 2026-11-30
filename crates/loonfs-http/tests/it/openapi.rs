@@ -759,6 +759,46 @@ fn openapi_publishes_namespace_diagnostics_in_the_maintenance_api_group() {
     );
 }
 
+/// Checks that the due report is an idempotent `admin` read in the
+/// maintenance API group, whose items are tagged with `due` and whose index
+/// work is optional.
+#[test]
+fn openapi_publishes_the_due_report_as_an_idempotent_admin_read() {
+    let spec: Value = serde_json::from_str(
+        &std::fs::read_to_string(OPENAPI_JSON_PATH).expect("read static openapi json"),
+    )
+    .expect("parse openapi json");
+    let operation = &spec["paths"]["/v0/maintenance/namespaces/{namespace_id}/due"]["get"];
+    assert_eq!(operation["operationId"], "get_due_maintenance");
+    assert_eq!(operation["x-loonfs-scope"], "admin");
+    assert_eq!(operation["x-loonfs-retry"], "idempotent");
+    assert_eq!(operation["tags"], serde_json::json!(["maintenance"]));
+    assert_eq!(
+        operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/DueMaintenanceResponse"
+    );
+    let report = &spec["components"]["schemas"]["DueMaintenanceResponse"];
+    assert_eq!(
+        required_fields(report),
+        BTreeSet::from(["compaction", "fold", "namespace_id", "retention_advance"])
+    );
+    for (name, states) in [
+        ("FoldDue", vec!["at", "now", "on_commit"]),
+        (
+            "RetentionAdvanceDue",
+            vec!["at", "no_window", "now", "on_commit"],
+        ),
+    ] {
+        let mapping = spec["components"]["schemas"][name]["discriminator"]["mapping"]
+            .as_object()
+            .unwrap_or_else(|| panic!("`{name}` is a union tagged with `due`"));
+        assert_eq!(
+            mapping.keys().map(String::as_str).collect::<Vec<_>>(),
+            states
+        );
+    }
+}
+
 /// Checks that the release route is an idempotent `admin` operation in the
 /// maintenance API group that takes no body and returns the release's outcome.
 #[test]

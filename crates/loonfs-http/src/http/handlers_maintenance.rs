@@ -1,7 +1,8 @@
-//! The maintenance job handlers of a namespace and of a pool, and the
-//! release of a namespace's writer session.
+//! The due report of a namespace, the maintenance job handlers of a
+//! namespace and of a pool, and the release of a namespace's writer session.
 
 use super::error::ApiResponseError;
+use super::handlers_query::map_grep_error;
 
 use super::{AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoBody, NoQuery};
 use axum::extract::State;
@@ -13,11 +14,63 @@ use loonfs::{
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
-    Context, GcRequest, PoolId, ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse,
-    RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
-    RunPoolMaintenanceJobResponse,
+    Context, DueMaintenanceResponse, GcRequest, PoolId, ReleaseWriterSessionOutcome,
+    ReleaseWriterSessionResponse, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
+    RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
 };
 use std::sync::Arc;
+
+#[cfg_attr(
+    feature = "openapi",
+    utoipa::path(
+        get,
+        operation_id = "get_due_maintenance",
+        extensions(
+            ("x-loonfs-retry" = json!("idempotent")),
+            ("x-loonfs-scope" = json!("admin")),
+            ("x-fern-sdk-group-name" = json!(["maintenance", "due"])),
+            ("x-fern-sdk-method-name" = json!("retrieve")),
+            ("x-fern-request-name" = json!("GetDueMaintenanceRequest")),
+        ),
+        path = "/v0/maintenance/namespaces/{namespace_id}/due",
+        tag = "maintenance",
+        summary = "Get the namespace's due maintenance",
+        description = "Returns the maintenance that the namespace's writer has due: a fold of the WAL tail, a metadata compaction unit, an advance of the retention floor under the namespace's retention window, and, on a server that builds the grep index, index work. Each item that isn't due yet reports when it becomes due, as a Unix time in milliseconds on the server's clock, as `on_commit` when the item has no time until the namespace's WAL tail grows, or as `no_window` for a retention advance on a namespace without a retention window. The report is a read. It reads the namespace's current manifest and WAL tail from the store, claims nothing, opens no writer session and writes nothing, so it costs the same whether or not the server has a writer session for the namespace (6 requests for an idle namespace whose manifest is cached). On a server that builds the grep index, the check of index work loads the namespace's newest manifest again (3 more requests), and for an active index it also reads the change feed above the index.",
+        params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace ID.")),
+        responses(
+            (status = 200, description = "The namespace's due maintenance", body = DueMaintenanceResponse),
+            (status = 400, description = "Invalid namespace ID", body = ErrorResponse),
+            (status = 401, description = "Unauthorized", body = ErrorResponse),
+            (status = 404, description = "Namespace not found", body = ErrorResponse),
+            (status = 410, description = "Namespace deleted", body = ErrorResponse),
+            crate::http::openapi::UnavailableResponses
+        )
+    )
+)]
+pub(super) async fn get_due_maintenance(
+    State(state): State<Arc<HttpState>>,
+    NamespaceIdPath(namespace_id): NamespaceIdPath,
+    AppQuery(_): AppQuery<NoQuery>,
+) -> Result<Json<DueMaintenanceResponse>, ApiResponseError> {
+    let maintenance = state
+        .maintenance
+        .due_maintenance(&namespace_id)
+        .await
+        .map_err(ApiResponseError::runtime)?;
+    let index = match &state.grep_indexing {
+        Some(grep) => Some(
+            grep.index_due(&namespace_id)
+                .await
+                .map_err(map_grep_error)?,
+        ),
+        None => None,
+    };
+    Ok(Json(DueMaintenanceResponse {
+        namespace_id,
+        maintenance,
+        index,
+    }))
+}
 
 #[cfg_attr(
     feature = "openapi",

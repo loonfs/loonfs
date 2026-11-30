@@ -6,9 +6,10 @@ use loonfs_merge::{
     MergeFailure, MergeSessionOutcome, MergeSessionState, MergeSessionStatus, MAX_NEW_FORKS,
 };
 use loonfs_types::{
-    CommitSeq, DeleteNamespaceResponse, DeleteSnapshotResponse, GrepIndex, ListChangesResponse,
-    ListNamespacesResponse, ListSnapshotRecordsResponse, ListSnapshotsResponse,
-    MetadataMaintenanceOutcome, MetadataSkippedWork, NamespaceMetadata, ProbeStoreResponse,
+    CommitSeq, DeleteNamespaceResponse, DeleteSnapshotResponse, DueMaintenance,
+    DueMaintenanceResponse, FoldDue, GrepIndex, ListChangesResponse, ListNamespacesResponse,
+    ListSnapshotRecordsResponse, ListSnapshotsResponse, MetadataMaintenanceOutcome,
+    MetadataSkippedWork, NamespaceMetadata, ProbeStoreResponse, RetentionAdvanceDue,
     RunMaintenanceJobResponse, RunPoolMaintenanceJobResponse, Snapshot,
 };
 use loonfs_types::{MergeConflict, MergeConflictKind};
@@ -292,6 +293,39 @@ pub(super) fn human_grep_index_status(response: &GrepIndex) -> String {
         summary.push_str("; a reorganization is in progress");
     }
     summary
+}
+
+/// Returns one line for each item of a namespace's due report.
+pub(super) fn human_due_maintenance(response: &DueMaintenanceResponse) -> String {
+    let DueMaintenance {
+        fold,
+        compaction,
+        retention_advance,
+    } = response.maintenance;
+    let fold = match fold {
+        FoldDue::Now => "due now".to_owned(),
+        FoldDue::At { due_at_ms } => format!("due at {}", format_utc_ms(due_at_ms)),
+        FoldDue::OnCommit => "not due by age (no commit in the tail)".to_owned(),
+        FoldDue::Unknown => "state unknown to this CLI".to_owned(),
+    };
+    let retention_advance = match retention_advance {
+        RetentionAdvanceDue::Now => "due now".to_owned(),
+        RetentionAdvanceDue::At { due_at_ms } => format!("due at {}", format_utc_ms(due_at_ms)),
+        RetentionAdvanceDue::OnCommit => "no commit above the floor".to_owned(),
+        RetentionAdvanceDue::NoWindow => "no retention window".to_owned(),
+        RetentionAdvanceDue::Unknown => "state unknown to this CLI".to_owned(),
+    };
+    let due = |due: bool| if due { "due now" } else { "not due" };
+    let mut lines = vec![
+        format!("due maintenance for {}", response.namespace_id),
+        format!("fold: {fold}"),
+        format!("compaction: {}", due(compaction)),
+        format!("retention advance: {retention_advance}"),
+    ];
+    if let Some(index) = response.index {
+        lines.push(format!("index: {}", due(index)));
+    }
+    lines.join("\n")
 }
 
 /// Returns the line that `loonfs merge` prints for one step of its session.

@@ -121,8 +121,7 @@ impl Scheduler {
                 .any();
             let index_due = match &inner.grep {
                 Some(grep) if !due => grep
-                    .worker
-                    .index_due(namespace_id, grep.policy)
+                    .index_due(namespace_id)
                     .await
                     .map_err(|error| CallFailure::error(error.code(), error))?,
                 _ => false,

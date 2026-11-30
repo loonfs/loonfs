@@ -830,7 +830,7 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_for_the_steps() {
             maintenance: server.runtime.maintenance(),
             direct_transfers: None,
             grep_service: None,
-            grep_worker: None,
+            grep_indexing: None,
             metrics: crate::HttpMetrics::new(),
             usage_recorder: None,
         },

@@ -181,7 +181,7 @@ pub(super) async fn get_capabilities(
     set_feature(
         &mut capabilities,
         FEATURE_MAINTENANCE_GREP_INDEX,
-        state.options.serves_maintenance && state.grep_worker.is_some(),
+        state.options.serves_maintenance && state.grep_indexing.is_some(),
     );
     if state.grep_service.is_some() {
         capabilities.api_groups.push(API_GROUP_QUERY_V0.to_owned());

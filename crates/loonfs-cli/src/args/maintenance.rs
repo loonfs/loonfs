@@ -22,6 +22,14 @@ pub(crate) enum MaintenanceCommand {
     /// On an embedded profile, the command runs as the namespace's writer,
     /// so it fences a server that writes the namespace.
     Fold,
+    /// Show the maintenance that the namespace's writer has due, and when
+    /// each item that isn't due yet becomes due.
+    ///
+    /// The items are a fold, a metadata compaction unit, a retention advance
+    /// under the namespace's window, and, on a server that builds the grep
+    /// index, index work. The command reads the namespace and writes
+    /// nothing, so it claims nothing, on an embedded profile too.
+    Due,
     /// List the snapshot inventory: every snapshot, user snapshots and fork snapshots.
     Snapshot {
         #[command(subcommand)]

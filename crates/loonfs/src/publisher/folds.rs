@@ -6,7 +6,7 @@ use super::worker::elapsed_ms_from;
 use super::NamespacePublisher;
 use crate::runtime_core::RuntimeCore;
 use crate::trace::phase_span;
-use crate::{CoreError, Error, FoldWalOutcome, Result};
+use crate::{CoreError, Error, FoldDue, FoldWalOutcome, Result};
 use loonfs_core::control::{
     Held, LoadedManifest, NamespaceReadAnchor, NamespaceStorageDiagnostics,
 };
@@ -163,18 +163,6 @@ impl From<&NamespaceReadAnchor> for WalTailState {
     }
 }
 
-/// When a fold of a WAL tail is due.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum FoldDue {
-    /// The tail has reached a fold threshold or the fold age.
-    Now,
-    /// The tail's oldest commit reaches the fold age at `due_at_ms`, on the
-    /// wall clock.
-    At { due_at_ms: u64 },
-    /// The tail has no commit, so only a larger tail makes a fold due.
-    OnGrowth,
-}
-
 /// Returns when a fold of `tail` is due at `now_ms`, on the runtime's wall
 /// clock: once the tail reaches `max_wal_tail_objects` WAL objects,
 /// `FOLD_AT_WAL_BYTES`, or the inline fold trigger of the runtime's inline
@@ -200,7 +188,7 @@ pub(crate) fn fold_due(
         _ if due_now => FoldDue::Now,
         Some(due_at_ms) if now_ms >= due_at_ms => FoldDue::Now,
         Some(due_at_ms) => FoldDue::At { due_at_ms },
-        None => FoldDue::OnGrowth,
+        None => FoldDue::OnCommit,
     }
 }
 
@@ -566,7 +554,9 @@ impl NamespacePublisher {
         let fold_due_at_ms = match fold_due(core, max_wal_tail_objects, &tail, now_ms) {
             FoldDue::Now => return Ok(None),
             FoldDue::At { due_at_ms } => Some(due_at_ms),
-            FoldDue::OnGrowth => None,
+            // The runtime's own check never returns the state of a newer
+            // server, which a client decodes.
+            FoldDue::OnCommit | FoldDue::Unknown => None,
         };
         Ok(Some(NamespaceFold::NotDue {
             fold_due_at_ms,

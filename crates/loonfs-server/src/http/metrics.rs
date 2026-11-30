@@ -10,7 +10,7 @@ use self::prometheus::{render_snapshot, write_counter, write_gauge};
 use super::AppState;
 use loonfs::PermitCounts;
 use loonfs_grep::GrepPublicationStats;
-use loonfs_http::RequestLimit;
+use loonfs_http::{GrepIndexing, RequestLimit};
 
 /// Renders the recorder's snapshot, then the values that a scrape reads from
 /// the server's state, such as the caches' stats and the free transfer slots.
@@ -23,7 +23,7 @@ pub(super) fn render(state: &AppState) -> String {
     if let Some(service) = &http.grep_service {
         render_grep_block_cache(&mut rendered, &service.block_cache_stats());
     }
-    let grep_worker = http.grep_worker.as_ref();
+    let grep_worker = http.grep_indexing.as_ref().map(GrepIndexing::worker);
     if let Some(worker) = grep_worker {
         render_grep_worker_block_cache(&mut rendered, &worker.block_cache_stats());
     }

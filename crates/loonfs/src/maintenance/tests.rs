@@ -793,6 +793,150 @@ async fn a_window_advance_reports_when_the_next_one_moves_the_floor() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that the due report states when each item becomes due: a fold at
+/// the fold age of the tail's oldest commit, or after a commit for a tail
+/// without one, and a retention advance under the window now, at the time
+/// that an advance's plan reports, after a commit when the namespace has no
+/// commit above its floor, or never without a window.
+#[tokio::test]
+async fn the_due_report_states_when_each_item_becomes_due() {
+    use crate::{CommitSeq, FoldDue, RetentionAdvanceDue, RetentionTarget};
+
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let clock = Arc::new(ManualClock::new(10 * DAY_MS));
+    let writer = windowed_writer(store, &clock, "writer").await;
+    let windowed = namespace_id("windowed");
+    let session = folded_history(&writer, &clock, &windowed, &[10 * DAY_MS, 11 * DAY_MS]).await;
+    let maintenance = writer.maintenance();
+    let due = async |namespace: &NamespaceId| {
+        maintenance
+            .due_maintenance(namespace)
+            .await
+            .expect("the due report")
+    };
+
+    // At day 12.5, commit 1 is older than the two-day window.
+    clock.set_ms(25 * DAY_MS / 2);
+    let report = due(&windowed).await;
+    assert_eq!(report.fold, FoldDue::OnCommit, "the fold left no tail");
+    assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
+    assert!(report.any());
+    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
+    // The report and the advance's response agree on when commit 2 is a
+    // window old.
+    let report = due(&windowed).await;
+    assert_eq!(
+        report.retention_advance,
+        RetentionAdvanceDue::At {
+            due_at_ms: 13 * DAY_MS
+        }
+    );
+    assert_eq!(advanced.next_due_at_ms, Some(13 * DAY_MS));
+
+    // At day 13.5, the advance reaches the head, and nothing above the floor
+    // waits for the window until a commit.
+    clock.set_ms(27 * DAY_MS / 2);
+    advance_toward(&session, RetentionTarget::Window).await;
+    assert_eq!(
+        due(&windowed).await.retention_advance,
+        RetentionAdvanceDue::OnCommit
+    );
+    let actor = loonfs_test_support::test_actor();
+    session.put_file("/c", b"body", &actor).await.expect("put");
+    let report = due(&windowed).await;
+    let fold_age_ms = crate::RuntimeConfig::default().fold_age_ms.get();
+    assert_eq!(
+        report.fold,
+        FoldDue::At {
+            due_at_ms: 27 * DAY_MS / 2 + fold_age_ms
+        }
+    );
+    assert_eq!(
+        report.retention_advance,
+        RetentionAdvanceDue::At {
+            due_at_ms: 31 * DAY_MS / 2
+        }
+    );
+    assert!(!report.any(), "{report:?}");
+
+    let unwindowed = folded_history(&writer, &clock, &namespace_id("unwindowed"), &[]).await;
+    unwindowed
+        .set_retention_window(None)
+        .await
+        .expect("clear the window");
+    assert_eq!(
+        due(&namespace_id("unwindowed")).await.retention_advance,
+        RetentionAdvanceDue::NoWindow
+    );
+    drop((session, unwindowed));
+    writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks the two due states that need a tail at the fold age: a fold is due
+/// now once the tail's oldest commit reaches the fold age, and when that
+/// commit is also older than the window but still unfolded, the retention
+/// advance reports a time that isn't in the future while the floor can't
+/// move, and the fold alone makes `any()` true.
+#[tokio::test]
+async fn an_old_unfolded_commit_makes_the_fold_due_now_and_the_advance_due_in_the_past() {
+    use crate::{FoldDue, RetentionAdvanceDue};
+
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let clock = Arc::new(ManualClock::new(10 * DAY_MS));
+    let writer = windowed_writer(store, &clock, "writer").await;
+    let windowed = namespace_id("windowed");
+    let session = folded_history(&writer, &clock, &windowed, &[]).await;
+    let actor = loonfs_test_support::test_actor();
+    session.put_file("/a", b"body", &actor).await.expect("put");
+    let maintenance = writer.maintenance();
+
+    // A fold age later, the commit's fold is due and the window keeps it.
+    let fold_age_ms = crate::RuntimeConfig::default().fold_age_ms.get();
+    clock.set_ms(10 * DAY_MS + fold_age_ms);
+    let report = maintenance
+        .due_maintenance(&windowed)
+        .await
+        .expect("report");
+    assert_eq!(report.fold, FoldDue::Now);
+    assert_eq!(
+        report.retention_advance,
+        RetentionAdvanceDue::At {
+            due_at_ms: 12 * DAY_MS
+        }
+    );
+    assert!(report.any(), "the fold is due");
+
+    // Three days later, the commit is older than the window but unfolded, so
+    // the advance's time has passed and the floor still can't move.
+    clock.set_ms(13 * DAY_MS);
+    let report = maintenance
+        .due_maintenance(&windowed)
+        .await
+        .expect("report");
+    assert_eq!(report.fold, FoldDue::Now);
+    assert_eq!(
+        report.retention_advance,
+        RetentionAdvanceDue::At {
+            due_at_ms: 12 * DAY_MS
+        }
+    );
+    assert!(report.any(), "the fold is due");
+    // After the fold, the advance moves the floor.
+    session.fold_wal().await.expect("fold the tail");
+    let report = maintenance
+        .due_maintenance(&windowed)
+        .await
+        .expect("report");
+    assert_eq!(report.fold, FoldDue::OnCommit);
+    assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
+    assert!(report.any(), "the advance is due");
+    drop(session);
+    writer.shutdown().await.expect("shutdown");
+}
+
 /// Checks that the other targets report the next advance under the window
 /// too: a sequence target below the head that moves the floor reads no
 /// commit above it and reports the advance's clock, and a cutoff or a head
