@@ -1,7 +1,7 @@
 //! Basic end-to-end HTTP namespace and file flows.
 
 use crate::common::http_split_support::*;
-use crate::common::start_server;
+use crate::common::{app, start_server};
 use loonfs::publish::{
     MAX_COMMIT_CONTENT_TOKENS, MAX_COMMIT_MESSAGE_BYTES, MAX_COMMIT_OPERATIONS,
     MAX_COMMIT_PRECONDITIONS,
@@ -506,4 +506,104 @@ async fn http_namespace_fork_uses_the_snapshot_sequence() {
         "a fork of a snapshot keeps its manifest 1 with its fork point snapshot"
     );
     harness.server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_maintenance_surface_keeps_filesystem_and_query_routes_served() {
+    use axum::http::StatusCode;
+    use loonfs_types::CapabilityDocument;
+    use tower::ServiceExt;
+
+    let temp_dir = tempdir().expect("tempdir");
+    let mut config = test_config(
+        temp_dir.path().join("store"),
+        "hidden-maintenance-writer",
+        "hidden-maintenance",
+    );
+    config.serves_maintenance = false;
+    let (router, state) = app(config).await;
+
+    let capabilities_response = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v0/capabilities")
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .header("Loonfs-Context", "service")
+                .header("Loonfs-Actor", "test-actor")
+                .body(axum::body::Body::empty())
+                .expect("capabilities request"),
+        )
+        .await
+        .expect("capabilities response");
+    assert_eq!(capabilities_response.status(), StatusCode::OK);
+    let capabilities_body = axum::body::to_bytes(capabilities_response.into_body(), usize::MAX)
+        .await
+        .expect("capabilities body");
+    let capabilities: CapabilityDocument =
+        serde_json::from_slice(&capabilities_body).expect("capability document");
+    assert_eq!(
+        capabilities.api_groups,
+        vec![
+            API_GROUP_FILESYSTEM_V0.to_owned(),
+            API_GROUP_QUERY_V0.to_owned(),
+        ]
+    );
+    assert!(!capabilities
+        .features
+        .keys()
+        .any(|feature| feature.starts_with("maintenance.")));
+    capabilities
+        .validate()
+        .expect("the capability document is well formed");
+
+    let diagnostics_response = router
+        .clone()
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/v0/maintenance/namespaces/hidden/diagnostics")
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .header("Loonfs-Context", "service")
+                .header("Loonfs-Actor", "test-actor")
+                .body(axum::body::Body::empty())
+                .expect("diagnostics request"),
+        )
+        .await
+        .expect("diagnostics response");
+    assert_eq!(diagnostics_response.status(), StatusCode::NOT_FOUND);
+    let diagnostics_body = axum::body::to_bytes(diagnostics_response.into_body(), usize::MAX)
+        .await
+        .expect("diagnostics body");
+    let diagnostics_error: serde_json::Value =
+        serde_json::from_slice(&diagnostics_body).expect("diagnostics error");
+    assert_eq!(diagnostics_error["code"], "route_not_found");
+    assert!(diagnostics_error.get("feature").is_none());
+
+    let namespace_id = namespace_id("hidden");
+    state
+        .http
+        .runtime
+        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .await
+        .expect("create namespace");
+    let commit_response = router
+        .oneshot(
+            axum::http::Request::builder()
+                .method(axum::http::Method::POST)
+                .uri("/v0/namespaces/hidden/commits")
+                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
+                .header("Loonfs-Context", "service")
+                .header("Loonfs-Actor", "test-actor")
+                .header(axum::http::header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    r#"{
+                        "commit_id":"hidden-maintenance-commit",
+                        "operations":[{"kind":"create_directory","path":"/docs"}]
+                    }"#,
+                ))
+                .expect("commit request"),
+        )
+        .await
+        .expect("commit response");
+    assert_eq!(commit_response.status(), StatusCode::OK);
 }

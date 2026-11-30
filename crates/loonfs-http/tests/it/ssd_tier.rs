@@ -1,10 +1,10 @@
-//! What the SSD tier of the metadata segment cache keeps from one server to
+//! What the SSD tier of the metadata segment cache keeps from one host to
 //! the next.
 
 use crate::common::http_split_support::*;
-use crate::common::{collect_path_entries, scrape, series, start_graceful_server};
+use crate::common::{collect_path_entries, scrape, series, start_graceful_server, HostConfig};
+use loonfs::{MetadataCache, SsdSegmentBlocks};
 use loonfs_client::NamespacePath;
-use loonfs_server::{MetadataCacheConfig, MetadataCacheSsdConfig, ServerConfig};
 use loonfs_test_support::ids::namespace_id;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
@@ -19,7 +19,7 @@ fn gets(scrape: &BTreeMap<String, f64>, tier: &str, result: &str) -> f64 {
     )
 }
 
-/// The ranged GETs of metadata segments that the server sent to the store.
+/// The ranged GETs of metadata segments that the host sent to the store.
 fn segment_gets(scrape: &BTreeMap<String, f64>) -> f64 {
     scrape
         .get(
@@ -30,45 +30,42 @@ fn segment_gets(scrape: &BTreeMap<String, f64>) -> f64 {
         .unwrap_or(0.0)
 }
 
-/// A server that keeps its objects in `store_root` and its SSD tier in
+/// A host that keeps its objects in `store_root` and its SSD tier in
 /// `ssd_root`.
 ///
-/// Maintenance is serve-only, so the two servers read the same manifest. A
-/// fold between them would publish segments that the first server never
+/// Maintenance is serve-only, so the two hosts read the same manifest. A
+/// fold between them would publish segments that the first host never
 /// read, and a miss on those would say nothing about the tier.
-fn config_with_ssd_tier(store_root: &Path, ssd_root: &Path, writer_id: &str) -> ServerConfig {
-    ServerConfig {
-        collection_pass: false,
-        send_operations: false,
-        metadata_cache: MetadataCacheConfig {
-            ssd: Some(MetadataCacheSsdConfig {
-                directory: ssd_root.display().to_string(),
-                max_segment_bytes: NonZeroUsize::new(64 * 1024 * 1024).expect("nonzero"),
-            }),
-            ..MetadataCacheConfig::default()
-        },
-        ..test_config(store_root.to_path_buf(), writer_id, "ssd-tier")
-    }
+async fn config_with_ssd_tier(store_root: &Path, ssd_root: &Path, writer_id: &str) -> HostConfig {
+    let ssd = SsdSegmentBlocks::open(
+        ssd_root,
+        NonZeroUsize::new(64 * 1024 * 1024).expect("nonzero"),
+    )
+    .await
+    .expect("open the ssd tier");
+    let mut config = test_config(store_root.to_path_buf(), writer_id, "ssd-tier");
+    config.scheduler.collection_pass = false;
+    config.scheduler.send_operations = false;
+    config.metadata_cache = Some(MetadataCache::builder().ssd_segment_blocks(ssd).build());
+    config
 }
 
-/// Checks that a server with an SSD tier writes the blocks it reads to
-/// disk, and that a server restarted over the same directory reads them
-/// from disk: its first reads hit the SSD tier and send no GET for a
-/// metadata segment, while a server without the tier sends GETs for the
+/// Checks that a host with an SSD tier writes the blocks it reads to
+/// disk, and that a host restarted over the same directory reads them
+/// from disk. Its first reads hit the SSD tier and send no GET for a
+/// metadata segment, while a host without the tier sends GETs for the
 /// same reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restarted_server_reads_its_metadata_blocks_from_the_ssd_tier() {
+async fn a_restarted_host_reads_its_metadata_blocks_from_the_ssd_tier() {
     let store_dir = tempdir().expect("store tempdir");
     let ssd_dir = tempdir().expect("ssd tempdir");
     let store_root = store_dir.path().join("store");
     let namespace = namespace_id("warm");
     let listing = NamespacePath::parse("warm", "/docs").expect("parse path");
 
-    let first = start_graceful_server(config_with_ssd_tier(
-        &store_root,
-        ssd_dir.path(),
-        "ssd-tier-first",
-    ))
+    let first = start_graceful_server(
+        config_with_ssd_tier(&store_root, ssd_dir.path(), "ssd-tier-first").await,
+    )
     .await;
     first
         .client
@@ -115,11 +112,9 @@ async fn a_restarted_server_reads_its_metadata_blocks_from_the_ssd_tier() {
     // Shutting down closes the SSD tier, which writes the blocks it queued.
     first.shut_down().await;
 
-    let second = start_graceful_server(config_with_ssd_tier(
-        &store_root,
-        ssd_dir.path(),
-        "ssd-tier-second",
-    ))
+    let second = start_graceful_server(
+        config_with_ssd_tier(&store_root, ssd_dir.path(), "ssd-tier-second").await,
+    )
     .await;
     let found = scrape(&second.server_url, Some("test-token")).expect("scrape at startup");
     assert!(series(&found, "loonfs_segment_cache_retained_stored_bytes") > 0.0);
@@ -150,12 +145,10 @@ async fn a_restarted_server_reads_its_metadata_blocks_from_the_ssd_tier() {
     );
     second.shut_down().await;
 
-    let without_tier = start_graceful_server(ServerConfig {
-        collection_pass: false,
-        send_operations: false,
-        ..test_config(store_root.clone(), "ssd-tier-without", "ssd-tier")
-    })
-    .await;
+    let mut without_tier = test_config(store_root.clone(), "ssd-tier-without", "ssd-tier");
+    without_tier.scheduler.collection_pass = false;
+    without_tier.scheduler.send_operations = false;
+    let without_tier = start_graceful_server(without_tier).await;
     let cold = collect_path_entries(&without_tier.client, &listing, &Default::default())
         .await
         .expect("list from a server without the tier");

@@ -1,7 +1,7 @@
-//! What a scrape of a running server actually returns.
+//! What a scrape of a running host actually returns.
 
 use crate::common::http_split_support::*;
-use crate::common::{scrape, series, start_server};
+use crate::common::{app, scrape, series, start_server};
 use loonfs_client::NamespacePath;
 use loonfs_test_support::http::raw_agent;
 use loonfs_test_support::ids::namespace_id;
@@ -146,4 +146,76 @@ async fn unmatched_paths_share_one_route_label() {
     assert!(scraped.keys().all(|series| !series.contains("wp-login")));
 
     harness.server.abort();
+}
+
+/// Checks that a scrape renders every counter and gauge of the metadata
+/// cache and the grep cache exactly once, so the recorder's snapshot
+/// doesn't include a second copy of any of them.
+#[tokio::test]
+async fn runtime_and_grep_cache_metrics_render_from_the_cache_stats() {
+    let temp_dir = tempdir().expect("tempdir");
+    let (_router, host) = app(test_config(
+        temp_dir.path().join("store"),
+        "cache-metrics-writer",
+        "cache-metrics",
+    ))
+    .await;
+    assert!(
+        host.http.grep_service.is_some(),
+        "the test config serves grep"
+    );
+    let rendered = loonfs_http::render_metrics(&host.http);
+
+    for name in [
+        "loonfs_head_cache_gets_total",
+        "loonfs_head_cache_evictions_total",
+        "loonfs_head_cache_evicted_decoded_bytes_total",
+        "loonfs_head_cache_rejections_total",
+        "loonfs_head_cache_rejected_decoded_bytes_total",
+        "loonfs_segment_cache_gets_total",
+        "loonfs_segment_cache_inserts_total",
+        "loonfs_segment_cache_evictions_total",
+        "loonfs_segment_cache_rejections_total",
+        "loonfs_segment_cache_filter_skips_total",
+        "loonfs_segment_cache_filter_false_positives_total",
+        "loonfs_manifest_cache_gets_total",
+        "loonfs_manifest_cache_inserts_total",
+        "loonfs_manifest_cache_evictions_total",
+        "loonfs_manifest_cache_rejections_total",
+        "loonfs_wal_tail_cache_gets_total",
+        "loonfs_wal_tail_cache_inserts_total",
+        "loonfs_wal_tail_cache_evictions_total",
+        "loonfs_wal_tail_cache_evicted_decoded_bytes_total",
+        "loonfs_wal_tail_cache_rejections_total",
+        "loonfs_wal_tail_cache_rejected_decoded_bytes_total",
+        "loonfs_content_object_cache_gets_total",
+        "loonfs_content_object_cache_inserts_total",
+        "loonfs_content_object_cache_evictions_total",
+        "loonfs_grep_cache_gets_total",
+        "loonfs_grep_cache_inserts_total",
+        "loonfs_grep_cache_evictions_total",
+        "loonfs_grep_publications_total",
+    ] {
+        assert_eq!(
+            rendered
+                .matches(&format!("# TYPE {name} counter\n"))
+                .count(),
+            1,
+            "counter `{name}`"
+        );
+    }
+    for name in [
+        "loonfs_segment_cache_retained_decoded_bytes",
+        "loonfs_manifest_cache_retained_decoded_bytes",
+        "loonfs_head_cache_retained_decoded_bytes",
+        "loonfs_wal_tail_cache_retained_decoded_bytes",
+        "loonfs_content_object_cache_retained_decoded_bytes",
+        "loonfs_grep_cache_retained_decoded_bytes",
+    ] {
+        assert_eq!(
+            rendered.matches(&format!("# TYPE {name} gauge\n")).count(),
+            1,
+            "gauge `{name}`"
+        );
+    }
 }

@@ -49,6 +49,8 @@ loonfs-core = { workspace = true, features = ["test-support"] }
 loonfs-test-support.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "test-util"] }
+# The logging tests install a subscriber that captures the request events.
+tracing-subscriber.workspace = true
 ureq.workspace = true
 
 [features]

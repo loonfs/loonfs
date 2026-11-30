@@ -8,7 +8,7 @@
 
 use axum::serve::ListenerExt as _;
 use axum::Router;
-use loonfs::{DecodedBlockCacheConfig, LoonFs, RuntimeConfig, SharedObjectStore};
+use loonfs::{DecodedBlockCacheConfig, LoonFs, MetadataCache, RuntimeConfig, SharedObjectStore};
 use loonfs_client::{Client, ClientConfig, ClientError, ListOptions, NamespacePath};
 use loonfs_grep::{
     GramIndexBuildPolicy, GrepBlockCache, GrepService, GrepStepBudget, GrepWorker,
@@ -16,13 +16,18 @@ use loonfs_grep::{
 };
 use loonfs_http::{
     AuthPolicy, GrepIndexing, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces,
-    Scheduler, SchedulerConfig, SchedulerState,
+    Scheduler, SchedulerConfig, SchedulerState, DEFAULT_MAX_CONCURRENT_UPLOADS,
+    DEFAULT_MAX_IN_FLIGHT_REQUESTS,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStoreConfig;
 use loonfs_objectstore::StoreConfig;
+use loonfs_test_support::http::raw_agent;
 use loonfs_types::{
     ErrorCode, ListPathEntriesResponse, ListSnapshotRecordsResponse, NamespaceId, WriterId,
 };
+use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -89,6 +94,10 @@ pub(crate) enum GrepMode {
 /// server's defaults, with the exceptions that its documentation lists.
 pub(crate) struct HostConfig {
     pub(crate) store: StoreConfig,
+    /// The object store that the host uses in place of the store of
+    /// `store`, or `None` for the store of `store`. The host then has no
+    /// direct transfers.
+    pub(crate) object_store: Option<SharedObjectStore>,
     /// The label of the host's writer ID, to which the host adds a hyphen
     /// and an ID that it generates (see [`WriterId::generate`]).
     pub(crate) writer_id: WriterId,
@@ -97,7 +106,14 @@ pub(crate) struct HostConfig {
     /// The settings of the host's runtime. The HTTP API serves proxied reads
     /// up to the runtime's `max_read_content_bytes`.
     pub(crate) runtime: RuntimeConfig,
+    /// The runtime's metadata cache, or `None` for the runtime's default
+    /// cache.
+    pub(crate) metadata_cache: Option<MetadataCache>,
+    /// Whether the host serves the maintenance API group.
+    pub(crate) serves_maintenance: bool,
     pub(crate) max_upload_bytes: u64,
+    pub(crate) max_concurrent_uploads: usize,
+    pub(crate) max_in_flight_requests: Option<NonZeroUsize>,
     pub(crate) grep: GrepMode,
     pub(crate) scheduler: SchedulerConfig,
 }
@@ -113,22 +129,33 @@ pub(crate) struct Host {
 }
 
 /// Composes the HTTP API over a new runtime on the store of `config`, and
-/// returns its router and its handles.
+/// returns its router and its handles. The router has the contract routes,
+/// the probe routes and the metrics route. The runtime reports to the
+/// recorder of the HTTP API's metrics.
 pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
-    let configured = config
-        .store
-        .configured_object_store()
-        .expect("build the configured store");
-    let direct_transfers = configured.direct_transfers();
-    let store = configured.into_shared();
+    let (store, direct_transfers) = match config.object_store {
+        Some(store) => (store, None),
+        None => {
+            let configured = config
+                .store
+                .configured_object_store()
+                .expect("build the configured store");
+            let direct_transfers = configured.direct_transfers();
+            (configured.into_shared(), direct_transfers)
+        }
+    };
     let writer_id =
         WriterId::generate(&config.writer_id).expect("a test writer label takes the generated ID");
-    let runtime = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+    let metrics = HttpMetrics::new();
+    let builder = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .writer_id(writer_id)
         .config(config.runtime.clone())
-        .build()
-        .await
-        .expect("build the host runtime");
+        .metrics_recorder(metrics.recorder());
+    let builder = match config.metadata_cache {
+        Some(metadata_cache) => builder.metadata_cache(metadata_cache),
+        None => builder,
+    };
+    let runtime = builder.build().await.expect("build the host runtime");
     let grep_indexing = match config.grep {
         GrepMode::Disabled => None,
         GrepMode::Index | GrepMode::IndexAndQueries => Some(GrepIndexing::new(
@@ -148,7 +175,6 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
             )))))
         }
     };
-    let metrics = HttpMetrics::new();
     let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
     let scheduler = Scheduler::new(
         config.scheduler,
@@ -158,8 +184,11 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
     );
     let http = HttpState::new(
         HttpConfig {
+            serves_maintenance: config.serves_maintenance,
             max_download_bytes: Some(config.runtime.max_read_content_bytes),
             max_upload_bytes: Some(config.max_upload_bytes),
+            max_concurrent_uploads: config.max_concurrent_uploads,
+            max_in_flight_requests: config.max_in_flight_requests,
             ..HttpConfig::new(
                 config.content_token_secret.into(),
                 AuthPolicy::BearerToken(config.auth_token.into()),
@@ -176,8 +205,11 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
             usage_recorder: None,
         },
     );
+    let router = loonfs_http::router(http.clone())
+        .merge(loonfs_http::probe_routes(&http))
+        .merge(loonfs_http::metrics_routes(&http));
     (
-        loonfs_http::router(http.clone()),
+        router,
         Host {
             http,
             scheduler,
@@ -260,6 +292,124 @@ fn client(server_url: &str, auth_token: String) -> Client {
     .expect("valid client config")
 }
 
+/// The longest wait of a test host's graceful shutdown, from the shutdown
+/// signal to the end of the runtime's shutdown.
+const SHUTDOWN_DEADLINE_MS: u64 = 60_000;
+
+/// A test host that a test stops with a graceful shutdown.
+///
+/// Unlike [`start_server`], whose task a test aborts, this host shuts down in
+/// the order of [`loonfs_http::serve_until_shutdown`]. The listener drains,
+/// the writer settles, and the SSD tier of the metadata segment cache, if
+/// the host has one, writes the blocks it queued. A test can then stop one
+/// host and start another on the same directories.
+pub(crate) struct GracefulTestServer {
+    pub(crate) client: Client,
+    pub(crate) server_url: String,
+    shutdown: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<loonfs::Result<()>>,
+}
+
+/// Starts the host of `config` on a loopback port, with its maintenance
+/// scheduler, and stops it when the test calls
+/// [`GracefulTestServer::shut_down`].
+pub(crate) async fn start_graceful_server(config: HostConfig) -> GracefulTestServer {
+    let auth_token = config.auth_token.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
+    let (router, host) = app(config).await;
+    let (shutdown, shutdown_signal) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        loonfs_http::serve_until_shutdown(
+            &host.http,
+            &host.scheduler,
+            SHUTDOWN_DEADLINE_MS,
+            |stop_accepting| async move {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(stop_accepting)
+                    .await
+                    .expect("serve app");
+            },
+            async move {
+                let _ = shutdown_signal.await;
+            },
+        )
+        .await
+    });
+    let server_url = format!("http://{addr}");
+    GracefulTestServer {
+        client: client(&server_url, auth_token),
+        server_url,
+        shutdown,
+        server,
+    }
+}
+
+impl GracefulTestServer {
+    /// Stops the host and reports what settling found. The client goes
+    /// first, so its idle connections don't keep the listener open.
+    pub(crate) async fn shut_down(self) {
+        let Self {
+            client,
+            shutdown,
+            server,
+            ..
+        } = self;
+        drop(client);
+        shutdown.send(()).expect("signal shutdown");
+        server
+            .await
+            .expect("host task")
+            .expect("graceful shutdown settles");
+    }
+}
+
+/// The exposition lines of one scrape, keyed by everything left of the
+/// value. The scrape drops comment lines. A value that does not parse as a
+/// number is a rendering bug and fails here.
+pub(crate) fn scrape(server_url: &str, token: Option<&str>) -> Result<BTreeMap<String, f64>, u16> {
+    let request = raw_agent().get(&format!("{server_url}/metrics"));
+    let request = match token {
+        Some(token) => request.set("authorization", &format!("Bearer {token}")),
+        None => request,
+    };
+    let response = match request.call() {
+        Ok(response) => response,
+        Err(ureq::Error::Status(status, _)) => return Err(status),
+        Err(error) => panic!("metrics scrape failed: {error}"),
+    };
+    assert_eq!(
+        response.header("content-type"),
+        Some("text/plain; version=0.0.4")
+    );
+    let mut body = String::new();
+    response
+        .into_reader()
+        .read_to_string(&mut body)
+        .expect("read scrape body");
+    Ok(body
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+        .map(|line| {
+            let (series, value) = line
+                .rsplit_once(' ')
+                .unwrap_or_else(|| panic!("exposition line without a value: {line}"));
+            let value: f64 = value
+                .parse()
+                .unwrap_or_else(|_| panic!("unparsable value in `{line}`"));
+            (series.to_owned(), value)
+        })
+        .collect())
+}
+
+pub(crate) fn series(scrape: &BTreeMap<String, f64>, name: &str) -> f64 {
+    *scrape
+        .get(name)
+        .unwrap_or_else(|| panic!("no series `{name}` in the scrape"))
+}
+
 /// Returns the settings of a test host over `store`, which are the reference
 /// server's defaults except for three. The runtime starts each publication at
 /// once (`min_publish_interval_ms` is 0), the host composes grep with its
@@ -272,6 +422,7 @@ pub(crate) fn test_config(
 ) -> HostConfig {
     HostConfig {
         store,
+        object_store: None,
         writer_id: loonfs_test_support::ids::writer_id(writer_id),
         auth_token: auth_token.to_owned(),
         content_token_secret: content_token_secret.to_owned(),
@@ -279,7 +430,11 @@ pub(crate) fn test_config(
             min_publish_interval_ms: 0,
             ..RuntimeConfig::default()
         },
+        metadata_cache: None,
+        serves_maintenance: true,
         max_upload_bytes: loonfs::DEFAULT_MAX_READ_CONTENT_BYTES,
+        max_concurrent_uploads: DEFAULT_MAX_CONCURRENT_UPLOADS.get(),
+        max_in_flight_requests: Some(DEFAULT_MAX_IN_FLIGHT_REQUESTS),
         grep: GrepMode::IndexAndQueries,
         scheduler: SchedulerConfig::default(),
     }

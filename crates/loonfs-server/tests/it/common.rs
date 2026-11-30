@@ -1,95 +1,21 @@
 //! Shared fixtures for the crate's integration tests.
 
-#![allow(
-    dead_code,
-    reason = "`tests/logging.rs` includes this file and uses only part of it"
-)]
-#![allow(
-    clippy::result_large_err,
-    reason = "test helpers preserve the client's structured error type"
-)]
-
-use loonfs_client::{Client, ClientConfig, ListOptions, NamespacePath};
+use loonfs_client::{Client, ClientConfig};
 use loonfs_server::{
     serve_with_shutdown, AppConfig, AuthConfig, ServerConfig, ServerError, StoreConfig,
     TlsServerConfig, TransportConfig,
 };
-use loonfs_test_support::http::raw_agent;
-use loonfs_types::ListPathEntriesResponse;
-use std::collections::BTreeMap;
-use std::io::Read as _;
 use std::net::SocketAddr;
 
-pub(crate) async fn collect_path_entries(
-    client: &Client,
-    spec: &NamespacePath,
-    options: &ListOptions,
-) -> loonfs_client::Result<ListPathEntriesResponse> {
-    let mut pager = client.list_with_options(spec, options);
-    let mut response = pager.next().await.expect("first page")?;
-    while let Some(page) = pager.next().await {
-        let page = page?;
-        response.head_seq = page.head_seq;
-        response.entries.extend(page.entries);
-        response.next_cursor = page.next_cursor;
-    }
-    Ok(response)
-}
-
-/// The exposition lines of one scrape, keyed by everything left of the
-/// value. Comment lines are dropped; a value that does not parse as a number
-/// is a rendering bug and fails here.
-pub(crate) fn scrape(server_url: &str, token: Option<&str>) -> Result<BTreeMap<String, f64>, u16> {
-    let request = raw_agent().get(&format!("{server_url}/metrics"));
-    let request = match token {
-        Some(token) => request.set("authorization", &format!("Bearer {token}")),
-        None => request,
-    };
-    let response = match request.call() {
-        Ok(response) => response,
-        Err(ureq::Error::Status(status, _)) => return Err(status),
-        Err(error) => panic!("metrics scrape failed: {error}"),
-    };
-    assert_eq!(
-        response.header("content-type"),
-        Some("text/plain; version=0.0.4")
-    );
-    let mut body = String::new();
-    response
-        .into_reader()
-        .read_to_string(&mut body)
-        .expect("read scrape body");
-    Ok(body
-        .lines()
-        .filter(|line| !line.starts_with('#') && !line.is_empty())
-        .map(|line| {
-            let (series, value) = line
-                .rsplit_once(' ')
-                .unwrap_or_else(|| panic!("exposition line without a value: {line}"));
-            let value: f64 = value
-                .parse()
-                .unwrap_or_else(|_| panic!("unparsable value in `{line}`"));
-            (series.to_owned(), value)
-        })
-        .collect())
-}
-
-pub(crate) fn series(scrape: &BTreeMap<String, f64>, name: &str) -> f64 {
-    *scrape
-        .get(name)
-        .unwrap_or_else(|| panic!("no series `{name}` in the scrape"))
-}
-
 pub(crate) struct TestServer {
-    pub(crate) client: Client,
     pub(crate) server_url: String,
     pub(crate) server: tokio::task::JoinHandle<()>,
 }
 
 // The server runs as a task on the test's own runtime, and the tests call it
-// through the blocking `ureq` agent as well as the async client. A blocking
-// call holds its worker thread until the response arrives, so the tests run
-// with `flavor = "multi_thread"` to give the server a second worker.
+// through the blocking `ureq` agent. A blocking call holds its worker thread
+// until the response arrives, so the tests run with `flavor = "multi_thread"`
+// to give the server a second worker.
 //
 // The server never shuts down gracefully; a test stops it by aborting its
 // task. It starts no maintenance scheduler, and its config turns off both
@@ -98,7 +24,6 @@ pub(crate) struct TestServer {
 pub(crate) async fn start_server(mut config: ServerConfig) -> TestServer {
     config.collection_pass = false;
     config.send_operations = false;
-    let auth_token = bearer_token(&config);
     let (listener, addr) = bind_loopback().await;
     let config = config.validate().expect("validate the test config");
     let server = tokio::spawn(async move {
@@ -113,11 +38,7 @@ pub(crate) async fn start_server(mut config: ServerConfig) -> TestServer {
     });
     let server_url = format!("http://{addr}");
 
-    TestServer {
-        client: client(&server_url, auth_token, None),
-        server_url,
-        server,
-    }
+    TestServer { server_url, server }
 }
 
 /// Binds a listener on an unused loopback port.
@@ -130,7 +51,7 @@ async fn bind_loopback() -> (tokio::net::TcpListener, SocketAddr) {
 }
 
 /// A server terminating TLS on loopback with a certificate generated for
-/// this test, plus the CA path a client needs to trust it.
+/// this test, plus a client that trusts it.
 ///
 /// The server loads the identity from the files on disk and serves through
 /// the deployed TLS listener.
@@ -138,7 +59,6 @@ pub(crate) struct TlsTestServer {
     pub(crate) client: Client,
     pub(crate) server_url: String,
     pub(crate) addr: SocketAddr,
-    pub(crate) ca_cert_path: String,
     pub(crate) auth_token: Option<String>,
     pub(crate) shutdown: tokio::sync::oneshot::Sender<()>,
     pub(crate) server: tokio::task::JoinHandle<Result<(), ServerError>>,
@@ -194,69 +114,13 @@ pub(crate) async fn start_tls_server_with_certificate(
     let server_url = format!("https://{addr}");
     let ca_cert_path = cert_path.display().to_string();
     TlsTestServer {
-        client: client(&server_url, auth_token.clone(), Some(ca_cert_path.clone())),
+        client: client(&server_url, auth_token.clone(), Some(ca_cert_path)),
         server_url,
         addr,
-        ca_cert_path,
         auth_token,
         shutdown,
         server,
         _identity_dir: identity_dir,
-    }
-}
-
-/// A plaintext server started and stopped through the deployed entry point.
-///
-/// Unlike [`start_server`], whose task a test aborts, this shuts down the way a
-/// host does: the listener drains, the writer settles, and the SSD tier of
-/// the metadata segment cache, if the server has one, writes the blocks it
-/// queued. That is what lets a test stop one server and start another on
-/// the same directories.
-pub(crate) struct GracefulTestServer {
-    pub(crate) client: Client,
-    pub(crate) server_url: String,
-    shutdown: tokio::sync::oneshot::Sender<()>,
-    server: tokio::task::JoinHandle<Result<(), ServerError>>,
-}
-
-pub(crate) async fn start_graceful_server(config: ServerConfig) -> GracefulTestServer {
-    let auth_token = bearer_token(&config);
-    let (listener, addr) = bind_loopback().await;
-    let (shutdown, shutdown_signal) = tokio::sync::oneshot::channel();
-    let server = tokio::spawn(serve_with_shutdown(
-        config.validate().expect("validate the test config"),
-        AppConfig::default(),
-        listener,
-        async move {
-            let _ = shutdown_signal.await;
-        },
-    ));
-
-    let server_url = format!("http://{addr}");
-    GracefulTestServer {
-        client: client(&server_url, auth_token, None),
-        server_url,
-        shutdown,
-        server,
-    }
-}
-
-impl GracefulTestServer {
-    /// Stops the server and reports what settling found. The client goes
-    /// first so its idle connections do not hold the listener open.
-    pub(crate) async fn shut_down(self) {
-        let Self {
-            client,
-            shutdown,
-            server,
-            ..
-        } = self;
-        drop(client);
-        shutdown.send(()).expect("signal shutdown");
-        server
-            .await
-            .expect("server task")
-            .expect("graceful shutdown settles");
     }
 }
 

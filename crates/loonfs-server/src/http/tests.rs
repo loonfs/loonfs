@@ -1,20 +1,16 @@
 //! Host configuration, operational routes, and shutdown contracts.
 
-mod admission;
-
 use super::serve::{build_handles, RuntimeHandles};
 use super::{app, serve_with_shutdown, AppConfig};
 use crate::{AuthConfig, ServerConfig, ServerError, StoreConfig};
 use axum::http::StatusCode;
-use loonfs::metrics::MetricValue;
 use loonfs::SharedObjectStore;
 use loonfs_client::{Client, ClientConfig};
 use loonfs_http::HttpMetrics;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::local_fs_store::LocalFsStoreConfig;
 use loonfs_test_support::ids::namespace_id;
-use loonfs_test_support::stores::{BlockingStore, KeyPredicate, RecordingStore};
-use loonfs_types::{CapabilityDocument, API_GROUP_FILESYSTEM_V0, API_GROUP_QUERY_V0};
+use loonfs_test_support::stores::BlockingStore;
 use std::assert_matches;
 use std::path::Path;
 use std::sync::Arc;
@@ -50,81 +46,6 @@ async fn build_handles_installs_jsonl_object_store_metrics_recorder() {
     let jsonl = std::fs::read_to_string(metrics_path).expect("read metrics");
     assert!(!jsonl.is_empty());
     assert!(!jsonl.contains("namespaces/metrics"));
-}
-
-/// Checks that a scrape renders every counter and gauge of the metadata
-/// cache and the grep cache exactly once, so the recorder's snapshot
-/// doesn't include a second copy of any of them.
-#[tokio::test]
-async fn runtime_and_grep_cache_metrics_render_from_the_cache_stats() {
-    let temp_dir = tempdir().expect("tempdir");
-    let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")) as SharedObjectStore;
-    let config = test_config(temp_dir.path(), "cache-metrics-writer");
-
-    let (_router, state) = app(
-        config.validate().expect("validate the test config"),
-        options_with_store(store),
-    )
-    .await
-    .expect("build app");
-    assert!(
-        state.http.grep_service.is_some(),
-        "the test config serves grep"
-    );
-    let rendered = loonfs_http::render_metrics(&state.http);
-
-    for name in [
-        "loonfs_head_cache_gets_total",
-        "loonfs_head_cache_evictions_total",
-        "loonfs_head_cache_evicted_decoded_bytes_total",
-        "loonfs_head_cache_rejections_total",
-        "loonfs_head_cache_rejected_decoded_bytes_total",
-        "loonfs_segment_cache_gets_total",
-        "loonfs_segment_cache_inserts_total",
-        "loonfs_segment_cache_evictions_total",
-        "loonfs_segment_cache_rejections_total",
-        "loonfs_segment_cache_filter_skips_total",
-        "loonfs_segment_cache_filter_false_positives_total",
-        "loonfs_manifest_cache_gets_total",
-        "loonfs_manifest_cache_inserts_total",
-        "loonfs_manifest_cache_evictions_total",
-        "loonfs_manifest_cache_rejections_total",
-        "loonfs_wal_tail_cache_gets_total",
-        "loonfs_wal_tail_cache_inserts_total",
-        "loonfs_wal_tail_cache_evictions_total",
-        "loonfs_wal_tail_cache_evicted_decoded_bytes_total",
-        "loonfs_wal_tail_cache_rejections_total",
-        "loonfs_wal_tail_cache_rejected_decoded_bytes_total",
-        "loonfs_content_object_cache_gets_total",
-        "loonfs_content_object_cache_inserts_total",
-        "loonfs_content_object_cache_evictions_total",
-        "loonfs_grep_cache_gets_total",
-        "loonfs_grep_cache_inserts_total",
-        "loonfs_grep_cache_evictions_total",
-        "loonfs_grep_publications_total",
-    ] {
-        assert_eq!(
-            rendered
-                .matches(&format!("# TYPE {name} counter\n"))
-                .count(),
-            1,
-            "counter `{name}`"
-        );
-    }
-    for name in [
-        "loonfs_segment_cache_retained_decoded_bytes",
-        "loonfs_manifest_cache_retained_decoded_bytes",
-        "loonfs_head_cache_retained_decoded_bytes",
-        "loonfs_wal_tail_cache_retained_decoded_bytes",
-        "loonfs_content_object_cache_retained_decoded_bytes",
-        "loonfs_grep_cache_retained_decoded_bytes",
-    ] {
-        assert_eq!(
-            rendered.matches(&format!("# TYPE {name} gauge\n")).count(),
-            1,
-            "gauge `{name}`"
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -269,82 +190,6 @@ async fn graceful_shutdown_drains_requests_and_settles_the_writer() {
         .expect_err("listener should refuse connections after shutdown");
 }
 
-/// Checks that, with `collection_pass = false` and `send_operations = false`,
-/// `app`
-/// builds the scheduler over the HTTP API's table of writer sessions, and
-/// that `AppState::run_due_steps` closes an idle session in that table
-/// without a store request.
-#[tokio::test]
-async fn app_state_run_due_steps_closes_an_idle_session_when_the_server_makes_no_round() {
-    let temp_dir = tempdir().expect("tempdir");
-    let store = Arc::new(RecordingStore::new(
-        LocalFsStore::new(temp_dir.path()).expect("store"),
-        KeyPredicate::any(),
-    ));
-    for (index, mode) in [true, false].into_iter().enumerate() {
-        let mut app_config = test_config(temp_dir.path(), "unmaintained-server");
-        app_config.grep = None;
-        app_config.serve_maintenance_api = mode;
-        app_config.collection_pass = false;
-        app_config.send_operations = false;
-        app_config.idle_session_close_after_ms = std::num::NonZeroU64::MIN;
-        let (_, state) = app(
-            app_config.validate().expect("validate config"),
-            options_with_store(store.clone()),
-        )
-        .await
-        .expect("build app");
-        // The table keeps the session open after the handle is dropped,
-        // until the scheduler closes it.
-        let sessions_open = || {
-            state
-                .http
-                .metrics
-                .snapshot()
-                .by_name("loonfs.publisher.sessions_open")
-                .find_map(|entry| match entry.value {
-                    MetricValue::Gauge(value) => Some(value),
-                    _ => None,
-                })
-                .unwrap_or(0)
-        };
-
-        let embedded_ns = namespace_id(&format!("unmaintained-embedded-{index}"));
-        state
-            .http
-            .runtime
-            .create_namespace(&embedded_ns, &loonfs_test_support::test_actor())
-            .await
-            .expect("create namespace");
-        drop(
-            state
-                .http
-                .namespaces
-                .open(&embedded_ns)
-                .await
-                .expect("open session"),
-        );
-        assert_eq!(sessions_open(), 1);
-
-        store.take();
-        let opened_ms = state.http.runtime.monotonic_timer().monotonic_now_ms();
-        while state.http.runtime.monotonic_timer().monotonic_now_ms() <= opened_ms + 1 {
-            tokio::task::yield_now().await;
-        }
-        state.run_due_steps().await;
-        assert_eq!(
-            sessions_open(),
-            0,
-            "`AppState::run_due_steps` closes an idle session with `serve_maintenance_api = {mode}`"
-        );
-        assert!(
-            store.take().is_empty(),
-            "`AppState::run_due_steps` makes no store request for a session that never published"
-        );
-        state.http.runtime.shutdown().await.expect("shutdown");
-    }
-}
-
 #[tokio::test]
 async fn metrics_requires_authorization_and_health_and_readiness_do_not() {
     use tower::ServiceExt;
@@ -377,106 +222,6 @@ async fn metrics_requires_authorization_and_health_and_readiness_do_not() {
             .expect("response");
         assert_eq!(response.status(), status, "GET {uri}");
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hidden_maintenance_surface_keeps_filesystem_and_query_routes_served() {
-    use tower::ServiceExt;
-
-    let temp_dir = tempdir().expect("tempdir");
-    let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")) as SharedObjectStore;
-    let mut config = test_config(temp_dir.path(), "hidden-maintenance-writer");
-    config.serve_maintenance_api = false;
-    let (router, state) = app(
-        config.validate().expect("validate the test config"),
-        options_with_store(store),
-    )
-    .await
-    .expect("build app");
-
-    let capabilities_response = router
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .uri("/v0/capabilities")
-                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
-                .header("Loonfs-Context", "service")
-                .header("Loonfs-Actor", "test-actor")
-                .body(axum::body::Body::empty())
-                .expect("capabilities request"),
-        )
-        .await
-        .expect("capabilities response");
-    assert_eq!(capabilities_response.status(), StatusCode::OK);
-    let capabilities_body = axum::body::to_bytes(capabilities_response.into_body(), usize::MAX)
-        .await
-        .expect("capabilities body");
-    let capabilities: CapabilityDocument =
-        serde_json::from_slice(&capabilities_body).expect("capability document");
-    assert_eq!(
-        capabilities.api_groups,
-        vec![
-            API_GROUP_FILESYSTEM_V0.to_owned(),
-            API_GROUP_QUERY_V0.to_owned(),
-        ]
-    );
-    assert!(!capabilities
-        .features
-        .keys()
-        .any(|feature| feature.starts_with("maintenance.")));
-    capabilities
-        .validate()
-        .expect("the capability document is well formed");
-
-    let diagnostics_response = router
-        .clone()
-        .oneshot(
-            axum::http::Request::builder()
-                .uri("/v0/maintenance/namespaces/hidden/diagnostics")
-                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
-                .header("Loonfs-Context", "service")
-                .header("Loonfs-Actor", "test-actor")
-                .body(axum::body::Body::empty())
-                .expect("diagnostics request"),
-        )
-        .await
-        .expect("diagnostics response");
-    assert_eq!(diagnostics_response.status(), StatusCode::NOT_FOUND);
-    let diagnostics_body = axum::body::to_bytes(diagnostics_response.into_body(), usize::MAX)
-        .await
-        .expect("diagnostics body");
-    let diagnostics_error: serde_json::Value =
-        serde_json::from_slice(&diagnostics_body).expect("diagnostics error");
-    assert_eq!(diagnostics_error["code"], "route_not_found");
-    assert!(diagnostics_error.get("feature").is_none());
-
-    let namespace_id = namespace_id("hidden");
-    state
-        .http
-        .runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
-        .await
-        .expect("create namespace");
-    let commit_response = router
-        .oneshot(
-            axum::http::Request::builder()
-                .method(axum::http::Method::POST)
-                .uri("/v0/namespaces/hidden/commits")
-                .header(axum::http::header::AUTHORIZATION, "Bearer test-token")
-                .header("Loonfs-Context", "service")
-                .header("Loonfs-Actor", "test-actor")
-                .header(axum::http::header::CONTENT_TYPE, "application/json")
-                .body(axum::body::Body::from(
-                    r#"{
-                        "commit_id":"hidden-maintenance-commit",
-                        "operations":[{"kind":"create_directory","path":"/docs"}]
-                    }"#,
-                ))
-                .expect("commit request"),
-        )
-        .await
-        .expect("commit response");
-    assert_eq!(commit_response.status(), StatusCode::OK);
 }
 
 /// Checks the server's own connection loop during the drain: it keeps

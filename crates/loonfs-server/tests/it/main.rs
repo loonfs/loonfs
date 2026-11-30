@@ -7,8 +7,5 @@
 mod check_config;
 mod common;
 mod config;
-mod host_routes;
 mod http_connections;
-mod http_metrics;
 mod http_tls;
-mod ssd_tier;
