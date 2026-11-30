@@ -38,7 +38,8 @@ fn segment_gets(scrape: &BTreeMap<String, f64>) -> f64 {
 /// read, and a miss on those would say nothing about the tier.
 fn config_with_ssd_tier(store_root: &Path, ssd_root: &Path, writer_id: &str) -> ServerConfig {
     ServerConfig {
-        sweep_store: false,
+        collection_pass: false,
+        send_operations: false,
         metadata_cache: MetadataCacheConfig {
             ssd: Some(MetadataCacheSsdConfig {
                 directory: ssd_root.display().to_string(),
@@ -150,7 +151,8 @@ async fn a_restarted_server_reads_its_metadata_blocks_from_the_ssd_tier() {
     second.shut_down().await;
 
     let without_tier = start_graceful_server(ServerConfig {
-        sweep_store: false,
+        collection_pass: false,
+        send_operations: false,
         ..test_config(store_root.clone(), "ssd-tier-without", "ssd-tier")
     })
     .await;

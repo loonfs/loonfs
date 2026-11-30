@@ -130,7 +130,8 @@ impl Client {
     /// move of the namespace to another server (maintenance API group).
     ///
     /// The server claims the namespace back at its next write, maintenance
-    /// job, or sweep with work due, so a caller stops those first.
+    /// job, or operation of its maintenance round, so a caller stops those
+    /// first.
     /// Idempotent.
     ///
     /// The server runs the release's drain without its request deadline, so
@@ -268,8 +269,8 @@ impl Client {
     }
 
     /// Sets the namespace's retention window, or clears it when
-    /// `retention_window_ms` is `None`, so that the server's maintenance
-    /// sweep doesn't advance the namespace's floor.
+    /// `retention_window_ms` is `None`, so that no advance under the
+    /// namespace's window moves the namespace's floor.
     ///
     /// Retrying this request starts a distinct attempt.
     pub async fn set_retention_window(

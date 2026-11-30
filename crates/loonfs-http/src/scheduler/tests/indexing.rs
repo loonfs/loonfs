@@ -304,7 +304,7 @@ async fn pending_reorganization_keeps_an_idle_session_open() {
     config.runtime.fold_age_ms = std::num::NonZeroU64::MIN;
     let mut server = SchedulerServer::start(store.clone(), &config, 0).await;
     let policy = &mut Arc::get_mut(&mut server.scheduler.inner)
-        .expect("one sweep")
+        .expect("one owner")
         .grep
         .as_mut()
         .expect("grep")

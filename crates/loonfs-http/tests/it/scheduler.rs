@@ -6,7 +6,7 @@ use loonfs_http::{
     Namespaces, Scheduler, SchedulerConfig, SchedulerState, WriterSessions as _,
     DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS, DEFAULT_MAINTENANCE_INTERVAL_MS,
     DEFAULT_MAX_CONCURRENT_MAINTENANCE, DEFAULT_METADATA_RETRY_INTERVAL_MS,
-    DEFAULT_SWEEP_INTERVAL_MS,
+    DEFAULT_ROUND_INTERVAL_MS,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::ManualClock;
@@ -30,8 +30,8 @@ async fn wal_tail_objects(maintenance: &Maintenance, namespace_id: &NamespaceId)
 /// Checks that a scheduler that a host builds starts no loop, so the store
 /// sees no request while two days pass on the host's clock and on the Tokio
 /// clock. Then `run_due_steps` folds the tail of the session that the table
-/// holds, `run_sweep` folds the tail of a namespace without a session (both
-/// past the fold age), and a sweep after `cancel` sends no request.
+/// holds, `run_round` folds the tail of a namespace without a session (both
+/// past the fold age), and a round after `cancel` sends no request.
 #[tokio::test(start_paused = true)]
 async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
     let directory = tempfile::tempdir().expect("tempdir");
@@ -76,9 +76,10 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
             max_concurrent_maintenance: DEFAULT_MAX_CONCURRENT_MAINTENANCE,
             maintenance_interval_ms: DEFAULT_MAINTENANCE_INTERVAL_MS,
             metadata_retry_interval_ms: DEFAULT_METADATA_RETRY_INTERVAL_MS,
-            sweep_interval_ms: DEFAULT_SWEEP_INTERVAL_MS,
+            round_interval_ms: DEFAULT_ROUND_INTERVAL_MS,
             idle_session_close_after_ms: DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
-            sweep_store: true,
+            collection_pass: true,
+            send_operations: true,
         },
         Arc::clone(&namespaces),
         None,
@@ -115,26 +116,26 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
     );
     assert!(
         wal_tail_objects(&maintenance, &unheld).await > 0,
-        "the session steps leave a namespace without a session to the sweep"
+        "the session steps leave a namespace without a session to the round"
     );
 
     store.reset();
-    let report = scheduler.run_sweep().await;
+    let report = scheduler.run_round().await;
     assert!(!store.take().is_empty());
     assert_eq!(report.namespaces, 2);
     assert!(report.complete);
     assert_eq!(
         wal_tail_objects(&maintenance, &unheld).await,
         0,
-        "the sweep folds the idle tail of a namespace without a session"
+        "the round's operation folds the idle tail of a namespace without a session"
     );
 
     scheduler.cancel();
     store.reset();
-    assert!(!scheduler.run_sweep().await.complete);
+    assert!(!scheduler.run_round().await.complete);
     assert!(
         store.take().is_empty(),
-        "a sweep after `cancel` starts no step"
+        "a round after `cancel` starts no step"
     );
     drop(handle);
     runtime.shutdown().await.expect("shut down the runtime");

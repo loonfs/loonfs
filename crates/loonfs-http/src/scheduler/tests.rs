@@ -1,7 +1,9 @@
-//! Sweeps, session steps, and their store request costs.
+//! Rounds, session steps, and their store request costs.
 
 use super::retries::MaintenanceCall;
-use super::{GrepIndexing, Scheduler, SchedulerConfig, SchedulerState, StepRetry, SweepReport};
+use super::{
+    CollectionReport, GrepIndexing, Scheduler, SchedulerConfig, SchedulerState, StepRetry,
+};
 use crate::{HeldNamespace, Namespaces, WriterSessions};
 use futures::TryStreamExt as _;
 use loonfs::metrics::{DefaultMetricsRecorder, MetricValue, MetricsRecorder};
@@ -73,7 +75,7 @@ impl SchedulerServer {
         let clock = Arc::new(ManualClock::new(now_ms));
         let recorder = Arc::new(DefaultMetricsRecorder::new());
         let runtime = LoonFs::builder_with_store(store, loonfs::Context::Service)
-            .writer_id(loonfs_test_support::ids::writer_id("sweep-server"))
+            .writer_id(loonfs_test_support::ids::writer_id("round-server"))
             .config(loonfs::RuntimeConfig {
                 min_publish_interval_ms: 0,
                 ..config.runtime.clone()
@@ -168,6 +170,15 @@ impl SchedulerServer {
         self
     }
 
+    /// Sets whether the scheduler's rounds send operations, for a test that
+    /// runs rounds with and without them on one server.
+    fn send_operations(&mut self, send_operations: bool) {
+        Arc::get_mut(&mut self.scheduler.inner)
+            .expect("a test's scheduler has one owner")
+            .config
+            .send_operations = send_operations;
+    }
+
     async fn wal_tail_objects(&self, namespace_id: &NamespaceId) -> u64 {
         self.maintenance
             .maintenance()
@@ -246,9 +257,10 @@ fn scheduler_config(grep: Option<GrepWorkerConfig>) -> TestConfig {
             max_concurrent_maintenance: crate::DEFAULT_MAX_CONCURRENT_MAINTENANCE,
             maintenance_interval_ms: crate::DEFAULT_MAINTENANCE_INTERVAL_MS,
             metadata_retry_interval_ms: crate::DEFAULT_METADATA_RETRY_INTERVAL_MS,
-            sweep_interval_ms: crate::DEFAULT_SWEEP_INTERVAL_MS,
+            round_interval_ms: crate::DEFAULT_ROUND_INTERVAL_MS,
             idle_session_close_after_ms: crate::DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
-            sweep_store: true,
+            collection_pass: true,
+            send_operations: true,
         },
         grep,
     }
@@ -297,7 +309,7 @@ fn local_store(root: &std::path::Path) -> Arc<LocalFsStore> {
 }
 
 #[tokio::test]
-async fn a_restart_then_one_sweep_folds_a_tail_past_the_fold_age_and_collects_garbage() {
+async fn a_restart_then_one_round_folds_a_tail_past_the_fold_age_and_collects_garbage() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = local_store(directory.path());
     let namespace_id = namespace_id("aged-tail");
@@ -321,7 +333,7 @@ async fn a_restart_then_one_sweep_folds_a_tail_past_the_fold_age_and_collects_ga
     let server = SchedulerServer::start(store.clone(), &scheduler_config(None), now_ms).await;
     let tail = server.wal_tail_objects(&namespace_id).await;
     assert!(tail > 0);
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
     assert_eq!(
         server.wal_tail_objects(&namespace_id).await,
         tail,
@@ -334,7 +346,7 @@ async fn a_restart_then_one_sweep_folds_a_tail_past_the_fold_age_and_collects_ga
     );
 
     server.clock.advance_ms(2 * DAY_MS);
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
     assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
     assert!(
         server.counter("loonfs.gc.reclaimed", &[("category", "deleted_manifests")]) > 0,
@@ -352,15 +364,15 @@ async fn a_restart_then_one_sweep_folds_a_tail_past_the_fold_age_and_collects_ga
     );
 }
 
-/// Checks that a sweep claims only the namespaces with work due: a namespace
-/// whose tail reached the fold age gets a session, which claims it and folds
-/// the tail, and a folded namespace with nothing due gets no session, so the
-/// sweep puts no manifest and no WAL object of it. The idle namespace's
-/// requests are the due check's discovery and the collection's reads,
-/// listings and raise of the manifest boundary, and none puts a manifest or
-/// a WAL object.
+/// Checks that a round with operations claims only the namespaces with work
+/// due. A namespace whose tail reached the fold age gets a `metadata`
+/// operation, whose session claims it and folds the tail, and a folded
+/// namespace with nothing due gets no operation, so the round puts no
+/// manifest and no WAL object of it. The idle namespace's requests are the
+/// due report's discovery and the collection's reads, listings and raise of
+/// the manifest boundary, and none puts a manifest or a WAL object.
 #[tokio::test]
-async fn a_sweep_claims_only_namespaces_with_work_due() {
+async fn a_round_claims_only_namespaces_with_work_due() {
     let directory = tempdir().expect("tempdir");
     let base: SharedObjectStore = local_store(directory.path());
     let store = Arc::new(RecordingStore::new(base, KeyPredicate::any()));
@@ -392,7 +404,7 @@ async fn a_sweep_claims_only_namespaces_with_work_due() {
 
     let server = SchedulerServer::start(shared, &scheduler_config(None), now_ms).await;
     store.reset();
-    let report = server.sweep_after(2 * DAY_MS).await;
+    let report = server.round_after(2 * DAY_MS).await;
     assert!(report.complete);
     let operations = store.take();
     let idle_prefix = format!("namespaces/{idle}/");
@@ -425,13 +437,15 @@ async fn a_sweep_claims_only_namespaces_with_work_due() {
     );
 }
 
-/// Checks a sweep over a namespace that a live writer in another runtime
-/// writes: while nothing is due, the sweep sends no claim and the writer
-/// keeps committing, and once the writer's tail reaches the fold age on the
-/// sweeping server's clock, the sweep claims the namespace and folds the
-/// tail, and the writer's next commit returns `writer_fenced`.
+/// Checks rounds over a namespace that a live writer in another runtime
+/// writes. While nothing is due, a round sends no claim and the writer keeps
+/// committing. Once the writer's tail reaches the fold age on the round's
+/// server's clock, a round without operations still collects the namespace
+/// and opens no session, so the writer's epoch stays and it keeps
+/// committing, and a round with operations claims the namespace and folds
+/// the tail, after which the writer's next commit returns `writer_fenced`.
 #[tokio::test]
-async fn a_sweep_claims_a_live_writers_namespace_only_when_work_is_due() {
+async fn a_round_claims_a_live_writers_namespace_only_with_operations_and_work_due() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = local_store(directory.path());
     let namespace_id = namespace_id("live");
@@ -454,35 +468,54 @@ async fn a_sweep_claims_a_live_writers_namespace_only_when_work_is_due() {
     };
     let writer_epoch = epoch(store.clone()).await;
 
-    let server = SchedulerServer::start(store.clone(), &scheduler_config(None), now_ms).await;
-    assert!(server.sweep_after(0).await.complete);
+    let mut server = SchedulerServer::start(store.clone(), &scheduler_config(None), now_ms).await;
+    assert!(server.round_after(0).await.complete);
     assert_eq!(
         epoch(store.clone()).await,
         writer_epoch,
-        "nothing is due, so the sweep claims nothing"
+        "nothing is due, so the round claims nothing"
     );
     session
         .put_file("/next.txt", b"next", &test_actor())
         .await
         .expect("the writer keeps committing");
 
-    assert!(server.sweep_after(2 * DAY_MS).await.complete);
+    server.send_operations(false);
+    assert!(server.round_after(2 * DAY_MS).await.complete);
+    assert_eq!(
+        epoch(store.clone()).await,
+        writer_epoch,
+        "the collection pass claims nothing"
+    );
+    assert!(held_ids(&server.scheduler.inner.namespaces).is_empty());
+    assert!(server.wal_tail_objects(&namespace_id).await > 0);
+    session
+        .put_file("/still.txt", b"still", &test_actor())
+        .await
+        .expect("the writer keeps committing");
+
+    server.send_operations(true);
+    assert!(server.round_after(0).await.complete);
     assert_eq!(
         epoch(store.clone()).await,
         writer_epoch + 1,
-        "the tail is past the fold age, so the sweep claims"
+        "the tail is past the fold age, so the round's operation claims"
     );
     assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
     let fenced = session
         .put_file("/after.txt", b"after", &test_actor())
         .await
-        .expect_err("the sweep's claim fences the writer");
+        .expect_err("the operation's claim fences the writer");
     assert_eq!(fenced.code(), loonfs::ErrorCode::WriterFenced);
     writer.shutdown().await.expect("stop the writer");
 }
 
+/// Checks that a round collects a deleted namespace and its pool, and
+/// retires the namespace once the grace window passes, and that the
+/// namespace's due report, which finds it deleted, ends its operations
+/// without a failure, so the round opens no session for it.
 #[tokio::test]
-async fn a_sweep_retires_a_deleted_namespace_after_its_grace() {
+async fn a_round_retires_a_deleted_namespace_after_its_grace_and_sends_it_no_operation() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = local_store(directory.path());
     let namespace_id = namespace_id("deleted");
@@ -511,7 +544,11 @@ async fn a_sweep_retires_a_deleted_namespace_after_its_grace() {
         .expect("an object of a pool without a member entry");
 
     let server = SchedulerServer::start(store.clone(), &scheduler_config(None), now_ms).await;
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
+    assert!(
+        held_ids(&server.scheduler.inner.namespaces).is_empty(),
+        "the round opens no session for a deleted namespace"
+    );
     assert!(
         !keys_under(store.as_ref(), &content_prefix).await.is_empty(),
         "content outlives the deletion until the grace window passes"
@@ -521,7 +558,7 @@ async fn a_sweep_retires_a_deleted_namespace_after_its_grace() {
     server
         .clock
         .advance_ms(loonfs::GC_GRACE_WINDOW_MS + MINUTE_MS);
-    let report = server.scheduler.run_sweep().await;
+    let report = server.scheduler.run_round().await;
     assert_eq!(report.namespaces, 1, "a deleted namespace is still listed");
     assert!(report.complete);
     assert_eq!(
@@ -533,23 +570,27 @@ async fn a_sweep_retires_a_deleted_namespace_after_its_grace() {
             "loonfs.gc.reclaimed",
             &[("category", "deleted_content_objects")]
         ) > 0,
-        "the sweep's collection of the pool deletes the content"
+        "the round's collection of the pool deletes the content"
     );
     assert_eq!(
-        server.counter("loonfs.maintenance.sweep_failures", &[("call", "pool_gc")]),
+        server.counter("loonfs.maintenance.call_failures", &[("call", "pool_gc")]),
         0,
         "a pool without a member entry is not a failed call"
     );
     assert!(store.head(&unlisted_member).await.expect("head").is_none());
-    assert_eq!(
-        server.counter("loonfs.maintenance.sweep_failures", &[("call", "metadata")]),
-        0,
-        "a deleted namespace is not a failed call"
-    );
+    for call in MaintenanceCall::ALL {
+        assert_eq!(
+            server.call_failures(call),
+            0,
+            "a deleted namespace is not a failed `{}` call",
+            call.as_str()
+        );
+    }
+    assert!(held_ids(&server.scheduler.inner.namespaces).is_empty());
 }
 
 #[tokio::test]
-async fn grep_gc_runs_in_a_sweep() {
+async fn grep_gc_runs_in_a_round() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = local_store(directory.path());
     let namespace_id = namespace_id("grep-collected");
@@ -567,7 +608,8 @@ async fn grep_gc_runs_in_a_sweep() {
         .enable(&server.session(&namespace_id))
         .await
         .expect("enable grep");
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
+    server.scheduler.run_due_steps().await;
     assert_matches!(
         server.grep_status(&namespace_id).await,
         GrepIndexStatus::Active { .. }
@@ -582,7 +624,7 @@ async fn grep_gc_runs_in_a_sweep() {
         .await
         .is_empty());
 
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
     assert!(
         !keys_under(store.as_ref(), &segments_prefix)
             .await
@@ -590,15 +632,19 @@ async fn grep_gc_runs_in_a_sweep() {
         "a disabled index keeps its segments until the grace passes"
     );
     server.clock.advance_ms(2 * DAY_MS);
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
     assert_eq!(
         keys_under(store.as_ref(), &segments_prefix).await,
         Vec::<String>::new()
     );
 }
 
+/// Checks that a round that finds index work due opens the namespace's
+/// session and marks its index, so the session stays open without a
+/// published seq or an indexed seq, and that the session's index steps then
+/// build the backfill to active.
 #[tokio::test]
-async fn a_sweep_drives_a_grep_backfill_to_active() {
+async fn a_round_opens_a_session_whose_index_steps_drive_a_grep_backfill_to_active() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = local_store(directory.path());
     let namespace_id = namespace_id("backfilled");
@@ -639,26 +685,106 @@ async fn a_sweep_drives_a_grep_backfill_to_active() {
         .await
         .expect("enable grep");
 
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
+    let namespaces = &server.scheduler.inner.namespaces;
+    assert_eq!(
+        with_held(namespaces, &namespace_id, |held| (
+            held.index_dirty,
+            held.handle.last_published_seq(),
+            held.host_state.indexed_seq
+        )),
+        Some((true, None, None)),
+        "the round's session stays open with its index marked"
+    );
+    assert_matches!(
+        server.grep_status(&namespace_id).await,
+        GrepIndexStatus::Backfilling { .. },
+        "the round builds nothing itself"
+    );
+    server.scheduler.run_due_steps().await;
     assert_matches!(
         server.grep_status(&namespace_id).await,
         GrepIndexStatus::Backfilling { .. },
         "one index step runs at most {} build steps",
         super::MAX_GREP_STEPS_PER_INDEX_STEP
     );
-    assert!(server.scheduler.run_sweep().await.complete);
+    server.scheduler.run_due_steps().await;
     let status = server.grep_status(&namespace_id).await;
     let watermark = status
         .active_watermark()
-        .unwrap_or_else(|| panic!("the next sweep finishes the backfill, found {status:?}"));
+        .unwrap_or_else(|| panic!("the next index step finishes the backfill, found {status:?}"));
     assert_eq!(
         watermark.built_through_seq(),
         loonfs::CommitSeq(u64::try_from(files).expect("file count fits"))
     );
 }
 
+/// Checks that a round reads a namespace's index item on its own. A grep
+/// entry that this build can't read fails the index check, which counts as a
+/// failed `grep_index` call, and the namespace still gets the `metadata`
+/// operation that folds its tail past the fold age. The grep entry lives in
+/// the namespace's manifest, which every core read loads too, so the test
+/// publishes an entry of a newer version than this build reads instead of
+/// failing a store key.
 #[tokio::test]
-async fn a_sweep_survives_a_failing_namespace() {
+async fn a_failing_index_check_leaves_the_round_to_send_the_fold() {
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = local_store(directory.path());
+    let namespace_id = namespace_id("unreadable-index");
+    let (writer, now_ms) = seed_writer(&store).await;
+    seed_unfolded_tail(&writer, &namespace_id).await;
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .expect("open the namespace");
+    let basis = namespace
+        .load_extension_basis()
+        .await
+        .expect("load the basis");
+    let published = namespace
+        .publish_extension(
+            &basis,
+            &grep_extension_name(),
+            loonfs_types::format::manifest::ExtensionEntry::new(
+                3,
+                Vec::new(),
+                serde_json::Map::new(),
+            ),
+        )
+        .await
+        .expect("publish an entry of a newer version");
+    assert_matches!(
+        published,
+        loonfs::engine::ExtensionPublication::Published { .. }
+    );
+    // A commit after the entry's publication leaves a tail for the round's
+    // fold, and a writer that stops without its shutdown's close leaves the
+    // tail as a process that dies does.
+    namespace
+        .put_file("/after.txt", b"unfolded", &test_actor())
+        .await
+        .expect("write the tail");
+    writer.drain().await.expect("drain");
+    drop((namespace, writer));
+
+    let server = SchedulerServer::start(
+        store,
+        &scheduler_config(Some(GrepWorkerConfig::default())),
+        now_ms + 20 * MINUTE_MS,
+    )
+    .await;
+    assert!(server.wal_tail_objects(&namespace_id).await > 0);
+    assert!(server.scheduler.run_round().await.complete);
+    assert_eq!(
+        server.wal_tail_objects(&namespace_id).await,
+        0,
+        "the failed index check doesn't stop the fold"
+    );
+    assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), 1);
+    assert_eq!(server.call_failures(MaintenanceCall::Metadata), 0);
+}
+
+#[tokio::test]
+async fn a_round_survives_a_failing_namespace() {
     let directory = tempdir().expect("tempdir");
     let base: SharedObjectStore = local_store(directory.path());
     let names = ["alpha", "beta", "gamma"].map(namespace_id);
@@ -677,7 +803,7 @@ async fn a_sweep_survives_a_failing_namespace() {
     let config = scheduler_config(None);
     let server = SchedulerServer::start(store.clone(), &config, now_ms + 20 * MINUTE_MS).await;
 
-    let report = server.scheduler.run_sweep().await;
+    let report = server.scheduler.run_round().await;
     assert_eq!(report.namespaces, 3);
     assert!(
         !report.complete,
@@ -688,23 +814,23 @@ async fn a_sweep_survives_a_failing_namespace() {
     assert!(server.wal_tail_objects(&names[1]).await > 0);
     assert_eq!(server.wal_tail_objects(&names[2]).await, 0);
     assert_eq!(
-        server.counter("loonfs.maintenance.sweep_failures", &[("call", "metadata")]),
+        server.counter("loonfs.maintenance.call_failures", &[("call", "metadata")]),
         1
     );
 
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
     assert_eq!(
         server.wal_tail_objects(&names[1]).await,
         0,
-        "a namespace that no host holds keeps no retry state, so the next sweep tries it again"
+        "a round's operation keeps no retry state, so the next round sends it again"
     );
 }
 
-/// Checks that a sweep reports the sum and the minimum of what its
+/// Checks that a round reports the sum and the minimum of what its
 /// collections return, and that a failed collection or a failed listing
 /// leaves the report not complete.
 #[tokio::test]
-async fn a_sweep_reports_what_its_collections_listed_and_whether_it_covered_the_store() {
+async fn a_round_reports_what_its_collections_listed_and_whether_it_covered_the_store() {
     let directory = tempdir().expect("tempdir");
     let base: SharedObjectStore = local_store(directory.path());
     let names = ["alpha", "beta"].map(namespace_id);
@@ -736,10 +862,10 @@ async fn a_sweep_reports_what_its_collections_listed_and_whether_it_covered_the_
     store.fail_all();
     let server =
         SchedulerServer::start(store, &scheduler_config(None), now_ms + 20 * MINUTE_MS).await;
-    // The first sweep folds the tails and collects what the writer left
+    // The first round folds the tails and collects what the writer left
     // behind. The clock doesn't move after it, so the calls below and the
-    // next sweep delete nothing and list the same objects.
-    assert!(server.scheduler.run_sweep().await.complete);
+    // next round delete nothing and list the same objects.
+    assert!(server.scheduler.run_round().await.complete);
 
     let mut namespace_results = Vec::new();
     let mut pool_results = Vec::new();
@@ -760,19 +886,20 @@ async fn a_sweep_reports_what_its_collections_listed_and_whether_it_covered_the_
             .expect("collect");
         pool_results.push((response.listed_bytes, response.next_reclamation_at_ms));
     }
-    let report = |namespaces: usize, pools: usize, results: Vec<(u64, Option<u64>)>| SweepReport {
-        namespaces,
-        pools,
-        listed_bytes: results.iter().map(|(bytes, _)| bytes).sum(),
-        complete: false,
-        next_reclamation_at_ms: results.iter().filter_map(|(_, at_ms)| *at_ms).min(),
-    };
+    let report =
+        |namespaces: usize, pools: usize, results: Vec<(u64, Option<u64>)>| CollectionReport {
+            namespaces,
+            pools,
+            listed_bytes: results.iter().map(|(bytes, _)| bytes).sum(),
+            complete: false,
+            next_reclamation_at_ms: results.iter().filter_map(|(_, at_ms)| *at_ms).min(),
+        };
     let every_result = [namespace_results.clone(), pool_results.clone()].concat();
     assert!(every_result.iter().all(|(bytes, _)| *bytes > 0));
     assert!(every_result.iter().any(|(_, at_ms)| at_ms.is_some()));
     assert_eq!(
-        server.scheduler.run_sweep().await,
-        SweepReport {
+        server.scheduler.run_round().await,
+        CollectionReport {
             complete: true,
             ..report(2, 2, every_result.clone())
         }
@@ -783,7 +910,7 @@ async fn a_sweep_reports_what_its_collections_listed_and_whether_it_covered_the_
     *super::lock(&failing_listing) = loonfs_objectstore::keys::extensions_prefix(&names[1]);
     let mut others = every_result.clone();
     others.remove(1);
-    assert_eq!(server.scheduler.run_sweep().await, report(2, 2, others));
+    assert_eq!(server.scheduler.run_round().await, report(2, 2, others));
     for (call, failures) in [
         (MaintenanceCall::Metadata, 0),
         (MaintenanceCall::Gc, 1),
@@ -794,12 +921,12 @@ async fn a_sweep_reports_what_its_collections_listed_and_whether_it_covered_the_
 
     *super::lock(&failing_listing) = "pools/".to_owned();
     assert_eq!(
-        server.scheduler.run_sweep().await,
+        server.scheduler.run_round().await,
         report(2, 0, namespace_results)
     );
 
     *super::lock(&failing_listing) = "namespaces/".to_owned();
-    assert_eq!(server.scheduler.run_sweep().await, report(0, 0, Vec::new()));
+    assert_eq!(server.scheduler.run_round().await, report(0, 0, Vec::new()));
 }
 
 /// Forwards every call to a local store, and panics on a read of one
@@ -841,8 +968,12 @@ impl ObjectStore for PanicOnBoundaryRead {
     }
 }
 
+/// Checks that a panic in the operations of one namespace, at the read of
+/// its due report, is a failed call that leaves the round to send the other
+/// namespaces their operations, and that it changes no retry state of the
+/// namespace's open session, so the next round sends the operations again.
 #[tokio::test]
-async fn a_panicking_call_is_backed_off_and_the_next_namespace_still_runs_its_steps() {
+async fn a_panic_in_one_namespaces_operations_leaves_the_round_to_finish_the_others() {
     let directory = tempdir().expect("tempdir");
     let base: SharedObjectStore = local_store(directory.path());
     let names = ["alpha", "beta", "gamma"].map(namespace_id);
@@ -867,41 +998,39 @@ async fn a_panicking_call_is_backed_off_and_the_next_namespace_still_runs_its_st
         .expect("hold the namespace that panics");
     store.armed.store(true, Ordering::SeqCst);
 
-    assert!(!server.sweep_after(0).await.complete);
+    assert!(!server.round_after(0).await.complete);
     store.armed.store(false, Ordering::SeqCst);
     assert_eq!(server.wal_tail_objects(&names[0]).await, 0);
     assert!(server.wal_tail_objects(&names[1]).await > 0);
     assert_eq!(
         server.wal_tail_objects(&names[2]).await,
         0,
-        "the panic doesn't stop the steps of other namespaces"
+        "the panic doesn't stop the operations of other namespaces"
     );
-    // The retention advance and the collections of the namespace and its pool
-    // read the same manifest boundary, so they panic too.
-    assert_eq!(server.counter("loonfs.maintenance.sweep_panics", &[]), 4);
-    for call in [
-        MaintenanceCall::Metadata,
-        MaintenanceCall::Retention,
-        MaintenanceCall::Gc,
-        MaintenanceCall::PoolGc,
+    // The read of the due report panics, which counts as a failed metadata
+    // call and ends the namespace's operations. The collections of the
+    // namespace and its pool read the same manifest boundary, so they panic
+    // too.
+    assert_eq!(server.counter("loonfs.maintenance.call_panics", &[]), 3);
+    for (call, failures) in [
+        (MaintenanceCall::Metadata, 1),
+        (MaintenanceCall::Retention, 0),
+        (MaintenanceCall::Gc, 1),
+        (MaintenanceCall::PoolGc, 1),
     ] {
-        assert_eq!(server.call_failures(call), 1, "{call:?}");
+        assert_eq!(server.call_failures(call), failures, "{call:?}");
     }
     assert_eq!(
         server.retry(&names[1], MaintenanceCall::Metadata),
-        StepRetry {
-            retry_at_ms: server.scheduler.inner.timer.monotonic_now_ms()
-                + config.scheduler.metadata_retry_interval_ms.get(),
-            attempts: 1,
-        },
-        "the panic counts as a failure, and the session steps wait for its retry time"
+        StepRetry::default(),
+        "an operation's failure changes no retry state of the session's steps"
     );
 
-    assert!(server.sweep_after(0).await.complete);
+    assert!(server.round_after(0).await.complete);
     assert_eq!(
         server.wal_tail_objects(&names[1]).await,
         0,
-        "the next sweep tries the namespace again"
+        "the next round sends the operation again"
     );
 }
 
@@ -947,7 +1076,7 @@ async fn held_failing_server(
 impl SchedulerServer {
     fn call_failures(&self, call: MaintenanceCall) -> u64 {
         self.counter(
-            "loonfs.maintenance.sweep_failures",
+            "loonfs.maintenance.call_failures",
             &[("call", call.as_str())],
         )
     }
@@ -990,9 +1119,9 @@ impl SchedulerServer {
             == loonfs::MetadataMaintenanceOutcome::CaughtUp
     }
 
-    async fn sweep_after(&self, elapsed_ms: u64) -> SweepReport {
+    async fn round_after(&self, elapsed_ms: u64) -> CollectionReport {
         self.clock.advance_ms(elapsed_ms);
-        self.scheduler.run_sweep().await
+        self.scheduler.run_round().await
     }
 
     /// Checks that the session steps make a held session's failing `call` again exactly
@@ -1050,13 +1179,15 @@ async fn a_failing_metadata_step_waits_its_interval() {
         .run_steps_through_retries(&namespace_id, MaintenanceCall::Metadata, &WAIT_SECONDS)
         .await;
     store.clear();
-    assert!(server.sweep_after(0).await.complete);
+    server
+        .run_steps_after(WAIT_SECONDS[WAIT_SECONDS.len() - 1] * 1_000)
+        .await;
     assert_eq!(
         server
             .retry(&namespace_id, MaintenanceCall::Metadata)
             .attempts,
         0,
-        "the sweep's success clears the backoff"
+        "the step's success clears the backoff"
     );
     assert_eq!(
         server.wal_tail_objects(&namespace_id).await,
@@ -1193,9 +1324,9 @@ async fn a_parked_namespace_does_not_hold_up_later_pages() {
         .page_limit(page_limit(2));
 
     store.block_next();
-    let sweep = tokio::spawn({
+    let round = tokio::spawn({
         let scheduler = server.scheduler.clone();
-        async move { scheduler.run_sweep().await }
+        async move { scheduler.run_round().await }
     });
     loonfs_test_support::clock::bounded(Duration::from_secs(10), async {
         store.wait_until_blocked().await;
@@ -1207,22 +1338,22 @@ async fn a_parked_namespace_does_not_hold_up_later_pages() {
     })
     .await
     .expect(
-        "every namespace on the later pages runs its steps while the first namespace is parked",
+        "every namespace on the later pages gets its operations while the first namespace is parked",
     );
     assert!(
-        !sweep.is_finished(),
-        "the sweep waits for the parked namespace"
+        !round.is_finished(),
+        "the round waits for the parked namespace"
     );
 
     store.release();
-    let report = sweep.await.expect("join the sweep");
+    let report = round.await.expect("join the round");
     assert_eq!(report.namespaces, 1 + later.len());
     assert!(report.complete);
     assert_eq!(server.wal_tail_objects(&parked).await, 0);
 }
 
 #[tokio::test]
-async fn a_listing_failure_on_a_later_page_lets_started_namespaces_finish_and_fails_the_sweep() {
+async fn a_listing_failure_on_a_later_page_lets_started_namespaces_finish_and_fails_the_round() {
     let directory = tempdir().expect("tempdir");
     let base: SharedObjectStore = local_store(directory.path());
     let [parked, started, unlisted] = ["a-parked", "b-started", "c-unlisted"].map(namespace_id);
@@ -1254,9 +1385,9 @@ async fn a_listing_failure_on_a_later_page_lets_started_namespaces_finish_and_fa
         .page_limit(page_limit(1));
 
     store.block_next();
-    let sweep = tokio::spawn({
+    let round = tokio::spawn({
         let scheduler = server.scheduler.clone();
-        async move { scheduler.run_sweep().await }
+        async move { scheduler.run_round().await }
     });
     loonfs_test_support::clock::bounded(Duration::from_secs(10), async {
         store.wait_until_blocked().await;
@@ -1267,37 +1398,37 @@ async fn a_listing_failure_on_a_later_page_lets_started_namespaces_finish_and_fa
     .await
     .expect("the third listing fails while the first namespace is parked");
     assert!(
-        !sweep.is_finished(),
-        "the sweep waits for the namespace it started"
+        !round.is_finished(),
+        "the round waits for the namespace it started"
     );
 
     store.release();
-    let report = sweep.await.expect("join the sweep");
+    let report = round.await.expect("join the round");
     assert_eq!(
         (report.namespaces, report.pools, report.complete),
         (2, 0, false),
-        "the sweep counts the two namespaces listed before the failure, and collects no pool"
+        "the round counts the two namespaces listed before the failure, and collects no pool"
     );
     assert_eq!(
         server.wal_tail_objects(&parked).await,
         0,
-        "the parked namespace finishes before the sweep returns"
+        "the parked namespace finishes before the round returns"
     );
     assert_eq!(server.wal_tail_objects(&started).await, 0);
     assert!(
         server.wal_tail_objects(&unlisted).await > 0,
-        "no namespace starts its steps after the failed listing"
+        "no namespace starts its operations after the failed listing"
     );
     assert_eq!(
-        server.counter("loonfs.maintenance.sweeps", &[("result", "error")]),
+        server.counter("loonfs.maintenance.rounds", &[("result", "error")]),
         1
     );
 }
 
-/// Checks that a sweep after the scheduler's stop lists nothing and isn't
+/// Checks that a round after the scheduler's stop lists nothing and isn't
 /// complete.
 #[tokio::test]
-async fn a_sweep_after_the_stop_is_not_complete() {
+async fn a_round_after_the_stop_is_not_complete() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = local_store(directory.path());
     let (writer, now_ms) = seed_writer(&store).await;
@@ -1305,12 +1436,12 @@ async fn a_sweep_after_the_stop_is_not_complete() {
     writer.shutdown().await.expect("stop the writer");
     let server =
         SchedulerServer::start(store, &scheduler_config(None), now_ms + 20 * MINUTE_MS).await;
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
 
     server.scheduler.inner.stop.cancel();
     assert_eq!(
-        server.scheduler.run_sweep().await,
-        SweepReport {
+        server.scheduler.run_round().await,
+        CollectionReport {
             namespaces: 0,
             pools: 0,
             listed_bytes: 0,
@@ -1321,13 +1452,13 @@ async fn a_sweep_after_the_stop_is_not_complete() {
 }
 
 /// Checks that a stop between two pages of the namespace listing leaves the
-/// second page unlisted and the sweep not complete, though each namespace of
+/// second page unlisted and the round not complete, though each namespace of
 /// the first page has a collection result. The test blocks the first
 /// namespace's collection while it lists the namespace's extensions prefix,
-/// and stops the scheduler then. The sweep's namespace listing never reads
+/// and stops the scheduler then. The round's namespace listing never reads
 /// that prefix, and a running collection doesn't check the stop.
 #[tokio::test]
-async fn a_stop_between_two_pages_leaves_the_sweep_not_complete() {
+async fn a_stop_between_two_pages_leaves_the_round_not_complete() {
     let directory = tempdir().expect("tempdir");
     let base: SharedObjectStore = local_store(directory.path());
     let [parked, unlisted] = ["a-parked", "b-unlisted"].map(namespace_id);
@@ -1348,26 +1479,26 @@ async fn a_stop_between_two_pages_leaves_the_sweep_not_complete() {
         .page_limit(page_limit(1));
 
     store.block_next();
-    let sweep = tokio::spawn({
+    let round = tokio::spawn({
         let scheduler = server.scheduler.clone();
-        async move { scheduler.run_sweep().await }
+        async move { scheduler.run_round().await }
     });
     loonfs_test_support::clock::bounded(Duration::from_secs(10), store.wait_until_blocked())
         .await
         .expect("the first namespace's collection blocks");
     server.scheduler.inner.stop.cancel();
     store.release();
-    let report = sweep.await.expect("join the sweep");
+    let report = round.await.expect("join the round");
     assert_eq!(
         (report.namespaces, report.pools, report.complete),
         (1, 0, false),
-        "the sweep counts the namespace of the first page and lists no later page"
+        "the round counts the namespace of the first page and lists no later page"
     );
     assert!(report.listed_bytes > 0, "the first namespace was collected");
     assert_eq!(server.wal_tail_objects(&parked).await, 0);
     assert!(
         server.wal_tail_objects(&unlisted).await > 0,
-        "no namespace starts its steps after the stop"
+        "no namespace starts its operations after the stop"
     );
 }
 
@@ -1378,44 +1509,57 @@ enum Grep {
     Enabled,
 }
 
-/// Requests one idle namespace costs in a sweep, and how many of them are
-/// lists. The sweep includes the collection of the namespace's pool. Each
-/// call finds the namespace's newest manifest with a read of the manifest
-/// boundary, a listing of the manifests, and a second read of the boundary.
-/// An earlier sweep loaded the newest manifest into the segment cache, so no
-/// call sends a GET for it. The check of whether the namespace has metadata
-/// work or a retention advance due, and the pool's collection, then check
-/// the manifest with a GET of the WAL number after it, a HEAD of the
-/// manifest number after it, and a read of the boundary, so each of them
-/// sends 6 requests before its own listings. Nothing is due, so the sweep
-/// opens no session and makes no metadata call and no advance. The
+/// Requests one idle namespace costs in a round, with and without the
+/// round's operations, and how many of them are lists. The round includes
+/// the collection of the namespace's pool. Each call finds the namespace's
+/// newest manifest with a read of the manifest boundary, a listing of the
+/// manifests, and a second read of the boundary. An earlier round loaded the
+/// newest manifest into the segment cache, so no call sends a GET for it.
+/// The pool's collection then checks the manifest with a GET of the WAL
+/// number after it, a HEAD of the manifest number after it, and a read of
+/// the boundary, so it sends 6 requests before its own listings. The
 /// namespace's collection takes its roots from the manifest that its find
 /// returns, so it sends the 3 requests of the find and then 5 listings. The
 /// pool's collection lists the upload sessions and the member entries before
 /// it reads the member, and then lists the member's snapshots and the
-/// content, so the three calls cost 6, 8, and 10. A grep index host adds a
-/// check of whether an index build is due, which finds the newest manifest
-/// (3). An enabled index was published by a session that claimed the
-/// namespace, and the claim's fence stays in the WAL tail with no commit, so
-/// no fold is due for it. That changes three calls. The enable's session
-/// recorded the enable's manifest as its own publication, so the head that
-/// the runtime cached is the newest manifest, and the due check and the
-/// grep check's two reads (of grep's entry and of the change feed) each
-/// check that cached head with a HEAD of the next manifest number and a read
-/// of the boundary (2 each), where an idle namespace's due check finds the
-/// newest manifest instead. The pool's collection reads the member's roots
-/// from a discovery of the head, which reads every WAL object above the
-/// manifest, the fence among them, to find the tip (12). The total is 26
-/// requests, with two listings fewer. The docs quote these numbers.
-const IDLE_SWEEP_REQUESTS: [(Grep, usize, usize); 3] = [
-    (Grep::NotMaintained, 24, 12),
-    (Grep::Maintained, 27, 13),
-    (Grep::Enabled, 26, 11),
+/// content, so the two collections cost 8 and 10, which is 18 requests for
+/// the collection pass whether or not the host builds the grep index.
+///
+/// The operations add the due report, which finds and checks the manifest as
+/// the pool's collection does (6). Nothing is due, so the round opens no
+/// session and sends no operation. On a grep index host, the report adds a
+/// check of whether index work is due, which finds the newest manifest (3).
+///
+/// An enabled index was published by a session that claimed the namespace,
+/// and the claim's fence stays in the WAL tail with no commit, so no fold is
+/// due for it. The pool's collection reads the member's roots from a
+/// discovery of the head, which reads every WAL object above the manifest,
+/// the fence and the two WAL numbers after it, to find the tip (12), so the
+/// collection pass costs 20. The first round's operation opened each
+/// namespace's session for its index work, and the session's index step
+/// built the index, so the session stays open. The due report reads the tail
+/// from the store all the same, so it costs 8, and the grep check finds the
+/// newest manifest and checks it with a HEAD of the next manifest number and
+/// a read of the boundary (5). The docs quote these numbers.
+const IDLE_ROUND_REQUESTS: [(Grep, Operations, usize, usize); 6] = [
+    (Grep::NotMaintained, Operations::Off, 18, 11),
+    (Grep::NotMaintained, Operations::On, 24, 12),
+    (Grep::Maintained, Operations::Off, 18, 11),
+    (Grep::Maintained, Operations::On, 27, 13),
+    (Grep::Enabled, Operations::Off, 20, 11),
+    (Grep::Enabled, Operations::On, 33, 13),
 ];
 
+/// Whether a test's rounds send operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operations {
+    Off,
+    On,
+}
+
 #[tokio::test(start_paused = true)]
-async fn an_idle_sweep_costs_one_listing_per_page_and_a_fixed_number_of_requests_per_namespace() {
-    for (grep, per_namespace, lists_per_namespace) in IDLE_SWEEP_REQUESTS {
+async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests_per_namespace() {
+    for (grep, sends, per_namespace, lists_per_namespace) in IDLE_ROUND_REQUESTS {
         let directory = tempdir().expect("tempdir");
         let base: SharedObjectStore = local_store(directory.path());
         let names = ["first", "second", "third"].map(namespace_id);
@@ -1435,8 +1579,9 @@ async fn an_idle_sweep_costs_one_listing_per_page_and_a_fixed_number_of_requests
             LocalFsStore::new(directory.path()).expect("local store"),
             KeyPredicate::any(),
         ));
-        let config =
+        let mut config =
             scheduler_config((grep != Grep::NotMaintained).then(GrepWorkerConfig::default));
+        config.scheduler.send_operations = sends == Operations::On;
         let server = SchedulerServer::start(store.clone(), &config, now_ms + 2 * DAY_MS).await;
         if grep == Grep::Enabled {
             for namespace_id in &names {
@@ -1468,13 +1613,16 @@ async fn an_idle_sweep_costs_one_listing_per_page_and_a_fixed_number_of_requests
             }
         }
         let scheduler = server.scheduler.page_limit(page_limit(2));
-        // The first sweep collects what the seed left behind, so the sweeps
-        // below find nothing to collect and nothing inside its grace.
-        assert!(scheduler.run_sweep().await.complete);
+        // The first round collects what the seed left behind, so the rounds
+        // below find nothing to collect and nothing inside its grace. With
+        // operations, it opens the session of each namespace whose enabled
+        // index has work, and the session's index step builds the index.
+        assert!(scheduler.run_round().await.complete);
+        scheduler.run_due_steps().await;
         // An index's publication drops the runtime's cached head, so this
-        // sweep loads each head again, and the sweep below finds it cached,
-        // as an idle namespace's sweeps do.
-        assert!(scheduler.run_sweep().await.complete);
+        // round loads each head again, and the round below finds it cached,
+        // as an idle namespace's rounds do.
+        assert!(scheduler.run_round().await.complete);
 
         let mut pool_prefixes = Vec::new();
         for namespace_id in &names {
@@ -1483,7 +1631,7 @@ async fn an_idle_sweep_costs_one_listing_per_page_and_a_fixed_number_of_requests
             pool_prefixes.push(loonfs_objectstore::keys::pool_prefix(&pool_id));
         }
         store.reset();
-        assert!(scheduler.run_sweep().await.complete);
+        assert!(scheduler.run_round().await.complete);
         let operations = store.take();
         let listings = operations
             .iter()
@@ -1515,7 +1663,7 @@ async fn an_idle_sweep_costs_one_listing_per_page_and_a_fixed_number_of_requests
             assert_eq!(
                 (namespace_requests.len(), lists),
                 (per_namespace, lists_per_namespace),
-                "requests and lists for `{namespace_id}`, grep {grep:?}"
+                "requests and lists for `{namespace_id}`, grep {grep:?}, operations {sends:?}"
             );
         }
         assert_eq!(
@@ -1526,23 +1674,29 @@ async fn an_idle_sweep_costs_one_listing_per_page_and_a_fixed_number_of_requests
 }
 
 /// Requests that one retired namespace whose prefix stores its boundary and
-/// its fences costs in a sweep, under the namespace's prefix, and how many of
-/// them are lists. The metadata call reads the boundary and stops at the
-/// retired boundary (1). The namespace's collection reads the boundary and
-/// lists the namespace's prefix (2). The namespace's retirement deleted its
-/// member entry, so the pool's collection doesn't read the namespace. The
-/// sweep makes no grep index call and no retention advance for the
-/// namespace, so a maintained grep index adds nothing. A retired namespace
-/// can't enable grep, so the enabled case is left out.
-const RETIRED_SWEEP_REQUESTS: (usize, usize) = (3, 1);
+/// its fences costs in a round, under the namespace's prefix, with and
+/// without the round's operations, and how many of them are lists. The
+/// namespace's collection reads the boundary and lists the namespace's
+/// prefix (2). With the operations, the due report reads the boundary too
+/// and stops at the retired boundary (1), and its error ends the operations,
+/// so the round makes no grep index call and no retention advance for the
+/// namespace, and a maintained grep index adds nothing. The namespace's
+/// retirement deleted its member entry, so the pool's collection doesn't
+/// read the namespace. A retired namespace can't enable grep, so the enabled
+/// case is left out.
+const RETIRED_ROUND_REQUESTS: [(Operations, usize, usize); 2] =
+    [(Operations::Off, 2, 1), (Operations::On, 3, 1)];
 
 #[tokio::test(start_paused = true)]
 #[allow(
     clippy::disallowed_methods,
-    reason = "drives paused Tokio timers during scheduler sweep test"
+    reason = "drives paused Tokio timers during scheduler round test"
 )]
-async fn a_retired_namespace_costs_a_sweep_a_fixed_number_of_requests_and_no_failure() {
-    for grep in [Grep::NotMaintained, Grep::Maintained] {
+async fn a_retired_namespace_costs_a_round_a_fixed_number_of_requests_and_no_failure() {
+    for (grep, (operations, requests, lists_per_round)) in [Grep::NotMaintained, Grep::Maintained]
+        .into_iter()
+        .flat_map(|grep| RETIRED_ROUND_REQUESTS.map(|counts| (grep, counts)))
+    {
         let directory = tempdir().expect("tempdir");
         let base: SharedObjectStore = local_store(directory.path());
         let retired = namespace_id("retired");
@@ -1559,13 +1713,14 @@ async fn a_retired_namespace_costs_a_sweep_a_fixed_number_of_requests_and_no_fai
             LocalFsStore::new(directory.path()).expect("local store"),
             KeyPredicate::any(),
         ));
-        let config =
+        let mut config =
             scheduler_config((grep != Grep::NotMaintained).then(GrepWorkerConfig::default));
+        config.scheduler.send_operations = operations == Operations::On;
         let server = SchedulerServer::start(store.clone(), &config, now_ms + 2 * DAY_MS).await;
-        // The first sweep's collection retires the deleted namespace, and the
-        // second sweep's collection leaves the boundary and the two fences.
-        assert!(server.scheduler.run_sweep().await.complete);
-        assert!(server.scheduler.run_sweep().await.complete);
+        // The first round's collection retires the deleted namespace, and the
+        // second round's collection leaves the boundary and the two fences.
+        assert!(server.scheduler.run_round().await.complete);
+        assert!(server.scheduler.run_round().await.complete);
         let prefix = loonfs_objectstore::keys::namespace_prefix(&retired);
         let kept = vec![
             loonfs_objectstore::keys::boundary(&retired),
@@ -1575,7 +1730,7 @@ async fn a_retired_namespace_costs_a_sweep_a_fixed_number_of_requests_and_no_fai
         assert_eq!(keys_under(base.as_ref(), &prefix).await, kept);
 
         store.reset();
-        assert!(server.scheduler.run_sweep().await.complete);
+        assert!(server.scheduler.run_round().await.complete);
         let operations = store.take();
         let namespace_requests: Vec<_> = operations
             .iter()
@@ -1587,8 +1742,9 @@ async fn a_retired_namespace_costs_a_sweep_a_fixed_number_of_requests_and_no_fai
             .count();
         assert_eq!(
             (namespace_requests.len(), lists),
-            RETIRED_SWEEP_REQUESTS,
-            "requests and lists for the retired namespace, grep {grep:?}: {namespace_requests:?}"
+            (requests, lists_per_round),
+            "requests and lists for the retired namespace, grep {grep:?}, operations \
+             {operations:?}: {namespace_requests:?}"
         );
         assert!(
             !operations.iter().any(|operation| matches!(
@@ -1602,13 +1758,92 @@ async fn a_retired_namespace_costs_a_sweep_a_fixed_number_of_requests_and_no_fai
         );
         for call in ["metadata", "grep_index", "retention", "gc", "pool_gc"] {
             assert_eq!(
-                server.counter("loonfs.maintenance.sweep_failures", &[("call", call)]),
+                server.counter("loonfs.maintenance.call_failures", &[("call", call)]),
                 0,
                 "a retired namespace is not a `{call}` failure"
             );
         }
         assert_eq!(keys_under(base.as_ref(), &prefix).await, kept);
     }
+}
+
+/// Requests that a round with operations costs for a namespace with an open,
+/// idle session, whose own fold left nothing due. The due report reads the
+/// namespace's newest manifest and tail from the store, as it does for a
+/// namespace without a session, and nothing is due, so the round sends no
+/// operation, and the collections cost what they cost for any idle
+/// namespace that has a pool of its own.
+const OPEN_IDLE_ROUND_REQUESTS: usize = 24;
+
+#[tokio::test(start_paused = true)]
+async fn a_round_over_an_open_idle_session_costs_the_due_report_and_the_collections() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("local store"),
+        KeyPredicate::any(),
+    ));
+    let (writer, now_ms) = seed_writer(&(store.clone() as SharedObjectStore)).await;
+    let namespace_id = namespace_id("open-idle");
+    writer
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create the namespace");
+    writer.shutdown().await.expect("stop the writer");
+    let server =
+        SchedulerServer::start(store.clone(), &scheduler_config(None), now_ms + 2 * DAY_MS).await;
+    let held = server
+        .scheduler
+        .inner
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("open the session");
+    held.put_file("/note.txt", b"note", &test_actor())
+        .await
+        .expect("claim and commit");
+    held.fold_wal().await.expect("the session folds its tail");
+    // The first round collects what the seed and the claim left behind, so
+    // the round below finds nothing to collect and nothing inside its grace.
+    assert!(server.scheduler.run_round().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
+    let epoch = || async {
+        loonfs_core::test_support::namespace_store(&*store, &namespace_id)
+            .load_read_state()
+            .await
+            .expect("the head")
+            .writer_epoch
+    };
+    let epoch_before = epoch().await;
+    let pool_id = loonfs_core::test_support::load_pool_id(store.as_ref(), &namespace_id).await;
+    let prefixes = [
+        loonfs_objectstore::keys::namespace_prefix(&namespace_id),
+        loonfs_objectstore::keys::pool_prefix(&pool_id),
+    ];
+
+    store.reset();
+    assert!(server.scheduler.run_round().await.complete);
+    let operations = store.take();
+    let requests: Vec<_> = operations
+        .iter()
+        .filter(|operation| {
+            prefixes
+                .iter()
+                .any(|prefix| operation.key().starts_with(prefix.as_str()))
+        })
+        .collect();
+    assert_eq!(requests.len(), OPEN_IDLE_ROUND_REQUESTS, "{requests:#?}");
+    assert!(
+        requests.iter().all(|operation| matches!(
+            operation,
+            RecordedOperation::Get { .. }
+                | RecordedOperation::GetWithMetadata { .. }
+                | RecordedOperation::Head { .. }
+                | RecordedOperation::List { .. }
+        )),
+        "an idle round writes nothing: {requests:#?}"
+    );
+    assert_eq!(epoch().await, epoch_before, "the round claims nothing");
+    drop(held);
 }
 
 #[tokio::test]
@@ -1632,7 +1867,7 @@ async fn a_stray_child_of_the_namespace_prefix_is_not_a_failed_call() {
     .await;
     store.reset();
 
-    let report = server.scheduler.run_sweep().await;
+    let report = server.scheduler.run_round().await;
     assert_eq!(
         report.namespaces, 1,
         "a child whose name is not a namespace id is skipped"
@@ -1646,14 +1881,14 @@ async fn a_stray_child_of_the_namespace_prefix_is_not_a_failed_call() {
         .iter()
         .filter(|operation| operation.key().starts_with("namespaces/stray/"))
         .collect();
-    // The metadata call finds no namespace, so the sweep makes no grep build
-    // and no retention advance. The metadata call and the collection each
-    // look for the newest manifest: a read of the manifest boundary, a listing
-    // of the manifests, and a second read of the boundary.
+    // The due report finds no namespace, so the round sends no operation. The
+    // due report and the collection each look for the newest manifest: a
+    // read of the manifest boundary, a listing of the manifests, and a second
+    // read of the boundary.
     assert_eq!(stray.len(), 6, "{stray:?}");
     for call in ["metadata", "grep_index", "retention", "gc"] {
         assert_eq!(
-            server.counter("loonfs.maintenance.sweep_failures", &[("call", call)]),
+            server.counter("loonfs.maintenance.call_failures", &[("call", call)]),
             0,
             "a namespace id with no namespace behind it is not a `{call}` failure"
         );

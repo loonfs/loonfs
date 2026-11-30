@@ -1,41 +1,48 @@
 //! Concurrent steps preserve session progress and share the host's slots.
 
+use super::retention::{retention_config, START_MS, WINDOW_MS};
 use super::{scheduler_config, with_held, SchedulerServer};
+use crate::scheduler::retries::MaintenanceCall;
 use crate::WriterSessions as _;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
+use loonfs_test_support::clock::bounded;
 use loonfs_test_support::ids::namespace_id;
-use loonfs_test_support::stores::{
-    BlockingStore, KeyPredicate, OperationSelector, RecordedOperation, RecordingStore,
-};
+use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector, RecordingStore};
 use loonfs_test_support::test_actor;
-use std::assert_matches;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 
+/// Checks that a round's operations on a namespace whose session steps are
+/// running go through the same session beside the steps. The round reads the
+/// namespace's due report while the step's fold is parked, its `metadata`
+/// operation waits for that fold in the session instead of skipping the
+/// namespace, and its advance then moves the floor in the same session,
+/// without a claim, in the same round.
 #[tokio::test]
-async fn a_sweep_and_the_session_steps_never_make_writer_calls_on_the_same_namespace_together() {
+async fn an_operation_runs_through_a_session_beside_its_running_step() {
     let directory = tempdir().expect("tempdir");
-    let namespace_id = namespace_id("one-claim");
+    let namespace_id = namespace_id("beside-a-step");
+    let namespace_prefix = loonfs_objectstore::keys::namespace_prefix(&namespace_id);
     let store = Arc::new(BlockingStore::new(
         RecordingStore::new(
             LocalFsStore::new(directory.path()).expect("store"),
             KeyPredicate::any(),
         ),
         KeyPredicate::new({
-            let namespace_prefix = loonfs_objectstore::keys::namespace_prefix(&namespace_id);
+            let namespace_prefix = namespace_prefix.clone();
             move |key| key.starts_with(&namespace_prefix) || key.starts_with("pools/")
         }),
         OperationSelector::Any,
     ));
-    let mut config = scheduler_config(None);
-    // The session's metadata step and the sweep's metadata call each fold
-    // the session's tail, so the gate parks either one at its first request,
-    // which writes the folded content under the pool's prefix. A gate on the
-    // namespace's prefix alone would park one of the fold's concurrent segment
-    // puts and let the others through.
+    let mut config = retention_config(Some(WINDOW_MS));
+    // The session's metadata step folds the session's tail, so the gate
+    // parks the step at the fold's first request, which writes the folded
+    // content under the pool's prefix. A gate on the namespace's prefix alone
+    // would park one of the fold's concurrent segment puts and let the others
+    // through.
     config.runtime.fold_age_ms = std::num::NonZeroU64::MIN;
-    let server = SchedulerServer::start(store.clone(), &config, 0).await;
+    let server = SchedulerServer::start(store.clone(), &config, START_MS).await;
     server
         .runtime
         .create_namespace(&namespace_id, &test_actor())
@@ -48,72 +55,83 @@ async fn a_sweep_and_the_session_steps_never_make_writer_calls_on_the_same_names
         .open(&namespace_id)
         .await
         .expect("open");
-    for steps_first in [true, false] {
-        held.put_file(
-            if steps_first { "/first" } else { "/second" },
-            b"data",
-            &test_actor(),
-        )
+    let seq = held
+        .put_file("/old.txt", b"history", &test_actor())
+        .await
+        .expect("publish")
+        .committed_seq;
+    held.fold_wal().await.expect("fold the history");
+    server.clock.advance_ms(2 * WINDOW_MS);
+    held.put_file("/new.txt", b"recent", &test_actor())
         .await
         .expect("publish");
-        server
-            .clock
-            .advance_ms(config.scheduler.maintenance_interval_ms.get());
-        store.block_next();
-        let parked = tokio::spawn({
-            let scheduler = server.scheduler.clone();
-            async move {
-                if steps_first {
-                    scheduler.run_due_steps().await;
-                } else {
-                    assert!(scheduler.run_sweep().await.complete);
-                }
-            }
-        });
-        store.wait_until_blocked().await;
-        store.inner().reset();
-        if steps_first {
-            let report = server.scheduler.run_sweep().await;
-            assert_eq!(report.namespaces, 1);
-            assert!(
-                report.complete,
-                "the sweep collects the namespace whose steps have claimed it"
-            );
-            let operations = store.inner().take();
-            assert_matches!(&operations[0], RecordedOperation::List { .. });
-            assert_eq!(operations[0].key(), "namespaces/");
-            // The sweep's collection of the namespace lists its WAL, segment
-            // and extension prefixes, and the sweep makes no writer call, so
-            // it puts no manifest and no WAL object.
-            let own_prefixes = [
-                loonfs_objectstore::keys::wal_prefix(&namespace_id),
-                loonfs_objectstore::keys::metadata_segment_prefix(&namespace_id),
-                loonfs_objectstore::keys::extensions_prefix(&namespace_id),
-            ];
-            for prefix in &own_prefixes {
-                assert!(
-                    operations.iter().any(|operation| {
-                        matches!(operation, RecordedOperation::List { .. })
-                            && operation.key().starts_with(prefix.as_str())
-                    }),
-                    "the collection lists {prefix}: {operations:?}"
-                );
-            }
-            assert!(
-                !operations.iter().any(|operation| {
-                    matches!(operation, RecordedOperation::Put { .. })
-                        && (operation.key().contains("/manifests/")
-                            || operation.key().contains("/wal/"))
-                }),
-                "{operations:?}"
-            );
-        } else {
-            server.scheduler.run_due_steps().await;
-            assert!(store.inner().take().is_empty());
+    server
+        .clock
+        .advance_ms(config.scheduler.maintenance_interval_ms.get());
+    let epoch = loonfs_core::test_support::namespace_store(&*store, &namespace_id)
+        .load_read_state()
+        .await
+        .expect("the head")
+        .writer_epoch;
+
+    store.block_next();
+    let steps = tokio::spawn({
+        let scheduler = server.scheduler.clone();
+        async move { scheduler.run_due_steps().await }
+    });
+    bounded(Duration::from_secs(10), store.wait_until_blocked())
+        .await
+        .expect("the step's fold parks");
+    // The recording store is inside the gate, so the parked request isn't
+    // recorded until the gate opens, and every request under the
+    // namespace's prefix recorded from here on is the round's.
+    store.inner().reset();
+    let round = tokio::spawn({
+        let scheduler = server.scheduler.clone();
+        async move { scheduler.run_round().await }
+    });
+    bounded(Duration::from_secs(10), async {
+        while !store
+            .inner()
+            .snapshot()
+            .iter()
+            .any(|operation| operation.key().starts_with(&namespace_prefix))
+        {
+            tokio::task::yield_now().await;
         }
-        store.release();
-        parked.await.expect("parked");
+    })
+    .await
+    .expect("the round reads the due report while the step's fold is parked");
+
+    store.release();
+    bounded(Duration::from_secs(10), steps)
+        .await
+        .expect("the steps finish")
+        .expect("join the steps");
+    let report = bounded(Duration::from_secs(10), round)
+        .await
+        .expect("the round finishes")
+        .expect("join the round");
+    assert!(report.complete);
+    assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
+    assert_eq!(
+        server.diagnostics(&namespace_id).await.retention_floor_seq,
+        seq,
+        "the round's advance moves the floor in the same round"
+    );
+    assert_eq!(
+        loonfs_core::test_support::namespace_store(&*store, &namespace_id)
+            .load_read_state()
+            .await
+            .expect("the head")
+            .writer_epoch,
+        epoch,
+        "the operations run in the session that the steps use, so nothing claims"
+    );
+    for call in MaintenanceCall::ALL {
+        assert_eq!(server.call_failures(call), 0, "{call:?}");
     }
+    drop(held);
     server.runtime.shutdown().await.expect("shutdown");
 }
 
@@ -181,7 +199,7 @@ async fn a_publish_during_a_metadata_step_is_folded_by_the_next_run() {
 }
 
 #[tokio::test]
-async fn session_steps_share_slots_with_a_parked_sweep_and_continue_when_a_slot_is_free() {
+async fn session_steps_share_slots_with_a_parked_round_and_continue_when_a_slot_is_free() {
     for slots in [1, 2] {
         let directory = tempdir().expect("tempdir");
         let parked = namespace_id("a-parked");
@@ -207,9 +225,9 @@ async fn session_steps_share_slots_with_a_parked_sweep_and_continue_when_a_slot_
             .await
             .expect("create");
         store.block_next();
-        let sweep = tokio::spawn({
+        let round = tokio::spawn({
             let scheduler = server.scheduler.clone();
-            async move { scheduler.run_sweep().await }
+            async move { scheduler.run_round().await }
         });
         store.wait_until_blocked().await;
         server
@@ -236,19 +254,19 @@ async fn session_steps_share_slots_with_a_parked_sweep_and_continue_when_a_slot_
             assert!(futures::poll!(steps.as_mut()).is_pending());
             assert!(
                 store.inner().take().is_empty(),
-                "the sweep holds the only slot"
+                "the round holds the only slot"
             );
         } else {
             steps.as_mut().await;
             assert!(
                 server.metadata_caught_up(&later).await,
-                "a free slot lets the session steps finish while the sweep waits"
+                "a free slot lets the session steps finish while the round waits"
             );
             assert!(!store.inner().take().is_empty());
         }
-        assert!(!sweep.is_finished());
+        assert!(!round.is_finished());
         store.release();
-        assert!(sweep.await.expect("join the sweep").complete);
+        assert!(round.await.expect("join the round").complete);
         if slots == 1 {
             steps.await;
         }
@@ -344,15 +362,15 @@ async fn a_step_parked_in_one_session_does_not_stop_another_sessions_fold_on_the
     let namespaces = &server.scheduler.inner.namespaces;
     let parked_handle = namespaces.open(&parked).await.expect("open");
     let running = server.scheduler.start();
-    // The first sweep starts with the loop. It finishes before the gate is
-    // armed, so the gate parks the session steps and not the sweep.
+    // The first round starts with the loop. It finishes before the gate is
+    // armed, so the gate parks the session steps and not the round.
     loonfs_test_support::clock::bounded(Duration::from_secs(60), async {
-        while server.counter("loonfs.maintenance.sweeps", &[("result", "ok")]) == 0 {
+        while server.counter("loonfs.maintenance.rounds", &[("result", "ok")]) == 0 {
             tokio::time::advance(Duration::from_millis(1)).await;
         }
     })
     .await
-    .expect("the first sweep finishes");
+    .expect("the first round finishes");
     parked_handle
         .put_file("/note", b"data", &test_actor())
         .await

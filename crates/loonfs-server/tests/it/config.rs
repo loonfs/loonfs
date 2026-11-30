@@ -31,20 +31,23 @@ root = "/tmp/loonfs-server"
         .config()
         .clone();
     assert!(config.serve_maintenance_api);
-    assert!(config.sweep_store);
+    assert!(config.collection_pass);
+    assert!(config.send_operations);
     assert_eq!(config.grep, None);
 
-    for (serve_maintenance_api, sweep_store, serve_queries) in [
-        (false, false, false),
-        (false, true, true),
-        (true, false, true),
+    for (serve_maintenance_api, collection_pass, send_operations, serve_queries) in [
+        (false, false, false, false),
+        (false, true, false, true),
+        (false, false, true, true),
+        (true, false, false, true),
     ] {
         let path = write_config(&format!(
             r#"
 bind = "127.0.0.1:9400"
 writer_id = "loonfs-server"
 serve_maintenance_api = {serve_maintenance_api}
-sweep_store = {sweep_store}
+collection_pass = {collection_pass}
+send_operations = {send_operations}
 
 [grep]
 serve_queries = {serve_queries}
@@ -59,7 +62,8 @@ root = "/tmp/loonfs-server"
             .config()
             .clone();
         assert_eq!(config.serve_maintenance_api, serve_maintenance_api);
-        assert_eq!(config.sweep_store, sweep_store);
+        assert_eq!(config.collection_pass, collection_pass);
+        assert_eq!(config.send_operations, send_operations);
         assert_eq!(
             config.grep.map(|grep| grep.serve_queries),
             Some(serve_queries)
@@ -543,7 +547,7 @@ root = "/tmp/loonfs-server"
     assert_eq!(config.max_concurrent_maintenance.get(), 8);
     assert_eq!(config.maintenance_interval_ms.get(), 5_000);
     assert_eq!(config.metadata_retry_interval_ms.get(), 300_000);
-    assert_eq!(config.sweep_interval_ms.get(), 86_400_000);
+    assert_eq!(config.round_interval_ms.get(), 86_400_000);
     assert_eq!(config.idle_session_close_after_ms.get(), 1_800_000);
 
     let path = write_config(
@@ -562,7 +566,7 @@ root = "/tmp/loonfs-server"
     for field in [
         "maintenance_interval_ms",
         "metadata_retry_interval_ms",
-        "sweep_interval_ms",
+        "round_interval_ms",
         "idle_session_close_after_ms",
     ] {
         let path = write_config(&format!(

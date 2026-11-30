@@ -102,9 +102,10 @@ pub(crate) enum MaintenanceRetentionCommand {
     Advance(MaintenanceRetentionAdvanceArgs),
     /// Set or clear the namespace's retention window.
     ///
-    /// The server's maintenance sweep keeps this much of the namespace's
-    /// history. Once the namespace's window is cleared, the sweep doesn't
-    /// advance the namespace's floor. On an embedded profile, the command
+    /// An advance under the namespace's window, such as the server's
+    /// maintenance round sends, keeps this much of the namespace's history.
+    /// Once the namespace's window is cleared, no such advance moves the
+    /// namespace's floor. On an embedded profile, the command
     /// runs as the namespace's writer, so it fences a server that writes
     /// the namespace.
     Window(MaintenanceRetentionWindowArgs),
@@ -165,8 +166,8 @@ pub(crate) struct MaintenanceRetentionWindowArgs {
     /// 86400000 (24 hours).
     #[arg(long, required_unless_present = "clear", conflicts_with = "clear")]
     pub retention_window_ms: Option<NonZeroU64>,
-    /// Clear the namespace's window, so that the sweep doesn't advance the
-    /// namespace's floor.
+    /// Clear the namespace's window, so that no advance under the window
+    /// moves the namespace's floor.
     #[arg(long)]
     pub clear: bool,
 }

@@ -42,8 +42,9 @@ const OBJECT_STORE_METRICS_JSONL_ENV: &str = "LOONFS_OBJECT_STORE_METRICS_JSONL"
 #[derive(Clone)]
 pub struct AppState {
     pub http: HttpState,
-    /// The maintenance scheduler, which sweeps the store only when the
-    /// config sets `sweep_store`. [`app`] does not start it.
+    /// The maintenance scheduler, whose rounds make the collection pass and
+    /// send operations as the config's `collection_pass` and
+    /// `send_operations` set. [`app`] does not start it.
     pub scheduler: Scheduler,
 }
 

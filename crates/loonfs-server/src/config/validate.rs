@@ -48,11 +48,13 @@ impl ValidatedServerConfig {
     /// It names the address, provider, and maintenance settings.
     pub fn check_summary(&self) -> String {
         format!(
-            "config ok: bind {}, store {}, serve_maintenance_api {}, sweep_store {}",
+            "config ok: bind {}, store {}, serve_maintenance_api {}, collection_pass {}, \
+             send_operations {}",
             self.config.bind.trim(),
             self.config.store.kind().as_str(),
             self.config.serve_maintenance_api,
-            self.config.sweep_store
+            self.config.collection_pass,
+            self.config.send_operations
         )
     }
 }

@@ -216,7 +216,7 @@ pub(super) fn human_maintenance_ran(ran: &MaintenanceRan) -> String {
                 window.namespace_id
             ),
             None => format!(
-                "retention window for {}: none, so the sweep doesn't advance the floor",
+                "retention window for {}: none, so no advance under a window moves the floor",
                 window.namespace_id
             ),
         },

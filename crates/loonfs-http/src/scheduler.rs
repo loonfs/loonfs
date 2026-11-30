@@ -1,7 +1,6 @@
 //! The maintenance scheduler: the due steps of each open session, and the
-//! sweeps that list every namespace and every pool in the store.
+//! rounds that list every namespace and every pool in the store.
 
-use crate::scheduler::calls::Claim;
 use crate::scheduler::metrics::SchedulerMetrics;
 use crate::scheduler::retries::CallFailure;
 use crate::{HostState, Namespaces};
@@ -12,7 +11,7 @@ use loonfs_grep::{GramIndexBuildPolicy, GrepWorker};
 use loonfs_objectstore::layout::{list_namespace_ids, list_pool_ids, MAX_NAMESPACE_IDS_PER_PAGE};
 use loonfs_objectstore::ObjectStoreError;
 use loonfs_types::{panic_message, EffectiveLimit, MonotonicTimer};
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::panic::AssertUnwindSafe;
@@ -25,6 +24,7 @@ use tokio::time::Sleep;
 
 mod calls;
 mod metrics;
+mod operations;
 mod retries;
 mod steps;
 
@@ -85,13 +85,13 @@ pub(crate) struct StepRetry {
 }
 
 /// Runs each open session's due steps every `maintenance_interval_ms`, and
-/// sweeps every namespace in the store every `sweep_interval_ms`.
+/// a round over every namespace in the store every `round_interval_ms`.
 ///
-/// Every step that publishes a manifest or writes a WAL object runs on the
-/// namespace's writable handle, as the namespace's writer session, which
-/// claims the namespace first when it has no writer epoch (format spec,
-/// "Writer ownership"). So a step that has work due on a namespace that
-/// another server writes displaces that server.
+/// Every step and every operation that publishes a manifest or writes a WAL
+/// object runs on the namespace's writable handle, as the namespace's writer
+/// session, which claims the namespace first when it has no writer epoch
+/// (format spec, "Writer ownership"). So a step or an operation on a
+/// namespace that another server writes displaces that server.
 ///
 /// Every maintenance interval, a session that has a writer position
 /// gets a metadata step when the step's retry time has come: a fold of the
@@ -100,8 +100,9 @@ pub(crate) struct StepRetry {
 /// own fold and compaction also use. A step that the session's position
 /// shows to be not due costs no store requests. The scheduler then runs the
 /// first due step of index and close. A session without a position gets no
-/// metadata step, because it isn't writing and the sweep maintains its
-/// namespace's metadata. The one exception is a step
+/// metadata step, because it isn't writing, and its namespace's metadata
+/// gets a `metadata` operation from a round or from the deployment, as a
+/// namespace without a session does. The one exception is a step
 /// that reads the store. It runs when the tail's oldest commit reaches the
 /// fold age, at the time that the session's last step reported, or once the
 /// session has committed since that step, so that the tail of a session
@@ -126,97 +127,88 @@ pub(crate) struct StepRetry {
 /// reaches one hour. A session that was closed or fenced, or whose namespace
 /// is gone, closes once no caller has its handle.
 ///
-/// A scheduler whose config doesn't set `sweep_store` belongs to a host that
-/// leaves the store's sweeps and collections to another process. It still
-/// runs the metadata and index steps of the sessions that it holds, because
-/// those are the work of each namespace's writer, and it sweeps nothing.
+/// A round runs at start and then every `round_interval_ms`, beside the
+/// session steps. It lists every namespace in the store, including deleted
+/// and retired ones. For each one, in a slot of its own, it sends the
+/// namespace's operations when the config sets `send_operations`, and it
+/// collects the namespace when the config sets `collection_pass`. Then, with
+/// the collection pass on, it lists every pool and collects each one. Neither
+/// half reads the other's results, so each can be turned off on its own, and
+/// a round with both off lists nothing.
 ///
-/// A sweep runs at start and then every `sweep_interval_ms`, beside the
-/// session steps. Sweeps make every collection that the scheduler makes.
-/// The session steps collect nothing, and a sweep collects each namespace
-/// that the store lists, whether or not it has a held session, and then each
-/// pool. So an object that no manifest references any more is deleted by the
-/// first sweep after it becomes reclaimable.
+/// The collection pass makes every collection that the scheduler makes. A
+/// collection needs no session and no claim, so the pass opens no session and
+/// makes no metadata, index or retention call. The session steps collect
+/// nothing, so an object that no manifest references any more is deleted by
+/// the first round after it becomes reclaimable.
 ///
-/// For a namespace without a held session, or with one that's ending, the
-/// sweep first reads what maintenance is due (see
-/// [`Maintenance::due_maintenance`], and on a server with grep,
-/// [`GrepWorker::index_due`](loonfs_grep::GrepWorker::index_due)), and it
-/// opens a held session only for a namespace with a fold, a compaction
-/// unit, a retention advance, or index work due. The session claims the
-/// namespace at its first publication, so a sweep over a namespace with
-/// nothing due writes nothing to it. The open of a namespace whose held
-/// session is ending waits for the session's drain. It runs the metadata, index, and retention steps of
-/// every namespace that it holds a session for or opened one for, and it
-/// doesn't wait for a held entry's retry times. A namespace that the check or
-/// a call finds deleted or missing gets only its collection. A fence means
-/// that another writer serves the namespace, so a sweep doesn't claim the
-/// namespace back. The sweep makes no writer call on a namespace whose held
-/// session is fenced, and after a call meets a fence it makes no more writer
-/// calls on the namespace. A
-/// namespace without a held entry keeps no retry state, because the next
-/// sweep is its retry.
-///
-/// A sweep also advances each active namespace's retention floor to the last
-/// commit at or before the current time minus the namespace's retention
-/// window. The session steps don't advance the floor on their own schedule,
-/// because an advance checks that the manifest's segments exist and
-/// publishes a manifest, and a window measured in days needs no finer
-/// schedule than the sweep. A namespace whose floor already reached its
-/// cutoff publishes nothing. When a sweep reaches a namespace whose session
-/// steps are running, it leaves the advance to those steps, which make the
-/// advance after they finish. The sweep can't wait for steps that may be
-/// running a long compaction, and skipping the day's advance would make the
-/// window a day longer for exactly the namespaces that are busiest. The
-/// steps make the advance for the namespace as it is when they finish, as a
-/// sweep would, so an advance left to steps that closed the session is made
-/// in a new session when it's due.
-///
-/// An advance whose floor moves folds the namespace through its writer
-/// session, and then pauses the session's commits for the fold of what
-/// arrived and the advance's manifest, which records the new floor. A failed advance
-/// keeps no retry state either, and the next sweep tries it again.
+/// The operations of a namespace come from the items of its due report,
+/// which the round reads as the maintenance API's due report does, with
+/// [`Maintenance::due_maintenance`] for the fold, compaction and retention
+/// items and [`GrepIndexing::index_due`] for the index item. The round reads
+/// the two parts on their own, so a failure of one read ends only its own
+/// part's operations. For each item that is due now, the round sends one operation through the table of sessions, the
+/// way the HTTP API sends a request: a `metadata` operation
+/// (`maintain_metadata_while_due`) for a fold or a compaction unit, and then
+/// an advance of the retention floor under the namespace's window, because an
+/// advance reads only folded commits and the metadata operation folds a
+/// commit in the tail that is old enough for the window. Index work needs no
+/// operation of its own. The round opens the namespace's session and marks
+/// its index, so the session stays open and its next index step builds. An
+/// operation for a namespace without an open session opens one, which claims
+/// the namespace at its first publication, and an operation that another
+/// writer fenced is sent once more in a new session, which claims the
+/// namespace back. So a host with more than one server on a store turns
+/// `send_operations` off on every server. A read that finds the namespace
+/// deleted or missing ends the namespace's operations without a failure. An
+/// operation keeps no retry state and changes no step's state, so the next
+/// round sends a failed operation again.
 ///
 /// The scheduler starts a session's steps without waiting for the steps
 /// that other sessions started at the interval before, so a long step on one
-/// session delays no other session's steps. Sweeps and session steps share
+/// session delays no other session's steps. Rounds and session steps share
 /// `max_concurrent_maintenance` slots, and the scheduler never runs the
-/// steps of one namespace twice at once. A sweep that finds a namespace's
-/// steps running still collects the namespace, in a slot of its own,
-/// because a collection needs no claim and no writer session. A listing failure stops a sweep
-/// from starting more namespaces or pools, and the namespaces and pools it
-/// already started finish before it returns a [`SweepReport`] that isn't
-/// complete.
+/// steps of one session twice at once. An operation and a step that reach
+/// one session at once are both items in the session's publication lane, so
+/// neither waits for the other except where the lane orders them. An
+/// operation keeps its slot while it waits at the fold lock or for its turn
+/// in the lane behind a running step, so a round over namespaces with long
+/// steps running can fill the free slots with waiting operations, and other
+/// sessions' steps wait for a slot meanwhile. A listing
+/// failure stops a round from starting more namespaces or pools, and the
+/// namespaces and pools it already started finish before it returns a
+/// [`CollectionReport`] that isn't complete.
 ///
 /// The scheduler runs nothing on its own until [`Self::start`] starts its
 /// two loops. A host that decides when maintenance runs calls
-/// [`Self::run_due_steps`] and [`Self::run_sweep`] instead, and
+/// [`Self::run_due_steps`] and [`Self::run_round`] instead, and
 /// [`Self::cancel`] stops either way of running it.
 #[derive(Clone)]
 pub struct Scheduler {
     inner: Arc<SchedulerInner>,
 }
 
-/// The result of one sweep of the store.
+/// What the collection pass of one round of the store listed and collected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SweepReport {
-    /// The number of namespaces that the sweep listed, including those listed
+pub struct CollectionReport {
+    /// The number of namespaces that the round listed, including those listed
     /// before a listing failed.
     pub namespaces: usize,
-    /// The number of pools that the sweep listed, including those listed
+    /// The number of pools that the round listed, including those listed
     /// before a listing failed.
     pub pools: usize,
-    /// The sum of `listed_bytes` over the responses of the sweep's
+    /// The sum of `listed_bytes` over the responses of the round's
     /// collections (see [`GcResponse::listed_bytes`](loonfs::GcResponse::listed_bytes)).
     pub listed_bytes: u64,
-    /// Whether the sweep covered the whole store: both listings reached their
-    /// last page, and each listed namespace and pool has a collection result.
-    /// A listing that the scheduler's stop cut short didn't reach its last
-    /// page. A collection that returned a response, or that found its
-    /// namespace or pool gone, is a result. A collection that failed or
-    /// didn't run isn't.
+    /// Whether the collection pass covered the whole store: both listings
+    /// reached their last page, and each listed namespace and pool has a
+    /// collection result. A listing that the scheduler's stop cut short didn't
+    /// reach its last page. A collection that returned a response, or that
+    /// found its namespace or pool gone, is a result. A collection that failed
+    /// or didn't run isn't, so a round without the collection pass isn't
+    /// complete.
     pub complete: bool,
-    /// The earliest `next_reclamation_at_ms` in the responses of the sweep's
+    /// The earliest `next_reclamation_at_ms` in the responses of the round's
     /// collections, or `None` when no response includes a reclamation time.
     pub next_reclamation_at_ms: Option<u64>,
 }
@@ -244,7 +236,7 @@ impl Collected {
     }
 }
 
-/// What one listing of a sweep covered: whether the listing reached its last
+/// What one listing of a round covered: whether the listing reached its last
 /// page, the number of IDs that it listed, how many of them have a collection
 /// result, and the sum of those results. A listing that failed or that the
 /// scheduler's stop cut short didn't reach its last page.
@@ -265,9 +257,9 @@ pub const DEFAULT_MAINTENANCE_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(5_000).u
 /// The default of [`SchedulerConfig::metadata_retry_interval_ms`], which the
 /// reference server's config uses.
 pub const DEFAULT_METADATA_RETRY_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(300_000).unwrap();
-/// The default of [`SchedulerConfig::sweep_interval_ms`], which the
+/// The default of [`SchedulerConfig::round_interval_ms`], which the
 /// reference server's config uses.
-pub const DEFAULT_SWEEP_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(86_400_000).unwrap();
+pub const DEFAULT_ROUND_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(86_400_000).unwrap();
 /// The default of [`SchedulerConfig::idle_session_close_after_ms`], which the
 /// reference server's config uses.
 pub const DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS: NonZeroU64 = NonZeroU64::new(1_800_000).unwrap();
@@ -277,23 +269,28 @@ pub const DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS: NonZeroU64 = NonZeroU64::new(1_80
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
     /// How many namespaces the scheduler runs steps on at once, shared by
-    /// sweeps and session steps.
+    /// rounds and session steps.
     pub max_concurrent_maintenance: NonZeroUsize,
     /// Milliseconds between the scheduler's runs of each held session's due
     /// steps, and the backoff after a step's first failure.
     pub maintenance_interval_ms: NonZeroU64,
     /// Milliseconds before a metadata step that left work runs again.
     pub metadata_retry_interval_ms: NonZeroU64,
-    /// Milliseconds between sweeps, after the sweep at start.
-    pub sweep_interval_ms: NonZeroU64,
+    /// Milliseconds between rounds, after the round at start.
+    pub round_interval_ms: NonZeroU64,
     /// How long, in milliseconds, after a held session's last open the
     /// scheduler waits before it closes the session, when the session has
     /// nothing due and no caller.
     pub idle_session_close_after_ms: NonZeroU64,
-    /// Whether the scheduler sweeps the store, which makes all of its
-    /// collections. A host that leaves sweeps and collections to another
-    /// process sets this to `false`.
-    pub sweep_store: bool,
+    /// Whether each round makes the collection pass, which makes every
+    /// collection that the scheduler makes. A host that leaves the store's
+    /// collection to another process sets this to `false`.
+    pub collection_pass: bool,
+    /// Whether each round sends every listed namespace the operations that
+    /// its due report shows due, which claims a namespace that another
+    /// server writes. A host with more than one server on a store sets this
+    /// to `false` on every server.
+    pub send_operations: bool,
 }
 
 struct SchedulerInner {
@@ -305,8 +302,9 @@ struct SchedulerInner {
     namespaces: Arc<Namespaces<SchedulerState>>,
     timer: Arc<dyn MonotonicTimer>,
     config: SchedulerConfig,
-    /// The namespaces whose steps are running.
-    claims: Mutex<HashMap<NamespaceId, Claim>>,
+    /// The namespaces whose steps are running, so that two runs of
+    /// [`Scheduler::run_due_steps`] never run one session's steps at once.
+    running_steps: Mutex<HashSet<NamespaceId>>,
     slots: Semaphore,
     page_limit: EffectiveLimit,
     stop: MaintenanceCancellation,
@@ -345,7 +343,7 @@ impl GrepIndexing {
     ///
     /// The method returns the worker's future itself rather than awaiting it
     /// in a future of its own, because one more nested future takes the
-    /// sweep's future past the compiler's recursion limit for its `Send`
+    /// round's future past the compiler's recursion limit for its `Send`
     /// check.
     pub fn index_due<'a>(
         &'a self,
@@ -379,7 +377,7 @@ impl Scheduler {
                 grep,
                 namespaces,
                 config,
-                claims: Mutex::default(),
+                running_steps: Mutex::default(),
                 slots: Semaphore::new(config.max_concurrent_maintenance.get()),
                 page_limit: EffectiveLimit::new(MAX_NAMESPACE_IDS_PER_PAGE),
                 stop: MaintenanceCancellation::new(),
@@ -404,27 +402,31 @@ impl Scheduler {
         self
     }
 
-    /// Runs one sweep: the steps of every namespace that the store lists,
-    /// including a collection, and then a collection of every pool that the
-    /// store lists.
-    /// Each namespace's retention floor is advanced under its retention window.
+    /// Runs one round: the operations and the collection of every namespace
+    /// that the store lists, as the config sets them, and then, with the
+    /// collection pass on, a collection of every pool that the store lists.
     ///
-    /// Returns what the sweep listed and collected, once the steps and
+    /// Returns what the round listed and collected, once the operations and
     /// collections it had started finished. A failed call on one namespace or
-    /// pool doesn't stop the sweep, and a listing failure stops it from
+    /// pool doesn't stop the round, and a listing failure stops it from
     /// starting more namespaces or pools. The report isn't complete after a
-    /// failed listing, a listing that the stop cut short, or a failed
-    /// collection.
-    /// After the [`Scheduler`] is stopped, no namespace starts its steps, no
-    /// pool starts its collection, and a running compaction unit stops at its
-    /// next block.
-    /// A scheduler whose config doesn't set `sweep_store` lists nothing and
-    /// returns a report of zero namespaces and pools that isn't complete.
-    pub async fn run_sweep(&self) -> SweepReport {
+    /// failed listing, a listing that the stop cut short, a failed
+    /// collection, or a round without the collection pass.
+    /// After the [`Scheduler`] is stopped, no namespace starts its operations
+    /// or its collection, no pool starts its collection, and a running
+    /// compaction unit stops at its next block.
+    /// A scheduler whose config sets neither `collection_pass` nor
+    /// `send_operations` lists nothing and returns a report of zero
+    /// namespaces and pools that isn't complete.
+    ///
+    /// A session that the round opens for index work is built for and closed
+    /// only by the session steps, so a host that calls this itself also calls
+    /// [`Self::run_due_steps`].
+    pub async fn run_round(&self) -> CollectionReport {
         let inner = &self.inner;
-        let maintenance = &inner.maintenance;
-        if !inner.config.sweep_store {
-            return SweepReport {
+        let config = &inner.config;
+        if !config.collection_pass && !config.send_operations {
+            return CollectionReport {
                 namespaces: 0,
                 pools: 0,
                 listed_bytes: 0,
@@ -433,13 +435,15 @@ impl Scheduler {
             };
         }
         let started_at_ms = inner.timer.monotonic_now_ms();
-        let (namespaces, mut listing) = self.sweep_every_namespace(maintenance).await;
+        let (namespaces, mut listing) = self.run_on_every_namespace().await;
+        // A pool listing that doesn't run didn't reach its last page, so a
+        // round without the collection pass isn't complete.
         let mut pools = Covered::default();
-        if listing.is_ok() {
-            (pools, listing) = self.collect_every_pool(maintenance).await;
+        if config.collection_pass && listing.is_ok() {
+            (pools, listing) = self.collect_every_pool().await;
         }
         let sum = namespaces.sum.add(pools.sum);
-        let report = SweepReport {
+        let report = CollectionReport {
             namespaces: namespaces.listed,
             pools: pools.listed,
             listed_bytes: sum.listed_bytes,
@@ -451,11 +455,11 @@ impl Scheduler {
         let elapsed_ms = inner.timer.monotonic_now_ms().saturating_sub(started_at_ms);
         inner
             .metrics
-            .sweep_seconds
+            .round_seconds
             .record(Duration::from_millis(elapsed_ms).as_secs_f64());
         match listing {
             Ok(()) => {
-                inner.metrics.sweeps_ok.increment(1);
+                inner.metrics.rounds_ok.increment(1);
                 inner
                     .metrics
                     .namespaces
@@ -466,15 +470,15 @@ impl Scheduler {
                     listed_bytes = report.listed_bytes,
                     complete = report.complete,
                     elapsed_ms,
-                    "maintenance sweep finished"
+                    "maintenance round finished"
                 );
             }
             Err(error) => {
-                inner.metrics.sweeps_failed.increment(1);
+                inner.metrics.rounds_failed.increment(1);
                 tracing::warn!(
                     error = %error,
                     elapsed_ms,
-                    "namespace or pool listing failed; the next sweep lists again"
+                    "namespace or pool listing failed; the next round lists again"
                 );
             }
         }
@@ -482,39 +486,56 @@ impl Scheduler {
     }
 
     /// Collects every pool that the store lists, with the concurrency of the
-    /// namespace sweep, and returns what it covered and whether its listing
-    /// failed, once the collections it had started returned.
-    async fn collect_every_pool(
-        &self,
-        maintenance: &Maintenance,
-    ) -> (Covered, Result<(), ObjectStoreError>) {
+    /// round's namespaces, and returns what it covered and whether its
+    /// listing failed, once the collections it had started returned.
+    async fn collect_every_pool(&self) -> (Covered, Result<(), ObjectStoreError>) {
         let inner = &self.inner;
-        self.sweep_listed_ids(
+        self.run_on_listed_ids(
             |start_after| async move {
                 let page =
                     list_pool_ids(&*inner.store, start_after.as_ref(), inner.page_limit).await?;
                 Ok((page.pool_ids, page.next_cursor))
             },
-            |pool_id| async move { self.gc_pool(maintenance, &pool_id).await },
+            |pool_id| async move { self.gc_pool(&pool_id).await },
         )
         .await
     }
 
-    async fn sweep_every_namespace(
-        &self,
-        maintenance: &Maintenance,
-    ) -> (Covered, Result<(), ObjectStoreError>) {
+    /// Runs the round's work on every namespace that the store lists (see
+    /// [`Self::run_on_namespace`]), and returns what it covered and whether
+    /// its listing failed.
+    async fn run_on_every_namespace(&self) -> (Covered, Result<(), ObjectStoreError>) {
         let inner = &self.inner;
-        self.sweep_listed_ids(
+        self.run_on_listed_ids(
             |start_after| async move {
                 let page =
                     list_namespace_ids(&*inner.store, start_after.as_ref(), inner.page_limit)
                         .await?;
                 Ok((page.namespace_ids, page.next_cursor))
             },
-            |namespace_id| self.sweep_namespace(maintenance, namespace_id),
+            |namespace_id| self.run_on_namespace(namespace_id),
         )
         .await
+    }
+
+    /// Takes a slot, sends the namespace's operations when the config sets
+    /// `send_operations`, and collects the namespace when it sets
+    /// `collection_pass`. Returns the collection's result, or `None` when the
+    /// collection failed or didn't run.
+    async fn run_on_namespace(&self, namespace_id: NamespaceId) -> Option<Collected> {
+        let inner = &self.inner;
+        let _permit = tokio::select! {
+            biased;
+            () = inner.stop.cancelled() => return None,
+            permit = inner.slots.acquire() => permit.ok()?,
+        };
+        if inner.config.send_operations {
+            self.send_operations(&namespace_id).await;
+        }
+        if !inner.config.collection_pass {
+            return None;
+        }
+        self.collect(&namespace_id).await
     }
 
     /// Runs `work` on every ID that `list_page` lists, with
@@ -525,9 +546,9 @@ impl Scheduler {
     ///
     /// `list_page` lists the page after a cursor, or the first page for
     /// `None`, and returns the page's IDs and the next page's cursor. The
-    /// sweep lists a page when a slot is free, and starts no more work after
+    /// round lists a page when a slot is free, and starts no more work after
     /// a listing failure or after the [`Scheduler`] is stopped.
-    async fn sweep_listed_ids<Id, Cursor, Page, Work>(
+    async fn run_on_listed_ids<Id, Cursor, Page, Work>(
         &self,
         list_page: impl Fn(Option<Cursor>) -> Page + Send + Sync,
         work: impl Fn(Id) -> Work + Send + Sync,

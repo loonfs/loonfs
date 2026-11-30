@@ -7,7 +7,7 @@
 # and last 60 output lines. Full logs remain in the printed temporary directory.
 # A missing, renamed, or ignored test fails the gate. Success removes the logs.
 # Each selected test holds competing write-path work open: a fold, a compaction,
-# a permit wait, or a sweep of a namespace. Tests that only repeat work are left out.
+# a permit wait, or a maintenance round over a namespace. Tests that only repeat work are left out.
 
 set -eu
 
@@ -93,7 +93,7 @@ runtime|publisher::tests::snapshot_folds::creations_wait_for_a_fold_permit_when_
 runtime|publisher::tests::snapshot_folds::creations_started_together_fold_one_at_a_time_at_a_limit_of_one
 runtime|publisher::tests::snapshot_folds::dropped_creations_return_their_fold_permits
 http|scheduler::tests::a_parked_namespace_does_not_hold_up_later_pages
-http|scheduler::tests::a_listing_failure_on_a_later_page_lets_started_namespaces_finish_and_fails_the_sweep
+http|scheduler::tests::a_listing_failure_on_a_later_page_lets_started_namespaces_finish_and_fails_the_round
 TESTS
 
 test_count=0

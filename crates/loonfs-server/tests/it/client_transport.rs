@@ -15,7 +15,8 @@ async fn client_streams_uploads_and_downloads_through_the_server_router() {
         "client-router",
         "client-router",
     );
-    config.sweep_store = false;
+    config.collection_pass = false;
+    config.send_operations = false;
     config.grep = None;
     let (router, state) = loonfs_server::app(
         config.validate().expect("validate the test config"),
