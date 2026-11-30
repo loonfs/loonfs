@@ -69,12 +69,7 @@ pub(crate) fn resolve_context(
     } else if let Some(principals) = non_empty_env(PRINCIPALS_ENV) {
         (PRINCIPALS_ENV, principals)
     } else {
-        let Some(principals) = profile
-            .identity
-            .principals
-            .as_ref()
-            .filter(|principals| !principals.is_empty())
-        else {
+        let Some(principals) = profile.identity.principals.as_ref() else {
             return Ok(Context::Service);
         };
         let principals = principals

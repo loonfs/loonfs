@@ -279,6 +279,16 @@ impl ProfileConfig {
         if let Some(namespace) = self.default_namespace.as_deref() {
             validate_default_namespace(&profile_field(name, "default_namespace"), namespace)?;
         }
+        // A profile without `principals` acts in the service context, which
+        // checks no rights. An empty list reads as a subject with no
+        // principals, so it isn't treated as a missing field.
+        if self.identity.principals.as_ref().is_some_and(Vec::is_empty) {
+            return Err(CliError::invalid_config(format!(
+                "`{}` is empty; list a principal, or remove the field to act in the service \
+                 context, which checks no rights",
+                profile_field(name, "principals")
+            )));
+        }
         match &self.connection {
             ProfileConnection::Embedded { store, .. } => store
                 .validate()
@@ -765,6 +775,36 @@ key_prefiks = "typo"
             "{}",
             unknown.message
         );
+    }
+
+    /// Checks that a profile with an empty `principals` list is refused when
+    /// the config loads, where a profile without the field acts in the
+    /// service context.
+    #[test]
+    fn a_profile_with_an_empty_principals_list_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        let profile = |principals: &str| {
+            format!(
+                "config_version = 1\n\n[profiles.work]\nmode = \"remote\"\n\
+                 server_url = \"https://loonfs.example.com\"\n\
+                 auth_token = \"debug-auth-token\"\n{principals}"
+            )
+        };
+
+        std::fs::write(&path, profile("principals = []\n")).expect("write config");
+        let empty = crate::config_file::load_config(&path).expect_err("empty principals");
+        assert_eq!(empty.code, "invalid_config");
+        assert!(
+            empty.message.contains("`work.principals` is empty"),
+            "{}",
+            empty.message
+        );
+
+        for accepted in ["", "principals = [\"alice\"]\n"] {
+            std::fs::write(&path, profile(accepted)).expect("write config");
+            crate::config_file::load_config(&path).expect("a valid profile");
+        }
     }
 
     #[test]
