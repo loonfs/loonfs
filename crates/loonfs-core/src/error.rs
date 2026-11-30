@@ -161,11 +161,26 @@ pub enum CoreError {
     /// publish a manifest that readers refuse.
     #[error("build lists segment `{object_key}` twice")]
     BuildListsSegmentTwice { object_key: String },
-    /// A compaction unit's build result listed one input run twice, so an
-    /// install would collect the run's descriptors more than once in the
-    /// session's publication lane.
-    #[error("compaction build lists input run `{run_no}` twice")]
+    /// A build result listed one run twice. A compaction unit's result that
+    /// lists an input run twice would make an install collect the run's
+    /// descriptors more than once in the session's publication lane, and an
+    /// extension's result that lists a run number twice would make the entry
+    /// after its change list two runs with one number.
+    #[error("build lists run `{run_no}` twice")]
     BuildListsRunTwice { run_no: RunNo },
+    /// An extension's build result has a member of the entry's state with
+    /// the name of a member that core reads (see
+    /// [`EXTENSION_ENTRY_MEMBERS`](loonfs_types::format::manifest::EXTENSION_ENTRY_MEMBERS)),
+    /// so the entry after the change would have that member twice.
+    #[error("extension build's state has the entry's own member `{member}`")]
+    ExtensionStateWithEntryMember { member: String },
+    /// An extension's build result listed one segment ID twice among the
+    /// segments of its listed runs, kept or added, so the entry after its
+    /// change would list the segment twice.
+    #[error("extension build lists segment `{segment_id}` twice")]
+    ExtensionBuildListsSegmentTwice {
+        segment_id: loonfs_types::IndexSegmentId,
+    },
     /// The requested range starts at or past the end of the file. No data
     /// was read.
     #[error(
@@ -577,7 +592,9 @@ impl CoreError {
             | CoreError::BuildOfAnotherNamespace { .. }
             | CoreError::CompactionBuildWithoutInputs { .. }
             | CoreError::BuildListsSegmentTwice { .. }
-            | CoreError::BuildListsRunTwice { .. } => ErrorCode::InvalidRequest,
+            | CoreError::BuildListsRunTwice { .. }
+            | CoreError::ExtensionStateWithEntryMember { .. }
+            | CoreError::ExtensionBuildListsSegmentTwice { .. } => ErrorCode::InvalidRequest,
             CoreError::RangeNotSatisfiable { .. } => ErrorCode::RangeNotSatisfiable,
             CoreError::SnapshotNotFound { .. } | CoreError::SnapshotManifestMissing { .. } => {
                 ErrorCode::SnapshotNotFound
@@ -801,6 +818,8 @@ impl CoreError {
             | CoreError::CompactionBuildWithoutInputs { .. }
             | CoreError::BuildListsSegmentTwice { .. }
             | CoreError::BuildListsRunTwice { .. }
+            | CoreError::ExtensionStateWithEntryMember { .. }
+            | CoreError::ExtensionBuildListsSegmentTwice { .. }
             | CoreError::RangeNotSatisfiable { .. }
             | CoreError::ExpectedFile { .. }
             | CoreError::ExpectedDirectory { .. }

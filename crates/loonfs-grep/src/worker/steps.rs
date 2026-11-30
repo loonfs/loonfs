@@ -5,7 +5,9 @@
 
 use super::reorganize::reorganize_due;
 use super::{GramIndexBuildPolicy, GrepBuildOutcome, GrepReorganizeOutcome, GrepWorker};
-use crate::entry::{grep_extension_name, GrepEntry, GrepEntryError, GrepIndexStatus};
+use crate::entry::{
+    grep_extension_name, GrepEntry, GrepEntryError, GrepIndexStatus, GREP_ENTRY_VERSION,
+};
 use crate::{GrepError, Result};
 use loonfs::engine::{ExtensionBasis, ExtensionBuild, InstallRefusal};
 use loonfs::{Build, InstallOutcome, Namespace, ReadOnly, Writable};
@@ -183,13 +185,20 @@ impl PendingEntry {
         self.entry != self.published
     }
 
-    /// Returns the change as an extension's build result.
+    /// Returns the change as an extension's build result, which keeps each
+    /// run that the basis's entry lists unchanged by its number.
     fn build(&self) -> ExtensionBuild {
         let entry = self
             .entry
             .as_ref()
             .expect("a changed pending change should have an entry");
-        ExtensionBuild::new(&self.basis, grep_extension_name(), entry.encode())
+        ExtensionBuild::new(
+            &self.basis,
+            grep_extension_name(),
+            GREP_ENTRY_VERSION,
+            entry.runs().to_vec(),
+            entry.encode_state(),
+        )
     }
 }
 

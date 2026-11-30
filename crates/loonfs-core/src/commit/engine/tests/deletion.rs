@@ -629,11 +629,9 @@ async fn work_started_before_the_sessions_own_deletion_gets_no_turn_on_the_tombs
             .install(crate::Build::Extension(crate::ExtensionBuild::new(
                 &extension,
                 loonfs_types::ExtensionName::parse("grep").expect("name"),
-                loonfs_types::format::manifest::ExtensionEntry::new(
-                    1,
-                    Vec::new(),
-                    serde_json::Map::new(),
-                ),
+                1,
+                Vec::new(),
+                serde_json::Map::new(),
             )))
             .await,
         Err(CoreError::NamespaceDeleted { .. })

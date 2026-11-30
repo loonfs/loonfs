@@ -2,15 +2,25 @@
 //! window job, jobs against namespaces that do not exist or are deleted,
 //! jobs on a pool, and the install of a builder's result.
 
+use super::super::extractors::MAX_JSON_BODY_BYTES;
 use super::*;
 use crate::WriterSessions as _;
 use loonfs::{Build, Namespace, ReadOnly};
+use loonfs_objectstore::keys::extension_segment_object_key;
 use loonfs_objectstore::layout::{parse_object_key, DurableObjectFamily};
+use loonfs_objectstore::ObjectStoreExtension as _;
 use loonfs_test_support::ids::writer_id;
 use loonfs_test_support::stores::{RecordedOperation, RecordingStore};
-use loonfs_types::format::manifest::MetadataSegmentRef;
+use loonfs_types::format::manifest::{
+    ExtensionRunRef, ExtensionSegmentRef, MetadataSegmentRef, EXTENSION_SEGMENT_ENCODING,
+};
+use loonfs_types::format::segment_blocks::BlockHandle;
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
-use loonfs_types::{InstallBuild, InstallRequest, RunMaintenanceJobRequest};
+use loonfs_types::{Checksum, ChecksumAlgorithm, IndexSegmentId, RunNo};
+use loonfs_types::{
+    ExtensionRunChange, ExtensionSegmentChange, InstallBuild, InstallRequest,
+    RunMaintenanceJobRequest,
+};
 use std::collections::BTreeSet;
 
 async fn run(
@@ -999,13 +1009,27 @@ async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_body_before_a
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 
+/// The requests with which a writer session confirms its position before
+/// an `install` job of an extension's change reads the entry there: a HEAD
+/// of the manifest after the position's and a read of the manifest
+/// boundary.
+const CONFIRMED_ENTRY_READ_REQUESTS: usize = 2;
+
 /// Checks that an `install` job of a grep builder's change, a step that a
 /// read-only runtime ran, sends one HEAD for each index segment that the
-/// entry adds and one manifest put, returns `installed`, and leaves the
-/// change's entry in the manifest, and that a newer entry version, an entry
-/// that grep doesn't decode, an entry that moves the index back and an
-/// extension that the server doesn't build return `invalid_request` with no
-/// store request.
+/// change adds and one manifest put, returns `installed`, and leaves the
+/// changed entry in the manifest at the next change number, and that a
+/// newer entry version, a state that grep doesn't decode, a disabled index
+/// that lists runs, a reorganization whose input segment the entry after the
+/// change doesn't list, an entry that moves the index's position back, and
+/// an extension that the server doesn't build return `invalid_request`, and
+/// a change of another change number returns `refused` with `inputs_gone`.
+/// The job reads grep's entry from the session's position, which the
+/// session confirms with [`CONFIRMED_ENTRY_READ_REQUESTS`] requests, and
+/// sends no HEAD before a refusal, and an extension that the server doesn't
+/// build is refused with no request. The change sent to another namespace's
+/// route returns `invalid_request` with no request too, and not `inputs_gone`,
+/// which a builder would retry.
 #[tokio::test]
 async fn an_install_job_installs_a_grep_builders_change() {
     let directory = tempdir().expect("tempdir");
@@ -1015,6 +1039,8 @@ async fn an_install_job_installs_a_grep_builders_change() {
     ));
     let namespace = namespace_id("indexed");
     write_one_folded_commit(store.clone(), &namespace).await;
+    let other = namespace_id("other-indexed");
+    write_one_folded_commit(store.clone(), &other).await;
     let (router, state) = test_app(
         test_options(directory.path(), "grep-install"),
         TestAppOptions {
@@ -1044,49 +1070,60 @@ async fn an_install_job_installs_a_grep_builders_change() {
         .expect("the backfill changes the entry");
     let InstallBuild::Extension {
         name,
-        started_from,
-        entry,
+        started_from_change_no,
+        state: entry_state,
+        runs,
         ..
     } = InstallBuild::from(&build)
     else {
         panic!("an extension's build result");
     };
-    let added = entry
-        .segments()
-        .filter(|segment| {
-            !started_from
-                .iter()
-                .flat_map(|entry| entry.segments())
-                .any(|listed| listed == *segment)
-        })
-        .count();
-    assert!(added > 0, "the backfill writes index segments");
+    let mut added = Vec::new();
+    for run in &runs {
+        let ExtensionRunChange::Listed { segments, .. } = run else {
+            panic!("the enabled entry has no run to keep");
+        };
+        for segment in segments {
+            let ExtensionSegmentChange::Added(segment) = segment else {
+                panic!("the enabled entry has no segment to keep");
+            };
+            added.push(segment.clone());
+        }
+    }
+    assert!(!added.is_empty(), "the backfill writes index segments");
 
-    let active = |built_through_seq: u64| {
-        serde_json::json!({"version": 1, "runs": [], "status": {
-            "kind": "active",
-            "captured_seq": 1,
-            "built_through_seq": built_through_seq,
-            "next_event_index": 0
-        }})
-    };
     for (body, refused) in [
         (
-            edited_install_body(&build, |build| {
-                build["entry"]["version"] = serde_json::json!(2)
-            }),
+            edited_install_body(&build, |build| build["version"] = serde_json::json!(2)),
             "version `2` is not supported",
         ),
         (
             edited_install_body(&build, |build| {
-                build["entry"]["bogus"] = serde_json::json!(1)
+                build["state"]["bogus"] = serde_json::json!(1)
             }),
             "members don't decode",
         ),
         (
             edited_install_body(&build, |build| {
-                build["started_from"] = active(2);
-                build["entry"] = active(1);
+                build["state"] = serde_json::json!({"status": {"kind": "disabled"}});
+            }),
+            "disabled grep entry lists segments",
+        ),
+        (
+            edited_install_body(&build, |build| {
+                build["state"]["reorganize"] = serde_json::json!({
+                    "input_segment_ids": ["idx_3s0drmj8em84yb4mnetqkz2j0x"],
+                    "output_segment_ids": [],
+                    "row_key_cursor": "",
+                    "output_level": 1,
+                    "run_no": 99
+                });
+            }),
+            "reorganization input references missing segment",
+        ),
+        (
+            edited_install_body(&build, |build| {
+                build["state"]["status"]["captured_seq"] = serde_json::json!(0);
             }),
             "can't follow",
         ),
@@ -1104,8 +1141,40 @@ async fn an_install_job_installs_a_grep_builders_change() {
         );
         let message = error["message"].as_str().expect("an error message");
         assert!(message.contains(refused), "{message}");
-        assert!(store.snapshot().is_empty(), "a store request for {body}");
+        let requests = store.snapshot();
+        let expected = if refused.starts_with("extension") {
+            0
+        } else {
+            CONFIRMED_ENTRY_READ_REQUESTS
+        };
+        assert_eq!(requests.len(), expected, "{body}: {requests:?}");
     }
+    let stale = edited_install_body(&build, |build| {
+        build["started_from_change_no"] = serde_json::json!(99);
+    });
+    store.reset();
+    let (status, refused) = run(&router, &namespace, &stale).await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(refused["outcome"]["reason"]["kind"], "inputs_gone");
+    let requests = store.snapshot();
+    assert_eq!(
+        requests.len(),
+        CONFIRMED_ENTRY_READ_REQUESTS,
+        "{requests:?}"
+    );
+
+    store.reset();
+    let (status, error) = run(&router, &other, &install_body(&build)).await;
+    assert_eq!(
+        (status, error["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_request")),
+        "{error}"
+    );
+    let requests = store.snapshot();
+    assert!(
+        requests.is_empty(),
+        "a change of another namespace is rejected before any request: {requests:?}"
+    );
 
     store.reset();
     let (status, installed) = run(&router, &namespace, &install_body(&build)).await;
@@ -1122,16 +1191,206 @@ async fn an_install_job_installs_a_grep_builders_change() {
         .count();
     assert_eq!(
         (heads, segment_heads_and_manifest_puts(&store).1),
-        (added, 1),
+        (added.len(), 1),
         "one HEAD for each index segment that the entry adds, and one put"
     );
+    let published = current_manifest(&store, &namespace).await.extensions[&name].clone();
     assert_eq!(
-        current_manifest(&store, &namespace)
-            .await
-            .extensions
-            .get(&name),
-        Some(&entry)
+        Some(published.change_no),
+        started_from_change_no.map(|change_no| change_no.successor().expect("a next number"))
     );
+    assert_eq!(published.runs.len(), runs.len());
+    assert_eq!(
+        published
+            .runs
+            .iter()
+            .flat_map(|run| run.segments.clone())
+            .collect::<Vec<_>>(),
+        added
+    );
+    assert_eq!(published.state(), &entry_state);
+    state.runtime.shutdown().await.expect("shutdown writer");
+}
+
+/// Writes `count` small objects as grep segments of `namespace_id`, from
+/// number `first` on, and returns their descriptors. Nothing reads a
+/// segment's rows during an install, so each object contains only its
+/// number.
+async fn write_grep_segments(
+    store: &impl ObjectStore,
+    namespace_id: &NamespaceId,
+    first: u64,
+    count: u64,
+) -> Vec<ExtensionSegmentRef> {
+    let mut segments = Vec::new();
+    for number in first..first + count {
+        let bytes = number.to_be_bytes();
+        let handle = |offset| BlockHandle {
+            offset,
+            stored_bytes: 10,
+            decoded_bytes: 10,
+            crc32c: 0,
+        };
+        let segment = ExtensionSegmentRef {
+            owner_namespace_id: namespace_id.clone(),
+            segment_id: IndexSegmentId::parse(format!("idx_{number:026}")).expect("segment id"),
+            checksum: Checksum::compute(ChecksumAlgorithm::Crc64nvme, &bytes),
+            encoding: EXTENSION_SEGMENT_ENCODING,
+            row_count: 1,
+            min_row_key: "text-a".to_owned(),
+            max_row_key: "text-a".to_owned(),
+            index_block: handle(10),
+            filter_block: handle(0),
+            filter_inline: None,
+        };
+        store
+            .put_if_absent(
+                &extension_segment_object_key(&grep_extension_name(), &segment),
+                bytes::Bytes::copy_from_slice(&bytes),
+            )
+            .await
+            .expect("write a grep segment");
+        segments.push(segment);
+    }
+    segments
+}
+
+/// Checks that an `install` job of a change that adds one segment to an
+/// existing run of a grep entry larger than half the job route's body limit
+/// sends a body far below the limit, because the result keeps the entry's
+/// other runs by their numbers and the run's other segments by their IDs.
+/// The job's session hasn't published, and the install sends one HEAD, for
+/// the added segment, and after the session's claim, one manifest put.
+#[tokio::test]
+async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
+    const RUNS: u64 = 40;
+    const SEGMENTS_PER_RUN: u64 = 100;
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    let namespace = namespace_id("large-entry");
+    write_one_folded_commit(store.clone(), &namespace).await;
+    let grep_state = serde_json::json!({"status": {
+        "kind": "active", "captured_seq": 1, "built_through_seq": 1, "next_event_index": 0
+    }})
+    .as_object()
+    .cloned()
+    .expect("an object");
+    let mut runs = Vec::new();
+    for run_no in 0..RUNS {
+        let segments = write_grep_segments(
+            &*store,
+            &namespace,
+            run_no * SEGMENTS_PER_RUN,
+            SEGMENTS_PER_RUN,
+        )
+        .await;
+        runs.push(ExtensionRunRef {
+            run_no: RunNo(run_no),
+            level: 0,
+            segments,
+        });
+    }
+    // Another runtime publishes the large entry and shuts down, so the
+    // test's app has no session of the namespace when the job arrives.
+    let seed = loonfs::test_support::writer(store.clone(), "large-entry-seed").await;
+    let handle = seed.open_namespace(&namespace).expect("open namespace");
+    let basis = handle.load_extension_basis().await.expect("basis");
+    let installed = handle
+        .install(Build::Extension(loonfs::engine::ExtensionBuild::new(
+            &basis,
+            grep_extension_name(),
+            1,
+            runs.clone(),
+            grep_state.clone(),
+        )))
+        .await
+        .expect("install the large entry");
+    assert_matches!(installed, loonfs::InstallOutcome::Installed { .. });
+    seed.shutdown().await.expect("shut down the seed runtime");
+    let large =
+        current_manifest(&store, &namespace).await.extensions[&grep_extension_name()].clone();
+    let large_bytes = serde_json::to_vec(&large).expect("encode the entry").len();
+    assert!(
+        large_bytes > MAX_JSON_BODY_BYTES / 2,
+        "the entry takes {large_bytes} bytes"
+    );
+
+    let builder = builder(store.clone(), &namespace).await;
+    let basis = builder.load_extension_basis().await.expect("basis");
+    let last = runs.last_mut().expect("a run");
+    last.segments
+        .extend(write_grep_segments(&*store, &namespace, RUNS * SEGMENTS_PER_RUN, 1).await);
+    let build = Build::Extension(loonfs::engine::ExtensionBuild::new(
+        &basis,
+        grep_extension_name(),
+        1,
+        runs.clone(),
+        grep_state,
+    ));
+    let body = install_body(&build);
+    assert!(
+        body.len() < 16 * 1024,
+        "the change of one segment takes {} bytes",
+        body.len()
+    );
+    let (router, state) = test_app(
+        test_options(directory.path(), "large-entry"),
+        TestAppOptions {
+            store: Some(store.clone()),
+            ..TestAppOptions::default()
+        },
+    )
+    .await
+    .expect("app");
+    let stale = edited_install_body(&build, |build| {
+        build["started_from_change_no"] = serde_json::json!(7);
+    });
+    store.reset();
+    let (status, refused) = run(&router, &namespace, &stale).await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(refused["outcome"]["reason"]["kind"], "inputs_gone");
+    let requests = store.snapshot();
+    assert!(
+        requests.iter().all(
+            |operation| !matches!(operation, RecordedOperation::Head { .. })
+                || parse_object_key(operation.key()).map(|key| key.family())
+                    != Some(DurableObjectFamily::ExtensionSegment)
+        ),
+        "no HEAD of a segment"
+    );
+    assert_eq!(
+        requests.len(),
+        4,
+        "the session has no position, so the job loads the current manifest: {requests:?}"
+    );
+    store.reset();
+    let (status, response) = run(&router, &namespace, &body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["outcome"]["kind"], "installed", "{response}");
+    let heads = store
+        .snapshot()
+        .iter()
+        .filter(|operation| {
+            matches!(operation, RecordedOperation::Head { .. })
+                && parse_object_key(operation.key()).map(|key| key.family())
+                    == Some(DurableObjectFamily::ExtensionSegment)
+        })
+        .count();
+    assert_eq!(
+        (heads, segment_heads_and_manifest_puts(&store).1),
+        (1, 2),
+        "one HEAD for the added segment, and the claim's put and the install's"
+    );
+    let changed =
+        current_manifest(&store, &namespace).await.extensions[&grep_extension_name()].clone();
+    assert_eq!(
+        changed.change_no,
+        large.change_no.successor().expect("a next number")
+    );
+    assert_eq!(changed.runs, runs);
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 

@@ -526,13 +526,6 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
     };
     let window = loonfs::RetentionWindow::new(2 * loonfs::GC_GRACE_WINDOW_MS).expect("window");
     let grep = loonfs_types::ExtensionName::parse("grep").expect("extension name");
-    let entry = |version| {
-        loonfs_types::format::manifest::ExtensionEntry::new(
-            version,
-            Vec::new(),
-            serde_json::Map::new(),
-        )
-    };
     for case in [
         Unconfirmed::ReceiptReplay,
         Unconfirmed::SameWindow,
@@ -561,7 +554,9 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
                     .install(loonfs::Build::Extension(ExtensionBuild::new(
                         &basis,
                         grep.clone(),
-                        entry(1),
+                        1,
+                        Vec::new(),
+                        serde_json::Map::new(),
                     )))
                     .await
                     .expect("the extension's change"),
@@ -585,7 +580,9 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
                 .install(loonfs::Build::Extension(ExtensionBuild::new(
                     &basis,
                     grep.clone(),
-                    entry(2),
+                    2,
+                    Vec::new(),
+                    serde_json::Map::new(),
                 )))
                 .await
                 .map(drop),

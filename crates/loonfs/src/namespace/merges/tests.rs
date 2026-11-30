@@ -1331,14 +1331,13 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
             .await
             .expect("the other process loads the fork's basis");
         let name = loonfs_types::ExtensionName::parse("grep").expect("extension name");
-        let entry = loonfs_types::format::manifest::ExtensionEntry::new(
-            1,
-            Vec::new(),
-            serde_json::Map::new(),
-        );
         let published = fork
             .install(crate::Build::Extension(crate::engine::ExtensionBuild::new(
-                &basis, name, entry,
+                &basis,
+                name,
+                1,
+                Vec::new(),
+                serde_json::Map::new(),
             )))
             .await
             .expect("publish the extension's entry");

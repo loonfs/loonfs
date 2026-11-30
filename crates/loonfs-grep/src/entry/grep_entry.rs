@@ -110,15 +110,15 @@ impl GrepEntry {
     }
 
     /// Checks a change to grep's entry that another process built: `entry`,
-    /// the new entry, and `started_from`, the entry that the change started
-    /// from (`None` when the namespace had none), decode as grep's entry at
-    /// the version that this build reads, and `entry` can follow
-    /// `started_from` by the rule between two of grep's entries (see
+    /// the entry after the change, and `started_from`, the entry that the
+    /// change applies to (`None` when the namespace has none), decode as
+    /// grep's entry at the version that this build reads, and `entry` can
+    /// follow `started_from` by the rule between two of grep's entries (see
     /// [`Self::is_followed_by`]).
     ///
     /// A host calls this before it installs a change that arrives from
     /// another process, because the install checks only the segments that
-    /// an entry lists. A change that grep's own steps made passes it.
+    /// a change adds. A change that grep's own steps made passes it.
     pub fn validate_change(
         started_from: Option<&ExtensionEntry>,
         entry: &ExtensionEntry,
@@ -134,18 +134,18 @@ impl GrepEntry {
         Ok(())
     }
 
-    /// Encodes the entry as the core entry that a manifest lists.
-    pub fn encode(&self) -> ExtensionEntry {
+    /// Encodes grep's own members of the entry, which a manifest lists
+    /// beside the entry's `version`, `change_no` and `runs`.
+    pub fn encode_state(&self) -> serde_json::Map<String, serde_json::Value> {
         let state = GrepEntryState {
             status: self.status.clone(),
             reorganize: self.reorganize.clone(),
         };
-        let state = match serde_json::to_value(state) {
+        match serde_json::to_value(state) {
             Ok(serde_json::Value::Object(state)) => Some(state),
             _ => None,
         }
-        .expect("grep's entry members should encode as a JSON object");
-        ExtensionEntry::new(GREP_ENTRY_VERSION, self.runs.clone(), state)
+        .expect("grep's entry members should encode as a JSON object")
     }
 
     /// Returns this entry without its reorganization when another namespace

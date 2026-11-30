@@ -15,7 +15,7 @@ use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::stores::{MetadataMapStore, StoreCounts};
 use loonfs_types::format::manifest::{ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef};
 use loonfs_types::format::segment_blocks::BlockHandle;
-use loonfs_types::{ExtensionName, IndexSegmentId};
+use loonfs_types::{ExtensionName, ExtensionRunChange, ExtensionSegmentChange, IndexSegmentId};
 
 fn grep() -> ExtensionName {
     ExtensionName::parse("grep").expect("extension name")
@@ -99,8 +99,7 @@ pub(super) async fn publish_entry<S: ObjectStore + Clone>(
         .load_extension_basis()
         .await
         .expect("basis");
-    let entry = entry_after(&basis, status);
-    let number = u64::try_from(entry.runs.len() - 1).expect("a run count fits u64");
+    let number = u64::try_from(basis_runs(&basis).len()).expect("a run count fits u64");
     write_extension_segment(
         &fixture.namespace().store,
         fixture.namespace().namespace_id(),
@@ -110,11 +109,7 @@ pub(super) async fn publish_entry<S: ObjectStore + Clone>(
     let published = fixture
         .session()
         .await
-        .install(crate::Build::Extension(ExtensionBuild::new(
-            &basis,
-            grep(),
-            entry,
-        )))
+        .install(crate::Build::Extension(change_after(&basis, status)))
         .await
         .expect("install");
     let crate::InstallTurnOutcome::Published {
@@ -133,21 +128,31 @@ pub(super) async fn publish_entry<S: ObjectStore + Clone>(
         .expect("the entry")
 }
 
-/// Returns the entry of `basis` with `status` as its own member and one more
-/// run, whose number and segment ID are the basis entry's count of runs.
-fn entry_after(basis: &ExtensionBasis, status: &str) -> ExtensionEntry {
-    let mut runs = basis
+/// Returns the runs of grep's entry in `basis`, or none when it has no entry.
+fn basis_runs(basis: &ExtensionBasis) -> Vec<ExtensionRunRef> {
+    basis
         .find_entry(&grep())
         .map(|entry| entry.runs.clone())
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Returns an entry's state with `status` as its one member.
+fn status_state(status: &str) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::json!({ "status": status })
+        .as_object()
+        .cloned()
+        .expect("an object")
+}
+
+/// Returns the change from `basis` to grep's entry with `status` as its own
+/// member and one more run, whose number and segment ID are the basis
+/// entry's count of runs.
+fn change_after(basis: &ExtensionBasis, status: &str) -> ExtensionBuild {
+    let mut runs = basis_runs(basis);
     let number = runs.len() as u64;
     let segment = extension_segment(&basis.manifest().namespace_id, number);
     runs.push(extension_run(RunNo(number), vec![segment]));
-    let state = serde_json::json!({ "status": status })
-        .as_object()
-        .cloned()
-        .expect("an object");
-    ExtensionEntry::new(1, runs, state)
+    ExtensionBuild::new(basis, grep(), 1, runs, status_state(status))
 }
 
 async fn current_manifest(store: &LocalFsStore, namespace_id: &NamespaceId) -> LoadedManifest {
@@ -281,7 +286,9 @@ async fn fold<S: ObjectStore + Clone>(fixture: &NamespaceFixture<S>) {
 /// Checks that an extension's install whose starting entry the session's
 /// own later change replaced, such as a disable, is refused with
 /// `InputsGone` and publishes nothing, and that the next one builds on the
-/// winner.
+/// winner. The first entry has change number 1 and each install publishes
+/// the next number, so of two results built from one entry (here, from no
+/// entry) one installs, and a result built from an older number is refused.
 #[tokio::test]
 async fn an_extension_install_whose_entry_the_session_replaced_is_refused() {
     let directory = tempdir().expect("directory");
@@ -310,14 +317,7 @@ async fn an_extension_install_whose_entry_the_session_replaced_is_refused() {
 
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let lost = namespace
-        .install_in_lane(
-            &lane,
-            crate::Build::Extension(ExtensionBuild::new(
-                &stale,
-                grep(),
-                entry_after(&stale, "lost"),
-            )),
-        )
+        .install_in_lane(&lane, crate::Build::Extension(change_after(&stale, "lost")))
         .await
         .expect("install");
     assert_matches!(
@@ -333,22 +333,86 @@ async fn an_extension_install_whose_entry_the_session_replaced_is_refused() {
         winner.manifest()
     );
 
+    let at_won = engine.load_extension_basis().await.expect("basis");
     let next = publish_entry(&fixture, "next").await;
     assert_eq!(next.runs[..1], won.runs);
+    assert_eq!(
+        (won.change_no, next.change_no),
+        (
+            loonfs_types::ExtensionChangeNo(1),
+            loonfs_types::ExtensionChangeNo(2)
+        )
+    );
+    let older = fixture
+        .session()
+        .await
+        .install(crate::Build::Extension(same_runs(&at_won, "older")))
+        .await
+        .expect("install");
+    assert_matches!(
+        older.value,
+        crate::InstallTurnOutcome::Refused(InstallRefusal::InputsGone)
+    );
 }
 
-/// Returns grep's entry in `basis` with `status` as its own member and the
-/// same runs.
-fn same_runs(basis: &ExtensionBasis, status: &str) -> ExtensionEntry {
-    let runs = basis
-        .find_entry(&grep())
-        .map(|entry| entry.runs.clone())
-        .unwrap_or_default();
-    let state = serde_json::json!({ "status": status })
-        .as_object()
-        .cloned()
-        .expect("an object");
-    ExtensionEntry::new(1, runs, state)
+/// Checks that a disable and an enable each publish the next change number,
+/// so the count continues across them, and that a result built before the
+/// disable is refused after the enable, although the entry after the enable
+/// has the same members again.
+#[tokio::test]
+async fn a_disable_and_an_enable_continue_the_count() {
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let namespace_id = NamespaceId::parse("extension-reenabled").expect("namespace");
+    let fixture = NamespaceFixture::new(&store, &namespace_id, &test_context());
+    fixture.create().await.expect("create");
+    fixture
+        .write_file_bytes("/a", b"a", None)
+        .await
+        .expect("write");
+    let enabled = publish_entry(&fixture, "enabled").await;
+    let engine = fixture.engine();
+    let before_disable = engine.load_extension_basis().await.expect("basis");
+    let mut change_nos = vec![enabled.change_no];
+    for status in ["disabled", "enabled"] {
+        let basis = engine.load_extension_basis().await.expect("basis");
+        let published = fixture
+            .session()
+            .await
+            .install(crate::Build::Extension(ExtensionBuild::new(
+                &basis,
+                grep(),
+                1,
+                Vec::new(),
+                status_state(status),
+            )))
+            .await
+            .expect("install");
+        let crate::InstallTurnOutcome::Published { manifest, .. } = published.value else {
+            panic!("the {status} change installs");
+        };
+        change_nos.push(manifest.manifest().payload().extensions[&grep()].change_no);
+    }
+    assert_eq!(
+        change_nos,
+        [1, 2, 3].map(loonfs_types::ExtensionChangeNo).to_vec()
+    );
+    let stale = fixture
+        .session()
+        .await
+        .install(crate::Build::Extension(same_runs(&before_disable, "stale")))
+        .await
+        .expect("install");
+    assert_matches!(
+        stale.value,
+        crate::InstallTurnOutcome::Refused(InstallRefusal::InputsGone)
+    );
+}
+
+/// Returns the change from `basis` to grep's entry with `status` as its own
+/// member and the same runs.
+fn same_runs(basis: &ExtensionBasis, status: &str) -> ExtensionBuild {
+    ExtensionBuild::new(basis, grep(), 1, basis_runs(basis), status_state(status))
 }
 
 /// Checks that an install sends one HEAD for each segment that its new entry
@@ -373,6 +437,7 @@ async fn an_install_sends_one_head_for_each_segment_that_it_adds() {
         store.reset();
         let entry = publish_entry(&fixture, status).await;
         assert_eq!(entry.runs.len(), runs);
+        assert_eq!(entry.change_no.0, u64::try_from(runs).expect("fits"));
         assert_eq!(
             store.counts().heads,
             1,
@@ -389,11 +454,7 @@ async fn an_install_sends_one_head_for_each_segment_that_it_adds() {
     let published = fixture
         .session()
         .await
-        .install(crate::Build::Extension(ExtensionBuild::new(
-            &basis,
-            grep(),
-            same_runs(&basis, "third"),
-        )))
+        .install(crate::Build::Extension(same_runs(&basis, "third")))
         .await
         .expect("install");
     assert_matches!(published.value, crate::InstallTurnOutcome::Published { .. });
@@ -401,6 +462,237 @@ async fn an_install_sends_one_head_for_each_segment_that_it_adds() {
         store.counts(),
         StoreCounts::default(),
         "no new segment, no HEAD"
+    );
+}
+
+/// Checks that an install applies its change to the starting entry exactly:
+/// a kept run is the basis's run, a listed run replaces the run of its
+/// number or adds one, with its kept segments' descriptors from the basis, a
+/// run that the change doesn't mention is removed, the order is the
+/// change's, and the entry gets the next change number. A listed run that
+/// keeps a segment of the basis sends a HEAD only for the segments that it
+/// adds, in a session that has published and in one that hasn't. A change
+/// that keeps a run or a segment that the basis doesn't list is refused with
+/// `InputsGone` and sends no request, and one that repeats a run number or a
+/// segment ID (kept twice, or kept and added) or has a member of the entry's
+/// own in its state can't be built.
+#[tokio::test]
+async fn an_install_applies_its_change_to_the_starting_entry_exactly() {
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("extension-change").expect("namespace");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(extension_segment_prefix(&namespace_id, &grep())),
+    ));
+    let fixture = NamespaceFixture::new(Arc::clone(&store), &namespace_id, &test_context());
+    fixture.create().await.expect("create");
+    fixture
+        .write_file_bytes("/a", b"a", None)
+        .await
+        .expect("write");
+    for status in ["first", "second", "third"] {
+        publish_entry(&fixture, status).await;
+    }
+    let basis = fixture
+        .engine()
+        .load_extension_basis()
+        .await
+        .expect("basis");
+    let starting = basis.find_entry(&grep()).cloned().expect("the entry");
+    let segments = &fixture.namespace().store;
+    let added = write_extension_segment(segments, &namespace_id, 3).await;
+    let new_run = extension_run(
+        RunNo(3),
+        vec![write_extension_segment(segments, &namespace_id, 4).await],
+    );
+    let grown = extension_run(RunNo(0), vec![starting.runs[0].segments[0].clone(), added]);
+    let change = ExtensionBuild::new(
+        &basis,
+        grep(),
+        1,
+        vec![new_run.clone(), starting.runs[2].clone(), grown.clone()],
+        status_state("changed"),
+    );
+    let added = |segment: &ExtensionSegmentRef| ExtensionSegmentChange::Added(segment.clone());
+    assert_eq!(
+        change.runs(),
+        [
+            ExtensionRunChange::Listed {
+                run_no: RunNo(3),
+                level: 0,
+                segments: vec![added(&new_run.segments[0])],
+            },
+            ExtensionRunChange::Kept { run_no: RunNo(2) },
+            ExtensionRunChange::Listed {
+                run_no: RunNo(0),
+                level: 0,
+                segments: vec![
+                    ExtensionSegmentChange::Kept {
+                        segment_id: grown.segments[0].segment_id.clone(),
+                    },
+                    added(&grown.segments[1]),
+                ],
+            },
+        ]
+    );
+    let parts = |runs: Vec<ExtensionRunChange>, state| {
+        ExtensionBuild::from_parts(
+            change.planned_from().clone(),
+            grep(),
+            change.started_from(),
+            1,
+            state,
+            runs,
+        )
+    };
+    let kept = |run_no| ExtensionRunChange::Kept {
+        run_no: RunNo(run_no),
+    };
+    let listed = |segments| ExtensionRunChange::Listed {
+        run_no: RunNo(0),
+        level: 0,
+        segments,
+    };
+    let kept_segment = ExtensionSegmentChange::Kept {
+        segment_id: starting.runs[0].segments[0].segment_id.clone(),
+    };
+    let mut cases = vec![
+        (vec![kept(2), kept(2)], status_state("twice")),
+        (
+            vec![listed(vec![kept_segment.clone(), kept_segment.clone()])],
+            status_state("kept twice"),
+        ),
+        (
+            vec![listed(vec![
+                kept_segment,
+                ExtensionSegmentChange::Added(starting.runs[0].segments[0].clone()),
+            ])],
+            status_state("kept and added"),
+        ),
+    ];
+    for member in ["version", "change_no", "runs"] {
+        let mut state = status_state(member);
+        state.insert(member.to_owned(), serde_json::json!(1));
+        cases.push((Vec::new(), state));
+    }
+    store.reset();
+    for (runs, state) in cases {
+        let error = parts(runs, state).expect_err("a malformed change");
+        assert_eq!(error.code(), crate::ErrorCode::InvalidRequest, "{error:?}");
+    }
+    assert_eq!(store.counts(), StoreCounts::default());
+    let missing_segment = ExtensionRunChange::Listed {
+        run_no: RunNo(1),
+        level: 0,
+        segments: vec![ExtensionSegmentChange::Kept {
+            segment_id: starting.runs[0].segments[0].segment_id.clone(),
+        }],
+    };
+    for runs in [vec![kept(9)], vec![missing_segment]] {
+        store.reset();
+        let malformed = fixture
+            .session()
+            .await
+            .install(crate::Build::Extension(
+                parts(runs, status_state("malformed")).expect("well formed alone"),
+            ))
+            .await
+            .expect("install");
+        assert_matches!(
+            malformed.value,
+            crate::InstallTurnOutcome::Refused(InstallRefusal::InputsGone)
+        );
+        assert_eq!(store.counts(), StoreCounts::default());
+    }
+
+    let published = fixture
+        .session()
+        .await
+        .install(crate::Build::Extension(change))
+        .await
+        .expect("install");
+    let crate::InstallTurnOutcome::Published { manifest, .. } = published.value else {
+        panic!("the change installs");
+    };
+    assert_eq!(store.counts().heads, 2, "one HEAD for each new segment");
+    let entry = &manifest.manifest().payload().extensions[&grep()];
+    assert_eq!(
+        entry.change_no,
+        starting.change_no.successor().expect("a next number")
+    );
+    assert_eq!(
+        entry.runs,
+        vec![new_run, starting.runs[2].clone(), grown.clone()]
+    );
+    assert_eq!(entry.state(), &status_state("changed"));
+
+    // Another writer's session has published nothing, and its install sends
+    // a HEAD for the added segment alone.
+    let other = NamespaceFixture::new(Arc::clone(&store), &namespace_id, &writer_at("other", 0));
+    let basis = other.engine().load_extension_basis().await.expect("basis");
+    let regrown = extension_run(
+        RunNo(0),
+        [
+            grown.segments,
+            vec![write_extension_segment(segments, &namespace_id, 5).await],
+        ]
+        .concat(),
+    );
+    let mut runs = basis_runs(&basis);
+    runs[2] = regrown;
+    store.reset();
+    let published = other
+        .session()
+        .await
+        .install(crate::Build::Extension(ExtensionBuild::new(
+            &basis,
+            grep(),
+            1,
+            runs,
+            status_state("other"),
+        )))
+        .await
+        .expect("install");
+    assert_matches!(published.value, crate::InstallTurnOutcome::Published { .. });
+    assert_eq!(store.counts().heads, 1, "one HEAD for the added segment");
+}
+
+/// Checks that a reader refuses a manifest whose extension entry lists one
+/// run number twice, because an install keeps a run by its number.
+#[tokio::test]
+async fn a_manifest_whose_extension_entry_repeats_a_run_number_is_refused() {
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let namespace_id = NamespaceId::parse("extension-run-twice").expect("namespace");
+    let fixture = NamespaceFixture::new(&store, &namespace_id, &test_context());
+    fixture.create().await.expect("create");
+    fixture
+        .write_file_bytes("/a", b"a", None)
+        .await
+        .expect("write");
+    publish_entry(&fixture, "first").await;
+    publish_entry(&fixture, "second").await;
+    let mut payload = current_manifest(&store, &namespace_id)
+        .await
+        .payload()
+        .clone();
+    let entry = payload.extensions.get_mut(&grep()).expect("the entry");
+    entry.runs[1].run_no = entry.runs[0].run_no;
+    super::index_parity::overwrite_manifest(
+        &store,
+        &namespace_id,
+        loonfs_types::format::manifest::encode_namespace_manifest_json(payload)
+            .expect("encode the manifest")
+            .into_envelope(),
+    )
+    .await;
+    assert_matches!(
+        crate::test_support::namespace_store(&store, &namespace_id)
+            .load_current_manifest()
+            .await,
+        Err(CoreError::ControlObjectLoad(
+            crate::control_object::ControlObjectLoadError::Codec { message, .. }
+        )) if message.contains("lists run number `0` twice")
     );
 }
 
@@ -428,8 +720,8 @@ async fn an_install_that_changes_a_listed_segments_checksum_is_refused() {
         .load_extension_basis()
         .await
         .expect("basis");
-    let mut changed = same_runs(&basis, "second");
-    let segment = &mut changed.runs[0].segments[0];
+    let mut runs = basis_runs(&basis);
+    let segment = &mut runs[0].segments[0];
     segment.checksum = loonfs_types::Checksum::crc64nvme(b"other");
     let object_key = extension_segment_object_key(&grep(), segment);
     store.reset();
@@ -439,7 +731,9 @@ async fn an_install_that_changes_a_listed_segments_checksum_is_refused() {
         .install(crate::Build::Extension(ExtensionBuild::new(
             &basis,
             grep(),
-            changed,
+            1,
+            runs,
+            status_state("second"),
         )))
         .await
         .expect("install");
@@ -527,11 +821,6 @@ async fn an_install_whose_new_segment_fails_a_check_is_refused_and_puts_nothing(
             .load_extension_basis()
             .await
             .expect("basis");
-        let entry = ExtensionEntry::new(
-            1,
-            vec![extension_run(RunNo(0), vec![segment.clone()])],
-            serde_json::Map::new(),
-        );
         store.reset();
         let installed = fixture
             .session()
@@ -539,7 +828,9 @@ async fn an_install_whose_new_segment_fails_a_check_is_refused_and_puts_nothing(
             .install(crate::Build::Extension(ExtensionBuild::new(
                 &basis,
                 grep(),
-                entry,
+                1,
+                vec![extension_run(RunNo(0), vec![segment.clone()])],
+                serde_json::Map::new(),
             )))
             .await
             .expect("install");

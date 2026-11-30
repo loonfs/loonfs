@@ -873,11 +873,9 @@ async fn a_failing_index_check_leaves_the_round_to_send_the_fold() {
             loonfs::engine::ExtensionBuild::new(
                 &basis,
                 grep_extension_name(),
-                loonfs_types::format::manifest::ExtensionEntry::new(
-                    3,
-                    Vec::new(),
-                    serde_json::Map::new(),
-                ),
+                3,
+                Vec::new(),
+                serde_json::Map::new(),
             ),
         ))
         .await

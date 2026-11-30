@@ -97,6 +97,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "snapshot_id",
     "snapshot_not_deletable",
     "checksum",
+    "change_no",
     "checksum_algorithm",
     "collection_pass",
     "commit_id",
@@ -228,7 +229,6 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "source_namespace_id",
     "source_parent_inode_id",
     "split_commits",
-    "started_from",
     "target_namespace_id",
     "captured_seq",
     "touched_inodes",
@@ -979,21 +979,15 @@ async fn grep_error_unreadable_entries_and_segments_are_index_corrupt_and_core_r
     publish_grep_entry(
         &writer,
         &newer_version,
-        loonfs_types::format::manifest::ExtensionEntry::new(
-            3,
-            Vec::new(),
-            state(serde_json::json!({ "status": active })),
-        ),
+        3,
+        state(serde_json::json!({ "status": active })),
     )
     .await;
     publish_grep_entry(
         &writer,
         &unknown_member,
-        loonfs_types::format::manifest::ExtensionEntry::new(
-            1,
-            Vec::new(),
-            state(serde_json::json!({ "status": active, "watermark": 1 })),
-        ),
+        1,
+        state(serde_json::json!({ "status": active, "watermark": 1 })),
     )
     .await;
     // Each byte flips, so every block fails its checksum and the object
@@ -2573,12 +2567,13 @@ async fn build_active_grep_index(
         .collect()
 }
 
-/// Publishes `entry` as grep's entry in the namespace's next manifest,
-/// whatever grep would make of it.
+/// Publishes grep's entry of `version` with `state` as its members and no
+/// runs in the namespace's next manifest, whatever grep would make of it.
 async fn publish_grep_entry(
     writer: &LoonFs<Writable>,
     namespace_id: &NamespaceId,
-    entry: loonfs_types::format::manifest::ExtensionEntry,
+    version: u32,
+    state: serde_json::Map<String, serde_json::Value>,
 ) {
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");
     let basis = namespace
@@ -2587,7 +2582,13 @@ async fn publish_grep_entry(
         .expect("load the basis");
     let published = namespace
         .install(loonfs::Build::Extension(
-            loonfs::engine::ExtensionBuild::new(&basis, grep_extension_name(), entry),
+            loonfs::engine::ExtensionBuild::new(
+                &basis,
+                grep_extension_name(),
+                version,
+                Vec::new(),
+                state,
+            ),
         ))
         .await
         .expect("publish the entry");

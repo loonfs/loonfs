@@ -1535,10 +1535,11 @@ Golden fixtures in `crates/loonfs-types/tests/golden_formats.rs`, grep fixtures,
 
 An extension is an optional subsystem that maintains derived state from a namespace's committed metadata and content (such as the grep index). Rather than managing separate manifests, extensions store their state inside the core manifest so they automatically get atomic publication, snapshot and fork protection, and segment garbage collection.
 
-The manifest's `extensions` map keys each extension by name (1 to 64 lowercase ASCII letters, digits, or underscores, starting with a letter, such as `grep`). Each entry is a JSON object with two core-managed fields:
+The manifest's `extensions` map keys each extension by name (1 to 64 lowercase ASCII letters, digits, or underscores, starting with a letter, such as `grep`). Each entry is a JSON object with three core-managed fields:
 
 - `version`: the extension format version governing the entry's remaining fields and segment rows.
-- `runs`: the extension's runs, each with `run_no`, `level`, and `segments` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)). Core doesn't interpret `run_no` or `level`.
+- `change_no`: the entry's change number, a positive integer that counts the changes of the entry. An extension's first entry has change number 1, and each install of a change publishes the entry with the number one higher than the entry that it replaces. Every other publication copies the number with the entry, so two entries of one extension with the same change number in a namespace's manifests are the same entry (a tombstone keeps the number and empties the runs, and nothing builds on a tombstone). The field is required, so a manifest with an extension entry that an earlier pre-release build wrote without it doesn't decode (see [Strict decoding and evolution](#123-strict-decoding-and-evolution)), and this build can't read any of that namespace, its file metadata included. (That isn't the case of a missing extension, below: a build that doesn't have an extension still reads the core fields of its entry.)
+- `runs`: the extension's runs, each with `run_no`, `level`, and `segments` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)). No two runs of an entry have the same `run_no`, because a change keeps a run by its number. Core doesn't interpret `level` or the order of run numbers.
 
 Core copies all other members of an entry verbatim without interpreting them. Extension segments are stored under the writing namespace's prefix:
 
@@ -1549,20 +1550,20 @@ namespaces/{owner_namespace_id}/extensions/{extension_name}/segments/{segment_id
 Core handles extension entries in three ways:
 
 - **Publication.** Every publication copies `extensions` forward unchanged, except a namespace tombstone, which empties each entry's `runs` so the deleted namespace's extension segments become eligible for collection after 24 hours while leaving the rest of the entry as a diagnostic record. (Snapshots on earlier manifests still protect their own segments.) An extension updates its entry by installing a build result, as the namespace's writer, so a process that isn't the writer claims the namespace first (see [Writer ownership](#61-writer-ownership) and [Publishing a manifest](#72-publishing-a-manifest)).
-- **Validation.** Core checks that segment IDs within an entry are unique and that each descriptor has positive row counts, valid key ranges, and valid block handles. Core never opens extension segments.
+- **Validation.** Core checks that run numbers and segment IDs within an entry are unique and that each descriptor has positive row counts, valid key ranges, and valid block handles. Core never opens extension segments.
 - **Collection.** Garbage collection deletes unreferenced extension segments under the segment rule in [Candidate and age rules](#113-candidate-and-age-rules) and leaves unrecognized keys under an extension's prefix alone.
 
-An extension's build result records the extension's name, the entry that the build started from, and the new entry. Its outputs are the segments that the new entry lists with a descriptor that the starting entry doesn't list. The install takes the same checks as a compaction unit's (see [Streaming compaction](#104-streaming-compaction)). To install a result, the writer:
+An extension's build result is a change of the entry, stated against the change number of the entry that the build started from. The result records the extension's name, that change number (absent when the manifest that the build read has no entry), and the entry after the change without its change number: its `version`, its other members, and its runs in list order. Each run is either kept, by its `run_no` alone, when the starting entry lists the run unchanged, or listed, when the run is new or its level or segments changed. A listed run has its `run_no`, its `level`, and its segments in list order, each either kept, by its `segment_id` alone, from the starting entry's run with the same `run_no`, or added, with its whole descriptor. A run of the starting entry that the result doesn't mention is removed. So the starting entry and the result determine the entry after the change, and the result's size follows the segments that the change adds and the runs that it touches, not the entry. For example, a change that adds one segment to the last of 40 runs of 100 segments each keeps 39 runs by their numbers, and lists the last run with 100 segment IDs and one descriptor. The result's outputs are its added segments, so the HEADs that check them need no manifest. The install takes the same checks as a compaction unit's (see [Streaming compaction](#104-streaming-compaction)). To install a result, the writer:
 
-1. Sends one HEAD for each output, before the install takes its turn in the writer session's [publication lane](glossary.md#publication-lane). Each output's descriptor MUST record the namespace as the segment's owner, and the HEAD MUST find the segment with the stored checksum that the descriptor records and with a modification time. A segment that the starting entry lists with an equal descriptor gets no HEAD, because the manifest that the install builds on lists it, and a change that adds no segment (such as an enable or a disable) sends none.
-2. In its turn, checks the session's newest published manifest, which the install builds on. That manifest MUST have the entry that the build started from (including both lacking an entry). Folds, compactions, and window changes copy the entry verbatim, so only another change of the entry fails this check.
-3. Immediately before the put, MUST NOT put when the oldest provider timestamp among the outputs is more than `MAX_BUILD_OUTPUT_AGE_MS` before the writer's clock, or when readers would refuse the manifest, and otherwise puts the manifest with the new entry once.
+1. Sends one HEAD for each output, before the install takes its turn in the writer session's [publication lane](glossary.md#publication-lane). Each output's descriptor MUST record the namespace as the segment's owner, and the HEAD MUST find the segment with the stored checksum that the descriptor records and with a modification time. A kept segment gets no HEAD, because the manifest that the install builds on lists it, and a change that adds no segment (such as an enable or a disable) sends none.
+2. In its turn, checks the session's newest published manifest, which the install builds on. That manifest's entry MUST have the change number that the build started from (including both lacking an entry), and it MUST list every run that the result keeps and, in the run with the same `run_no`, every segment that the result keeps. The writer builds each listed run from that entry's descriptors of the kept segments and the result's descriptors of the added ones. Folds, compactions, and window changes copy the entry verbatim, so only another change of the entry fails the first check, and only a malformed result fails the second.
+3. Immediately before the put, MUST NOT put when the oldest provider timestamp among the outputs is more than `MAX_BUILD_OUTPUT_AGE_MS` before the writer's clock, or when readers would refuse the manifest, and otherwise puts the manifest with the entry after the change, at the next change number, once.
 
 An install that fails a check is refused without a put. For example, if the index was disabled through the same writer session after the build started, the install finds another entry and is refused, and the extension replans from the current manifest. A manifest larger than `MAX_NAMESPACE_MANIFEST_BYTES` isn't a refusal. The publication fails with `server_error` before its put, as every publication does, because installing again would build the same manifest.
 
 A fork's first manifest copies the fork snapshot's `extensions` map without interpreting entries. Inherited segments keep their original `owner_namespace_id` and stay protected by the fork snapshot until the fork retires (see [Forking a namespace](#92-forking-a-namespace)). Each extension defines how a fork interprets an inherited entry.
 
-Every extension MUST remain rebuildable from authoritative core state, and a missing extension can never make core metadata unreadable. Core readers don't read extension segments and don't need to understand an extension's version. [Appendix D](#appendix-d-grep-extension-format) defines the grep extension.
+Every extension MUST remain rebuildable from authoritative core state, and an extension that a build doesn't have can never make core metadata unreadable (an entry that breaks the core's own fields, such as one without `change_no`, makes the whole manifest unreadable, as any malformed field does). Core readers don't read extension segments and don't need to understand an extension's version. [Appendix D](#appendix-d-grep-extension-format) defines the grep extension.
 
 ### 12.5 Reserved functionality
 
@@ -1739,7 +1740,7 @@ Each metadata run has `run_no`, `run_seq`, `tier` (`delta` or `base`), and `segm
 | `filter_inline?` | Exact stored filter bytes encoded as lowercase hex. |
 | `extent_filter_block?` | Extent filter handle, present if and only if `family` is `content_layouts` (see [Block-segment encoding](#a7-block-segment-encoding)). |
 
-Each [extension entry](#124-extensions) lists its `runs` in order (`run_no`, `level`, and `segments`). Each extension segment descriptor contains:
+Each [extension entry](#124-extensions) has its `version`, its `change_no`, and its `runs` in order (`run_no`, `level`, and `segments`, with no `run_no` twice). Each extension segment descriptor contains:
 
 | Field | Meaning |
 | --- | --- |
@@ -2322,11 +2323,12 @@ Grep is an [extension](#124-extensions) that indexes a namespace's file content.
 
 ### D.1 The entry and its publication
 
-The manifest's `grep` entry has four members:
+The manifest's `grep` entry has five members:
 
 | Member | Meaning |
 | --- | --- |
 | `version` | Grep format version (`1`). |
+| `change_no` | The entry's change number, which core sets (see [Extensions](#124-extensions)). |
 | `status` | Lifecycle state and position fields (see [Index lifecycle](#d2-index-lifecycle)). |
 | `reorganize?` | In-progress reorganization state, if any. |
 | `runs` | Index runs in list order, each with `run_no`, `level`, and `segments` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)). |
@@ -2341,7 +2343,7 @@ To publish pending changes, grep:
 
 1. Loads the current manifest before the first step writes a segment.
 2. Executes steps against that manifest's entry.
-3. Installs the change as an extension's build result (see [Extensions](#124-extensions)). The install sends one HEAD for each segment that the pending entry lists with a descriptor that the starting entry doesn't list, and in its turn in the writer session's [publication lane](glossary.md#publication-lane), if the session's newest published manifest has the grep entry that the steps started from (or neither has one), puts the next manifest with the pending entry over it via put-if-absent. A lost put returns `writer_fenced`.
+3. Installs the change as an extension's build result (see [Extensions](#124-extensions)), which keeps each run that the starting entry lists unchanged, and in each other run keeps each segment that the starting entry's run lists and adds the others. The install sends one HEAD for each added segment, and in its turn in the writer session's [publication lane](glossary.md#publication-lane), if the grep entry of the session's newest published manifest has the change number that the steps started from (or neither manifest has an entry), puts the next manifest with the pending entry over it via put-if-absent. A lost put returns `writer_fenced`.
 4. If the install is refused, such as when the grep entry changed, publishes nothing, leaves the new segments for garbage collection, and replans from the current manifest.
 
 Unknown put outcomes resolve per [Conflicting and unknown installations](#93-conflicting-and-unknown-installations).

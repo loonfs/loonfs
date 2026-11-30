@@ -237,7 +237,7 @@ Rewriting a window of runs within one family group (up to 8 runs by default) int
 
 ### Build
 
-The work of a [compaction](#compaction) unit or of an extension's steps, such as grep's, without its publication. A build reads the namespace as any reader does, plans from the manifest that it read, writes output segments with fresh IDs, and publishes nothing. Its "build result" lists the manifest that it planned from, its inputs (a family group's input runs with their segments, or the extension entry that the build started from) and its outputs, and refers to no writer, so any process can build and the namespace's writer installs the result. See [Streaming compaction](format.md#104-streaming-compaction).
+The work of a [compaction](#compaction) unit or of an extension's steps, such as grep's, without its publication. A build reads the namespace as any reader does, plans from the manifest that it read, writes output segments with fresh IDs, and publishes nothing. Its "build result" lists the manifest that it planned from, its inputs (a family group's input runs with their segments, or the change number of the extension entry that the build started from) and its outputs (output segments, or the segments that the extension's change adds), and refers to no writer, so any process can build and the namespace's writer installs the result. See [Streaming compaction](format.md#104-streaming-compaction).
 
 ### Builder
 

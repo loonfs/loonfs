@@ -189,44 +189,59 @@ async fn a_clear_of_the_window_after_a_takeover_is_fenced_and_its_retry_clears_i
 
 /// Checks that an extension's change whose basis another namespace's session
 /// loaded is an invalid request that the call refuses before it claims
-/// anything: it returns `invalid_request`, and nothing is sent for the other
-/// namespace.
+/// anything, for an unrelated namespace and for a fork of the namespace,
+/// whose manifests copy the parent's entry with its change number: it
+/// returns `invalid_request`, and nothing is sent for the other namespace.
 #[tokio::test]
 async fn an_extension_basis_of_another_namespace_is_refused_before_a_claim() {
     let Created {
         recording,
+        namespace_id: source,
         a,
         handle,
-        ..
     } = created("basis-source").await;
+    let actor = loonfs_test_support::test_actor();
     let other = namespace_id("basis-target");
-    a.create_namespace(&other, &loonfs_test_support::test_actor())
+    a.create_namespace(&other, &actor)
         .await
         .expect("create the other namespace");
+    let fork = namespace_id("basis-fork");
+    a.fork_namespace(&source, &fork, &actor)
+        .await
+        .expect("fork the namespace");
     let basis = handle
         .load_extension_basis()
         .await
         .expect("the source's basis");
-    let target = a.open_namespace(&other).expect("open the other namespace");
-    recording.reset();
-    let name = loonfs::engine::ExtensionName::parse("grep").expect("name");
-    let entry = loonfs::engine::ExtensionEntry::new(1, Vec::new(), serde_json::Map::new());
-    let error = target
-        .install(loonfs::Build::Extension(
-            loonfs::engine::ExtensionBuild::new(&basis, name, entry),
-        ))
-        .await
-        .expect_err("a build planned from another namespace");
-    assert_eq!(error.code(), ErrorCode::InvalidRequest, "{error:?}");
-    let prefix = loonfs_objectstore::keys::namespace_prefix(&other);
-    assert!(
-        !recording
-            .take()
-            .iter()
-            .any(|operation| operation.key().starts_with(&prefix)),
-        "nothing is sent for the other namespace"
-    );
-    drop((target, handle));
+    for target_id in [&other, &fork] {
+        let target = a
+            .open_namespace(target_id)
+            .expect("open the other namespace");
+        recording.reset();
+        let name = loonfs::engine::ExtensionName::parse("grep").expect("name");
+        let error = target
+            .install(loonfs::Build::Extension(
+                loonfs::engine::ExtensionBuild::new(
+                    &basis,
+                    name,
+                    1,
+                    Vec::new(),
+                    serde_json::Map::new(),
+                ),
+            ))
+            .await
+            .expect_err("a build planned from another namespace");
+        assert_eq!(error.code(), ErrorCode::InvalidRequest, "{error:?}");
+        let prefix = loonfs_objectstore::keys::namespace_prefix(target_id);
+        assert!(
+            !recording
+                .take()
+                .iter()
+                .any(|operation| operation.key().starts_with(&prefix)),
+            "nothing is sent for {target_id}"
+        );
+    }
+    drop(handle);
     a.shutdown().await.expect("shutdown");
 }
 

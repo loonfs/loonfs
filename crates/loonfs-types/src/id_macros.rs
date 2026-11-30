@@ -195,20 +195,42 @@ macro_rules! numeric_id {
         public_ordinal,
         schema_description = $schema_description:literal
     ) => {
+        numeric_id! {
+            $(#[$meta])*
+            $name,
+            public_ordinal,
+            minimum = 0,
+            schema_description = $schema_description
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $name:ident,
+        public_ordinal,
+        minimum = $minimum:literal,
+        schema_description = $schema_description:literal
+    ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
         pub struct $name(pub u64);
 
         impl $name {
-            /// Validates a numeric value before using it as an ordinal.
+            /// The smallest value that a stored or wire value can have.
+            pub const MINIMUM: u64 = $minimum;
+
+            /// Validates a numeric value before using it as an ordinal: it
+            /// is at least [`Self::MINIMUM`] and at most
+            /// [`MAX_PUBLIC_INTEGER`]($crate::MAX_PUBLIC_INTEGER).
             ///
             /// Deserialization calls this method automatically. Code that
             /// receives a raw integer through another interface must call it
             /// explicitly. Direct tuple construction and `From<u64>` are for
             /// values that have already been validated.
             pub fn parse(value: u64) -> Result<Self, $crate::PublicOrdinalRangeError> {
-                if value > $crate::MAX_PUBLIC_INTEGER {
-                    return Err($crate::PublicOrdinalRangeError);
+                if !(Self::MINIMUM..=$crate::MAX_PUBLIC_INTEGER).contains(&value) {
+                    return Err($crate::PublicOrdinalRangeError {
+                        minimum: Self::MINIMUM,
+                    });
                 }
                 Ok(Self(value))
             }
@@ -217,7 +239,9 @@ macro_rules! numeric_id {
             pub fn successor(self) -> Result<Self, $crate::PublicOrdinalRangeError> {
                 $crate::next_public_ordinal(self.0)
                     .map(Self)
-                    .ok_or($crate::PublicOrdinalRangeError)
+                    .ok_or($crate::PublicOrdinalRangeError {
+                        minimum: Self::MINIMUM,
+                    })
             }
         }
 
@@ -229,7 +253,7 @@ macro_rules! numeric_id {
                     .format(Some(utoipa::openapi::SchemaFormat::KnownFormat(
                         utoipa::openapi::KnownFormat::Int64,
                     )))
-                    .minimum(Some(0u64))
+                    .minimum(Some(Self::MINIMUM))
                     .maximum(Some($crate::MAX_PUBLIC_INTEGER))
                     .description(Some($schema_description))
                     .into()

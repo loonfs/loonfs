@@ -10,7 +10,6 @@ use super::*;
 use loonfs_core::publish::{UnitBasis, UnitReport};
 use loonfs_objectstore::layout::manifest_no_of;
 use loonfs_test_support::stores::RecordedOperation;
-use loonfs_types::format::manifest::ExtensionEntry;
 use loonfs_types::{ExtensionName, ManifestNo};
 use std::num::NonZeroU64;
 
@@ -691,7 +690,9 @@ async fn a_window_change_and_an_extension_entry_take_their_turns_with_a_fold() {
             loonfs_core::ExtensionBuild::new(
                 &basis,
                 name.clone(),
-                ExtensionEntry::new(1, Vec::new(), serde_json::Map::new()),
+                1,
+                Vec::new(),
+                serde_json::Map::new(),
             )
         )));
         assert_matches!(

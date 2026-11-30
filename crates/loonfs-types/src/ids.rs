@@ -616,13 +616,21 @@ impl NameKey {
 /// without losing precision.
 pub const MAX_PUBLIC_INTEGER: u64 = 9_007_199_254_740_991;
 
-/// Returned when an ordinal exceeds [`MAX_PUBLIC_INTEGER`].
+/// Returned when an ordinal is outside its type's range, which runs from the
+/// type's minimum through [`MAX_PUBLIC_INTEGER`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PublicOrdinalRangeError;
+pub struct PublicOrdinalRangeError {
+    /// The smallest value that the type accepts.
+    pub minimum: u64,
+}
 
 impl fmt::Display for PublicOrdinalRangeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "must be an integer from 0 through {MAX_PUBLIC_INTEGER}")
+        write!(
+            f,
+            "must be an integer from {} through {MAX_PUBLIC_INTEGER}",
+            self.minimum
+        )
     }
 }
 
@@ -680,6 +688,18 @@ numeric_id! {
 }
 
 numeric_id! {
+    /// The number of one change of an extension's entry in a namespace's manifests.
+    ///
+    /// An extension's first entry has change number 1, and each install of a change publishes
+    /// the entry with the number one higher than the entry that the change replaces. Every
+    /// other publication copies the entry with its number.
+    ExtensionChangeNo,
+    public_ordinal,
+    minimum = 1,
+    schema_description = "The number of one change of an extension's entry in a namespace's manifests. An extension's first entry has change number 1, and each install of a change publishes the entry with the number one higher than the entry that the change replaces."
+}
+
+numeric_id! {
     /// The counter that LoonFS uses to reject writes from an older writer.
     WriterEpoch,
     public_ordinal,
@@ -689,9 +709,9 @@ numeric_id! {
 #[cfg(test)]
 mod tests {
     use super::{
-        next_public_ordinal, BindingVersion, CommitId, CommitSeq, ContentId, ManifestNo,
-        MetadataSegmentId, NameKey, NamespaceId, PoolId, RevisionNo, RunNo, SnapshotId, UploadId,
-        WalNo, WriterEpoch, WriterId, MAX_PUBLIC_INTEGER,
+        next_public_ordinal, BindingVersion, CommitId, CommitSeq, ContentId, ExtensionChangeNo,
+        ManifestNo, MetadataSegmentId, NameKey, NamespaceId, PoolId, RevisionNo, RunNo, SnapshotId,
+        UploadId, WalNo, WriterEpoch, WriterId, MAX_PUBLIC_INTEGER,
     };
     use crate::AttributesRevisionNo;
     use std::collections::BTreeSet;
@@ -735,6 +755,7 @@ mod tests {
             }};
         }
 
+        assert_eq!(RevisionNo::parse(0), Ok(RevisionNo(0)));
         assert_range!(RevisionNo);
         assert_range!(CommitSeq);
         assert_range!(AttributesRevisionNo);
@@ -742,6 +763,24 @@ mod tests {
         assert_range!(WalNo);
         assert_range!(RunNo);
         assert_range!(WriterEpoch);
+    }
+
+    /// Checks that a change number below its minimum of 1 is rejected by
+    /// `parse` as it is on the wire, with the type's own range in the error.
+    #[test]
+    fn a_change_number_below_its_minimum_is_rejected_by_parse_and_on_the_wire() {
+        let error = ExtensionChangeNo::parse(0).expect_err("zero is no change number");
+        assert_eq!(
+            error.to_string(),
+            "must be an integer from 1 through 9007199254740991"
+        );
+        let wire = serde_json::from_str::<ExtensionChangeNo>("0").expect_err("zero on the wire");
+        assert!(wire.to_string().contains(&error.to_string()), "{wire}");
+        assert_eq!(ExtensionChangeNo::parse(1), Ok(ExtensionChangeNo(1)));
+        assert_eq!(
+            ExtensionChangeNo::parse(MAX_PUBLIC_INTEGER),
+            Ok(ExtensionChangeNo(MAX_PUBLIC_INTEGER))
+        );
     }
 
     #[test]

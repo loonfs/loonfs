@@ -365,12 +365,14 @@ pub(crate) mod control {
     }
 }
 
-/// Publishes `entry` as grep's entry in the namespace's next manifest,
-/// whatever grep would make of it.
+/// Publishes grep's entry of `version` with `runs` and with `state` as its
+/// members in the namespace's next manifest, whatever grep would make of it.
 pub(crate) async fn publish_grep_entry(
     maintenance: &LoonFs<Writable>,
     namespace_id: &NamespaceId,
-    entry: loonfs_types::format::manifest::ExtensionEntry,
+    version: u32,
+    runs: Vec<loonfs_types::format::manifest::ExtensionRunRef>,
+    state: serde_json::Map<String, serde_json::Value>,
 ) {
     let basis = maintenance
         .open_namespace(namespace_id)
@@ -385,7 +387,9 @@ pub(crate) async fn publish_grep_entry(
             loonfs::engine::ExtensionBuild::new(
                 &basis,
                 loonfs_grep::entry::grep_extension_name(),
-                entry,
+                version,
+                runs,
+                state,
             ),
         ))
         .await
