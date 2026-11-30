@@ -1,10 +1,6 @@
-# The development server's config for Azure Blob Storage. The four settings in
-# this file are all of them, and ../README.md describes each.
 bind = "127.0.0.1:9400"
 content_token_secret = "dev-content-token-secret"
 
-# Every request except the health and readiness probes sends this token as
-# `Authorization: Bearer <token>`.
 [auth]
 kind = "bearer_token"
 token = "dev-token"

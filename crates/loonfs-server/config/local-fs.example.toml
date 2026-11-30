@@ -1,24 +1,10 @@
-# The development server's config for a store on the local filesystem. The
-# four settings in this file are all of them, and ../README.md describes
-# each. Everything else takes the defaults of `loonfs-http` and the runtime.
-
-# The address that the server listens on. The server serves plaintext HTTP,
-# so put a proxy that terminates TLS in front of an address that other
-# machines reach.
 bind = "127.0.0.1:9400"
-
-# The secret that the server signs content tokens with.
 content_token_secret = "dev-content-token-secret"
 
-# Every request except the health and readiness probes sends this token as
-# `Authorization: Bearer <token>`. `kind = "open"`, without a token, serves
-# every request without authentication.
 [auth]
 kind = "bearer_token"
 token = "dev-token"
 
-# The object store. `local_fs` keeps the objects in a directory, and offers
-# no direct uploads or downloads.
 [store]
 kind = "local_fs"
 root = "./.loonfs-store"

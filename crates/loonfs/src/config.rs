@@ -60,8 +60,7 @@ pub struct PublicationPolicy {
     ///
     /// Not a key of the serde form: a host sets it from its own request
     /// deadline, so a commit that waits for the whole wait returns
-    /// `maintenance_required` before the request's deadline passes. The
-    /// default is half of the default request deadline of `loonfs-http`.
+    /// `maintenance_required` before the request's deadline passes.
     #[serde(skip)]
     pub write_stop_wait_budget_ms: u64,
 }

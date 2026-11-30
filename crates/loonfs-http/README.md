@@ -1,6 +1,6 @@
 # loonfs-http
 
-`loonfs-http` implements the LoonFS HTTP API as a Rust library, so you can serve the API from your own process. It contains the routes and handlers of the v0 API, the OpenAPI document that describes them, the maintenance scheduler, the probe routes, and the order in which a host shuts down. If you just want to try the API on your own machine, use [`loonfs-server`](../loonfs-server), the development server, which is a short host built on this crate. If you want to call LoonFS from your application without HTTP, use the embedded runtime, [`loonfs`](../loonfs). The [API spec](../../docs/specs/api.md) defines the requests that the routes serve.
+`loonfs-http` implements the LoonFS HTTP API as a Rust library, so you can serve the API from your own process. It contains the routes and handlers of the v0 API, the OpenAPI document that describes them, the maintenance scheduler, the probe routes, and the order in which a host shuts down. If you just want to run LoonFS, use [`loonfs-server`](../loonfs-server), which is a short host built on this crate. If you want to call LoonFS from your application without HTTP, use the embedded runtime, [`loonfs`](../loonfs). The [API spec](../../docs/specs/api.md) defines the requests that the routes serve.
 
 ## Hosting the HTTP API
 

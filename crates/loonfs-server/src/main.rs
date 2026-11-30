@@ -1,11 +1,5 @@
 //! The LoonFS development server: one process that serves the HTTP API over
-//! one object store.
-//!
-//! The server is the smallest host of the API, for local development and for
-//! the CLI's tests. It composes `loonfs-http` with the library's defaults,
-//! serves plaintext HTTP on the address in its config, and has no settings
-//! beyond that address, its credentials and its store. A host with other
-//! needs composes `loonfs-http` itself, as that crate's README describes.
+//! one object store, composed from `loonfs-http` with the library's defaults.
 
 use axum::serve::ListenerExt as _;
 use clap::Parser;

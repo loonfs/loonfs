@@ -70,10 +70,6 @@ The Go, Python, and TypeScript SDKs talk to a LoonFS server over HTTP.
 | Python | [`loonfs`](https://github.com/loonfs/loonfs-sdk-python) | `pip install loonfs` |
 | TypeScript | [`@loonfs/sdk`](https://github.com/loonfs/loonfs-sdk-typescript) | `npm install @loonfs/sdk` |
 
-## Serving the HTTP API
-
-[`loonfs-http`](crates/loonfs-http) implements the HTTP API as a library, for a host that serves it from its own process. [`loonfs-server`](crates/loonfs-server) is a development server built on that library, for trying the API on your own machine.
-
 ## Documentation
 
 See the [documentation](docs/specs/README.md) for the architecture, storage format, and API.
