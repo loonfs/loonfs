@@ -30,6 +30,12 @@ pub(crate) const DEFAULT: TransportRetryPolicy = TransportRetryPolicy {
 
 pub(crate) const IO_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The longest wait that the client takes from a `Retry-After` header, in
+/// milliseconds (30 minutes). A response that asks for a longer wait ends
+/// the retries, so a request without an operation deadline can't wait
+/// however long a server or a proxy asks.
+pub(crate) const MAX_RETRY_AFTER_MS: u64 = 30 * 60 * 1_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SendPolicy {
     Once,
@@ -276,6 +282,12 @@ impl Client {
                 Err(failed) => failed,
             };
             if !self.transport_retry_enabled || !failed.error.retryable_without_operator_action() {
+                return Err(failed.error);
+            }
+            if failed
+                .retry_after_ms
+                .is_some_and(|retry_after_ms| retry_after_ms > MAX_RETRY_AFTER_MS)
+            {
                 return Err(failed.error);
             }
             // The policy waits the whole `Retry-After`, or stops when the deadline can't fit it.
