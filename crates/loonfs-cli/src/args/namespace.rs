@@ -57,8 +57,9 @@ pub(crate) struct NamespaceCreateArgs {
     #[arg(value_hint = ValueHint::Other)]
     pub namespace_id: Option<NamespaceId>,
     /// The namespace's retention window, in milliseconds, at least 86400000
-    /// (24 hours). The server's maintenance sweep keeps this many
-    /// milliseconds of the namespace's history. Without this option, the
+    /// (24 hours). An advance under the namespace's window, such as the
+    /// server's maintenance round sends, keeps this many milliseconds of the
+    /// namespace's history. Without this option, the
     /// namespace's window is the server's `retention_window_ms` setting, if
     /// the server has that setting.
     /// `loonfs maintenance retention window` can change or clear the window

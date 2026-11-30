@@ -6,7 +6,7 @@ memory_limit_bytes = 4294967296
 #manifest_revalidation_interval_ms = 1000
 #max_staleness_ms = 1000
 # Record a 30-day retention window in each namespace that the server creates
-# without a window of its own. Each maintenance sweep advances a namespace's
+# without a window of its own. Each maintenance round advances a namespace's
 # retention floor past the history older than the namespace's window. Omit it
 # to create such namespaces without a window.
 #retention_window_ms = 2592000000

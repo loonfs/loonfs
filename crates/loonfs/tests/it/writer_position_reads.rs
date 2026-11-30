@@ -1271,8 +1271,8 @@ const ADMINISTRATOR: &str = "prn_root";
 /// the check that confirms a result without a put, as a strong read does,
 /// finds a newer manifest. In both cases the session loads its position
 /// again with the writer's load, which finds the rival's claim by discovery,
-/// as the sweep's fold and the snapshot do (see
-/// [`a_sweep_and_a_snapshot_from_a_position_on_a_collected_manifest_are_fenced`]).
+/// as the maintenance fold and the snapshot do (see
+/// [`a_maintenance_fold_and_a_snapshot_from_a_position_on_a_collected_manifest_are_fenced`]).
 #[tokio::test]
 async fn a_retention_advance_from_a_position_on_a_collected_manifest_is_fenced() {
     for cached in [false, true] {
@@ -1386,7 +1386,7 @@ async fn a_fold_that_finds_a_segment_of_the_current_manifest_missing_is_corrupt(
     assert!(format!("{error:?}").contains("MissingSegment"), "{error:?}");
 }
 
-/// Checks that the sweep's fold, which a writer runtime's host runs once a
+/// Checks that the maintenance fold, which a writer runtime's host runs once a
 /// fold is due (here at a one-object threshold), and a user snapshot,
 /// which folds first, return `writer_fenced` from the state of
 /// [`a_fenced_writer_on_a_collected_manifest_commits_and_folds_in_a_new_session`],
@@ -1396,12 +1396,12 @@ async fn a_fold_that_finds_a_segment_of_the_current_manifest_missing_is_corrupt(
 /// writer's load finds the rival's claim, instead of answering from the
 /// rival's manifest.
 #[tokio::test]
-async fn a_sweep_and_a_snapshot_from_a_position_on_a_collected_manifest_are_fenced() {
+async fn a_maintenance_fold_and_a_snapshot_from_a_position_on_a_collected_manifest_are_fenced() {
     for snapshot in [false, true] {
         let name = if snapshot {
             "collected-append-snapshot"
         } else {
-            "collected-append-sweep"
+            "collected-append-fold"
         };
         let (fixture, _, _) =
             position_on_a_collected_manifest(name, true, History::AppendInTail).await;

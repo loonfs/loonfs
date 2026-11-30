@@ -273,7 +273,7 @@ async fn serving_and_maintaining_enables_queries_and_disables_per_namespace() {
 
     // The file is written through the server's runtime directly, past the
     // scheduler's held sessions, so no session step saw the publish: the
-    // index stays where it was until the next sweep.
+    // index stays where it was until the next round.
     server
         .http
         .runtime
@@ -304,17 +304,17 @@ async fn serving_and_maintaining_enables_queries_and_disables_per_namespace() {
     assert_served_document_matches_the_spec_example(&capabilities);
 
     // A search over a namespace whose index trails answers from the
-    // exhaustive tail, and the next sweep catches the index up.
+    // exhaustive tail, and the next round catches the index up.
     let response = grep(&router, &namespace_id, "automatic needle").await;
     assert_eq!(response.matches.len(), 1);
     assert_eq!(response.matches[0].path, "/note.txt");
-    sweep(&server).await;
+    round(&server).await;
     assert_eq!(watermark(&store, &namespace_id).await, CommitSeq(1));
     let caught_up = grep(&router, &namespace_id, "automatic needle").await;
     assert_eq!(caught_up.matches.len(), 1);
     assert_eq!(caught_up.built_through_seq, caught_up.head_seq);
 
-    // Disabling is one durable compare-and-swap; the sweep reads it.
+    // Disabling is one durable compare-and-swap; the round reads it.
     let indexed = entry_of(&store, &namespace_id).await;
     assert!(!indexed.runs().is_empty());
     let disabled_response = disable_grep(&router, &namespace_id).await;
@@ -325,7 +325,7 @@ async fn serving_and_maintaining_enables_queries_and_disables_per_namespace() {
     assert!(!disabled_response.reorganize_pending);
     let disabled = entry_of(&store, &namespace_id).await;
     assert_matches!(disabled.status(), GrepIndexStatus::Disabled {});
-    sweep(&server).await;
+    round(&server).await;
     assert_matches!(
         entry_of(&store, &namespace_id).await.status(),
         GrepIndexStatus::Disabled {},
@@ -357,7 +357,7 @@ async fn serving_and_maintaining_enables_queries_and_disables_per_namespace() {
     }
 
     assert_eq!(enable_grep(&router, &namespace_id).await, StatusCode::OK);
-    sweep(&server).await;
+    round(&server).await;
     assert_eq!(watermark(&store, &namespace_id).await, CommitSeq(1));
     let reenabled = grep(&router, &namespace_id, "automatic needle").await;
     assert_eq!(reenabled.matches.len(), 1);
@@ -370,7 +370,7 @@ async fn serving_and_maintaining_enables_queries_and_disables_per_namespace() {
 }
 
 #[tokio::test]
-async fn one_sweep_after_restart_resumes_stale_and_mid_backfill_namespaces() {
+async fn one_round_after_restart_resumes_stale_and_mid_backfill_namespaces() {
     let temp_dir = tempdir().expect("store tempdir");
     let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")) as SharedObjectStore;
     let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
@@ -447,8 +447,8 @@ async fn one_sweep_after_restart_resumes_stale_and_mid_backfill_namespaces() {
     drop(worker);
     drop(store);
 
-    // Nothing in this process has touched either namespace: one sweep
-    // carries both indexes to their heads.
+    // Nothing in this process has touched either namespace, so one round
+    // builds both indexes up to their heads.
     let (router, server) = app(
         test_config(temp_dir.path(), Some(true))
             .validate()
@@ -468,7 +468,7 @@ async fn one_sweep_after_restart_resumes_stale_and_mid_backfill_namespaces() {
     .await;
     assert_eq!(not_materialized.status(), StatusCode::NOT_IMPLEMENTED);
 
-    sweep(&server).await;
+    round(&server).await;
     let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")) as SharedObjectStore;
     assert_eq!(watermark(&store, &stale).await, CommitSeq(2));
     assert_eq!(watermark(&store, &backfill).await, CommitSeq(3));
@@ -573,8 +573,8 @@ async fn a_server_that_serves_no_queries_keeps_the_index_built() {
         error.message
     );
 
-    // The index itself is this deployment's job: enabling it here publishes
-    // the backfill, and the next sweep carries it to the namespace's
+    // The index itself is this deployment's job, so enabling it here publishes
+    // the backfill, and the next round builds it up to the namespace's
     // head.
     namespace
         .put_file(
@@ -585,7 +585,7 @@ async fn a_server_that_serves_no_queries_keeps_the_index_built() {
         .await
         .expect("write file");
     assert_eq!(enable_grep(&router, &namespace_id).await, StatusCode::OK);
-    sweep(&server).await;
+    round(&server).await;
     assert_eq!(watermark(&store, &namespace_id).await, CommitSeq(1));
     let manifest = entry_of(&store, &namespace_id).await;
     assert_matches!(manifest.status(), GrepIndexStatus::Active { .. });
@@ -601,26 +601,28 @@ async fn a_server_that_serves_no_queries_keeps_the_index_built() {
         .expect("settle the server writer");
 }
 
-/// Checks that a server with a `[grep]` table and `sweep_store = false`
-/// sweeps nothing, serves the index routes, and builds the index of a
+/// Checks that a server with a `[grep]` table, `collection_pass = false` and
+/// `send_operations = false` lists nothing, serves the index routes, and
+/// builds the index of a
 /// namespace whose session it keeps: the enable claims the namespace as its
 /// writer, and the session steps build the index up to the head.
 #[tokio::test]
-async fn a_server_that_doesnt_sweep_builds_the_index_of_its_own_sessions() {
+async fn a_server_without_rounds_builds_the_index_of_its_own_sessions() {
     let temp_dir = tempdir().expect("store tempdir");
-    let (store, writer, namespace_id) = seed_namespace(temp_dir.path(), "no-sweep").await;
+    let (store, writer, namespace_id) = seed_namespace(temp_dir.path(), "no-round").await;
     writer
         .open_namespace(&namespace_id)
         .expect("open namespace")
         .put_file(
             "/note.txt",
-            b"unswept needle\n",
+            b"unindexed needle\n",
             &loonfs_test_support::test_actor(),
         )
         .await
         .expect("write file");
     let mut config = test_config(temp_dir.path(), Some(true));
-    config.sweep_store = false;
+    config.collection_pass = false;
+    config.send_operations = false;
     let (router, server) = app(
         config.validate().expect("validate the test config"),
         AppConfig::default(),
@@ -628,11 +630,11 @@ async fn a_server_that_doesnt_sweep_builds_the_index_of_its_own_sessions() {
     .await
     .expect("build app");
     assert!(maintains_grep_index(&server));
-    let report = server.scheduler.run_sweep().await;
+    let report = server.scheduler.run_round().await;
     assert_eq!(
         (report.namespaces, report.complete),
         (0, false),
-        "a server that doesn't sweep lists nothing"
+        "a server without either half of the round lists nothing"
     );
 
     assert_eq!(enable_grep(&router, &namespace_id).await, StatusCode::OK);
@@ -643,7 +645,7 @@ async fn a_server_that_doesnt_sweep_builds_the_index_of_its_own_sessions() {
     server.run_due_steps().await;
     assert_eq!(watermark(&store, &namespace_id).await, CommitSeq(1));
     assert_eq!(
-        grep(&router, &namespace_id, "unswept needle")
+        grep(&router, &namespace_id, "unindexed needle")
             .await
             .matches
             .len(),
@@ -703,10 +705,13 @@ fn test_config(store_root: &Path, serve_queries: Option<bool>) -> ServerConfig {
     config
 }
 
-/// Runs one maintenance sweep, so the durable state read next is the state
-/// that the sweep left.
-async fn sweep(server: &loonfs_server::AppState) {
-    assert!(server.scheduler.run_sweep().await.complete);
+/// Runs one maintenance round and then the session steps, whose index steps
+/// build for the sessions that the round's operations opened or marked, so
+/// the durable state read next is the state that the round and the steps
+/// left.
+async fn round(server: &loonfs_server::AppState) {
+    assert!(server.scheduler.run_round().await.complete);
+    server.run_due_steps().await;
 }
 
 /// Whether this deployment serves the index-maintenance routes.
@@ -820,7 +825,7 @@ async fn disable_grep(router: &Router, namespace_id: &NamespaceId) -> GrepIndex 
 }
 
 /// Searches with `consistency=strong`, because a search follows the
-/// maintenance sweep's publication of the index, which doesn't move the
+/// index step's publication of the index, which doesn't move the
 /// serving runtime's cached head.
 async fn grep(router: &Router, namespace_id: &NamespaceId, pattern: &str) -> GrepResponse {
     response_json(

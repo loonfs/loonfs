@@ -52,18 +52,22 @@ memory_limit_bytes = 4294967296
 # another server writes. Defaults to true.
 #serve_maintenance_api = true
 
-# Whether the scheduler sweeps every namespace in the store periodically,
-# advances retention floors on that schedule, and collects garbage. The
-# scheduler always runs the due steps of the sessions this process writes to:
-# it folds their WAL tails, compacts their metadata, and builds their grep
-# index. A sweep claims a namespace when it has a fold, a compaction unit, a
-# retention advance, or index work due, including a namespace that another
-# server writes, so keep this true only on a store with one server. With more
-# than one server on a store, set it to false on every server and run
-# maintenance jobs against each namespace's writer. With this and
-# `serve_maintenance_api` both false, nothing collects and no floor advances
-# unless another process calls the maintenance jobs. Defaults to true.
-#sweep_store = true
+# Whether each maintenance round makes the collection pass, a collection of
+# every namespace and every pool in the store. A collection claims nothing,
+# and one process per store is enough. Defaults to true.
+#collection_pass = true
+
+# Whether each maintenance round sends every namespace in the store the
+# operations that its due report shows due: a fold, a compaction unit, a
+# retention advance, or index work. The scheduler always runs the due steps
+# of the sessions this process writes to: it folds their WAL tails, compacts
+# their metadata, and builds their grep index. An operation claims a
+# namespace that another server writes, so keep this true only on a store
+# with one server. With more than one server on a store, set it to false on
+# every server and run maintenance jobs against each namespace's writer.
+# With this and `serve_maintenance_api` both false, no floor advances unless
+# another process calls the maintenance jobs. Defaults to true.
+#send_operations = true
 
 # Largest request body accepted for service-proxied upload content, in
 # bytes. The server never holds the body whole. It forwards one transfer
@@ -109,15 +113,15 @@ memory_limit_bytes = 4294967296
 # 300000 (5 minutes).
 #metadata_retry_interval_ms = 300000
 
-# Milliseconds between sweeps, which list every namespace in the store and
-# run each one's due steps, and make every collection of a namespace or a
-# pool. The first sweep runs at start.
+# Milliseconds between maintenance rounds, which list every namespace in the
+# store, send each one its due operations, and make every collection of a
+# namespace or a pool. The first round runs at start.
 # Defaults to 86400000 (24 hours). An idle namespace costs no request between
-# sweeps.
-#sweep_interval_ms = 86400000
+# rounds.
+#round_interval_ms = 86400000
 
 # Retention window, in milliseconds, that the server records in each
-# namespace that it creates without a window of its own. Each sweep advances
+# namespace that it creates without a window of its own. Each round advances
 # every namespace's floor to the last commit at or before the current time
 # minus the namespace's window, and leaves the floor of a namespace without
 # a window where it is. Must be at least 86400000 (24 hours), the grace

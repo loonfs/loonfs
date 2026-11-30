@@ -285,11 +285,11 @@ async fn write_and_fold(writer: &LoonFs<Writable>, namespace_id: &loonfs::Namesp
 }
 
 #[tokio::test]
-async fn a_sweep_stops_between_namespaces_and_cancels_streaming_on_shutdown() {
+async fn a_round_stops_between_namespaces_and_cancels_streaming_on_shutdown() {
     let temp_dir = tempdir().expect("tempdir");
     let seed = test_runtime(
         Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")),
-        "sweep-shutdown-seed",
+        "round-shutdown-seed",
     )
     .await;
     let compacts = namespace_id("a-compacts");
@@ -315,7 +315,7 @@ async fn a_sweep_stops_between_namespaces_and_cancels_streaming_on_shutdown() {
         ),
         KeyPredicate::any(),
     ));
-    let mut config = test_config(temp_dir.path(), "sweep-shutdown-server");
+    let mut config = test_config(temp_dir.path(), "round-shutdown-server");
     config.max_concurrent_maintenance = std::num::NonZeroUsize::MIN;
     let (router, state) = app(
         config.validate().expect("validate the test config"),
@@ -347,7 +347,7 @@ async fn a_sweep_stops_between_namespaces_and_cancels_streaming_on_shutdown() {
         store.inner().wait_until_blocked(),
     )
     .await
-    .expect("the sweep's compaction unit reaches its first segment write");
+    .expect("the round's compaction unit reaches its first segment write");
 
     shutdown_tx.send(()).expect("trigger shutdown");
     while !state.http.runtime.is_shutting_down() {
@@ -358,7 +358,7 @@ async fn a_sweep_stops_between_namespaces_and_cancels_streaming_on_shutdown() {
         .await
         .expect("shutdown waits only for the compaction's next block")
         .expect("join the server task")
-        .expect("shutdown settles the sweep and the runtime");
+        .expect("shutdown settles the round and the runtime");
 
     let snapshot = state.http.metrics.snapshot();
     let cancelled = snapshot
@@ -373,23 +373,23 @@ async fn a_sweep_stops_between_namespaces_and_cancels_streaming_on_shutdown() {
                 .snapshot()
                 .iter()
                 .any(|operation| operation.key().starts_with(&prefix)),
-            "no namespace starts its steps after shutdown, so `{namespace_id}` is never read"
+            "no namespace starts its operations after shutdown, so `{namespace_id}` is never read"
         );
     }
 }
 
 #[tokio::test]
-async fn shutdown_abandons_a_parked_sweep_at_its_deadline_and_settles_the_runtime() {
+async fn shutdown_abandons_a_parked_round_at_its_deadline_and_settles_the_runtime() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = namespace_id("parked-collection");
-    // The first sweep collects garbage, and collection lists snapshots first.
+    // The first round collects garbage, and collection lists snapshots first.
     let store = Arc::new(BlockingStore::new(
         LocalFsStore::new(temp_dir.path()).expect("store"),
         KeyPredicate::exact(loonfs_objectstore::keys::snapshot_prefix(&namespace_id)),
         OperationSelector::List,
     ));
     let shutdown_deadline_ms = 25;
-    let mut config = test_config(temp_dir.path(), "parked-sweep-server");
+    let mut config = test_config(temp_dir.path(), "parked-round-server");
     config.shutdown_deadline_ms = std::num::NonZeroU64::new(shutdown_deadline_ms).expect("nonzero");
     let (router, state) = app(
         config.validate().expect("validate the test config"),
@@ -427,7 +427,7 @@ async fn shutdown_abandons_a_parked_sweep_at_its_deadline_and_settles_the_runtim
         store.wait_until_blocked(),
     )
     .await
-    .expect("the sweep's collection reaches the parked snapshot listing");
+    .expect("the round's collection reaches the parked snapshot listing");
 
     shutdown_tx.send(()).expect("trigger shutdown");
     loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), server)
@@ -455,7 +455,8 @@ async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
     let shutdown_deadline_ms = 25;
     let mut config = test_config(temp_dir.path(), "parked-close-server");
     config.grep = None;
-    config.sweep_store = false;
+    config.collection_pass = false;
+    config.send_operations = false;
     config.shutdown_deadline_ms = std::num::NonZeroU64::new(shutdown_deadline_ms).expect("nonzero");
     let (router, state) = app(
         config.validate().expect("validate the test config"),
@@ -523,12 +524,13 @@ async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
     );
 }
 
-/// Checks that, with `sweep_store = false`, `app`
+/// Checks that, with `collection_pass = false` and `send_operations = false`,
+/// `app`
 /// builds the scheduler over the HTTP API's table of writer sessions, and
 /// that `AppState::run_due_steps` closes an idle session in that table
 /// without a store request.
 #[tokio::test]
-async fn app_state_run_due_steps_closes_an_idle_session_when_the_server_does_not_sweep() {
+async fn app_state_run_due_steps_closes_an_idle_session_when_the_server_makes_no_round() {
     let temp_dir = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(temp_dir.path()).expect("store"),
@@ -538,7 +540,8 @@ async fn app_state_run_due_steps_closes_an_idle_session_when_the_server_does_not
         let mut app_config = test_config(temp_dir.path(), "unmaintained-server");
         app_config.grep = None;
         app_config.serve_maintenance_api = mode;
-        app_config.sweep_store = false;
+        app_config.collection_pass = false;
+        app_config.send_operations = false;
         app_config.idle_session_close_after_ms = std::num::NonZeroU64::MIN;
         let (_, state) = app(
             app_config.validate().expect("validate config"),

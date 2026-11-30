@@ -176,7 +176,8 @@ Namespace management
     A new namespace has no administrators. Set them with
     `loonfs access set / --grant <principal>=admin` without principals.
     --retention-window-ms sets how many milliseconds of the namespace's
-    history the server's maintenance sweep keeps, at least 86400000 (24
+    history that an advance under the window keeps, such as the server's
+    maintenance round sends, at least 86400000 (24
     hours). Without this option, the namespace's window is the server's
     retention_window_ms setting, if the server has that setting
 
@@ -467,11 +468,12 @@ Maintenance
     arrived during that fold.
 
   loonfs maintenance retention window (--retention-window-ms <ms> | --clear)
-    Set or clear the namespace's retention window. The server's
-    maintenance sweep keeps this much of the namespace's history, in
-    milliseconds, at least 86400000 (24 hours). --clear removes the
-    namespace's window, so the sweep doesn't advance the namespace's floor.
-    The new window takes effect at the sweep's next full pass, and the
+    Set or clear the namespace's retention window. An advance under the
+    window, such as the server's maintenance round sends, keeps this much
+    of the namespace's history, in milliseconds, at least 86400000 (24
+    hours). --clear removes the namespace's window, so no such advance
+    moves the namespace's floor. The new window takes effect at the next
+    advance under the window, and the
     command doesn't move the floor itself. On an embedded profile, the
     command runs as the namespace's writer, so it fences a server that
     writes the namespace.
@@ -489,7 +491,7 @@ Maintenance
     object is more than 24 hours old, and keeps the manifest boundary
     object. The namespace's content objects and upload records are stored
     in its pool, and this command doesn't delete them. `loonfs maintenance pool gc` collects them, and a
-    server's sweep runs a collection of each pool.
+    server's collection pass runs a collection of each pool.
     --json includes every retention reason.
     deleted.extension_segments counts the gram content index's segments
     that no retained manifest lists. Like metadata segments, they're

@@ -59,19 +59,25 @@ struct Retry {
     wait_ms: u64,
 }
 
-/// The calls that a namespace's steps and a sweep make. Failures are counted
+/// The calls that a session's steps and a round make. Failures are counted
 /// by these names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MaintenanceCall {
+    /// A session's metadata step, or a round's `metadata` operation. A
+    /// round's read of a namespace's fold, compaction and retention items
+    /// counts as this call too, because those operations wait for it.
     Metadata,
+    /// A session's index step, a round's read of a namespace's index item, or
+    /// a round's open of the session of a namespace with index work.
     GrepIndex,
-    /// The garbage collection of a namespace, which only a sweep makes. It
-    /// also collects the segments of extensions such as the grep index.
+    /// The garbage collection of a namespace, which only a round's
+    /// collection pass makes. It also collects the segments of extensions
+    /// such as the grep index.
     Gc,
-    /// The retention advance, which a sweep makes, or leaves to the steps
-    /// that have the namespace when the sweep reaches it.
+    /// The retention advance, which only a round's operations make.
     Retention,
-    /// The garbage collection of a pool, which only a sweep makes.
+    /// The garbage collection of a pool, which only a round's collection
+    /// pass makes.
     PoolGc,
     /// The close of a session, which the session's steps make. It keeps no
     /// retry state, because the next maintenance interval tries it again.
@@ -101,8 +107,8 @@ impl MaintenanceCall {
 
     /// The call's retry state on a held entry. The collection and the
     /// retention advance keep none, because the session steps never make or
-    /// retry them, so a failed one waits for the next sweep like a call on a
-    /// namespace without a held entry.
+    /// retry them, so a failed one waits for the next round, as every call
+    /// of a round does.
     pub(super) fn retry(self, state: &SchedulerState) -> Option<StepRetry> {
         match self {
             Self::Metadata => Some(state.metadata_retry),
@@ -125,7 +131,7 @@ impl Scheduler {
     /// whose backoff has reached [`MAX_STEP_BACKOFF_MS`]. An idle session
     /// doesn't wait for such a call before it closes. Below the cap, the
     /// session stays held so that the scheduler retries the call on its
-    /// backoff, instead of the next sweep.
+    /// backoff.
     pub(super) fn backoff_at_cap(&self, retry: StepRetry) -> bool {
         retry.attempts > 0
             && backoff_ms(self.first_backoff_ms(), retry.attempts) >= MAX_STEP_BACKOFF_MS
@@ -136,23 +142,20 @@ impl Scheduler {
         self.inner.config.maintenance_interval_ms.get()
     }
 
-    /// Records how one call ended on a namespace, and returns the call's
-    /// output when it succeeded. A failure counts in `sweep_failures`,
+    /// Records how one step of a held session ended, sets when the session's
+    /// steps make the call again (see [`Self::schedule`]), and returns the
+    /// call's output when it succeeded. A failure counts in `call_failures`,
     /// and no code ends the scheduler's maintenance of a namespace.
-    pub(super) fn record_call<T>(
+    pub(super) fn record_step<T>(
         &self,
         namespace_id: &NamespaceId,
-        entry: Option<&Mutex<HeldNamespace<SchedulerState>>>,
+        entry: &Mutex<HeldNamespace<SchedulerState>>,
         call: MaintenanceCall,
         result: Result<T, CallFailure>,
         work_wait_ms: u64,
     ) -> Option<T> {
-        let (output, failure) = match result {
-            Ok(output) => (Some(output), None),
-            Err(failure) => (None, Some(failure).filter(CallFailure::counts)),
-        };
-        let retry =
-            entry.and_then(|entry| self.schedule(entry, call, failure.is_some(), work_wait_ms));
+        let (output, failure) = split(result);
+        let retry = self.schedule(entry, call, failure.is_some(), work_wait_ms);
         match (&failure, retry) {
             (Some(failure), retry) => self.record_failure(namespace_id, call, failure, retry),
             (None, Some(retry)) if output.is_some() && retry.failures_before > 0 => {
@@ -164,6 +167,23 @@ impl Scheduler {
                 );
             }
             (None, _) => {}
+        }
+        output
+    }
+
+    /// Records how one call of a round ended on a namespace, and returns the
+    /// call's output when it succeeded. The call keeps no retry state,
+    /// because the next round is its retry. A failure counts in
+    /// `call_failures`.
+    pub(super) fn record_call<T>(
+        &self,
+        namespace_id: &NamespaceId,
+        call: MaintenanceCall,
+        result: Result<T, CallFailure>,
+    ) -> Option<T> {
+        let (output, failure) = split(result);
+        if let Some(failure) = &failure {
+            self.record_failure(namespace_id, call, failure, None);
         }
         output
     }
@@ -211,14 +231,12 @@ impl Scheduler {
     ///
     /// On a held namespace, the first failure in a row logs at error level
     /// and later ones at warning level, and the doubling backoff limits how
-    /// often they repeat. A namespace that no host keeps open has no retry
-    /// state, and neither do the collection and the retention advance,
-    /// because the next sweep is their retry. Each sweep that finds one
-    /// failing logs one error line, so the namespace logs once per
-    /// `sweep_interval_ms` (a day by default). The rule of logging a
-    /// repeating failure once allows one line per interval, so a failure
-    /// that's retried once a day can log on every retry. Every panic logs
-    /// at error level.
+    /// often they repeat. A round's calls have no retry state, because the
+    /// next round is their retry. Each round that finds one failing logs one
+    /// error line, so the namespace logs once per `round_interval_ms` (a day
+    /// by default). The rule of logging a repeating failure once allows one
+    /// line per interval, so a failure that's retried once a day can log on
+    /// every retry. Every panic logs at error level.
     fn record_failure(
         &self,
         namespace_id: &NamespaceId,
@@ -270,7 +288,7 @@ impl Scheduler {
 
 impl Scheduler {
     /// Counts a failed collection of a pool and logs it at error level. A
-    /// pool has no retry state, because the next sweep is its retry.
+    /// pool has no retry state, because the next round is its retry.
     pub(super) fn record_pool_failure(&self, pool_id: &PoolId, failure: &CallFailure) {
         let metrics = &self.inner.metrics;
         let call = MaintenanceCall::PoolGc;
@@ -284,7 +302,7 @@ impl Scheduler {
                     call = call.as_str(),
                     code = %code,
                     panic = panic.as_str(),
-                    "maintenance call panicked; the next sweep retries it"
+                    "maintenance call panicked; the next round retries it"
                 );
             }
             CallFailure::Error { error, .. } => tracing::error!(
@@ -292,9 +310,18 @@ impl Scheduler {
                 call = call.as_str(),
                 code = %code,
                 error = error.as_str(),
-                "maintenance call failed; the next sweep retries it"
+                "maintenance call failed; the next round retries it"
             ),
         }
+    }
+}
+
+/// Splits a call's result into its output and the failure that counts
+/// against the call (see [`CallFailure::counts`]).
+fn split<T>(result: Result<T, CallFailure>) -> (Option<T>, Option<CallFailure>) {
+    match result {
+        Ok(output) => (Some(output), None),
+        Err(failure) => (None, Some(failure).filter(CallFailure::counts)),
     }
 }
 

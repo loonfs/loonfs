@@ -132,10 +132,12 @@ pub(crate) struct TestServer {
 // with `flavor = "multi_thread"` to give the server a second worker.
 //
 // The server never shuts down gracefully; a test stops it by aborting its
-// task. It starts no maintenance scheduler, and its config sweeps nothing,
-// so maintenance traffic never reaches a test's request counts.
+// task. It starts no maintenance scheduler, and its config turns off both
+// halves of the scheduler's round, so maintenance traffic never reaches a
+// test's request counts.
 pub(crate) async fn start_server(mut config: ServerConfig) -> TestServer {
-    config.sweep_store = false;
+    config.collection_pass = false;
+    config.send_operations = false;
     let (store_root, store_key_prefix) = match &config.store {
         StoreConfig::LocalFs(LocalFsStoreConfig { root, key_prefix }) => {
             (Some(PathBuf::from(root)), key_prefix.clone())

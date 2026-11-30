@@ -144,7 +144,7 @@ impl Fixture {
     }
 
     /// Runs a window-based retention advance through runtime A, the
-    /// advance that a host's sweep makes.
+    /// advance that a host's maintenance round sends.
     async fn advance_by_window_in_a(&self) -> loonfs::Result<loonfs::AdvanceRetentionResponse> {
         self.a
             .open_namespace(&self.namespace_id)

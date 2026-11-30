@@ -294,7 +294,8 @@ async fn http_user_and_maintenance_snapshot_listings_list_the_same_snapshot() {
         "snapshot-inventory",
         "snapshot-inventory",
     );
-    config.sweep_store = false;
+    config.collection_pass = false;
+    config.send_operations = false;
     let harness = start_server(config).await;
     let namespace = namespace_id("inventory");
     harness

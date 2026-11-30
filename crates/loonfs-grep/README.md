@@ -9,7 +9,7 @@ Grep never scans the store to discover namespaces. Instead, its host calls typed
 Commits don't schedule index work. The reference server (`loonfs-server`) runs index work as the index step of its maintenance scheduler:
 
 - Every maintenance interval (`maintenance_interval_ms`, 5 seconds by default), the scheduler runs an index step for each writer session the server has open, if the session's last published sequence number has changed since the step last indexed it.
-- A sweep, which runs at start and then every `sweep_interval_ms` (a day by default), runs an index step for every namespace in the store.
+- A round, which runs at start and then every `round_interval_ms` (a day by default), reads every namespace's due report and opens the session of each namespace whose index has work, so that session's index step builds it at the next interval.
 
 An index step runs `GrepSteps::step` for as long as each step does some work (at most 16 steps), so the index is reorganized while it's behind a writer. The steps' changes are published once per maintenance interval, and again when the index step ends.
 

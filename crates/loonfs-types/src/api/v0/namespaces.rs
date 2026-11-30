@@ -14,8 +14,8 @@ pub struct CreateNamespaceRequest {
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub namespace_id: Option<NamespaceId>,
     /// The namespace's retention window, in milliseconds, which must be at least the grace window
-    /// (86400000, which is 24 hours). The reference server's maintenance sweep uses this window
-    /// for the namespace. Without this field, the namespace's window is the server's default
+    /// (86400000, which is 24 hours). An advance of the floor under the namespace's window, such
+    /// as the reference server's maintenance round sends, uses this window. Without this field, the namespace's window is the server's default
     /// window, if the server has one, which the capability document reports as
     /// `namespace.default_retention_window_ms`. A `retention_window` maintenance job can change
     /// or clear the window later.
@@ -71,8 +71,8 @@ pub struct NamespaceMetadata {
     /// or any later one, and the feed returns the changes committed after it.
     pub retention_floor_seq: CommitSeq,
     /// The namespace's retention window, in milliseconds. Only a namespace with a window has this
-    /// field. The reference server's maintenance sweep doesn't advance the floor of a namespace
-    /// without a window.
+    /// field. An advance under the namespace's window, such as the reference server's
+    /// maintenance round sends, doesn't move the floor of a namespace without a window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub retention_window_ms: Option<u64>,

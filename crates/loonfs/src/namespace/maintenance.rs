@@ -188,9 +188,10 @@ impl Namespace<Writable> {
     /// base compaction keeps, for each file, every revision above the floor
     /// and the newest revision at or below it, and removes the rows that an
     /// expired deletion hides. The runtime doesn't schedule an advance. The
-    /// reference server makes one on each maintenance sweep, toward
-    /// [`RetentionTarget::Window`](crate::RetentionTarget::Window), so a
-    /// namespace without a window keeps its whole history.
+    /// reference server's maintenance round sends one toward
+    /// [`RetentionTarget::Window`](crate::RetentionTarget::Window) when the
+    /// server sends operations, so a namespace without a window keeps its
+    /// whole history.
     ///
     /// When the session has a position, the call plans the floor from the
     /// position, and then the session's check, the check that a strong read

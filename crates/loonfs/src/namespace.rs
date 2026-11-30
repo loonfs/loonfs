@@ -187,7 +187,7 @@ impl Namespace<Writable> {
     /// check that finds its manifest at or below the manifest boundary. A fold or a compaction that the
     /// session's position shows to be not due costs no store requests. Reads
     /// memory only. This is a hook for a host that runs its own maintenance
-    /// sweep, such as the `loonfs-server` sweep.
+    /// steps, such as the `loonfs-server` scheduler's session steps.
     pub fn has_current_writer_position(&self) -> bool {
         self.session().has_current_writer_position()
     }

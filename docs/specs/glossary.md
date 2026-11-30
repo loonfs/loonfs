@@ -246,7 +246,7 @@ The floor only moves forward, in a manifest that the namespace's writer publishe
 
 ### Retention window
 
-An optional per-namespace duration in milliseconds (at least the 24-hour [grace window](#grace-window)) controlling how much history the reference server's [sweep](#sweep) retains before advancing the [retention floor](#retention-floor). Stored as `retention_window_ms` in the manifest (defaulting to the server's `namespace.default_retention_window_ms` when omitted on create). Namespaces without a window aren't advanced automatically. See [Advancing the retention floor](format.md#101-advancing-the-retention-floor).
+An optional per-namespace duration in milliseconds (at least the 24-hour [grace window](#grace-window)) controlling how much history an advance under the window keeps when it moves the [retention floor](#retention-floor). Such an advance is an [operation](#operation), which a deployment's scheduler sends, or which the reference server's round sends unless its `send_operations` setting is `false`. Stored as `retention_window_ms` in the manifest (defaulting to the server's `namespace.default_retention_window_ms` when omitted on create). Namespaces without a window aren't advanced on a schedule. See [Advancing the retention floor](format.md#101-advancing-the-retention-floor).
 
 ### Control object
 
@@ -333,6 +333,10 @@ A service-proxied content read fetching a single byte range via an HTTP `Range` 
 
 ## Writers
 
+### Node
+
+A process that embeds the LoonFS runtime, serves the API, and keeps no durable state, such as one reference server. A deployment can run several nodes over one store and send all of one namespace's requests to one node, whose [writer session](#writer-session) does the namespace's writer work, and it can replace any node at any time. See [A deployment of stateless nodes](../design/a-deployment-of-stateless-nodes.md).
+
 ### Writer session
 
 A process's active right to write a namespace's WAL and publish its manifests, identified by a monotonic writer epoch. Every commit, fold, compaction result, extension entry, retention window change, and retention floor advance of an active namespace is published by the namespace's writer session, and a process that needs to publish one claims the namespace first. Because epoch takeover through object storage takes around 200 ms, most deployments share one long-lived writer session per namespace inside a server. See [Writer ownership](format.md#61-writer-ownership).
@@ -359,11 +363,19 @@ One maintenance API request (`POST .../jobs`) and the work it executes, selected
 
 ### Step
 
-One bounded unit of background maintenance work on a namespace (a metadata fold/compaction step, a grep index step, or the close of an idle session). The reference server runs due steps for open sessions every maintenance interval (5 seconds by default) and for all namespaces during a [sweep](#sweep).
+One bounded unit of background maintenance work on a namespace's open [writer session](#writer-session) (a metadata fold/compaction step, a grep index step, or the close of an idle session). A [node](#node), such as the reference server, runs the due steps of each session that it has open every maintenance interval (5 seconds by default), and runs no step for a namespace that it doesn't have open.
 
-### Sweep
+### Operation
 
-The reference server's full store maintenance pass (at startup and every 24 hours by default): lists every namespace (including deleted and retired ones) to run due steps, collections, and retention-window advances, then lists every [pool](#pool) to run pool collections. Idle namespaces are maintained, and namespaces and pools are collected, only during sweeps. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
+A request for writer work on a namespace that the deployment starts, rather than a client or the namespace's [writer session](#writer-session): an advance of the [retention floor](#retention-floor), a change of the [retention window](#retention-window), a fold or a compaction unit (the `metadata` job), or a namespace deletion. An operation reaches the namespace's writer session as a write does, so an operation for a namespace that no node has open opens a session, whose first publication claims the namespace. For example, a scheduler outside the nodes can send each namespace a `retention` job with `window` once a day. The reference server's round sends the operations that each namespace's due report shows due, unless its `send_operations` setting is `false`. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
+
+### Collection pass
+
+One process's walk over a store that collects it. The process lists every namespace (including deleted and retired ones) and collects each one, then lists every [pool](#pool) and collects each one. A collection needs no writer session and claims nothing, so the pass does no writer work. One process should make the pass over a store at a time, because a second pass repeats every listing. The reference server's [round](#round) makes the pass, at start and then every 24 hours by default, unless its `collection_pass` setting is `false`. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
+
+### Round
+
+The reference server's scheduled walk over its store, at start and then every 24 hours by default (`round_interval_ms`). A round lists every namespace in the store. It sends each namespace the [operations](#operation) that the items of its due report show due, unless the server's `send_operations` setting is `false`, and it makes the [collection pass](#collection-pass), unless `collection_pass` is `false`. For example, a round on a server with both settings on folds the tail that a stopped process left in a namespace, advances the floor of each namespace with a [retention window](#retention-window), and collects every namespace and pool. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
 
 ### Compare-and-swap (CAS)
 

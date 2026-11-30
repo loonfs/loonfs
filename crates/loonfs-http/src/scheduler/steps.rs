@@ -1,9 +1,8 @@
-//! The steps that the scheduler runs for each held session, and the two
-//! host intervals.
+//! The steps that the scheduler runs for each held session, the set of
+//! sessions whose steps are running, and the two host intervals.
 
-use super::calls::{LeftAdvance, Overlap};
 use super::retries::{CallFailure, MaintenanceCall};
-use super::{contain, lock, RunningScheduler, Scheduler, SchedulerState};
+use super::{contain, lock, RunningScheduler, Scheduler, SchedulerInner, SchedulerState};
 use crate::state::HeldSession;
 use crate::HeldNamespace;
 use futures::stream::FuturesUnordered;
@@ -11,6 +10,7 @@ use futures::{FutureExt as _, StreamExt as _};
 use loonfs::{CommitSeq, ErrorCode, MetadataMaintenanceOutcome, NamespaceId};
 use std::collections::HashSet;
 use std::time::Duration;
+use tokio::sync::SemaphorePermit;
 use tokio::time::MissedTickBehavior;
 
 /// The step that the scheduler runs after the session's metadata step.
@@ -25,7 +25,7 @@ enum Close {
     /// The session is idle, and nothing else is due. `metadata_settled` is
     /// whether the session's metadata needs no more steps: the metadata step
     /// in the same run found it caught up, or the session has no current
-    /// writer position, so the sweep maintains its metadata.
+    /// writer position, so its metadata waits for a `metadata` operation.
     Idle { metadata_settled: bool },
     /// The session can't maintain its namespace any more, because it was
     /// closed or fenced, or its namespace is gone.
@@ -53,30 +53,49 @@ impl Scheduler {
         held_ids(&self.inner.namespaces)
     }
 
-    /// Runs the session's due steps, then the retention advance that a sweep
-    /// left to these steps, if it left one.
+    /// Runs the session's due steps, unless another run of the steps has the
+    /// session.
     async fn run_session(&self, namespace_id: NamespaceId) {
-        let Some((claim, _permit)) = self.claim(&namespace_id, Overlap::Skip).await else {
+        let Some((_running, _permit)) = self.start_steps(&namespace_id).await else {
             return;
         };
-        // Boxed for the same reason as the retention advance: the spawned
-        // scheduler's `Send` check overflows on the unboxed due step inside
-        // this future.
-        let left = self.run_session_steps(&namespace_id).boxed().await;
-        self.finish_claim(claim, left).await;
+        // Boxed, because the spawned scheduler's `Send` check overflows on the
+        // unboxed due step inside this future.
+        self.run_session_steps(&namespace_id).boxed().await;
+    }
+
+    /// Adds the namespace to the set of namespaces whose steps are running,
+    /// and waits for a slot. Returns `None` when other steps of the
+    /// namespace are running, or when the scheduler stops first.
+    async fn start_steps<'a>(
+        &'a self,
+        namespace_id: &NamespaceId,
+    ) -> Option<(RunningSteps<'a>, SemaphorePermit<'a>)> {
+        let inner = &self.inner;
+        if !lock(&inner.running_steps).insert(namespace_id.clone()) {
+            return None;
+        }
+        let running = RunningSteps {
+            inner,
+            namespace_id: namespace_id.clone(),
+        };
+        let permit = tokio::select! {
+            biased;
+            () = inner.stop.cancelled() => return None,
+            permit = inner.slots.acquire() => permit.ok()?,
+        };
+        Some((running, permit))
     }
 
     /// Runs the session's metadata step, and then the first due step of
-    /// index and close. Returns what [`Scheduler::finish_claim`] does with an
-    /// advance that a sweep left to these steps: it skips the advance after
-    /// the steps end a session that can't maintain its namespace.
+    /// index and close.
     ///
     /// The metadata step runs when its retry time has come and the session has
     /// a writer position, and once when the session's tail reaches the
     /// fold age that its last step reported, whatever the position (see
     /// [`metadata_due`]). A session without a position isn't writing,
-    /// so otherwise the sweep maintains its namespace's metadata, as it does
-    /// for a namespace without a session. A session that was closed or
+    /// so otherwise its namespace's metadata waits for a `metadata`
+    /// operation, as a namespace without a session does. A session that was closed or
     /// fenced, or whose namespace is gone, closes as soon as no caller has its
     /// handle. The metadata step runs on the session's writable handle, which
     /// the step clones only while the session is open and drops before the
@@ -84,10 +103,10 @@ impl Scheduler {
     ///
     /// A close that fails or panics counts as a failed `close` call, and the
     /// next maintenance interval tries again.
-    async fn run_session_steps(&self, namespace_id: &NamespaceId) -> LeftAdvance {
+    async fn run_session_steps(&self, namespace_id: &NamespaceId) {
         let inner = &self.inner;
         let Some(entry) = inner.namespaces.entry(namespace_id) else {
-            return LeftAdvance::Make;
+            return;
         };
         let (writer, seq, positioned, metadata_due) = {
             let held = lock(&entry);
@@ -103,10 +122,9 @@ impl Scheduler {
             )
         };
         let metadata = match &writer {
-            Some(writer) if metadata_due => Some(
-                self.maintain_metadata(writer, namespace_id, Some(&entry))
-                    .await,
-            ),
+            Some(writer) if metadata_due => {
+                Some(self.maintain_metadata(writer, namespace_id, &entry).await)
+            }
             _ => None,
         };
         let open = writer.is_some();
@@ -128,7 +146,7 @@ impl Scheduler {
                 } else if metadata_settled || self.backoff_at_cap(held.host_state.metadata_retry) {
                     Due::Close(Close::Idle { metadata_settled })
                 } else {
-                    return LeftAdvance::Make;
+                    return;
                 }
             }
         };
@@ -139,7 +157,7 @@ impl Scheduler {
                 let session = lock(&entry).session();
                 match (&inner.grep, session) {
                     (Some(grep), HeldSession::Open(writer)) => self
-                        .maintain_index(grep, &writer, namespace_id, Some(&entry), seq)
+                        .maintain_index(grep, &writer, namespace_id, &entry, seq)
                         .await
                         .is_err_and(ErrorCode::is_namespace_gone)
                         .then_some(Close::Ended),
@@ -154,18 +172,8 @@ impl Scheduler {
                     .map(|result| result.map_err(|error| CallFailure::error(error.code(), error))),
             )
             .await;
-            self.record_call(
-                namespace_id,
-                Some(&entry),
-                MaintenanceCall::Close,
-                result,
-                0,
-            );
-            if let Close::Ended = close {
-                return LeftAdvance::Skip;
-            }
+            self.record_step(namespace_id, &entry, MaintenanceCall::Close, result, 0);
         }
-        LeftAdvance::Make
     }
 
     /// Whether an index step is pending for a held session at `seq`: this
@@ -205,8 +213,8 @@ impl Scheduler {
                             // A failing step keeps an idle session held, so
                             // the scheduler retries the step on its backoff,
                             // until its backoff reaches the cap. Then the
-                            // session closes and the next sweep retries the
-                            // step.
+                            // session closes, and its work waits for the
+                            // namespace's next session or an operation.
                             let at_cap = |call: MaintenanceCall| {
                                 call.retry(&held.host_state)
                                     .is_some_and(|retry| self.backoff_at_cap(retry))
@@ -222,8 +230,8 @@ impl Scheduler {
         .map(|_| ())
     }
 
-    /// Starts the scheduler's two loops on the current Tokio runtime: a sweep
-    /// at start and then every `sweep_interval_ms`, and the due steps of each
+    /// Starts the scheduler's two loops on the current Tokio runtime: a round
+    /// at start and then every `round_interval_ms`, and the due steps of each
     /// held session every `maintenance_interval_ms`. The reference server
     /// starts them when it serves.
     pub fn start(&self) -> RunningScheduler {
@@ -232,9 +240,10 @@ impl Scheduler {
         tracing::info!(
             maintenance_interval_ms = config.maintenance_interval_ms.get(),
             metadata_retry_interval_ms = config.metadata_retry_interval_ms.get(),
-            sweep_interval_ms = config.sweep_interval_ms.get(),
+            round_interval_ms = config.round_interval_ms.get(),
             max_concurrent_maintenance = config.max_concurrent_maintenance.get(),
-            sweep_store = config.sweep_store,
+            collection_pass = config.collection_pass,
+            send_operations = config.send_operations,
             builds_grep_index = inner.grep.is_some(),
             "maintenance scheduler started"
         );
@@ -242,19 +251,19 @@ impl Scheduler {
         RunningScheduler {
             scheduler: self.clone(),
             task: tokio::spawn(async move {
-                tokio::join!(scheduler.run_sweeps(), scheduler.run_sessions());
+                tokio::join!(scheduler.run_rounds(), scheduler.run_sessions());
             }),
         }
     }
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "the configured sweep interval, so time paces sweeps and decides no outcome"
+        reason = "the configured round interval, so time paces rounds and decides no outcome"
     )]
-    async fn run_sweeps(&self) {
+    async fn run_rounds(&self) {
         let inner = &self.inner;
         let mut interval =
-            tokio::time::interval(Duration::from_millis(inner.config.sweep_interval_ms.get()));
+            tokio::time::interval(Duration::from_millis(inner.config.round_interval_ms.get()));
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -262,7 +271,7 @@ impl Scheduler {
                 () = inner.stop.cancelled() => return,
                 _ = interval.tick() => {}
             }
-            self.run_sweep().await;
+            self.run_round().await;
         }
     }
 
@@ -279,8 +288,9 @@ impl Scheduler {
         // Each interval starts the steps of every held session that has no
         // steps still pending or running, so a session runs one set of steps
         // at a time and the pending runs never outnumber the held sessions.
-        // The pending runs are polled before an interval starts more. The
-        // claim skips a session that a maintenance call or a sweep has.
+        // The pending runs are polled before an interval starts more. The set
+        // of running steps skips a session whose steps a host's own call of
+        // `run_due_steps` is running.
         let mut runs = FuturesUnordered::new();
         let mut running = HashSet::new();
         loop {
@@ -302,6 +312,19 @@ impl Scheduler {
         }
         // The running steps see the stop at their next check and return.
         while runs.next().await.is_some() {}
+    }
+}
+
+/// One run of a namespace's steps in the scheduler's set of running steps.
+/// Dropping it removes the namespace from the set.
+struct RunningSteps<'scheduler> {
+    inner: &'scheduler SchedulerInner,
+    namespace_id: NamespaceId,
+}
+
+impl Drop for RunningSteps<'_> {
+    fn drop(&mut self) {
+        lock(&self.inner.running_steps).remove(&self.namespace_id);
     }
 }
 

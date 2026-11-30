@@ -113,19 +113,27 @@ pub struct ServerConfig {
     /// that this server doesn't write.
     #[serde(default = "default_serve_maintenance_api")]
     pub serve_maintenance_api: bool,
-    /// Whether this server's scheduler runs the store's sweeps, which make
-    /// the scheduled retention floor advances and every collection that the
-    /// scheduler makes. A server that doesn't sweep still folds, compacts,
-    /// and indexes the namespaces that it writes. A sweep claims any
-    /// namespace that has work due, including one that another server
-    /// writes, so keep it `true` only on a store with one server. With more
-    /// than one server on a store, set it to `false` on every server and run
-    /// maintenance jobs against each namespace's writer.
-    /// With this and [`Self::serve_maintenance_api`] both `false`, nothing
-    /// collects and no floor advances unless another process calls the
-    /// maintenance jobs.
-    #[serde(default = "default_sweep_store")]
-    pub sweep_store: bool,
+    /// Whether each round of this server's scheduler makes the collection
+    /// pass, a collection of every namespace and every pool in the store,
+    /// which makes every collection that the scheduler makes. A collection
+    /// claims nothing, so any one server of a store can make the pass, and a
+    /// store needs it in one process. Defaults to `true`.
+    #[serde(default = "default_collection_pass")]
+    pub collection_pass: bool,
+    /// Whether each round of this server's scheduler sends every namespace in
+    /// the store the operations that its due report shows due: a `metadata`
+    /// operation for a fold or a compaction unit, a retention advance under
+    /// the namespace's window, and index work. An operation runs as the
+    /// namespace's writer, so it claims a namespace that another server
+    /// writes. Keep it `true` only on a store with one server. With more than
+    /// one server on a store, set it to `false` on every server and send the
+    /// maintenance jobs to each namespace's writer. A server with it `false`
+    /// still folds, compacts, and indexes the namespaces that it writes.
+    /// With this and [`Self::serve_maintenance_api`] both `false`, no floor
+    /// advances unless another process calls the maintenance jobs. Defaults
+    /// to `true`.
+    #[serde(default = "default_send_operations")]
+    pub send_operations: bool,
     /// Minimum time between publication starts in one namespace, in
     /// milliseconds.
     ///
@@ -208,16 +216,18 @@ pub struct ServerConfig {
     /// Defaults to 300000.
     #[serde(default = "default_metadata_retry_interval_ms")]
     pub metadata_retry_interval_ms: NonZeroU64,
-    /// Milliseconds between sweeps, which list every namespace in the store
-    /// and run each one's due steps; the first sweep runs at start. Defaults
-    /// to 86400000 (24 hours).
-    #[serde(default = "default_sweep_interval_ms")]
-    pub sweep_interval_ms: NonZeroU64,
+    /// Milliseconds between rounds, which list every namespace in the store,
+    /// send each one its due operations and collect it, and then collect
+    /// every pool, as `send_operations` and `collection_pass` set. The first
+    /// round runs at start. Defaults to 86400000 (24 hours).
+    #[serde(default = "default_round_interval_ms")]
+    pub round_interval_ms: NonZeroU64,
     /// Retention window, in milliseconds, that the server records in each
-    /// namespace that it creates without a window of its own. Each sweep
-    /// advances every active namespace's floor to the last commit at or
-    /// before the current time minus the namespace's window, and leaves the
-    /// floor of a namespace without a window where it is. Absent, a
+    /// namespace that it creates without a window of its own. With
+    /// `send_operations` on, each round advances every active namespace's
+    /// floor to the last commit at or before the current time minus the
+    /// namespace's window, and leaves the floor of a namespace without a
+    /// window where it is. Absent, a
     /// namespace created without a window has no window. The window must be
     /// at least 86400000, the grace window.
     pub retention_window_ms: Option<loonfs::RetentionWindow>,
@@ -301,7 +311,11 @@ fn default_serve_maintenance_api() -> bool {
     true
 }
 
-fn default_sweep_store() -> bool {
+fn default_collection_pass() -> bool {
+    true
+}
+
+fn default_send_operations() -> bool {
     true
 }
 
@@ -368,8 +382,8 @@ fn default_metadata_retry_interval_ms() -> NonZeroU64 {
     loonfs_http::DEFAULT_METADATA_RETRY_INTERVAL_MS
 }
 
-fn default_sweep_interval_ms() -> NonZeroU64 {
-    loonfs_http::DEFAULT_SWEEP_INTERVAL_MS
+fn default_round_interval_ms() -> NonZeroU64 {
+    loonfs_http::DEFAULT_ROUND_INTERVAL_MS
 }
 
 fn default_idle_session_close_after_ms() -> NonZeroU64 {
@@ -422,9 +436,10 @@ impl ServerConfig {
             max_concurrent_maintenance: self.max_concurrent_maintenance,
             maintenance_interval_ms: self.maintenance_interval_ms,
             metadata_retry_interval_ms: self.metadata_retry_interval_ms,
-            sweep_interval_ms: self.sweep_interval_ms,
+            round_interval_ms: self.round_interval_ms,
             idle_session_close_after_ms: self.idle_session_close_after_ms,
-            sweep_store: self.sweep_store,
+            collection_pass: self.collection_pass,
+            send_operations: self.send_operations,
         }
     }
 

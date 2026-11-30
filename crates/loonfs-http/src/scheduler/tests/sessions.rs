@@ -1,8 +1,8 @@
 //! Metadata retry and close costs for held sessions.
 
 use super::{
-    fold_age_ms, held_ids, scheduler_config, seed_unfolded_tail, seed_writer, SchedulerServer,
-    SweepReport, DAY_MS, LONG_FOLD_AGE_MS, MINUTE_MS,
+    fold_age_ms, held_ids, scheduler_config, seed_unfolded_tail, seed_writer, CollectionReport,
+    SchedulerServer, DAY_MS, LONG_FOLD_AGE_MS, MINUTE_MS,
 };
 use crate::scheduler::retries::MaintenanceCall;
 use crate::WriterSessions as _;
@@ -381,14 +381,14 @@ async fn a_metadata_step_waits_for_the_sessions_fold_instead_of_folding_the_tail
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a sweep folds every tail past the fold age: the tail of a held session
-/// with a writer position, the tail of a held session without a
-/// position, and the tail of a namespace without a session. The session
-/// without a position never published, so the session steps run no
+/// Checks that a round's operations fold every tail past the fold age: the
+/// tail of a held session with a writer position, the tail of a held session
+/// without a position, and the tail of a namespace without a session. The
+/// session without a position never published, so the session steps run no
 /// metadata step for it, and its tail, which an earlier writer left, waits
-/// for the sweep.
+/// for the round's `metadata` operation.
 #[tokio::test]
-async fn a_sweep_folds_every_tail_past_the_fold_age() {
+async fn a_round_folds_every_tail_past_the_fold_age() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
@@ -426,19 +426,19 @@ async fn a_sweep_folds_every_tail_past_the_fold_age() {
     );
     assert!(server.wal_tail_objects(&positioned).await > 0);
     server.clock.advance_ms(fold_age_ms(&config));
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
     for namespace_id in [&positioned, &unpositioned, &unheld] {
         assert_eq!(
             server.wal_tail_objects(namespace_id).await,
             0,
-            "the sweep folds the tail of {namespace_id}"
+            "the round folds the tail of {namespace_id}"
         );
     }
     server.runtime.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
-async fn session_steps_leave_unheld_namespaces_for_the_sweep() {
+async fn session_steps_leave_unheld_namespaces_for_the_round() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
@@ -457,7 +457,7 @@ async fn session_steps_leave_unheld_namespaces_for_the_sweep() {
     }
     assert!(store.take().is_empty());
     assert!(server.wal_tail_objects(&namespace_id).await > 0);
-    let report = server.scheduler.run_sweep().await;
+    let report = server.scheduler.run_round().await;
     assert_eq!(report.namespaces, 1);
     assert!(report.complete);
     assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
@@ -539,10 +539,10 @@ async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_p
 }
 
 /// Checks that the session steps never collect: an hour after a commit, a
-/// run of an idle open session's steps sends no request, and the next sweep
+/// run of an idle open session's steps sends no request, and the next round
 /// collects the namespace, listing its WAL, segment and extension prefixes.
 #[tokio::test]
-async fn session_steps_never_collect_and_the_next_sweep_collects_an_open_session() {
+async fn session_steps_never_collect_and_the_next_round_collects_an_open_session() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
@@ -580,7 +580,7 @@ async fn session_steps_never_collect_and_the_next_sweep_collects_an_open_session
             "a run of an idle open session's steps sends no request"
         );
     }
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
     let listed: BTreeSet<_> = store
         .take()
         .into_iter()
@@ -594,7 +594,7 @@ async fn session_steps_never_collect_and_the_next_sweep_collects_an_open_session
     ] {
         assert!(
             listed.contains(prefix.as_str()),
-            "the sweep's collection lists {prefix}: {listed:?}"
+            "the round's collection lists {prefix}: {listed:?}"
         );
     }
     drop(held);
@@ -1097,20 +1097,22 @@ async fn session_steps_see_a_session_as_idle_exactly_when_the_runtime_timer_does
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that the scheduler of a host that doesn't sweep the store, such as
-/// the reference server with `sweep_store = false`, closes a session that
+/// Checks that the scheduler of a host whose rounds neither collect nor send
+/// operations, such as the reference server with `collection_pass = false`
+/// and `send_operations = false`, closes a session that
 /// ends early without a store request, folds an open session's tail as its
 /// writer before the session passes `idle_session_close_after_ms`, and that
-/// its sweep lists nothing.
+/// its round lists nothing.
 #[tokio::test]
-async fn a_scheduler_that_sweeps_nothing_closes_idle_and_ended_sessions_without_store_requests() {
+async fn a_scheduler_without_rounds_closes_idle_and_ended_sessions_without_store_requests() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
     let mut config = scheduler_config(None);
-    config.scheduler.sweep_store = false;
+    config.scheduler.collection_pass = false;
+    config.scheduler.send_operations = false;
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
     let namespaces = &server.scheduler.inner.namespaces;
 
@@ -1171,8 +1173,8 @@ async fn a_scheduler_that_sweeps_nothing_closes_idle_and_ended_sessions_without_
     );
     store.take();
     assert_eq!(
-        server.scheduler.run_sweep().await,
-        SweepReport {
+        server.scheduler.run_round().await,
+        CollectionReport {
             namespaces: 0,
             pools: 0,
             listed_bytes: 0,
@@ -1182,23 +1184,23 @@ async fn a_scheduler_that_sweeps_nothing_closes_idle_and_ended_sessions_without_
     );
     assert!(
         store.take().is_empty(),
-        "a sweep without maintenance lists nothing"
+        "a round without either half lists nothing"
     );
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a sweep's handle on a held session that the table closes
-/// while the sweep runs can't publish or claim: its metadata call returns
+/// Checks that a step's handle on a held session that the table closes
+/// while the step runs can't publish or claim: its metadata call returns
 /// `writer_session_closed`, and the session that the next open starts is
 /// the namespace's only publisher, which the old handle doesn't fence.
 #[tokio::test]
-async fn a_sweeps_handle_on_a_session_that_the_table_closed_publishes_nothing() {
+async fn a_steps_handle_on_a_session_that_the_table_closed_publishes_nothing() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let config = scheduler_config(None);
     let server = SchedulerServer::start(store, &config, 0).await;
     let namespaces = &server.scheduler.inner.namespaces;
-    let namespace_id = namespace_id("closed-mid-sweep");
+    let namespace_id = namespace_id("closed-mid-step");
     server
         .runtime
         .create_namespace(&namespace_id, &test_actor())
@@ -1211,8 +1213,8 @@ async fn a_sweeps_handle_on_a_session_that_the_table_closed_publishes_nothing() 
         .put_file("/a", b"a", &test_actor())
         .await
         .expect("publish");
-    // The handle that the sweep takes for a held namespace's steps.
-    let sweeps_handle =
+    // The handle that the session steps take for a held namespace's steps.
+    let steps_handle =
         crate::scheduler::lock(&namespaces.entry(&namespace_id).expect("the held namespace"))
             .handle
             .clone();
@@ -1223,7 +1225,7 @@ async fn a_sweeps_handle_on_a_session_that_the_table_closed_publishes_nothing() 
             .expect("the table closes the session"),
         Some(_)
     );
-    let error = sweeps_handle
+    let error = steps_handle
         .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
         .await
         .expect_err("the closed session's handle");
@@ -1234,7 +1236,7 @@ async fn a_sweeps_handle_on_a_session_that_the_table_closed_publishes_nothing() 
         .put_file("/b", b"b", &test_actor())
         .await
         .expect("the new session commits");
-    let error = sweeps_handle
+    let error = steps_handle
         .fold_wal()
         .await
         .expect_err("the old handle stays closed");
@@ -1244,7 +1246,7 @@ async fn a_sweeps_handle_on_a_session_that_the_table_closed_publishes_nothing() 
         .await
         .expect("nothing fenced the new session");
     drop(reopened);
-    drop(sweeps_handle);
+    drop(steps_handle);
     server.runtime.shutdown().await.expect("shutdown");
 }
 
@@ -1312,7 +1314,7 @@ async fn a_release_whose_caller_is_dropped_still_removes_the_entry() {
         .await;
     for call in ["close", "metadata"] {
         assert_eq!(
-            server.counter("loonfs.maintenance.sweep_failures", &[("call", call)]),
+            server.counter("loonfs.maintenance.call_failures", &[("call", call)]),
             0,
             "failed `{call}` calls"
         );
@@ -1320,12 +1322,12 @@ async fn a_release_whose_caller_is_dropped_still_removes_the_entry() {
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Pins what a server's sweep does after the server released a namespace:
-/// the release folded the tail, so a sweep finds no fold due, even after
+/// Pins what a server's round does after the server released a namespace:
+/// the release folded the tail, so a round finds no fold due, even after
 /// the fold age has passed since the last commit, and claims nothing. A
-/// sweep still claims a namespace that has work due.
+/// round still claims a namespace that has work due.
 #[tokio::test]
-async fn a_sweep_after_a_release_finds_no_fold_due_and_claims_nothing() {
+async fn a_round_after_a_release_finds_no_fold_due_and_claims_nothing() {
     let store: SharedObjectStore = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
     let config = scheduler_config(None);
     let server = SchedulerServer::start(store.clone(), &config, DAY_MS).await;
@@ -1356,15 +1358,15 @@ async fn a_sweep_after_a_release_finds_no_fold_due_and_claims_nothing() {
     let released_epoch = writer_epoch(&store, &namespace_id).await;
 
     server.clock.advance_ms(fold_age_ms(&config));
-    assert!(server.scheduler.run_sweep().await.complete);
+    assert!(server.scheduler.run_round().await.complete);
     assert_eq!(
         writer_epoch(&store, &namespace_id).await,
         released_epoch,
-        "a sweep after the fold age claims nothing"
+        "a round after the fold age claims nothing"
     );
     assert!(
         held_ids(namespaces).is_empty(),
-        "the sweep opened no session"
+        "the round opened no session"
     );
     server.runtime.shutdown().await.expect("shutdown");
 }
@@ -1372,7 +1374,7 @@ async fn a_sweep_after_a_release_finds_no_fold_due_and_claims_nothing() {
 /// Checks that an idle session whose metadata step keeps failing closes in
 /// the run whose failure brings the step's backoff to its cap, and that the
 /// close makes one fold attempt of its own beside the step's. Both fail at
-/// the manifest put, so the tail stays unfolded for the next sweep.
+/// the manifest put, so the tail stays unfolded for the next round.
 #[tokio::test]
 async fn an_idle_close_at_the_metadata_backoff_cap_makes_one_fold_attempt() {
     let directory = tempdir().expect("tempdir");
@@ -1405,7 +1407,7 @@ async fn an_idle_close_at_the_metadata_backoff_cap_makes_one_fold_attempt() {
     server.run_steps_after(fold_age_ms(&config) + 1).await;
     assert_eq!(
         server.counter(
-            "loonfs.maintenance.sweep_failures",
+            "loonfs.maintenance.call_failures",
             &[("call", MaintenanceCall::Metadata.as_str())]
         ),
         1,
