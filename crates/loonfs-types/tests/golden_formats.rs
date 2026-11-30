@@ -39,9 +39,10 @@ use loonfs_types::ROOT_INODE_ID;
 use loonfs_types::{
     sha256_digest, AccessGrants, AccessRevisionNo, AccessRight, ActorId, AttributeKey,
     AttributeValue, Attributes, AttributesRevisionNo, Checksum, ChecksumAlgorithm, ChecksumHex,
-    CommitFingerprint, CommitId, CommitSeq, ContentId, ContentRef, ContentRefKind, ExtensionName,
-    IndexSegmentId, InodeId, InodeKind, ManifestNo, MetadataSegmentId, NameKey, NamespaceId,
-    PayloadChecksum, PrincipalId, RevisionNo, RunNo, SnapshotId, UploadId, WalNo, WriterEpoch,
+    CommitFingerprint, CommitId, CommitSeq, ContentId, ContentRef, ContentRefKind,
+    ExtensionChangeNo, ExtensionName, IndexSegmentId, InodeId, InodeKind, ManifestNo,
+    MetadataSegmentId, NameKey, NamespaceId, PayloadChecksum, PrincipalId, RevisionNo, RunNo,
+    SnapshotId, UploadId, WalNo, WriterEpoch,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -749,6 +750,7 @@ fn sample_extensions_manifest() -> NamespaceManifestPayload {
     };
     let entry = ExtensionEntry::new(
         1,
+        ExtensionChangeNo(3),
         vec![ExtensionRunRef {
             run_no: RunNo(1),
             level: 0,
@@ -3308,7 +3310,10 @@ fn an_extension_entry_keeps_the_members_core_does_not_interpret() {
     );
 
     // Core decodes the segments an entry lists, so a descriptor rejects an
-    // unknown field, and an entry needs its version.
+    // unknown field, and an entry needs its version and a positive change
+    // number (an entry written before entries had change numbers doesn't
+    // decode, as the pre-release rule of "Strict decoding and evolution"
+    // requires).
     for edit in [
         (|payload: &mut serde_json::Value| {
             payload["extensions"]["grep"]["runs"][0]["path"] = serde_json::Value::from("x");
@@ -3318,6 +3323,15 @@ fn an_extension_entry_keeps_the_members_core_does_not_interpret() {
                 .as_object_mut()
                 .expect("entry")
                 .remove("version");
+        },
+        |payload| {
+            payload["extensions"]["grep"]
+                .as_object_mut()
+                .expect("entry")
+                .remove("change_no");
+        },
+        |payload| {
+            payload["extensions"]["grep"]["change_no"] = serde_json::Value::from(0);
         },
         |payload| {
             payload["extensions"]["Grep"] = payload["extensions"]["grep"].clone();

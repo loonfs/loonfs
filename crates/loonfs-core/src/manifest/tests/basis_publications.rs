@@ -279,11 +279,9 @@ async fn a_window_change_and_an_extension_entry_put_with_no_request_first() {
         .install(crate::Build::Extension(crate::ExtensionBuild::new(
             &basis,
             loonfs_types::ExtensionName::parse("grep").expect("name"),
-            loonfs_types::format::manifest::ExtensionEntry::new(
-                1,
-                Vec::new(),
-                serde_json::Map::new(),
-            ),
+            1,
+            Vec::new(),
+            serde_json::Map::new(),
         )))
         .await
         .expect("publish the entry");

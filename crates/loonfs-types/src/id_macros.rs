@@ -195,11 +195,29 @@ macro_rules! numeric_id {
         public_ordinal,
         schema_description = $schema_description:literal
     ) => {
+        numeric_id! {
+            $(#[$meta])*
+            $name,
+            public_ordinal,
+            minimum = 0,
+            schema_description = $schema_description
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $name:ident,
+        public_ordinal,
+        minimum = $minimum:literal,
+        schema_description = $schema_description:literal
+    ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
         pub struct $name(pub u64);
 
         impl $name {
+            /// The smallest value that a stored or wire value can have.
+            pub const MINIMUM: u64 = $minimum;
+
             /// Validates a numeric value before using it as an ordinal.
             ///
             /// Deserialization calls this method automatically. Code that
@@ -229,7 +247,7 @@ macro_rules! numeric_id {
                     .format(Some(utoipa::openapi::SchemaFormat::KnownFormat(
                         utoipa::openapi::KnownFormat::Int64,
                     )))
-                    .minimum(Some(0u64))
+                    .minimum(Some(Self::MINIMUM))
                     .maximum(Some($crate::MAX_PUBLIC_INTEGER))
                     .description(Some($schema_description))
                     .into()
@@ -240,11 +258,22 @@ macro_rules! numeric_id {
         impl utoipa::ToSchema for $name {}
 
         impl<'de> serde::Deserialize<'de> for $name {
+            #[allow(
+                clippy::absurd_extreme_comparisons,
+                reason = "most ids have a minimum of 0, which every value meets"
+            )]
             fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
             where
                 D: serde::Deserializer<'de>,
             {
                 let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
+                if value < Self::MINIMUM {
+                    return Err(serde::de::Error::custom(format!(
+                        "must be an integer from {} through {}",
+                        Self::MINIMUM,
+                        $crate::MAX_PUBLIC_INTEGER
+                    )));
+                }
                 Self::parse(value).map_err(serde::de::Error::custom)
             }
         }

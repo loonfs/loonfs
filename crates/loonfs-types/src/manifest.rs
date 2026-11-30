@@ -8,7 +8,9 @@ use crate::metadata_rows::MetadataRowFamily;
 use crate::segment_blocks::BlockHandle;
 use crate::Checksum;
 use crate::PoolId;
-use crate::{ActorId, CommitSeq, ManifestNo, MetadataSegmentId, NamespaceId, RunNo};
+use crate::{
+    ActorId, CommitSeq, ExtensionChangeNo, ManifestNo, MetadataSegmentId, NamespaceId, RunNo,
+};
 use crate::{ExtensionName, IndexSegmentId, PublicationId, WalNo, WriterEpoch};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -136,42 +138,54 @@ pub struct MetadataSegmentRef {
 /// One extension's entry in a namespace manifest
 /// ([Extensions](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#124-extensions)).
 ///
-/// Core reads the entry's `version` and `runs`, and it copies the entry's
-/// other members forward unchanged, as JSON values that it doesn't interpret.
-/// The extension decodes those members itself, and it rejects a member that
-/// it doesn't define, so core keeps unknown members instead of rejecting them.
+/// Core reads the entry's `version`, `change_no` and `runs`, and it copies
+/// the entry's other members forward unchanged, as JSON values that it
+/// doesn't interpret. The extension decodes those members itself, and it
+/// rejects a member that it doesn't define, so core keeps unknown members
+/// instead of rejecting them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ExtensionEntry {
     /// The version of the extension's format, which governs the entry's other
     /// members and the rows of its segments.
     pub version: u32,
-    /// The extension's runs, in the extension's list order.
+    /// The number of the change that published this entry, which the install
+    /// of an extension's change sets and checks.
+    pub change_no: ExtensionChangeNo,
+    /// The extension's runs, in the extension's list order. No two runs have
+    /// the same `run_no`.
     pub runs: Vec<ExtensionRunRef>,
     /// The entry's other members, which only the extension interprets.
     #[serde(flatten)]
     state: serde_json::Map<String, serde_json::Value>,
 }
 
+/// The names of the members of an extension's entry that core reads, which
+/// the extension's own members can't have.
+pub const EXTENSION_ENTRY_MEMBERS: [&str; 3] = ["version", "change_no", "runs"];
+
 impl ExtensionEntry {
-    /// Builds an entry from its version, its segments, and the extension's
-    /// other members.
+    /// Builds an entry from its version, its change number, its runs, and the
+    /// extension's other members.
     ///
     /// # Panics
     ///
-    /// Panics if `state` has a `version` or `runs` member, because the entry's
-    /// own fields have those names.
+    /// Panics if `state` has a member listed in [`EXTENSION_ENTRY_MEMBERS`],
+    /// because the entry's own fields have those names.
     pub fn new(
         version: u32,
+        change_no: ExtensionChangeNo,
         runs: Vec<ExtensionRunRef>,
         state: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
         assert!(
-            !state.contains_key("version") && !state.contains_key("runs"),
+            EXTENSION_ENTRY_MEMBERS
+                .iter()
+                .all(|member| !state.contains_key(*member)),
             "an extension entry's state should not repeat the entry's own members"
         );
         Self {
             version,
+            change_no,
             runs,
             state,
         }
@@ -194,10 +208,11 @@ impl ExtensionEntry {
 /// See [Control and manifest
 /// payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionRunRef {
-    /// The run's number, which only the extension interprets.
+    /// The run's number, which identifies the run among the entry's runs, so
+    /// a change can keep the run by its number. Only the extension interprets
+    /// the number's order.
     pub run_no: RunNo,
     /// The run's level, which only the extension interprets.
     pub level: u32,

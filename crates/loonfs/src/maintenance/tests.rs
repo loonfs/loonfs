@@ -1495,7 +1495,6 @@ async fn a_read_after_an_extension_publication_starts_from_the_sessions_position
         .expect("stat the file");
 
     let name = ExtensionName::parse("grep").expect("extension name");
-    let entry = ExtensionEntry::new(1, Vec::new(), serde_json::Map::new());
     let basis = maintenance
         .open_namespace(&namespace)
         .expect("open namespace")
@@ -1506,7 +1505,13 @@ async fn a_read_after_an_extension_publication_starts_from_the_sessions_position
         .open_namespace(&namespace)
         .expect("open namespace")
         .install(loonfs_core::Build::Extension(
-            loonfs_core::ExtensionBuild::new(&basis, name.clone(), entry.clone()),
+            loonfs_core::ExtensionBuild::new(
+                &basis,
+                name.clone(),
+                1,
+                Vec::new(),
+                serde_json::Map::new(),
+            ),
         ))
         .await
         .expect("publish the entry");
@@ -1530,7 +1535,15 @@ async fn a_read_after_an_extension_publication_starts_from_the_sessions_position
         .find_extension_entry(&pinned.context, &name)
         .await
         .expect("find the entry");
-    assert_eq!(found, Some(entry));
+    assert_eq!(
+        found,
+        Some(ExtensionEntry::new(
+            1,
+            loonfs_types::ExtensionChangeNo(1),
+            Vec::new(),
+            serde_json::Map::new()
+        ))
+    );
     // The publication is the writer session's, so the session's position
     // moved onto the published manifest, and the read starts from it with
     // no request.

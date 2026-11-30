@@ -288,9 +288,15 @@ fn decode_golden_data_block(name: &str) -> DecodedDataBlock<IndexRow> {
 }
 
 /// The bytes of `entry` as its core entry, the JSON object that a namespace
-/// manifest lists under `grep`.
+/// manifest lists under `grep`, at change number 1.
 fn entry_bytes(entry: &GrepEntry) -> Vec<u8> {
-    serde_json::to_vec(&entry.encode()).expect("encode the grep entry")
+    let core = ExtensionEntry::new(
+        loonfs_grep::entry::GREP_ENTRY_VERSION,
+        loonfs_types::ExtensionChangeNo(1),
+        entry.runs().to_vec(),
+        entry.encode_state(),
+    );
+    serde_json::to_vec(&core).expect("encode the grep entry")
 }
 
 fn assert_entry_matches_golden(fixture: &str, entry: &GrepEntry) {

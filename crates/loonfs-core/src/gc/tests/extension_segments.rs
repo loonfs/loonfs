@@ -6,7 +6,7 @@ use super::*;
 use crate::limits::OPERATION_SNAPSHOT_TTL_MS;
 use crate::manifest::tests::extensions::{extension_run, write_extension_segment};
 use loonfs_objectstore::keys::{extension_prefix, extension_segment_object_key};
-use loonfs_types::format::manifest::{ExtensionEntry, ExtensionSegmentRef};
+use loonfs_types::format::manifest::ExtensionSegmentRef;
 use loonfs_types::{ExtensionName, RunNo};
 
 fn grep() -> ExtensionName {
@@ -30,11 +30,9 @@ async fn publish_run<S: ObjectStore + Clone>(
         .install(crate::Build::Extension(crate::ExtensionBuild::new(
             &basis,
             grep(),
-            ExtensionEntry::new(
-                1,
-                vec![extension_run(RunNo(0), vec![segment])],
-                serde_json::Map::new(),
-            ),
+            1,
+            vec![extension_run(RunNo(0), vec![segment])],
+            serde_json::Map::new(),
         )))
         .await
         .expect("install");

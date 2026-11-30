@@ -9,18 +9,19 @@ use super::{AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoBody, NoQu
 use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::Json;
+use loonfs::engine::ExtensionBuild;
 use loonfs::{
     AdvanceRetentionFloorOptions, Build, CloseNamespaceReport, ClosedSession,
-    MaintainMetadataOptions,
+    MaintainMetadataOptions, Namespace, Writable,
 };
 
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
-    Context, DueMaintenanceResponse, ErrorCode, GcRequest, InstallBuild, InstallRequest,
-    InstallResponse, PoolId, ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse,
-    RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
-    RunPoolMaintenanceJobResponse,
+    Context, DueMaintenanceResponse, ErrorCode, GcRequest, InstallBuild, InstallJobOutcome,
+    InstallRefusal, InstallRequest, InstallResponse, PoolId, ReleaseWriterSessionOutcome,
+    ReleaseWriterSessionResponse, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
+    RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
 };
 use std::sync::Arc;
 
@@ -90,7 +91,7 @@ pub(super) async fn get_due_maintenance(
         path = "/v0/maintenance/namespaces/{namespace_id}/jobs",
         tag = "maintenance",
         summary = "Run one maintenance job",
-        description = "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `metadata_compaction` result or an extension's `extension` result). It sends one HEAD for each output and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a segment twice, and an extension's result that the extension's own rules refuse (a name other than `grep` on a server that builds the grep index, an entry of another version, or an entry that moves the index back) return `invalid_request` before any store request. The outputs' HEADs run before the claim, so an install to a namespace that doesn't exist returns `refused` with `output_missing`. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs.",
+        description = "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `metadata_compaction` result, or an extension's `extension` result, which lists its change of the extension's entry against the change number of the entry that the build started from, keeps each unchanged run by its number and each unchanged segment by its ID, and lists each added segment in full). It sends one HEAD for each output (each output segment, or each segment that an extension's result adds) and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a run or a segment twice, an extension's result whose `state` has a member that core reads, and an extension other than `grep` on a server that builds the grep index return `invalid_request` before any store request. For an extension's result, the job then reads the extension's current entry through the writer session (2 requests in a session that has a position, or a load of the current manifest in one without), returns `refused` with `inputs_gone` when the result doesn't apply to that entry, and returns `invalid_request` when the extension can't read the entry after the change or that entry moves the index back, before any HEAD. A compaction unit's outputs' HEADs run before the claim, so its install to a namespace that doesn't exist returns `refused` with `output_missing`, while an extension's install returns the namespace's error from its read. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs. An extension's result keeps a run in about 30 bytes and a segment in about 60, so its size follows its change, not the entry.",
         params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace ID.")),
         request_body(content = RunMaintenanceJobRequest, description = "The maintenance job to run"),
         responses(
@@ -175,7 +176,7 @@ pub(super) async fn run_maintenance_job(
             .await;
         }
         RunMaintenanceJobRequest::Install(InstallRequest { build }) => {
-            validate_extension_result(&state, &build)?;
+            ensure_extension_built_here(&state, &build)?;
             let build = Build::from_request(build)
                 .map_err(|error| ApiResponseError::runtime(error.into()))?;
             let build = &build;
@@ -185,6 +186,14 @@ pub(super) async fn run_maintenance_job(
                 namespace_id,
                 Context::Service,
                 |namespace| async move {
+                    if let Build::Extension(change) = build {
+                        if let Some(reason) = validate_extension_change(&namespace, change).await? {
+                            return Ok(Json(RunMaintenanceJobResponse::Install(InstallResponse {
+                                namespace_id: namespace_id.clone(),
+                                outcome: InstallJobOutcome::Refused { reason },
+                            })));
+                        }
+                    }
                     namespace
                         .install(build.clone())
                         .await
@@ -204,22 +213,13 @@ pub(super) async fn run_maintenance_job(
 }
 
 /// Returns `invalid_request` for an extension's result that this server
-/// doesn't install: a result of an extension other than grep, a result of
-/// grep on a server that doesn't build the grep index, and a change that
-/// grep's own rule refuses (see [`GrepEntry::validate_change`]). The install
-/// checks only the segments that an entry lists, so the extension's rule is
-/// checked here, where a result from another process arrives.
-fn validate_extension_result(
+/// doesn't install: a result of an extension other than grep, and a result
+/// of grep on a server that doesn't build the grep index.
+fn ensure_extension_built_here(
     state: &HttpState,
     build: &InstallBuild,
 ) -> Result<(), ApiResponseError> {
-    let InstallBuild::Extension {
-        name,
-        started_from,
-        entry,
-        ..
-    } = build
-    else {
+    let InstallBuild::Extension { name, .. } = build else {
         return Ok(());
     };
     if *name != grep_extension_name() || state.grep_indexing.is_none() {
@@ -229,13 +229,48 @@ fn validate_extension_result(
         )
         .with_param("/build/name"));
     }
-    GrepEntry::validate_change(started_from.as_ref(), entry).map_err(|error| {
+    Ok(())
+}
+
+/// Checks `change`, a grep change that another process built, by grep's own
+/// rules before its install: reads grep's current entry through
+/// `namespace`, applies the change to it as the install does (see
+/// [`ExtensionBuild::entry_after`]), and checks the entry after the change
+/// with [`GrepEntry::validate_change`], which decodes it and applies grep's
+/// rule between the two entries. Returns `inputs_gone` without a HEAD when
+/// the change doesn't apply to the current entry, and `invalid_request` when
+/// grep refuses the entry after the change.
+///
+/// The install checks only the segments that a change adds, so grep's rules
+/// are checked here. The install publishes over an entry with the change
+/// number that the change started from, and only an install changes an
+/// entry, each to the next number, so the entry that the install publishes
+/// over is the entry read here, and the entry that it publishes is the
+/// entry checked here. The read is a read of the session, which reads from
+/// its position when it has one and claims nothing.
+async fn validate_extension_change(
+    namespace: &Namespace<Writable>,
+    change: &ExtensionBuild,
+) -> Result<Option<InstallRefusal>, ApiResponseError> {
+    let basis = namespace
+        .load_extension_basis()
+        .await
+        .map_err(ApiResponseError::runtime)?;
+    let current = basis.find_entry(change.name()).cloned();
+    let Some(entry) = change
+        .entry_after(current.as_ref())
+        .map_err(|error| ApiResponseError::runtime(error.into()))?
+    else {
+        return Ok(Some(InstallRefusal::InputsGone));
+    };
+    GrepEntry::validate_change(current.as_ref(), &entry).map_err(|error| {
         ApiResponseError::new(
             ErrorCode::InvalidRequest,
             &format!("invalid grep change: {error}"),
         )
-        .with_param("/build/entry")
-    })
+        .with_param("/build")
+    })?;
+    Ok(None)
 }
 
 #[cfg_attr(

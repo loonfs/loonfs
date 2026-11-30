@@ -62,8 +62,10 @@ impl Build {
 impl Build {
     /// Returns the build result that `request`, an `install` job's build
     /// result, records, or `invalid_request` for a compaction unit's result
-    /// without an input run or an input segment and for a result that lists
-    /// a segment twice (see [`CompactionBuild::from_parts`] and
+    /// without an input run or an input segment, for a result that lists a
+    /// run twice or a segment twice among its inputs or the segments that it
+    /// adds, and for an extension's result whose state has
+    /// a member of the entry's own (see [`CompactionBuild::from_parts`] and
     /// [`ExtensionBuild::from_parts`]).
     pub fn from_request(request: InstallBuild) -> Result<Self> {
         Ok(match request {
@@ -83,13 +85,17 @@ impl Build {
             InstallBuild::Extension {
                 planned_from,
                 name,
-                started_from,
-                entry,
+                started_from_change_no,
+                version,
+                state,
+                runs,
             } => Self::Extension(ExtensionBuild::from_parts(
                 planned_from,
                 name,
-                started_from,
-                entry,
+                started_from_change_no,
+                version,
+                state,
+                runs,
             )?),
         })
     }
@@ -109,8 +115,10 @@ impl From<&Build> for InstallBuild {
             Build::Extension(build) => Self::Extension {
                 planned_from: build.planned_from().clone(),
                 name: build.name().clone(),
-                started_from: build.started_from().cloned(),
-                entry: build.entry().clone(),
+                started_from_change_no: build.started_from(),
+                version: build.version(),
+                state: build.state().clone(),
+                runs: build.runs().to_vec(),
             },
         }
     }
@@ -200,10 +208,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// outputs with one HEAD request each, before the install's turn in the
     /// writer session's publication lane, and returns the result with the
     /// oldest provider timestamp among its outputs, or the refusal for the
-    /// first output that fails a check (see [`InstallRefusal`]). A compaction
-    /// unit's outputs are its output segments, and an extension's are the
-    /// segments that its new entry lists with a descriptor that its starting
-    /// entry doesn't list.
+    /// first output that fails a check (see [`InstallRefusal`]). A
+    /// compaction unit's outputs are its output segments, and an extension's
+    /// are the segments that its change adds (see [`ExtensionBuild`]).
     ///
     /// A build planned from another namespace's manifest returns
     /// `invalid_request` before any request (see [`Build::ensure_for`]), so

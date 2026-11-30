@@ -144,7 +144,14 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
             .collect(),
     )
     .expect("valid entry");
-    crate::common::publish_grep_entry(&host.maintenance, &namespace_id, entry.encode()).await;
+    crate::common::publish_grep_entry(
+        &host.maintenance,
+        &namespace_id,
+        loonfs_grep::entry::GREP_ENTRY_VERSION,
+        entry.runs().to_vec(),
+        entry.encode_state(),
+    )
+    .await;
     let cache_before = host.block_cache.stats();
     assert_eq!(cache_before.inserts, 0);
     assert_eq!(cache_before.evictions, 0);

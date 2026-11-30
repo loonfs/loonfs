@@ -680,6 +680,18 @@ numeric_id! {
 }
 
 numeric_id! {
+    /// The number of one change of an extension's entry in a namespace's manifests.
+    ///
+    /// An extension's first entry has change number 1, and each install of a change publishes
+    /// the entry with the number one higher than the entry that the change replaces. Every
+    /// other publication copies the entry with its number.
+    ExtensionChangeNo,
+    public_ordinal,
+    minimum = 1,
+    schema_description = "The number of one change of an extension's entry in a namespace's manifests. An extension's first entry has change number 1, and each install of a change publishes the entry with the number one higher than the entry that the change replaces."
+}
+
+numeric_id! {
     /// The counter that LoonFS uses to reject writes from an older writer.
     WriterEpoch,
     public_ordinal,

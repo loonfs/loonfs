@@ -1887,11 +1887,9 @@ async fn a_window_change_and_an_extension_entry_during_a_commits_put_do_not_wait
                 loonfs::engine::ExtensionBuild::new(
                     &basis,
                     loonfs_types::ExtensionName::parse("grep").expect("extension name"),
-                    loonfs_types::format::manifest::ExtensionEntry::new(
-                        1,
-                        Vec::new(),
-                        serde_json::Map::new(),
-                    ),
+                    1,
+                    Vec::new(),
+                    serde_json::Map::new(),
                 ),
             )),
         )

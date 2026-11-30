@@ -225,9 +225,16 @@ async fn exhausted_run_numbers_fail_as_index_corruption_without_writing_the_mani
     let current = control::grep_entry(&store, &namespace_id)
         .await
         .expect("current entry");
-    let mut entry = current.encode();
-    entry.runs.last_mut().expect("a run").run_no = RunNo(MAX_PUBLIC_INTEGER);
-    crate::common::publish_grep_entry(&host.maintenance, &namespace_id, entry).await;
+    let mut runs = current.runs().to_vec();
+    runs.last_mut().expect("a run").run_no = RunNo(MAX_PUBLIC_INTEGER);
+    crate::common::publish_grep_entry(
+        &host.maintenance,
+        &namespace_id,
+        loonfs_grep::entry::GREP_ENTRY_VERSION,
+        runs,
+        current.encode_state(),
+    )
+    .await;
 
     namespace
         .put_file(
@@ -1051,7 +1058,14 @@ async fn publish_edited_entry(
     let mut document = serde_json::to_value(current).expect("encode the entry");
     edit(&mut document);
     let entry: ExtensionEntry = serde_json::from_value(document).expect("core decodes the entry");
-    crate::common::publish_grep_entry(&host.maintenance, namespace_id, entry).await;
+    crate::common::publish_grep_entry(
+        &host.maintenance,
+        namespace_id,
+        entry.version,
+        entry.runs.clone(),
+        entry.state().clone(),
+    )
+    .await;
 }
 
 /// Publishes grep's entry with a version this build doesn't read.

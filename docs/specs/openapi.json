@@ -1520,40 +1520,64 @@
         ],
         "type": "object"
       },
-      "ExtensionEntry": {
-        "additionalProperties": {
-          "description": "The entry's other members, which only the extension interprets."
-        },
-        "description": "One extension's entry in a namespace manifest\n([Extensions](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#124-extensions)).\n\nCore reads the entry's `version` and `runs`, and it copies the entry's\nother members forward unchanged, as JSON values that it doesn't interpret.\nThe extension decodes those members itself, and it rejects a member that\nit doesn't define, so core keeps unknown members instead of rejecting them.",
-        "properties": {
-          "runs": {
-            "description": "The extension's runs, in the extension's list order.",
-            "items": {
-              "$ref": "#/components/schemas/ExtensionRunRef"
-            },
-            "type": "array"
-          },
-          "version": {
-            "description": "The version of the extension's format, which governs the entry's other\nmembers and the rows of its segments.",
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
-          }
-        },
-        "required": [
-          "version",
-          "runs"
-        ],
-        "type": "object"
+      "ExtensionChangeNo": {
+        "description": "The number of one change of an extension's entry in a namespace's manifests. An extension's first entry has change number 1, and each install of a change publishes the entry with the number one higher than the entry that the change replaces.",
+        "format": "int64",
+        "maximum": 9007199254740991,
+        "minimum": 1,
+        "type": "integer"
       },
       "ExtensionName": {
         "description": "The name of an extension, such as `grep`, which keys the extension's entry in a\nnamespace manifest and is part of the key of each of the extension's objects.\n\nA name is 1 to 64 lowercase ASCII letters, digits, or underscores, and it starts with a\nletter.",
         "type": "string"
       },
-      "ExtensionRunRef": {
-        "additionalProperties": false,
-        "description": "One run of an extension: the segments that the extension wrote together,\nunder one run number.\n\nSee [Control and manifest\npayloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
+      "ExtensionRunChange": {
+        "description": "One run of an extension's entry after a change, which the change either keeps as the\nstarting entry lists it or lists segment by segment.",
+        "discriminator": {
+          "mapping": {
+            "kept": "#/components/schemas/ExtensionRunChangeKept",
+            "listed": "#/components/schemas/ExtensionRunChangeListed"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ExtensionRunChangeKept"
+          },
+          {
+            "$ref": "#/components/schemas/ExtensionRunChangeListed"
+          }
+        ]
+      },
+      "ExtensionRunChangeKept": {
+        "description": "A run that the change leaves exactly as the starting entry lists it, by its number.",
         "properties": {
+          "kind": {
+            "enum": [
+              "kept"
+            ],
+            "type": "string"
+          },
+          "run_no": {
+            "$ref": "#/components/schemas/RunNo",
+            "description": "The run's number in the starting entry."
+          }
+        },
+        "required": [
+          "run_no",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ExtensionRunChangeListed": {
+        "description": "A run that the change adds, or whose level or segments it changes.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "listed"
+            ],
+            "type": "string"
+          },
           "level": {
             "description": "The run's level, which only the extension interprets.",
             "format": "int32",
@@ -1562,12 +1586,12 @@
           },
           "run_no": {
             "$ref": "#/components/schemas/RunNo",
-            "description": "The run's number, which only the extension interprets."
+            "description": "The run's number, which identifies the run among the entry's runs."
           },
           "segments": {
-            "description": "The run's segments, in the extension's list order.",
+            "description": "The run's segments after the change, in the extension's list order.",
             "items": {
-              "$ref": "#/components/schemas/ExtensionSegmentRef"
+              "$ref": "#/components/schemas/ExtensionSegmentChange"
             },
             "type": "array"
           }
@@ -1575,13 +1599,31 @@
         "required": [
           "run_no",
           "level",
-          "segments"
+          "segments",
+          "kind"
         ],
         "type": "object"
       },
-      "ExtensionSegmentRef": {
-        "additionalProperties": false,
-        "description": "Reference to one immutable segment of an extension's run.\n\nThe fields have the meanings of the [`MetadataSegmentRef`] fields of the\nsame names. See [Control and manifest\npayloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
+      "ExtensionSegmentChange": {
+        "description": "One segment of a run that an extension's change lists, which the change either keeps from\nthe starting entry's run of the same number or adds.\n\nThe added segments are the result's outputs, so an install checks each of them with a HEAD\nand no other segment.",
+        "discriminator": {
+          "mapping": {
+            "added": "#/components/schemas/ExtensionSegmentChangeAdded",
+            "kept": "#/components/schemas/ExtensionSegmentChangeKept"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ExtensionSegmentChangeKept"
+          },
+          {
+            "$ref": "#/components/schemas/ExtensionSegmentChangeAdded"
+          }
+        ]
+      },
+      "ExtensionSegmentChangeAdded": {
+        "description": "A segment that the change adds to the run, which the build wrote with a fresh ID and\nwhose descriptor records the namespace as its owner.",
         "properties": {
           "checksum": {
             "$ref": "#/components/schemas/Checksum",
@@ -1604,6 +1646,12 @@
           "index_block": {
             "$ref": "#/components/schemas/BlockHandle",
             "description": "The location and verification data for the segment's index block."
+          },
+          "kind": {
+            "enum": [
+              "added"
+            ],
+            "type": "string"
           },
           "max_row_key": {
             "description": "The inclusive greatest row key.",
@@ -1637,7 +1685,28 @@
           "min_row_key",
           "max_row_key",
           "index_block",
-          "filter_block"
+          "filter_block",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "ExtensionSegmentChangeKept": {
+        "description": "A segment that the starting entry's run of the same number lists, by its ID.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "kept"
+            ],
+            "type": "string"
+          },
+          "segment_id": {
+            "$ref": "#/components/schemas/IndexSegmentId",
+            "description": "The segment's ID in the starting entry's run."
+          }
+        },
+        "required": [
+          "segment_id",
+          "kind"
         ],
         "type": "object"
       },
@@ -3152,12 +3221,8 @@
         ]
       },
       "InstallBuildExtension": {
-        "description": "An extension's result, such as grep's, which changes the extension's entry from the\nentry that the build started from to a new entry.",
+        "description": "An extension's result, such as grep's, which lists its changes to the extension's entry\nagainst the change number of the entry that the build started from.",
         "properties": {
-          "entry": {
-            "$ref": "#/components/schemas/ExtensionEntry",
-            "description": "The extension's new entry. Its outputs are the segments that it lists with a\ndescriptor that `started_from` doesn't list."
-          },
           "kind": {
             "enum": [
               "extension"
@@ -3172,15 +3237,34 @@
             "$ref": "#/components/schemas/ManifestRef",
             "description": "The reference of the manifest that the build planned from."
           },
-          "started_from": {
-            "$ref": "#/components/schemas/ExtensionEntry",
-            "description": "The extension's entry in the manifest that the build planned from, which the manifest\nthat the install publishes over must still have. It's absent when that manifest has\nno entry for the extension."
+          "runs": {
+            "description": "The entry's runs after the change, in the extension's list order. A run of the\nstarting entry that this list doesn't include is removed.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionRunChange"
+            },
+            "type": "array"
+          },
+          "started_from_change_no": {
+            "$ref": "#/components/schemas/ExtensionChangeNo",
+            "description": "The change number of the extension's entry in the manifest that the build planned\nfrom, which the entry of the manifest that the install publishes over must still\nhave. It's absent when that manifest has no entry for the extension, and then that\nmanifest must have none either."
+          },
+          "state": {
+            "description": "The entry's members after the change other than `version`, `change_no` and `runs`,\nwhich only the extension interprets.",
+            "type": "object"
+          },
+          "version": {
+            "description": "The version of the extension's format of the entry after the change.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "planned_from",
           "name",
-          "entry",
+          "version",
+          "state",
+          "runs",
           "kind"
         ],
         "type": "object"
@@ -3340,7 +3424,7 @@
         ]
       },
       "InstallRefusalInputsGone": {
-        "description": "The manifest that the install publishes over doesn't have the result's inputs, whatever\nreplaced them, such as an earlier install of the same result. The inputs are a compaction\nunit's input runs with the segments that the build read, or the extension entry that the\nbuild started from.",
+        "description": "The manifest that the install publishes over doesn't have the result's inputs, whatever\nreplaced them, such as an earlier install of the same result. The inputs are a compaction\nunit's input runs with the segments that the build read, or an extension's entry at the\nchange number that the build started from, with the runs that the result keeps.",
         "properties": {
           "kind": {
             "enum": [
@@ -6979,7 +7063,7 @@
     },
     "/v0/maintenance/namespaces/{namespace_id}/jobs": {
       "post": {
-        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `metadata_compaction` result or an extension's `extension` result). It sends one HEAD for each output and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a segment twice, and an extension's result that the extension's own rules refuse (a name other than `grep` on a server that builds the grep index, an entry of another version, or an entry that moves the index back) return `invalid_request` before any store request. The outputs' HEADs run before the claim, so an install to a namespace that doesn't exist returns `refused` with `output_missing`. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs.",
+        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `metadata_compaction` result, or an extension's `extension` result, which lists its change of the extension's entry against the change number of the entry that the build started from, keeps each unchanged run by its number and each unchanged segment by its ID, and lists each added segment in full). It sends one HEAD for each output (each output segment, or each segment that an extension's result adds) and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a run or a segment twice, an extension's result whose `state` has a member that core reads, and an extension other than `grep` on a server that builds the grep index return `invalid_request` before any store request. For an extension's result, the job then reads the extension's current entry through the writer session (2 requests in a session that has a position, or a load of the current manifest in one without), returns `refused` with `inputs_gone` when the result doesn't apply to that entry, and returns `invalid_request` when the extension can't read the entry after the change or that entry moves the index back, before any HEAD. A compaction unit's outputs' HEADs run before the claim, so its install to a namespace that doesn't exist returns `refused` with `output_missing`, while an extension's install returns the namespace's error from its read. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs. An extension's result keeps a run in about 30 bytes and a segment in about 60, so its size follows its change, not the entry.",
         "operationId": "run_maintenance_job",
         "parameters": [
           {
