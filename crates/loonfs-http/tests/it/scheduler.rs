@@ -4,7 +4,7 @@ use loonfs::metrics::DefaultMetricsRecorder;
 use loonfs::{LoonFs, Maintenance, NamespaceId, SharedObjectStore};
 use loonfs_http::{
     Namespaces, Scheduler, SchedulerConfig, SchedulerState, WriterSessions as _,
-    DEFAULT_GC_INTERVAL_MS, DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS, DEFAULT_MAINTENANCE_INTERVAL_MS,
+    DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS, DEFAULT_MAINTENANCE_INTERVAL_MS,
     DEFAULT_MAX_CONCURRENT_MAINTENANCE, DEFAULT_METADATA_RETRY_INTERVAL_MS,
     DEFAULT_SWEEP_INTERVAL_MS,
 };
@@ -76,7 +76,6 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
             max_concurrent_maintenance: DEFAULT_MAX_CONCURRENT_MAINTENANCE,
             maintenance_interval_ms: DEFAULT_MAINTENANCE_INTERVAL_MS,
             metadata_retry_interval_ms: DEFAULT_METADATA_RETRY_INTERVAL_MS,
-            gc_interval_ms: DEFAULT_GC_INTERVAL_MS,
             sweep_interval_ms: DEFAULT_SWEEP_INTERVAL_MS,
             idle_session_close_after_ms: DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
             sweep_store: true,

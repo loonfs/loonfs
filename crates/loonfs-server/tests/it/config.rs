@@ -543,7 +543,6 @@ root = "/tmp/loonfs-server"
     assert_eq!(config.max_concurrent_maintenance.get(), 8);
     assert_eq!(config.maintenance_interval_ms.get(), 5_000);
     assert_eq!(config.metadata_retry_interval_ms.get(), 300_000);
-    assert_eq!(config.gc_interval_ms.get(), 3_600_000);
     assert_eq!(config.sweep_interval_ms.get(), 86_400_000);
     assert_eq!(config.idle_session_close_after_ms.get(), 1_800_000);
 
@@ -563,7 +562,6 @@ root = "/tmp/loonfs-server"
     for field in [
         "maintenance_interval_ms",
         "metadata_retry_interval_ms",
-        "gc_interval_ms",
         "sweep_interval_ms",
         "idle_session_close_after_ms",
     ] {

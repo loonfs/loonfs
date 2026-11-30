@@ -41,13 +41,11 @@ const MAX_STEP_BACKOFF_MS: u64 = 60 * 60 * 1000;
 /// [`Namespaces`] table, so a host builds the table as
 /// `Namespaces<SchedulerState>`.
 ///
-/// It records the seqs that the scheduler last indexed and collected, what
-/// the last metadata step reported about the tail, and the retry state of
-/// each step that the scheduler retries.
+/// It records the seq that the scheduler last indexed, what the last
+/// metadata step reported about the tail, and the retry state of each step
+/// that the scheduler retries.
 pub struct SchedulerState {
     indexed_seq: Option<CommitSeq>,
-    collected_seq: Option<CommitSeq>,
-    collected_at_ms: u64,
     /// When the tail's oldest commit reaches the fold age, on the
     /// scheduler's monotonic timer, as the last metadata step that succeeded
     /// reported it on the wall clock (see
@@ -60,32 +58,18 @@ pub struct SchedulerState {
     last_step_seq: Option<CommitSeq>,
     metadata_retry: StepRetry,
     index_retry: StepRetry,
-    gc_retry: StepRetry,
 }
 
 impl HostState for SchedulerState {
-    /// Returns the state of a new session, whose collection interval starts
-    /// when the session opens.
-    fn new(opened_at_ms: u64) -> Self {
+    /// Returns the state of a new session, which no step has run on.
+    fn new() -> Self {
         Self {
             indexed_seq: None,
-            collected_seq: None,
-            collected_at_ms: opened_at_ms,
             fold_due_at_ms: None,
             last_step_seq: None,
             metadata_retry: StepRetry::default(),
             index_retry: StepRetry::default(),
-            gc_retry: StepRetry::default(),
         }
-    }
-}
-
-impl SchedulerState {
-    /// Whether garbage collection is due for a session at `seq`: the seq
-    /// moved since the last collection, and at least `interval_ms` passed
-    /// since that collection.
-    fn collection_pending(&self, seq: Option<CommitSeq>, now_ms: u64, interval_ms: u64) -> bool {
-        seq != self.collected_seq && now_ms.saturating_sub(self.collected_at_ms) >= interval_ms
     }
 }
 
@@ -115,19 +99,16 @@ pub(crate) struct StepRetry {
 /// namespace's one fold path and one compaction path, which the session's
 /// own fold and compaction also use. A step that the session's position
 /// shows to be not due costs no store requests. The scheduler then runs the
-/// first due step of collection, index, and close. A session without a
-/// position gets no metadata step, because it isn't writing and the
-/// sweep maintains its namespace's metadata. The one exception is a step
+/// first due step of index and close. A session without a position gets no
+/// metadata step, because it isn't writing and the sweep maintains its
+/// namespace's metadata. The one exception is a step
 /// that reads the store. It runs when the tail's oldest commit reaches the
 /// fold age, at the time that the session's last step reported, or once the
 /// session has committed since that step, so that the tail of a session
 /// whose position was dropped before the scheduler saw the position is dated
 /// too. A metadata step that leaves work unfinished runs again
 /// `metadata_retry_interval_ms` later, or sooner when the tail's oldest
-/// commit reaches the fold age first. A collection runs once the session's
-/// published seq has moved and `gc_interval_ms` has elapsed, and it comes
-/// before the index step, so a session with index work at every interval
-/// still collects.
+/// commit reaches the fold age first.
 ///
 /// Each held entry keeps one retry time per step, which the scheduler waits
 /// for. A step that fails waits its failure backoff: one maintenance
@@ -148,13 +129,17 @@ pub(crate) struct StepRetry {
 /// A scheduler whose config doesn't set `sweep_store` belongs to a host that
 /// leaves the store's sweeps and collections to another process. It still
 /// runs the metadata and index steps of the sessions that it holds, because
-/// those are the work of each namespace's writer, and it runs no collection
-/// step and sweeps nothing.
+/// those are the work of each namespace's writer, and it sweeps nothing.
 ///
 /// A sweep runs at start and then every `sweep_interval_ms`, beside the
-/// session steps. It covers namespaces without held sessions and garbage
-/// still inside its grace window. For a namespace without a held session,
-/// or with one that's ending, the sweep first reads what maintenance is due (see
+/// session steps. Sweeps make every collection that the scheduler makes.
+/// The session steps collect nothing, and a sweep collects each namespace
+/// that the store lists, whether or not it has a held session, and then each
+/// pool. So an object that no manifest references any more is deleted by the
+/// first sweep after it becomes reclaimable.
+///
+/// For a namespace without a held session, or with one that's ending, the
+/// sweep first reads what maintenance is due (see
 /// [`Maintenance::due_maintenance`], and on a server with grep,
 /// [`GrepWorker::index_due`](loonfs_grep::GrepWorker::index_due)), and it
 /// opens a held session only for a namespace with a fold, a compaction
@@ -196,7 +181,9 @@ pub(crate) struct StepRetry {
 /// that other sessions started at the interval before, so a long step on one
 /// session delays no other session's steps. Sweeps and session steps share
 /// `max_concurrent_maintenance` slots, and the scheduler never runs the
-/// steps of one namespace twice at once. A listing failure stops a sweep
+/// steps of one namespace twice at once. A sweep that finds a namespace's
+/// steps running still collects the namespace, in a slot of its own,
+/// because a collection needs no claim and no writer session. A listing failure stops a sweep
 /// from starting more namespaces or pools, and the namespaces and pools it
 /// already started finish before it returns a [`SweepReport`] that isn't
 /// complete.
@@ -278,9 +265,6 @@ pub const DEFAULT_MAINTENANCE_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(5_000).u
 /// The default of [`SchedulerConfig::metadata_retry_interval_ms`], which the
 /// reference server's config uses.
 pub const DEFAULT_METADATA_RETRY_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(300_000).unwrap();
-/// The default of [`SchedulerConfig::gc_interval_ms`], which the reference
-/// server's config uses.
-pub const DEFAULT_GC_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(3_600_000).unwrap();
 /// The default of [`SchedulerConfig::sweep_interval_ms`], which the
 /// reference server's config uses.
 pub const DEFAULT_SWEEP_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(86_400_000).unwrap();
@@ -300,18 +284,15 @@ pub struct SchedulerConfig {
     pub maintenance_interval_ms: NonZeroU64,
     /// Milliseconds before a metadata step that left work runs again.
     pub metadata_retry_interval_ms: NonZeroU64,
-    /// The minimum time, in milliseconds, between two collections of a held
-    /// session whose seq moved.
-    pub gc_interval_ms: NonZeroU64,
     /// Milliseconds between sweeps, after the sweep at start.
     pub sweep_interval_ms: NonZeroU64,
     /// How long, in milliseconds, after a held session's last open the
     /// scheduler waits before it closes the session, when the session has
     /// nothing due and no caller.
     pub idle_session_close_after_ms: NonZeroU64,
-    /// Whether the scheduler sweeps the store and collects the held
-    /// sessions' namespaces. A host that leaves sweeps and collections to
-    /// another process sets this to `false`.
+    /// Whether the scheduler sweeps the store, which makes all of its
+    /// collections. A host that leaves sweeps and collections to another
+    /// process sets this to `false`.
     pub sweep_store: bool,
 }
 
@@ -404,8 +385,8 @@ impl Scheduler {
     /// collections it had started finished. A failed call on one namespace or
     /// pool doesn't stop the sweep, and a listing failure stops it from
     /// starting more namespaces or pools. The report isn't complete after a
-    /// failed listing, a listing that the stop cut short, a failed
-    /// collection, or a namespace that the sweep left to its running steps.
+    /// failed listing, a listing that the stop cut short, or a failed
+    /// collection.
     /// After the [`Scheduler`] is stopped, no namespace starts its steps, no
     /// pool starts its collection, and a running compaction unit stops at its
     /// next block.

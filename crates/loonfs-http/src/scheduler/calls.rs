@@ -1,6 +1,6 @@
-//! The scheduler's claim on a namespace, the metadata, retention, garbage
-//! collection, and index calls that a namespace's steps make, and the
-//! collection call that a sweep makes on a pool.
+//! The scheduler's claim on a namespace, the metadata, retention, and index
+//! calls that a namespace's steps make, and the collection calls that a sweep
+//! makes on a namespace and on a pool.
 
 use crate::scheduler::contain;
 use crate::scheduler::lock;
@@ -38,16 +38,26 @@ impl Scheduler {
     /// no more writer calls on the namespace and runs only its collection. A
     /// namespace whose held session another writer fenced gets only its
     /// collection too. A sweep that finds the namespace's steps running
-    /// leaves its retention advance to them (see [`Self::finish_claim`]).
+    /// leaves its retention advance to them (see [`Self::finish_claim`]),
+    /// and still collects the namespace in a slot of its own, because a
+    /// collection needs no claim and no writer session.
     pub(super) async fn sweep_namespace(
         &self,
         maintenance: &Maintenance,
         namespace_id: NamespaceId,
     ) -> Option<Collected> {
         let inner = &self.inner;
-        let (claim, _permit) = self
+        let Some((claim, _permit)) = self
             .claim(&namespace_id, Overlap::LeaveRetentionAdvance)
-            .await?;
+            .await
+        else {
+            let _permit = tokio::select! {
+                biased;
+                () = inner.stop.cancelled() => return None,
+                permit = inner.slots.acquire() => permit.ok()?,
+            };
+            return self.collect(maintenance, &namespace_id).await;
+        };
         let writer = self.sweep_writer(maintenance, &namespace_id).await;
         let entry = inner.namespaces.entry(&namespace_id);
         let entry = entry.as_deref();
@@ -79,12 +89,23 @@ impl Scheduler {
             }
         }
         drop(writer);
-        let collected = match self.gc(maintenance, &namespace_id, entry, seq).await {
-            Ok(collected) => Some(collected),
-            Err(code) => code.is_namespace_gone().then(Collected::default),
-        };
+        let collected = self.collect(maintenance, &namespace_id).await;
         self.finish_claim(claim, LeftAdvance::Make).await;
         collected
+    }
+
+    /// Collects a namespace for a sweep, and returns the collection's
+    /// result: its response, nothing for a namespace that is gone, or `None`
+    /// when the collection failed or didn't run.
+    async fn collect(
+        &self,
+        maintenance: &Maintenance,
+        namespace_id: &NamespaceId,
+    ) -> Option<Collected> {
+        match self.gc(maintenance, namespace_id).await {
+            Ok(collected) => Some(collected),
+            Err(code) => code.is_namespace_gone().then(Collected::default),
+        }
     }
 
     /// Returns the writable handle that a sweep runs a namespace's steps on:
@@ -314,14 +335,13 @@ impl Scheduler {
         }
     }
 
-    /// Makes one collection call, and returns what it listed, or the code
-    /// that it failed with.
-    pub(super) async fn gc(
+    /// Makes a sweep's collection call on a namespace, and returns what it
+    /// listed, or the code that it failed with. The call keeps no retry
+    /// state, because the next sweep is its retry.
+    async fn gc(
         &self,
         maintenance: &Maintenance,
         namespace_id: &NamespaceId,
-        entry: Option<&Mutex<HeldNamespace<SchedulerState>>>,
-        seq: Option<CommitSeq>,
     ) -> Result<Collected, ErrorCode> {
         let inner = &self.inner;
         if inner.stop.is_cancelled() {
@@ -340,12 +360,7 @@ impl Scheduler {
             }),
             Err(failure) => Err(failure.code()),
         };
-        self.record_call(namespace_id, entry, MaintenanceCall::Gc, result, 0);
-        if let (Ok(_), Some(entry)) = (&collected, entry) {
-            let mut held = lock(entry);
-            held.host_state.collected_seq = seq;
-            held.host_state.collected_at_ms = inner.timer.monotonic_now_ms();
-        }
+        self.record_call(namespace_id, None, MaintenanceCall::Gc, result, 0);
         collected
     }
 

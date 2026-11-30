@@ -35,14 +35,6 @@ fn held_ids(namespaces: &Namespaces<SchedulerState>) -> Vec<NamespaceId> {
     .collect()
 }
 
-/// Counts the list requests in `operations`, which only collection sends.
-fn list_count(operations: &[RecordedOperation]) -> usize {
-    operations
-        .iter()
-        .filter(|operation| matches!(operation, RecordedOperation::List { .. }))
-        .count()
-}
-
 /// Reads or updates the held entry of `namespace_id` in `namespaces`.
 fn with_held<T>(
     namespaces: &Namespaces<SchedulerState>,
@@ -254,7 +246,6 @@ fn scheduler_config(grep: Option<GrepWorkerConfig>) -> TestConfig {
             max_concurrent_maintenance: crate::DEFAULT_MAX_CONCURRENT_MAINTENANCE,
             maintenance_interval_ms: crate::DEFAULT_MAINTENANCE_INTERVAL_MS,
             metadata_retry_interval_ms: crate::DEFAULT_METADATA_RETRY_INTERVAL_MS,
-            gc_interval_ms: crate::DEFAULT_GC_INTERVAL_MS,
             sweep_interval_ms: crate::DEFAULT_SWEEP_INTERVAL_MS,
             idle_session_close_after_ms: crate::DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
             sweep_store: true,
@@ -1046,8 +1037,6 @@ async fn a_failing_metadata_step_waits_its_interval() {
         ),
         (5_000, 5 * MINUTE_MS)
     );
-    // Keeps collection from coming due while the clock runs.
-    config.scheduler.gc_interval_ms = const { std::num::NonZeroU64::new(30 * DAY_MS).unwrap() };
     // The tail is due from the first run, so each metadata step folds it
     // and reaches the failing store.
     config.runtime.fold_age_ms = std::num::NonZeroU64::MIN;
@@ -1090,70 +1079,83 @@ async fn a_failing_metadata_step_waits_its_interval() {
     );
 }
 
-/// Checks a failing collection's schedule with the default 5-second
+/// Returns a server whose held session has a folded tail and its grep index
+/// enabled and dirty, over a store whose every call fails once armed, as
+/// [`held_failing_server`] does. The session's metadata step then finds its
+/// metadata caught up from its position and sends no request, so the index
+/// step is the only call that reaches the store.
+async fn held_failing_index_server(
+    directory: &std::path::Path,
+) -> (
+    TestConfig,
+    Arc<FailStore<LocalFsStore>>,
+    SchedulerServer,
+    NamespaceId,
+    Namespace<Writable>,
+) {
+    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    config.runtime.fold_age_ms = LONG_FOLD_AGE_MS;
+    let (store, server, namespace_id, held) =
+        held_failing_server(directory, &config, OperationSelector::Any).await;
+    held.fold_wal().await.expect("fold the tail");
+    server.enable_index(&namespace_id).await;
+    (config, store, server, namespace_id, held)
+}
+
+/// Checks a failing index step's schedule with the default 5-second
 /// maintenance interval: a backoff that starts at one interval and doubles up
 /// to an hour.
 #[tokio::test]
-async fn a_failing_collection_backs_off_from_one_interval_to_an_hour() {
+async fn a_failing_index_step_backs_off_from_one_interval_to_an_hour() {
     const WAIT_SECONDS: [u64; 12] = [5, 10, 20, 40, 80, 160, 320, 640, 1_280, 2_560, 3_600, 3_600];
     let directory = tempdir().expect("tempdir");
-    let mut config = scheduler_config(None);
-    // The first run folds the tail, so only collection is left due.
-    config.runtime.fold_age_ms = std::num::NonZeroU64::MIN;
-    let (store, server, namespace_id, _held) =
-        held_failing_server(directory.path(), &config, OperationSelector::List).await;
+    let (config, store, server, namespace_id, _held) =
+        held_failing_index_server(directory.path()).await;
+    store.fail_all();
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert!(server.metadata_caught_up(&namespace_id).await);
-    store.fail_all();
+    assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), 1);
     server
-        .run_steps_after(config.scheduler.gc_interval_ms.get())
-        .await;
-    assert_eq!(server.call_failures(MaintenanceCall::Gc), 1);
-    server
-        .run_steps_through_retries(&namespace_id, MaintenanceCall::Gc, &WAIT_SECONDS)
+        .run_steps_through_retries(&namespace_id, MaintenanceCall::GrepIndex, &WAIT_SECONDS)
         .await;
     assert_eq!(server.call_failures(MaintenanceCall::Metadata), 0);
 }
 
 /// Checks that a failing call keeps an idle session open, so the scheduler
-/// retry the call on its backoff, until the backoff reaches the cap, and that
-/// the session then closes.
+/// retries the call on its backoff, until the backoff reaches the cap, and
+/// that the session then closes.
 #[tokio::test]
 async fn an_idle_session_with_a_failing_call_closes_once_its_backoff_reaches_the_cap() {
     let directory = tempdir().expect("tempdir");
-    let mut config = scheduler_config(None);
-    // The first run folds the tail, so only collection is left due.
-    config.runtime.fold_age_ms = std::num::NonZeroU64::MIN;
-    let (store, server, namespace_id, held) =
-        held_failing_server(directory.path(), &config, OperationSelector::List).await;
+    let (config, store, server, namespace_id, held) =
+        held_failing_index_server(directory.path()).await;
     let namespaces = &server.scheduler.inner.namespaces;
     drop(held);
-    server
-        .run_steps_after(config.scheduler.maintenance_interval_ms.get())
-        .await;
-    assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
     store.fail_all();
 
     server
-        .run_steps_after(config.scheduler.gc_interval_ms.get())
+        .run_steps_after(config.scheduler.idle_session_close_after_ms.get())
         .await;
-    assert_eq!(server.call_failures(MaintenanceCall::Gc), 1);
+    assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), 1);
     assert_eq!(
         held_ids(namespaces),
         std::slice::from_ref(&namespace_id),
         "a transient failure keeps the idle session held"
     );
 
-    let attempts = || server.retry(&namespace_id, MaintenanceCall::Gc).attempts;
+    let attempts = || {
+        server
+            .retry(&namespace_id, MaintenanceCall::GrepIndex)
+            .attempts
+    };
     while super::retries::backoff_ms(config.scheduler.maintenance_interval_ms.get(), attempts())
         < super::MAX_STEP_BACKOFF_MS
     {
-        let failures = server.call_failures(MaintenanceCall::Gc);
+        let failures = server.call_failures(MaintenanceCall::GrepIndex);
         server.run_steps_after(super::MAX_STEP_BACKOFF_MS).await;
         assert_eq!(
-            server.call_failures(MaintenanceCall::Gc),
+            server.call_failures(MaintenanceCall::GrepIndex),
             failures + 1,
             "the scheduler retries the call on its backoff"
         );
