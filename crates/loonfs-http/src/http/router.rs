@@ -287,8 +287,7 @@ pub fn probe_routes(state: &HttpState) -> Router {
 /// with the content type [`METRICS_CONTENT_TYPE`](crate::METRICS_CONTENT_TYPE).
 /// The text shows traffic volume and error rates, so the route authenticates
 /// requests under the host's auth policy, as the contract routes do. The
-/// request limit admits
-/// a scrape when it's full (see
+/// request limit admits a scrape when it's full (see
 /// [`GET /metrics`](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#619-get-metrics)).
 pub fn metrics_routes(state: &HttpState) -> Router {
     let state = Arc::new(state.clone());
