@@ -1589,7 +1589,7 @@
             "description": "The run's number, which identifies the run among the entry's runs."
           },
           "segments": {
-            "description": "The run's segments after the change, in the extension's list order.",
+            "description": "The run's segments after the change, in the extension's list order. A kept segment\ntakes about 60 bytes, so a change to one run of about 34,000 segments is over the job\nroute's 2 MiB body limit even when it adds one segment.",
             "items": {
               "$ref": "#/components/schemas/ExtensionSegmentChange"
             },

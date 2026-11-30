@@ -265,7 +265,7 @@ impl ActivityCounter {
     /// Rejects values above [`crate::MAX_PUBLIC_INTEGER`].
     pub fn parse(value: u64) -> Result<Self, crate::PublicOrdinalRangeError> {
         if value > crate::MAX_PUBLIC_INTEGER {
-            return Err(crate::PublicOrdinalRangeError);
+            return Err(crate::PublicOrdinalRangeError { minimum: 0 });
         }
         Ok(Self(value))
     }
@@ -830,7 +830,7 @@ mod tests {
             assert_matches!(
                 decode_namespace_manifest_json(&stored),
                 Err(crate::envelope::EnvelopeCodecError::PayloadDecode(message))
-                    if message.contains(&crate::PublicOrdinalRangeError.to_string())
+                    if message.contains(&crate::PublicOrdinalRangeError { minimum: 0 }.to_string())
             );
         }
     }

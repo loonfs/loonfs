@@ -1027,7 +1027,9 @@ const CONFIRMED_ENTRY_READ_REQUESTS: usize = 2;
 /// The job reads grep's entry from the session's position, which the
 /// session confirms with [`CONFIRMED_ENTRY_READ_REQUESTS`] requests, and
 /// sends no HEAD before a refusal, and an extension that the server doesn't
-/// build is refused with no request.
+/// build is refused with no request. The change sent to another namespace's
+/// route returns `invalid_request` with no request too, and not `inputs_gone`,
+/// which a builder would retry.
 #[tokio::test]
 async fn an_install_job_installs_a_grep_builders_change() {
     let directory = tempdir().expect("tempdir");
@@ -1037,6 +1039,8 @@ async fn an_install_job_installs_a_grep_builders_change() {
     ));
     let namespace = namespace_id("indexed");
     write_one_folded_commit(store.clone(), &namespace).await;
+    let other = namespace_id("other-indexed");
+    write_one_folded_commit(store.clone(), &other).await;
     let (router, state) = test_app(
         test_options(directory.path(), "grep-install"),
         TestAppOptions {
@@ -1157,6 +1161,19 @@ async fn an_install_job_installs_a_grep_builders_change() {
         requests.len(),
         CONFIRMED_ENTRY_READ_REQUESTS,
         "{requests:?}"
+    );
+
+    store.reset();
+    let (status, error) = run(&router, &other, &install_body(&build)).await;
+    assert_eq!(
+        (status, error["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("invalid_request")),
+        "{error}"
+    );
+    let requests = store.snapshot();
+    assert!(
+        requests.is_empty(),
+        "a change of another namespace is rejected before any request: {requests:?}"
     );
 
     store.reset();

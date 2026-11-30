@@ -206,7 +206,9 @@ pub enum ExtensionRunChange {
         run_no: RunNo,
         /// The run's level, which only the extension interprets.
         level: u32,
-        /// The run's segments after the change, in the extension's list order.
+        /// The run's segments after the change, in the extension's list order. A kept segment
+        /// takes about 60 bytes, so a change to one run of about 34,000 segments is over the job
+        /// route's 2 MiB body limit even when it adds one segment.
         segments: Vec<ExtensionSegmentChange>,
     },
 }

@@ -71,7 +71,10 @@ const FIRST_CHANGE_NO: ExtensionChangeNo = ExtensionChangeNo(1);
 /// that the result doesn't mention is removed. So the result grows with the
 /// segments that the change adds and the runs that it touches, not with the
 /// entry, and the starting entry and the result determine the entry after
-/// the change.
+/// the change. A run that the change touches still lists the ID of every
+/// segment that it keeps, about 60 bytes each as JSON, so a change to one run
+/// of about 34,000 segments is over the `install` job's 2 MiB body limit even
+/// when it adds one segment.
 ///
 /// Its outputs are its added segments, so the HEADs that check them need no
 /// manifest. It records no clock, because the install dates the outputs by
@@ -118,11 +121,15 @@ impl ExtensionBuild {
                 if started == Some(&run) {
                     return ExtensionRunChange::Kept { run_no: run.run_no };
                 }
+                let started_segments = segments_by_id(started);
                 let segments = run
                     .segments
                     .into_iter()
                     .map(|segment| {
-                        if started.is_some_and(|started| started.segments.contains(&segment)) {
+                        if started_segments
+                            .get(&segment.segment_id)
+                            .is_some_and(|started| **started == segment)
+                        {
                             ExtensionSegmentChange::Kept {
                                 segment_id: segment.segment_id,
                             }
@@ -332,17 +339,12 @@ impl ExtensionBuild {
                     level,
                     segments,
                 } => {
-                    let started = starting_runs.get(run_no);
+                    let started_segments = segments_by_id(starting_runs.get(run_no).copied());
                     let mut listed = Vec::with_capacity(segments.len());
                     for segment in segments {
                         let segment = match segment {
                             ExtensionSegmentChange::Kept { segment_id } => {
-                                started.and_then(|started| {
-                                    started
-                                        .segments
-                                        .iter()
-                                        .find(|kept| kept.segment_id == *segment_id)
-                                })
+                                started_segments.get(segment_id).copied()
                             }
                             ExtensionSegmentChange::Added(segment) => Some(segment),
                         };
@@ -375,6 +377,22 @@ fn runs_by_number(entry: Option<&ExtensionEntry>) -> BTreeMap<RunNo, &ExtensionR
         .into_iter()
         .flat_map(|entry| &entry.runs)
         .map(|run| (run.run_no, run))
+        .collect()
+}
+
+/// Returns the segments of `run` by their IDs, or no segments when there is
+/// no run.
+///
+/// A change of a run looks up each segment that it keeps here, so the work
+/// of a changed run grows with the run's length and not with its square. An
+/// install does that work in its turn of the publication lane, where the
+/// session's other publications wait for it.
+fn segments_by_id(
+    run: Option<&ExtensionRunRef>,
+) -> BTreeMap<&IndexSegmentId, &ExtensionSegmentRef> {
+    run.into_iter()
+        .flat_map(|run| &run.segments)
+        .map(|segment| (&segment.segment_id, segment))
         .collect()
 }
 

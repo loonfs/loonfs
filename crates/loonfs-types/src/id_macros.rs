@@ -218,15 +218,19 @@ macro_rules! numeric_id {
             /// The smallest value that a stored or wire value can have.
             pub const MINIMUM: u64 = $minimum;
 
-            /// Validates a numeric value before using it as an ordinal.
+            /// Validates a numeric value before using it as an ordinal: it
+            /// is at least [`Self::MINIMUM`] and at most
+            /// [`MAX_PUBLIC_INTEGER`]($crate::MAX_PUBLIC_INTEGER).
             ///
             /// Deserialization calls this method automatically. Code that
             /// receives a raw integer through another interface must call it
             /// explicitly. Direct tuple construction and `From<u64>` are for
             /// values that have already been validated.
             pub fn parse(value: u64) -> Result<Self, $crate::PublicOrdinalRangeError> {
-                if value > $crate::MAX_PUBLIC_INTEGER {
-                    return Err($crate::PublicOrdinalRangeError);
+                if !(Self::MINIMUM..=$crate::MAX_PUBLIC_INTEGER).contains(&value) {
+                    return Err($crate::PublicOrdinalRangeError {
+                        minimum: Self::MINIMUM,
+                    });
                 }
                 Ok(Self(value))
             }
@@ -235,7 +239,9 @@ macro_rules! numeric_id {
             pub fn successor(self) -> Result<Self, $crate::PublicOrdinalRangeError> {
                 $crate::next_public_ordinal(self.0)
                     .map(Self)
-                    .ok_or($crate::PublicOrdinalRangeError)
+                    .ok_or($crate::PublicOrdinalRangeError {
+                        minimum: Self::MINIMUM,
+                    })
             }
         }
 
@@ -258,22 +264,11 @@ macro_rules! numeric_id {
         impl utoipa::ToSchema for $name {}
 
         impl<'de> serde::Deserialize<'de> for $name {
-            #[allow(
-                clippy::absurd_extreme_comparisons,
-                reason = "most ids have a minimum of 0, which every value meets"
-            )]
             fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
             where
                 D: serde::Deserializer<'de>,
             {
                 let value = <u64 as serde::Deserialize>::deserialize(deserializer)?;
-                if value < Self::MINIMUM {
-                    return Err(serde::de::Error::custom(format!(
-                        "must be an integer from {} through {}",
-                        Self::MINIMUM,
-                        $crate::MAX_PUBLIC_INTEGER
-                    )));
-                }
                 Self::parse(value).map_err(serde::de::Error::custom)
             }
         }

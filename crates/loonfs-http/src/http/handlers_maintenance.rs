@@ -179,6 +179,13 @@ pub(super) async fn run_maintenance_job(
             ensure_extension_built_here(&state, &build)?;
             let build = Build::from_request(build)
                 .map_err(|error| ApiResponseError::runtime(error.into()))?;
+            // An extension's result is read against the namespace's entry
+            // before its install, so a result of another namespace is
+            // rejected here, before the session opens. Without this check,
+            // that read would report the result as one whose inputs are gone.
+            build
+                .ensure_for(&namespace_id)
+                .map_err(|error| ApiResponseError::runtime(error.into()))?;
             let build = &build;
             let namespace_id = &namespace_id;
             return run_as_writer(
