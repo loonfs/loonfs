@@ -36,6 +36,12 @@ impl Namespace<Writable> {
     /// Folds the WAL tail when a fold is due, and then runs size-tiered
     /// compaction units while a unit is due.
     ///
+    /// A runtime whose [`RuntimeConfig::writer_builds`](crate::RuntimeConfig::writer_builds)
+    /// is `false` folds when a fold is due and runs no compaction unit, so
+    /// the call reports only that fold, and its outcome is
+    /// [`MetadataMaintenanceOutcome::CaughtUp`] when no fold is due and none
+    /// waits for the fold age, even when a compaction unit is due.
+    ///
     /// A fold is due at `max_wal_tail_objects` WAL objects, at
     /// [`FOLD_AT_WAL_BYTES`](loonfs_core::limits::FOLD_AT_WAL_BYTES) of
     /// unfolded WAL bytes, at a quarter of the inline tail limit in inline

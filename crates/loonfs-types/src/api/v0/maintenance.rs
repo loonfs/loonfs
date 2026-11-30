@@ -420,8 +420,9 @@ pub enum RunMaintenanceJobResponse {
 /// The result of one `metadata` maintenance job.
 ///
 /// The job folds the WAL tail and compacts metadata until nothing is due, or until it reaches a
-/// work limit such as 16 compaction units. `Namespace::maintain_metadata_while_due` in the
-/// embedded runtime returns this result.
+/// work limit such as 16 compaction units. On a server whose `writer_builds` setting is off, the
+/// job folds the tail when a fold is due and runs no compaction unit, so its outcome reports only
+/// the fold. `Namespace::maintain_metadata_while_due` in the embedded runtime returns this result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct MetadataMaintenanceResponse {
@@ -548,9 +549,10 @@ pub struct DueMaintenanceResponse {
     /// The fold, compaction and retention work that the namespace has due.
     #[serde(flatten)]
     pub maintenance: DueMaintenance,
-    /// Whether the namespace's grep index has work that the server's index step would do: a
-    /// backfill, a reorganization, or a build of commits that the index doesn't cover yet. It's
-    /// absent on a server that doesn't build the grep index.
+    /// Whether the namespace's grep index has work to build: a backfill, a reorganization, or a
+    /// build of commits that the index doesn't cover yet. It's present on a server whose
+    /// configuration includes the grep index, whether or not its writer builds, and absent on
+    /// any other server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub index: Option<bool>,
@@ -561,7 +563,8 @@ pub struct DueMaintenanceResponse {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataMaintenanceOutcome {
-    /// Nothing is due now, and nothing can become due without a new commit.
+    /// Nothing is due now, and nothing can become due without a new commit. On a server whose
+    /// `writer_builds` setting is off, a compaction unit can still be due.
     CaughtUp,
     /// Work is still due, or the job couldn't tell. Another job continues the work.
     Due,

@@ -241,6 +241,13 @@ impl LoonFs<Writable> {
         &self.core.config().inline_content
     }
 
+    /// Returns whether this runtime's writer sessions build their
+    /// namespaces' compaction output and index segments (see
+    /// [`RuntimeConfig::writer_builds`](crate::RuntimeConfig::writer_builds)).
+    pub fn writer_builds(&self) -> bool {
+        self.core.config().writer_builds
+    }
+
     /// Starts a writable runtime builder that constructs its object-store
     /// client from configuration inside this runtime's ownership domain.
     ///

@@ -177,10 +177,15 @@ impl Scheduler {
     }
 
     /// Whether an index step is pending for a held session at `seq`: this
-    /// host builds the grep index, and the index is marked dirty or the
-    /// scheduler last brought it up to date at another seq.
+    /// host builds the grep index, its runtime's writer sessions build (see
+    /// [`LoonFs::writer_builds`](loonfs::LoonFs::writer_builds)), and the
+    /// index is marked dirty or the scheduler last brought it up to date at
+    /// another seq.
     fn index_pending(&self, held: &HeldNamespace<SchedulerState>, seq: Option<CommitSeq>) -> bool {
-        self.inner.grep.is_some() && (held.index_dirty || held.host_state.indexed_seq != seq)
+        let inner = &self.inner;
+        inner.grep.is_some()
+            && inner.namespaces.runtime().writer_builds()
+            && (held.index_dirty || held.host_state.indexed_seq != seq)
     }
 
     /// Closes the session if no caller has its handle and, for
@@ -237,6 +242,7 @@ impl Scheduler {
     pub fn start(&self) -> RunningScheduler {
         let inner = &self.inner;
         let config = &inner.config;
+        let writer_builds = inner.namespaces.runtime().writer_builds();
         tracing::info!(
             maintenance_interval_ms = config.maintenance_interval_ms.get(),
             metadata_retry_interval_ms = config.metadata_retry_interval_ms.get(),
@@ -244,7 +250,8 @@ impl Scheduler {
             max_concurrent_maintenance = config.max_concurrent_maintenance.get(),
             collection_pass = config.collection_pass,
             send_operations = config.send_operations,
-            builds_grep_index = inner.grep.is_some(),
+            writer_builds,
+            builds_grep_index = inner.grep.is_some() && writer_builds,
             "maintenance scheduler started"
         );
         let scheduler = self.clone();

@@ -249,6 +249,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "wal_objects",
     "wal_tail_objects",
     "within_grace_window",
+    "writer_builds",
 ];
 
 fn replace_file_options() -> PutFileOptions {
@@ -2844,6 +2845,7 @@ mod direct_download {
                 wall_clock: None,
                 execution_budget: None,
                 usage_recorder: None,
+                writer_builds: None,
                 store: Some(store),
                 direct_transfers: Some(transfers),
             },
@@ -3085,6 +3087,7 @@ mod direct_download {
                 wall_clock: None,
                 execution_budget: None,
                 usage_recorder: None,
+                writer_builds: None,
                 store: None,
                 direct_transfers: Some(DirectTransferIssuers {
                     get: LoopbackIssuer::at("http://objects"),
@@ -3569,6 +3572,7 @@ mod direct_download {
                 wall_clock: None,
                 execution_budget: None,
                 usage_recorder: None,
+                writer_builds: None,
                 store: Some(store),
                 direct_transfers: Some(DirectTransferIssuers {
                     get: LoopbackIssuer::at("http://objects"),

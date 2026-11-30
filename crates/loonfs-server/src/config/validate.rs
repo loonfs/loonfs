@@ -49,12 +49,13 @@ impl ValidatedServerConfig {
     pub fn check_summary(&self) -> String {
         format!(
             "config ok: bind {}, store {}, serve_maintenance_api {}, collection_pass {}, \
-             send_operations {}",
+             send_operations {}, writer_builds {}",
             self.config.bind.trim(),
             self.config.store.kind().as_str(),
             self.config.serve_maintenance_api,
             self.config.collection_pass,
-            self.config.send_operations
+            self.config.send_operations,
+            self.config.writer_builds
         )
     }
 }

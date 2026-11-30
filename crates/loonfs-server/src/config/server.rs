@@ -128,12 +128,22 @@ pub struct ServerConfig {
     /// writes. Keep it `true` only on a store with one server. With more than
     /// one server on a store, set it to `false` on every server and send the
     /// maintenance jobs to each namespace's writer. A server with it `false`
-    /// still folds, compacts, and indexes the namespaces that it writes.
+    /// still folds the namespaces that it writes, and compacts and indexes
+    /// them unless [`Self::writer_builds`] is `false`.
     /// With this and [`Self::serve_maintenance_api`] both `false`, no floor
     /// advances unless another process calls the maintenance jobs. Defaults
     /// to `true`.
     #[serde(default = "default_send_operations")]
     pub send_operations: bool,
+    /// Whether this server's writer sessions build the compaction output and
+    /// the grep index segments of the namespaces that the server writes. With
+    /// it `false`, the server folds and installs, and builders (processes
+    /// that build outside the writer) build and send their results as
+    /// `install` jobs. If no builder runs, runs accumulate until a fold's manifest passes
+    /// the manifest size limit, and then commits stop at the write stop.
+    /// Defaults to `true`.
+    #[serde(default = "default_writer_builds")]
+    pub writer_builds: bool,
     /// Minimum time between publication starts in one namespace, in
     /// milliseconds.
     ///
@@ -319,6 +329,10 @@ fn default_send_operations() -> bool {
     true
 }
 
+fn default_writer_builds() -> bool {
+    true
+}
+
 fn default_min_publish_interval_ms() -> u64 {
     200
 }
@@ -426,6 +440,7 @@ impl ServerConfig {
             },
             inline_content: self.inline_content.clone(),
             fold_age_ms: self.fold_age_ms,
+            writer_builds: self.writer_builds,
             default_retention_window_ms: self.retention_window_ms,
         }
     }

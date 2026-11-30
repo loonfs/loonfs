@@ -71,6 +71,9 @@ pub(super) struct TestAppOptions {
     /// The WAL objects that make a writer session's own fold due, or the
     /// default when `None`.
     pub(super) session_fold_at_wal_objects: Option<std::num::NonZeroU64>,
+    /// Whether the runtime's writer sessions build, or the default when
+    /// `None`.
+    pub(super) writer_builds: Option<bool>,
     /// The HTTP API's usage recorder, or no recorder when `None`.
     pub(super) usage_recorder: Option<Arc<dyn UsageRecorder>>,
 }
@@ -124,6 +127,7 @@ pub(super) async fn test_app_with_sessions(
             .max_download_bytes
             .expect("test HTTP APIs should cap proxied reads"),
         trace_mode: TraceMode::Remote,
+        writer_builds: inputs.writer_builds.unwrap_or(defaults.writer_builds),
         ..defaults
     });
     let builder = match inputs.monotonic_timer {
