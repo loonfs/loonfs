@@ -11,8 +11,8 @@ use loonfs::{
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::bounded;
 use loonfs_test_support::stores::{
-    BlockingStore, FailStore, InjectedError, KeyPredicate, OperationSelector, RecordedOperation,
-    RecordingStore,
+    request_lines, BlockingStore, FailStore, InjectedError, KeyPredicate, OperationSelector,
+    RecordedOperation, RecordingStore,
 };
 use std::sync::{Arc, Barrier};
 use std::time::Duration;
@@ -227,8 +227,7 @@ async fn close_drains_admitted_commits_folds_them_and_refuses_later_work_from_ev
     let second = second.await.expect("second mutation commits");
     let report = bounded(Duration::from_secs(10), close)
         .await
-        .expect("the close ends")
-        .expect("close namespace session");
+        .expect("the close ends");
     assert_eq!(
         report,
         CloseNamespaceReport {
@@ -275,8 +274,7 @@ async fn a_close_whose_fold_fails_ends_the_session_and_reports_the_tail_unfolded
     failing.fail_all();
     let report = bounded(Duration::from_secs(10), namespace.close())
         .await
-        .expect("the close ends")
-        .expect("a failed fold doesn't fail the close");
+        .expect("the close ends");
     assert_eq!(
         report,
         CloseNamespaceReport {
@@ -316,22 +314,36 @@ enum NothingToFold {
     FencesOnly,
 }
 
+/// How a test ends a session.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    /// The session's handle closes it.
+    Close,
+    /// The runtime's shutdown closes it.
+    Shutdown,
+}
+
 /// Checks that the close of a session without a position, of a fenced
 /// session, of a session that deleted its namespace, and of a session whose
 /// tail has no commit sends no store request, so the close neither folds
-/// nor claims. A tail without a commit counts as folded, and a session
+/// nor claims, whether the session's handle closes it or the runtime's
+/// shutdown does. A tail without a commit counts as folded, and a session
 /// without a position, a fenced session and a deleted namespace leave the
 /// tail unfolded.
 #[tokio::test]
-async fn a_close_with_nothing_to_fold_sends_no_store_request() {
+async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
     let actor = loonfs_test_support::test_actor();
-    for case in [
+    let cases = [
         NothingToFold::NoPosition,
         NothingToFold::Fenced,
         NothingToFold::Deleted,
         NothingToFold::FoldedTail,
         NothingToFold::FencesOnly,
-    ] {
+    ];
+    for (case, ending) in cases
+        .into_iter()
+        .flat_map(|case| [(case, Ending::Close), (case, Ending::Shutdown)])
+    {
         let temp_dir = tempdir().expect("tempdir");
         let recording = Arc::new(RecordingStore::new(
             LocalFsStore::new(temp_dir.path()).expect("create store"),
@@ -391,25 +403,34 @@ async fn a_close_with_nothing_to_fold_sends_no_store_request() {
             }
         }
         recording.reset();
-        let report = bounded(Duration::from_secs(10), namespace.close())
-            .await
-            .expect("the close ends")
-            .expect("close namespace session");
-        assert_eq!(
-            report,
-            CloseNamespaceReport {
-                closed: Some(ClosedSession {
-                    drained_commits: 0,
-                    tail_folded: matches!(
-                        case,
-                        NothingToFold::FoldedTail | NothingToFold::FencesOnly
-                    ),
-                }),
-                fenced: matches!(case, NothingToFold::Fenced),
-            },
-            "{case:?}"
-        );
-        assert_eq!(recording.take(), Vec::new(), "{case:?}");
+        match ending {
+            Ending::Close => {
+                let report = bounded(Duration::from_secs(10), namespace.close())
+                    .await
+                    .expect("the close ends");
+                assert_eq!(
+                    report,
+                    CloseNamespaceReport {
+                        closed: Some(ClosedSession {
+                            drained_commits: 0,
+                            tail_folded: matches!(
+                                case,
+                                NothingToFold::FoldedTail | NothingToFold::FencesOnly
+                            ),
+                        }),
+                        fenced: matches!(case, NothingToFold::Fenced),
+                    },
+                    "{case:?}"
+                );
+            }
+            Ending::Shutdown => {
+                bounded(Duration::from_secs(10), writer.shutdown())
+                    .await
+                    .expect("the shutdown ends")
+                    .expect("shutdown");
+            }
+        }
+        assert_eq!(recording.take(), Vec::new(), "{case:?} {ending:?}");
     }
 }
 
@@ -455,8 +476,7 @@ async fn an_open_during_the_closes_fold_is_refused_and_a_second_close_and_shutdo
     let report = bounded(Duration::from_secs(10), close)
         .await
         .expect("the close ends")
-        .expect("join the close")
-        .expect("close namespace session");
+        .expect("join the close");
     assert_eq!(
         report,
         CloseNamespaceReport {
@@ -469,8 +489,7 @@ async fn an_open_during_the_closes_fold_is_refused_and_a_second_close_and_shutdo
     );
     let second = bounded(Duration::from_secs(10), second)
         .await
-        .expect("the second close ends")
-        .expect("second close");
+        .expect("the second close ends");
     assert_eq!(
         second,
         CloseNamespaceReport {
@@ -485,6 +504,84 @@ async fn an_open_during_the_closes_fold_is_refused_and_a_second_close_and_shutdo
     let stored = stored_state(&store, &namespace_id).await;
     assert_eq!(stored.head_seq, commit.committed_seq);
     assert_eq!(stored.wal_tail_objects, 0, "the close's fold published");
+}
+
+/// Checks that a close that runs during the runtime's shutdown joins
+/// shutdown's close of the session instead of failing: while shutdown's
+/// fold puts its manifest, a commit through the session's handle gets
+/// `shutting_down`, and the handle's close waits for that fold, reports the
+/// tail folded, and sends no request of its own.
+#[tokio::test]
+async fn a_close_during_shutdown_joins_shutdowns_close_of_the_session() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("close-in-shutdown").expect("namespace id");
+    let blocking = Arc::new(BlockingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("create store"),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let recording = Arc::new(RecordingStore::new(
+        Arc::clone(&blocking),
+        KeyPredicate::manifest(&namespace_id),
+    ));
+    let store: SharedObjectStore = recording.clone();
+    let writer = writer(store.clone(), "close-in-shutdown").await;
+    create_namespace(&writer, &namespace_id).await;
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+    let actor = loonfs_test_support::test_actor();
+    let commit = namespace
+        .create_directory("/folded", &actor)
+        .await
+        .expect("claim and commit");
+
+    recording.reset();
+    blocking.block_next();
+    let shutdown = tokio::spawn({
+        let writer = writer.clone();
+        async move { writer.shutdown().await }
+    });
+    bounded(Duration::from_secs(10), blocking.wait_until_blocked())
+        .await
+        .expect("shutdown's fold puts its manifest");
+    expect_code(
+        namespace.create_directory("/late", &actor).await,
+        ErrorCode::ShuttingDown,
+    );
+    let mut close = Box::pin(namespace.clone().close());
+    assert!(futures::poll!(close.as_mut()).is_pending());
+
+    blocking.release();
+    let (shutdown, close) = bounded(
+        Duration::from_secs(10),
+        futures::future::join(shutdown, close),
+    )
+    .await
+    .expect("the shutdown and the close end");
+    shutdown.expect("join the shutdown").expect("shutdown");
+    assert_eq!(
+        close,
+        CloseNamespaceReport {
+            closed: Some(ClosedSession {
+                drained_commits: 0,
+                tail_folded: true,
+            }),
+            fenced: false,
+        }
+    );
+    let manifest_puts: Vec<String> = request_lines(&recording.take())
+        .into_iter()
+        .filter(|line| line.starts_with("put "))
+        .collect();
+    assert_eq!(
+        manifest_puts,
+        ["put close-in-shutdown MetadataManifest 00000000000000000004"],
+        "only shutdown's fold puts a manifest"
+    );
+    let stored = stored_state(&store, &namespace_id).await;
+    assert_eq!(stored.head_seq, commit.committed_seq);
+    assert_eq!(stored.wal_tail_objects, 0, "shutdown's fold published");
 }
 
 /// Checks that a close whose fold finds that the session lost its writer
@@ -557,8 +654,7 @@ async fn a_close_whose_fold_finds_the_epoch_lost_claims_nothing() {
     let report = bounded(Duration::from_secs(10), close)
         .await
         .expect("the close ends")
-        .expect("join the close")
-        .expect("close namespace session");
+        .expect("join the close");
     assert_eq!(
         report,
         CloseNamespaceReport {
@@ -626,8 +722,7 @@ async fn a_close_after_an_unseen_displacement_loses_its_fold_and_claims_nothing(
     recording.reset();
     let report = bounded(Duration::from_secs(10), namespace.close())
         .await
-        .expect("the close ends")
-        .expect("close namespace session");
+        .expect("the close ends");
     assert_eq!(
         report,
         CloseNamespaceReport {
@@ -674,7 +769,7 @@ async fn reopening_after_close_starts_a_new_epoch() {
         .await
         .expect("first session publishes");
     let first_epoch = writer_epoch(&store, &namespace_id).await;
-    namespace.close().await.expect("close first session");
+    namespace.close().await;
 
     let reopened = writer
         .open_namespace(&namespace_id)
@@ -720,7 +815,7 @@ async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
         );
     }
     assert_eq!(handle_a.session_status(), NamespaceSessionStatus::Fenced);
-    let report = handle_a.close().await.expect("close fenced session");
+    let report = handle_a.close().await;
     assert!(report.fenced);
 
     let reopened_a = writer_a
@@ -846,19 +941,31 @@ async fn a_read_only_handle_does_no_io_and_does_not_keep_the_session_open() {
     }
 }
 
+/// Checks that shutdown publishes the commits that open handles queued
+/// before it, and then closes every open session with its fold: the session
+/// whose commits it drained, and an idle session with a commit in its tail.
+/// The next writer finds both tails folded.
 #[tokio::test]
-async fn shutdown_publishes_the_commits_open_handles_queued_before_it_returns() {
+async fn shutdown_publishes_the_commits_open_handles_queued_and_folds_every_open_sessions_tail() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("shutdown-drain").expect("namespace id");
+    let idle_id = NamespaceId::parse("shutdown-idle").expect("namespace id");
     let blocking = Arc::new(BlockingStore::matching(
         LocalFsStore::new(temp_dir.path()).expect("create store"),
         data_wal_put_for(&namespace_id),
     ));
-    let writer = writer(blocking.clone(), "shutdown-drain").await;
+    let store: SharedObjectStore = blocking.clone();
+    let writer = writer(store.clone(), "shutdown-drain").await;
     create_namespace(&writer, &namespace_id).await;
+    create_namespace(&writer, &idle_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
+    let idle = writer.open_namespace(&idle_id).expect("open namespace");
+    let idle_commit = idle
+        .create_directory("/idle", &loonfs_test_support::test_actor())
+        .await
+        .expect("claim and commit");
 
     blocking.block_next();
     let first = tokio::spawn({
@@ -882,14 +989,23 @@ async fn shutdown_publishes_the_commits_open_handles_queued_before_it_returns() 
     blocking.release();
     shutdown.await.expect("shut down the writer");
 
-    match futures::poll!(queued.as_mut()) {
-        std::task::Poll::Ready(result) => {
-            result.expect("the queued commit publishes");
-        }
+    let queued = match futures::poll!(queued.as_mut()) {
+        std::task::Poll::Ready(result) => result.expect("the queued commit publishes"),
         std::task::Poll::Pending => panic!("shutdown returned before the queued commit published"),
-    }
-    first
+    };
+    let first = first
         .await
         .expect("join the parked commit")
         .expect("the parked commit publishes");
+    for (namespace_id, head_seq) in [
+        (&namespace_id, first.committed_seq.max(queued.committed_seq)),
+        (&idle_id, idle_commit.committed_seq),
+    ] {
+        let stored = stored_state(&store, namespace_id).await;
+        assert_eq!(stored.head_seq, head_seq, "{namespace_id}");
+        assert_eq!(
+            stored.wal_tail_objects, 0,
+            "shutdown folded `{namespace_id}`"
+        );
+    }
 }

@@ -235,12 +235,7 @@ async fn folds_of_a_namespace_without_a_session_fold_its_tail_once() {
         let family = family().await;
         family.write_fork(FILES - 1).await;
         loonfs::test_support::drop_namespace_view(&family.runtime, family.fork.id()).await;
-        family
-            .fork
-            .clone()
-            .close()
-            .await
-            .expect("end the fork's session");
+        family.fork.clone().close().await;
         family.store.reset();
         family.fold(operation).await;
         let operations = family.store.take();

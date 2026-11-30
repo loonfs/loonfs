@@ -260,7 +260,9 @@ async fn seed_with_a_departed_writer(
         .put_file(path, bytes, &loonfs_test_support::test_actor())
         .await
         .expect("write file");
-    writer.shutdown().await.expect("writer shutdown");
+    // The writer departs without closing its session, as a process that
+    // dies does, so the commit stays in the WAL tail.
+    writer.drain().await.expect("writer drain");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

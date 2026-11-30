@@ -576,7 +576,7 @@ The tier writes blocks to disk from a queue of up to 64 MiB, so a read doesn't w
 
 This section describes how the server shuts down, and how to upgrade it or roll it back.
 
-When the server receives `SIGTERM`, it stops accepting new requests, waits for active requests and running maintenance steps, and finishes its shutdown work. The shutdown deadline (600 seconds by default) limits both waits. Docker and the Helm chart should allow 660 seconds before they send `SIGKILL`.
+When the server receives `SIGTERM`, it stops accepting new requests, waits for active requests and running maintenance steps, and then closes each open writer session. A close waits for the commits that the session admitted and folds the session's WAL tail, so the next server that writes the namespace doesn't replay it. The closes run at once. The shutdown deadline (600 seconds by default) limits all three waits. A close that is still running at the deadline is dropped, and the next server replays the tail that it left, as it does after a crash. After the deadline, the server still waits for the commits that its sessions admitted and for the folds that are already running. Docker and the Helm chart should allow 660 seconds before they send `SIGKILL`.
 
 For Docker, pull the new version and replace the container with one that uses the same config, secrets, and object store.
 
@@ -671,7 +671,8 @@ On shutdown, the server stops the scheduler in these steps:
 
 1. It stops the scheduler at the same moment it stops admitting requests. No new step starts, and a running compaction stops at its next block.
 2. After the request drain, it waits for the steps that are still running, up to the same `shutdown_deadline_ms` that limits the drain.
-3. At that deadline, it drops the steps that are still running, logs a warning, and shuts the runtime down.
+3. At that deadline, it drops the steps that are still running and logs a warning.
+4. It shuts the runtime down, which closes each open session with its fold, until the same deadline. When the deadline passes, it drops the closes that are still running, logs a warning, and waits for the commits that the sessions admitted.
 
 A dropped step leaves the same state that a crash would, and a later sweep does the work again. Like an abandoned request, a dropped step doesn't make the shutdown fail.
 

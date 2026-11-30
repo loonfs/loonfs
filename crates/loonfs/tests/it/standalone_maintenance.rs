@@ -45,7 +45,10 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         .put_file("/newer.txt", b"newer", &loonfs_test_support::test_actor())
         .await
         .expect("write a newer file");
-    writer.shutdown().await.expect("writer shutdown");
+    // The writer stops without closing its session, as a process that dies
+    // does, so both commits stay in the WAL tail.
+    writer.drain().await.expect("writer drain");
+    drop(namespace);
     drop(writer);
 
     let fold_age_ms = loonfs::DEFAULT_FOLD_AGE_MS.get();

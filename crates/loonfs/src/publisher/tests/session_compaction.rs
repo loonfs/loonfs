@@ -306,8 +306,7 @@ async fn closing_a_session_cancels_its_compaction_and_returns() {
     parked.store.release();
     let report = bounded(Duration::from_secs(10), close)
         .await
-        .expect("close returns once the job reaches its next block")
-        .expect("close the session");
+        .expect("close returns once the job reaches its next block");
 
     assert!(report.closed.is_some());
     assert_eq!(compactions(&parked.recorder, "cancelled"), 1);
@@ -447,8 +446,7 @@ async fn closing_a_session_does_not_wait_for_another_sessions_compaction() {
     closing.wait_for_fold().await.expect("the fold settles");
     let report = bounded(Duration::from_secs(10), closing.clone().close())
         .await
-        .expect("close does not wait for the other session's compaction")
-        .expect("close the session");
+        .expect("close does not wait for the other session's compaction");
     assert!(report.closed.is_some());
     assert_eq!(
         current_manifest(store.inner(), compacting.id())

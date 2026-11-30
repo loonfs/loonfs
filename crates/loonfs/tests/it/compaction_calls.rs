@@ -126,8 +126,7 @@ async fn a_close_waits_for_a_hosts_compaction_and_cancels_its_unit() {
         "the close waits for the call's unit"
     );
     backlog.store.release();
-    let (closed, maintained) = tokio::join!(close, call);
-    closed.expect("close");
+    let (_closed, maintained) = tokio::join!(close, call);
     let error = maintained.expect_err("the close stops the call's unit before its publication");
     assert_eq!(error.code(), ErrorCode::WriterSessionClosed, "{error:?}");
     backlog.runtime.shutdown().await.expect("shutdown");

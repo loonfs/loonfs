@@ -115,7 +115,7 @@ async fn a_clone_of_a_closed_session_publishes_nothing_and_claims_nothing() {
         handle,
     } = created("closed-clone").await;
     let clone = handle.clone();
-    handle.close().await.expect("close");
+    handle.close().await;
     recording.reset();
     let window = RetentionWindow::new(DAY_MS).expect("window");
     let error = clone
@@ -369,8 +369,7 @@ async fn a_close_during_a_hosts_fold_waits_for_its_put_and_the_fold_is_published
     tokio::pin!(close);
     assert_waits(&mut close, "the close").await;
     gated.gate.release();
-    let (closed, maintained) = tokio::join!(close, call);
-    closed.expect("close");
+    let (_closed, maintained) = tokio::join!(close, call);
     let error = maintained.expect_err("the close stops the call after its fold");
     assert_eq!(error.code(), ErrorCode::WriterSessionClosed, "{error:?}");
     let after = current_manifest(&gated.store, &gated.namespace_id).await;
@@ -612,7 +611,8 @@ async fn a_close_and_a_drain_wait_for_a_running_advance() {
             if drains {
                 gated.a.drain().await.map(drop)
             } else {
-                gated.handle.clone().close().await.map(drop)
+                gated.handle.clone().close().await;
+                Ok(())
             }
         };
         tokio::pin!(ending);
@@ -664,8 +664,7 @@ async fn the_sessions_stop_ends_an_advances_wait_for_the_fold_lock() {
         "{refused:?}"
     );
     gated.gate.release();
-    let (closed, folded) = tokio::join!(close, fold);
-    closed.expect("close");
+    let (_closed, folded) = tokio::join!(close, fold);
     folded.expect("the fold that had its permit runs to its end");
     assert_eq!(
         current_manifest(&gated.store, &gated.namespace_id)

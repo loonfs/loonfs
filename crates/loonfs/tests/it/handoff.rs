@@ -129,10 +129,7 @@ async fn a_closed_session_does_not_reopen_for_a_stale_request() {
         .create_directory("/from-a-first", &loonfs_test_support::test_actor())
         .await
         .expect("writer A publishes");
-    namespace_writer_a
-        .close()
-        .await
-        .expect("close writer A session");
+    namespace_writer_a.close().await;
 
     expect_code(
         stale_a
