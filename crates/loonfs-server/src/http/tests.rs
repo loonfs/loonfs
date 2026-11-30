@@ -71,7 +71,7 @@ async fn runtime_and_grep_cache_metrics_render_from_the_cache_stats() {
         state.http.grep_service.is_some(),
         "the test config serves grep"
     );
-    let rendered = super::metrics::render(&state);
+    let rendered = loonfs_http::render_metrics(&state.http);
 
     for name in [
         "loonfs_head_cache_gets_total",

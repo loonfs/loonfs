@@ -5,8 +5,6 @@
 //! explicit operation ID, so changing its Rust function name does not rename
 //! the generated SDK method.
 
-mod host;
-
 /// Builds the static OpenAPI document for the v0 HTTP API.
 pub fn openapi_document() -> utoipa::openapi::OpenApi {
     let mut document = <LoonfsOpenApi as utoipa::OpenApi>::openapi();
@@ -30,7 +28,7 @@ pub fn openapi_document() -> utoipa::openapi::OpenApi {
     paths(
         crate::http::handlers_probes::get_health,
         crate::http::handlers_probes::get_readiness,
-        host::get_metrics,
+        crate::http::handlers_metrics::get_metrics,
         crate::http::handlers_namespace::get_capabilities,
         crate::http::handlers_namespace::create_namespace,
         crate::http::handlers_namespace::list_namespaces,

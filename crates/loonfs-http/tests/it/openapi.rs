@@ -16,11 +16,11 @@ use std::assert_matches;
 const OPENAPI_JSON_PATH: &str =
     concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/specs/openapi.json");
 const OPENAPI_PATH_SOURCES: &[&str] = &[
-    include_str!("../../src/http/openapi/host.rs"),
     include_str!("../../src/http/handlers_downloads.rs"),
     include_str!("../../src/http/handlers_filesystem.rs"),
     include_str!("../../src/http/handlers_inodes.rs"),
     include_str!("../../src/http/handlers_maintenance.rs"),
+    include_str!("../../src/http/handlers_metrics.rs"),
     include_str!("../../src/http/handlers_namespace.rs"),
     include_str!("../../src/http/handlers_probes.rs"),
     include_str!("../../src/http/handlers_query.rs"),

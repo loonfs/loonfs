@@ -3,8 +3,8 @@
 
 use super::serve_until_shutdown;
 use crate::{
-    probe_routes, AuthPolicy, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces,
-    Scheduler, SchedulerConfig, SchedulerState, DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
+    metrics_routes, probe_routes, AuthPolicy, HttpConfig, HttpHandles, HttpMetrics, HttpState,
+    Namespaces, Scheduler, SchedulerConfig, SchedulerState, DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
     DEFAULT_MAINTENANCE_INTERVAL_MS, DEFAULT_MAX_CONCURRENT_DOWNLOADS,
     DEFAULT_MAX_CONCURRENT_MAINTENANCE, DEFAULT_MAX_CONCURRENT_UPLOADS,
     DEFAULT_MAX_IN_FLIGHT_REQUESTS, DEFAULT_METADATA_RETRY_INTERVAL_MS,
@@ -205,6 +205,50 @@ async fn probe_routes_answer_without_a_token_and_readiness_refuses_during_shutdo
     assert_eq!(error.code, "shutting_down");
     let response = get("/health").await.expect("response");
     assert_eq!(response.status(), StatusCode::OK, "health stays up");
+    host.state.runtime.shutdown().await.expect("shutdown");
+}
+
+/// Checks that the metrics route refuses a request without the host's token
+/// with 401, and with the token returns the Prometheus text in its content
+/// type: a counter of the HTTP API's recorder, a gauge that a scrape reads
+/// from the state, and the metadata cache's families.
+#[tokio::test]
+async fn the_metrics_route_requires_the_token_and_returns_the_prometheus_text() {
+    let temp_dir = tempdir().expect("tempdir");
+    let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
+    let host = test_host(store, "metrics-writer", SchedulerConfig::default()).await;
+    let metrics = metrics_routes(&host.state);
+    let get = |token: Option<&'static str>| {
+        let mut request = Request::builder().uri("/metrics");
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        metrics
+            .clone()
+            .oneshot(request.body(Body::empty()).expect("request"))
+    };
+
+    for token in [None, Some("another-token")] {
+        let response = get(token).await.expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{token:?}");
+    }
+    let response = get(Some("test-token")).await.expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-type"],
+        crate::METRICS_CONTENT_TYPE
+    );
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    let text = String::from_utf8(bytes.to_vec()).expect("the exposition is UTF-8");
+    for series in [
+        "loonfs_server_busy_rejections_total{kind=\"request\"} 0\n",
+        "loonfs_server_upload_permits_available ",
+        "# TYPE loonfs_segment_cache_gets_total counter\n",
+    ] {
+        assert!(text.contains(series), "{series}: {text}");
+    }
     host.state.runtime.shutdown().await.expect("shutdown");
 }
 

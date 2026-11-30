@@ -17,6 +17,7 @@ use super::handlers_inodes::{
 use super::handlers_maintenance::{
     get_due_maintenance, release_writer_session, run_maintenance_job, run_pool_maintenance_job,
 };
+use super::handlers_metrics::get_metrics;
 use super::handlers_namespace::{
     create_namespace, delete_namespace, fork_namespace, fork_namespace_for_rebase,
     get_capabilities, get_namespace, get_namespace_diagnostics, get_next_merge_range,
@@ -244,7 +245,8 @@ fn gated<T: Clone + Send + Sync + 'static>(
 }
 
 /// Builds the contract routes. A host adds the probe routes with
-/// [`probe_routes`] and registers its own operational routes, such as metrics.
+/// [`probe_routes`], and the metrics route with [`metrics_routes`] if it
+/// exposes its metrics.
 pub fn router(state: HttpState) -> Router {
     let mut authenticated = add_routes(&state, Router::new());
     authenticated = if state.options.serves_maintenance {
@@ -276,6 +278,23 @@ pub fn probe_routes(state: &HttpState) -> Router {
         .route("/readiness", get(get_readiness))
         .with_state(Arc::clone(&state));
     observe(probes, state)
+}
+
+/// Builds the metrics route, which a host that exposes its metrics merges
+/// into the router of [`router`].
+///
+/// `GET /metrics` returns the text of [`render_metrics`](crate::render_metrics)
+/// with the content type [`METRICS_CONTENT_TYPE`](crate::METRICS_CONTENT_TYPE).
+/// The text shows traffic volume and error rates, so the route authenticates
+/// requests under the host's auth policy, as the contract routes do. The
+/// request limit admits a scrape when it's full (see
+/// [`GET /metrics`](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#619-get-metrics)).
+pub fn metrics_routes(state: &HttpState) -> Router {
+    let state = Arc::new(state.clone());
+    let metrics = Router::new()
+        .route("/metrics", get(get_metrics))
+        .with_state(Arc::clone(&state));
+    observe(authenticate(metrics, Arc::clone(&state)), state)
 }
 
 /// 404 for paths outside the served surface. Deliberately unauthenticated:

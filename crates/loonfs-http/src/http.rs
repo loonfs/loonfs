@@ -3,11 +3,13 @@
 mod commit_content;
 mod download_body;
 mod error;
+mod exposition;
 mod extractors;
 mod handlers_downloads;
 mod handlers_filesystem;
 mod handlers_inodes;
 mod handlers_maintenance;
+mod handlers_metrics;
 mod handlers_namespace;
 mod handlers_probes;
 mod handlers_query;
@@ -29,10 +31,11 @@ pub(crate) mod usage;
 
 pub use self::error::error_response;
 pub(crate) use self::error::ApiResponseError;
+pub use self::exposition::{render_metrics, METRICS_CONTENT_TYPE};
 pub use self::middleware::{authenticate_routes, observe_routes, panic_message};
 #[cfg(feature = "openapi")]
 pub use self::openapi::openapi_document;
-pub use self::router::{probe_routes, router};
+pub use self::router::{metrics_routes, probe_routes, router};
 
 use self::extractors::{
     acquire_download_permit, AppJson, AppPath, AppQuery, NamespaceIdPath, NoBody, NoQuery,
