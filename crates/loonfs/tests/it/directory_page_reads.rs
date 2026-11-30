@@ -280,11 +280,8 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
         .maintain_metadata_while_due(&MaintenanceCancellation::new())
         .await
         .expect("compact");
-    assert!(report.response.compaction_units > 0);
-    assert_eq!(
-        report.response.outcome,
-        MetadataMaintenanceOutcome::CaughtUp
-    );
+    assert!(report.compaction_units > 0);
+    assert_eq!(report.outcome, MetadataMaintenanceOutcome::CaughtUp);
     // Each `direntry_binds` segment's data blocks end where its filter
     // and index blocks start.
     let data_ends: std::collections::BTreeMap<String, u64> =

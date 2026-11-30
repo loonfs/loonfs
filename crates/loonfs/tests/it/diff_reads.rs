@@ -98,7 +98,7 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
             .maintain_metadata_while_due(&MaintenanceCancellation::new())
             .await
             .expect("compact");
-        if report.response.outcome == MetadataMaintenanceOutcome::CaughtUp {
+        if report.outcome == MetadataMaintenanceOutcome::CaughtUp {
             break;
         }
     }

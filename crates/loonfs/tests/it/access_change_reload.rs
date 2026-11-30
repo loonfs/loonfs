@@ -173,8 +173,7 @@ impl Fixture {
             .service
             .maintain_metadata_while_due(&MaintenanceCancellation::new())
             .await
-            .expect("compact")
-            .response;
+            .expect("compact");
         assert!(compacted.compaction_units > 0, "{compacted:?}");
     }
 

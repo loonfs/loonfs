@@ -100,7 +100,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
             .maintain_metadata_while_due(&MaintenanceCancellation::new())
             .await
             .expect("compact");
-        if report.response.outcome == MetadataMaintenanceOutcome::CaughtUp {
+        if report.outcome == MetadataMaintenanceOutcome::CaughtUp {
             break;
         }
     }

@@ -216,8 +216,9 @@ pub struct RuntimeConfig {
     /// maintenance call checks it. [`Maintenance`](crate::Maintenance)
     /// checks it in the writer session's position when the session has one,
     /// and otherwise in the tail that it loads from the store. A host that
-    /// sweeps its sessions reads when a tail reaches the age from
-    /// [`MetadataMaintenanceReport::next_due_at_ms`](crate::MetadataMaintenanceReport::next_due_at_ms).
+    /// sweeps its sessions reads when a tail reaches the age, on the wall
+    /// clock, from
+    /// [`MetadataMaintenanceResponse::next_due_at_ms`](crate::MetadataMaintenanceResponse::next_due_at_ms).
     pub fold_age_ms: NonZeroU64,
     /// Retention window, in milliseconds, that the runtime records in the
     /// first manifest of each namespace that it creates without a window in

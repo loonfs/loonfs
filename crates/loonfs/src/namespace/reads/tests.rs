@@ -175,10 +175,7 @@ async fn create_compacted_directory(
         .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
         .await
         .expect("compact metadata");
-    assert_eq!(
-        report.response.outcome,
-        crate::MetadataMaintenanceOutcome::CaughtUp
-    );
+    assert_eq!(report.outcome, crate::MetadataMaintenanceOutcome::CaughtUp);
 }
 
 /// Checks that a page of a compacted directory reports each file's revision

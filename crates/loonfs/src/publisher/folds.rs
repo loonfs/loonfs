@@ -209,9 +209,9 @@ pub(crate) enum NamespaceFold {
     /// No fold was due.
     NotDue {
         /// When the tail's oldest commit reaches the fold age, so that a fold
-        /// becomes due without another commit, on the runtime's monotonic
-        /// timer. `None` for a tail without a commit, such as a tail of
-        /// fences alone.
+        /// becomes due without another commit, as a Unix time in
+        /// milliseconds on the runtime's wall clock. `None` for a tail
+        /// without a commit, such as a tail of fences alone.
         fold_due_at_ms: Option<u64>,
         /// The current manifest, when the check loaded it from the store,
         /// for a compaction unit to plan from.
@@ -568,13 +568,8 @@ impl NamespacePublisher {
             FoldDue::At { due_at_ms } => Some(due_at_ms),
             FoldDue::OnGrowth => None,
         };
-        // The tail's commits are dated on the wall clock, so the due time
-        // moves onto the monotonic timer by its distance from the check's own
-        // reading.
-        let monotonic_now_ms = core.timer().monotonic_now_ms();
         Ok(Some(NamespaceFold::NotDue {
-            fold_due_at_ms: fold_due_at_ms
-                .map(|due_at_ms| monotonic_now_ms.saturating_add(due_at_ms.saturating_sub(now_ms))),
+            fold_due_at_ms,
             observed,
         }))
     }

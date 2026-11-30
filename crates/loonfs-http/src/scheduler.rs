@@ -50,8 +50,8 @@ pub struct SchedulerState {
     collected_at_ms: u64,
     /// When the tail's oldest commit reaches the fold age, on the
     /// scheduler's monotonic timer, as the last metadata step that succeeded
-    /// reported it (see
-    /// [`MetadataMaintenanceReport::next_due_at_ms`](loonfs::MetadataMaintenanceReport::next_due_at_ms)).
+    /// reported it on the wall clock (see
+    /// [`MetadataMaintenanceResponse::next_due_at_ms`](loonfs::MetadataMaintenanceResponse::next_due_at_ms)).
     fold_due_at_ms: Option<u64>,
     /// The highest seq the session had committed when its last metadata
     /// step started, whether or not that step succeeded, and `None` before

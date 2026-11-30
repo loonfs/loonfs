@@ -67,7 +67,7 @@ pub(super) async fn run_maintenance_job(
                             options,
                         )
                         .await
-                        .map(|report| Json(RunMaintenanceJobResponse::Metadata(report.response)))
+                        .map(|response| Json(RunMaintenanceJobResponse::Metadata(response)))
                         .map_err(ApiResponseError::runtime)
                 })
                 .await;

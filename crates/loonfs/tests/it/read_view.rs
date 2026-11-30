@@ -164,8 +164,7 @@ async fn read_during_compaction_and_collection(
             .expect("open namespace")
             .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
             .await
-            .expect("compact")
-            .response;
+            .expect("compact");
         assert_eq!(
             compacted.outcome,
             loonfs::MetadataMaintenanceOutcome::CaughtUp,

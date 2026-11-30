@@ -438,7 +438,11 @@ Maintenance
     lower. --before moves it to the last commit made at or before that
     Unix time in milliseconds. Whatever the target, the floor doesn't
     pass a commit that's less than 24 hours old, and the output shows the
-    floor that the advance reached. An embedded advance runs as the
+    floor that the advance reached. To keep the namespace's retention
+    window, pass --before with the current time minus the window, because
+    an advance without a target can pass commits that the window keeps.
+    When the output shows when an advance under the window comes due, run
+    the command then with a new --before. An embedded advance runs as the
     namespace's writer, so it claims the namespace first and fences a
     server's session for it. The new floor is recorded in a manifest
     after a fold, and commits pause only for the fold of the commits that

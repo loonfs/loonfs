@@ -6,7 +6,7 @@ use loonfs::{
     ActorId, AdvanceRetentionFloorOptions, AdvanceRetentionResponse, Commit, CommitSeq,
     CompleteUploadBody, DeleteOptions, DirectoryPageCursor, Error, ErrorCode, FileBytes,
     FileRevisionsPager, FoldWalResponse, InodeChildrenPager, ListChangesResponse, LoonFs,
-    LoonFsBuilder, MaintainMetadataOptions, Maintenance, MetadataMaintenanceReport, Namespace,
+    LoonFsBuilder, MaintainMetadataOptions, Maintenance, MetadataMaintenanceResponse, Namespace,
     NamespaceDiagnostics, NamespaceId, PathEntriesPager, PathEntry, PutFileOptions, ReadOnly,
     SharedObjectStore, Snapshot, UploadId, UploadSession, Writable,
 };
@@ -171,9 +171,9 @@ pub(crate) async fn compact_until_done(namespace: &Namespace<Writable>) {
             .await
             .expect("compact metadata");
         // A tail below the fold thresholds leaves the outcome `Due` until the
-        // tail reaches its fold age. When no unit is due, the report sets
+        // tail reaches its fold age. When no unit is due, the response sets
         // `next_due_at_ms` to that time.
-        if report.response.outcome == loonfs::MetadataMaintenanceOutcome::CaughtUp
+        if report.outcome == loonfs::MetadataMaintenanceOutcome::CaughtUp
             || report.next_due_at_ms.is_some()
         {
             return;
@@ -487,7 +487,7 @@ impl TestRuntime {
         &self,
         namespace_id: &NamespaceId,
         options: MaintainMetadataOptions,
-    ) -> loonfs::Result<MetadataMaintenanceReport> {
+    ) -> loonfs::Result<MetadataMaintenanceResponse> {
         block_on(
             self.namespace_writer(namespace_id)?
                 .maintain_metadata_while_due_with_options(

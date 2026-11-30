@@ -49,14 +49,60 @@ pub enum RetentionTarget {
     Window,
 }
 
-/// What a retention advance does, planned from one manifest.
+/// What a retention advance does, planned from one manifest, and when an
+/// advance toward [`RetentionTarget::Window`] next moves the floor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RetentionPlan {
+pub struct RetentionPlan {
+    /// Where the advance moves the floor.
+    pub floor: PlannedFloor,
+    /// The earliest Unix time in milliseconds at which an advance toward
+    /// [`RetentionTarget::Window`] would move the floor above the planned
+    /// floor, by what the plan read (format spec, "Advancing the retention
+    /// floor"). A time at or before the plan's clock means that such an
+    /// advance can move the floor now. `None` when the manifest records no
+    /// retention window, or when no such advance moves the floor before a
+    /// commit that the plan didn't read is folded, such as a new commit.
+    pub next_advance_at_ms: Option<u64>,
+}
+
+/// Where a retention advance moves the floor, planned from one manifest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlannedFloor {
     /// The floor stays at this sequence, the floor that the plan started
     /// from.
     Stays(CommitSeq),
     /// The floor moves up to this sequence.
     Moves(CommitSeq),
+}
+
+impl PlannedFloor {
+    /// Returns the floor after the planned advance.
+    pub fn seq(self) -> CommitSeq {
+        match self {
+            Self::Stays(seq) | Self::Moves(seq) => seq,
+        }
+    }
+}
+
+/// The earliest commit of the WAL tail above the manifest that a retention
+/// plan plans from, when the caller has read that tail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetentionTail {
+    /// The caller read the tail, such as a writer session's position, whose
+    /// earliest commit was committed at `oldest_commit_at_ms`, or `None` for
+    /// a tail without a commit, such as a tail of fences alone.
+    Read { oldest_commit_at_ms: Option<u64> },
+    /// The caller didn't read the tail.
+    Unread,
+}
+
+/// Returns when an advance toward [`RetentionTarget::Window`] under
+/// `retention_window_ms` can pass a folded commit committed at
+/// `committed_at_ms`: once the commit is older than both the window and the
+/// grace window ([`GC_GRACE_WINDOW_MS`]), because the advance's cutoff is the
+/// earlier of the two cutoffs.
+fn window_advance_due_at_ms(retention_window_ms: NonZeroU64, committed_at_ms: u64) -> u64 {
+    committed_at_ms.saturating_add(retention_window_ms.get().max(GC_GRACE_WINDOW_MS))
 }
 
 impl<S: ObjectStore> NamespaceStore<S> {
@@ -73,9 +119,26 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// cutoff, which is the earlier of the target's own cutoff, if it has
     /// one, and the current time minus the grace window. A floor that isn't
     /// above the manifest's floor stays at the manifest's floor.
+    ///
+    /// The plan's time of the next advance toward the window target comes
+    /// from the first commit above the planned floor, because that advance
+    /// moves the floor once that commit is older than both the manifest's
+    /// window and the grace window:
+    ///
+    /// - When the walk stopped at that commit, the time is exact.
+    /// - When the manifest has that commit but the walk didn't read it (a
+    ///   sequence target below the head, or a target at or below the floor),
+    ///   the time is the plan's clock, so the next advance reads it.
+    /// - When the manifest has no commit above the planned floor, the first
+    ///   one is in `tail` or not yet written. The time comes from the tail's
+    ///   earliest commit, which is at most as old as the first one. Without
+    ///   a read of the tail, the time is the plan's clock when the advance
+    ///   moves the floor, because the advance then folds the tail, and
+    ///   `None` when it doesn't, because a plan reads folded commits only.
     pub async fn plan_retention_floor(
         &self,
         current: &LoadedManifest,
+        tail: RetentionTail,
         target: RetentionTarget,
     ) -> Result<RetentionPlan> {
         let now_ms = self.start_clock().request_at_ms();
@@ -96,14 +159,37 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 None => (manifest.retention_floor_seq, age_cutoff_at_ms),
             },
         };
-        if through <= retention_floor_seq {
-            return Ok(RetentionPlan::Stays(retention_floor_seq));
-        }
-        let floor = last_commit_at_or_before(self, current, through, cutoff_at_ms).await?;
-        Ok(if floor <= retention_floor_seq {
-            RetentionPlan::Stays(retention_floor_seq)
+        let walk = if through <= retention_floor_seq {
+            CommitWalk {
+                last: retention_floor_seq,
+                stopped_at_ms: None,
+            }
         } else {
-            RetentionPlan::Moves(floor)
+            last_commit_at_or_before(self, current, through, cutoff_at_ms).await?
+        };
+        let floor = if walk.last <= retention_floor_seq {
+            PlannedFloor::Stays(retention_floor_seq)
+        } else {
+            PlannedFloor::Moves(walk.last)
+        };
+        let next_advance_at_ms = manifest.retention_window_ms.and_then(|window_ms| {
+            let due_at_ms = |committed_at_ms| window_advance_due_at_ms(window_ms, committed_at_ms);
+            if let Some(stopped_at_ms) = walk.stopped_at_ms {
+                return Some(due_at_ms(stopped_at_ms));
+            }
+            if floor.seq() < manifest.head_seq {
+                return Some(now_ms);
+            }
+            match tail {
+                RetentionTail::Read {
+                    oldest_commit_at_ms,
+                } => oldest_commit_at_ms.map(due_at_ms),
+                RetentionTail::Unread => matches!(floor, PlannedFloor::Moves(_)).then_some(now_ms),
+            }
+        });
+        Ok(RetentionPlan {
+            floor,
+            next_advance_at_ms,
         })
     }
 
@@ -211,8 +297,19 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 }
 
-/// Returns the sequence of the last commit at or before `cutoff_at_ms` and at
-/// or below `through`, read upward from `current`'s floor.
+/// How a walk of the `commits` family upward from a manifest's floor ended.
+struct CommitWalk {
+    /// The last commit that the walk passed, or the floor when it passed
+    /// none.
+    last: CommitSeq,
+    /// The `committed_at_ms` of the commit after `last` when that commit,
+    /// dated after the cutoff, ended the walk, and `None` when the walk
+    /// reached its end sequence or the manifest's last commit.
+    stopped_at_ms: Option<u64>,
+}
+
+/// Walks the commits at or below `through` upward from `current`'s floor, and
+/// returns the last commit at or before `cutoff_at_ms` that the walk passed.
 ///
 /// The walk stops at the first commit committed after the cutoff, even if a
 /// later commit is older, because commit times come from writers' clocks and
@@ -223,7 +320,7 @@ async fn last_commit_at_or_before<S: ObjectStore>(
     current: &LoadedManifest,
     through: CommitSeq,
     cutoff_at_ms: u64,
-) -> Result<CommitSeq> {
+) -> Result<CommitWalk> {
     let basis = namespace.current_segments(current);
     let mut last = current.retention_floor_seq();
     // One commit per scan: a commit row can be large, and the memo keeps the
@@ -236,9 +333,15 @@ async fn last_commit_at_or_before<S: ObjectStore>(
             break;
         };
         if commit.committed_at_ms > cutoff_at_ms {
-            break;
+            return Ok(CommitWalk {
+                last,
+                stopped_at_ms: Some(commit.committed_at_ms),
+            });
         }
         last = commit.committed_seq;
     }
-    Ok(last)
+    Ok(CommitWalk {
+        last,
+        stopped_at_ms: None,
+    })
 }

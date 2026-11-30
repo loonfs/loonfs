@@ -104,6 +104,7 @@ impl NamespacePublisher {
             outcome,
             compaction_units: loonfs_types::u64_from_usize(published_units),
             skipped,
+            next_due_at_ms: None,
         })
     }
 

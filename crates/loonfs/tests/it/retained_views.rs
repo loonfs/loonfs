@@ -237,8 +237,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
                     .expect("open namespace")
                     .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
                     .await
-                    .expect("rebuild metadata after retention")
-                    .response;
+                    .expect("rebuild metadata after retention");
                 assert!(
                     rebuilt.compaction_units > 0
                         && rebuilt.outcome == loonfs::MetadataMaintenanceOutcome::CaughtUp,
