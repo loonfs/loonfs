@@ -1,4 +1,4 @@
-//! Runs the reference server until standard input closes.
+//! Runs the conformance server until standard input closes.
 //!
 //! Server setup doesn't belong here: it's in `loonfs_conformance::server`.
 

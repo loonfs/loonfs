@@ -1,4 +1,5 @@
-//! Starts a local LoonFS server for SDK conformance tests.
+//! Starts a local host of the LoonFS HTTP API for SDK conformance tests,
+//! composed from `loonfs-http` as any host of the API is.
 
 use async_trait::async_trait;
 use axum::extract::{Path as AxumPath, RawQuery, State};
@@ -6,8 +7,14 @@ use axum::http::header::{ETAG, RANGE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, put};
+use axum::serve::ListenerExt as _;
 use axum::Router;
 use bytes::Bytes;
+use loonfs::{ConfiguredObjectStoreKind, LoonFs, RuntimeConfig, TraceMode};
+use loonfs_http::{
+    probe_routes, router, AuthPolicy, HttpConfig, HttpHandles, HttpMetrics, HttpState, Namespaces,
+    Scheduler, SchedulerConfig, SchedulerState,
+};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::presign::{
     DirectGetIssuer, DirectMultipartIssuer, DirectPutIssuer, DirectTransferIssuers,
@@ -16,11 +23,9 @@ use loonfs_objectstore::presign::{
 use loonfs_objectstore::ObjectStoreExtension;
 use loonfs_objectstore::{ByteRange, ObjectStoreError, SharedObjectStore};
 use loonfs_test_support::stores::{FakeMultipartStore, MultipartChecksumEnforcement};
-use loonfs_types::ChecksumAlgorithm;
+use loonfs_types::{ChecksumAlgorithm, WriterId};
 use std::collections::BTreeMap;
-use std::fs;
 use std::io;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tempfile::TempDir;
@@ -29,6 +34,12 @@ use tokio::task::JoinHandle;
 
 /// Bearer token accepted by the conformance server.
 pub const AUTH_TOKEN: &str = "conformance-test-token";
+
+/// The secret that the conformance server signs content tokens with.
+const CONTENT_TOKEN_SECRET: &str = "conformance-content-token-secret";
+
+/// The label of the conformance server's writer ID.
+const WRITER_ID_LABEL: &str = "loonfs-conformance";
 
 const DIRECT_PUT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const PROXY_UPLOAD_MAX_BYTES: u64 = 6 * 1024 * 1024;
@@ -75,7 +86,7 @@ pub enum ConformanceServerError {
         /// Socket error.
         source: io::Error,
     },
-    /// The temporary store or server configuration could not be built.
+    /// The temporary store or the host's runtime could not be built.
     #[error("failed to configure conformance server: {message}")]
     Config {
         /// Configuration failure.
@@ -137,15 +148,19 @@ pub async fn start_server(shape: StoreShape) -> Result<ConformanceServer, Confor
         },
     };
 
-    let config_path = temp_dir.path().join("loonfs-server.toml");
-    write_server_config(&config_path, &store_root).map_err(config_error)?;
-    let config = loonfs_server::load_server_config(&config_path).map_err(config_error)?;
-    let options = loonfs_server::AppConfig {
-        store: Some(shared_store),
-        direct_transfers: Some(transfers),
-    };
+    let (api_router, scheduler) = host(shared_store, transfers).await?;
     let server_task = tokio::spawn(async move {
-        loonfs_server::serve_with_shutdown(config, options, api_listener, std::future::pending())
+        // The loops stop when the task is aborted, which drops their handle.
+        let _scheduler = scheduler.start();
+        // A streamed response leaves in more than one segment, and Nagle's
+        // algorithm would hold each later segment for the client's delayed
+        // acknowledgement.
+        let api_listener = api_listener.tap_io(|stream| {
+            stream
+                .set_nodelay(true)
+                .expect("a loopback connection should take `TCP_NODELAY`");
+        });
+        axum::serve(api_listener, api_router)
             .await
             .expect("the conformance API server should serve until it is aborted");
     });
@@ -175,24 +190,58 @@ fn config_error(error: impl std::fmt::Display) -> ConformanceServerError {
     }
 }
 
-fn write_server_config(path: &Path, store_root: &Path) -> io::Result<()> {
-    let contents = format!(
-        r#"bind = "127.0.0.1:0"
-content_token_secret = "conformance-content-token-secret"
-writer_id = "loonfs-conformance"
-max_upload_bytes = {PROXY_UPLOAD_MAX_BYTES}
-
-[auth]
-kind = "bearer_token"
-token = "{AUTH_TOKEN}"
-
-[store]
-kind = "local_fs"
-root = "{}"
-"#,
-        store_root.display()
+/// Composes the HTTP API over a new runtime on `store`, and returns the
+/// contract routes with the probe routes, and the maintenance scheduler,
+/// which the caller starts.
+///
+/// The host takes the library's defaults, except that it accepts proxied
+/// uploads up to [`PROXY_UPLOAD_MAX_BYTES`], so the cases reach the limit
+/// with a small body. It composes no grep, and signs direct transfers with
+/// `direct_transfers`, the loopback issuers.
+async fn host(
+    store: SharedObjectStore,
+    direct_transfers: DirectTransferIssuers,
+) -> Result<(Router, Scheduler), ConformanceServerError> {
+    let metrics = HttpMetrics::new();
+    let label = WriterId::parse(WRITER_ID_LABEL).map_err(config_error)?;
+    let runtime = LoonFs::builder_with_store(store, loonfs::Context::Service)
+        .writer_id(WriterId::generate(&label).map_err(config_error)?)
+        .config(RuntimeConfig {
+            trace_mode: TraceMode::Remote,
+            ..RuntimeConfig::default()
+        })
+        .store_kind(ConfiguredObjectStoreKind::LocalFs)
+        .metrics_recorder(metrics.recorder())
+        .build()
+        .await
+        .map_err(config_error)?;
+    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
+    let scheduler = Scheduler::new(
+        SchedulerConfig::default(),
+        Arc::clone(&namespaces),
+        None,
+        metrics.recorder().as_ref(),
     );
-    fs::write(path, contents)
+    let state = HttpState::new(
+        HttpConfig {
+            max_upload_bytes: Some(PROXY_UPLOAD_MAX_BYTES),
+            ..HttpConfig::new(
+                CONTENT_TOKEN_SECRET.into(),
+                AuthPolicy::BearerToken(AUTH_TOKEN.into()),
+            )
+        },
+        HttpHandles {
+            maintenance: runtime.maintenance(),
+            runtime,
+            namespaces,
+            direct_transfers: Some(direct_transfers),
+            grep_service: None,
+            grep_indexing: None,
+            metrics,
+            usage_recorder: None,
+        },
+    );
+    Ok((router(state.clone()).merge(probe_routes(&state)), scheduler))
 }
 
 #[derive(Debug)]
