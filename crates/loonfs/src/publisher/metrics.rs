@@ -7,6 +7,27 @@ use crate::metrics::{
 };
 use std::sync::Arc;
 
+/// Bucket upper bounds, in bytes, for the document of a manifest that a
+/// writer session published: 64 KiB to 512 MiB, the manifest limit
+/// (`MAX_NAMESPACE_MANIFEST_BYTES`), and one bound above it, so a document at
+/// the limit falls in a bucket of its own.
+const MANIFEST_DOCUMENT_BYTES_BOUNDARIES: &[f64] = &[
+    65536.0,
+    262144.0,
+    1048576.0,
+    4194304.0,
+    16777216.0,
+    67108864.0,
+    134217728.0,
+    268435456.0,
+    402653184.0,
+    536870912.0,
+    1073741824.0,
+];
+
+// The second-to-last bound is the manifest limit.
+const _: () = assert!(loonfs_types::format::manifest::MAX_NAMESPACE_MANIFEST_BYTES == 536_870_912);
+
 /// The closed outcome vocabulary for a publication delivered to its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublishOutcome {
@@ -37,6 +58,7 @@ pub(crate) struct PublisherInstruments {
     batches: Arc<dyn CounterHandle>,
     wal_folds: Arc<dyn CounterHandle>,
     wal_fold_seconds: Arc<dyn HistogramHandle>,
+    manifest_document_bytes: Arc<dyn HistogramHandle>,
     write_stop_waits: Arc<dyn CounterHandle>,
     write_stop_wait_seconds: Arc<dyn HistogramHandle>,
     write_stop_refusals: Arc<dyn CounterHandle>,
@@ -68,6 +90,12 @@ impl PublisherInstruments {
                 "Duration of a WAL-tail fold in seconds",
                 &[],
                 LATENCY_SECONDS_BOUNDARIES,
+            ),
+            manifest_document_bytes: recorder.register_histogram(
+                "loonfs.publisher.manifest_document_bytes",
+                "Decompressed document bytes of a manifest that a writer session published",
+                &[],
+                MANIFEST_DOCUMENT_BYTES_BOUNDARIES,
             ),
             write_stop_waits: recorder.register_counter(
                 "loonfs.publisher.write_stop_waits",
@@ -172,6 +200,12 @@ impl PublisherInstruments {
 
     pub(crate) fn wal_fold_duration(&self, elapsed_ms: u64) {
         self.wal_fold_seconds.record(seconds_from_ms(elapsed_ms));
+    }
+
+    /// Reports the decompressed document bytes of one manifest that a writer
+    /// session published, the length that the manifest limit applies to.
+    pub(crate) fn manifest_document_bytes(&self, document_bytes: usize) {
+        self.manifest_document_bytes.record(document_bytes as f64);
     }
 
     /// Reports commits that waited in the queue at the write stop for the

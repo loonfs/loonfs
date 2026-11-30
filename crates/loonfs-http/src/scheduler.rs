@@ -164,6 +164,14 @@ pub(crate) struct StepRetry {
 /// operation keeps no retry state and changes no step's state, so the next
 /// round sends a failed operation again.
 ///
+/// The scheduler reads whether the runtime's writer sessions build (see
+/// [`LoonFs::writer_builds`](loonfs::LoonFs::writer_builds)) from the runtime
+/// that its table of sessions was built from. When they don't, a metadata
+/// step folds and runs no compaction unit, no session gets an index step, and
+/// a round sends a `metadata` operation only for a fold that is due now and
+/// reads no index item, so it opens no session for a compaction unit or index
+/// work alone.
+///
 /// The scheduler starts a session's steps without waiting for the steps
 /// that other sessions started at the interval before, so a long step on one
 /// session delays no other session's steps. Rounds and session steps share

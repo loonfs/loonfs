@@ -12,9 +12,11 @@ pub(crate) enum MaintenanceCommand {
     ///
     /// A compaction unit can take minutes, so the command can too. It
     /// stops after 16 compaction units. A `due` outcome means that work
-    /// remains, and a later job continues it. On an embedded profile, the
-    /// command runs as the namespace's writer, so it fences a server that
-    /// writes the namespace.
+    /// remains, and a later job continues it. On a server whose
+    /// `writer_builds` setting is false, the command folds the tail when
+    /// it's due and compacts nothing. On an embedded profile, the command
+    /// runs as the namespace's writer, so it fences a server that writes
+    /// the namespace.
     Metadata(MaintenanceMetadataArgs),
     /// Fold the WAL tail whatever its length, and compact metadata until
     /// nothing is due.
@@ -26,8 +28,9 @@ pub(crate) enum MaintenanceCommand {
     /// each item that isn't due yet becomes due.
     ///
     /// The items are a fold, a metadata compaction unit, a retention advance
-    /// under the namespace's window, and, on a server that builds the grep
-    /// index, index work. The command reads the namespace and writes
+    /// under the namespace's window, and, on a server whose configuration
+    /// includes the grep index (whether or not its writer builds), index
+    /// work. The command reads the namespace and writes
     /// nothing, so it claims nothing, on an embedded profile too.
     Due,
     /// List the snapshot inventory: every snapshot, user snapshots and fork snapshots.
@@ -73,13 +76,16 @@ pub(crate) enum MaintenanceIndexCommand {
     /// Enable the grep index and wait for its backfill to reach the
     /// sequence the namespace was at when this command started.
     ///
-    /// On an embedded profile, the command runs as the namespace's writer,
-    /// so it fences a server that writes the namespace. The writer can
-    /// refuse to publish a step's changes. When another publication changed
-    /// the index first, the next step plans from that change, and for any
-    /// other reason (such as an object store that returns no checksum) the
-    /// command fails with the reason, because every later step would be
-    /// refused the same way.
+    /// Against a server whose `writer_builds` setting is false, the server
+    /// only records the entry, so without --max-steps or --deadline-ms the
+    /// command waits until a builder has built the backfill. On an
+    /// embedded profile, the command runs as the namespace's writer, so it
+    /// fences a server that writes the namespace. The writer can refuse to
+    /// publish a step's changes. When another publication changed the index
+    /// first, the next step plans from that change, and for any other reason
+    /// (such as an object store that returns no checksum) the command fails
+    /// with the reason, because every later step would be refused the same
+    /// way.
     Enable(MaintenanceIndexEnableArgs),
     /// Disable the grep index.
     ///

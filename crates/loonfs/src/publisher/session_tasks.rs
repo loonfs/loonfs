@@ -113,10 +113,14 @@ impl NamespacePublisher {
         Some(start)
     }
 
-    /// Starts the session's metadata compaction unless one is running or the
-    /// session no longer admits work. A panicked compaction may run again
-    /// after the next fold.
+    /// Starts the session's metadata compaction unless the runtime doesn't
+    /// build (see [`RuntimeConfig::writer_builds`](crate::RuntimeConfig::writer_builds)),
+    /// one is running, or the session no longer admits work. A panicked
+    /// compaction may run again after the next fold.
     pub(super) fn start_compaction(&self) {
+        if !self.context.runtime_core.config().writer_builds {
+            return;
+        }
         let mut state = self.lock_state();
         let Ok(_session) = self.admitted_session(&state) else {
             return;

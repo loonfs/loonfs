@@ -7,10 +7,10 @@ use loonfs_merge::{
 };
 use loonfs_types::{
     CommitSeq, DeleteNamespaceResponse, DeleteSnapshotResponse, DueMaintenance,
-    DueMaintenanceResponse, FoldDue, GrepIndex, ListChangesResponse, ListNamespacesResponse,
-    ListSnapshotRecordsResponse, ListSnapshotsResponse, MetadataMaintenanceOutcome,
-    MetadataSkippedWork, NamespaceMetadata, ProbeStoreResponse, RetentionAdvanceDue,
-    RunMaintenanceJobResponse, RunPoolMaintenanceJobResponse, Snapshot,
+    DueMaintenanceResponse, FoldDue, GrepIndex, InstallJobOutcome, ListChangesResponse,
+    ListNamespacesResponse, ListSnapshotRecordsResponse, ListSnapshotsResponse,
+    MetadataMaintenanceOutcome, MetadataSkippedWork, NamespaceMetadata, ProbeStoreResponse,
+    RetentionAdvanceDue, RunMaintenanceJobResponse, RunPoolMaintenanceJobResponse, Snapshot,
 };
 use loonfs_types::{MergeConflict, MergeConflictKind};
 
@@ -218,6 +218,19 @@ pub(super) fn human_maintenance_ran(ran: &MaintenanceRan) -> String {
             None => format!(
                 "retention window for {}: none, so no advance under a window moves the floor",
                 window.namespace_id
+            ),
+        },
+        RunMaintenanceJobResponse::Install(install) => match &install.outcome {
+            InstallJobOutcome::Installed { manifest_no, .. } => format!(
+                "install for {}: published manifest {}",
+                install.namespace_id, manifest_no.0
+            ),
+            InstallJobOutcome::Refused { reason } => {
+                format!("install for {}: refused ({reason:?})", install.namespace_id)
+            }
+            InstallJobOutcome::Unknown => format!(
+                "install for {}: outcome unknown to this CLI",
+                install.namespace_id
             ),
         },
         RunMaintenanceJobResponse::Unknown => "maintenance job unknown to this CLI".to_owned(),

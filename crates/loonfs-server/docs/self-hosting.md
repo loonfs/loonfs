@@ -1,6 +1,6 @@
 # Self-hosting LoonFS
 
-This guide describes how to run `loonfs-server` on your own infrastructure, with Docker or Kubernetes, and how to size, monitor, upgrade, and maintain it.
+This guide describes how to build `loonfs-server`, run it on your own infrastructure, and size, monitor, upgrade, and maintain it.
 
 A LoonFS deployment is one server connected to an object store. All durable data is stored in the object store, and the server keeps only temporary state, in memory and in an optional cache on local disk.
 
@@ -14,7 +14,7 @@ To deploy a server, follow these steps (the numbered sections below describe the
 2. Create an API token and a content-token secret.
 3. Configure TLS in LoonFS or in a proxy in front of it.
 4. Validate the config.
-5. Deploy the container or the Helm chart.
+5. Build the server and start it.
 6. Check the API, the object store, and a file round trip.
 
 ## 1. Create a config
@@ -71,7 +71,7 @@ For S3, configure the bucket to remove incomplete multipart uploads. S3 calls th
 
 This section describes how the server sizes its memory budgets from one memory limit.
 
-Set the top-level `memory_limit_bytes` to the pod's memory limit:
+Set the top-level `memory_limit_bytes` to the memory limit of the server's host or cgroup:
 
 ```toml
 memory_limit_bytes = 4294967296
@@ -116,7 +116,7 @@ You can still set each budget's setting to override its share. The sum check use
 
 Sizing doesn't change the counts, which keep their defaults: 8 publications, 2 folds, 2 compactions, 32 content writes, 64 reads, 256 requests, 1,024 connections, 8 uploads, and 16 downloads. Count settings you set explicitly still apply. The formula uses the final connection, transfer, read, publication, fold, compaction, maintenance, and content write counts, and it divides compaction input by the final compaction count.
 
-Why is the headroom 200 MiB plus a quarter of the budgets? In the lab, the server's peak memory on Linux with the three glibc settings below was 10% to 32% above the same workload's memory on macOS, and a quiet phase stayed about 200 MiB above it. With glibc's defaults, the peaks were up to about three times the macOS figures (769 MiB against 256 MiB for one workload), which is more than the headroom covers. So for a Linux deployment, set these environment variables (the published image already sets them):
+Why is the headroom 200 MiB plus a quarter of the budgets? In the lab, the server's peak memory on Linux with the three glibc settings below was 10% to 32% above the same workload's memory on macOS, and a quiet phase stayed about 200 MiB above it. With glibc's defaults, the peaks were up to about three times the macOS figures (769 MiB against 256 MiB for one workload), which is more than the headroom covers. So for a Linux deployment, set these environment variables:
 
 - `MALLOC_ARENA_MAX=2` limits glibc to two arenas (separate heaps), instead of up to eight for each CPU core.
 - `MALLOC_TRIM_THRESHOLD_=131072` makes glibc return free memory at the top of a heap to the kernel once it's more than 128 KiB.
@@ -126,138 +126,33 @@ Why doesn't the formula include grep queries or the WAL tails of open writer ses
 
 ## 2. Validate the config
 
-Validate the config before you deploy it. If the server binary is installed locally, run:
+Validate the config before you deploy it:
 
 ```bash
 loonfs-server --config /etc/loonfs/server.toml --check-config
 ```
 
-To validate with the published container image, run:
-
-```bash
-docker run --rm \
-  --env LOONFS_AUTH_TOKEN \
-  --env LOONFS_CONTENT_TOKEN_SECRET \
-  --volume /etc/loonfs/server.toml:/etc/loonfs/config.toml:ro \
-  --volume /var/lib/loonfs/store:/var/lib/loonfs/store \
-  ghcr.io/loonfs/loonfs-server:vX.Y.Z \
-  --config /etc/loonfs/config.toml --check-config
-```
-
-Replace `X.Y.Z` with the release version you're deploying. If you use cloud storage, remove the local store volume, and pass any provider credentials that your config requires.
-
 This command validates the config and the TLS files, but it doesn't contact the object store. With an SSD tier, it also creates the tier's directory if it's missing, and checks that the server can write a file in it. Check object-store access after the server starts (see [4. Verify the deployment](#4-verify-the-deployment)).
 
 ## 3. Deploy
 
-Deploy the server with Docker, as described in [Running it in a container](#running-it-in-a-container), or with Kubernetes, as described in [Running it on Kubernetes](#running-it-on-kubernetes).
-
-## Running it in a container
-
-Every release publishes one image for `linux/amd64` and `linux/arm64`:
-
-```text
-ghcr.io/loonfs/loonfs-server:vX.Y.Z
-```
-
-There's no floating `latest` tag, so always choose a version.
-
-The image runs as uid and gid 10001. For a local filesystem store, create a data directory that this user can write to:
+Build the server from the repository root:
 
 ```bash
-sudo install -d -o 10001 -g 10001 /var/lib/loonfs/store
+cargo build --release -p loonfs-server
 ```
 
-Start the server:
+Copy `target/release/loonfs-server` to the host, and start it with the config. Pass the two secrets, and any provider credentials that the config requires, in the environment:
 
 ```bash
-docker run --detach \
-  --name loonfs-server \
-  --restart unless-stopped \
-  --stop-timeout 660 \
-  --env LOONFS_AUTH_TOKEN \
-  --env LOONFS_CONTENT_TOKEN_SECRET \
-  --volume /etc/loonfs/server.toml:/etc/loonfs/config.toml:ro \
-  --volume /var/lib/loonfs/store:/var/lib/loonfs/store \
-  --publish 9400:9400 \
-  ghcr.io/loonfs/loonfs-server:vX.Y.Z
+loonfs-server --config /etc/loonfs/server.toml
 ```
 
-For cloud storage, remove the local store volume, and pass the provider credentials that your config requires. If the server terminates TLS itself, mount the TLS files too.
-
-Check the startup logs and the health probe:
-
-```bash
-docker logs loonfs-server
-curl http://127.0.0.1:9400/health
-```
-
-Use `https://` when LoonFS or the route in front of it provides TLS.
-
-To build the image yourself, run this command from the repository root:
-
-```bash
-docker build -f crates/loonfs-server/Dockerfile -t loonfs-server:dev .
-```
-
-## Running it on Kubernetes
-
-Before you start, install `kubectl` and Helm. Use a cloud object store with the published chart, because the chart doesn't create persistent storage for a `local_fs` store.
-
-Create a namespace:
-
-```bash
-kubectl create namespace loonfs
-```
-
-Create a Secret that contains the server config:
-
-```bash
-kubectl --namespace loonfs create secret generic loonfs-server-config \
-  --from-file=config.toml=/etc/loonfs/server.toml
-```
-
-If the config refers to a TLS certificate, a key, or a provider credential file, add each file to this Secret. The chart mounts the files under `/etc/loonfs`.
-
-Create a second Secret for the environment variables:
-
-```bash
-kubectl --namespace loonfs create secret generic loonfs-server-secrets \
-  --from-literal=LOONFS_AUTH_TOKEN="$LOONFS_AUTH_TOKEN" \
-  --from-literal=LOONFS_CONTENT_TOKEN_SECRET="$LOONFS_CONTENT_TOKEN_SECRET"
-```
-
-If you pass provider credentials through environment variables, you can put them in the same Secret.
-
-Install the chart:
-
-```bash
-helm install loonfs-server oci://ghcr.io/loonfs/charts/loonfs-server \
-  --version X.Y.Z \
-  --namespace loonfs \
-  --set config.existingSecret=loonfs-server-config \
-  --set 'extraEnvFrom[0].secretRef.name=loonfs-server-secrets'
-```
-
-Wait for the pod:
-
-```bash
-kubectl --namespace loonfs rollout status deployment/loonfs-server
-```
-
-The chart creates one Deployment and one ClusterIP Service, but no ingress or load balancer. Add your own route and terminate TLS there, or configure TLS in the server and set the chart's `probeScheme` to `HTTPS`.
-
-The chart's [README](../deploy/helm/loonfs-server/README.md) lists all the values, including resources, scheduling, private registries, and the optional cache.
+Run the server under a process supervisor, such as a systemd service, that restarts it when it exits and sends `SIGTERM` to stop it. Allow at least 660 seconds between `SIGTERM` and `SIGKILL`, as [Shutdown and upgrades](#shutdown-and-upgrades) describes. For a local filesystem store, the user that runs the server needs write access to the store's root directory.
 
 ## 4. Verify the deployment
 
-Check that the server, the object store, and file transfers work. On Kubernetes, first forward the Service to your workstation:
-
-```bash
-kubectl --namespace loonfs port-forward service/loonfs-server 9400:9400
-```
-
-Check both probes:
+Check that the server, the object store, and file transfers work. Start with both probes:
 
 ```bash
 curl http://127.0.0.1:9400/health
@@ -273,14 +168,21 @@ LOONFS_AUTH_TOKEN="$LOONFS_AUTH_TOKEN" loonfs --no-input profile create remote s
 
 To check the complete network and TLS path, use the public `https://` URL instead.
 
-On Kubernetes, the smoke test checks the rollout, the health and readiness probes, and a file upload and download. Install `kubectl`, `curl`, and the `loonfs` CLI, and then run:
+The probes don't contact the object store, so check the store with the CLI. A wrong bucket, a wrong region, or an expired credential makes this command fail:
 
 ```bash
-export LOONFS_AUTH_TOKEN
-crates/loonfs-server/scripts/smoke-test.sh --namespace loonfs
+loonfs maintenance store probe
 ```
 
-The script creates a temporary LoonFS namespace and deletes it before it exits.
+Then write a file to a temporary namespace, read it back, and delete the namespace:
+
+```bash
+echo "hello" > hello.txt
+loonfs namespace create deploy-check
+loonfs put hello.txt /hello.txt --namespace deploy-check
+loonfs cat /hello.txt --namespace deploy-check
+loonfs namespace delete deploy-check --yes
+```
 
 ## Production checklist
 
@@ -289,12 +191,12 @@ Before you run a server in production, check this list:
 - Send each namespace's writes to one LoonFS server.
 - Require an auth token.
 - Use TLS in LoonFS or in a trusted proxy.
-- Keep secrets in a secret manager or a Kubernetes Secret.
+- Keep secrets in a secret manager.
 - Use a cloud object store. The local filesystem provider (`local_fs`) is a development and test provider (see [Local filesystem provider](../../../docs/specs/object-storage-providers.md#5-local-filesystem-provider)).
 - Configure S3 buckets to remove incomplete multipart uploads.
 - Allow at least 660 seconds for graceful shutdown.
 - Monitor health, readiness, metrics, and repeated error logs.
-- Run the smoke test after installation and after every upgrade.
+- Check the deployment, as [4. Verify the deployment](#4-verify-the-deployment) describes, after installation and after every upgrade.
 - Check the release notes for format compatibility before an upgrade. A copy of a namespace prefix, or a fork, isn't a complete backup.
 
 ## Probes and metrics
@@ -349,6 +251,7 @@ These metrics show whether the limits in [Resource sizing](#resource-sizing) fit
 | `loonfs.publisher.displacements` | Counter | A writer session finds that another writer claimed the namespace, so the session is fenced. Each fenced session increments it once. The server then sends the request once more in a new session, which takes the namespace back. A count that keeps rising means two writers are receiving one namespace's traffic. |
 | `loonfs.publisher.panics` | Counter | A writer session's publication batch, delete, retention advance, fold, or metadata compaction panicked. The publisher contains the panic and keeps the session open, and the drain at shutdown reports the count as an error. A nonzero count is a bug to report. |
 | `loonfs.publisher.write_stop_waits` | Counter | A commit waits in its namespace's queue at the write stop for the session's fold. Each commit increments it once, however many folds it waits for. |
+| `loonfs.publisher.manifest_document_bytes` | Histogram | The decompressed document bytes of a manifest that a writer session published (a fold, an install, an extension entry, a window change, a retention advance or a claim), the length that the 512 MiB manifest limit (`MAX_NAMESPACE_MANIFEST_BYTES`) applies to. A publication that would pass the limit fails, and when a fold fails that way, commits stop at the write stop. With `writer_builds = false` and no builder, the bytes grow with each fold. |
 | `loonfs.publisher.write_stop_wait_seconds` | Histogram | How long a namespace's queue waited at the write stop, until a fold published, the fold task ended, or the write-stop wait passed. |
 | `loonfs.maintenance.rounds` | Counter, `result` label | A round ends: `ok` if it listed every namespace and, with the collection pass, every pool, or `error` if a listing failed. |
 | `loonfs.maintenance.round_seconds` | Histogram | How long one round took. Rounds run when the server starts and every `round_interval_ms`. |
@@ -392,7 +295,7 @@ This section describes the limits on the server's requests, connections, memory,
 
 `connection_idle_timeout_ms` bounds how long a connection can wait for its TLS handshake and its first request, or for the head of its next request, before the server closes it, and it defaults to 60000 ms. It doesn't apply while a request is in flight. (`request_deadline_ms` bounds a metadata or query request.)
 
-`max_in_flight_requests` defaults to 256, and `max_connections` defaults to 1,024. Both must be positive. The sizing formula uses the configured connection count. Keep the pod's open-file limit above that count.
+`max_in_flight_requests` defaults to 256, and `max_connections` defaults to 1,024. Both must be positive. The sizing formula uses the configured connection count. Keep the server's open-file limit above that count.
 
 The server applies the request cap before authentication and before it reads the request body. A request over the cap receives `503 server_busy` with `Retry-After: 1`, the usual error envelope, and a request ID, and the server doesn't read its body or make any store call. Each admitted request keeps its slot until its response body yields its last frame, fails, or is dropped. Downloads, JSON pages, and error envelopes all use data frames of at most 64 KiB. Uploads and downloads also count against their existing transfer caps.
 
@@ -480,7 +383,7 @@ Shared cache entries and memo entries are charged separately, even when they ref
 
 When the server serves grep queries, grep uses `grep.max_cache_bytes` for its block cache. With a memory limit, this setting is derived by default, and without one, it's 256 MiB. A query reads up to 32 candidate files of at most 8 MiB each at once, so one query can use up to 256 MiB. Queries have no concurrency limit of their own, but HTTP queries share the request cap.
 
-Index building runs in the index steps of open sessions. A build step reads at most `max_content_bytes_per_step` of file content (64 MiB by default), and a reorganization step keeps at most 64 MiB of decoded index blocks in memory. A step that finds work waits for one of the `[grep].max_concurrent_steps` permits before it reads either kind of data, and it keeps the permit until it publishes. So by default, indexing has at most two steps of content in memory at once (up to 128 MiB), whatever `max_concurrent_maintenance` is. A step that finds the index up to date doesn't take a permit, so the index steps of idle namespaces still run in parallel. To lower that ceiling, lower `[grep].max_concurrent_steps`.
+Index building runs in the index steps of open sessions, on a server whose `writer_builds` is `true`. A build step reads at most `max_content_bytes_per_step` of file content (64 MiB by default), and a reorganization step keeps at most 64 MiB of decoded index blocks in memory. A step that finds work waits for one of the `[grep].max_concurrent_steps` permits before it reads either kind of data, and it keeps the permit until it publishes. So by default, indexing has at most two steps of content in memory at once (up to 128 MiB), whatever `max_concurrent_maintenance` is. A step that finds the index up to date doesn't take a permit, so the index steps of idle namespaces still run in parallel. To lower that ceiling, lower `[grep].max_concurrent_steps`.
 
 The `loonfs_grep_steps_running` gauge reports the steps that have a permit, and the `loonfs_grep_steps_waiting` gauge reports the steps that are waiting for one. If `loonfs_grep_steps_waiting` stays above zero, indexing steps are waiting at the cap.
 
@@ -512,7 +415,7 @@ A [merge](../../../docs/specs/glossary.md#merge) counts as one request toward th
 
 If other merges, into any namespace, have reserved so much of the allowance that a merge can't make its first reservation or can't grow that reservation, the merge receives `server_busy` immediately. A retry is admitted once the allowance has room for the merge's reservation. A merge whose estimated memory exceeds the whole allowance receives `merge_too_large`, and the caller merges the fork's commits in several smaller ranges. The `loonfs.execution_budget.admitted_merges` gauge reports the number of admitted merges, the `loonfs.execution_budget.admitted_merge_bytes` gauge reports the bytes that those merges reserve, and `admission_rejections` doesn't count a merge that's refused because the allowance has no room for the merge. The server doesn't fold the namespace after a merge commits. The merge's WAL object counts toward the namespace's fold trigger like any other WAL object, so the namespace's writer session folds a large merge in its own folds.
 
-The allowance covers the memory of every admitted merge, from the merge's plan through its publication. The peak comes during publication, which builds the commit's deltas and encodes its WAL object while the merge's operations are still in memory. (In the measurements below, planning a merge of 100,000 file creates peaked at about 563 MB, and its publication at 855 MB.) So the server estimates the peak as five times the merge's planned WAL bytes, the bound that also decides whether the merge fits one WAL object. In measurements on S3, a merge's own memory (caches left out) grows by 2.5 to 4.3 bytes for each planned byte, depending on its operations (2.9 for file creates, 4.3 for file creates with edits, 3.9 for deletes, and 2.5 for directory renames). Five is above the steepest of these, 4.3, with a margin. The planned bytes allow for every name at its longest. In measurements of merges of file creates, taken when a file create planned about 4,850 bytes (before the bound grew), the peak was about 8,600 bytes for each create with 13-byte names (855 MB for 100,000 creates) and about 15,100 bytes with 255-byte names (1,665 MB for about 110,000 creates). A file create whose content has a layout of one extent now plans 5,418 bytes, so the allowance charges 27,090 bytes for each create, which covers both measured peaks. The default allowance of 512 MiB admits a merge of about 19,800 file creates. One WAL object fits about 99,100 creates, and an allowance of 2.5 GiB (five times the WAL object's 512 MiB) admits every merge that fits one WAL object. To raise the allowance, set `max_merge_bytes`, and size the pod for it, because the sizing formula reserves the whole allowance. The allowance must be positive, because every writable server accepts merges. If your callers never merge, set a small allowance, such as 1 MiB, to reserve less memory. The sizing formula then reserves 1 MiB for merges, and a merge whose estimate exceeds 1 MiB (a merge of more than about 38 file creates) returns `merge_too_large`.
+The allowance covers the memory of every admitted merge, from the merge's plan through its publication. The peak comes during publication, which builds the commit's deltas and encodes its WAL object while the merge's operations are still in memory. (In the measurements below, planning a merge of 100,000 file creates peaked at about 563 MB, and its publication at 855 MB.) So the server estimates the peak as five times the merge's planned WAL bytes, the bound that also decides whether the merge fits one WAL object. In measurements on S3, a merge's own memory (caches left out) grows by 2.5 to 4.3 bytes for each planned byte, depending on its operations (2.9 for file creates, 4.3 for file creates with edits, 3.9 for deletes, and 2.5 for directory renames). Five is above the steepest of these, 4.3, with a margin. The planned bytes allow for every name at its longest. In measurements of merges of file creates, taken when a file create planned about 4,850 bytes (before the bound grew), the peak was about 8,600 bytes for each create with 13-byte names (855 MB for 100,000 creates) and about 15,100 bytes with 255-byte names (1,665 MB for about 110,000 creates). A file create whose content has a layout of one extent now plans 5,418 bytes, so the allowance charges 27,090 bytes for each create, which covers both measured peaks. The default allowance of 512 MiB admits a merge of about 19,800 file creates. One WAL object fits about 99,100 creates, and an allowance of 2.5 GiB (five times the WAL object's 512 MiB) admits every merge that fits one WAL object. To raise the allowance, set `max_merge_bytes`, and size the server's memory limit for it, because the sizing formula reserves the whole allowance. The allowance must be positive, because every writable server accepts merges. If your callers never merge, set a small allowance, such as 1 MiB, to reserve less memory. The sizing formula then reserves 1 MiB for merges, and a merge whose estimate exceeds 1 MiB (a merge of more than about 38 file creates) returns `merge_too_large`.
 
 A commit at the write stop waits in its namespace's queue for the session's fold, for at most the write-stop wait, and it keeps its request slot while it waits. LoonFS releases the namespace's publication slot during the wait, so other namespaces keep publishing. One namespace's waiting commits can take every `max_in_flight_requests` slot, so other requests receive `server_busy` until the session's fold finishes, unless you set `max_requests_per_namespace` below `max_in_flight_requests`. The `loonfs.publisher.write_stop_waits` counter records the commits that waited, and `loonfs.publisher.write_stop_refusals` records the commits that waited for the whole write-stop wait.
 
@@ -576,32 +479,17 @@ The tier writes blocks to disk from a queue of up to 64 MiB, so a read doesn't w
 
 This section describes how the server shuts down, and how to upgrade it or roll it back.
 
-When the server receives `SIGTERM`, it stops accepting new requests, waits for active requests and running maintenance steps, and then closes each open writer session. A close waits for the commits that the session admitted and folds the session's WAL tail, so the next server that writes the namespace doesn't replay it. The closes run at once. The shutdown deadline (600 seconds by default) limits all three waits. A close that is still running at the deadline is dropped, and the next server replays the tail that it left, as it does after a crash. After the deadline, the server still waits for the commits that its sessions admitted and for the folds that are already running. Docker and the Helm chart should allow 660 seconds before they send `SIGKILL`.
+When the server receives `SIGTERM`, it stops accepting new requests, waits for active requests and running maintenance steps, and then closes each open writer session. A close waits for the commits that the session admitted and folds the session's WAL tail, so the next server that writes the namespace doesn't replay it. The closes run at once. The shutdown deadline (600 seconds by default) limits all three waits. A close that is still running at the deadline is dropped, and the next server replays the tail that it left, as it does after a crash. After the deadline, the server still waits for the commits that its sessions admitted and for the folds that are already running. The process supervisor should allow 660 seconds before it sends `SIGKILL`.
 
-For Docker, pull the new version and replace the container with one that uses the same config, secrets, and object store.
+To upgrade, stop the server, and then start the new release's binary with the same config, secrets, and object store. The API is unavailable in between. Check the deployment again after the upgrade.
 
-For Kubernetes, run:
-
-```bash
-helm upgrade loonfs-server oci://ghcr.io/loonfs/charts/loonfs-server \
-  --version X.Y.Z \
-  --namespace loonfs \
-  --reuse-values
-```
-
-The chart stops the old pod before it starts the new one, so the API is unavailable in between. Run the smoke test after the rollout.
-
-Roll back only to a release whose release notes say that it reads this release's durable format. To roll back the Helm release, run:
-
-```bash
-helm rollback loonfs-server --namespace loonfs
-```
+Roll back only to a release whose release notes say that it reads this release's durable format. To roll back, start the earlier release's binary in the same way.
 
 ## Background maintenance
 
 This section describes the background maintenance that folds, compacts, indexes, advances retention floors, and collects garbage, and how many store requests it costs.
 
-Three settings control what the server does:
+Four settings control what the server does:
 
 - `serve_maintenance_api` (default `true`): serves the maintenance API group. A server that doesn't serve it responds to every route under `/v0/maintenance/` with `route_not_found`.
 - `collection_pass` (default `true`): makes the collection pass in each round, which runs every collection that the scheduler makes, as described below. A collection claims nothing, so the pass is safe on a store with any number of servers, but a store needs it in one process only, because a second pass repeats every listing.
@@ -616,19 +504,34 @@ Three settings control what the server does:
 
   To avoid these costs, set `send_operations` only on a store with one server, and not on a store that an embedded writer writes unless that writer is meant to be displaced.
 
-Every maintenance job that publishes a manifest or writes a WAL object (`metadata`, `retention`, and `retention_window`) runs as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and the server that was the writer is displaced, as described in [Writer topology and fencing](../../../docs/specs/api.md#53-writer-topology-and-fencing). Whatever the settings, the scheduler folds, compacts, and indexes the namespaces whose sessions the server keeps, because that's the writer's work. Long metadata compactions can log progress for an extended period, and you don't need to do anything unless failures repeat.
+- `writer_builds` (default `true`): the server's writer sessions build the compaction output and the grep index segments of the namespaces that the server writes. With `writer_builds = false`, the server still folds each namespace's tail and [installs](../../../docs/specs/glossary.md#install) the [build](../../../docs/specs/glossary.md#build) results that [builders](../../../docs/specs/glossary.md#builder) send it, but it runs no compaction unit and no index build step itself. A deployment that turns the setting off runs builders instead. A builder reads the due report of each namespace, and for one whose report shows a compaction unit or index work, it calls the runtime's build call through a read-only handle (`Namespace::build_compaction_unit` for a compaction unit, or `GrepWorker::build` for the grep index) and sends the result to the namespace's server as an [`install` job](../../../docs/specs/api.md#jobs-and-outcomes). The metadata step and a `metadata` job then fold when a fold is due and report only that fold, so a job returns `caught_up` once no fold is due, even when a compaction unit is due. A round sends a `metadata` operation only for a fold that's due, and it reads no index item, so it opens no session for a compaction unit or for index work alone. The due report still shows a compaction unit and index work as due, because it describes the namespace and not the server. If no builder runs, runs accumulate, and each fold's manifest is larger. Once the next fold's manifest document would pass the manifest limit (`MAX_NAMESPACE_MANIFEST_BYTES`, 512 MiB of decompressed manifest document), the fold fails, the tail grows to the write stop, and commits return `maintenance_required`. The server doesn't start building after a delay. To see that coming, watch the `loonfs.publisher.manifest_document_bytes` histogram, which records the document bytes of each manifest that the server's writer sessions publish, the same length that the 512 MiB limit applies to.
 
-A writer session folds its WAL tail at the fold thresholds, and at the fold age when it publishes. After each fold it publishes, it compacts its metadata, at most 16 compaction units each time. The server runs at most one fold and one compaction unit of a namespace at a time, whichever part of the server starts them (the session, the scheduler, a maintenance request, a merge, a snapshot, a fork, or a delete). A fold or a unit that starts while another one of the same namespace is running waits for the running one to finish instead of doing the same work again. Commits don't wait for compaction. The session records its last published sequence number, and the host keeps the other scheduling facts next to the session's handle.
+A server in a deployment of several servers, whose builds, operations and collection pass run in other processes, sets these four settings:
+
+```toml
+# The server serves the maintenance jobs, and folds and installs.
+serve_maintenance_api = true
+# Another process sends the maintenance jobs to each namespace's server.
+send_operations = false
+# One other process makes the collection pass.
+collection_pass = false
+# Builders build compaction output and index segments and send install jobs.
+writer_builds = false
+```
+
+Every maintenance job that publishes a manifest or writes a WAL object (`metadata`, `retention`, `retention_window`, and `install`) runs as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and the server that was the writer is displaced, as described in [Writer topology and fencing](../../../docs/specs/api.md#53-writer-topology-and-fencing). Whatever the other settings, the scheduler folds the namespaces whose sessions the server keeps, because folding is the writer's work. With `writer_builds` on, the scheduler also compacts and indexes them, and with it off, builders build their compaction output and index segments and the server installs the results. Long metadata compactions can log progress for an extended period, and you don't need to do anything unless failures repeat.
+
+A writer session folds its WAL tail at the fold thresholds, and at the fold age when it publishes. After each fold it publishes, it compacts its metadata, at most 16 compaction units each time, unless `writer_builds` is `false`. The server runs at most one fold and one compaction unit of a namespace at a time, whichever part of the server starts them (the session, the scheduler, a maintenance request, a merge, a snapshot, a fork, or a delete). A fold or a unit that starts while another one of the same namespace is running waits for the running one to finish instead of doing the same work again. Commits don't wait for compaction. The session records its last published sequence number, and the host keeps the other scheduling facts next to the session's handle.
 
 The scheduler does maintenance in "steps". A step is one bounded unit of maintenance work on one namespace: the metadata step, the grep index step, or the close of an idle session. Every `maintenance_interval_ms` (5000 ms, or 5 seconds, by default), the scheduler runs the due steps of each session that the host has open, including a session that's still committing. For each session, it runs the metadata step, and then the first of the other two steps that's due:
 
-1. **Metadata.** This step folds the WAL tail if a fold is due, and then runs compaction units while a unit is due, at most 16. A fold is due once the tail reaches the fold thresholds (256 WAL objects, or 8 MiB of WAL objects in the tail), or once the tail's oldest commit is `fold_age_ms` old (the [fold age](../../../docs/specs/glossary.md#fold-age), 15 minutes by default, described below). The step runs for a session that has a writer position. A session's "writer position" is its in-memory record of the namespace's manifest and the unfolded tail above it. A session has a position from its first publish until the session drops it, after a put whose outcome is unknown or once it finds another writer's takeover, at its next put or when a read's check of the position finds the takeover. The position's age doesn't drop it. The step checks the position to see whether work is due, so a step that finds nothing due costs zero store requests, and the scheduler runs the step again at the next interval. If the step leaves work unfinished, it runs again `metadata_retry_interval_ms` later (300000 ms, or 5 minutes, by default), but if the tail reaches the fold age before then, the next run of the step happens without waiting. If the step fails, the retry delay is the later of that interval and the failure backoff described below, and reaching the fold age doesn't shorten it. So a session with a position gets the step at every retry time at no store cost until work is due, and the step folds the tail from the position at the fold age. The scheduler skips the metadata step of a session without a position (one that hasn't published since it opened, or whose position was dropped), and the round's `metadata` operation maintains that namespace's metadata, except that when such a session's tail reaches the fold age, the scheduler runs the step once and folds the tail.
-2. **Grep index.** When the index is maintained, and it's dirty or behind the published sequence number, this step runs up to 16 grep steps. Each one is a reorganization step when a level of the index is full or a reorganization is in progress, and a build step otherwise. Unfinished work stays dirty for the next interval. Enabling or disabling the index over HTTP makes the host keep a session for the namespace and marks the session's entry dirty, so a build continues even without a local commit.
+1. **Metadata.** This step folds the WAL tail if a fold is due, and then runs compaction units while a unit is due, at most 16 (none when `writer_builds` is `false`). A fold is due once the tail reaches the fold thresholds (256 WAL objects, or 8 MiB of WAL objects in the tail), or once the tail's oldest commit is `fold_age_ms` old (the [fold age](../../../docs/specs/glossary.md#fold-age), 15 minutes by default, described below). The step runs for a session that has a writer position. A session's "writer position" is its in-memory record of the namespace's manifest and the unfolded tail above it. A session has a position from its first publish until the session drops it, after a put whose outcome is unknown or once it finds another writer's takeover, at its next put or when a read's check of the position finds the takeover. The position's age doesn't drop it. The step checks the position to see whether work is due, so a step that finds nothing due costs zero store requests, and the scheduler runs the step again at the next interval. If the step leaves work unfinished, it runs again `metadata_retry_interval_ms` later (300000 ms, or 5 minutes, by default), but if the tail reaches the fold age before then, the next run of the step happens without waiting. If the step fails, the retry delay is the later of that interval and the failure backoff described below, and reaching the fold age doesn't shorten it. So a session with a position gets the step at every retry time at no store cost until work is due, and the step folds the tail from the position at the fold age. The scheduler skips the metadata step of a session without a position (one that hasn't published since it opened, or whose position was dropped), and the round's `metadata` operation maintains that namespace's metadata, except that when such a session's tail reaches the fold age, the scheduler runs the step once and folds the tail.
+2. **Grep index.** When the index is maintained, `writer_builds` is `true`, and the index is dirty or behind the published sequence number, this step runs up to 16 grep steps. Each one is a reorganization step when a level of the index is full or a reorganization is in progress, and a build step otherwise. Unfinished work stays dirty for the next interval. Enabling or disabling the index over HTTP makes the host keep a session for the namespace and marks the session's entry dirty, so a build continues even without a local commit. On a server with `writer_builds = false`, enabling the index records the grep entry and marks nothing, the due report shows the index work as due, and a [builder](../../../docs/specs/glossary.md#builder) does the work and sends its result as an `install` job.
 3. **Close.** This step closes the session when it has been idle longer than `idle_session_close_after_ms` (1800000 ms, or 30 minutes, by default), the host's handle is the only reference to the session, and the session's metadata needs no more steps: the metadata step in the same run found it caught up, or the session has no position. A session that can't write anymore (its caller closed it, another writer fenced it, or its namespace was deleted) closes as soon as the host's handle is the only reference to it, without waiting for the idle age. The metadata step's finding that nothing is due comes from the session's position and isn't confirmed against the store, so a session that another writer displaced keeps finding nothing due, at no request, until its next put, its next confirmed result (a window change, an index change or a retention advance), or this idle close. The host checks the last opened time, the published sequence number, and handle ownership under the table lock. Opening the closing namespace waits for the drain and returns a fresh session, but opens of other namespaces don't wait for this close. The fresh session's first publish acquires a new writer epoch. Closing costs zero store requests.
 
 Each session that the host keeps has its own publisher, engine state, head position, and allocated queue capacities. Closing the session releases them after its admitted work ends. Shared caches and execution limits have their own lifetimes.
 
-A "round" is the scheduler listing every namespace in the store, sending each listed namespace its operations, and collecting the store. A round runs when the server starts and then every `round_interval_ms` (86400000 ms, or 24 hours, by default). With `send_operations` on, the round reads the same items for each listed namespace as its due report (`GET /v0/maintenance/namespaces/{ns}/due`), which show whether a fold, a compaction unit, or a retention advance is due, and, on a server with grep, whether the namespace's index has work. The round reads the index item on its own, so a failed index check counts as a `grep_index` failure and doesn't stop the namespace's other operations, and a failed read of the other items counts as a `metadata` failure and doesn't stop the index work. It then sends the namespace one operation for each item that's due now, through the server's writer sessions as a request is sent: a `metadata` operation for a fold or a compaction unit, then a retention advance under the namespace's window (as described below), and for index work an open of the namespace's session, whose next index step builds. An operation for a namespace without an open session opens one, and the session claims the namespace at its first publication, so a round over a namespace with nothing due writes nothing to it. For a deleted or retired namespace, the read returns `namespace_deleted`, and the round sends that namespace no operation. With `collection_pass` on, the round collects each listed namespace, and then every pool in the store (described below). The two halves don't read each other's results, so each one works without the other, and a round with both off lists nothing. Rounds cover namespaces that this host doesn't write to, forks, deleted and retired namespaces, work left by a crashed process, and garbage that was still inside a grace window. If the host loses its in-memory scheduling facts, no durable progress is lost.
+A "round" is the scheduler listing every namespace in the store, sending each listed namespace its operations, and collecting the store. A round runs when the server starts and then every `round_interval_ms` (86400000 ms, or 24 hours, by default). With `send_operations` on, the round reads the same items for each listed namespace as its due report (`GET /v0/maintenance/namespaces/{ns}/due`), which show whether a fold, a compaction unit, or a retention advance is due, and, on a server with grep, whether the namespace's index has work. The round reads the index item on its own, so a failed index check counts as a `grep_index` failure and doesn't stop the namespace's other operations, and a failed read of the other items counts as a `metadata` failure and doesn't stop the index work. It then sends the namespace one operation for each item that's due now, through the server's writer sessions as a request is sent: a `metadata` operation for a fold or a compaction unit, then a retention advance under the namespace's window (as described below), and for index work an open of the namespace's session, whose next index step builds. With `writer_builds = false`, the round sends a `metadata` operation only for a fold and doesn't read the index item. An operation for a namespace without an open session opens one, and the session claims the namespace at its first publication, so a round over a namespace with nothing due writes nothing to it. For a deleted or retired namespace, the read returns `namespace_deleted`, and the round sends that namespace no operation. With `collection_pass` on, the round collects each listed namespace, and then every pool in the store (described below). The two halves don't read each other's results, so each one works without the other, and a round with both off lists nothing. Rounds cover namespaces that this host doesn't write to, forks, deleted and retired namespaces, work left by a crashed process, and garbage that was still inside a grace window. If the host loses its in-memory scheduling facts, no durable progress is lost.
 
 The collection pass makes every collection that the scheduler makes, and the session steps make none, so a namespace with an open session is collected by the next round, like any other namespace. An object that no manifest references any more is deleted by the first round after it becomes reclaimable, once it's older than the 24-hour grace window. With the default `round_interval_ms`, that's up to 24 hours after it becomes reclaimable, so a namespace whose writer replaces segments and manifests all day stores up to a day more of such objects than a collection every hour would leave. To reclaim them sooner, run `gc` maintenance jobs on the busy namespaces, or lower `round_interval_ms`, which also sends a round's requests more often.
 
@@ -691,20 +594,19 @@ Content objects and upload records are stored under the prefix of a [pool](../..
 
 The collection pass also collects deleted namespaces. A deleted namespace is retired by the first collection of the namespace after the grace window passes, 24 hours after the delete, if no snapshot is on the namespace. Retirement deletes a fork's fork snapshot on its source, deletes the namespace's member entry in its pool, and raises the namespace's manifest boundary to retired. Later collections of the namespace delete its manifests, data WAL objects, segments, and snapshot records once they're more than 24 hours old. They keep the boundary object, which records that the namespace ID was used, and the namespace's fences, which no collection deletes. Retirement deletes no content, and a later collection of the pool deletes the content that the namespace wrote once no member refers to that content. A source is retired after every fork of it has been retired, because each fork keeps a fork snapshot on its source. Once the last member is retired, the pool has no members, and each round's collection of the pool deletes the pool's remaining content under the same age rule. The content of a completed upload session is deleted by a later collection than the one that deletes the session's record. Late writes through presigned upload URLs that were already issued, and dependent forks, can delay retirement, and the later rounds find them. In a pool's garbage collection report, `deleted.content_objects` counts the content objects that the collection deleted. For what can block retirement, see the API specification's [namespace deletion section](../../../docs/specs/api.md#63-delete-v0namespacesns). A pool's garbage collection result and a `metadata` maintenance result include `skipped`, which lists the work that the job skipped at a limit (see [Jobs and outcomes](../../../docs/specs/api.md#jobs-and-outcomes)).
 
-An explicit `metadata` maintenance job compacts until nothing is due, so it can include a compaction of a large window, which can take minutes. Maintenance jobs are exempt from `request_deadline_ms`. If the response's `outcome` is `due`, the writer session, the next metadata step, or a later job continues the work.
+An explicit `metadata` maintenance job compacts until nothing is due, so it can include a compaction of a large window, which can take minutes. On a server with `writer_builds = false`, the job folds the tail when a fold is due and runs no compaction unit. Maintenance jobs are exempt from `request_deadline_ms`. If the response's `outcome` is `due`, the writer session, the next metadata step, or a later job continues the work.
 
 A namespace whose tail stays below the fold thresholds is folded by the first eligible metadata step after the tail's oldest unfolded commit is `fold_age_ms` old, the [fold age](../../../docs/specs/glossary.md#fold-age). The fold age defaults to 900000 ms, which is 15 minutes, and it has to be less than 42300000 ms (11 hours and 45 minutes, the age past which a fork or a merge folds a tail first). The age is measured from the commit's `committed_at_ms`, so a writer that commits every 10 minutes still has its tail folded, and none of its unfolded commits is much older than 15 minutes. If a slot is free, a tail that the host keeps gets its first fold attempt within one maintenance interval after that age, even when the metadata retry interval is longer. If the server restarted, or if another process wrote the tail, the tail isn't folded until the first round after the tail reaches that age, or the next write's session folds it. A tail of fences alone has no commit, so it never comes due by age.
 
 The fold age always applies. An explicit `metadata` maintenance request uses the same fold age as the scheduler. An embedded CLI profile doesn't read the server config, and it always uses 15 minutes.
 
-An embedded host sets the fold age in `RuntimeConfig::fold_age_ms`, and every maintenance call on that runtime uses it. Both `maintain_metadata_while_due` forms return a `MetadataMaintenanceOutcome`. `CaughtUp` means that no metadata work remains or can become due without another commit. The call works out the result from the reads it has already made.
+An embedded host sets the fold age in `RuntimeConfig::fold_age_ms`, and every maintenance call on that runtime uses it. Both `maintain_metadata_while_due` forms return a `MetadataMaintenanceOutcome`. `CaughtUp` means that no metadata work remains or can become due without another commit. A runtime whose `RuntimeConfig::writer_builds` is `false` runs no compaction unit in these calls, so for it `CaughtUp` means that no fold is due and none waits for the fold age. The call works out the result from the reads it has already made.
 
 ## Current limitations
 
 A self-hosted deployment currently has these limitations:
 
-- One process or pod serves the API.
+- One process serves the API.
 - Restarts and upgrades cause a short outage.
 - A second replica doesn't share traffic with the first.
 - There's no leader election or automatic failover.
-- The Helm chart creates only a Deployment and a ClusterIP Service.

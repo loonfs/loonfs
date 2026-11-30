@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// See [metadata rows and row keys](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a6-metadata-rows-and-row-keys).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataRowFamily {
     /// Stores inode identity, kind, and creation position.
@@ -93,6 +94,7 @@ impl MetadataRowFamily {
 
 /// Metadata families compacted together as one consistency unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataFamilyGroup {
     /// Directory bindings, their child index, and unbinds.

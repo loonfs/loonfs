@@ -156,6 +156,32 @@ root = "/tmp/loonfs-server"
     );
 }
 
+/// Checks that `writer_builds` reaches the runtime, and that the runtime
+/// builds when the config leaves it out.
+#[test]
+fn the_runtime_takes_writer_builds_or_builds_by_default() {
+    for (setting, expected) in [("", true), ("writer_builds = false", false)] {
+        let config = parse_server_config(&format!(
+            r#"
+bind = "127.0.0.1:9400"
+content_token_secret = "dev-content-token-secret"
+writer_id = "loonfs-server"
+{setting}
+
+[store]
+kind = "local_fs"
+root = "/tmp/loonfs-server"
+"#
+        ))
+        .expect("valid config");
+        assert_eq!(
+            config.config().runtime_config().writer_builds,
+            expected,
+            "{setting:?}"
+        );
+    }
+}
+
 /// Checks that a server's writer ID is the configured `writer_id`, a hyphen,
 /// and an ID that each validation generates, so two servers started from one
 /// config have different writer IDs, and that a `writer_id` too long to take

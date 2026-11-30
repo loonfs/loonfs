@@ -381,18 +381,17 @@ pub(crate) async fn publish_grep_entry(
     let published = maintenance
         .open_namespace(namespace_id)
         .expect("open namespace")
-        .install_extension(loonfs::engine::ExtensionBuild::new(
-            &basis,
-            loonfs_grep::entry::grep_extension_name(),
-            entry,
+        .install(loonfs::Build::Extension(
+            loonfs::engine::ExtensionBuild::new(
+                &basis,
+                loonfs_grep::entry::grep_extension_name(),
+                entry,
+            ),
         ))
         .await
         .expect("publish grep's entry");
     assert!(
-        matches!(
-            published,
-            loonfs::engine::ExtensionPublication::Published { .. }
-        ),
+        matches!(published, loonfs::InstallOutcome::Installed { .. }),
         "no other publication races a test's own"
     );
 }

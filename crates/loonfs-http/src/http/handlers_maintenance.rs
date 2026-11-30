@@ -3,21 +3,24 @@
 
 use super::error::ApiResponseError;
 use super::handlers_query::map_grep_error;
+use loonfs_grep::entry::{grep_extension_name, GrepEntry};
 
 use super::{AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoBody, NoQuery};
 use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::Json;
 use loonfs::{
-    AdvanceRetentionFloorOptions, CloseNamespaceReport, ClosedSession, MaintainMetadataOptions,
+    AdvanceRetentionFloorOptions, Build, CloseNamespaceReport, ClosedSession,
+    MaintainMetadataOptions,
 };
 
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
-    Context, DueMaintenanceResponse, GcRequest, PoolId, ReleaseWriterSessionOutcome,
-    ReleaseWriterSessionResponse, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
-    RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
+    Context, DueMaintenanceResponse, ErrorCode, GcRequest, InstallBuild, InstallRequest,
+    InstallResponse, PoolId, ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse,
+    RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
+    RunPoolMaintenanceJobResponse,
 };
 use std::sync::Arc;
 
@@ -36,7 +39,7 @@ use std::sync::Arc;
         path = "/v0/maintenance/namespaces/{namespace_id}/due",
         tag = "maintenance",
         summary = "Get the namespace's due maintenance",
-        description = "Returns the maintenance that the namespace's writer has due: a fold of the WAL tail, a metadata compaction unit, an advance of the retention floor under the namespace's retention window, and, on a server that builds the grep index, index work. Each item that isn't due yet reports when it becomes due, as a Unix time in milliseconds on the server's clock, as `on_wal_growth` for a fold whose WAL tail has no commit, as `on_commit` for a retention advance on a namespace with no commit above its floor, or as `no_window` for a retention advance on a namespace without a retention window. The report is a read. It reads the namespace's current manifest and WAL tail from the store, and for a namespace with a retention window the first commit above the floor and no other commit, claims nothing, opens no writer session and writes nothing, so it costs the same whether or not the server has a writer session for the namespace (6 requests for an idle namespace whose manifest is cached). On a server that builds the grep index, the check of index work loads the namespace's newest manifest again (3 more requests), and for an active index it also reads the change feed above the index.",
+        description = "Returns the maintenance that the namespace's writer has due: a fold of the WAL tail, a metadata compaction unit, an advance of the retention floor under the namespace's retention window, and, on a server whose configuration includes the grep index (whether or not its writer builds), index work. Each item that isn't due yet reports when it becomes due, as a Unix time in milliseconds on the server's clock, as `on_wal_growth` for a fold whose WAL tail has no commit, as `on_commit` for a retention advance on a namespace with no commit above its floor, or as `no_window` for a retention advance on a namespace without a retention window. The report is a read. It reads the namespace's current manifest and WAL tail from the store, and for a namespace with a retention window the first commit above the floor and no other commit, claims nothing, opens no writer session and writes nothing, so it costs the same whether or not the server has a writer session for the namespace (6 requests for an idle namespace whose manifest is cached). On a server whose configuration includes the grep index, the check of index work loads the namespace's newest manifest again (3 more requests), and for an active index it also reads the change feed above the index.",
         params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace ID.")),
         responses(
             (status = 200, description = "The namespace's due maintenance", body = DueMaintenanceResponse),
@@ -87,7 +90,7 @@ pub(super) async fn get_due_maintenance(
         path = "/v0/maintenance/namespaces/{namespace_id}/jobs",
         tag = "maintenance",
         summary = "Run one maintenance job",
-        description = "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, or `retention_window`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, and `retention_window` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field.",
+        description = "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `metadata_compaction` result or an extension's `extension` result). It sends one HEAD for each output and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a segment twice, and an extension's result that the extension's own rules refuse (a name other than `grep` on a server that builds the grep index, an entry of another version, or an entry that moves the index back) return `invalid_request` before any store request. The outputs' HEADs run before the claim, so an install to a namespace that doesn't exist returns `refused` with `output_missing`. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs.",
         params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace ID.")),
         request_body(content = RunMaintenanceJobRequest, description = "The maintenance job to run"),
         responses(
@@ -171,8 +174,68 @@ pub(super) async fn run_maintenance_job(
             )
             .await;
         }
+        RunMaintenanceJobRequest::Install(InstallRequest { build }) => {
+            validate_extension_result(&state, &build)?;
+            let build = Build::from_request(build)
+                .map_err(|error| ApiResponseError::runtime(error.into()))?;
+            let build = &build;
+            let namespace_id = &namespace_id;
+            return run_as_writer(
+                &state.namespaces,
+                namespace_id,
+                Context::Service,
+                |namespace| async move {
+                    namespace
+                        .install(build.clone())
+                        .await
+                        .map(|outcome| {
+                            Json(RunMaintenanceJobResponse::Install(InstallResponse {
+                                namespace_id: namespace_id.clone(),
+                                outcome: outcome.into(),
+                            }))
+                        })
+                        .map_err(ApiResponseError::runtime)
+                },
+            )
+            .await;
+        }
     };
     response.map(Json).map_err(ApiResponseError::runtime)
+}
+
+/// Returns `invalid_request` for an extension's result that this server
+/// doesn't install: a result of an extension other than grep, a result of
+/// grep on a server that doesn't build the grep index, and a change that
+/// grep's own rule refuses (see [`GrepEntry::validate_change`]). The install
+/// checks only the segments that an entry lists, so the extension's rule is
+/// checked here, where a result from another process arrives.
+fn validate_extension_result(
+    state: &HttpState,
+    build: &InstallBuild,
+) -> Result<(), ApiResponseError> {
+    let InstallBuild::Extension {
+        name,
+        started_from,
+        entry,
+        ..
+    } = build
+    else {
+        return Ok(());
+    };
+    if *name != grep_extension_name() || state.grep_indexing.is_none() {
+        return Err(ApiResponseError::new(
+            ErrorCode::InvalidRequest,
+            &format!("this server doesn't install results of extension `{name}`"),
+        )
+        .with_param("/build/name"));
+    }
+    GrepEntry::validate_change(started_from.as_ref(), entry).map_err(|error| {
+        ApiResponseError::new(
+            ErrorCode::InvalidRequest,
+            &format!("invalid grep change: {error}"),
+        )
+        .with_param("/build/entry")
+    })
 }
 
 #[cfg_attr(

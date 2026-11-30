@@ -6,9 +6,9 @@ use crate::transport::QueryBuilder;
 use crate::{Client, ClientError, Result};
 use loonfs_types::{
     AdvanceRetentionRequest, AdvanceRetentionResponse, DueMaintenanceResponse, GcRequest,
-    GcResponse, ListSnapshotRecordsResponse, MetadataMaintenanceRequest,
-    MetadataMaintenanceResponse, NamespaceDiagnostics, NamespaceId, PageRequest, Pager,
-    PoolGcResponse, PoolId, ReleaseWriterSessionResponse, RetentionWindow,
+    GcResponse, InstallBuild, InstallRequest, InstallResponse, ListSnapshotRecordsResponse,
+    MetadataMaintenanceRequest, MetadataMaintenanceResponse, NamespaceDiagnostics, NamespaceId,
+    PageRequest, Pager, PoolGcResponse, PoolId, ReleaseWriterSessionResponse, RetentionWindow,
     RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
     RunPoolMaintenanceJobResponse, SetRetentionWindowRequest, SetRetentionWindowResponse,
     SnapshotId, SnapshotRecord,
@@ -48,8 +48,8 @@ impl Client {
 
     /// Returns the maintenance that the namespace's writer has due (a fold,
     /// a metadata compaction unit, a retention advance under the
-    /// namespace's window, and index work on a server that builds the grep
-    /// index), and when each item that isn't due yet becomes due
+    /// namespace's window, and index work on a server whose configuration
+    /// includes the grep index, whether or not its writer builds), and when each item that isn't due yet becomes due
     /// (maintenance API group).
     ///
     /// The report is a read, so it claims nothing.
@@ -175,6 +175,9 @@ impl Client {
     /// compacts metadata until nothing is due or the job reaches its work
     /// limit.
     ///
+    /// A server whose `writer_builds` setting is off folds the tail and runs
+    /// no compaction unit.
+    ///
     /// The runtime's options for this job include a compaction policy that
     /// the wire request has no field for, so this method takes the request
     /// body. Retrying this request starts a distinct attempt.
@@ -287,6 +290,31 @@ impl Client {
             )
             .await?;
         job_response!(response, RunMaintenanceJobResponse::RetentionWindow)
+    }
+
+    /// Installs `build`, a build result that a builder made outside the
+    /// namespace's writer, as the namespace's writer (maintenance API group).
+    ///
+    /// The server claims the namespace first when it isn't the writer. It
+    /// returns `installed` with the number of the manifest that it
+    /// published and whether a compaction unit is due on that manifest, or
+    /// `refused` with the reason. A result whose inputs are gone is refused,
+    /// including a result that an earlier attempt of this request installed,
+    /// so the caller plans again from the namespace's current manifest. The
+    /// request sends one HEAD for each output and, when it installs, one
+    /// manifest put. Retrying this request starts a distinct attempt.
+    pub async fn install(
+        &self,
+        namespace_id: &NamespaceId,
+        build: InstallBuild,
+    ) -> Result<InstallResponse> {
+        let response = self
+            .run_maintenance_job(
+                namespace_id,
+                &RunMaintenanceJobRequest::Install(InstallRequest { build }),
+            )
+            .await?;
+        job_response!(response, RunMaintenanceJobResponse::Install)
     }
 
     /// Proves the server's backing store honours the object-store contract

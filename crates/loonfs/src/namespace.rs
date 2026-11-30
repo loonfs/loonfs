@@ -10,6 +10,7 @@ use loonfs_types::Context;
 use std::fmt;
 use std::sync::Arc;
 
+mod builds;
 mod content_preparation;
 mod lifecycle;
 mod maintenance;

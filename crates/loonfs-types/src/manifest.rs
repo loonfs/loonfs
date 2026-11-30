@@ -91,6 +91,7 @@ pub struct MetadataRunRef {
 ///
 /// See [control and manifest payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MetadataSegmentRef {
     /// Namespace that stores the segment. This may be a fork source.
@@ -123,10 +124,12 @@ pub struct MetadataSegmentRef {
     /// verifies the same bytes, so the inline copy must decode byte-for-byte
     /// identical (same length and CRC32C) or the manifest is corrupt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub filter_inline: Option<String>,
     /// Where the segment's extent filter lives and how to verify it. Present
     /// exactly when `family` is `content_layouts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub extent_filter_block: Option<BlockHandle>,
 }
 
@@ -138,6 +141,7 @@ pub struct MetadataSegmentRef {
 /// The extension decodes those members itself, and it rejects a member that
 /// it doesn't define, so core keeps unknown members instead of rejecting them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ExtensionEntry {
     /// The version of the extension's format, which governs the entry's other
     /// members and the rows of its segments.
@@ -190,6 +194,7 @@ impl ExtensionEntry {
 /// See [Control and manifest
 /// payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionRunRef {
     /// The run's number, which only the extension interprets.
@@ -206,6 +211,7 @@ pub struct ExtensionRunRef {
 /// same names. See [Control and manifest
 /// payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ExtensionSegmentRef {
     /// The namespace that stores the segment, which can be a fork's source.
@@ -231,6 +237,7 @@ pub struct ExtensionSegmentRef {
     /// The filter block's stored bytes inlined as hex, present when the
     /// filter is small.
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub filter_inline: Option<String>,
 }
 

@@ -27,7 +27,11 @@ impl Scheduler {
     /// that the first read finds deleted or missing gets no operation and no
     /// index read, and that isn't a failure.
     ///
-    /// A fold or a compaction unit gets a `metadata` operation. A retention
+    /// A fold or a compaction unit gets a `metadata` operation. When the
+    /// runtime's writer sessions don't build (see
+    /// [`LoonFs::writer_builds`](loonfs::LoonFs::writer_builds)), only a fold
+    /// that is due now gets one, and the round reads no index item, so it
+    /// opens no session for work that the session wouldn't do. A retention
     /// advance under the namespace's window that is due now, or whose time
     /// has passed, gets an advance after the metadata operation. A time that
     /// has passed means that a commit old enough for the window is still in
@@ -43,7 +47,8 @@ impl Scheduler {
             return;
         };
         let stop = &inner.stop;
-        if due.fold == FoldDue::Now || due.compaction {
+        let builds = inner.namespaces.runtime().writer_builds();
+        if due.fold == FoldDue::Now || (due.compaction && builds) {
             self.send(
                 namespace_id,
                 MaintenanceCall::Metadata,
@@ -72,7 +77,7 @@ impl Scheduler {
             )
             .await;
         }
-        let Some(grep) = &inner.grep else {
+        let Some(grep) = inner.grep.as_ref().filter(|_| builds) else {
             return;
         };
         if self.read_index_due(grep, namespace_id).await == Some(true) {

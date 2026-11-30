@@ -7,6 +7,7 @@ use loonfs::publish::{
     MAX_COMMIT_PRECONDITIONS,
 };
 use loonfs_client::{ClientError, NamespacePath, PutFileOptions};
+use loonfs_http::{DEFAULT_MAX_CONCURRENT_DOWNLOADS, DEFAULT_MAX_CONCURRENT_UPLOADS};
 use loonfs_test_support::ids::namespace_id;
 use loonfs_types::{
     CommitId, CommitSeq, DestinationBehavior, EntryInodeKind, API_GROUP_FILESYSTEM_V0,
@@ -187,7 +188,7 @@ async fn capabilities_endpoint_advertises_capabilities() {
     for (limit, expected) in [
         (
             LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES,
-            config.max_upload_bytes.get(),
+            config.max_upload_bytes,
         ),
         (
             LIMIT_UPLOAD_COMPLETE_MAX_REQUEST_BODY_BYTES,
@@ -196,18 +197,15 @@ async fn capabilities_endpoint_advertises_capabilities() {
         (LIMIT_COMMIT_MAX_REQUEST_BODY_BYTES, 2 * 1024 * 1024),
         (
             LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES,
-            config.max_download_bytes.map_or(
-                loonfs::DEFAULT_MAX_READ_CONTENT_BYTES,
-                std::num::NonZeroU64::get,
-            ),
+            config.runtime.max_read_content_bytes,
         ),
         (
             LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS,
-            config.max_concurrent_uploads.get() as u64,
+            DEFAULT_MAX_CONCURRENT_UPLOADS.get() as u64,
         ),
         (
             LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS,
-            config.max_concurrent_downloads.get() as u64,
+            DEFAULT_MAX_CONCURRENT_DOWNLOADS.get() as u64,
         ),
         (LIMIT_COMMIT_MAX_OPERATIONS, MAX_COMMIT_OPERATIONS as u64),
         (

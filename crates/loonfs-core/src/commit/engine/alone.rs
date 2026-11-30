@@ -168,28 +168,29 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         Ok(report)
     }
 
-    /// Installs an extension's build result. The install checks its outputs with their
-    /// HEADs (see [`NamespaceStore::verify_extension_outputs`](crate::namespace::store::NamespaceStore::verify_extension_outputs)),
+    /// Installs `build`, a build result of either kind. The install checks
+    /// its outputs with their HEADs (see
+    /// [`NamespaceStore::verify_build`](crate::namespace::store::NamespaceStore::verify_build)),
     /// and publishes its change as one publication of this session's lane
-    /// (see [`NamespaceStore::install_extension_in_turn`](crate::namespace::store::NamespaceStore::install_extension_in_turn)).
-    /// A build of another namespace returns `invalid_request` before the
-    /// session claims anything (see [`ExtensionBuild::ensure_for`](crate::manifest::extension::ExtensionBuild::ensure_for)).
-    pub async fn install_extension(
+    /// (see [`NamespaceStore::install_in_turn`](crate::namespace::store::NamespaceStore::install_in_turn)).
+    /// A build of another namespace returns `invalid_request` from the check
+    /// of its outputs, before the session claims anything.
+    pub async fn install(
         &mut self,
-        build: crate::manifest::extension::ExtensionBuild,
-    ) -> crate::Result<UnitReport<crate::manifest::extension::ExtensionPublication>> {
-        build.ensure_for(&self.namespace.namespace_id)?;
-        let verified = match self.namespace.verify_extension_outputs(build).await? {
+        build: crate::Build,
+    ) -> crate::Result<UnitReport<crate::InstallTurnOutcome>> {
+        let verified = match self.namespace.verify_build(build).await? {
             Ok(verified) => verified,
-            Err(refused) => return Ok(UnitReport::from_store(refused)),
+            Err(refusal) => {
+                return Ok(UnitReport::from_store(crate::InstallTurnOutcome::Refused(
+                    refusal,
+                )))
+            }
         };
         let lane = self.publication_lane();
         let mut guard = lane.lock().await;
         let turn = self.lane_turn(&mut guard).await?;
-        let report = self
-            .namespace
-            .install_extension_in_turn(turn, &verified)
-            .await?;
+        let report = self.namespace.install_in_turn(turn, &verified).await?;
         drop(guard);
         self.follow_alone();
         Ok(report)

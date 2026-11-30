@@ -20,18 +20,6 @@ LOONFS_AUTH_TOKEN=dev-token loonfs --no-input profile create remote default \
   --server-url http://127.0.0.1:9400
 ```
 
-## Run it in a container
-
-Every release publishes the server image as `ghcr.io/loonfs/loonfs-server:vX.Y.Z`. One image manifest covers both `linux/amd64` and `linux/arm64`.
-
-```bash
-docker run --rm -p 9400:9400 \
-  -v /etc/loonfs/server.toml:/etc/loonfs/config.toml:ro \
-  ghcr.io/loonfs/loonfs-server:vX.Y.Z
-```
-
-The image reads its config from `/etc/loonfs/config.toml` and runs as uid 10001. [Running it in a container](docs/self-hosting.md#running-it-in-a-container) covers the secrets, the mounts, the shutdown timeout, and how to build the same image from this crate's `Dockerfile`.
-
 ## Configuration
 
 The `config/` directory contains one example config for each object store: `local_fs`, `aws_s3`, `gcp_gcs`, `cloudflare_r2`, and `azure_blob`. Each one documents the provider credentials and the optional server settings. Copy the one for your store and edit it.
@@ -80,7 +68,3 @@ If your container host can't mount a config file, you can pass the same TOML in 
 Read [Self-hosting LoonFS](docs/self-hosting.md) for the topology, a minimal config, the probes, logging, the SSD tier of the metadata cache, upgrades, and what a one-writer deployment doesn't do.
 
 If your application submits filesystem changes on behalf of its users, read [Actor attribution](docs/actor-attribution.md).
-
-Every release publishes the Helm chart as `oci://ghcr.io/loonfs/charts/loonfs-server`, at the same version as the server it runs. The chart's source is in [`deploy/helm/loonfs-server`](deploy/helm/loonfs-server). It deploys one pod and one Service, and nothing else.
-
-To check an installation from the outside, run [`scripts/smoke-test.sh`](scripts/smoke-test.sh). To check the image, run [`scripts/test-image.sh`](scripts/test-image.sh).

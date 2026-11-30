@@ -32,7 +32,7 @@ Several runtimes in one process can share one `MetadataCache` and one `Execution
 
 ## Maintenance
 
-A writable session keeps its own namespace's metadata compact. When its WAL tail reaches the fold threshold, the session folds the tail into metadata segments, and after each fold that publishes a manifest, it runs compaction units over the namespace while one is due. The runtime starts no other maintenance by itself.
+A writable session keeps its own namespace's metadata compact. When its WAL tail reaches the fold threshold, the session folds the tail into metadata segments, and after each fold that publishes a manifest, it runs compaction units over the namespace while one is due. A runtime whose `RuntimeConfig::writer_builds` is `false` runs no compaction unit, in the session or in a maintenance call, and leaves the units to builders, which build them through `Namespace::build_compaction_unit` on a read-only handle and hand the results to the writer's `Namespace::install`. The runtime starts no other maintenance by itself.
 
 A host that needs more maintenance, such as folding a tail that stopped growing, finishing compaction that a session left due after its last fold, or collecting garbage, calls the methods of the `Maintenance` value that `LoonFs::maintenance` returns, on a schedule of its own. (The maintenance scheduler in `loonfs-http` does this, and `loonfs-server` runs it.) Each namespace has one fold path and one compaction path in a runtime, which the session and every maintenance call share, so a call waits for a fold or a compaction unit in progress instead of repeating it.
 

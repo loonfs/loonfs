@@ -1,11 +1,10 @@
 //! The maintenance that a namespace's writer session publishes: WAL folds,
-//! metadata compaction, retention, and the installs of an extension's
-//! entry.
+//! metadata compaction, retention, and the bases of an extension's changes.
 //!
 //! Derived indexes aren't in this module or this crate. `loonfs-grep` builds
 //! its own segments through the runtime's public reads and snapshot calls,
-//! installs its entry through [`Namespace::install_extension`], and its
-//! hosts drive it.
+//! installs its entry through [`Namespace::install`], and its hosts drive
+//! it.
 
 use crate::publisher::AdmittedMaintenance;
 use crate::publisher::{FoldWhen, NamespaceFold};
@@ -17,9 +16,7 @@ use crate::{
     SetRetentionWindowResponse, Writable,
 };
 use loonfs_core::control::LoadedManifest;
-use loonfs_core::{
-    ExtensionBasis, ExtensionBuild, ExtensionPublication, PlannedFloor, RetentionTail,
-};
+use loonfs_core::{ExtensionBasis, PlannedFloor, RetentionTail};
 use loonfs_types::CommitSeq;
 
 impl Namespace<Writable> {
@@ -38,6 +35,12 @@ impl Namespace<Writable> {
 
     /// Folds the WAL tail when a fold is due, and then runs size-tiered
     /// compaction units while a unit is due.
+    ///
+    /// A runtime whose [`RuntimeConfig::writer_builds`](crate::RuntimeConfig::writer_builds)
+    /// is `false` folds when a fold is due and runs no compaction unit, so
+    /// the call reports only that fold, and its outcome is
+    /// [`MetadataMaintenanceOutcome::CaughtUp`] when no fold is due and none
+    /// waits for the fold age, even when a compaction unit is due.
     ///
     /// A fold is due at `max_wal_tail_objects` WAL objects, at
     /// [`FOLD_AT_WAL_BYTES`](loonfs_core::limits::FOLD_AT_WAL_BYTES) of
@@ -394,43 +397,6 @@ impl Namespace<Writable> {
             .await
     }
 
-    /// Installs `build`, an extension's build result, as this session, which
-    /// claims the writer epoch first when it has none and the build's
-    /// outputs pass their checks.
-    ///
-    /// The install sends one HEAD for each segment that the build's new
-    /// entry lists with a descriptor that its starting entry doesn't list,
-    /// and refuses the build
-    /// when one of them is missing, has another checksum or owner than its
-    /// descriptor records, or has no modification time. It then publishes
-    /// the new entry as the extension's entry and changes nothing else. The
-    /// publication is one of the session's lane, so it builds on the
-    /// session's newest published manifest, such as the session's own fold,
-    /// with one put. When that manifest has another entry than the one that
-    /// the build started from, the install publishes nothing, and the
-    /// session's check confirms its position before the call returns
-    /// [`ExtensionPublication::Refused`]. When a manifest that another writer
-    /// published is in the way, the call returns `writer_fenced`. A build
-    /// planned from another namespace returns `invalid_request` before
-    /// anything is claimed. A close, a fence or the runtime's shutdown ends
-    /// the HEADs and the wait for the lane at once, and the call returns the
-    /// session's refusal (`writer_session_closed`, `writer_fenced` or
-    /// `shutting_down`). After a publication, this runtime's next read of
-    /// the namespace starts from the published manifest or a newer one. See
-    /// [Extensions](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#124-extensions).
-    pub async fn install_extension(&self, build: ExtensionBuild) -> Result<ExtensionPublication> {
-        trace::in_operation(
-            operation_span!(self.core, "install_extension", self.namespace_id),
-            async {
-                match self.session().admit() {
-                    Ok(admitted) => admitted.install_extension(build).await,
-                    Err(error) => Err(error.into()),
-                }
-            },
-        )
-        .await
-    }
-
     /// Sets the namespace's retention window as this session, which claims
     /// the writer epoch first when it has none and the window changes.
     ///
@@ -471,7 +437,7 @@ impl Namespace<Writable> {
     ///
     /// The extension plans its change from the basis's entry, writes its
     /// segments, and then installs the change with
-    /// [`Self::install_extension`], which builds on the same position, so the
+    /// [`Self::install`], which builds on the same position, so the
     /// change and its publication start from the same manifest. The extension
     /// can return a result from the basis without a put, such as a refusal,
     /// so the session's check, the check that a strong read makes, confirms

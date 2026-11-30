@@ -14,9 +14,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  IMAGE_NAME: ghcr.io/loonfs/loonfs-server
-  CHART_PATH: crates/loonfs-server/deploy/helm/loonfs-server
-  CHART_REGISTRY: oci://ghcr.io/loonfs/charts
 
 jobs:
   prepare:
@@ -73,23 +70,6 @@ jobs:
           expected_tag="v$VERSION"
           if [ "$TAG_NAME" != "$expected_tag" ]; then
             echo "release tag $TAG_NAME does not match workspace version $expected_tag" >&2
-            exit 1
-          fi
-
-      # The chart version and default server image must match the release.
-      - name: Validate chart version matches workspace version
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          chart="$CHART_PATH/Chart.yaml"
-          chart_version="$(sed -n 's/^version: *//p' "$chart" | tr -d '"')"
-          app_version="$(sed -n 's/^appVersion: *//p' "$chart" | tr -d '"')"
-          if [ "$chart_version" != "$VERSION" ]; then
-            echo "chart version $chart_version does not match workspace version $VERSION" >&2
-            exit 1
-          fi
-          if [ "$app_version" != "$VERSION" ]; then
-            echo "chart appVersion $app_version does not match workspace version $VERSION" >&2
             exit 1
           fi
 
@@ -159,208 +139,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Build and test each architecture natively before tagging the combined image.
-  server-image:
-    name: Build server image ${{ matrix.arch }}
-    needs: prepare
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-      packages: write
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-latest
-            arch: amd64
-            platform: linux/amd64
-          - runner: ubuntu-24.04-arm
-            arch: arm64
-            platform: linux/arm64
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Log in to ghcr.io
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Build and push by digest
-        id: build
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: crates/loonfs-server/Dockerfile
-          platforms: ${{ matrix.platform }}
-          tags: ${{ env.IMAGE_NAME }}
-          # Keep attestation entries out of the combined platform manifest.
-          provenance: false
-          outputs: type=image,push-by-digest=true,name-canonical=true,push=true
-
-      - name: Test the published image by digest
-        env:
-          LOONFS_IMAGE: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
-        run: |
-          docker pull "$LOONFS_IMAGE"
-          crates/loonfs-server/scripts/test-image.sh
-
-      - name: Record the digest for the manifest
-        env:
-          ARCH: ${{ matrix.arch }}
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          case "$DIGEST" in
-            sha256:*) ;;
-            *)
-              echo "the build reported no image digest: $DIGEST" >&2
-              exit 1
-              ;;
-          esac
-          mkdir -p digests
-          echo "$DIGEST" > "digests/$ARCH"
-
-      - name: Upload the digest
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: server-image-digest-${{ matrix.arch }}
-          path: digests/${{ matrix.arch }}
-          if-no-files-found: error
-          retention-days: 1
-
-  server-image-manifest:
-    name: Publish server image
-    needs: [prepare, server-image]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      tag: ${{ steps.manifest.outputs.tag }}
-      digest: ${{ steps.manifest.outputs.digest }}
-      platforms: ${{ steps.manifest.outputs.platforms }}
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: digests
-          pattern: server-image-digest-*
-          merge-multiple: true
-
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - name: Log in to ghcr.io
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Create the multi-platform manifest
-        id: manifest
-        shell: bash
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          tag="$IMAGE_NAME:v$VERSION"
-          docker buildx imagetools create --tag "$tag" \
-            "$IMAGE_NAME@$(cat digests/amd64)" \
-            "$IMAGE_NAME@$(cat digests/arm64)"
-
-          digest="$(docker buildx imagetools inspect "$tag" --format '{{ .Manifest.Digest }}')"
-          case "$digest" in
-            sha256:*) ;;
-            *)
-              echo "the published manifest reported no digest: $digest" >&2
-              exit 1
-              ;;
-          esac
-
-          raw="$(docker buildx imagetools inspect "$tag" --raw)"
-          platforms="$(jq -r '[.manifests[] | "\(.platform.os)/\(.platform.architecture)"] | join(", ")' <<<"$raw")"
-          for required in linux/amd64 linux/arm64; do
-            case ", $platforms, " in
-              *", $required, "*) ;;
-              *)
-                echo "the published manifest does not carry $required: $platforms" >&2
-                exit 1
-                ;;
-            esac
-          done
-
-          {
-            echo "tag=$tag"
-            echo "digest=$digest"
-            echo "platforms=$platforms"
-          } >> "$GITHUB_OUTPUT"
-
-  helm-publish:
-    name: Publish Helm chart
-    needs: prepare
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    outputs:
-      version: ${{ steps.push.outputs.version }}
-      digest: ${{ steps.push.outputs.digest }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ needs.prepare.outputs.source_sha }}
-
-      # Rendering requires a Secret name, but does not read the Secret.
-      - name: Lint the chart
-        run: helm lint "$CHART_PATH" --set config.existingSecret=release
-
-      - name: Package the chart
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          helm package "$CHART_PATH" \
-            --version "$VERSION" \
-            --app-version "$VERSION" \
-            --destination dist
-
-      - name: Log in to ghcr.io
-        shell: bash
-        env:
-          REGISTRY_USER: ${{ github.actor }}
-          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          printf '%s' "$REGISTRY_TOKEN" \
-            | helm registry login ghcr.io --username "$REGISTRY_USER" --password-stdin
-
-      - name: Push the chart
-        id: push
-        shell: bash
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          package="dist/loonfs-server-$VERSION.tgz"
-          test -f "$package"
-          helm push "$package" "$CHART_REGISTRY" 2>&1 | tee push.log
-          digest="$(sed -n 's/^Digest: *//p' push.log | tr -d '[:space:]')"
-          case "$digest" in
-            sha256:*) ;;
-            *)
-              echo "helm push reported no chart digest" >&2
-              exit 1
-              ;;
-          esac
-          {
-            echo "version=$VERSION"
-            echo "digest=$digest"
-          } >> "$GITHUB_OUTPUT"
-
   publish:
     name: Publish release assets
-    # Upload assets only after all binaries, images, and the chart succeed.
-    needs: [prepare, build, server-image-manifest, helm-publish]
+    # Upload assets only after every binary succeeds.
+    needs: [prepare, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -376,11 +158,6 @@ jobs:
         working-directory: dist
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
-          IMAGE_TAG: ${{ needs.server-image-manifest.outputs.tag }}
-          IMAGE_DIGEST: ${{ needs.server-image-manifest.outputs.digest }}
-          IMAGE_PLATFORMS: ${{ needs.server-image-manifest.outputs.platforms }}
-          CHART_VERSION: ${{ needs.helm-publish.outputs.version }}
-          CHART_DIGEST: ${{ needs.helm-publish.outputs.digest }}
         run: |
           expected=(
             loonfs-aarch64-apple-darwin.tar.gz
@@ -404,29 +181,11 @@ jobs:
           fi
           sha256sum "${expected[@]}" > SHA256SUMS
 
-          # Require the image and chart details before listing them in the release.
-          for name in IMAGE_TAG IMAGE_DIGEST IMAGE_PLATFORMS CHART_VERSION CHART_DIGEST; do
-            if [ -z "${!name}" ]; then
-              echo "the release records no $name" >&2
-              exit 1
-            fi
-          done
-
           {
             echo "LoonFS v$VERSION"
             echo
             echo "CLI archives, with their checksums in SHA256SUMS:"
             printf '  %s\n' "${expected[@]}"
-            echo
-            echo "Server image:"
-            echo "  tag:           $IMAGE_TAG"
-            echo "  digest:        $IMAGE_DIGEST"
-            echo "  architectures: $IMAGE_PLATFORMS"
-            echo
-            echo "Helm chart:"
-            echo "  chart:   $CHART_REGISTRY/loonfs-server"
-            echo "  version: $CHART_VERSION"
-            echo "  digest:  $CHART_DIGEST"
           } > ARTIFACTS.txt
           cat ARTIFACTS.txt
 

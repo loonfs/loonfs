@@ -305,7 +305,9 @@ pub trait WriterSessions: Send + Sync {
     fn forget(&self, namespace_id: &NamespaceId);
 
     /// Records that the namespace's grep index has work for the host's
-    /// maintenance.
+    /// maintenance to build. A runtime whose writer sessions don't build (see
+    /// [`LoonFs::writer_builds`](loonfs::LoonFs::writer_builds)) records
+    /// nothing, because no index step of the host builds that work.
     fn mark_index_dirty(&self, namespace_id: &NamespaceId);
 }
 
@@ -524,7 +526,8 @@ pub struct HeldNamespace<S> {
     last_opened_at_ms: u64,
     closing: Option<NamespaceClose>,
     /// Whether the grep index has work that the host's maintenance hasn't
-    /// done. The grep enable and disable routes set this flag.
+    /// built. The grep enable and disable routes set this flag, and a
+    /// runtime whose writer sessions don't build never sets it.
     pub index_dirty: bool,
     /// The host's state for the session, which [`HostState::new`] creates
     /// when the table opens the session.
@@ -840,6 +843,9 @@ impl<S: HostState> WriterSessions for Namespaces<S> {
     }
 
     fn mark_index_dirty(&self, namespace_id: &NamespaceId) {
+        if !self.runtime().writer_builds() {
+            return;
+        }
         if let Some(entry) = self.entry(namespace_id) {
             entry
                 .lock()

@@ -81,6 +81,19 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "built_through_seq",
     "captured_seq",
     "caught_up",
+    "input_runs",
+    "input_segments",
+    "inputs_gone",
+    "invalid_candidate",
+    "metadata_compaction",
+    "output_checksum_mismatch",
+    "output_missing",
+    "output_of_another_namespace",
+    "output_segments",
+    "output_too_old",
+    "output_without_timestamp",
+    "planned_ahead_of_basis",
+    "planned_from",
     "snapshot_id",
     "snapshot_not_deletable",
     "checksum",
@@ -215,6 +228,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "source_namespace_id",
     "source_parent_inode_id",
     "split_commits",
+    "started_from",
     "target_namespace_id",
     "captured_seq",
     "touched_inodes",
@@ -235,6 +249,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "wal_objects",
     "wal_tail_objects",
     "within_grace_window",
+    "writer_builds",
 ];
 
 fn replace_file_options() -> PutFileOptions {
@@ -2571,16 +2586,14 @@ async fn publish_grep_entry(
         .await
         .expect("load the basis");
     let published = namespace
-        .install_extension(loonfs::engine::ExtensionBuild::new(
-            &basis,
-            grep_extension_name(),
-            entry,
+        .install(loonfs::Build::Extension(
+            loonfs::engine::ExtensionBuild::new(&basis, grep_extension_name(), entry),
         ))
         .await
         .expect("publish the entry");
     assert!(matches!(
         published,
-        loonfs::engine::ExtensionPublication::Published { .. }
+        loonfs::InstallOutcome::Installed { .. }
     ));
 }
 
@@ -2832,6 +2845,7 @@ mod direct_download {
                 wall_clock: None,
                 execution_budget: None,
                 usage_recorder: None,
+                writer_builds: None,
                 store: Some(store),
                 direct_transfers: Some(transfers),
             },
@@ -3073,6 +3087,7 @@ mod direct_download {
                 wall_clock: None,
                 execution_budget: None,
                 usage_recorder: None,
+                writer_builds: None,
                 store: None,
                 direct_transfers: Some(DirectTransferIssuers {
                     get: LoopbackIssuer::at("http://objects"),
@@ -3557,6 +3572,7 @@ mod direct_download {
                 wall_clock: None,
                 execution_budget: None,
                 usage_recorder: None,
+                writer_builds: None,
                 store: Some(store),
                 direct_transfers: Some(DirectTransferIssuers {
                     get: LoopbackIssuer::at("http://objects"),

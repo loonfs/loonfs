@@ -27,7 +27,7 @@ async fn publish_run<S: ObjectStore + Clone>(
     let published = fixture
         .session()
         .await
-        .install_extension(crate::ExtensionBuild::new(
+        .install(crate::Build::Extension(crate::ExtensionBuild::new(
             &basis,
             grep(),
             ExtensionEntry::new(
@@ -35,13 +35,10 @@ async fn publish_run<S: ObjectStore + Clone>(
                 vec![extension_run(RunNo(0), vec![segment])],
                 serde_json::Map::new(),
             ),
-        ))
+        )))
         .await
         .expect("install");
-    assert_matches!(
-        published.value,
-        crate::ExtensionPublication::Published { .. }
-    );
+    assert_matches!(published.value, crate::InstallTurnOutcome::Published { .. });
     assert_eq!(published.basis, crate::publish::UnitBasis::Store);
 }
 

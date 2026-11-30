@@ -187,59 +187,6 @@ jobs:
         env:
           LOONFS_CONFORMANCE_SERVER_BIN: ${{ github.workspace }}/target/debug/conformance-server
 
-  # Test probes, authentication, persistence, shutdown, and the non-root user.
-  container:
-    name: container
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        with:
-          context: .
-          file: crates/loonfs-server/Dockerfile
-          tags: loonfs-server:ci
-          # Load the image into Docker for the test below.
-          load: true
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - run: crates/loonfs-server/scripts/test-image.sh
-        env:
-          LOONFS_IMAGE: loonfs-server:ci
-
-  # Validate the chart's schema, template branches, and single-writer settings.
-  helm:
-    name: helm
-    runs-on: ubuntu-latest
-    env:
-      CHART: crates/loonfs-server/deploy/helm/loonfs-server
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - run: helm version
-      - name: lint
-        run: helm lint "$CHART" --set config.existingSecret=test
-      - name: render every value combination
-        run: |
-          helm template rel "$CHART" --set config.existingSecret=test >/dev/null
-          helm template rel "$CHART" --set config.existingSecret=test --set image.tag=9.9.9 >/dev/null
-          helm template rel "$CHART" --set config.existingSecret=test \
-            --set image.digest=sha256:1111111111111111111111111111111111111111111111111111111111111111 >/dev/null
-          helm template rel "$CHART" --set config.existingSecret=test \
-            --set 'extraEnvFrom[0].secretRef.name=loonfs-server-secrets' >/dev/null
-      - name: assert the single-writer settings
-        run: |
-          rendered="$(helm template rel "$CHART" --set config.existingSecret=test)"
-          assert_line() {
-            grep -qE "$1" <<<"$rendered" || {
-              echo "FAIL: the render has no line matching $1" >&2
-              exit 1
-            }
-            echo "ok: $1"
-          }
-          assert_line '^  replicas: 1$'
-          assert_line '^    type: Recreate$'
-          assert_line '^      automountServiceAccountToken: false$'
-
   dist:
     name: dist
     runs-on: ubuntu-latest

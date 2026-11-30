@@ -71,7 +71,9 @@ pub struct LoonFs<M> {
     pub(crate) mode: M,
 }
 
-/// The mode of a runtime or a namespace handle that only reads.
+/// The mode of a runtime or a namespace handle that reads, and builds
+/// output segments that no manifest lists, without a writer session (see
+/// [`Namespace::build_compaction_unit`](crate::Namespace::build_compaction_unit)).
 #[derive(Debug, Clone, Copy)]
 pub struct ReadOnly;
 
@@ -156,7 +158,8 @@ impl<M> LoonFs<M> {
     }
 
     /// Returns a runtime over the same store client and caches, for the same
-    /// subject, that cannot write.
+    /// subject, that opens no writer session, so it commits nothing and
+    /// publishes no manifest.
     ///
     /// It sees this runtime's cache updates at once, so a host can route its
     /// reads through it. For reads driven by a different Tokio runtime, build
@@ -236,6 +239,13 @@ impl LoonFs<Writable> {
     /// [`RuntimeConfig::inline_content`](crate::RuntimeConfig::inline_content)).
     pub fn inline_content_policy(&self) -> &InlineContentPolicy {
         &self.core.config().inline_content
+    }
+
+    /// Returns whether this runtime's writer sessions build their
+    /// namespaces' compaction output and index segments (see
+    /// [`RuntimeConfig::writer_builds`](crate::RuntimeConfig::writer_builds)).
+    pub fn writer_builds(&self) -> bool {
+        self.core.config().writer_builds
     }
 
     /// Starts a writable runtime builder that constructs its object-store

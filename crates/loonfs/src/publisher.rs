@@ -33,6 +33,7 @@ mod admission;
 mod compaction;
 mod deletion;
 mod folds;
+mod install;
 mod maintenance;
 pub(crate) mod metrics;
 mod position;
@@ -51,6 +52,7 @@ use admission::PublicationAdmission;
 pub(crate) use compaction::MAX_COMPACTION_UNITS_PER_CALL;
 use folds::NamespaceTurns;
 pub(crate) use folds::{fold_due, FoldWhen, NamespaceFold, WalTailState, WhenStopped};
+use loonfs_core::control::{Held, LoadedManifest};
 use loonfs_core::publish::{
     LaneGuard, LockedWriterSessionStatus, NamespaceCommitEngine, PublicationLane, UnitStart,
     WriterSessionStatus,
@@ -65,7 +67,7 @@ pub use registry::{CloseNamespaceReport, ClosedSession, NamespaceSessionStatus};
 pub(crate) use registry::{MergeReservation, NamespaceSession, PublisherRegistry};
 use session_tasks::{SessionTask, WorkerHandle};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -143,6 +145,10 @@ struct NamespacePublisher {
     /// session's status ended it (see [`Self::record_session_end`]), so the
     /// session records its end once.
     session_end_recorded: Arc<AtomicBool>,
+    /// The number of the newest manifest of this session whose document
+    /// bytes the session recorded in a metric (see
+    /// [`Self::record_published_manifest`]), or 0 before the first.
+    recorded_manifest_no: Arc<AtomicU64>,
     /// Signals each fold of this session's namespace that publishes, so a
     /// worker waiting at the write stop wakes once that fold frees room,
     /// even when the fold task goes on to fold again.
@@ -326,6 +332,7 @@ impl NamespacePublisher {
             shared: Arc::downgrade(shared),
             stop: MaintenanceCancellation::default(),
             session_end_recorded: Arc::new(AtomicBool::new(false)),
+            recorded_manifest_no: Arc::new(AtomicU64::new(0)),
             fold_published: watch::Sender::new(()),
             turns: Arc::default(),
         }
@@ -517,10 +524,39 @@ impl NamespacePublisher {
             WriterSessionStatus::Acquired { published, .. } => published.clone(),
             _ => return,
         };
+        self.record_published_manifest(&published);
         self.context
             .runtime_core
             .head_and_wal_tail_cache()
             .confirm_or_drop_head(&self.namespace_id, &published);
+    }
+
+    /// Records the document bytes of `published`, the session's newest
+    /// published manifest, in the `loonfs.publisher.manifest_document_bytes`
+    /// metric, unless the session recorded that manifest or a later one
+    /// already.
+    ///
+    /// The releases of the lane and of the engine call this, so every
+    /// manifest that the session publishes is recorded once, at the first
+    /// release after its publication: a fold, an install, an extension
+    /// entry, a window change, a retention advance and a claim. A turn that
+    /// publishes two manifests (a claim before the turn's own publication,
+    /// or a deletion's fold before its tombstone) records the later one,
+    /// which lists what the earlier one lists, and a tombstone ends the
+    /// session's epoch, so it isn't recorded.
+    fn record_published_manifest(&self, published: &Held<LoadedManifest>) {
+        let manifest_no = published.manifest_no().0;
+        if self
+            .recorded_manifest_no
+            .fetch_max(manifest_no, Ordering::Relaxed)
+            < manifest_no
+        {
+            self.context
+                .runtime_core
+                .instruments()
+                .publisher
+                .manifest_document_bytes(published.manifest().envelope().document_bytes());
+        }
     }
 
     /// Stores the engine's position for reads, and releases the engine. The
@@ -564,10 +600,17 @@ impl NamespacePublisher {
         let recorded = self.lane.session_status().lock();
         let replaced = engine.follow_published(&recorded);
         let followed = self.read_position.follow_stored(&recorded);
+        let published = match &*recorded {
+            WriterSessionStatus::Acquired { published, .. } => Some(published.clone()),
+            _ => None,
+        };
         drop(engine);
         drop(recorded);
         drop(replaced);
         self.read_position.finish_follow(followed);
+        if let Some(published) = &published {
+            self.record_published_manifest(published);
+        }
     }
 
     /// Ends the session the first time this finds that its status ended it,

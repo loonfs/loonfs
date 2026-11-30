@@ -16,9 +16,10 @@ const MIB: usize = 1024 * 1024;
 /// workload uses on macOS.
 ///
 /// The value is for `MALLOC_ARENA_MAX=2`, `MALLOC_TRIM_THRESHOLD_=131072`, and
-/// `MALLOC_MMAP_THRESHOLD_=131072`, which the server image sets. In the lab's
-/// `local-workloads-10k` run with those settings (`20261020T052717Z`), the app
-/// drive's quiet phase stayed at 266 MiB against 76 MiB on macOS, and the
+/// `MALLOC_MMAP_THRESHOLD_=131072`, which the self-hosting guide tells a Linux
+/// deployment to set. In the lab's `local-workloads-10k` run with those
+/// settings (`20261020T052717Z`), the app drive's quiet phase stayed at
+/// 266 MiB against 76 MiB on macOS, and the
 /// peaks were 10% to 32% above macOS (122 MiB against 111 MiB for sessions
 /// turns, 323 MiB against 256 MiB for the app drive, and 298 MiB against
 /// 226 MiB for the sandbox). With glibc's defaults (`20261020T024314Z`), those

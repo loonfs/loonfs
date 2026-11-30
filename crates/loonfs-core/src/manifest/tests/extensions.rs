@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::compaction::InstallRefusal;
-use crate::manifest::{ExtensionBasis, ExtensionBuild, ExtensionPublication};
+use crate::manifest::{ExtensionBasis, ExtensionBuild};
 use crate::namespace::control::LoadedManifest;
 use crate::test_support::{writer_at, NamespaceFixture};
 use crate::DeleteNamespaceOptions;
@@ -110,16 +110,27 @@ pub(super) async fn publish_entry<S: ObjectStore + Clone>(
     let published = fixture
         .session()
         .await
-        .install_extension(ExtensionBuild::new(&basis, grep(), entry))
+        .install(crate::Build::Extension(ExtensionBuild::new(
+            &basis,
+            grep(),
+            entry,
+        )))
         .await
         .expect("install");
-    let ExtensionPublication::Published {
-        basis: published, ..
+    let crate::InstallTurnOutcome::Published {
+        manifest: published,
+        ..
     } = published.value
     else {
         panic!("no other publication races this one");
     };
-    published.find_entry(&grep()).cloned().expect("the entry")
+    published
+        .manifest()
+        .payload()
+        .extensions
+        .get(&grep())
+        .cloned()
+        .expect("the entry")
 }
 
 /// Returns the entry of `basis` with `status` as its own member and one more
@@ -299,15 +310,19 @@ async fn an_extension_install_whose_entry_the_session_replaced_is_refused() {
 
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let lost = namespace
-        .install_extension_in_lane(
+        .install_in_lane(
             &lane,
-            ExtensionBuild::new(&stale, grep(), entry_after(&stale, "lost")),
+            crate::Build::Extension(ExtensionBuild::new(
+                &stale,
+                grep(),
+                entry_after(&stale, "lost"),
+            )),
         )
         .await
         .expect("install");
     assert_matches!(
         lost.value,
-        ExtensionPublication::Refused(InstallRefusal::InputsGone)
+        crate::InstallTurnOutcome::Refused(InstallRefusal::InputsGone)
     );
     assert!(matches!(
         lost.basis,
@@ -374,14 +389,14 @@ async fn an_install_sends_one_head_for_each_segment_that_it_adds() {
     let published = fixture
         .session()
         .await
-        .install_extension(ExtensionBuild::new(
+        .install(crate::Build::Extension(ExtensionBuild::new(
             &basis,
             grep(),
             same_runs(&basis, "third"),
-        ))
+        )))
         .await
         .expect("install");
-    assert_matches!(published.value, ExtensionPublication::Published { .. });
+    assert_matches!(published.value, crate::InstallTurnOutcome::Published { .. });
     assert_eq!(
         store.counts(),
         StoreCounts::default(),
@@ -421,12 +436,16 @@ async fn an_install_that_changes_a_listed_segments_checksum_is_refused() {
     let installed = fixture
         .session()
         .await
-        .install_extension(ExtensionBuild::new(&basis, grep(), changed))
+        .install(crate::Build::Extension(ExtensionBuild::new(
+            &basis,
+            grep(),
+            changed,
+        )))
         .await
         .expect("install");
     assert_matches!(
         installed.value,
-        ExtensionPublication::Refused(InstallRefusal::OutputChecksumMismatch { object_key: refused })
+        crate::InstallTurnOutcome::Refused(InstallRefusal::OutputChecksumMismatch { object_key: refused })
             if refused == object_key
     );
     assert_eq!(
@@ -517,7 +536,11 @@ async fn an_install_whose_new_segment_fails_a_check_is_refused_and_puts_nothing(
         let installed = fixture
             .session()
             .await
-            .install_extension(ExtensionBuild::new(&basis, grep(), entry))
+            .install(crate::Build::Extension(ExtensionBuild::new(
+                &basis,
+                grep(),
+                entry,
+            )))
             .await
             .expect("install");
 
@@ -534,7 +557,7 @@ async fn an_install_whose_new_segment_fails_a_check_is_refused_and_puts_nothing(
         };
         assert_matches!(
             installed.value,
-            ExtensionPublication::Refused(refusal) if refusal == expected,
+            crate::InstallTurnOutcome::Refused(refusal) if refusal == expected,
             "{case:?}"
         );
         let heads = usize::from(case != NewSegment::OtherOwner);

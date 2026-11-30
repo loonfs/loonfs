@@ -606,7 +606,7 @@ async fn work_started_before_the_sessions_own_deletion_gets_no_turn_on_the_tombs
         .build_compaction_from(&position)
         .await
         .expect("compaction unit");
-    assert_matches!(compaction, crate::CompactionBuildOutcome::Built(_));
+    assert_matches!(compaction, crate::CompactionBuildOutcome::Built { .. });
 
     engine
         .delete_namespace_alone(
@@ -626,7 +626,7 @@ async fn work_started_before_the_sessions_own_deletion_gets_no_turn_on_the_tombs
     );
     assert_matches!(
         engine
-            .install_extension(crate::ExtensionBuild::new(
+            .install(crate::Build::Extension(crate::ExtensionBuild::new(
                 &extension,
                 loonfs_types::ExtensionName::parse("grep").expect("name"),
                 loonfs_types::format::manifest::ExtensionEntry::new(
@@ -634,7 +634,7 @@ async fn work_started_before_the_sessions_own_deletion_gets_no_turn_on_the_tombs
                     Vec::new(),
                     serde_json::Map::new(),
                 ),
-            ))
+            )))
             .await,
         Err(CoreError::NamespaceDeleted { .. })
     );

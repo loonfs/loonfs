@@ -420,10 +420,12 @@ Maintenance
     Fold the WAL tail if it's due, and compact metadata until nothing is
     due. A compaction unit can take minutes, so the command can too.
     It stops after 16 compaction units. A `due` outcome means that work
-    remains, and a later job continues it. --max-wal-tail-objects
-    overrides the default fold threshold. On an embedded profile, the
-    command runs as the namespace's writer, so it fences a server that
-    writes the namespace.
+    remains, and a later job continues it. On a server whose
+    `writer_builds` setting is false, the command folds the tail when
+    it's due and compacts nothing. --max-wal-tail-objects overrides the
+    default fold threshold. On an embedded profile, the command runs as
+    the namespace's writer, so it fences a server that writes the
+    namespace.
 
   loonfs maintenance fold
     Fold the WAL tail whatever its length, and compact metadata until
@@ -433,8 +435,8 @@ Maintenance
   loonfs maintenance due
     Show the maintenance that the namespace's writer has due: a fold of
     the WAL tail, a metadata compaction unit, a retention advance under
-    the namespace's window, and, on a server that builds the grep index,
-    index work. Each item that isn't due yet shows when it becomes due,
+    the namespace's window, and, on a server whose configuration includes
+    the grep index (whether or not its writer builds), index work. Each item that isn't due yet shows when it becomes due,
     or why it has no time. The command reads the namespace and writes
     nothing, so it claims nothing, on an embedded profile too. For
     example:
@@ -526,8 +528,11 @@ Maintenance
     returns as soon as the index is enabled. --max-steps and --deadline-ms
     limit the wait, so neither can be combined with --no-wait. When either
     limit stops the command, it exits nonzero and reports how far the index
-    got. On an embedded profile, the command runs as the namespace's
-    writer, so it fences a server that writes the namespace.
+    got. Against a server whose `writer_builds` setting is false, the
+    server only records the entry, so without a limit the command waits
+    until a builder has built the backfill. On an embedded profile,
+    the command runs as the namespace's writer, so it fences a server that
+    writes the namespace.
 
   loonfs maintenance index status
     Show whether the gram content index is disabled, backfilling, or active.

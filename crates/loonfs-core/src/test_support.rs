@@ -834,28 +834,31 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 }
 
-/// An extension's install that a test makes in a writer session's
-/// publication lane.
+/// An install that a test makes in a writer session's publication lane.
 impl<S: ObjectStore> NamespaceStore<S> {
-    /// Installs `build`, an extension's build result, as one publication of
-    /// `lane`, the lane of a writer session that has its epoch. The install checks the
-    /// build's outputs with their HEADs (see
-    /// [`NamespaceStore::verify_extension_outputs`]), and publishes in a turn
-    /// of the lane (see [`NamespaceStore::install_extension_in_turn`]).
-    pub async fn install_extension_in_lane(
+    /// Installs `build`, a build result of either kind, as one publication
+    /// of `lane`, the lane of a writer session that has its epoch. The
+    /// install checks the build's outputs with their HEADs (see
+    /// [`NamespaceStore::verify_build`]), and publishes in a turn of the lane
+    /// (see [`NamespaceStore::install_in_turn`]).
+    pub async fn install_in_lane(
         &self,
         lane: &crate::publish::PublicationLane,
-        build: crate::ExtensionBuild,
-    ) -> crate::Result<crate::publish::UnitReport<crate::ExtensionPublication>> {
-        let verified = match self.verify_extension_outputs(build).await? {
+        build: crate::Build,
+    ) -> crate::Result<crate::publish::UnitReport<crate::InstallTurnOutcome>> {
+        let verified = match self.verify_build(build).await? {
             Ok(verified) => verified,
-            Err(refused) => return Ok(crate::publish::UnitReport::from_store(refused)),
+            Err(refusal) => {
+                return Ok(crate::publish::UnitReport::from_store(
+                    crate::InstallTurnOutcome::Refused(refusal),
+                ))
+            }
         };
         let mut guard = lane.lock().await;
         let turn = guard
             .turn()
-            .expect("an extension installs in the lane of a session with its epoch");
-        self.install_extension_in_turn(turn, &verified).await
+            .expect("a build result installs in the lane of a session with its epoch");
+        self.install_in_turn(turn, &verified).await
     }
 }
 
@@ -1214,13 +1217,17 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
         position: &crate::commit::publish_view::WriterPosition,
         lane: &crate::publish::PublicationLane,
     ) -> crate::error::Result<crate::CompactionUnitOutcome> {
-        let build = match self.build_compaction_from(position).await? {
+        let (build, report) = match self.build_compaction_from(position).await? {
             crate::CompactionBuildOutcome::Ended(outcome) => return Ok(outcome),
-            crate::CompactionBuildOutcome::Built(build) => build,
+            crate::CompactionBuildOutcome::Built { build, report } => (build, report),
         };
-        let verified = match self.namespace.verify_compaction_outputs(build).await? {
+        let verified = match self
+            .namespace
+            .verify_build(crate::Build::MetadataCompaction(build.clone()))
+            .await?
+        {
             Ok(verified) => verified,
-            Err(refused) => return Ok(refused),
+            Err(refusal) => return Ok(crate::CompactionUnitOutcome::Refused(refusal)),
         };
         let mut guard = lane.lock().await;
         let turn = guard
@@ -1231,13 +1238,12 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
             position.read_basis().head.writer_epoch,
             "a compaction unit publishes in the lane of the session that its position belongs to"
         );
-        self.namespace
-            .install_compaction_in_turn(
-                turn,
-                verified,
-                &crate::compaction::MaintenanceCancellation::default(),
-            )
-            .await
+        let installed = self.namespace.install_in_turn(turn, &verified).await?;
+        Ok(crate::CompactionUnitOutcome::installed(
+            &build,
+            report,
+            &installed.value,
+        ))
     }
 
     /// Runs one metadata compaction unit planned from the position of
@@ -1248,37 +1254,36 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
         session: &mut crate::publish::NamespaceCommitEngine<T>,
     ) -> crate::error::Result<crate::CompactionUnitOutcome> {
         let position = session.load_position_alone().await?;
-        let build = match self.build_compaction_from(&position).await? {
+        let (build, report) = match self.build_compaction_from(&position).await? {
             crate::CompactionBuildOutcome::Ended(outcome) => return Ok(outcome),
-            crate::CompactionBuildOutcome::Built(build) => build,
+            crate::CompactionBuildOutcome::Built { build, report } => (build, report),
         };
         self.namespace
-            .install_compaction_in_lane(build, &session.publication_lane())
+            .install_compaction_in_lane(build, report, &session.publication_lane())
             .await
     }
 }
 
 impl<S: ObjectStore> NamespaceStore<S> {
-    /// Installs `build` as one publication of `lane`, the lane of a writer
-    /// session of this namespace that keeps its writer epoch, by checking
-    /// the build's outputs with their HEADs and publishing in a turn of the
-    /// lane, without a cancellation.
+    /// Installs `build`, a compaction unit's build result whose build wrote
+    /// `report`, as one publication of `lane`, the lane of a writer session
+    /// of this namespace that keeps its writer epoch, by checking the build's
+    /// outputs with their HEADs and publishing in a turn of the lane, and
+    /// returns how the unit ended.
     pub async fn install_compaction_in_lane(
         &self,
         build: crate::CompactionBuild,
+        report: crate::CompactionBuildReport,
         lane: &crate::publish::PublicationLane,
     ) -> crate::error::Result<crate::CompactionUnitOutcome> {
-        let verified = match self.verify_compaction_outputs(build).await? {
-            Ok(verified) => verified,
-            Err(refused) => return Ok(refused),
-        };
-        let mut guard = lane.lock().await;
-        self.install_compaction_in_turn(
-            guard.acquired_turn(),
-            verified,
-            &crate::compaction::MaintenanceCancellation::default(),
-        )
-        .await
+        let installed = self
+            .install_in_lane(lane, crate::Build::MetadataCompaction(build.clone()))
+            .await?;
+        Ok(crate::CompactionUnitOutcome::installed(
+            &build,
+            report,
+            &installed.value,
+        ))
     }
 }
 
