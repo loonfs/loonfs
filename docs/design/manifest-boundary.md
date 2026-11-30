@@ -182,7 +182,7 @@ The storage format changes in these sections:
 - [Snapshot cleanup](../specs/format.md#117-snapshot-cleanup) finds a fork's target without a hint and treats a retired target as a target with no manifest, and [Content roots](../specs/format.md#119-content-roots) describes a retired member.
 - [Alternatives considered](../specs/format.md#13-alternatives-considered) removes the hint raised at most once per second.
 
-The API spec's [error table](../specs/api.md#3-standard-error-contract), [Creating and forking namespaces](../specs/api.md#creating-and-forking-namespaces), [`GET /v0/namespaces/{ns}`](../specs/api.md#62-get-v0namespacesns), and [Conformance requirements](../specs/api.md#7-conformance-requirements) change. So do [Read freshness](read-freshness.md), [Pools](pools.md), [Maintenance hosting](maintenance-hosting.md), [The WAL implementation](wal-boundary.md), the [architecture](../specs/architecture.md) overview, and the [self-hosting guide](../../crates/loonfs-server/docs/self-hosting.md#background-maintenance).
+The API spec's [error table](../specs/api.md#3-standard-error-contract), [Creating and forking namespaces](../specs/api.md#creating-and-forking-namespaces), [`GET /v0/namespaces/{ns}`](../specs/api.md#62-get-v0namespacesns), and [Conformance requirements](../specs/api.md#7-conformance-requirements) change. So do [Read freshness](read-freshness.md), [Pools](pools.md), [Maintenance hosting](maintenance-hosting.md), [The WAL implementation](wal-boundary.md), and the [architecture](../specs/architecture.md) overview.
 
 In the glossary, "Hint" is removed, an entry defines "Manifest boundary", and "Manifest", "Control object", "Namespace tombstone", "Namespace retirement", "Revalidation bound", and "Collection pass" change.
 

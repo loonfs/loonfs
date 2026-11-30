@@ -168,7 +168,7 @@ fn grep_request(query: GrepQuery) -> Result<GrepRequest, ApiResponseError> {
 pub(super) async fn grep_queries_not_served() -> ApiResponseError {
     ApiResponseError::not_supported(
         FEATURE_QUERY_GREP,
-        "this deployment does not serve grep queries; set `[grep].serve_queries` to `true`",
+        "this deployment does not serve grep queries",
     )
 }
 

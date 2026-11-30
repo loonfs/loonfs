@@ -1,6 +1,6 @@
 # loonfs-grep
 
-`loonfs-grep` implements LoonFS's optional gram index, which `loonfs grep` uses to search file content. A namespace's index state is grep's entry in the namespace manifest, which lists the index's segments. The segments are stored under `namespaces/{owner_namespace_id}/extensions/grep/segments/`. You need this crate only if you're writing a host (the program that runs the index steps). If you run `loonfs-server`, the server already runs these steps, and you configure them in its `[grep]` table (shown below). To build or collect an index by hand, use the `loonfs maintenance` commands described below.
+`loonfs-grep` implements LoonFS's optional gram index, which `loonfs grep` uses to search file content. A namespace's index state is grep's entry in the namespace manifest, which lists the index's segments. The segments are stored under `namespaces/{owner_namespace_id}/extensions/grep/segments/`. You need this crate only if you're writing a host (the program that runs the index steps). If you run `loonfs-server`, the server already runs these steps. To build or collect an index by hand, use the `loonfs maintenance` commands described below.
 
 The index records content values rather than file revisions. A "content value" is the bytes that a content reference refers to, identified by the reference's content ID and size, so the index reads and tokenizes those bytes once, however many files refer to them. Each run of index segments stores its gram postings as positions in the run's own table of content values, and a query finds the files that refer to a matching value through the index's `content_revisions` rows. The design note [Grep across a pool](../../docs/design/grep-across-a-pool.md) explains the design.
 
@@ -25,15 +25,7 @@ On an embedded profile, `maintenance index enable` runs the same steps until the
 
 The core garbage collector (`loonfs maintenance gc`) collects the index's segments that neither the current manifest nor a manifest that a snapshot keeps lists, and it counts them in the result's `deleted.extension_segments`. A query reads grep's entry from the manifest of its read view, so it sends no request for the index beyond the segment reads. [Grep extension format](../../docs/specs/format.md#appendix-d-grep-extension-format) defines the entry, its publication, and the stored layout.
 
-`GrepWorkerConfig` controls how much work one step can do, and how many steps can read and process content at once. A server reads these values from its `[grep]` table:
-
-```toml
-[grep]
-serve_queries = true
-max_files_per_step = 256
-max_content_bytes_per_step = 67108864
-max_concurrent_steps = 2
-```
+`GrepWorkerConfig` controls how much work one step can do, and how many steps can read and process content at once.
 
 Every value must be greater than zero, and `max_files_per_step` can be at most 1,000, the largest page a build step reads. The host builds one `GrepStepBudget` from `max_concurrent_steps` and passes it to `GrepWorker::new`. When a build or reorganize step finds work to do, it waits for one of the budget's permits before it reads file content or index segments, and it keeps the permit until it writes its segments. A step that finds the index up to date, or finds nothing to reorganize, doesn't take a permit. `GrepStepBudget::stats` reports how many steps are running and how many are waiting, and `GrepWorker::publication_stats` counts the worker's publications of grep's entry by how each one ended (published, or refused by the install).
 

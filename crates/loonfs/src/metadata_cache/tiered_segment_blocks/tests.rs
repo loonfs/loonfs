@@ -529,8 +529,7 @@ async fn closing_the_tier_writes_its_queue_and_stops_taking_writes() {
 
 /// Checks that the tier charges a block smaller than 4 KiB as 4 KiB, so a
 /// budget of 64 times 4 KiB filled with blocks of one byte keeps at most 64
-/// of them, the number that the sizing formula's estimate of the index
-/// assumes.
+/// of them.
 #[tokio::test]
 async fn a_budget_full_of_tiny_blocks_keeps_at_most_one_block_for_each_4_kib() {
     const SLOTS: usize = 64;

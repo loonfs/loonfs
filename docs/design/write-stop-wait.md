@@ -50,8 +50,6 @@ No object, field, or bound in the format changes. In the format specification, s
 
 In the API specification's [Standard error contract](../specs/api.md#3-standard-error-contract), `maintenance_required` stays an error, and its row describes the deadline case (the wait passed, and the commit wasn't committed). The code stays out of automatic retry and without `Retry-After`, because a retry would wait again for a fold that isn't finishing, and `commit_queue_full` keeps `Retry-After: 1`. [Commit responses and safe retry](../specs/api.md#52-commit-responses-and-safe-retry) says that commits at the write stop wait.
 
-The [self-hosting guide](../../crates/loonfs-server/docs/self-hosting.md#resource-sizing) describes the wait in its publication admission, inline tail limit, and `request_deadline_ms` paragraphs.
-
 ## Alternatives considered
 
 Refuse commits at the stop. Each client then runs the wait that the runtime could run, and every SDK repeats it. A `Retry-After` hint or a route that waits for the fold still leaves a retry loop in every client.

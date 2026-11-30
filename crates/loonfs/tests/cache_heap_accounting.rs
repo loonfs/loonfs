@@ -1,8 +1,7 @@
 //! Checks that the metadata segment cache, the manifest cache, the head
 //! cache, and the WAL-tail cache charge their budgets with the heap that
 //! their contents use, and that the index of the segment cache's SSD tier
-//! allocates no more for each block than the server's sizing formula
-//! estimates.
+//! allocates no more for each block than `SSD_INDEX_ENTRY_BYTES`.
 //!
 //! This binary counts every allocation, so it keeps a process of its own.
 //! Heap here means the bytes the program asks the allocator for; allocator
@@ -528,8 +527,7 @@ fn invalidating_and_inserting_one_long_key_stays_within_the_small_entry_bound() 
 }
 
 /// Checks that the SSD tier's index allocates at most
-/// `SSD_INDEX_ENTRY_BYTES` for each block on disk, the cost that the
-/// server's sizing formula multiplies by its estimate of the blocks.
+/// `SSD_INDEX_ENTRY_BYTES` for each block on disk.
 ///
 /// The test marks each block recently used once, as a hit in memory does,
 /// so the recency queue keeps a ghost position for each entry, and 16,385
@@ -576,8 +574,7 @@ fn ssd_index_entries_stay_within_the_sizing_estimate() {
 }
 
 /// Checks that the index of an SSD tier whose budget is full of blocks of
-/// one byte stays within the sizing formula's term for the index, which
-/// assumes one entry for each 4 KiB of the budget.
+/// one byte stays within one entry for each 4 KiB of the budget.
 ///
 /// The tier charges a block smaller than 4 KiB as 4 KiB, so a budget of
 /// 4,096 slots keeps about 3,966 blocks of one byte (each entry is also

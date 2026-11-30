@@ -76,10 +76,10 @@ The format's requirements don't cover caches, because the caches belong to the r
 
 The API specification leaves caches to the implementation. The documentation that describes them says:
 
-- The Rust API's documentation of `max_head_bytes` and `max_wal_tail_bytes`, and the server's [self-hosting guide](../../crates/loonfs-server/docs/self-hosting.md), describe the head budget (16 MiB by default) and the tail budget (64 MiB by default in the Rust API) as two settings. The guide says that a session keeps its own tail in memory until a fold moves it into segments.
+- The Rust API's documentation of `max_head_bytes` and `max_wal_tail_bytes` describes the head budget (16 MiB by default) and the tail budget (64 MiB by default in the Rust API) as two settings.
 - The server reports evictions of heads in `loonfs_head_cache_evictions_total` and evictions of tails in `loonfs_wal_tail_cache_evictions_total`, each in its cache's family of counters.
 - The `loonfs.publisher.tail_replays` counter records a publish that reads the WAL tail from the store, and an eviction isn't one of its causes.
-- The documentation of `max_completed_upload_session_bytes` describes LRU eviction, and the self-hosting guide's table of caches lists the completed-session budget as 32 MiB.
+- The documentation of `max_completed_upload_session_bytes` describes LRU eviction.
 
 ## Alternatives considered
 
