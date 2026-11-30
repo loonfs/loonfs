@@ -1,4 +1,5 @@
-//! In-memory objects with a selectable provider checksum algorithm.
+//! In-memory objects with a selectable provider checksum algorithm, dated by
+//! the system clock as a provider dates them.
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -7,7 +8,7 @@ use loonfs_objectstore::{
     ByteRange, ListedObject, ObjectBody, ObjectMetadata, ObjectStore, ObjectStoreError, PutMode,
     Result,
 };
-use loonfs_types::{Checksum, ChecksumAlgorithm, EffectiveLimit, Page};
+use loonfs_types::{Checksum, ChecksumAlgorithm, EffectiveLimit, Page, SystemWallClock, WallClock};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
@@ -17,7 +18,8 @@ struct Objects {
     version: u64,
 }
 
-/// Stores the checksum computed at each write alongside its bytes.
+/// Stores the checksum computed at each write alongside its bytes, and the
+/// system clock's time of the write as the object's modification time.
 #[derive(Debug)]
 pub struct MemoryStore {
     algorithm: ChecksumAlgorithm,
@@ -114,7 +116,7 @@ impl ObjectStore for MemoryStore {
             etag: Some(objects.version.to_string()),
             version: None,
             size_bytes: bytes.len() as u64,
-            last_modified_at_ms: Some(0),
+            last_modified_at_ms: Some(SystemWallClock.now_ms()),
             checksum: Some(Checksum::compute(self.algorithm, &bytes)),
         };
         objects.entries.insert(

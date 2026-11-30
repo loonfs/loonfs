@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub(crate) enum CompactionOutcome {
     Completed,
     Failed,
-    Abandoned,
+    Refused,
     Cancelled,
 }
 
@@ -21,7 +21,7 @@ impl MetricLabel for CompactionOutcome {
     const VALUES: &'static [Self] = &[
         Self::Completed,
         Self::Failed,
-        Self::Abandoned,
+        Self::Refused,
         Self::Cancelled,
     ];
 
@@ -29,7 +29,7 @@ impl MetricLabel for CompactionOutcome {
         match self {
             Self::Completed => "completed",
             Self::Failed => "failed",
-            Self::Abandoned => "abandoned",
+            Self::Refused => "refused",
             Self::Cancelled => "cancelled",
         }
     }
@@ -176,7 +176,7 @@ impl CompactionInstruments {
                 }
                 CompactionOutcome::Completed
             }
-            Ok(CompactionUnitOutcome::Abandoned) => CompactionOutcome::Abandoned,
+            Ok(CompactionUnitOutcome::Refused(_)) => CompactionOutcome::Refused,
             Ok(CompactionUnitOutcome::Cancelled) => CompactionOutcome::Cancelled,
             Err(_) => CompactionOutcome::Failed,
         };

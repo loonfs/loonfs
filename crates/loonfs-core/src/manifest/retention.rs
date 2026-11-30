@@ -354,7 +354,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
             });
         }
         payload.retention_window_ms = retention_window_ms;
-        self.publish_manifest_in_turn(turn, payload, &clock).await?;
+        self.publish_manifest_in_turn(
+            turn,
+            payload,
+            super::publish::AddedSegments::WrittenUnderClock,
+            &clock,
+        )
+        .await?;
         Ok(UnitReport::from_store(response))
     }
 }

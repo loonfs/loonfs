@@ -5,13 +5,12 @@ use crate::compaction::group_compaction::{run_metadata_compaction, GroupCompacti
 use crate::compaction::kept_inodes::{load_kept_inode_filter, KeptInodeFilter};
 use crate::compaction::plan::{group_run_descriptors, CompactionPlacement, MetadataCompactionSpec};
 use crate::compaction::publication::input_segment_keys;
-use crate::compaction::{CompactionUnitOutcome, CompactionWrites, MaintenanceCancellation};
+use crate::compaction::{CompactionBuild, CompactionUnitOutcome, MaintenanceCancellation};
 use crate::manifest::metadata_basis_from_manifest;
 use crate::manifest::publish::encode_manifest;
 use crate::metadata::InodeRecord;
 use crate::namespace::control::LoadedManifest;
 use crate::segment::runs::{runs_newest_first, MetadataRunManifest, MetadataRunPolicy};
-use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{MetadataRow, NamespaceManifestEnvelope, RunTier};
 use loonfs_types::{
@@ -169,8 +168,9 @@ pub(crate) async fn compact_with_seed<S: ObjectStore + Clone>(
 }
 
 /// A compaction unit's output, written but not yet published, with the keys of
-/// the input segments it replaces.
+/// the input segments it replaces and the manifest that it planned from.
 pub(crate) struct RewrittenUnit {
+    planned_from: loonfs_types::format::control::ManifestRef,
     input_keys: BTreeSet<String>,
     compacted: GroupCompactionReport,
 }
@@ -189,7 +189,8 @@ pub(crate) async fn rewrite_with_seed<S: ObjectStore + ?Sized>(
         .expect("load the current manifest");
     let mut basis = metadata_basis_from_manifest(store, None, &current).segments;
     basis.manifest = seeded_manifest(&current, seed);
-    let input_keys = input_segment_keys(&basis.scan_runs, spec).expect("the spec's runs");
+    let input_keys =
+        input_segment_keys(&basis.scan_runs, spec.group(), spec.inputs()).expect("the spec's runs");
     let cancellation = MaintenanceCancellation::default();
     let compacted = run_metadata_compaction(
         &basis,
@@ -203,12 +204,13 @@ pub(crate) async fn rewrite_with_seed<S: ObjectStore + ?Sized>(
     .expect("compact")
     .expect("not cancelled");
     RewrittenUnit {
+        planned_from: current.manifest(),
         input_keys,
         compacted,
     }
 }
 
-/// Publishes `rewritten`, the output of `spec`'s window, as one publication
+/// Installs `rewritten`, the output of `spec`'s window, as one publication
 /// of the lane of `fixture`'s writer session, which claims the namespace
 /// first when it has no epoch.
 pub(crate) async fn publish_rewritten<S: ObjectStore + Clone>(
@@ -221,21 +223,16 @@ pub(crate) async fn publish_rewritten<S: ObjectStore + Clone>(
         .load_position_alone()
         .await
         .expect("load the session's position");
-    let lane = session.publication_lane();
-    let mut guard = lane.lock().await;
-    let turn = guard.turn().expect("the session has its writer epoch");
-    let namespace = fixture.namespace();
-    namespace
-        .publish_compaction_in_turn(
-            turn,
-            CompactionWrites {
-                namespace_id: namespace.namespace_id.clone(),
-                spec: spec.clone(),
-                input_keys: rewritten.input_keys,
-                report: rewritten.compacted,
-                compaction: OperationClock::start(0, super::std_timer()),
-            },
-            &MaintenanceCancellation::default(),
+    fixture
+        .namespace()
+        .install_compaction_in_lane(
+            CompactionBuild::new(
+                rewritten.planned_from,
+                spec,
+                rewritten.input_keys,
+                rewritten.compacted,
+            ),
+            &session.publication_lane(),
         )
         .await
         .expect("publish the compaction")

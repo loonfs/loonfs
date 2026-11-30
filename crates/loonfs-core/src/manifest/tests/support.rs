@@ -17,7 +17,7 @@ pub(super) use crate::compaction::publication::input_segment_keys;
 pub(super) use crate::compaction::retention::retention_clusters;
 pub(super) use crate::compaction::run_iterator::locality_of;
 pub(super) use crate::compaction::step::MaintenanceCancellation;
-pub(super) use crate::compaction::{CompactionUnitOutcome, CompactionWrites};
+pub(super) use crate::compaction::{CompactionBuild, CompactionUnitOutcome};
 pub(super) use crate::error::{CoreError, ErrorCode, MetadataProjectionLoadError};
 pub(super) use crate::metadata::{MetadataState, MetadataStateBuilder};
 pub(super) use crate::namespace::state::NamespaceReadState;
@@ -290,7 +290,8 @@ pub(super) fn compact_rows_with_retention(
 }
 
 /// Runs a unit over a plan made earlier, against the current manifest, the
-/// way `NamespaceEngine::write_metadata_compaction_unit` runs the plan it makes.
+/// way `NamespaceEngine::build_metadata_compaction_unit` runs the plan it
+/// makes, and installs it.
 ///
 /// For a test that has to do something between the plan and the compaction, which
 /// stands for other publications during a long compaction.
@@ -323,8 +324,9 @@ pub(super) async fn run_planned_compaction_under<S: ObjectStore + ?Sized>(
         .await
         .expect("load the current manifest");
     let segments = crate::manifest::metadata_basis_from_manifest(store, None, &current).segments;
-    let Some(input_keys) = input_segment_keys(&segments.scan_runs, spec) else {
-        return CompactionUnitOutcome::Abandoned;
+    let Some(input_keys) = input_segment_keys(&segments.scan_runs, spec.group(), spec.inputs())
+    else {
+        return CompactionUnitOutcome::Refused(crate::InstallRefusal::InputsGone);
     };
     let compacted = match run_metadata_compaction(
         &segments,
@@ -347,37 +349,35 @@ pub(super) async fn run_planned_compaction_under<S: ObjectStore + ?Sized>(
             namespace_id,
             &crate::test_support::writer_at("test-writer", 0),
         ),
-        CompactionWrites {
-            namespace_id: namespace_id.clone(),
-            spec: spec.clone(),
-            input_keys,
-            report: compacted,
-            compaction: OperationClock::start(0, crate::test_support::std_timer()),
-        },
+        CompactionBuild::new(current.manifest(), spec, input_keys, compacted),
         cancellation,
     )
     .await
     .expect("publish the planned unit")
 }
 
-/// Publishes `writes`, a compaction unit's output, as one publication of
+/// Installs `build`, a compaction unit's build result, as one publication of
 /// the lane of `fixture`'s writer session, which claims the namespace first
 /// when it has no epoch.
 pub(super) async fn publish_compaction_over_current<S: ObjectStore + Clone>(
     fixture: &crate::test_support::NamespaceFixture<S>,
-    writes: CompactionWrites,
+    build: CompactionBuild,
     cancellation: &MaintenanceCancellation,
 ) -> crate::error::Result<CompactionUnitOutcome> {
     let mut session = fixture.session().await;
     if session.kept_start()?.is_none() {
         session.load_position_alone().await?;
     }
+    let verified = match fixture.namespace().verify_compaction_outputs(build).await? {
+        Ok(verified) => verified,
+        Err(refused) => return Ok(refused),
+    };
     let lane = session.publication_lane();
     let mut guard = lane.lock().await;
     let turn = guard.turn().expect("the session has its writer epoch");
     fixture
         .namespace()
-        .publish_compaction_in_turn(turn, writes, cancellation)
+        .install_compaction_in_turn(turn, verified, cancellation)
         .await
 }
 
@@ -919,7 +919,12 @@ pub(super) async fn publish_once_within<S: ObjectStore + ?Sized>(
         .load_current_basis(crate::test_support::observed_now())
         .await?;
     namespace
-        .publish_manifest_from(payload, deadline, Some(&basis))
+        .publish_manifest_from(
+            payload,
+            crate::manifest::publish::AddedSegments::WrittenUnderClock,
+            deadline,
+            Some(&basis),
+        )
         .await
 }
 

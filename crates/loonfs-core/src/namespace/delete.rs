@@ -3,7 +3,7 @@
 use crate::commit::publication_lane::LaneGuard;
 use crate::commit::publish_view::WriterPosition;
 use crate::error::Result;
-use crate::manifest::publish::ManifestPublicationOutcome;
+use crate::manifest::publish::{AddedSegments, ManifestPublicationOutcome};
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
 use crate::namespace::store::NamespaceStore;
@@ -42,7 +42,8 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .payload()
             .tombstone(clock.request_at_ms());
         let head_seq = payload.head_seq;
-        self.publish_manifest_in_turn(turn, payload, clock).await?;
+        self.publish_manifest_in_turn(turn, payload, AddedSegments::WrittenUnderClock, clock)
+            .await?;
         Ok(DeleteNamespaceResponse {
             namespace_id: self.namespace_id.clone(),
             head_seq,

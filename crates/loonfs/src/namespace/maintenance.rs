@@ -65,11 +65,12 @@ impl Namespace<Writable> {
     /// unit whose put loses to another writer's claim returns
     /// `writer_fenced`. Setting
     /// `cancellation` ends a wait for a lock or a permit and drops a fold in
-    /// progress at once, and a running compaction unit stops at its next
-    /// block. A close, a fence or the runtime's shutdown sets the session's
-    /// stop, which ends the same waits and stops a running unit at its next
-    /// block, but lets a fold that has its fold permit run to its end, and
-    /// the call then returns the session's refusal: `writer_fenced`,
+    /// progress at once, a running compaction unit stops at its build's next
+    /// block, and a unit's install stops at once while it checks its outputs
+    /// or waits for its turn in the publication lane. A close, a fence or the
+    /// runtime's shutdown sets the session's stop, which ends the same waits
+    /// and stops a running unit in the same places, but lets a fold that has
+    /// its fold permit run to its end, and the call then returns the session's refusal: `writer_fenced`,
     /// `writer_session_closed` or `shutting_down`. The close and the
     /// runtime's drain wait for the call to end. A unit whose position's
     /// manifest or segments a collection deleted drops the session's
@@ -90,7 +91,7 @@ impl Namespace<Writable> {
     /// window change, an index change or a retention advance), or its close,
     /// and the server closes an idle session after
     /// `idle_session_close_after_ms`. It is
-    /// [`MetadataMaintenanceOutcome::Due`] at a work limit, after abandoned units,
+    /// [`MetadataMaintenanceOutcome::Due`] at a work limit, after refused units,
     /// on cancellation, when a compaction unit does not finish,
     /// or while a tail waits for the fold age. When the wait for the fold
     /// age is the only work left, the response's `next_due_at_ms` is the time

@@ -45,10 +45,10 @@ selected immutable runs
 sorted iterators -> family retention -> completed segment objects
                                                 |
                                                 v
-                                validate inputs and elapsed time
+                        HEAD each output, then validate inputs
                                                 |
                                                 v
-                                    publish next numbered manifest
+                     check the outputs' age, publish next numbered manifest
 ```
 
 Output segments are written with new IDs under `namespaces/{namespace_id}/segments/`, and the published descriptors reference those objects where they are. Nothing is copied from a staging prefix.
@@ -75,19 +75,19 @@ The published manifest must also pass the manifest validation in [Manifests, run
 
 ## Publication and restart
 
-This section describes how a compaction publishes its output, and what happens when a unit is abandoned or stopped.
+This section describes how a compaction publishes its output, and what happens when a unit's install is refused or a unit is stopped.
 
-A unit plans from the writer session's position and writes its output segments before it takes its turn in the session's [publication lane](../specs/glossary.md#publication-lane). In its turn, the unit checks its selected inputs and its elapsed time against the session's newest published manifest, which the session has in memory, and publishes the replacement over that manifest with one put. A fold, a retention window change, or another group's compaction that published before the unit's turn keeps the unit's inputs, so the replacement keeps the runs that the earlier publication added. If a compaction of the same group already replaced the unit's inputs, the unit returns `abandoned` without a put. A put that loses returns `writer_fenced`, because only another writer's claim can win it. Two deadlines limit the publication:
+A unit has two steps. Its build plans from the writer session's position, writes its output segments and publishes nothing, and its install publishes the result, as [Streaming compaction](../specs/format.md#104-streaming-compaction) describes. Before the unit takes its turn in the session's [publication lane](../specs/glossary.md#publication-lane), the install sends one HEAD for each output segment, which shows that the output exists with the stored checksum that its descriptor records and returns the segment's provider timestamp. In its turn, the install checks the unit's selected inputs against the session's newest published manifest, which the session has in memory, and publishes the replacement over that manifest with one put. A fold, a retention window change, or another group's compaction that published before the unit's turn keeps the unit's inputs, so the replacement keeps the runs that the earlier publication added. If a compaction of the same group already replaced the unit's inputs, the install is refused without a put. A put that loses returns `writer_fenced`, because only another writer's claim can win it. Two bounds limit the publication:
 
-- **Unit deadline.** The unit's turn starts within `METADATA_COMPACTION_BUDGET_MS` of the unit's own start. A unit past that bound returns `abandoned`.
+- **Output age.** Immediately before the put, the publication refuses the install when the oldest output's provider timestamp is more than `MAX_BUILD_OUTPUT_AGE_MS` (11 hours and 55 minutes) before the writer's clock. When the provider applies the put, a collector finds the output at most 12 hours and 5 minutes old, below the 24-hour grace window, so no collection deletes an output that the manifest lists, even one that runs between the HEADs and the put.
 - **Publication deadline.** The publication runs under one 15-minute metadata publication budget, which starts at the unit's turn. A publication past that budget fails with the publication budget error.
 
-After an abandoned unit, the same call plans its next unit from the newest manifest, and the call stops after three abandoned units in a row.
+After a refused unit, the same call plans its next unit from the newest manifest, and the call stops after three refused units in a row.
 
-Unreferenced output follows the same collection age rule whether the unit failed, was cancelled, or was abandoned.
+Unreferenced output follows the same collection age rule whether the unit failed, was cancelled, or was refused.
 
 Every unit uses one of the compaction permits in the runtime's execution budget (two by default) while it runs. An embedding application sets the limit with `ExecutionBudgetBuilder::max_concurrent_compactions`, and it can share one budget across runtimes.
 
-Shutdown cancels a unit between blocks and at finalization, so a fetch or write that's in progress finishes first. A replacement process plans again from the current manifest, instead of resuming the partial output.
+Shutdown cancels a unit's build between blocks, so a fetch or write that's in progress finishes first. It cancels the unit's install at once while the install sends its HEADs or waits for its turn in the publication lane, so a slow store doesn't delay the shutdown, and it lets an install that has started its publication run to its end. A replacement process plans again from the current manifest, instead of resuming the partial output.
 
 Why doesn't a replacement process resume the partial output? Resuming would need a record of compaction progress in the durable format. Planning again keeps that progress out of the format, and the cost is the repeated I/O.

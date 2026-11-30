@@ -54,7 +54,12 @@ async fn republish<S: ObjectStore + ?Sized>(
     let turn = guard.turn().expect("the session has its writer epoch");
     let payload = turn.basis().manifest().payload().clone();
     let published = crate::test_support::namespace_store(store, namespace_id)
-        .publish_manifest_in_turn(turn, payload, deadline)
+        .publish_manifest_in_turn(
+            turn,
+            payload,
+            crate::manifest::publish::AddedSegments::WrittenUnderClock,
+            deadline,
+        )
         .await;
     drop(guard);
     let fenced = matches!(
@@ -129,7 +134,12 @@ async fn a_lost_manifest_put_returns_writer_fenced_with_the_newer_writer() {
                 let mut payload = basis.manifest().payload().clone();
                 payload.retention_window_ms = retention_window(1).map(Into::into);
                 other
-                    .publish_manifest_from(payload, &other.start_clock(), Some(&basis))
+                    .publish_manifest_from(
+                        payload,
+                        crate::manifest::publish::AddedSegments::WrittenUnderClock,
+                        &other.start_clock(),
+                        Some(&basis),
+                    )
                     .await
                     .expect("a manifest of the session's epoch");
             }
@@ -340,11 +350,11 @@ enum Refused {
 }
 
 /// Checks that a publication of the lane whose manifest a reader would refuse
-/// panics with the validation's message before it sends any request, so the
-/// store has no manifest at that number.
+/// returns `InvalidManifestCandidate` with the validation's message before it
+/// sends any request, so the store has no manifest at that number, and that
+/// the session keeps its writer epoch.
 #[tokio::test]
-async fn a_publication_that_readers_would_refuse_panics_before_any_request() {
-    use futures::FutureExt;
+async fn a_publication_that_readers_would_refuse_returns_an_error_before_any_request() {
     use loonfs_types::format::manifest::{MetadataRunRef, RunTier};
     for refused in [Refused::SegmentInTwoRuns, Refused::TwoBaseRunsInOneGroup] {
         let directory = tempdir().expect("directory");
@@ -387,34 +397,29 @@ async fn a_publication_that_readers_would_refuse_panics_before_any_request() {
         let namespace = crate::test_support::namespace_store(&store, &namespace_id);
         let deadline = OperationClock::start(0, crate::test_support::std_timer());
         store.reset();
-        let Err(panic) = std::panic::AssertUnwindSafe(async {
-            namespace
-                .publish_manifest_in_turn(
-                    lane.lock()
-                        .await
-                        .turn()
-                        .expect("the fixture's session has its writer epoch"),
-                    payload,
-                    &deadline,
-                )
-                .await
-        })
-        .catch_unwind()
-        .await
-        else {
-            panic!("{refused:?}: a manifest that readers refuse should panic");
+        let refusal = namespace
+            .publish_manifest_in_turn(
+                lane.lock()
+                    .await
+                    .turn()
+                    .expect("the fixture's session has its writer epoch"),
+                payload,
+                crate::manifest::publish::AddedSegments::WrittenUnderClock,
+                &deadline,
+            )
+            .await
+            .expect_err("a manifest that readers refuse is an error");
+        let CoreError::InvalidManifestCandidate { message, .. } = &refusal else {
+            panic!("{refused:?}: {refusal:?}");
         };
-        let message = panic
-            .downcast_ref::<String>()
-            .expect("the assertion's message");
-        assert!(
-            message.starts_with(
-                "a candidate manifest should pass the validation of a reader's decoding"
-            ) && message.contains(expected),
-            "{refused:?}: {message}"
-        );
+        assert!(message.contains(expected), "{refused:?}: {message}");
+        assert_eq!(refusal.code(), ErrorCode::ServerError);
         let requests = store.take();
         assert!(requests.is_empty(), "{refused:?}: {requests:?}");
+        assert!(
+            lane.lock().await.turn().is_ok(),
+            "{refused:?}: the session keeps its writer epoch"
+        );
     }
 }
 
@@ -435,6 +440,7 @@ async fn a_publication_that_breaks_a_successor_rule_panics_before_its_put() {
     };
     let Err(panic) = std::panic::AssertUnwindSafe(namespace.publish_manifest_from(
         payload,
+        crate::manifest::publish::AddedSegments::WrittenUnderClock,
         &deadline,
         Some(&basis),
     ))

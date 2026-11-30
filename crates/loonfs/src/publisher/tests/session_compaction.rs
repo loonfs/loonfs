@@ -107,11 +107,18 @@ impl ParkedCompaction {
 }
 
 async fn park_a_session_compaction() -> ParkedCompaction {
+    park_a_session_compaction_at(OperationSelector::Put).await
+}
+
+/// Parks the session's compaction unit at its first request to a metadata
+/// segment that `operation` selects: its first segment write for `Put`, and
+/// its install's first HEAD of an output for `Head`.
+async fn park_a_session_compaction_at(operation: OperationSelector) -> ParkedCompaction {
     let temp_dir = tempdir().expect("tempdir");
     let store = Arc::new(BlockingStore::new(
         LocalFsStore::new(temp_dir.path()).expect("store"),
         KeyPredicate::metadata_segment(),
-        OperationSelector::Put,
+        operation,
     ));
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
@@ -139,7 +146,7 @@ async fn park_a_session_compaction() -> ParkedCompaction {
     drop(permits);
     bounded(Duration::from_secs(10), store.wait_until_blocked())
         .await
-        .expect("the compaction unit reaches its first segment write");
+        .expect("the compaction unit reaches its first parked request");
     ParkedCompaction {
         _temp_dir: temp_dir,
         store,
@@ -178,7 +185,7 @@ async fn a_session_streaming_compaction_survives_its_own_next_fold() {
     parked.store.release();
     parked.writer.drain().await.expect("the compaction settles");
     assert!(compactions(&parked.recorder, "completed") >= 1);
-    for outcome in ["abandoned", "cancelled", "failed"] {
+    for outcome in ["refused", "cancelled", "failed"] {
         assert_eq!(
             compactions(&parked.recorder, outcome),
             0,
@@ -293,6 +300,111 @@ async fn a_session_compaction_reads_no_wal_objects() {
     writer.shutdown().await.expect("shut down writer");
 }
 
+/// Checks that the session's own compaction unit after a fold goes through
+/// the install that a result built elsewhere takes. After the unit reads
+/// its inputs and writes its outputs, it sends one HEAD for each output and
+/// nothing else, then its manifest put and one read of the manifest
+/// boundary.
+#[tokio::test]
+async fn a_session_unit_after_a_fold_heads_each_output_then_puts_its_manifest() {
+    use loonfs_test_support::stores::RecordedOperation;
+
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("unit-install-requests").expect("namespace id");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+        .session_fold_at_wal_objects(FOLD_EVERY_WRITE)
+        .build()
+        .await
+        .expect("build writer");
+    let namespace = session_one_fold_short(&writer, store.inner(), namespace_id.as_str()).await;
+
+    // The unit waits for a permit while the test records the store's
+    // requests, so the requests that follow are the unit's alone.
+    let mut permits = Vec::new();
+    for _ in 0..crate::DEFAULT_MAX_CONCURRENT_COMPACTIONS.get() {
+        permits.push(writer.execution_budget().compaction_permit().await);
+    }
+    namespace
+        .put_file("/file-due", b"body", &loonfs_test_support::test_actor())
+        .await
+        .expect("put the file whose fold makes compaction due");
+    namespace.wait_for_fold().await.expect("the fold settles");
+    let before = current_manifest(store.inner(), &namespace_id).await;
+    store.reset();
+    drop(permits);
+    bounded(Duration::from_secs(30), writer.drain())
+        .await
+        .expect("the unit settles")
+        .expect("drain");
+    // The session may run more units after the first, so the test reads the
+    // first unit's requests, which end at its boundary read.
+    let requests = store.take();
+    let segments = loonfs_objectstore::keys::metadata_segment_prefix(&namespace_id);
+    let first_head = requests
+        .iter()
+        .position(|operation| matches!(operation, RecordedOperation::Head { .. }))
+        .expect("the install heads its outputs");
+    let (build, install) = requests.split_at(first_head);
+    assert!(
+        build.iter().all(|operation| {
+            operation.key().starts_with(&segments)
+                && matches!(
+                    operation,
+                    RecordedOperation::Get { .. }
+                        | RecordedOperation::GetWithMetadata { .. }
+                        | RecordedOperation::Put { .. }
+                )
+        }),
+        "the build reads its inputs and writes its outputs, and nothing else: {build:?}"
+    );
+    let mut outputs = build
+        .iter()
+        .filter(|operation| matches!(operation, RecordedOperation::Put { .. }))
+        .map(|operation| operation.key().to_owned())
+        .collect::<Vec<_>>();
+    outputs.sort();
+    assert!(!outputs.is_empty(), "the unit wrote output segments");
+    let heads = install
+        .iter()
+        .take_while(|operation| matches!(operation, RecordedOperation::Head { .. }))
+        .count();
+    let (heads, publication) = install.split_at(heads);
+    let mut headed = heads
+        .iter()
+        .map(|operation| operation.key().to_owned())
+        .collect::<Vec<_>>();
+    headed.sort();
+    assert_eq!(headed, outputs, "one HEAD for each output");
+    let publication = &publication[..publication.len().min(2)];
+    let manifest_key = loonfs_objectstore::keys::metadata_manifest_object(
+        &namespace_id,
+        &before
+            .manifest()
+            .manifest_no
+            .successor()
+            .expect("next number"),
+    );
+    let boundary_key = loonfs_objectstore::keys::boundary(&namespace_id);
+    assert_matches!(
+        publication,
+        [
+            RecordedOperation::Put {
+                key: put,
+                mode: PutMode::CreateIfAbsent,
+                ..
+            },
+            RecordedOperation::GetWithMetadata { key: read, .. },
+        ] if *put == manifest_key && *read == boundary_key,
+        "{install:?}"
+    );
+    writer.shutdown().await.expect("shut down writer");
+}
+
 #[tokio::test]
 async fn closing_a_session_cancels_its_compaction_and_returns() {
     let parked = park_a_session_compaction().await;
@@ -342,6 +454,156 @@ async fn shutdown_drains_session_compactions() {
         parked_manifest_no,
         "a cancelled job publishes nothing"
     );
+}
+
+/// Checks that a close and a shutdown while the unit's install waits for a
+/// HEAD of an output end the unit as cancelled, without waiting for that
+/// HEAD, so a slow store doesn't delay either one.
+#[tokio::test]
+async fn a_close_or_a_shutdown_during_a_units_output_checks_returns_while_the_head_is_held() {
+    for ending in ["close", "shutdown"] {
+        let parked = park_a_session_compaction_at(OperationSelector::Head).await;
+        let parked_manifest_no = parked.manifest().await.manifest().manifest_no;
+
+        let ended = async {
+            match ending {
+                "close" => {
+                    assert!(parked.namespace.clone().close().await.closed.is_some());
+                }
+                _ => parked.writer.shutdown().await.expect("shut down writer"),
+            }
+        };
+        bounded(Duration::from_secs(10), ended)
+            .await
+            .unwrap_or_else(|_| panic!("the {ending} returns while the output's HEAD is held"));
+
+        assert_eq!(compactions(&parked.recorder, "cancelled"), 1, "{ending}");
+        assert_eq!(compactions(&parked.recorder, "completed"), 0, "{ending}");
+        parked.store.release();
+        assert_eq!(
+            parked.manifest().await.manifest().manifest_no,
+            parked_manifest_no,
+            "a unit cancelled during its output checks publishes nothing"
+        );
+        if ending == "close" {
+            parked.writer.shutdown().await.expect("shut down writer");
+        }
+    }
+}
+
+/// Checks that a unit whose install waits for its turn in the publication
+/// lane, behind a fold whose manifest put is held, returns `Cancelled` once
+/// its caller cancels it, before the fold's put returns, and never takes the
+/// turn.
+#[tokio::test]
+async fn a_cancelled_unit_waiting_for_the_lane_returns_without_its_turn() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("cancelled-in-lane").expect("namespace id");
+    let store = Arc::new(BlockingStore::new(
+        RecordingStore::new(
+            LocalFsStore::new(temp_dir.path()).expect("store"),
+            KeyPredicate::metadata_segment(),
+        ),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::Put,
+    ));
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    // The session folds only when the test asks, so it starts no compaction
+    // of its own.
+    let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+        .metrics_recorder(recorder.clone())
+        .build()
+        .await
+        .expect("build writer");
+    let actor = loonfs_test_support::test_actor();
+    writer
+        .create_namespace(&namespace_id, &actor)
+        .await
+        .expect("create namespace");
+    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    for write in 0.. {
+        let runs = current_manifest(store.inner().inner(), &namespace_id)
+            .await
+            .payload()
+            .runs
+            .len();
+        if runs >= DEFAULT_MIN_COMPACTION_RUNS.get() {
+            break;
+        }
+        assert!(
+            write < 2 * DEFAULT_MIN_COMPACTION_RUNS.get(),
+            "each fold adds a run"
+        );
+        namespace
+            .put_file(&format!("/file-{write}"), b"body", &actor)
+            .await
+            .expect("put a file");
+        namespace.fold_wal().await.expect("fold the write");
+    }
+    let due = current_manifest(store.inner().inner(), &namespace_id).await;
+
+    // A fold keeps the lane while its manifest put is held.
+    namespace
+        .put_file("/held-fold", b"body", &actor)
+        .await
+        .expect("put the file whose fold is held");
+    store.block_next();
+    let fold = tokio::spawn({
+        let namespace = namespace.clone();
+        async move { namespace.fold_wal().await }
+    });
+    bounded(Duration::from_secs(10), store.wait_until_blocked())
+        .await
+        .expect("the fold's manifest put is held");
+    store.inner().reset();
+
+    // The unit builds, checks each output, and waits for the lane.
+    let cancellation = crate::MaintenanceCancellation::new();
+    let maintained = namespace.maintain_metadata_while_due(&cancellation);
+    tokio::pin!(maintained);
+    bounded(Duration::from_secs(30), async {
+        loop {
+            assert!(futures::poll!(maintained.as_mut()).is_pending());
+            let outputs = store.inner().count(OperationSelector::Put);
+            if outputs > 0 && store.inner().count(OperationSelector::Head) == outputs {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the unit checks each output");
+    assert!(futures::poll!(maintained.as_mut()).is_pending());
+    cancellation.cancel();
+    let response = bounded(Duration::from_secs(10), maintained)
+        .await
+        .expect("the unit returns while the fold keeps the lane")
+        .expect("cancellation is not a failure");
+    assert_eq!(response.outcome, crate::MetadataMaintenanceOutcome::Due);
+    assert_eq!(compactions(&recorder, "cancelled"), 1);
+    assert_eq!(
+        current_manifest(store.inner().inner(), &namespace_id)
+            .await
+            .manifest(),
+        due.manifest(),
+        "the fold's put is still held"
+    );
+
+    store.release();
+    bounded(Duration::from_secs(10), fold)
+        .await
+        .expect("the fold finishes")
+        .expect("join the fold")
+        .expect("fold");
+    let after = current_manifest(store.inner().inner(), &namespace_id).await;
+    assert_eq!(
+        after.manifest().manifest_no,
+        due.manifest().manifest_no.successor().expect("next number"),
+        "only the fold published"
+    );
+    assert_eq!(compactions(&recorder, "completed"), 0);
+    writer.shutdown().await.expect("shut down writer");
 }
 
 #[tokio::test]
@@ -481,46 +743,41 @@ async fn closing_a_session_does_not_wait_for_another_sessions_compaction() {
     writer.shutdown().await.expect("shut down writer");
 }
 
-/// Checks that the session's compaction loop stops after three abandoned
-/// units in a row. Each unit here passes its time bound while it writes its
-/// output, as a unit over a slow store would, and the next unit plans the
-/// same window from the same position, so without the limit the loop would
-/// run units without end.
+/// Checks that the session's compaction loop stops after three refused
+/// units in a row. Each unit's outputs are older than an install takes, as
+/// the outputs of a build over a slow store would be, here because the
+/// store reports every segment as written at time zero, and the next unit
+/// plans the same window from the same position, so without the limit the
+/// loop would run units without end.
 #[tokio::test]
-async fn the_compaction_loop_stops_after_three_units_past_their_time_bound() {
+async fn the_compaction_loop_stops_after_three_refused_units() {
     let temp_dir = tempdir().expect("tempdir");
-    let timer = Arc::new(ManualClock::new(0));
-    let slow = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let store = Arc::new(FailStore::matching(
+    let aged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let store = Arc::new(loonfs_test_support::stores::MetadataMapStore::new(
         LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::metadata_segment(),
         {
-            let (timer, slow) = (Arc::clone(&timer), Arc::clone(&slow));
-            let segments = KeyPredicate::metadata_segment();
-            move |operation| {
-                if slow.load(AtomicOrdering::SeqCst)
-                    && segments.matches(operation.key())
-                    && OperationSelector::Put.matches(operation.kind())
-                {
-                    timer.advance_ms(loonfs_core::limits::METADATA_COMPACTION_BUDGET_MS + 1);
+            let aged = Arc::clone(&aged);
+            move |mut metadata| {
+                if aged.load(AtomicOrdering::SeqCst) {
+                    metadata.last_modified_at_ms = Some(0);
                 }
-                false
+                metadata
             }
         },
-        InjectedError::Transport("never injected".to_owned()),
     ));
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
         .session_fold_at_wal_objects(FOLD_EVERY_WRITE)
-        .monotonic_timer(timer)
         .metrics_recorder(recorder.clone())
         .build()
         .await
         .expect("build writer");
     let namespace = session_one_fold_short(&writer, store.inner(), "slow-compaction").await;
 
-    // The unit waits for a permit until the store turns slow, so the fold's
-    // own segment writes take no time.
+    // The unit waits for a permit until the store dates every segment at
+    // time zero, so only the unit's HEADs of its outputs see that date.
     let mut permits = Vec::new();
     for _ in 0..crate::DEFAULT_MAX_CONCURRENT_COMPACTIONS.get() {
         permits.push(writer.execution_budget().compaction_permit().await);
@@ -531,22 +788,22 @@ async fn the_compaction_loop_stops_after_three_units_past_their_time_bound() {
         .expect("put the file whose fold makes compaction due");
     namespace.wait_for_fold().await.expect("the fold settles");
     let due = current_manifest(store.inner(), namespace.id()).await;
-    slow.store(true, AtomicOrdering::SeqCst);
+    aged.store(true, AtomicOrdering::SeqCst);
     drop(permits);
     bounded(Duration::from_secs(30), writer.drain())
         .await
         .expect("the compaction loop stops")
         .expect("drain");
 
-    assert_eq!(compactions(&recorder, "abandoned"), 3);
+    assert_eq!(compactions(&recorder, "refused"), 3);
     assert_eq!(compactions(&recorder, "completed"), 0);
     assert_eq!(
         current_manifest(store.inner(), namespace.id())
             .await
             .manifest(),
         due.manifest(),
-        "an abandoned unit publishes nothing"
+        "a refused unit publishes nothing"
     );
-    slow.store(false, AtomicOrdering::SeqCst);
+    aged.store(false, AtomicOrdering::SeqCst);
     writer.shutdown().await.expect("shut down writer");
 }

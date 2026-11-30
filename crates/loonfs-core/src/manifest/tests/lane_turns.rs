@@ -5,7 +5,7 @@
 use super::session_folds::{deadline, Writer};
 use super::*;
 use crate::commit::publish_view::WriterPosition;
-use crate::{CompactionWriteOutcome, FoldWalOutcome, FoldWriteOutcome};
+use crate::{CompactionBuild, CompactionBuildOutcome, FoldWalOutcome, FoldWriteOutcome};
 
 impl Writer {
     /// Returns the namespace's store components, without a segment cache.
@@ -43,34 +43,54 @@ impl Writer {
         panic!("sixteen folds should make a compaction unit due");
     }
 
-    /// Writes a compaction unit from `position`, which the run policy makes
+    /// Builds a compaction unit from `position`, which the run policy makes
     /// due.
-    async fn write_unit(&self, position: &WriterPosition) -> CompactionWrites {
+    async fn write_unit(&self, position: &WriterPosition) -> CompactionBuild {
         match self
             .compaction_engine()
-            .write_metadata_compaction_unit(position, &MaintenanceCancellation::default())
+            .build_compaction_from(position)
             .await
-            .expect("write a compaction unit")
+            .expect("build a compaction unit")
         {
-            CompactionWriteOutcome::Written(writes) => writes,
-            CompactionWriteOutcome::Ended(outcome) => {
+            CompactionBuildOutcome::Built(build) => build,
+            CompactionBuildOutcome::Ended(outcome) => {
                 panic!("a unit is due, but it ended {outcome:?}")
             }
         }
     }
 
-    /// Publishes `writes` in the session's publication lane.
-    async fn publish_unit(&self, writes: CompactionWrites) -> CompactionUnitOutcome {
+    /// Checks the outputs of `build` with their HEADs.
+    async fn verify_unit(&self, build: CompactionBuild) -> crate::VerifiedCompactionBuild {
+        self.namespace()
+            .verify_compaction_outputs(build)
+            .await
+            .expect("head the unit's outputs")
+            .expect("the unit's outputs are written")
+    }
+
+    /// Installs `verified` in the session's publication lane.
+    async fn install_unit(
+        &self,
+        verified: crate::VerifiedCompactionBuild,
+    ) -> CompactionUnitOutcome {
         let lane = self.engine.publication_lane();
         let mut guard = lane.lock().await;
         self.namespace()
-            .publish_compaction_in_turn(
+            .install_compaction_in_turn(
                 guard.acquired_turn(),
-                writes,
+                verified,
                 &MaintenanceCancellation::default(),
             )
             .await
-            .expect("publish a compaction unit")
+            .expect("install a compaction unit")
+    }
+
+    /// Installs `build` in the session's publication lane.
+    async fn publish_unit(&self, build: CompactionBuild) -> CompactionUnitOutcome {
+        self.namespace()
+            .install_compaction_in_lane(build, &self.engine.publication_lane())
+            .await
+            .expect("install a compaction unit")
     }
 }
 
@@ -107,7 +127,12 @@ async fn a_publication_refuses_a_turn_of_another_namespaces_lane() {
     let mut guard = lane.lock().await;
     let _ = other
         .namespace()
-        .publish_manifest_in_turn(guard.acquired_turn(), payload, &deadline())
+        .publish_manifest_in_turn(
+            guard.acquired_turn(),
+            payload,
+            crate::manifest::publish::AddedSegments::WrittenUnderClock,
+            &deadline(),
+        )
         .await;
 }
 
@@ -141,52 +166,39 @@ async fn a_fold_publication_refuses_another_namespaces_writes() {
         .await;
 }
 
-/// Checks that a compaction unit's publication refuses the output that a
-/// unit wrote from another namespace's runs.
+/// Checks that a compaction unit's install refuses the output that a unit
+/// built from another namespace's runs.
 #[tokio::test]
 #[should_panic(
-    expected = "a compaction unit publishes the output that it wrote for its own namespace"
+    expected = "a compaction unit installs the output that it built for its own namespace"
 )]
-async fn a_compaction_publication_refuses_another_namespaces_output() {
+async fn a_compaction_install_refuses_another_namespaces_output() {
     let mut source = Writer::open_namespace("unit-source").await;
     let position = source.fold_until_compaction_due().await;
-    let writes = source.write_unit(&position).await;
-    let mut other = Writer::open_namespace("unit-other").await;
-    other
-        .engine
-        .load_position_alone()
-        .await
-        .expect("the other session claims");
-    let lane = other.engine.publication_lane();
-    let mut guard = lane.lock().await;
-    let _ = other
-        .namespace()
-        .publish_compaction_in_turn(
-            guard.acquired_turn(),
-            writes,
-            &MaintenanceCancellation::default(),
-        )
-        .await;
+    let build = source.write_unit(&position).await;
+    let other = Writer::open_namespace("unit-other").await;
+    let _ = other.namespace().verify_compaction_outputs(build).await;
 }
 
 /// Checks that a compaction unit whose input runs a publication of its
 /// session replaced before the unit's turn (here a unit of the same group,
-/// planned from the same position) publishes nothing, sends no request, and
-/// returns `Abandoned`.
+/// planned from the same position) publishes nothing, sends no request in
+/// its turn, and is refused because its inputs are gone.
 #[tokio::test]
-async fn a_unit_whose_inputs_moved_before_its_turn_is_abandoned_without_a_request() {
+async fn a_unit_whose_inputs_moved_before_its_turn_is_refused_without_a_request() {
     let mut writer = Writer::open_namespace("moved-inputs").await;
     let position = writer.fold_until_compaction_due().await;
     let first = writer.write_unit(&position).await;
     let second = writer.write_unit(&position).await;
+    let second = writer.verify_unit(second).await;
     assert_matches!(
         writer.publish_unit(first).await,
         CompactionUnitOutcome::Published { .. }
     );
     writer.store.reset();
     assert_eq!(
-        writer.publish_unit(second).await,
-        CompactionUnitOutcome::Abandoned
+        writer.install_unit(second).await,
+        CompactionUnitOutcome::Refused(crate::InstallRefusal::InputsGone)
     );
     assert_eq!(
         loonfs_test_support::stores::request_lines(&writer.store.take()),
@@ -195,13 +207,15 @@ async fn a_unit_whose_inputs_moved_before_its_turn_is_abandoned_without_a_reques
 }
 
 /// Checks that a compaction unit publishes over a fold that its session
-/// published after the unit planned, at the next manifest number, and that
-/// the unit's manifest keeps the fold's run and head.
+/// published after the unit planned, at the next manifest number, that the
+/// unit's manifest keeps the fold's run and head, and that the unit's base
+/// stands at the head of the manifest that it planned from, below the fold's.
 #[tokio::test]
 async fn a_unit_publishes_over_a_fold_of_its_session_and_keeps_the_folds_run() {
     let mut writer = Writer::open_namespace("unit-over-fold").await;
     let position = writer.fold_until_compaction_due().await;
-    let writes = writer.write_unit(&position).await;
+    let planned_head_seq = position.read_basis().basis.manifest().head_seq;
+    let build = writer.write_unit(&position).await;
     writer
         .commit("after-plan", Vec::new(), &["/after-plan"])
         .await;
@@ -209,8 +223,7 @@ async fn a_unit_publishes_over_a_fold_of_its_session_and_keeps_the_folds_run() {
     assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
     let fold = folded.current.manifest().payload();
     let fold_run = fold.runs.last().expect("the fold's run").clone();
-    let CompactionUnitOutcome::Published { manifest, .. } = writer.publish_unit(writes).await
-    else {
+    let CompactionUnitOutcome::Published { manifest, .. } = writer.publish_unit(build).await else {
         panic!("the unit's inputs are still listed");
     };
     assert_eq!(
@@ -231,6 +244,13 @@ async fn a_unit_publishes_over_a_fold_of_its_session_and_keeps_the_folds_run() {
         (unit.head_seq, unit.folded_wal_no),
         (fold.head_seq, fold.folded_wal_no)
     );
+    let base = unit
+        .runs
+        .iter()
+        .find(|run| run.run_no == fold.next_run_no)
+        .expect("the unit's run");
+    assert_eq!((base.tier, base.run_seq), (RunTier::Base, planned_head_seq));
+    assert!(planned_head_seq < fold.head_seq);
 }
 
 /// Checks that a fold whose segments were written before a compaction unit
@@ -248,7 +268,7 @@ async fn a_fold_publishes_over_a_unit_of_its_session() {
         .load_position_alone()
         .await
         .expect("the session's position");
-    let writes = writer.write_unit(&position).await;
+    let build = writer.write_unit(&position).await;
     let FoldWriteOutcome::Written(fold) = writer
         .namespace()
         .write_fold_segments(&position, &deadline())
@@ -257,8 +277,7 @@ async fn a_fold_publishes_over_a_unit_of_its_session() {
     else {
         panic!("the tail has a commit to fold");
     };
-    let CompactionUnitOutcome::Published { manifest, .. } = writer.publish_unit(writes).await
-    else {
+    let CompactionUnitOutcome::Published { manifest, .. } = writer.publish_unit(build).await else {
         panic!("nothing published since the unit planned");
     };
     let lane = writer.engine.publication_lane();

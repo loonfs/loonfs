@@ -6,15 +6,16 @@ use crate::trace::phase_span;
 use crate::Result;
 use crate::{MetadataMaintenanceOutcome, MetadataMaintenanceResponse, SharedObjectStore};
 use loonfs_core::control::{Held, LoadedManifest};
-use loonfs_core::{CompactionUnitOutcome, CompactionWriteOutcome, MaintenanceCancellation, Phase};
+use loonfs_core::{CompactionBuildOutcome, CompactionUnitOutcome, MaintenanceCancellation, Phase};
 use tracing::Instrument;
 
-/// Abandoned compaction units in a row after which
-/// [`NamespacePublisher::compact_namespace`] stops, so a loop whose units
-/// keep passing their time bound, such as over a slow store, can't run
-/// without end. The next unit plans the same window from the same position,
-/// so a unit that passed its time bound is likely to pass it again.
-const MAX_LOST_COMPACTION_RACES: usize = 3;
+/// Refused compaction units in a row after which
+/// [`NamespacePublisher::compact_namespace`] stops, so a loop whose installs
+/// keep refusing their builds, such as builds whose outputs grow too old
+/// over a slow store, can't run without end. The next unit plans the same
+/// window from the same position, so a build that was refused is likely to
+/// be refused again.
+const MAX_REFUSED_COMPACTION_UNITS: usize = 3;
 
 /// Compaction units that one call of [`NamespacePublisher::compact_namespace`]
 /// publishes before it returns, so a namespace with a backlog cannot keep
@@ -56,10 +57,10 @@ impl NamespacePublisher {
     /// token that joins it (see [`AdmittedMaintenance`](super::AdmittedMaintenance)).
     /// The call stops when nothing is due, when `cancellation` is set, which
     /// a close, a fence or a delete of the session does, after
-    /// [`MAX_LOST_COMPACTION_RACES`] abandoned units in a row, or after it
+    /// [`MAX_REFUSED_COMPACTION_UNITS`] refused units in a row, or after it
     /// publishes [`MAX_COMPACTION_UNITS_PER_CALL`] units. `cancellation`
-    /// stops the loop before its next unit, and a unit in progress at its
-    /// next block. The response's
+    /// stops the loop before its next unit, and a unit in progress before its
+    /// turn in the publication lane (see [`Self::compact_once`]). The response's
     /// outcome is [`MetadataMaintenanceOutcome::CaughtUp`] only when the call
     /// stopped because no unit was due.
     pub(super) async fn compact_namespace(
@@ -67,11 +68,11 @@ impl NamespacePublisher {
         mut observed: Option<Held<LoadedManifest>>,
         cancellation: &MaintenanceCancellation,
     ) -> Result<MetadataMaintenanceResponse> {
-        let mut lost_races = 0;
+        let mut refused_units = 0;
         let mut published_units = 0;
         let mut skipped = Vec::new();
         let outcome = loop {
-            if lost_races >= MAX_LOST_COMPACTION_RACES
+            if refused_units >= MAX_REFUSED_COMPACTION_UNITS
                 || published_units >= MAX_COMPACTION_UNITS_PER_CALL
                 || cancellation.is_cancelled()
             {
@@ -89,9 +90,9 @@ impl NamespacePublisher {
                         }
                     }
                     published_units += 1;
-                    lost_races = 0;
+                    refused_units = 0;
                 }
-                CompactionUnitOutcome::Abandoned => lost_races += 1,
+                CompactionUnitOutcome::Refused(_) => refused_units += 1,
                 CompactionUnitOutcome::NotNeeded if cancellation.is_cancelled() => {
                     break MetadataMaintenanceOutcome::Due
                 }
@@ -148,7 +149,9 @@ impl NamespacePublisher {
         Ok(None)
     }
 
-    /// Runs one compaction unit under the namespace's compaction lock.
+    /// Runs one compaction unit under the namespace's compaction lock, as a
+    /// build of the unit from the session's position and an install of the
+    /// build's result, the same install that a result built elsewhere takes.
     ///
     /// The unit waits for the lock before it plans, so two units of the
     /// namespace in this runtime never plan from the same manifest, and no
@@ -157,12 +160,21 @@ impl NamespacePublisher {
     /// checks whether a unit is due, on `observed`, a manifest loaded after
     /// anything this call published, when it's given. The unit waits for a
     /// compaction permit from the runtime's execution budget, and
-    /// `cancellation` ends either wait or stops the compaction at its next
-    /// block. The unit then plans from the session's position and writes its
-    /// output outside the session's publication lane (see
+    /// `cancellation` ends either wait or stops the build at its next block.
+    /// The build plans from the manifest of the session's position (see
     /// [`Self::writer_position`]), so a session without its writer epoch
-    /// claims it first, and publishes in one turn of the lane (see
+    /// claims it first, and writes its output outside the session's
+    /// publication lane. A position whose manifest is missing from the store
+    /// and at or below the manifest boundary returns `head_moved`, and the
+    /// session loads its position again (see [`Self::run_from_position`]).
+    /// The install then sends one HEAD for each output, still outside the
+    /// lane, and publishes in one turn of the lane (see
     /// [`Self::lane_turn`]), with its fold and its other publications.
+    /// `cancellation` ends those HEADs and the wait for the lane too, so a
+    /// unit cancelled before its turn returns `Cancelled` without waiting for
+    /// a slow store or for the session's other publications. In its turn,
+    /// the install checks `cancellation` once more before it publishes, and
+    /// a publication that has started runs to its end.
     pub(super) async fn compact_once(
         &self,
         observed: Option<Held<LoadedManifest>>,
@@ -198,25 +210,38 @@ impl NamespacePublisher {
         let engine = self.compaction_engine();
         let unit_span = phase_span!(core, Phase::MetadataCompactionStep, namespace_id);
         let outcome: Result<CompactionUnitOutcome> = async {
-            let writes = self
+            let namespace = core.namespace_store(namespace_id);
+            let built = self
                 .run_from_position(|position| {
-                    let engine = &engine;
+                    let (engine, namespace) = (&engine, &namespace);
                     async move {
+                        let basis = namespace.load_publication_basis(&position).await?;
                         engine
-                            .write_metadata_compaction_unit(&position, cancellation)
+                            .build_metadata_compaction_unit(basis.manifest(), cancellation)
                             .await
                     }
                 })
                 .await?;
-            let writes = match writes {
-                CompactionWriteOutcome::Ended(outcome) => return Ok(outcome),
-                CompactionWriteOutcome::Written(writes) => writes,
+            let build = match built {
+                CompactionBuildOutcome::Ended(outcome) => return Ok(outcome),
+                CompactionBuildOutcome::Built(build) => build,
             };
-            let mut lane = self.lock_lane().await;
+            let verified = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Ok(CompactionUnitOutcome::Cancelled),
+                verified = namespace.verify_compaction_outputs(build) => match verified? {
+                    Ok(verified) => verified,
+                    Err(refused) => return Ok(refused),
+                },
+            };
+            let mut lane = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Ok(CompactionUnitOutcome::Cancelled),
+                lane = self.lock_lane() => lane,
+            };
             let turn = self.lane_turn(&mut lane).await?;
-            Ok(core
-                .namespace_store(namespace_id)
-                .publish_compaction_in_turn(turn, writes, cancellation)
+            Ok(namespace
+                .install_compaction_in_turn(turn, verified, cancellation)
                 .await?)
         }
         .instrument(unit_span)

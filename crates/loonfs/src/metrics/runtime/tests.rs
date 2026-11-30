@@ -303,9 +303,12 @@ async fn compaction_instruments_register_the_closed_vocabularies() {
         }),
         25,
     );
-    instruments
-        .compactions
-        .finished(&Ok(CompactionUnitOutcome::Abandoned), 10);
+    instruments.compactions.finished(
+        &Ok(CompactionUnitOutcome::Refused(
+            loonfs_core::InstallRefusal::InputsGone,
+        )),
+        10,
+    );
     instruments
         .compactions
         .finished(&Ok(CompactionUnitOutcome::NotNeeded), 10);
@@ -345,14 +348,14 @@ async fn compaction_instruments_register_the_closed_vocabularies() {
         counter(
             &snapshot,
             "loonfs.maintenance.compactions",
-            &[("outcome", "abandoned")],
+            &[("outcome", "refused")],
         ),
         1
     );
     let duration = snapshot
         .by_name("loonfs.maintenance.compaction_seconds")
-        .find(|entry| entry.labels == [("outcome", "abandoned")])
-        .expect("abandoned compaction duration");
+        .find(|entry| entry.labels == [("outcome", "refused")])
+        .expect("refused compaction duration");
     assert_matches!(duration.value, MetricValue::Histogram { count: 1, .. });
     assert_eq!(
         counter(

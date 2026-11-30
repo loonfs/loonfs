@@ -209,6 +209,7 @@ async fn a_failed_boundary_read_after_a_put_has_an_unknown_outcome() {
     let outcome = namespace
         .publish_manifest_from(
             payload,
+            crate::manifest::publish::AddedSegments::WrittenUnderClock,
             &OperationClock::start(0, crate::test_support::std_timer()),
             Some(&basis),
         )
@@ -433,6 +434,7 @@ async fn two_puts_of_one_payload_store_different_bytes() {
         let outcome = namespace
             .publish_manifest_from(
                 payload.clone(),
+                crate::manifest::publish::AddedSegments::WrittenUnderClock,
                 &OperationClock::start(0, crate::test_support::std_timer()),
                 Some(&basis),
             )
@@ -484,6 +486,7 @@ async fn a_successor_that_copies_its_predecessor_gets_its_own_publication_id() {
     let outcome = namespace
         .publish_manifest_from(
             predecessor.payload().clone(),
+            crate::manifest::publish::AddedSegments::WrittenUnderClock,
             &OperationClock::start(0, crate::test_support::std_timer()),
             Some(&basis),
         )

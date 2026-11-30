@@ -6,6 +6,7 @@ use crate::error::CoreError;
 use crate::error::Result;
 use crate::in_flight::STORE_WRITES_IN_FLIGHT;
 use crate::manifest::load::position_manifest_gone;
+use crate::manifest::publish::AddedSegments;
 use crate::metadata::MetadataView;
 use crate::namespace::basis::ReadBasis;
 use crate::namespace::control::LoadedManifest;
@@ -208,7 +209,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 FoldWalOutcome::AlreadyCurrent,
             ));
         };
-        let published = self.publish_manifest_in_turn(turn, payload, clock).await?;
+        let published = self
+            .publish_manifest_in_turn(turn, payload, AddedSegments::WrittenUnderClock, clock)
+            .await?;
         Ok(FoldedWalTail::new(
             &self.namespace_id,
             writes.head.seq,
@@ -259,7 +262,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 return Ok(None);
             }
             Ok(Some(
-                self.publish_manifest_in_turn(turn, payload, clock).await?,
+                self.publish_manifest_in_turn(
+                    turn,
+                    payload,
+                    AddedSegments::WrittenUnderClock,
+                    clock,
+                )
+                .await?,
             ))
         }
         .instrument(crate::phase_span!(crate::Phase::WalFold))

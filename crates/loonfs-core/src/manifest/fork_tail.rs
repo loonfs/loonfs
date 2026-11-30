@@ -154,7 +154,12 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 .await?
         };
         match self
-            .publish_manifest_from(manifest_2, clock, Some(&manifest_1))
+            .publish_manifest_from(
+                manifest_2,
+                super::publish::AddedSegments::WrittenUnderClock,
+                clock,
+                Some(&manifest_1),
+            )
             .await?
         {
             ManifestPublicationOutcome::Published(published) => Ok(published),
