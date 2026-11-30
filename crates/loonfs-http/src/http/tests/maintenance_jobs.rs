@@ -817,9 +817,9 @@ async fn an_install_job_claims_installs_a_builders_unit_and_refuses_it_again() {
 /// Checks that an `install` job whose output is missing returns `refused`
 /// with `output_missing` after the HEADs and before any claim, and that a
 /// body that doesn't decode, a build result of an unknown `kind`, a
-/// compaction result without an input run, a result that lists an output
-/// twice, a result planned from another namespace, and a body over the
-/// route's limit are refused before any store request.
+/// compaction result without an input run, a result that lists an input run
+/// or an output twice, a result planned from another namespace, and a body
+/// over the route's limit are refused before any store request.
 #[tokio::test]
 async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_body_before_any_request() {
     let (_directory, store, namespace, router, state, build) = built_unit("refused").await;
@@ -852,6 +852,13 @@ async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_body_before_a
     let without_inputs = edited_install_body(&build, |build| {
         build["input_runs"] = serde_json::json!([]);
     });
+    let run_twice = edited_install_body(&build, |build| {
+        let first = build["input_runs"][0].clone();
+        build["input_runs"]
+            .as_array_mut()
+            .expect("the input runs")
+            .push(first);
+    });
     let output_twice = edited_install_body(&build, |build| {
         build["output_segments"] = serde_json::json!([output, output]);
     });
@@ -870,6 +877,11 @@ async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_body_before_a
         (
             &namespace,
             without_inputs,
+            (StatusCode::BAD_REQUEST, "invalid_request"),
+        ),
+        (
+            &namespace,
+            run_twice,
             (StatusCode::BAD_REQUEST, "invalid_request"),
         ),
         (

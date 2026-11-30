@@ -186,17 +186,21 @@ async fn a_compaction_install_refuses_another_namespaces_build() {
     );
 }
 
-/// Checks that a compaction unit's result that lists no input run or no
-/// input segment can't be built, so no install meets a result with no run
-/// to place its output beside.
+/// Checks that a compaction unit's result that lists no input run, no
+/// input segment, or an input run twice can't be built, so no install meets
+/// a result with no run to place its output beside, and no lane turn
+/// collects a run's descriptors more than once.
 #[tokio::test]
-async fn a_compaction_build_without_inputs_is_an_invalid_request() {
+async fn a_compaction_build_without_inputs_or_with_a_run_twice_is_an_invalid_request() {
     let mut writer = Writer::open_namespace("no-inputs").await;
     let position = writer.fold_until_compaction_due().await;
     let built = writer.write_unit(&position).await;
+    let mut run_twice = built.input_runs.clone();
+    run_twice.push(built.input_runs[0]);
     for (input_runs, input_segments) in [
         (Vec::new(), built.input_segments.clone()),
         (built.input_runs.clone(), Vec::new()),
+        (run_twice, built.input_segments.clone()),
     ] {
         let error = CompactionBuild::from_parts(
             built.planned_from().clone(),
