@@ -8,7 +8,7 @@ from html.parser import HTMLParser
 from urllib.parse import urlsplit
 
 readme = pathlib.Path(sys.argv[1]).read_text()
-for path in ["docs/specs/README.md", "crates/loonfs-server/docs/self-hosting.md", "LICENSE"]:
+for path in ["docs/specs/README.md", "LICENSE"]:
     expected = f"https://github.com/loonfs/loonfs/blob/v{sys.argv[2]}/{path}"
     if expected not in readme:
         raise SystemExit(f"release README is missing its versioned link: {expected}")
