@@ -33,13 +33,14 @@ root = "/tmp/loonfs-server"
     assert!(config.serve_maintenance_api);
     assert!(config.collection_pass);
     assert!(config.send_operations);
+    assert!(config.writer_builds);
     assert_eq!(config.grep, None);
 
-    for (serve_maintenance_api, collection_pass, send_operations, serve_queries) in [
-        (false, false, false, false),
-        (false, true, false, true),
-        (false, false, true, true),
-        (true, false, false, true),
+    for (serve_maintenance_api, collection_pass, send_operations, writer_builds, serve_queries) in [
+        (false, false, false, false, false),
+        (false, true, false, true, true),
+        (false, false, true, true, true),
+        (true, false, false, false, true),
     ] {
         let path = write_config(&format!(
             r#"
@@ -48,6 +49,7 @@ writer_id = "loonfs-server"
 serve_maintenance_api = {serve_maintenance_api}
 collection_pass = {collection_pass}
 send_operations = {send_operations}
+writer_builds = {writer_builds}
 
 [grep]
 serve_queries = {serve_queries}
@@ -64,6 +66,7 @@ root = "/tmp/loonfs-server"
         assert_eq!(config.serve_maintenance_api, serve_maintenance_api);
         assert_eq!(config.collection_pass, collection_pass);
         assert_eq!(config.send_operations, send_operations);
+        assert_eq!(config.writer_builds, writer_builds);
         assert_eq!(
             config.grep.map(|grep| grep.serve_queries),
             Some(serve_queries)

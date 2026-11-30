@@ -7,6 +7,15 @@ use crate::metrics::{
 };
 use std::sync::Arc;
 
+/// Bucket upper bounds for the segments that a fold's manifest lists. By
+/// estimate from the format spec's example of a compacted namespace (about
+/// 700 segments in a 440 KiB manifest), a manifest at the 512 MiB manifest
+/// limit lists about 830,000 segments, so the last bound is above it. Many
+/// small runs reach the limit with fewer segments.
+const FOLD_MANIFEST_SEGMENT_BOUNDARIES: &[f64] = &[
+    64.0, 256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0,
+];
+
 /// The closed outcome vocabulary for a publication delivered to its caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PublishOutcome {
@@ -37,6 +46,7 @@ pub(crate) struct PublisherInstruments {
     batches: Arc<dyn CounterHandle>,
     wal_folds: Arc<dyn CounterHandle>,
     wal_fold_seconds: Arc<dyn HistogramHandle>,
+    fold_manifest_segments: Arc<dyn HistogramHandle>,
     write_stop_waits: Arc<dyn CounterHandle>,
     write_stop_wait_seconds: Arc<dyn HistogramHandle>,
     write_stop_refusals: Arc<dyn CounterHandle>,
@@ -68,6 +78,12 @@ impl PublisherInstruments {
                 "Duration of a WAL-tail fold in seconds",
                 &[],
                 LATENCY_SECONDS_BOUNDARIES,
+            ),
+            fold_manifest_segments: recorder.register_histogram(
+                "loonfs.publisher.fold_manifest_segments",
+                "Segments that the manifest of an ordinary fold that published lists",
+                &[],
+                FOLD_MANIFEST_SEGMENT_BOUNDARIES,
             ),
             write_stop_waits: recorder.register_counter(
                 "loonfs.publisher.write_stop_waits",
@@ -172,6 +188,14 @@ impl PublisherInstruments {
 
     pub(crate) fn wal_fold_duration(&self, elapsed_ms: u64) {
         self.wal_fold_seconds.record(seconds_from_ms(elapsed_ms));
+    }
+
+    /// Reports the segments that the manifest of one ordinary fold that
+    /// published lists. The fold of what arrived, which a retention advance
+    /// or a deletion publishes while commits pause, isn't reported, because
+    /// the ordinary fold just before it reports nearly the same manifest.
+    pub(crate) fn fold_manifest_segments(&self, segments: usize) {
+        self.fold_manifest_segments.record(segments as f64);
     }
 
     /// Reports commits that waited in the queue at the write stop for the

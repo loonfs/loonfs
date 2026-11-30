@@ -429,6 +429,10 @@ impl NamespacePublisher {
         let folded = result?;
         self.turns.record(round, &folded);
         if folded.response.outcome == FoldWalOutcome::Published {
+            let runs = &folded.current.manifest().payload().runs;
+            core.instruments()
+                .publisher
+                .fold_manifest_segments(runs.iter().map(|run| run.segments.len()).sum());
             self.fold_published.send_replace(());
         }
         Ok(folded)

@@ -6,7 +6,7 @@ use super::{FoldWhen, NamespaceFold, NamespacePublisher, PublisherAdmissionStatu
 use crate::trace::phase_event;
 use crate::{
     CoreError, DeleteNamespaceOptions, DeleteNamespaceResponse, Error, MaintenanceCancellation,
-    MetadataMaintenanceResponse, Result,
+    MetadataMaintenanceOutcome, MetadataMaintenanceResponse, Result,
 };
 use loonfs_core::control::{Held, LoadedManifest};
 use loonfs_core::publish::{UnitBasis, WriterPosition};
@@ -155,17 +155,30 @@ impl AdmittedMaintenance<'_> {
 
     /// Runs compaction units while a unit is due, as
     /// [`NamespacePublisher::compact_namespace`] describes, stopped by
-    /// `cancellation` or by the session's stop. A loop that ends once the
-    /// session's stop is set returns the session's refusal.
+    /// `cancellation` or by the session's stop. A runtime whose
+    /// [`RuntimeConfig::writer_builds`](crate::RuntimeConfig::writer_builds)
+    /// is `false` runs no unit and reports nothing due. Either way, a call
+    /// that ends once the session's stop is set returns the session's
+    /// refusal.
     pub(crate) async fn compact_namespace(
         &self,
         observed: Option<Held<LoadedManifest>>,
         cancellation: &MaintenanceCancellation,
     ) -> Result<MetadataMaintenanceResponse> {
         let publisher = self.publisher();
-        let response = publisher
-            .compact_namespace(observed, &cancellation.joined(&publisher.stop))
-            .await?;
+        let response = if publisher.context.runtime_core.config().writer_builds {
+            publisher
+                .compact_namespace(observed, &cancellation.joined(&publisher.stop))
+                .await?
+        } else {
+            MetadataMaintenanceResponse {
+                namespace_id: publisher.namespace_id.clone(),
+                outcome: MetadataMaintenanceOutcome::CaughtUp,
+                compaction_units: 0,
+                skipped: Vec::new(),
+                next_due_at_ms: None,
+            }
+        };
         publisher.ensure_not_stopped()?;
         Ok(response)
     }

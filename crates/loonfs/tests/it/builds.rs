@@ -383,3 +383,66 @@ async fn an_install_on_a_closed_session_returns_its_refusal_and_sends_nothing() 
     assert_eq!(fixture.writer_store.take(), Vec::<RecordedOperation>::new());
     fixture.writer.shutdown().await.expect("shutdown");
 }
+
+/// Checks that a writer whose sessions don't build installs a compaction
+/// unit that a read-only runtime built, reports whether another unit is due
+/// as the due report does, and builds nothing in a metadata call of its own.
+#[tokio::test]
+async fn a_writer_that_doesnt_build_installs_a_builders_result() {
+    let store = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
+    let namespace_id = namespace_id("built-elsewhere");
+    let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+        .writer_id(writer_id("installs-only"))
+        .config(loonfs::RuntimeConfig {
+            writer_builds: false,
+            ..loonfs::RuntimeConfig::default()
+        })
+        .build()
+        .await
+        .expect("writer");
+    let actor = loonfs_test_support::test_actor();
+    writer
+        .create_namespace(&namespace_id, &actor)
+        .await
+        .expect("create");
+    let session = writer.open_namespace(&namespace_id).expect("open");
+    for index in 0..2 * DEFAULT_MAX_DELTA_RUNS.get() {
+        session
+            .put_file(&format!("/note-{index}"), b"data", &actor)
+            .await
+            .expect("publish");
+        session.fold_wal().await.expect("fold");
+    }
+    let response = session
+        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+        .await
+        .expect("the metadata call");
+    assert_eq!(
+        (response.outcome, response.compaction_units),
+        (loonfs::MetadataMaintenanceOutcome::CaughtUp, 0),
+        "the writer builds nothing"
+    );
+    let builder = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+        .read_only()
+        .build()
+        .await
+        .expect("builder")
+        .namespace(&namespace_id);
+    let build = builder
+        .build_compaction_unit()
+        .await
+        .expect("build")
+        .expect("a compaction unit is due");
+
+    let outcome = session.install(build).await.expect("install");
+    let InstallOutcome::Installed { compaction_due, .. } = outcome else {
+        panic!("the install publishes, found {outcome:?}");
+    };
+    let due = writer
+        .maintenance()
+        .due_maintenance(&namespace_id)
+        .await
+        .expect("the due report");
+    assert_eq!(compaction_due, due.compaction);
+    writer.shutdown().await.expect("shutdown");
+}

@@ -153,7 +153,7 @@ impl InlineContentPolicy {
 /// and sets the runtime's components (the store, the caches, the clocks, the
 /// execution budget, and the metrics recorders) with the builder's other
 /// methods. A read-only runtime reads the read settings and ignores the
-/// publication, inline content, and fold settings.
+/// publication, inline content, fold, and `writer_builds` settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeConfig {
@@ -220,6 +220,22 @@ pub struct RuntimeConfig {
     /// wall clock, from
     /// [`MetadataMaintenanceResponse::next_due_at_ms`](crate::MetadataMaintenanceResponse::next_due_at_ms).
     pub fold_age_ms: NonZeroU64,
+    /// Whether the runtime's writer sessions build their namespaces'
+    /// compaction output and index segments. Defaults to `true`.
+    ///
+    /// With `false`, a session starts no compaction unit after its folds,
+    /// [`Namespace::maintain_metadata_while_due`](crate::Namespace::maintain_metadata_while_due)
+    /// folds when a fold is due and builds nothing, and a host that builds
+    /// index segments for its sessions, such as the reference server's
+    /// scheduler, builds none (it reads the setting with
+    /// [`LoonFs::writer_builds`](crate::LoonFs::writer_builds)). Builders,
+    /// processes other than the writer, then build with
+    /// [`Namespace::build_compaction_unit`](crate::Namespace::build_compaction_unit),
+    /// and the writer installs their results with
+    /// [`Namespace::install`](crate::Namespace::install). If no builder
+    /// runs, runs accumulate until a fold's manifest passes the manifest size
+    /// limit, and then folds fail and commits stop at the write stop.
+    pub writer_builds: bool,
     /// Retention window, in milliseconds, that the runtime records in the
     /// first manifest of each namespace that it creates without a window in
     /// the request. Defaults to `None`, so such a namespace has no window. A
@@ -239,6 +255,7 @@ impl Default for RuntimeConfig {
             publication: PublicationPolicy::default(),
             inline_content: InlineContentPolicy::default(),
             fold_age_ms: DEFAULT_FOLD_AGE_MS,
+            writer_builds: true,
             default_retention_window_ms: None,
         }
     }

@@ -182,6 +182,50 @@ async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 
+/// Checks that, when the runtime's writer sessions don't build, a `metadata`
+/// run over a namespace with a compaction unit due and nothing to fold
+/// returns `caught_up` with no unit and sends no put, and that the due report
+/// still shows the unit due.
+#[tokio::test]
+async fn a_metadata_run_that_doesnt_build_reports_only_the_fold_and_the_due_report_shows_the_unit()
+{
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    let namespace = namespace_id("built-elsewhere");
+    write_delta_runs(store.clone(), &[&namespace]).await;
+    let mut options = test_options(directory.path(), "metadata-run");
+    options.grep = GrepHandles::Disabled;
+    let (router, state) = test_app(
+        options,
+        TestAppOptions {
+            store: Some(store.clone()),
+            writer_builds: Some(false),
+            ..TestAppOptions::default()
+        },
+    )
+    .await
+    .expect("app");
+
+    store.reset();
+    let (status, body) = run(&router, &namespace, r#"{"kind":"metadata"}"#).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["outcome"], "caught_up", "{body}");
+    assert_eq!(body["compaction_units"], 0, "{body}");
+    assert_eq!(
+        store.count(OperationSelector::Put),
+        0,
+        "{:#?}",
+        store.snapshot()
+    );
+    let (status, body) = due(&router, &namespace).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["compaction"], true, "{body}");
+    state.runtime.shutdown().await.expect("shutdown writer");
+}
+
 #[tokio::test]
 async fn runtime_jobs_and_the_due_report_return_fixed_codes_for_a_missing_and_a_deleted_namespace()
 {
@@ -588,6 +632,46 @@ async fn the_due_report_of_an_idle_namespace_costs_the_same_with_or_without_a_se
         drop(writer);
         state.runtime.shutdown().await.expect("shutdown writer");
     }
+}
+
+/// Checks that, when the runtime's writer sessions don't build, an enable of
+/// an index that another runtime enabled marks no index work, so the request
+/// leaves no session in the table.
+#[tokio::test]
+async fn an_enable_that_doesnt_build_leaves_no_session() {
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let namespace = namespace_id("indexed-elsewhere");
+    write_one_folded_commit(store.clone(), &namespace).await;
+    let enabler = loonfs::test_support::writer(store.clone(), "enabler").await;
+    let enabled = enabler.open_namespace(&namespace).expect("open namespace");
+    GrepWorker::new(
+        enabler.object_store(),
+        enabler.read_only(),
+        loonfs_grep::GrepStepBudget::default(),
+    )
+    .enable(&enabled)
+    .await
+    .expect("enable the index");
+    drop(enabled);
+    enabler.shutdown().await.expect("shut down the enabler");
+    let (router, state, sessions) = fixtures::test_app_with_sessions(
+        test_options(directory.path(), "enable-route"),
+        TestAppOptions {
+            store: Some(store),
+            writer_builds: Some(false),
+            ..TestAppOptions::default()
+        },
+    )
+    .await
+    .expect("app");
+
+    let uri = format!("/v0/maintenance/namespaces/{namespace}/grep/index/enable");
+    let (status, body) = send(&router, "POST", &uri, "").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    super::namespaces::wait_until_held(&sessions, &[]).await;
+    assert!(sessions.entry(&namespace).is_none());
+    state.runtime.shutdown().await.expect("shutdown writer");
 }
 
 /// Writes one commit to a new namespace and folds it, through a runtime

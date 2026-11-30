@@ -89,7 +89,9 @@ impl MetadataCacheSsdConfig {
 /// The server's `[grep]` table.
 ///
 /// A config with the table builds the grep index of each namespace that the
-/// server writes, as the namespace's writer, and serves the routes that
+/// server writes, as the namespace's writer, unless
+/// [`ServerConfig::writer_builds`](crate::ServerConfig::writer_builds) is
+/// `false`, and serves the routes that
 /// enable, disable, and report the index when the server serves the
 /// maintenance API group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

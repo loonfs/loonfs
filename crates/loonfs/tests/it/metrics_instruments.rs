@@ -110,6 +110,11 @@ fn a_writer_with_a_recorder_reports_stores_and_publications() {
         "the completed fold records its duration"
     );
     assert_eq!(
+        histogram_count(&snapshot, "loonfs.publisher.fold_manifest_segments"),
+        1,
+        "the fold that published records the segments of its manifest"
+    );
+    assert_eq!(
         counter(&snapshot, "loonfs.publisher.write_stop_refusals", &[]),
         0,
         "the test stays below the write-stop bound"

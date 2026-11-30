@@ -437,6 +437,142 @@ async fn a_round_claims_only_namespaces_with_work_due() {
     );
 }
 
+/// Checks that a round of a server whose writer sessions don't build sends
+/// no operation for a compaction unit or for index work alone, so it opens no
+/// session and claims neither namespace, and that it still folds a tail that
+/// reached the fold age.
+#[tokio::test]
+async fn a_round_that_doesnt_build_opens_sessions_only_for_folds() {
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = local_store(directory.path());
+    let [compaction, indexed, due] = ["compaction", "indexed", "due"].map(namespace_id);
+    let (writer, now_ms) = seed_writer(&store).await;
+    for namespace_id in [&compaction, &indexed] {
+        seed_unfolded_tail(&writer, namespace_id).await;
+    }
+    let delta_runs = loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS.get();
+    for index in 0..delta_runs + 2 {
+        let namespace = writer.open_namespace(&compaction).expect("open");
+        namespace
+            .put_file(&format!("/file-{index}"), b"body", &test_actor())
+            .await
+            .expect("put a file");
+        namespace.fold_wal().await.expect("fold the file as a run");
+    }
+    let namespace = writer.open_namespace(&indexed).expect("open");
+    namespace.fold_wal().await.expect("fold the tail");
+    GrepWorker::new(
+        writer.object_store(),
+        writer.read_only(),
+        loonfs_grep::GrepStepBudget::default(),
+    )
+    .enable(&namespace)
+    .await
+    .expect("enable grep");
+    drop(namespace);
+    seed_unfolded_tail(&writer, &due).await;
+    writer.shutdown().await.expect("stop the writer");
+    drop(writer);
+    let epoch = |namespace_id: &NamespaceId| {
+        let namespace = loonfs_core::test_support::namespace_store(&*store, namespace_id);
+        async move {
+            namespace
+                .load_read_state()
+                .await
+                .expect("the head")
+                .writer_epoch
+        }
+    };
+    let epochs = [epoch(&compaction).await, epoch(&indexed).await];
+
+    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    config.runtime.writer_builds = false;
+    let server = SchedulerServer::start(store.clone(), &config, now_ms).await;
+    server.clock.advance_ms(2 * DAY_MS);
+    assert!(
+        server
+            .maintenance
+            .maintenance()
+            .due_maintenance(&compaction)
+            .await
+            .expect("the due report")
+            .compaction,
+        "the due report shows the compaction unit"
+    );
+    assert!(server.scheduler.run_round().await.complete);
+    assert_eq!(
+        [epoch(&compaction).await, epoch(&indexed).await],
+        epochs,
+        "neither namespace is claimed"
+    );
+    assert_eq!(
+        held_ids(&server.scheduler.inner.namespaces),
+        std::slice::from_ref(&due),
+        "the round opens a session only for the fold"
+    );
+    assert_eq!(server.wal_tail_objects(&due).await, 0, "the tail is folded");
+    assert_matches!(
+        server.grep_status(&indexed).await,
+        GrepIndexStatus::Backfilling { .. }
+    );
+}
+
+/// Checks that, when the runtime's writer sessions don't build, an idle
+/// session whose namespace has a compaction unit due closes at the idle time,
+/// because its metadata step finds the session's own work caught up.
+#[tokio::test]
+async fn an_idle_session_that_doesnt_build_closes_with_a_unit_due() {
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = local_store(directory.path());
+    let mut config = scheduler_config(None);
+    config.runtime.writer_builds = false;
+    let server = SchedulerServer::start(store, &config, 0).await;
+    let namespace_id = namespace_id("unit-left-due");
+    server
+        .runtime
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create");
+    let held = server
+        .scheduler
+        .inner
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("open");
+    let delta_runs = loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS.get();
+    for index in 0..delta_runs + 2 {
+        held.put_file(&format!("/file-{index}"), b"body", &test_actor())
+            .await
+            .expect("put a file");
+        held.fold_wal().await.expect("fold the file as a run");
+    }
+    drop(held);
+    assert!(
+        server
+            .maintenance
+            .maintenance()
+            .due_maintenance(&namespace_id)
+            .await
+            .expect("the due report")
+            .compaction,
+        "the due report shows the compaction unit"
+    );
+    let namespaces = &server.scheduler.inner.namespaces;
+    server
+        .run_steps_after(config.scheduler.maintenance_interval_ms.get())
+        .await;
+    assert_eq!(held_ids(namespaces), std::slice::from_ref(&namespace_id));
+    server
+        .run_steps_after(config.scheduler.idle_session_close_after_ms.get())
+        .await;
+    assert!(
+        held_ids(namespaces).is_empty(),
+        "the session closes at the idle time with the unit still due"
+    );
+    server.runtime.shutdown().await.expect("shutdown");
+}
+
 /// Checks rounds over a namespace that a live writer in another runtime
 /// writes. While nothing is due, a round sends no claim and the writer keeps
 /// committing. Once the writer's tail reaches the fold age on the round's

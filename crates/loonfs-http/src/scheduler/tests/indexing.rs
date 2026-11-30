@@ -158,6 +158,51 @@ async fn enabling_an_empty_namespace_holds_it_and_session_steps_build_without_a_
     server.runtime.shutdown().await.expect("shutdown");
 }
 
+/// Checks that, when the runtime's writer sessions don't build, the steps of
+/// an open session whose index has work build nothing and send no request.
+#[tokio::test]
+async fn session_steps_that_dont_build_leave_the_index_backfilling() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    config.runtime.fold_age_ms = LONG_FOLD_AGE_MS;
+    config.runtime.writer_builds = false;
+    let server = SchedulerServer::start(store.clone(), &config, 0).await;
+    let namespace_id = namespace_id("built-elsewhere");
+    server
+        .runtime
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create");
+    let held = server
+        .scheduler
+        .inner
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("open");
+    held.put_file("/note", b"needle", &test_actor())
+        .await
+        .expect("publish");
+    server.enable_index(&namespace_id).await;
+    store.reset();
+    for _ in 0..3 {
+        server
+            .run_steps_after(config.scheduler.maintenance_interval_ms.get())
+            .await;
+    }
+    let requests = store.take();
+    assert!(requests.is_empty(), "{requests:#?}");
+    assert_matches!(
+        server.grep_status(&namespace_id).await,
+        GrepIndexStatus::Backfilling { .. }
+    );
+    server.runtime.shutdown().await.expect("shutdown");
+}
+
 /// Checks that a session that receives a commit at every maintenance
 /// interval gets its index step at every interval and stays open, because each commit opens the session
 /// again, and that the session closes once the commits stop and its tail

@@ -60,14 +60,25 @@ memory_limit_bytes = 4294967296
 # Whether each maintenance round sends every namespace in the store the
 # operations that its due report shows due: a fold, a compaction unit, a
 # retention advance, or index work. The scheduler always runs the due steps
-# of the sessions this process writes to: it folds their WAL tails, compacts
-# their metadata, and builds their grep index. An operation claims a
-# namespace that another server writes, so keep this true only on a store
-# with one server. With more than one server on a store, set it to false on
-# every server and run maintenance jobs against each namespace's writer.
+# of the sessions this process writes to, so it folds their WAL tails, and
+# unless `writer_builds` is false, it compacts their metadata and builds
+# their grep index. An operation claims a namespace that another server writes,
+# so keep this true only on a store with one server. With more than one
+# server on a store, set it to false on every server and run maintenance
+# jobs against each namespace's writer.
 # With this and `serve_maintenance_api` both false, no floor advances unless
 # another process calls the maintenance jobs. Defaults to true.
 #send_operations = true
+
+# Whether this server's writer sessions build the compaction output and the
+# grep index segments of the namespaces that the server writes. With false,
+# the server folds each tail and installs what builders (processes that
+# build outside the writer) send it as `install` jobs, and builds nothing
+# itself. If no builder runs, runs accumulate until a fold's manifest
+# passes the 512 MiB manifest limit, and then commits stop at the write
+# stop. Alert on growth of the
+# `loonfs.publisher.fold_manifest_segments` histogram. Defaults to true.
+#writer_builds = true
 
 # Largest request body accepted for service-proxied upload content, in
 # bytes. The server never holds the body whole. It forwards one transfer
@@ -183,7 +194,7 @@ memory_limit_bytes = 4294967296
 # Omit the `[grep]` table and this server composes no grep at all: uniform
 # `not_supported` responses, and no `query.grep` feature or limits advertised.
 # With the table, the server builds the grep index of each namespace that it
-# writes, and serves the index routes when it serves the maintenance API
+# writes (unless `writer_builds` is false), and serves the index routes when it serves the maintenance API
 # group. `serve_queries` says whether this server answers searches, and
 # defaults to true.
 #[grep]
