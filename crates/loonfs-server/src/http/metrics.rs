@@ -49,17 +49,14 @@ pub(super) fn render(state: &AppState) -> String {
 /// `GrepPublicationStats` gains a field, which ensures a new outcome is
 /// considered for export.
 fn render_grep_publications(rendered: &mut String, stats: GrepPublicationStats) {
-    let GrepPublicationStats {
-        published,
-        superseded,
-    } = stats;
+    let GrepPublicationStats { published, refused } = stats;
     write_counter(
         rendered,
         "loonfs_grep_publications",
         "Publications of grep's entry by this server's index steps, by outcome",
         &[
             (&[("outcome", "published")], published),
-            (&[("outcome", "superseded")], superseded),
+            (&[("outcome", "refused")], refused),
         ],
     );
 }

@@ -21,7 +21,9 @@ pub(crate) mod tests;
 pub(crate) mod validate;
 
 pub use self::error::ManifestLoadError;
-pub use self::extension::{ExtensionBasis, ExtensionPublication};
+pub use self::extension::{
+    ExtensionBasis, ExtensionBuild, ExtensionPublication, VerifiedExtensionBuild,
+};
 pub use self::fold::{
     FoldWalOutcome, FoldWalResponse, FoldWriteOutcome, FoldWrites, FoldedWalTail,
 };

@@ -212,9 +212,9 @@ async fn an_extension_basis_of_another_namespace_is_refused_before_a_claim() {
     let name = loonfs::engine::ExtensionName::parse("grep").expect("name");
     let entry = loonfs::engine::ExtensionEntry::new(1, Vec::new(), serde_json::Map::new());
     let error = target
-        .publish_extension(&basis, &name, entry)
+        .install_extension(loonfs::engine::ExtensionBuild::new(&basis, name, entry))
         .await
-        .expect_err("a basis of another namespace");
+        .expect_err("a build planned from another namespace");
     assert_eq!(error.code(), ErrorCode::InvalidRequest, "{error:?}");
     let prefix = loonfs_objectstore::keys::namespace_prefix(&other);
     assert!(

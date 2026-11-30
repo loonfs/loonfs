@@ -220,8 +220,8 @@ pub mod publish {
 // Crate-root re-exports used by `loonfs` or required by public return types.
 pub use compaction::{
     refill_iterators, select_next_iterator, CompactionBuild, CompactionBuildOutcome,
-    CompactionUnitOutcome, InstallRefusal, MaintenanceCancellation, SegmentBlockLoader,
-    SegmentRowIterator, VerifiedCompactionBuild,
+    CompactionUnitOutcome, InstallRefusal, InstallRefusedError, MaintenanceCancellation,
+    SegmentBlockLoader, SegmentRowIterator, VerifiedCompactionBuild,
 };
 pub use diff::DiffPage;
 pub use engine::{Administrator, RuntimeReadContext};
@@ -234,9 +234,9 @@ pub use error::{
 };
 pub use loonfs_types::options::{CreateNamespaceOptions, DeleteNamespaceOptions};
 pub use manifest::{
-    ExtensionBasis, ExtensionPublication, FoldWalOutcome, FoldWalResponse, FoldWriteOutcome,
-    FoldWrites, FoldedWalTail, ManifestLoadError, PlannedFloor, RetentionPlan, RetentionTail,
-    RetentionTarget,
+    ExtensionBasis, ExtensionBuild, ExtensionPublication, FoldWalOutcome, FoldWalResponse,
+    FoldWriteOutcome, FoldWrites, FoldedWalTail, ManifestLoadError, PlannedFloor, RetentionPlan,
+    RetentionTail, RetentionTarget, VerifiedExtensionBuild,
 };
 pub use merge::{
     MergeAllowance, MergePlan, MergeRequest, MergeReservation, ReplayPlan, MERGE_COMMITS_PAGE_BYTES,

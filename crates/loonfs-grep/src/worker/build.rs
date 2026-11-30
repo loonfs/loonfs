@@ -61,7 +61,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
                         GrepBuildOutcome::UpToDate {
                             built_through_seq: resume.built_through_seq(),
                         },
-                        GrepBuildOutcome::Superseded,
+                        GrepBuildOutcome::Refused,
                     )
                     .await;
             }
@@ -74,7 +74,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
                 return self
                     .finish_step(
                         GrepBuildOutcome::BackfillRestarted { captured_seq },
-                        GrepBuildOutcome::Superseded,
+                        GrepBuildOutcome::Refused,
                     )
                     .await;
             }
@@ -89,8 +89,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
         let examined: Vec<ExtensionSegmentRef> = entry.segments().cloned().collect();
         let unit = index_planned_unit(&reads, &index, &examined, planned).await?;
         let outcome = self.write_build_unit(&entry, unit, policy).await?;
-        self.finish_step(outcome, GrepBuildOutcome::Superseded)
-            .await
+        self.finish_step(outcome, GrepBuildOutcome::Refused).await
     }
 
     /// Writes a build unit's run, if the unit has rows, and records the run

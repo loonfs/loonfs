@@ -94,7 +94,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
                             delta_runs,
                             mid_runs,
                         },
-                        GrepReorganizeOutcome::Superseded,
+                        GrepReorganizeOutcome::Refused,
                     )
                     .await
             }
@@ -135,7 +135,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
             return self
                 .finish_step(
                     GrepReorganizeOutcome::Abandoned,
-                    GrepReorganizeOutcome::Superseded,
+                    GrepReorganizeOutcome::Refused,
                 )
                 .await;
         }
@@ -179,7 +179,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
                 segments_written,
                 completed,
             },
-            GrepReorganizeOutcome::Superseded,
+            GrepReorganizeOutcome::Refused,
         )
         .await
     }

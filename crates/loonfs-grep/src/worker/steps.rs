@@ -1,12 +1,12 @@
 //! A run of grep steps over one namespace: the change to grep's entry that
-//! the steps make, which is kept in memory, and its publication in a
-//! manifest of its own.
+//! the steps make, which is kept in memory, and its install, which publishes
+//! it in a manifest of its own.
 
 use super::reorganize::reorganize_due;
 use super::{GramIndexBuildPolicy, GrepBuildOutcome, GrepReorganizeOutcome, GrepWorker};
 use crate::entry::{grep_extension_name, GrepEntry, GrepEntryError, GrepIndexStatus};
 use crate::{GrepError, Result};
-use loonfs::engine::{ExtensionBasis, ExtensionPublication};
+use loonfs::engine::{ExtensionBasis, ExtensionBuild, ExtensionPublication, InstallRefusal};
 use loonfs::{Namespace, Writable};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::NamespaceId;
@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub const DEFAULT_GREP_PUBLISH_INTERVAL_MS: u64 = 5_000;
 
 /// How publishing a run's pending change ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrepPublishOutcome {
     /// The pending change is in the manifest after the writer session's
     /// newest published manifest, which has the grep entry that the change
@@ -27,12 +27,14 @@ pub enum GrepPublishOutcome {
     Published,
     /// The steps changed nothing since the last publication.
     NothingPending,
-    /// The writer session's newest published manifest, confirmed as the
-    /// newest manifest, lists another grep entry than the one the change
-    /// built on, such as when the index was disabled through the same writer session, so the change wasn't published, and
-    /// its segments are left to the collector. When another writer changed
-    /// the entry, the publication returns `writer_fenced` instead.
-    Superseded,
+    /// The install of the change was refused, so the change wasn't
+    /// published, and its segments are left to the collector. The most
+    /// common refusal is a writer session's newest published manifest,
+    /// confirmed as the newest manifest, that lists another grep entry than
+    /// the one the change built on, such as when the index was disabled
+    /// through the same writer session. When another writer changed the
+    /// entry, the install returns `writer_fenced` instead.
+    Refused(InstallRefusal),
 }
 
 /// How one step of a run of steps ended (see [`GrepSteps::step`]).
@@ -51,9 +53,9 @@ pub enum GrepProgress {
 pub struct GrepPublicationStats {
     /// Changes published in the manifest after the one that they built on.
     pub published: usize,
-    /// Changes that weren't published, because grep's entry changed first,
-    /// such as when the index was disabled through the same writer session.
-    pub superseded: usize,
+    /// Changes whose install was refused, such as when grep's entry changed
+    /// first because the index was disabled through the same writer session.
+    pub refused: usize,
 }
 
 /// The counters behind [`GrepPublicationStats`], which clones of a worker
@@ -61,14 +63,14 @@ pub struct GrepPublicationStats {
 #[derive(Debug, Default)]
 pub(super) struct PublicationCounts {
     published: AtomicUsize,
-    superseded: AtomicUsize,
+    refused: AtomicUsize,
 }
 
 impl PublicationCounts {
     pub(super) fn stats(&self) -> GrepPublicationStats {
         GrepPublicationStats {
             published: self.published.load(Ordering::Relaxed),
-            superseded: self.superseded.load(Ordering::Relaxed),
+            refused: self.refused.load(Ordering::Relaxed),
         }
     }
 }
@@ -208,13 +210,15 @@ fn invalid_entry(basis: &ExtensionBasis, error: GrepEntryError) -> GrepError {
 /// a step doesn't index again what an earlier step indexed. A step ends by
 /// publishing the pending change once `publish_interval_ms` has passed since
 /// the change loaded the manifest it builds on, and [`Self::publish`]
-/// publishes what's pending, over the writer session's newest published
-/// manifest when that manifest has the grep entry that the change built on.
-/// When it lists another entry, nothing is published, the step returns
-/// `Superseded`, and the next step plans from that manifest. When another writer claimed the namespace, the publication
-/// returns `writer_fenced`.
-/// A run that's dropped before it publishes leaves its segments to the
-/// collector.
+/// installs what's pending as an extension's build result, over the writer
+/// session's newest published manifest when that manifest has the grep entry
+/// that the change built on. The install checks each segment that the change
+/// adds with one HEAD before the session's publication lane. When the
+/// manifest lists another entry, or the install refuses the change for
+/// another reason, nothing is published, the step returns `Refused`, and the
+/// next step plans from the session's position. When another writer claimed
+/// the namespace, the install returns `writer_fenced`. A run that's dropped
+/// before it publishes leaves its segments to the collector.
 pub struct GrepSteps<'w, S> {
     pub(super) worker: &'w GrepWorker<S>,
     /// The namespace's writer session, which publishes the run's changes.
@@ -265,7 +269,7 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
     }
 
     /// Returns the status of the entry that the run's steps left pending, or
-    /// `None` before the run's first step or after a superseded publication.
+    /// `None` before the run's first step or after a refused install.
     pub fn pending_status(&self) -> Option<&GrepIndexStatus> {
         self.pending.as_ref()?.entry.as_ref().map(GrepEntry::status)
     }
@@ -302,29 +306,36 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
             .expect("the run should have a pending change after loading one"))
     }
 
-    /// Ends a step: publishes the pending change when `publish_interval_ms`
-    /// has passed since the change loaded its basis, and returns
-    /// `superseded` instead of `outcome` when a newer change of the writer
-    /// session replaced the entry first, such as a disable through the same
-    /// session.
-    pub(super) async fn finish_step<T>(&mut self, outcome: T, superseded: T) -> Result<T> {
+    /// Ends a step, publishing the pending change when `publish_interval_ms`
+    /// has passed since the change loaded its basis, and returns the outcome
+    /// that `refused` makes of the refusal instead of `outcome` when the
+    /// change's install was refused, such as after a disable through the
+    /// same session.
+    pub(super) async fn finish_step<T>(
+        &mut self,
+        outcome: T,
+        refused: fn(InstallRefusal) -> T,
+    ) -> Result<T> {
         let due = self
             .pending
             .as_ref()
             .is_some_and(|pending| pending.basis.elapsed_ms() >= self.publish_interval_ms);
-        if due && self.publish().await? == GrepPublishOutcome::Superseded {
-            return Ok(superseded);
+        if due {
+            if let GrepPublishOutcome::Refused(refusal) = self.publish().await? {
+                return Ok(refused(refusal));
+            }
         }
         Ok(outcome)
     }
 
     /// Publishes the pending change, if the steps changed anything since the
-    /// last publication.
+    /// last publication, as an install of the extension build result that
+    /// the change makes (see [`Namespace::install_extension`]).
     ///
     /// After a publication, the next step starts from the published manifest.
-    /// After a superseded change, or after an error, the next step loads the
+    /// After a refused install, or after an error, the next step loads the
     /// manifest of the session's position. A change that's published or
-    /// superseded is recorded in
+    /// refused is recorded in
     /// [`GrepWorker::publication_stats`].
     pub async fn publish(&mut self) -> Result<GrepPublishOutcome> {
         let Some(pending) = self.pending.take() else {
@@ -338,10 +349,8 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
             .entry
             .as_ref()
             .expect("a changed pending change should have an entry");
-        let publication = self
-            .namespace
-            .publish_extension(&pending.basis, &grep_extension_name(), entry.encode())
-            .await?;
+        let build = ExtensionBuild::new(&pending.basis, grep_extension_name(), entry.encode());
+        let publication = self.namespace.install_extension(build).await?;
         let counts = &self.worker.publications;
         match publication {
             ExtensionPublication::Published { basis } => {
@@ -349,14 +358,15 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
                 self.pending = Some(PendingEntry::new(basis)?);
                 Ok(GrepPublishOutcome::Published)
             }
-            ExtensionPublication::Superseded => {
-                counts.superseded.fetch_add(1, Ordering::Relaxed);
+            ExtensionPublication::Refused(refusal) => {
+                counts.refused.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(
                     namespace_id = %self.namespace_id,
-                    "a newer change of the writer session replaced the grep entry; the next step \
-                     plans from the session's position"
+                    ?refusal,
+                    "the install of a grep change was refused; the next step plans from the \
+                     session's position"
                 );
-                Ok(GrepPublishOutcome::Superseded)
+                Ok(GrepPublishOutcome::Refused(refusal))
             }
         }
     }

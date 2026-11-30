@@ -10,9 +10,8 @@ use crate::{
 };
 use loonfs_core::control::{Held, LoadedManifest};
 use loonfs_core::publish::{UnitBasis, WriterPosition};
-use loonfs_core::{Administrator, ExtensionBasis, ExtensionPublication, Phase};
-use loonfs_types::format::manifest::ExtensionEntry;
-use loonfs_types::{CommitSeq, ExtensionName, RetentionWindow, SetRetentionWindowResponse};
+use loonfs_core::{Administrator, ExtensionBuild, ExtensionPublication, Phase};
+use loonfs_types::{CommitSeq, RetentionWindow, SetRetentionWindowResponse};
 use std::future::Future;
 
 /// Maintenance that a host drives through a writer session, such as a fold,
@@ -280,32 +279,39 @@ impl AdmittedMaintenance<'_> {
         newest.await
     }
 
-    /// Publishes an extension's change (see
-    /// [`NamespaceStore::publish_extension_from`](loonfs_core::NamespaceStore::publish_extension_from))
-    /// as a publication of the session's lane, the way
-    /// [`Self::set_retention_window`] publishes a window change. A change
-    /// that is refused against the session's newest published manifest is
-    /// confirmed by the session's check before the call returns it. A basis of another namespace returns `invalid_request` before
-    /// anything is claimed (see [`ExtensionBasis::ensure_for`]).
-    pub(crate) async fn publish_extension(
+    /// Installs an extension's build result. The install checks its outputs with one
+    /// HEAD each before the lane (see
+    /// [`NamespaceStore::verify_extension_outputs`](loonfs_core::NamespaceStore::verify_extension_outputs)),
+    /// and publishes its change as a publication of the session's lane (see
+    /// [`NamespaceStore::install_extension_in_turn`](loonfs_core::NamespaceStore::install_extension_in_turn)),
+    /// the way [`Self::set_retention_window`] publishes a window change. An
+    /// install that is refused against the session's newest published
+    /// manifest is confirmed by the session's check before the call returns
+    /// it. A build of another namespace returns `invalid_request` before
+    /// anything is claimed (see [`ExtensionBuild::ensure_for`]). The
+    /// session's stop ends the HEADs and the wait for the lane with the
+    /// session's refusal (see [`NamespacePublisher::unless_stopped`]), as it
+    /// ends a host's wait for a lock or a permit.
+    pub(crate) async fn install_extension(
         &self,
-        basis: &ExtensionBasis,
-        name: &ExtensionName,
-        entry: ExtensionEntry,
+        build: ExtensionBuild,
     ) -> Result<ExtensionPublication> {
         let publisher = self.publisher();
-        basis.ensure_for(&publisher.namespace_id)?;
+        build.ensure_for(&publisher.namespace_id)?;
         let namespace = &publisher.namespace_store();
+        let verified = match publisher
+            .unless_stopped(namespace.verify_extension_outputs(build))
+            .await??
+        {
+            Ok(verified) => verified,
+            Err(refused) => return Ok(refused),
+        };
+        let verified = &verified;
         publisher
-            .run_confirmed(move || {
-                let entry = entry.clone();
-                async move {
-                    let mut lane = publisher.lock_lane().await;
-                    let turn = publisher.lane_turn(&mut lane).await?;
-                    Ok(namespace
-                        .publish_extension_from(turn, basis, name, entry)
-                        .await?)
-                }
+            .run_confirmed(move || async move {
+                let mut lane = publisher.unless_stopped(publisher.lock_lane()).await?;
+                let turn = publisher.lane_turn(&mut lane).await?;
+                Ok(namespace.install_extension_in_turn(turn, verified).await?)
             })
             .await
     }

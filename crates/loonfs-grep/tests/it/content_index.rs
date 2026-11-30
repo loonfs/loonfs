@@ -12,11 +12,12 @@ use loonfs_grep::codec::{ContentRevisionRow, ContentValue, IndexRow};
 use loonfs_grep::entry::{grep_extension_name, GrepEntry};
 use loonfs_grep::{GramIndexBuildPolicy, GrepBuildOutcome, GrepReorganizeOutcome};
 use loonfs_objectstore::keys::extension_segment_object_key;
+use loonfs_objectstore::layout::DurableObjectFamily;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStore;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::{first_page, nonzero_usize};
-use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
+use loonfs_test_support::stores::{KeyPredicate, MetadataMapStore, RecordingStore};
 use loonfs_types::format::segment_blocks::{decode_data_block_rows, decode_index_block};
 use loonfs_types::{AbsolutePath, CommitSeq, FileContent, InodeId, RevisionNo, RunNo};
 use std::assert_matches;
@@ -30,7 +31,7 @@ use tempfile::TempDir;
 pub(crate) struct ContentFixture {
     _directory: TempDir,
     pub(crate) store: SharedObjectStore,
-    content_gets: Arc<RecordingStore<LocalFsStore>>,
+    content_gets: Arc<RecordingStore<MetadataMapStore<LocalFsStore>>>,
     pub(crate) host: GrepHost,
     pub(crate) namespace_id: NamespaceId,
     pub(crate) namespace: Namespace<Writable>,
@@ -44,12 +45,25 @@ impl ContentFixture {
     /// Creates the namespace `name` with no files.
     pub(crate) async fn new(name: &str) -> Self {
         let directory = tempfile::tempdir().expect("tempdir");
-        let content_gets = Arc::new(RecordingStore::new(
-            LocalFsStore::new(directory.path()).expect("store"),
-            KeyPredicate::content_blob(),
-        ));
-        let store: SharedObjectStore = content_gets.clone();
         let clock = Arc::new(ManualClock::at_system_time());
+        // The fixture moves the runtime's clock past the grace window to
+        // advance the retention floor, and an install refuses a grep segment
+        // whose provider timestamp is more than the age bound behind the
+        // writer's clock. So the store dates grep's segments by that clock,
+        // as a provider's clock would follow the writer's.
+        let dated = MetadataMapStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::family(DurableObjectFamily::ExtensionSegment),
+            {
+                let clock = Arc::clone(&clock);
+                move |mut metadata| {
+                    metadata.last_modified_at_ms = Some(clock.now_ms());
+                    metadata
+                }
+            },
+        );
+        let content_gets = Arc::new(RecordingStore::new(dated, KeyPredicate::content_blob()));
+        let store: SharedObjectStore = content_gets.clone();
         let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
             .writer_id(loonfs_test_support::ids::writer_id(name))
             .wall_clock(clock.clone())

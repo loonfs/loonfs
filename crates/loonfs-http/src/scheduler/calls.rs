@@ -13,6 +13,7 @@ use crate::scheduler::SchedulerState;
 use crate::scheduler::MAX_GREP_STEPS_PER_INDEX_STEP;
 use crate::HeldNamespace;
 use futures::FutureExt as _;
+use loonfs::engine::InstallRefusal;
 use loonfs::SharedObjectStore;
 use loonfs::{
     CommitSeq, ErrorCode, MetadataMaintenanceOutcome, Namespace, NamespaceId, PoolId, Writable,
@@ -116,12 +117,7 @@ impl Scheduler {
         };
         // Boxed so the spawned scheduler's `Send` check does not recurse
         // through every engine future the index steps await.
-        let result = contain(
-            self.build_index(grep, writer)
-                .boxed()
-                .map(|result| result.map_err(|error| CallFailure::error(error.code(), error))),
-        )
-        .await;
+        let result = contain(self.build_index(grep, writer).boxed()).await;
         let failed = result.as_ref().err().map(CallFailure::code);
         build.caught_up = self
             .record_step(namespace_id, entry, MaintenanceCall::GrepIndex, result, 0)
@@ -201,11 +197,19 @@ impl Scheduler {
     /// interval, and once more when the index step ends, so an index step's
     /// sixteen grep steps are published in one or a few manifests instead of
     /// sixteen. A stopping scheduler publishes what's pending too.
+    ///
+    /// A publication that the install refused because its inputs are gone
+    /// ends the index step without a failure, and the next step plans from
+    /// the current entry. A refusal for any other reason fails the step with
+    /// `server_error` and the refusal, and the step's failure backoff
+    /// applies. The enable and disable routes and the CLI's wait for the
+    /// index apply the same rule, [`InstallRefusal::ensure_retryable`].
     async fn build_index(
         &self,
         grep: &GrepIndexing,
         writer: &Namespace<Writable>,
-    ) -> Result<bool, GrepError> {
+    ) -> Result<bool, CallFailure> {
+        let grep_failure = |error: GrepError| CallFailure::error(error.code(), error);
         let mut steps = grep
             .worker
             .steps(writer, self.inner.config.maintenance_interval_ms.get());
@@ -214,17 +218,31 @@ impl Scheduler {
         // reports the failure.
         let caught_up = self.run_index_steps(grep, &mut steps).await;
         let published = steps.publish().await;
-        Ok(caught_up? && published? != GrepPublishOutcome::Superseded)
+        let refusal = match (
+            caught_up.map_err(grep_failure)?,
+            published.map_err(grep_failure)?,
+        ) {
+            (Err(refusal), _) | (Ok(_), GrepPublishOutcome::Refused(refusal)) => refusal,
+            (Ok(caught_up), GrepPublishOutcome::Published | GrepPublishOutcome::NothingPending) => {
+                return Ok(caught_up)
+            }
+        };
+        match refusal.ensure_retryable() {
+            Ok(()) => Ok(false),
+            Err(error) => Err(CallFailure::error(error.code(), error)),
+        }
     }
 
+    /// Runs the index step's grep steps, and returns whether the index
+    /// caught up, or the refusal of a step's publication.
     async fn run_index_steps(
         &self,
         grep: &GrepIndexing,
         steps: &mut GrepSteps<'_, SharedObjectStore>,
-    ) -> Result<bool, GrepError> {
+    ) -> Result<std::result::Result<bool, InstallRefusal>, GrepError> {
         for _ in 0..MAX_GREP_STEPS_PER_INDEX_STEP {
             if self.inner.stop.is_cancelled() {
-                return Ok(false);
+                return Ok(Ok(false));
             }
             match steps.step(grep.policy).await? {
                 GrepProgress::Built(
@@ -238,12 +256,14 @@ impl Scheduler {
                 )
                 | GrepProgress::Reorganized(
                     GrepReorganizeOutcome::NotNeeded { .. } | GrepReorganizeOutcome::NotEnabled,
-                ) => return Ok(true),
-                GrepProgress::Built(GrepBuildOutcome::Superseded)
-                | GrepProgress::Reorganized(GrepReorganizeOutcome::Superseded) => return Ok(false),
+                ) => return Ok(Ok(true)),
+                GrepProgress::Built(GrepBuildOutcome::Refused(refusal))
+                | GrepProgress::Reorganized(GrepReorganizeOutcome::Refused(refusal)) => {
+                    return Ok(Err(refusal))
+                }
             }
         }
-        Ok(false)
+        Ok(Ok(false))
     }
 }
 

@@ -2,6 +2,8 @@
 //! checks the build's outputs with one HEAD each before the unit's turn in
 //! the writer session's publication lane, and in that turn publishes the run
 //! that the outputs make up in place of the runs that the build compacted.
+//! The checks of a build's outputs and the refusals of an install are every
+//! install's, an extension's included (see [`crate::manifest::extension`]).
 
 use super::plan::{group_run_descriptors, installed_placement, CompactionPlacement};
 use super::step::{
@@ -21,19 +23,21 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{
     MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload,
 };
-use loonfs_types::{CommitSeq, MetadataSegmentId, NamespaceId, RunNo};
+use loonfs_types::{Checksum, CommitSeq, ErrorCode, NamespaceId, RunNo};
 use std::collections::BTreeSet;
 
-/// Why an install of a compaction unit's build result published nothing.
+/// Why an install of a build result published nothing.
 ///
 /// A refusal isn't a failure of the writer. Nothing references the build's
 /// outputs, so a collection deletes them by age, and the build's caller
 /// plans again from its current manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InstallRefusal {
-    /// The manifest that the install publishes over doesn't list the input
-    /// runs with the segments that the build read, whatever replaced them,
-    /// such as an earlier install of the same result.
+    /// The manifest that the install publishes over doesn't have the
+    /// build's inputs, whatever replaced them, such as an earlier install of
+    /// the same result. The inputs are a compaction unit's input runs with the segments
+    /// that the build read, or the extension entry that the build started
+    /// from.
     InputsGone,
     /// The build planned from a manifest whose head is above the head of
     /// the manifest that the install publishes over, so a base output would
@@ -43,16 +47,16 @@ pub enum InstallRefusal {
         basis_head_seq: CommitSeq,
     },
     /// An output's descriptor records another namespace as the segment's
-    /// owner.
-    OutputOfAnotherNamespace { segment_id: MetadataSegmentId },
+    /// owner. `object_key` is the output's key.
+    OutputOfAnotherNamespace { object_key: String },
     /// An output's HEAD found no segment.
-    OutputMissing { segment_id: MetadataSegmentId },
+    OutputMissing { object_key: String },
     /// An output's stored checksum differs from the checksum that its
     /// descriptor records.
-    OutputChecksumMismatch { segment_id: MetadataSegmentId },
+    OutputChecksumMismatch { object_key: String },
     /// An output's HEAD returned no modification time, so nothing shows that
     /// a collection can't have deleted the output.
-    OutputWithoutTimestamp { segment_id: MetadataSegmentId },
+    OutputWithoutTimestamp { object_key: String },
     /// The oldest output's provider timestamp, `oldest_written_at_ms`, is
     /// more than
     /// [`MAX_BUILD_OUTPUT_AGE_MS`](crate::limits::MAX_BUILD_OUTPUT_AGE_MS)
@@ -66,11 +70,82 @@ pub enum InstallRefusal {
     InvalidCandidate { message: String },
 }
 
+impl InstallRefusal {
+    /// Returns the refusal for `error`, an error of the publication of an
+    /// install's manifest, when the publication sent no put because the
+    /// build's oldest output is too old or a reader would refuse the
+    /// candidate, and returns any other error unchanged.
+    pub(crate) fn from_publication_error(error: CoreError) -> Result<Self> {
+        match error {
+            CoreError::BuildOutputTooOld {
+                oldest_written_at_ms,
+                now_ms,
+                ..
+            } => Ok(Self::OutputTooOld {
+                oldest_written_at_ms,
+                now_ms,
+            }),
+            CoreError::InvalidManifestCandidate { message, .. } => {
+                Ok(Self::InvalidCandidate { message })
+            }
+            error => Err(error),
+        }
+    }
+
+    /// Returns `Ok` when the install found the build's inputs gone, and
+    /// otherwise the refusal as an [`InstallRefusedError`].
+    ///
+    /// A build planned again from the current manifest starts from what
+    /// replaced the gone inputs, so its install can succeed, and the caller
+    /// goes on: an index step plans its next step, and a route returns
+    /// `store_contention` for the client to send again. Any other refusal,
+    /// such as an output that the store returns without a modification time,
+    /// would refuse a build planned again in the same way, and each attempt
+    /// writes segments that no manifest lists, so the caller returns the
+    /// error with the refusal.
+    pub fn ensure_retryable(self) -> std::result::Result<(), InstallRefusedError> {
+        match self {
+            Self::InputsGone => Ok(()),
+            refusal => Err(InstallRefusedError { refusal }),
+        }
+    }
+}
+
+/// The error of an install that a refusal other than
+/// [`InstallRefusal::InputsGone`] refused, which a build planned again would
+/// meet too (see [`InstallRefusal::ensure_retryable`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("install refused: {refusal:?}")]
+pub struct InstallRefusedError {
+    /// Why the install published nothing.
+    pub refusal: InstallRefusal,
+}
+
+impl InstallRefusedError {
+    /// Returns `server_error`, because a client can't change the outcome by
+    /// sending the request again.
+    pub fn code(&self) -> ErrorCode {
+        ErrorCode::ServerError
+    }
+}
+
+/// One output segment of a build result, as an install checks it with a
+/// HEAD (see [`NamespaceStore::verify_build_outputs`]).
+#[derive(Debug, Clone)]
+pub(crate) struct BuildOutput {
+    /// The namespace that the output's descriptor records as its owner.
+    pub(crate) owner_namespace_id: NamespaceId,
+    /// The key of the output's object, derived from its descriptor.
+    pub(crate) object_key: String,
+    /// The stored checksum that the output's descriptor records.
+    pub(crate) checksum: Checksum,
+}
+
 /// A compaction unit's build result whose outputs one HEAD each found with
 /// the checksums that their descriptors record, from
 /// [`NamespaceStore::verify_compaction_outputs`].
 ///
-/// Only this value installs, so no install skips the HEADs.
+/// An install takes only this value, so no install skips the HEADs.
 #[derive(Debug)]
 pub struct VerifiedCompactionBuild {
     build: CompactionBuild,
@@ -83,26 +158,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// Checks the outputs of `build`, a build result of a compaction unit of
     /// this namespace, with one HEAD request each, before the unit's turn in
     /// the writer session's publication lane, and returns the result with
-    /// the oldest provider timestamp among its outputs.
-    ///
-    /// The call returns `Refused` for an output whose descriptor records
-    /// another namespace as its owner, before any request, and otherwise for
-    /// the first response that shows an output missing, with a stored
-    /// checksum that differs from its descriptor's, or without a
-    /// modification time, and it stops there. The HEADs run
-    /// [`STORE_READS_IN_FLIGHT`] at a time, and an empty output sends none.
-    ///
-    /// A collection may run between these HEADs and the put. That is safe
-    /// because the publication refuses the put when the oldest output is
-    /// more than
-    /// [`MAX_BUILD_OUTPUT_AGE_MS`](crate::limits::MAX_BUILD_OUTPUT_AGE_MS)
-    /// old by the writer's clock immediately before the put, and a
-    /// collection deletes an unlisted segment only once its provider age
-    /// reaches the grace window. When the provider applies the put, within
-    /// its request bound, a collector whose clock differs from the writer's
-    /// by at most the clock allowance finds an output that passed the check
-    /// younger than the grace window, so no collection can have deleted the
-    /// output before the manifest lists it.
+    /// the oldest provider timestamp among its outputs (see
+    /// [`Self::verify_build_outputs`]). The call returns `Refused` for the
+    /// first output that fails a check.
     ///
     /// # Panics
     ///
@@ -116,22 +174,62 @@ impl<S: ObjectStore> NamespaceStore<S> {
             build.planned_from.owner_namespace_id, self.namespace_id,
             "a compaction unit installs the output that it built for its own namespace"
         );
-        let outputs = &build.report.output_segments;
+        let outputs = build
+            .report
+            .output_segments
+            .iter()
+            .map(|output| BuildOutput {
+                owner_namespace_id: output.owner_namespace_id.clone(),
+                object_key: metadata_segment_object_key(output),
+                checksum: output.checksum.clone(),
+            })
+            .collect();
+        match self.verify_build_outputs(outputs).await? {
+            Ok(added) => Ok(Ok(VerifiedCompactionBuild { build, added })),
+            Err(refusal) => Ok(Err(self.refused(build.group, refusal))),
+        }
+    }
+
+    /// Checks `outputs`, the output segments of a build result of this
+    /// namespace, with one HEAD request each, and returns how the
+    /// publication that lists them dates them, by the oldest provider
+    /// timestamp among them, or by the publication's clock when there are
+    /// none.
+    ///
+    /// The call returns a refusal for an output whose descriptor records
+    /// another namespace as its owner, before any request, and otherwise for
+    /// the first response that shows an output missing, with a stored
+    /// checksum that differs from its descriptor's, or without a
+    /// modification time, and it stops there. The HEADs run
+    /// [`STORE_READS_IN_FLIGHT`] at a time, and an empty list sends none.
+    ///
+    /// A collection may run between these HEADs and the put. That is safe
+    /// because the publication refuses the put when the oldest output is
+    /// more than
+    /// [`MAX_BUILD_OUTPUT_AGE_MS`](crate::limits::MAX_BUILD_OUTPUT_AGE_MS)
+    /// old by the writer's clock immediately before the put, and a
+    /// collection deletes an unlisted segment only once its provider age
+    /// reaches the grace window. When the provider applies the put, within
+    /// its request bound, a collector whose clock differs from the writer's
+    /// by at most the clock allowance finds an output that passed the check
+    /// younger than the grace window, so no collection can have deleted the
+    /// output before the manifest lists it.
+    pub(crate) async fn verify_build_outputs(
+        &self,
+        outputs: Vec<BuildOutput>,
+    ) -> Result<std::result::Result<AddedSegments, InstallRefusal>> {
         if let Some(output) = outputs
             .iter()
             .find(|output| output.owner_namespace_id != self.namespace_id)
         {
-            return Ok(Err(self.refused(
-                build.group,
-                InstallRefusal::OutputOfAnotherNamespace {
-                    segment_id: output.segment_id.clone(),
-                },
-            )));
+            return Ok(Err(InstallRefusal::OutputOfAnotherNamespace {
+                object_key: output.object_key.clone(),
+            }));
         }
+        let empty = outputs.is_empty();
         let mut heads = stream::iter(
             outputs
-                .iter()
-                .cloned()
+                .into_iter()
                 .map(|output| self.output_written_at_ms(output)),
         )
         .buffer_unordered(STORE_READS_IN_FLIGHT);
@@ -139,20 +237,18 @@ impl<S: ObjectStore> NamespaceStore<S> {
         while let Some(head) = heads.next().await {
             match head? {
                 Ok(written_at_ms) => oldest_written_at_ms = oldest_written_at_ms.min(written_at_ms),
-                Err(refusal) => return Ok(Err(self.refused(build.group, refusal))),
+                Err(refusal) => return Ok(Err(refusal)),
             }
         }
         drop(heads);
-        // An empty output adds no segment, so the publication has nothing to
-        // date.
-        let added = if outputs.is_empty() {
+        // An empty list adds no segment, so the publication has nothing to date.
+        Ok(Ok(if empty {
             AddedSegments::WrittenUnderClock
         } else {
             AddedSegments::Built {
                 oldest_written_at_ms,
             }
-        };
-        Ok(Ok(VerifiedCompactionBuild { build, added }))
+        }))
     }
 
     /// Returns the provider timestamp of `output`, from one HEAD request, or
@@ -160,30 +256,27 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// its descriptor's checksum and a modification time.
     async fn output_written_at_ms(
         &self,
-        output: MetadataSegmentRef,
+        output: BuildOutput,
     ) -> Result<std::result::Result<u64, InstallRefusal>> {
-        let object_key = metadata_segment_object_key(&output);
-        let segment_id = || output.segment_id.clone();
+        let BuildOutput {
+            object_key,
+            checksum,
+            ..
+        } = output;
         let head = self
             .store
             .head(&object_key)
             .await
             .map_err(|error| CoreError::store(&object_key, &error))?;
         let Some(head) = head else {
-            return Ok(Err(InstallRefusal::OutputMissing {
-                segment_id: segment_id(),
-            }));
+            return Ok(Err(InstallRefusal::OutputMissing { object_key }));
         };
-        if head.checksum.as_ref() != Some(&output.checksum) {
-            return Ok(Err(InstallRefusal::OutputChecksumMismatch {
-                segment_id: segment_id(),
-            }));
+        if head.checksum.as_ref() != Some(&checksum) {
+            return Ok(Err(InstallRefusal::OutputChecksumMismatch { object_key }));
         }
         Ok(head
             .last_modified_at_ms
-            .ok_or_else(|| InstallRefusal::OutputWithoutTimestamp {
-                segment_id: segment_id(),
-            }))
+            .ok_or(InstallRefusal::OutputWithoutTimestamp { object_key }))
     }
 
     /// Publishes the run that `verified`'s outputs make up in place of the
@@ -298,18 +391,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 log_unit_outcome(&self.namespace_id, build.group, &outcome);
                 return Ok(outcome);
             }
-            Err(CoreError::BuildOutputTooOld {
-                oldest_written_at_ms,
-                now_ms,
-                ..
-            }) => InstallRefusal::OutputTooOld {
-                oldest_written_at_ms,
-                now_ms,
-            },
-            Err(CoreError::InvalidManifestCandidate { message, .. }) => {
-                InstallRefusal::InvalidCandidate { message }
-            }
-            Err(error) => return Err(error),
+            Err(error) => InstallRefusal::from_publication_error(error)?,
         };
         Ok(self.refused(build.group, refusal))
     }
