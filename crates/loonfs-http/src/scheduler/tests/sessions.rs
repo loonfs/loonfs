@@ -852,10 +852,15 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_for_the_steps() {
         let response = router.clone().oneshot(request).await.expect("response");
         assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
     }
-    assert!(
-        held_ids(namespaces).is_empty(),
-        "the requests leave nothing"
-    );
+    // Each request's end starts its session's close, which runs in its own
+    // task and removes the entry.
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
+        while !held_ids(namespaces).is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the requests leave nothing");
     store.reset();
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())

@@ -69,6 +69,18 @@ pub(super) async fn host(
     (directory, router, state, namespaces)
 }
 
+/// Waits until the host's table contains exactly `expected`, because the close
+/// that a request's end starts runs in its own task.
+pub(super) async fn wait_until_held(namespaces: &Namespaces<()>, expected: &[NamespaceId]) {
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
+        while namespaces.held_ids() != expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the table contains {:?}", namespaces.held_ids()));
+}
+
 pub(super) async fn create_namespace(state: &HttpState, namespace_id: &NamespaceId) {
     state
         .runtime
@@ -188,10 +200,7 @@ async fn a_request_that_finds_its_namespace_deleted_leaves_no_session_in_the_hos
     let (_, bytes) = send(&router, Method::POST, &commits, body).await;
     let error: loonfs_types::ErrorResponse = serde_json::from_slice(&bytes).expect("error");
     assert_eq!(error.code, ErrorCode::NamespaceDeleted.as_str());
-    assert!(
-        namespaces.held_ids().is_empty(),
-        "the request leaves nothing"
-    );
+    wait_until_held(&namespaces, &[]).await;
 }
 
 #[tokio::test]
@@ -256,10 +265,7 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_in_the_host() {
         let error: loonfs_types::ErrorResponse = serde_json::from_slice(&bytes).expect("error");
         assert_eq!(error.code, ErrorCode::NamespaceNotFound.as_str());
     }
-    assert!(
-        namespaces.held_ids().is_empty(),
-        "the requests leave nothing"
-    );
+    wait_until_held(&namespaces, &[]).await;
     assert_eq!(
         store.count(OperationSelector::Put),
         0,
@@ -296,7 +302,11 @@ async fn a_request_that_found_its_namespace_missing_leaves_a_session_that_claime
     .await
     .expect("app");
     let created = namespace_id("created-in-between");
-    let first = state.namespaces.open(&created).await.expect("open");
+    let first = state
+        .open_writer(&created, loonfs::Context::Service)
+        .await
+        .map_err(|error| error.code())
+        .expect("open");
     let error = first
         .create_directory("/first", &loonfs_test_support::test_actor())
         .await
@@ -304,9 +314,11 @@ async fn a_request_that_found_its_namespace_missing_leaves_a_session_that_claime
     assert_eq!(error.code(), ErrorCode::NamespaceNotFound);
     create_namespace(&state, &created).await;
     create_directory(&router, &created, "/second").await;
+    // The second request has dropped its handle, so dropping the first
+    // request's handle checks a session that no other caller has, and that
+    // has the writer epoch of the second request's claim.
     drop(first);
-    state.end_writer_request(&created).await;
-    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&created));
+    wait_until_held(&namespaces, std::slice::from_ref(&created)).await;
     store.reset();
     create_directory(&router, &created, "/third").await;
     assert_eq!(
@@ -329,7 +341,7 @@ async fn a_request_that_found_its_namespace_missing_leaves_a_session_that_claime
     for (status, bytes) in [first, second] {
         assert_eq!(status, StatusCode::NOT_FOUND, "{bytes:?}");
     }
-    assert_eq!(namespaces.held_ids(), [created]);
+    wait_until_held(&namespaces, &[created]).await;
 }
 
 /// Checks that a session that lost its writer position (here through the
@@ -380,6 +392,126 @@ async fn a_session_that_kept_its_epoch_without_a_position_stays_held() {
         .filter(|line| line.starts_with("put "))
         .collect();
     assert_eq!(puts, ["put source WalObject 00000000000000000003"]);
+}
+
+/// Starts `request` on `router` in a task, waits until `blocking` stops the
+/// request's next store call that it blocks, drops the request, and then
+/// lets the call go and the runtime drain, so the request ends without
+/// returning.
+async fn drop_request_while_blocked(
+    router: &axum::Router,
+    state: &HttpState,
+    blocking: &BlockingStore<LocalFsStore>,
+    request: axum::http::Request<axum::body::Body>,
+) {
+    blocking.block_next();
+    let task = tokio::spawn({
+        let router = router.clone();
+        async move { fixtures::send(&router, request).await }
+    });
+    blocking.wait_until_blocked().await;
+    task.abort();
+    assert!(task
+        .await
+        .expect_err("the request is dropped")
+        .is_cancelled());
+    blocking.release();
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), state.runtime.drain())
+        .await
+        .expect("the drain ends")
+        .expect("drain");
+}
+
+/// Builds a request with the test actor, in the service context.
+fn writer_request(method: &str, uri: &str, body: &str) -> axum::http::Request<axum::body::Body> {
+    fixtures::request(
+        method,
+        uri,
+        Some(body),
+        &[("Loonfs-Actor", "namespace-writers")],
+    )
+}
+
+/// Checks that a request for a namespace that doesn't exist and that is
+/// dropped while its first store read waits (a commit, and a streamed
+/// upload) leaves no session in the table once the read ends and the
+/// runtime drains, because dropping the request's handle starts the close.
+/// Many requests for distinct missing names, each dropped at once, leave
+/// nothing either.
+#[tokio::test]
+async fn a_dropped_request_for_a_missing_namespace_leaves_no_session_in_the_host() {
+    let directory = tempdir().expect("tempdir");
+    let missing = namespace_id("missing");
+    let blocking = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::exact(loonfs_objectstore::keys::boundary(&missing)),
+        OperationSelector::Read,
+    ));
+    let (router, state, namespaces) = test_app_with_sessions(
+        test_options(directory.path(), "dropped-request-host"),
+        options_with_store(blocking.clone()),
+    )
+    .await
+    .expect("app");
+    let commit = r#"{"commit_id":"c","operations":[{"kind":"create_directory","path":"/a"}]}"#;
+    let content = "/uploads/upl_2dhwp939xk9r7srv8t5cz5yw4c/content";
+    for (method, suffix, body) in [("POST", "/commits", commit), ("PUT", content, "bytes")] {
+        let uri = format!("/v0/namespaces/{missing}{suffix}");
+        let request = writer_request(method, &uri, body);
+        drop_request_while_blocked(&router, &state, &blocking, request).await;
+        wait_until_held(&namespaces, &[]).await;
+    }
+
+    let dropped: Vec<_> = (0..16)
+        .map(|index| {
+            let uri = format!("/v0/namespaces/missing-{index}/commits");
+            let request = writer_request("POST", &uri, commit);
+            let router = router.clone();
+            tokio::spawn(async move { fixtures::send(&router, request).await })
+        })
+        .collect();
+    tokio::task::yield_now().await;
+    for task in dropped {
+        task.abort();
+        // A request that ended before the abort returned its 404.
+        if let Ok((status, _, bytes)) = task.await {
+            assert_eq!(status, StatusCode::NOT_FOUND, "{bytes:?}");
+        }
+    }
+    wait_until_held(&namespaces, &[]).await;
+}
+
+/// Checks that a commit to an existing namespace that is dropped while its
+/// WAL put waits, after its session claimed the namespace, leaves the
+/// session held, because the session has its writer epoch.
+#[tokio::test]
+async fn a_dropped_request_whose_session_claimed_leaves_the_session_held() {
+    let directory = tempdir().expect("tempdir");
+    let blocking = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::family(loonfs_objectstore::layout::DurableObjectFamily::WalObject),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let (router, state, namespaces) = test_app_with_sessions(
+        test_options(directory.path(), "dropped-claimed-host"),
+        options_with_store(blocking.clone()),
+    )
+    .await
+    .expect("app");
+    let namespace_id = namespace_id("claimed");
+    create_namespace(&state, &namespace_id).await;
+    create_directory(&router, &namespace_id, "/first").await;
+    let uri = format!("/v0/namespaces/{namespace_id}/commits");
+    let commit = r#"{"commit_id":"d","operations":[{"kind":"create_directory","path":"/d"}]}"#;
+    drop_request_while_blocked(
+        &router,
+        &state,
+        &blocking,
+        writer_request("POST", &uri, commit),
+    )
+    .await;
+    wait_until_held(&namespaces, std::slice::from_ref(&namespace_id)).await;
+    create_directory(&router, &namespace_id, "/after").await;
 }
 
 /// The writer routes of [`every_writer_route_returns_the_error_of_an_inactive_namespace`]:
@@ -557,10 +689,7 @@ async fn every_writer_route_returns_the_error_of_an_inactive_namespace() {
                 .map_or_else(|_| "ok".to_owned(), |error| error.code);
             answer.push_str(&format!(", {} {code}", status.as_u16()));
         }
-        // A session that another route left open is still held.
-        for held in namespaces.held_ids() {
-            answer.push_str(&format!(", {held} held"));
-        }
+        wait_until_held(&namespaces, &[]).await;
         answers.push(answer);
     }
     assert_eq!(
@@ -607,10 +736,7 @@ async fn a_rejected_upload_for_an_existing_namespace_leaves_no_writer_session() 
         )
     );
 
-    assert!(
-        namespaces.held_ids().is_empty(),
-        "the request leaves nothing"
-    );
+    wait_until_held(&namespaces, &[]).await;
 }
 
 #[tokio::test]

@@ -213,14 +213,17 @@ impl HttpState {
     /// the one place where the HTTP API sends a request again after a newer
     /// writer fenced it. The open reads nothing from the store, so a request
     /// for a namespace that is missing or deleted gets that error from its
-    /// own first read or from the claim of its first publication. When the
-    /// request ends, this call closes the namespace's held session if no
-    /// other request has its handle and the session doesn't have its writer
-    /// epoch (see [`WriterSessions::close_if_unused`]). Such a session never
+    /// own first read or from the claim of its first publication. Each
+    /// attempt gets its handle in a [`WriterRequestHandle`], and when the
+    /// attempt ends in any way (with its result, or because the request was
+    /// dropped by a client that disconnected or by the request deadline),
+    /// dropping that handle closes the namespace's held session if no other
+    /// request has its handle and the session doesn't have its writer epoch
+    /// (see [`WriterSessions::close_if_unused`]). Such a session never
     /// claimed the namespace or lost its epoch, so it has no position and its
-    /// close sends no request, a name that a
-    /// client sends for a namespace that doesn't exist leaves no session in
-    /// the host's table, and the next request opens a new session for free.
+    /// close sends no request, a name that a client sends for a namespace
+    /// that doesn't exist leaves no session in the host's table, and the next
+    /// request opens a new session for free.
     /// The second attempt's open drops the fenced session and
     /// waits for its admitted commits and running fold to end, so it starts
     /// a new session, whose first publication claims the namespace. A second
@@ -246,7 +249,7 @@ impl HttpState {
         &self,
         namespace_id: &NamespaceId,
         context: Context,
-        mut request: impl FnMut(Namespace<Writable>) -> F,
+        mut request: impl FnMut(WriterRequestHandle) -> F,
     ) -> Result<T, ApiResponseError>
     where
         F: std::future::Future<Output = Result<T, ApiResponseError>>,
@@ -255,7 +258,7 @@ impl HttpState {
             Ok(namespace) => request(namespace).await,
             Err(error) => Err(error),
         };
-        let settled = match first {
+        match first {
             Err(error) if error.code() == ErrorCode::WriterFenced => {
                 match self.open_writer(namespace_id, context).await {
                     Ok(namespace) => request(namespace).await,
@@ -263,39 +266,65 @@ impl HttpState {
                 }
             }
             settled => settled,
-        };
-        self.end_writer_request(namespace_id).await;
-        settled
-    }
-
-    /// Ends a request through [`Self::run_as_writer`], once the request has
-    /// dropped its handle, by closing the namespace's held session if it's
-    /// unused (see [`WriterSessions::close_if_unused`]). A route that runs
-    /// part of its request after the open, such as a streamed upload, calls
-    /// this when that part ends.
-    pub(crate) async fn end_writer_request(&self, namespace_id: &NamespaceId) {
-        if let Err(error) = self.namespaces.close_if_unused(namespace_id).await {
-            tracing::warn!(
-                %namespace_id,
-                %error,
-                "closing an unused writer session failed"
-            );
         }
     }
 
     /// Opens the host's writable handle for `namespace_id`, acting in the
-    /// request's `context`.
-    async fn open_writer(
+    /// request's `context`, for one attempt of a request.
+    pub(crate) async fn open_writer(
         &self,
         namespace_id: &NamespaceId,
         context: Context,
-    ) -> Result<Namespace<Writable>, ApiResponseError> {
-        Ok(self
+    ) -> Result<WriterRequestHandle, ApiResponseError> {
+        let namespace = self
             .namespaces
             .open(namespace_id)
             .await
             .map_err(ApiResponseError::runtime)?
-            .with_context(context))
+            .with_context(context);
+        Ok(WriterRequestHandle {
+            namespace: Some(namespace),
+            sessions: Arc::clone(&self.namespaces),
+        })
+    }
+}
+
+/// The writable handle of one attempt of a request through
+/// [`HttpState::run_as_writer`].
+///
+/// Dropping it closes the namespace's held session when the session is
+/// unused (see [`WriterSessions::close_if_unused`]), so the rule applies
+/// however the attempt ends, including a request future that is dropped
+/// before it returns. A route that keeps the handle past the door, such as
+/// a streamed upload, gets the same rule when it drops the handle.
+pub(crate) struct WriterRequestHandle {
+    /// The attempt's handle. It's `None` only inside `drop`, which releases
+    /// the handle before it checks whether another caller has the session's
+    /// handle.
+    namespace: Option<Namespace<Writable>>,
+    sessions: Arc<dyn WriterSessions>,
+}
+
+impl std::ops::Deref for WriterRequestHandle {
+    type Target = Namespace<Writable>;
+
+    fn deref(&self) -> &Namespace<Writable> {
+        self.namespace
+            .as_ref()
+            .expect("a request's handle is present until it's dropped")
+    }
+}
+
+impl Drop for WriterRequestHandle {
+    fn drop(&mut self) {
+        let Some(namespace) = self.namespace.take() else {
+            return;
+        };
+        let namespace_id = namespace.id().clone();
+        // First the attempt's own clone of the handle goes, and then the
+        // table checks whether any other caller still has the handle.
+        drop(namespace);
+        self.sessions.close_if_unused(&namespace_id);
     }
 }
 
@@ -351,11 +380,15 @@ pub trait WriterSessions: Send + Sync {
     /// its position but kept its epoch stays, so its next commit reloads the
     /// position under the epoch instead of claiming again. For example, a commit to a
     /// namespace that doesn't exist leaves a session whose claim found no
-    /// manifest, and the HTTP API closes that session when the request ends.
-    fn close_if_unused<'a>(
-        &'a self,
-        namespace_id: &'a NamespaceId,
-    ) -> BoxFuture<'a, loonfs::Result<()>>;
+    /// manifest, and the HTTP API closes that session when the request ends,
+    /// whether it returned or was dropped.
+    ///
+    /// The call makes its checks at once and starts the close without
+    /// waiting for it, so a destructor can call it. An open that arrives
+    /// during the close waits for it, as it waits for any close. Outside a
+    /// Tokio runtime, the call closes nothing, and the session stays for the
+    /// next open or the host's idle close.
+    fn close_if_unused(&self, namespace_id: &NamespaceId);
 
     /// Drops the handle of a deleted namespace.
     fn forget(&self, namespace_id: &NamespaceId);
@@ -645,26 +678,30 @@ impl<S: HostState> Namespaces<S> {
     /// Closes the held session when it's unused, as
     /// [`WriterSessions::close_if_unused`] describes, with the checks made
     /// under the table lock so that no open can take the handle in between.
-    async fn close_held_if_unused(&self, namespace_id: &NamespaceId) -> loonfs::Result<()> {
-        let closing = {
-            let handles = self.lock();
-            let Some(entry) = handles.get(namespace_id) else {
-                return Ok(());
-            };
-            let mut held = entry
-                .lock()
-                .expect("a held namespace lock should not be poisoned");
-            if held.closing.is_some()
-                || held.index_dirty
-                || !held.handle.is_exclusively_held()
-                || held.handle.has_writer_epoch()
-                || held.handle.session_status() == NamespaceSessionStatus::Fenced
-            {
-                return Ok(());
-            }
-            self.begin_close(namespace_id, entry, &mut held)
+    fn close_held_if_unused(&self, namespace_id: &NamespaceId) {
+        // The close runs in a task, which needs a Tokio runtime. A handle
+        // dropped outside one, such as at process exit, leaves the session.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return;
+        }
+        let handles = self.lock();
+        let Some(entry) = handles.get(namespace_id) else {
+            return;
         };
-        closing.await.map(|_| ())
+        let mut held = entry
+            .lock()
+            .expect("a held namespace lock should not be poisoned");
+        if held.closing.is_some()
+            || held.index_dirty
+            || !held.handle.is_exclusively_held()
+            || held.handle.has_writer_epoch()
+            || held.handle.session_status() == NamespaceSessionStatus::Fenced
+        {
+            return;
+        }
+        // The close's task runs to its end and removes the entry, so nothing
+        // waits for it here.
+        drop(self.close_unless_shutting_down(namespace_id, entry, &mut held));
     }
 
     /// Returns the runtime that the table opens sessions with.
@@ -719,11 +756,8 @@ impl<S: HostState> WriterSessions for Namespaces<S> {
         self.release_held(namespace_id).boxed()
     }
 
-    fn close_if_unused<'a>(
-        &'a self,
-        namespace_id: &'a NamespaceId,
-    ) -> BoxFuture<'a, loonfs::Result<()>> {
-        self.close_held_if_unused(namespace_id).boxed()
+    fn close_if_unused(&self, namespace_id: &NamespaceId) {
+        self.close_held_if_unused(namespace_id);
     }
 
     fn forget(&self, namespace_id: &NamespaceId) {

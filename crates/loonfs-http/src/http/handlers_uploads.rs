@@ -482,12 +482,12 @@ pub(super) async fn put_upload_content(
         )
         .await?;
     let (stream, outcome) = body.into_stream();
-    let uploaded = namespace
+    // Dropping `namespace` at the end of the request, or with the request
+    // future, closes the session if the request left it unused.
+    match namespace
         .put_upload_content_stream(&upload_id, stream, &actor_id)
-        .await;
-    drop(namespace);
-    state.end_writer_request(&namespace_id).await;
-    match uploaded {
+        .await
+    {
         Ok(response) => Ok(Json(response)),
         Err(error) => Err(outcome
             .into_rejection()

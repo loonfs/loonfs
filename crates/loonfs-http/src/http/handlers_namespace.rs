@@ -4,13 +4,14 @@ use super::error::ApiResponseError;
 use super::extractors::{ActorHeader, ContextHeaders};
 use super::handlers_uploads::{direct_multipart_issuer, direct_put_issuer};
 use super::query_params::{at_consistency, effective_page_limit, required_query_param};
+use crate::state::WriterRequestHandle;
 
 use super::{AppJson, AppQuery, HttpState, NamespaceIdPath, NoQuery, OptionalAppJson};
 use axum::extract::State;
 use axum::Json;
 use futures::FutureExt;
 use loonfs::publish::{MergeReport, MergeRequest};
-use loonfs::{Consistency, CreateNamespaceOptions, DeleteNamespaceOptions, Namespace, Writable};
+use loonfs::{Consistency, CreateNamespaceOptions, DeleteNamespaceOptions};
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
@@ -762,7 +763,7 @@ async fn run_merge_as_writer<T, F>(
     namespace_id: &NamespaceId,
     context: Context,
     request: MergeRequest,
-    merge: impl Fn(Namespace<Writable>, MergeRequest) -> F,
+    merge: impl Fn(WriterRequestHandle, MergeRequest) -> F,
 ) -> Result<T, ApiResponseError>
 where
     F: std::future::Future<Output = MergeReport<T>> + Send,
