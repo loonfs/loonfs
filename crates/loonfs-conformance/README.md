@@ -52,7 +52,7 @@ Large multipart cases use a repeatable byte pattern. For length `N` and modulus 
 
 ## Rust harness
 
-`tests/reference.rs` starts the production HTTP router with a temporary local store, and runs the corpus once for each store shape through `loonfs-client`:
+`tests/reference.rs` starts a host that composes the HTTP API from `loonfs-http`, as any host of the API does, over a temporary local store, and runs the corpus once for each store shape through `loonfs-client`:
 
 - S3 uses CRC-64/NVME and offers service-proxied, direct PUT, and multipart uploads.
 - GCS uses CRC-32C and offers service-proxied and direct PUT uploads.
