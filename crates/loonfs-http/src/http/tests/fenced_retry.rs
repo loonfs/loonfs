@@ -751,3 +751,56 @@ async fn a_fenced_maintenance_job_is_retried_once_in_a_new_session() {
         old_seq
     );
 }
+
+/// A host's own call through its table of sessions, with the runtime's
+/// error, takes the same path as a route. The other host claims the
+/// namespace, so the first attempt in the held session is fenced, and the
+/// second attempt runs in a new session, which claims the namespace back.
+#[tokio::test]
+async fn a_call_through_the_table_of_sessions_is_retried_once_in_a_new_session() {
+    let (directory, router, state, namespaces) = host("table-host").await;
+    let (other_router, _, _) = test_app_with_sessions(
+        test_options(directory.path(), "winning-host"),
+        TestAppOptions::default(),
+    )
+    .await
+    .expect("other host");
+    let namespace_id = namespace_id("table-call");
+    create_namespace(&state, &namespace_id).await;
+    create_directory(&router, &namespace_id, "/first").await;
+    let held = state.namespaces.open(&namespace_id).await.expect("open");
+    create_directory(&other_router, &namespace_id, "/winner").await;
+    let winning_epoch = writer_epoch(&state, &namespace_id).await;
+
+    let attempts = std::cell::Cell::new(0);
+    let sessions: Arc<dyn crate::WriterSessions> = namespaces;
+    let committed = bounded(
+        Duration::from_secs(10),
+        crate::state::run_as_writer(
+            &sessions,
+            &namespace_id,
+            loonfs_types::Context::Service,
+            |namespace| {
+                attempts.set(attempts.get() + 1);
+                async move {
+                    namespace
+                        .create_directory("/through-the-table", &loonfs_test_support::test_actor())
+                        .await
+                }
+            },
+        ),
+    )
+    .await
+    .expect("the call returns within the bound");
+    committed.expect("the second attempt commits");
+    assert_eq!(attempts.get(), 2);
+    assert_eq!(
+        held.session_status(),
+        loonfs::NamespaceSessionStatus::Fenced
+    );
+    assert_eq!(
+        writer_epoch(&state, &namespace_id).await,
+        winning_epoch + 1,
+        "the second attempt's session claims the namespace back"
+    );
+}

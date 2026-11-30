@@ -4,6 +4,7 @@ use super::extractors::ContextHeaders;
 use super::query_params::{effective_page_limit, required_query_param};
 use super::{AppQuery, HttpState, NamespaceIdPath, NoBody, NoQuery};
 use crate::http::error::ApiResponseError;
+use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::{Extension, Json};
 use loonfs::SharedObjectStore;
@@ -219,13 +220,17 @@ pub(super) async fn enable_grep_index(
     // The mark comes before the request ends, so the end leaves the
     // session for the host's index work even when the call published
     // nothing.
-    let outcome = state
-        .run_as_writer(&namespace_id, Context::Service, |session| async move {
+    let outcome = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        Context::Service,
+        |session| async move {
             let outcome = worker_ref.enable(&session).await.map_err(map_grep_error)?;
             state_ref.namespaces.mark_index_dirty(namespace_ref);
             Ok(outcome)
-        })
-        .await?;
+        },
+    )
+    .await?;
     match outcome {
         GrepEnableOutcome::Enabled { .. } | GrepEnableOutcome::AlreadyEnabled { .. } => {}
         GrepEnableOutcome::Superseded => {
@@ -325,13 +330,17 @@ pub(super) async fn disable_grep_index(
     // The mark comes before the request ends, so the end leaves the
     // session for the host's index work even when the call published
     // nothing.
-    let outcome = state
-        .run_as_writer(&namespace_id, Context::Service, |session| async move {
+    let outcome = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        Context::Service,
+        |session| async move {
             let outcome = worker_ref.disable(&session).await.map_err(map_grep_error)?;
             state_ref.namespaces.mark_index_dirty(namespace_ref);
             Ok(outcome)
-        })
-        .await?;
+        },
+    )
+    .await?;
     match outcome {
         GrepDisableOutcome::Disabled | GrepDisableOutcome::NotEnabled => {}
         GrepDisableOutcome::Superseded => {

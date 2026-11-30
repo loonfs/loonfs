@@ -204,128 +204,6 @@ impl HttpState {
     pub(crate) fn runtime_for(&self, context: Context) -> LoonFs<Writable> {
         self.runtime.with_context(context)
     }
-
-    /// Runs `request` on the host's writable handle for `namespace_id`,
-    /// acting in the request's `context`, and runs it once more on a new
-    /// handle when the first attempt returns `writer_fenced`.
-    ///
-    /// Every route that opens a writer session opens it here, so this is
-    /// the one place where the HTTP API sends a request again after a newer
-    /// writer fenced it. The open reads nothing from the store, so a request
-    /// for a namespace that is missing or deleted gets that error from its
-    /// own first read or from the claim of its first publication. Each
-    /// attempt gets its handle in a [`WriterRequestHandle`], and when the
-    /// attempt ends in any way (with its result, or because the request was
-    /// dropped by a client that disconnected or by the request deadline),
-    /// dropping that handle closes the namespace's held session if no other
-    /// request has its handle and the session doesn't have its writer epoch
-    /// (see [`WriterSessions::close_if_unused`]). Such a session never
-    /// claimed the namespace or lost its epoch, so it has no position and its
-    /// close sends no request, a name that a client sends for a namespace
-    /// that doesn't exist leaves no session in the host's table, and the next
-    /// request opens a new session for free.
-    /// The second attempt's open drops the fenced session and
-    /// waits for its admitted commits and running fold to end, so it starts
-    /// a new session, whose first publication claims the namespace. A second
-    /// attempt that is fenced too returns its own `writer_fenced`, whose
-    /// details identify the newer writer.
-    ///
-    /// `request` runs once for each attempt, so a handler resolves what
-    /// identifies the request before this call, such as the commit ID that
-    /// the request body includes and the content IDs of inline content. A
-    /// merge and a replay commit resolve their range in the first attempt's
-    /// plan, and the runtime returns the request with that range in its
-    /// [`loonfs::publish::MergeReport`]. Their routes run the second attempt
-    /// with that request, so the second plan applies the same range.
-    /// Preconditions and a deletion's expected head are evaluated again.
-    ///
-    /// A request with a put whose outcome is unknown returns
-    /// `outcome_unknown`, whichever attempt sent the put. The first attempt
-    /// isn't sent again after an unknown outcome, because the publisher
-    /// settles a commit's attempts so that an unknown outcome stays the
-    /// result after any later failure, and a deletion ends at the unknown
-    /// outcome of its put. The second attempt's result is the reply.
-    pub(crate) async fn run_as_writer<T, F>(
-        &self,
-        namespace_id: &NamespaceId,
-        context: Context,
-        mut request: impl FnMut(WriterRequestHandle) -> F,
-    ) -> Result<T, ApiResponseError>
-    where
-        F: std::future::Future<Output = Result<T, ApiResponseError>>,
-    {
-        let first = match self.open_writer(namespace_id, context.clone()).await {
-            Ok(namespace) => request(namespace).await,
-            Err(error) => Err(error),
-        };
-        match first {
-            Err(error) if error.code() == ErrorCode::WriterFenced => {
-                match self.open_writer(namespace_id, context).await {
-                    Ok(namespace) => request(namespace).await,
-                    Err(error) => Err(error),
-                }
-            }
-            settled => settled,
-        }
-    }
-
-    /// Opens the host's writable handle for `namespace_id`, acting in the
-    /// request's `context`, for one attempt of a request.
-    pub(crate) async fn open_writer(
-        &self,
-        namespace_id: &NamespaceId,
-        context: Context,
-    ) -> Result<WriterRequestHandle, ApiResponseError> {
-        let namespace = self
-            .namespaces
-            .open(namespace_id)
-            .await
-            .map_err(ApiResponseError::runtime)?
-            .with_context(context);
-        Ok(WriterRequestHandle {
-            namespace: Some(namespace),
-            sessions: Arc::clone(&self.namespaces),
-        })
-    }
-}
-
-/// The writable handle of one attempt of a request through
-/// [`HttpState::run_as_writer`].
-///
-/// Dropping it closes the namespace's held session when the session is
-/// unused (see [`WriterSessions::close_if_unused`]), so the rule applies
-/// however the attempt ends, including a request future that is dropped
-/// before it returns. A route that keeps the handle past the door, such as
-/// a streamed upload, gets the same rule when it drops the handle.
-pub(crate) struct WriterRequestHandle {
-    /// The attempt's handle. It's `None` only inside `drop`, which releases
-    /// the handle before it checks whether another caller has the session's
-    /// handle.
-    namespace: Option<Namespace<Writable>>,
-    sessions: Arc<dyn WriterSessions>,
-}
-
-impl std::ops::Deref for WriterRequestHandle {
-    type Target = Namespace<Writable>;
-
-    fn deref(&self) -> &Namespace<Writable> {
-        self.namespace
-            .as_ref()
-            .expect("a request's handle is present until it's dropped")
-    }
-}
-
-impl Drop for WriterRequestHandle {
-    fn drop(&mut self) {
-        let Some(namespace) = self.namespace.take() else {
-            return;
-        };
-        let namespace_id = namespace.id().clone();
-        // First the attempt's own clone of the handle goes, and then the
-        // table checks whether any other caller still has the handle.
-        drop(namespace);
-        self.sessions.close_if_unused(&namespace_id);
-    }
 }
 
 /// The writer sessions that a host keeps open for the handlers.
@@ -396,6 +274,171 @@ pub trait WriterSessions: Send + Sync {
     /// Records that the namespace's grep index has work for the host's
     /// maintenance.
     fn mark_index_dirty(&self, namespace_id: &NamespaceId);
+}
+
+/// Runs `request` on the writable handle that `sessions` keeps for
+/// `namespace_id`, acting in `context`, and runs it once more on a new
+/// handle when the first attempt returns `writer_fenced`.
+///
+/// Every route that opens a writer session opens it here, so this is
+/// the one place where the HTTP API sends a request again after a newer
+/// writer fenced it. The function takes the sessions as a trait object, so a
+/// host's scheduler can run a call through its [`Namespaces`] table in the
+/// same way, with the table's `Arc` converted to `Arc<dyn WriterSessions>`.
+/// A trait method that is generic over the request couldn't be called on
+/// the `dyn WriterSessions` of [`HttpState::namespaces`]. Each attempt's
+/// [`WriterRequestHandle`] keeps a clone of the `Arc`, so the function takes
+/// the `Arc` itself.
+///
+/// The open reads nothing from the store, so a request for a namespace that
+/// is missing or deleted gets that error from its own first read or from the
+/// claim of its first publication. Each attempt gets its handle in a
+/// [`WriterRequestHandle`], and when the attempt ends in any way (with its
+/// result, or because the request was dropped by a client that disconnected
+/// or by the request deadline), dropping that handle closes the namespace's
+/// held session if no other request has its handle and the session doesn't
+/// have its writer epoch (see [`WriterSessions::close_if_unused`]). Such a
+/// session never claimed the namespace or lost its epoch, so it has no
+/// position and its close sends no request, a name that a client sends for a
+/// namespace that doesn't exist leaves no session in the host's table, and
+/// the next request opens a new session for free.
+/// The second attempt's open drops the fenced session and
+/// waits for its admitted commits and running fold to end, so it starts
+/// a new session, whose first publication claims the namespace. A second
+/// attempt that is fenced too returns its own `writer_fenced`, whose
+/// details identify the newer writer.
+///
+/// `request` runs once for each attempt, so a handler resolves what
+/// identifies the request before this call, such as the commit ID that
+/// the request body includes and the content IDs of inline content. A
+/// merge and a replay commit resolve their range in the first attempt's
+/// plan, and the runtime returns the request with that range in its
+/// [`loonfs::publish::MergeReport`]. Their routes run the second attempt
+/// with that request, so the second plan applies the same range.
+/// Preconditions and a deletion's expected head are evaluated again.
+///
+/// A request with a put whose outcome is unknown returns
+/// `outcome_unknown`, whichever attempt sent the put. The first attempt
+/// isn't sent again after an unknown outcome, because the publisher
+/// settles a commit's attempts so that an unknown outcome stays the
+/// result after any later failure, and a deletion ends at the unknown
+/// outcome of its put. The second attempt's result is the reply.
+pub(crate) async fn run_as_writer<T, E, F>(
+    sessions: &Arc<dyn WriterSessions>,
+    namespace_id: &NamespaceId,
+    context: Context,
+    mut request: impl FnMut(WriterRequestHandle) -> F,
+) -> Result<T, E>
+where
+    E: WriterRequestError,
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let first = match open_writer(sessions, namespace_id, context.clone()).await {
+        Ok(namespace) => request(namespace).await,
+        Err(error) => Err(error),
+    };
+    match first {
+        Err(error) if error.code() == ErrorCode::WriterFenced => {
+            match open_writer(sessions, namespace_id, context).await {
+                Ok(namespace) => request(namespace).await,
+                Err(error) => Err(error),
+            }
+        }
+        settled => settled,
+    }
+}
+
+/// Opens the writable handle that `sessions` keeps for `namespace_id`,
+/// acting in the request's `context`, for one attempt of a request.
+pub(crate) async fn open_writer<E>(
+    sessions: &Arc<dyn WriterSessions>,
+    namespace_id: &NamespaceId,
+    context: Context,
+) -> Result<WriterRequestHandle, E>
+where
+    E: WriterRequestError,
+{
+    let namespace = sessions
+        .open(namespace_id)
+        .await
+        .map_err(E::from_open)?
+        .with_context(context);
+    Ok(WriterRequestHandle {
+        namespace: Some(namespace),
+        sessions: Arc::clone(sessions),
+    })
+}
+
+/// The writable handle of one attempt of a request through
+/// [`run_as_writer`].
+///
+/// Dropping it closes the namespace's held session when the session is
+/// unused (see [`WriterSessions::close_if_unused`]), so the rule applies
+/// however the attempt ends, including a request future that is dropped
+/// before it returns. A route that keeps the handle past the door, such as
+/// a streamed upload, gets the same rule when it drops the handle.
+pub(crate) struct WriterRequestHandle {
+    /// The attempt's handle. It's `None` only inside `drop`, which releases
+    /// the handle before it checks whether another caller has the session's
+    /// handle.
+    namespace: Option<Namespace<Writable>>,
+    sessions: Arc<dyn WriterSessions>,
+}
+
+impl std::ops::Deref for WriterRequestHandle {
+    type Target = Namespace<Writable>;
+
+    fn deref(&self) -> &Namespace<Writable> {
+        self.namespace
+            .as_ref()
+            .expect("a request's handle is present until it's dropped")
+    }
+}
+
+impl Drop for WriterRequestHandle {
+    fn drop(&mut self) {
+        let Some(namespace) = self.namespace.take() else {
+            return;
+        };
+        let namespace_id = namespace.id().clone();
+        // First the attempt's own clone of the handle goes, and then the
+        // table checks whether any other caller still has the handle.
+        drop(namespace);
+        self.sessions.close_if_unused(&namespace_id);
+    }
+}
+
+/// The error of a request through [`run_as_writer`], into which the error
+/// of an open converts, and whose code shows whether a newer writer fenced
+/// the attempt.
+pub(crate) trait WriterRequestError {
+    /// Converts the error of a writer session's open.
+    fn from_open(error: loonfs::Error) -> Self;
+
+    /// Returns the error's code.
+    fn code(&self) -> ErrorCode;
+}
+
+/// A route's error, which the HTTP API serves.
+impl WriterRequestError for ApiResponseError {
+    fn from_open(error: loonfs::Error) -> Self {
+        Self::runtime(error)
+    }
+
+    fn code(&self) -> ErrorCode {
+        ApiResponseError::code(self)
+    }
+}
+
+/// A runtime error, which a host's own call through [`run_as_writer`] returns.
+impl WriterRequestError for loonfs::Error {
+    fn from_open(error: loonfs::Error) -> Self {
+        error
+    }
+
+    fn code(&self) -> ErrorCode {
+        loonfs::Error::code(self)
+    }
 }
 
 /// The state that a host keeps beside each writer session that
