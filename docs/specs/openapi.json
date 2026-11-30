@@ -144,6 +144,43 @@
         "pattern": "^[A-Za-z0-9_-]+$",
         "type": "string"
       },
+      "BlockHandle": {
+        "additionalProperties": false,
+        "description": "Where one stored section is inside a segment object, and how to\nverify it: `stored_bytes`, `decoded_bytes`, and the CRC32C of the stored bytes.",
+        "properties": {
+          "crc32c": {
+            "description": "CRC32C over the exact `stored_bytes` bytes at `offset`.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "decoded_bytes": {
+            "description": "Expected byte length after optional section decompression.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "offset": {
+            "description": "Zero-based byte offset of the section within its immutable segment object.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stored_bytes": {
+            "description": "Number of bytes to range-read and checksum before decoding.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "offset",
+          "stored_bytes",
+          "decoded_bytes",
+          "crc32c"
+        ],
+        "type": "object"
+      },
       "CapabilityDocument": {
         "description": "The API groups, features, and limits that a deployment advertises.",
         "properties": {
@@ -1480,6 +1517,127 @@
         },
         "required": [
           "ttl_ms"
+        ],
+        "type": "object"
+      },
+      "ExtensionEntry": {
+        "additionalProperties": {
+          "description": "The entry's other members, which only the extension interprets."
+        },
+        "description": "One extension's entry in a namespace manifest\n([Extensions](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#124-extensions)).\n\nCore reads the entry's `version` and `runs`, and it copies the entry's\nother members forward unchanged, as JSON values that it doesn't interpret.\nThe extension decodes those members itself, and it rejects a member that\nit doesn't define, so core keeps unknown members instead of rejecting them.",
+        "properties": {
+          "runs": {
+            "description": "The extension's runs, in the extension's list order.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionRunRef"
+            },
+            "type": "array"
+          },
+          "version": {
+            "description": "The version of the extension's format, which governs the entry's other\nmembers and the rows of its segments.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "version",
+          "runs"
+        ],
+        "type": "object"
+      },
+      "ExtensionName": {
+        "description": "The name of an extension, such as `grep`, which keys the extension's entry in a\nnamespace manifest and is part of the key of each of the extension's objects.\n\nA name is 1 to 64 lowercase ASCII letters, digits, or underscores, and it starts with a\nletter.",
+        "type": "string"
+      },
+      "ExtensionRunRef": {
+        "additionalProperties": false,
+        "description": "One run of an extension: the segments that the extension wrote together,\nunder one run number.\n\nSee [Control and manifest\npayloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
+        "properties": {
+          "level": {
+            "description": "The run's level, which only the extension interprets.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_no": {
+            "$ref": "#/components/schemas/RunNo",
+            "description": "The run's number, which only the extension interprets."
+          },
+          "segments": {
+            "description": "The run's segments, in the extension's list order.",
+            "items": {
+              "$ref": "#/components/schemas/ExtensionSegmentRef"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "run_no",
+          "level",
+          "segments"
+        ],
+        "type": "object"
+      },
+      "ExtensionSegmentRef": {
+        "additionalProperties": false,
+        "description": "Reference to one immutable segment of an extension's run.\n\nThe fields have the meanings of the [`MetadataSegmentRef`] fields of the\nsame names. See [Control and manifest\npayloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
+        "properties": {
+          "checksum": {
+            "$ref": "#/components/schemas/Checksum",
+            "description": "The full-object checksum that the store keeps for the segment object,\nin the store's algorithm, so a read of the whole segment can be\nchecked against it."
+          },
+          "encoding": {
+            "description": "Version of the segment's block layout and row encoding.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "filter_block": {
+            "$ref": "#/components/schemas/BlockHandle",
+            "description": "The location and verification data for the segment's filter block."
+          },
+          "filter_inline": {
+            "description": "The filter block's stored bytes inlined as hex, present when the\nfilter is small.",
+            "type": "string"
+          },
+          "index_block": {
+            "$ref": "#/components/schemas/BlockHandle",
+            "description": "The location and verification data for the segment's index block."
+          },
+          "max_row_key": {
+            "description": "The inclusive greatest row key.",
+            "type": "string"
+          },
+          "min_row_key": {
+            "description": "The inclusive least row key.",
+            "type": "string"
+          },
+          "owner_namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "The namespace that stores the segment, which can be a fork's source."
+          },
+          "row_count": {
+            "description": "The number of rows in the segment.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "segment_id": {
+            "$ref": "#/components/schemas/IndexSegmentId",
+            "description": "The immutable segment ID used in the durable object key."
+          }
+        },
+        "required": [
+          "owner_namespace_id",
+          "segment_id",
+          "checksum",
+          "encoding",
+          "row_count",
+          "min_row_key",
+          "max_row_key",
+          "index_block",
+          "filter_block"
         ],
         "type": "object"
       },
@@ -2957,6 +3115,10 @@
         ],
         "type": "object"
       },
+      "IndexSegmentId": {
+        "description": "Durable id for one derived-index segment file.",
+        "type": "string"
+      },
       "InodeId": {
         "description": "The stable ID of one inode within a namespace. An inode's ID doesn't change.",
         "example": "ino_000000r0000013kje0d47gc8kw",
@@ -2970,6 +3132,381 @@
           "directory"
         ],
         "type": "string"
+      },
+      "InstallBuild": {
+        "description": "A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded\nruntime return it.\n\nThe result records the manifest that the build planned from, its inputs and its outputs, and\nno time, floor, placement or run number.",
+        "discriminator": {
+          "mapping": {
+            "extension": "#/components/schemas/InstallBuildExtension",
+            "metadata_compaction": "#/components/schemas/InstallBuildMetadataCompaction"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/InstallBuildMetadataCompaction"
+          },
+          {
+            "$ref": "#/components/schemas/InstallBuildExtension"
+          }
+        ]
+      },
+      "InstallBuildExtension": {
+        "description": "An extension's result, such as grep's, which changes the extension's entry from the\nentry that the build started from to a new entry.",
+        "properties": {
+          "entry": {
+            "$ref": "#/components/schemas/ExtensionEntry",
+            "description": "The extension's new entry. Its outputs are the segments that it lists with a\ndescriptor that `started_from` doesn't list."
+          },
+          "kind": {
+            "enum": [
+              "extension"
+            ],
+            "type": "string"
+          },
+          "name": {
+            "$ref": "#/components/schemas/ExtensionName",
+            "description": "The extension's name, such as `grep`."
+          },
+          "planned_from": {
+            "$ref": "#/components/schemas/ManifestRef",
+            "description": "The reference of the manifest that the build planned from."
+          },
+          "started_from": {
+            "$ref": "#/components/schemas/ExtensionEntry",
+            "description": "The extension's entry in the manifest that the build planned from, which the manifest\nthat the install publishes over must still have. It's absent when that manifest has\nno entry for the extension."
+          }
+        },
+        "required": [
+          "planned_from",
+          "name",
+          "entry",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallBuildMetadataCompaction": {
+        "description": "A metadata compaction unit's result.",
+        "properties": {
+          "group": {
+            "$ref": "#/components/schemas/MetadataFamilyGroup",
+            "description": "The family group that the unit compacted."
+          },
+          "input_runs": {
+            "description": "The input runs, in compaction order.",
+            "items": {
+              "$ref": "#/components/schemas/RunNo"
+            },
+            "type": "array"
+          },
+          "input_segments": {
+            "description": "The descriptors of the group's segments in the input runs, as the manifest that the\nbuild planned from lists them, which the manifest that the install publishes over\nmust still list.",
+            "items": {
+              "$ref": "#/components/schemas/MetadataSegmentRef"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "metadata_compaction"
+            ],
+            "type": "string"
+          },
+          "output_segments": {
+            "description": "The descriptors of the output segments, which the build wrote with fresh IDs. Each\nrecords the namespace as its owner.",
+            "items": {
+              "$ref": "#/components/schemas/MetadataSegmentRef"
+            },
+            "type": "array"
+          },
+          "planned_from": {
+            "$ref": "#/components/schemas/ManifestRef",
+            "description": "The reference of the manifest that the build planned from, whose `head_seq` a base\noutput is placed at."
+          }
+        },
+        "required": [
+          "planned_from",
+          "group",
+          "input_runs",
+          "input_segments",
+          "output_segments",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallJobOutcome": {
+        "description": "Whether an `install` job published the build result's manifest or refused the result.\n\nA newer server can return an outcome that isn't listed here.",
+        "discriminator": {
+          "mapping": {
+            "installed": "#/components/schemas/InstallJobOutcomeInstalled",
+            "refused": "#/components/schemas/InstallJobOutcomeRefused"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/InstallJobOutcomeInstalled"
+          },
+          {
+            "$ref": "#/components/schemas/InstallJobOutcomeRefused"
+          }
+        ]
+      },
+      "InstallJobOutcomeInstalled": {
+        "description": "The job published the manifest that lists the result's outputs in place of its inputs.",
+        "properties": {
+          "compaction_due": {
+            "description": "Whether a metadata compaction unit is due on that manifest, as the due report's\n`compaction` reports it. A builder of compaction units builds again while it's\n`true`.",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "installed"
+            ],
+            "type": "string"
+          },
+          "manifest_no": {
+            "$ref": "#/components/schemas/ManifestNo",
+            "description": "The number of the manifest that the job published."
+          }
+        },
+        "required": [
+          "manifest_no",
+          "compaction_due",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallJobOutcomeRefused": {
+        "description": "The job published nothing. Nothing references the result's outputs, so a collection\ndeletes them by age, and the reason shows whether the builder plans again or builds\nagain.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "refused"
+            ],
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/InstallRefusal",
+            "description": "Why the job refused the result."
+          }
+        },
+        "required": [
+          "reason",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusal": {
+        "description": "Why an install of a build result published nothing.\n\nA refusal isn't a failure of the writer, and a newer server can return a reason that isn't\nlisted here.",
+        "discriminator": {
+          "mapping": {
+            "inputs_gone": "#/components/schemas/InstallRefusalInputsGone",
+            "invalid_candidate": "#/components/schemas/InstallRefusalInvalidCandidate",
+            "output_checksum_mismatch": "#/components/schemas/InstallRefusalOutputChecksumMismatch",
+            "output_missing": "#/components/schemas/InstallRefusalOutputMissing",
+            "output_of_another_namespace": "#/components/schemas/InstallRefusalOutputOfAnotherNamespace",
+            "output_too_old": "#/components/schemas/InstallRefusalOutputTooOld",
+            "output_without_timestamp": "#/components/schemas/InstallRefusalOutputWithoutTimestamp",
+            "planned_ahead_of_basis": "#/components/schemas/InstallRefusalPlannedAheadOfBasis"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/InstallRefusalInputsGone"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalPlannedAheadOfBasis"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalOutputOfAnotherNamespace"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalOutputMissing"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalOutputChecksumMismatch"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalOutputWithoutTimestamp"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalOutputTooOld"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalInvalidCandidate"
+          }
+        ]
+      },
+      "InstallRefusalInputsGone": {
+        "description": "The manifest that the install publishes over doesn't have the result's inputs, whatever\nreplaced them, such as an earlier install of the same result. The inputs are a compaction\nunit's input runs with the segments that the build read, or the extension entry that the\nbuild started from.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "inputs_gone"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalInvalidCandidate": {
+        "description": "The replacement manifest fails the validation that a reader applies when it decodes a\nmanifest.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "invalid_candidate"
+            ],
+            "type": "string"
+          },
+          "message": {
+            "description": "The reader's error.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalOutputChecksumMismatch": {
+        "description": "An output's stored checksum differs from the checksum that its descriptor records.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "output_checksum_mismatch"
+            ],
+            "type": "string"
+          },
+          "object_key": {
+            "description": "The output's object key.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object_key",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalOutputMissing": {
+        "description": "An output's HEAD found no segment.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "output_missing"
+            ],
+            "type": "string"
+          },
+          "object_key": {
+            "description": "The output's object key.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object_key",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalOutputOfAnotherNamespace": {
+        "description": "An output's descriptor records another namespace as the segment's owner.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "output_of_another_namespace"
+            ],
+            "type": "string"
+          },
+          "object_key": {
+            "description": "The output's object key.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object_key",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalOutputTooOld": {
+        "description": "The oldest output is more than 11 hours and 55 minutes old by the writer's clock\nimmediately before the put.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "output_too_old"
+            ],
+            "type": "string"
+          },
+          "now_ms": {
+            "description": "The writer's clock immediately before the put, in Unix milliseconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "oldest_written_at_ms": {
+            "description": "The oldest output's provider timestamp, in Unix milliseconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "oldest_written_at_ms",
+          "now_ms",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalOutputWithoutTimestamp": {
+        "description": "An output's HEAD returned no modification time, so nothing shows that a collection can't\nhave deleted the output.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "output_without_timestamp"
+            ],
+            "type": "string"
+          },
+          "object_key": {
+            "description": "The output's object key.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object_key",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalPlannedAheadOfBasis": {
+        "description": "The build planned from a manifest whose head is above the head of the manifest that the\ninstall publishes over. The writer's newest manifest is behind such a manifest only after\nanother writer's claim, so a writer that was fenced returns `writer_fenced` instead.",
+        "properties": {
+          "basis_head_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The head of the manifest that the install publishes over."
+          },
+          "kind": {
+            "enum": [
+              "planned_ahead_of_basis"
+            ],
+            "type": "string"
+          },
+          "planned_head_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The head of the manifest that the build planned from."
+          }
+        },
+        "required": [
+          "planned_head_seq",
+          "basis_head_seq",
+          "kind"
+        ],
+        "type": "object"
       },
       "ListChangesResponse": {
         "description": "The commits after a change feed cursor.",
@@ -3275,6 +3812,35 @@
         "minimum": 0,
         "type": "integer"
       },
+      "ManifestRef": {
+        "additionalProperties": false,
+        "description": "One reference to a namespace manifest.\n\nDurable objects embed this shape under `manifest`. It identifies the\nmanifest and provides the checksum required to verify it.\n\nSee [control and manifest payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
+        "properties": {
+          "head_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The referenced manifest's folded head, a sequence of the owner namespace."
+          },
+          "manifest_no": {
+            "$ref": "#/components/schemas/ManifestNo",
+            "description": "Monotonic logical position of the referenced manifest."
+          },
+          "owner_namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "Namespace under whose prefix the manifest and its segments live."
+          },
+          "payload_checksum": {
+            "$ref": "#/components/schemas/PayloadChecksum",
+            "description": "Must equal `payload_checksum` in the referenced manifest envelope."
+          }
+        },
+        "required": [
+          "owner_namespace_id",
+          "manifest_no",
+          "head_seq",
+          "payload_checksum"
+        ],
+        "type": "object"
+      },
       "Merge": {
         "description": "The fork and the range of the fork's commits that a merge applied.\n\nThe range follows the change feed's cursor convention, so reading the fork's change feed after\n`source_after_seq` through `source_through_seq` returns the commits that the merge applied.",
         "properties": {
@@ -3400,6 +3966,21 @@
         ],
         "type": "object"
       },
+      "MetadataFamilyGroup": {
+        "description": "Metadata families compacted together as one consistency unit.",
+        "enum": [
+          "bindings",
+          "revisions",
+          "inodes",
+          "tombstones",
+          "trash",
+          "commits",
+          "content_layouts",
+          "attributes",
+          "access"
+        ],
+        "type": "string"
+      },
       "MetadataMaintenanceOutcome": {
         "description": "Whether metadata maintenance left work due for a namespace.",
         "enum": [
@@ -3407,6 +3988,99 @@
           "due"
         ],
         "type": "string"
+      },
+      "MetadataRowFamily": {
+        "description": "Selects a metadata row family and its durable lookup ordering.\n\nSee [metadata rows and row keys](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a6-metadata-rows-and-row-keys).",
+        "enum": [
+          "inodes",
+          "direntry_binds",
+          "direntry_child_binds",
+          "revisions",
+          "tombstones",
+          "trash",
+          "commit_receipts",
+          "commits",
+          "content_layouts",
+          "attributes",
+          "access",
+          "merges"
+        ],
+        "type": "string"
+      },
+      "MetadataSegmentId": {
+        "description": "Durable id for one metadata segment.",
+        "type": "string"
+      },
+      "MetadataSegmentRef": {
+        "additionalProperties": false,
+        "description": "Reference to one immutable metadata segment in a namespace manifest.\n\nSee [control and manifest payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
+        "properties": {
+          "checksum": {
+            "$ref": "#/components/schemas/Checksum",
+            "description": "The full-object checksum that the store keeps for the segment object,\nin the store's algorithm, so a read of the whole segment can be\nchecked against it."
+          },
+          "encoding": {
+            "description": "Version of the segment's block layout.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "extent_filter_block": {
+            "$ref": "#/components/schemas/BlockHandle",
+            "description": "Where the segment's extent filter lives and how to verify it. Present\nexactly when `family` is `content_layouts`."
+          },
+          "family": {
+            "$ref": "#/components/schemas/MetadataRowFamily",
+            "description": "Row schema and lookup ordering encoded in this segment."
+          },
+          "filter_block": {
+            "$ref": "#/components/schemas/BlockHandle",
+            "description": "Where the segment's bloom filter block lives and how to verify it."
+          },
+          "filter_inline": {
+            "description": "The filter block's stored bytes inlined as hex, present when the\nfilter is small (small delta runs). Point lookups consult it to skip\nthe segment without any object fetch; `filter_block` still names and\nverifies the same bytes, so the inline copy must decode byte-for-byte\nidentical (same length and CRC32C) or the manifest is corrupt.",
+            "type": "string"
+          },
+          "index_block": {
+            "$ref": "#/components/schemas/BlockHandle",
+            "description": "Location and verification data for the segment index block.\n\nSegments have no footer, so readers begin with this handle."
+          },
+          "max_row_key": {
+            "description": "Inclusive greatest durable row key; range planning skips disjoint segments.",
+            "type": "string"
+          },
+          "min_row_key": {
+            "description": "Inclusive least durable row key; the segment is corrupt if decoded rows disagree.",
+            "type": "string"
+          },
+          "owner_namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "Namespace that stores the segment. This may be a fork source."
+          },
+          "row_count": {
+            "description": "Number of row payloads in the segment, used for validation and planning.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "segment_id": {
+            "$ref": "#/components/schemas/MetadataSegmentId",
+            "description": "Immutable segment id used in the durable object key."
+          }
+        },
+        "required": [
+          "owner_namespace_id",
+          "segment_id",
+          "checksum",
+          "family",
+          "encoding",
+          "row_count",
+          "min_row_key",
+          "max_row_key",
+          "index_block",
+          "filter_block"
+        ],
+        "type": "object"
       },
       "MetadataSkippedWork": {
         "description": "A part of a metadata maintenance job that the job skipped.",
@@ -4051,6 +4725,10 @@
         ],
         "type": "object"
       },
+      "PayloadChecksum": {
+        "description": "The SHA-256 digest of a durable envelope's payload bytes, spelled\n`sha256:` and 64 lowercase hex characters.",
+        "type": "string"
+      },
       "PoolDeletedObjectCounts": {
         "description": "The number of objects that one garbage collection of a pool deleted, grouped by object\nfamily.",
         "properties": {
@@ -4439,6 +5117,7 @@
         "discriminator": {
           "mapping": {
             "gc": "#/components/schemas/RunMaintenanceJobRequestGc",
+            "install": "#/components/schemas/RunMaintenanceJobRequestInstall",
             "metadata": "#/components/schemas/RunMaintenanceJobRequestMetadata",
             "retention": "#/components/schemas/RunMaintenanceJobRequestRetention",
             "retention_window": "#/components/schemas/RunMaintenanceJobRequestRetentionWindow"
@@ -4457,6 +5136,9 @@
           },
           {
             "$ref": "#/components/schemas/RunMaintenanceJobRequestRetentionWindow"
+          },
+          {
+            "$ref": "#/components/schemas/RunMaintenanceJobRequestInstall"
           }
         ]
       },
@@ -4471,6 +5153,26 @@
           }
         },
         "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RunMaintenanceJobRequestInstall": {
+        "description": "A job that installs a build result that another process built.",
+        "properties": {
+          "build": {
+            "$ref": "#/components/schemas/InstallBuild",
+            "description": "The build result to install."
+          },
+          "kind": {
+            "enum": [
+              "install"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "build",
           "kind"
         ],
         "type": "object"
@@ -4551,6 +5253,7 @@
         "discriminator": {
           "mapping": {
             "gc": "#/components/schemas/RunMaintenanceJobResponseGc",
+            "install": "#/components/schemas/RunMaintenanceJobResponseInstall",
             "metadata": "#/components/schemas/RunMaintenanceJobResponseMetadata",
             "retention": "#/components/schemas/RunMaintenanceJobResponseRetention",
             "retention_window": "#/components/schemas/RunMaintenanceJobResponseRetentionWindow"
@@ -4569,6 +5272,9 @@
           },
           {
             "$ref": "#/components/schemas/RunMaintenanceJobResponseRetentionWindow"
+          },
+          {
+            "$ref": "#/components/schemas/RunMaintenanceJobResponseInstall"
           }
         ]
       },
@@ -4622,6 +5328,31 @@
           "deleted_snapshots_by_owner",
           "retained",
           "listed_bytes",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RunMaintenanceJobResponseInstall": {
+        "description": "Whether the job installed the build result or refused it.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "install"
+            ],
+            "type": "string"
+          },
+          "namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "The namespace that the job installed the result in."
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/InstallJobOutcome",
+            "description": "Whether the job published the result's manifest or refused the result."
+          }
+        },
+        "required": [
+          "namespace_id",
+          "outcome",
           "kind"
         ],
         "type": "object"
@@ -4727,6 +5458,13 @@
           "kind"
         ],
         "type": "object"
+      },
+      "RunNo": {
+        "description": "The number of one run among the runs that a manifest lists. A run is the set of segments that one producer wrote together.",
+        "format": "int64",
+        "maximum": 9007199254740991,
+        "minimum": 0,
+        "type": "integer"
       },
       "RunPoolMaintenanceJobRequest": {
         "description": "One maintenance job for one pool.",
@@ -6241,7 +6979,7 @@
     },
     "/v0/maintenance/namespaces/{namespace_id}/jobs": {
       "post": {
-        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, or `retention_window`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, and `retention_window` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field.",
+        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `metadata_compaction` result or an extension's `extension` result). It sends one HEAD for each output and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a segment twice, and an extension's result that the extension's own rules refuse (a name other than `grep` on a server that builds the grep index, an entry of another version, or an entry that moves the index back) return `invalid_request` before any store request. The outputs' HEADs run before the claim, so an install to a namespace that doesn't exist returns `refused` with `output_missing`. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs.",
         "operationId": "run_maintenance_job",
         "parameters": [
           {

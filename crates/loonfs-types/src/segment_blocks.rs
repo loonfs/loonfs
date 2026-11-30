@@ -67,6 +67,7 @@ pub(crate) const ZSTD_LEVEL: i32 = 3;
 /// Where one stored section is inside a segment object, and how to
 /// verify it: `stored_bytes`, `decoded_bytes`, and the CRC32C of the stored bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BlockHandle {
     /// Zero-based byte offset of the section within its immutable segment object.

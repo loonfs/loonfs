@@ -60,7 +60,7 @@ An "operation" is a request for writer work that the deployment starts:
 | --- | --- | --- |
 | A retention floor advance | The `retention` maintenance job, with its target under the namespace's own window (`window`) | Exists |
 | A retention window change | The `retention_window` maintenance job | Exists |
-| An install of a builder's build result | The `install` maintenance job | New (see [Building outside the writer](one-writer-per-namespace.md#building-outside-the-writer)) |
+| An install of a builder's build result | The `install` maintenance job | Exists (see [Building outside the writer](one-writer-per-namespace.md#building-outside-the-writer)) |
 | A fold or a compaction unit that no session and no node's step has done, such as a tail that a session left when its process died | The `metadata` maintenance job | Exists |
 | A namespace deletion | `DELETE /v0/namespaces/{ns}` | Exists |
 
@@ -84,7 +84,7 @@ The way a builder finds the namespaces that have work is the deployment's own. A
 | --- | --- | --- |
 | Whether a namespace has work due | The due report on the maintenance API (`GET /v0/maintenance/namespaces/{ns}/due`), which reports a fold, a compaction unit, a retention advance under the namespace's window and, on a server that builds the grep index, index work, with the time at which each item that isn't due yet becomes due (`Maintenance::due_maintenance` in the library, without the index work). | Unchanged. |
 | The build | The builder's build call (`Namespace::build_compaction_unit` on a read-only handle, and `GrepWorker::build` for the grep index). | Unchanged. |
-| The install | `Namespace::install` on the namespace's writable handle, in the library | The `install` job, which calls it. |
+| The install | `Namespace::install` on the namespace's writable handle in the library, and the `install` maintenance job, which calls it and reports whether a compaction unit is due on the manifest that it published | Unchanged. |
 | The collection | The `gc` jobs of a namespace and of a pool | Unchanged. |
 | What remains due after a call, and the earliest time at which more becomes due | The `metadata` job's `outcome` (`due` or `caught_up`) and its `next_due_at_ms`, when a tail that waits for its fold age is the only work left. The `retention` job's `next_due_at_ms`, when an advance under the namespace's window next moves the floor. The collection's `next_reclamation_at_ms`, the earliest time at which a later collection can reclaim something that the collection kept, which leaves out fork snapshots. | The `metadata` and `retention` jobs' responses report what remains due and `next_due_at_ms`, the earliest time at which more becomes due. The `gc` job reports `next_reclamation_at_ms`, and the `retention_window` job reads no commits, so it reports no time. |
 
