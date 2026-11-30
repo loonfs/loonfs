@@ -582,13 +582,8 @@ fn index_enable_budgets_exit_nonzero_and_report_progress() {
 #[test]
 fn index_status_and_enable_answer_the_same_over_the_remote_transport() {
     let harness = Harness::new();
-    // A config with no `[grep]` table composes no grep at all, so this
-    // deployment says so explicitly.
-    let remote_server = harness.start_external_server(harness.write_server_config_with(
-        "remote",
-        "index-remote",
-        "\n[grep]\nserve_queries = true\n",
-    ));
+    let remote_server =
+        harness.start_external_server(harness.write_server_config("remote", "index-remote"));
     assert_success(&harness.run(&[
         "--json",
         "profile",
@@ -687,13 +682,10 @@ fn maintenance_store_probe_renders_the_profile_stores_report() {
 fn maintenance_and_changes_commands_report_the_same_shapes_in_both_modes() {
     let harness = Harness::new();
     harness.add_embedded_profile("embedded");
-    // An embedded profile maintains the grep index, so the server does too,
-    // and both modes' `gc` results include the grep counts.
-    let remote_server = harness.start_external_server(harness.write_server_config_with(
-        "remote",
-        "maintenance-parity",
-        "\n[grep]\nserve_queries = true\n",
-    ));
+    // An embedded profile maintains the grep index, and so does the server,
+    // so both modes' `gc` results include the grep counts.
+    let remote_server =
+        harness.start_external_server(harness.write_server_config("remote", "maintenance-parity"));
     let add_remote = harness.run(&[
         "--json",
         "profile",

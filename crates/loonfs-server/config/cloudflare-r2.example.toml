@@ -1,32 +1,9 @@
 bind = "127.0.0.1:9400"
 content_token_secret = "dev-content-token-secret"
-writer_id = "loonfs-server-r2"
-# Derive memory budgets from 6 GiB. Omit this to use the Linux cgroup limit.
-# An R2 content write can keep 72 MiB in memory, so at the default counts an
-# R2 server needs at least 5,324 MiB.
-memory_limit_bytes = 6442450944
-#manifest_revalidation_interval_ms = 1000
-#max_staleness_ms = 1000
-# Record a 30-day retention window in each namespace that the server creates
-# without a window of its own. Each maintenance round advances a namespace's
-# retention floor past the history older than the namespace's window. Omit it
-# to create such namespaces without a window.
-#retention_window_ms = 2592000000
 
-# Requests authenticate with this bearer token. The token may instead come
-# from LOONFS_AUTH_TOKEN.
 [auth]
 kind = "bearer_token"
 token = "dev-token"
-
-# Serving beyond loopback requires TLS. Either terminate it here with the PEM
-# chain (leaf first) and its private key, read once at startup, or set
-# `kind = "plaintext_behind_proxy"` when a proxy in front of LoonFS
-# terminates it.
-#[transport]
-#kind = "tls"
-#cert_path = "/etc/loonfs/tls/server.crt"
-#key_path = "/etc/loonfs/tls/server.key"
 
 [store]
 kind = "cloudflare_r2"

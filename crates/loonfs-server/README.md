@@ -1,12 +1,8 @@
 # loonfs-server
 
-`loonfs-server` is the reference LoonFS server. It's a standalone binary that runs an embedded LoonFS runtime behind the v0 HTTP API, so many remote clients can share one writer. LoonFS coordinates writers through object-storage writes, so a change of writer takes about 200 ms. Because of that, most applications are better served by one long-lived writer in a server that many clients share than by clients that each compete to be the writer.
+`loonfs-server` is the LoonFS development server. It's one binary that serves the [HTTP API](../../docs/specs/api.md) over one object store.
 
-If you'd rather run LoonFS inside your own Rust process, use the [`loonfs`](../loonfs) library instead. If you want to serve the HTTP API from your own server, use [`loonfs-http`](../loonfs-http), which implements the API as a library.
-
-All durable data is stored in object storage. The server keeps only caches and in-progress work locally, and it rebuilds both when it restarts.
-
-## Run it locally
+## Run it
 
 ```bash
 cargo build --release -p loonfs-server
@@ -22,49 +18,15 @@ LOONFS_AUTH_TOKEN=dev-token loonfs --no-input profile create remote default \
 
 ## Configuration
 
-The `config/` directory contains one example config for each object store: `local_fs`, `aws_s3`, `gcp_gcs`, `cloudflare_r2`, and `azure_blob`. Each one documents the provider credentials and the optional server settings. Copy the one for your store and edit it.
+The config file has four settings:
 
-To size the server's memory from one number, set the top-level `memory_limit_bytes`. If you leave it out on Linux, the server reads the limit from cgroup v2, and then from cgroup v1. If it doesn't find a finite limit, it keeps the existing defaults and logs that it's unsized. [Set one number](docs/self-hosting.md#set-one-number) shows the formula.
+| Setting | Meaning |
+| --- | --- |
+| `bind` | The address that the server listens on. |
+| `[auth]` | `kind = "bearer_token"` with a `token`, or `kind = "open"`. |
+| `content_token_secret` | The secret that the server signs content tokens with. |
+| `[store]` | The object store. Its `kind` is `local_fs`, `aws_s3`, `gcp_gcs`, `cloudflare_r2`, or `azure_blob`. |
 
-When a limit is available, each memory setting is derived from it by default. A setting you set explicitly overrides its share, but the final values still have to fit within the limit.
-
-| Setting | Default with a limit | Default without a limit |
-| --- | --- | --- |
-| `metadata_cache.max_segment_bytes` | Derived: 50% of managed memory, or 60% when grep isn't served | 256 MiB |
-| `metadata_cache.max_manifest_bytes` | 32 MiB (not derived) | 32 MiB |
-| `metadata_cache.max_head_bytes` | 16 MiB (not derived) | 16 MiB |
-| `metadata_cache.max_wal_tail_bytes` | Derived: 10% | 64 MiB |
-| `metadata_cache.max_content_object_bytes` | Derived: 10% | 96 MiB |
-| `grep.max_cache_bytes` | Derived: 10% when grep is served | 256 MiB when grep is served |
-| `max_admitted_bytes` | Derived: 10% | 64 MiB |
-| `max_merge_bytes` | 512 MiB (not derived) | 512 MiB |
-| `max_compaction_input_bytes` | Derived: 10% divided by `max_concurrent_compactions` | 64 MiB per compaction |
-
-You can set a cache size to zero to disable retention. The publication byte limit, the merge allowance, and the compaction input limit must be positive. `grep.max_cache_bytes` applies only when `grep.serve_queries` is `true`.
-
-The host admission settings are top-level positive integers:
-
-| Setting | Default | At the limit |
-| --- | ---: | --- |
-| `max_in_flight_requests` | 256 | Returns `503 server_busy` before reading a request body. Health and readiness probes are exempt. |
-| `max_connections` | 1,024 | Waits before TCP accept until a connection closes. TLS handshakes and idle keep-alive connections count toward the limit. |
-
-A request keeps its slot until its response body yields its last frame, fails, or is dropped. Each response data frame is at most 64 KiB. Uploads and downloads also take a slot from their existing transfer limits. The sizing formula reserves 472 KiB for each configured connection, and changing the connection, transfer, fold, compaction, or content write counts changes the memory left for the derived budgets.
-
-After a request releases its permit, the HTTP transport can still keep response data in memory, up to its write threshold plus one frame for each response in flight. With the library defaults, that's 472 KiB per HTTP/1 connection (408 KiB + 64 KiB), or 464 KiB per HTTP/2 stream (400 KiB + 64 KiB), which are both about 480 KiB. HTTP/2 allows 200 streams per connection by default, so its total is 90.625 MiB per connection. At `max_connections = 1024`, the totals are 472 MiB for HTTP/1 or 90.625 GiB for HTTP/2. This retained response data is the one memory cost that the request cap doesn't cover. (These figures count response data, not total connection memory.)
-
-To validate a config without starting the server, run:
-
-```bash
-loonfs-server --config /etc/loonfs/server.toml --check-config
-```
-
-The command prints one line and exits. It checks the config fields and the TLS certificate and key. With an SSD tier (the `[metadata_cache.ssd]` table), it also creates the tier's directory if it's missing, and checks that the server can write a file in it. The check doesn't bind the configured address or perform any object-store operation, but for a local filesystem store, it does create the store's root directory.
-
-If your container host can't mount a config file, you can pass the same TOML in `LOONFS_SERVER_CONFIG_TOML` and leave out `--config`. Keep credentials and the two server secrets in their own environment variables instead of putting them in the inline TOML.
-
-## Deploying it
-
-Read [Self-hosting LoonFS](docs/self-hosting.md) for the topology, a minimal config, the probes, logging, the SSD tier of the metadata cache, upgrades, and what a one-writer deployment doesn't do.
+The `config/` directory has one example for each object store.
 
 If your application submits filesystem changes on behalf of its users, read [Actor attribution](docs/actor-attribution.md).

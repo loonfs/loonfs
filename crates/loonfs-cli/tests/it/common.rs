@@ -246,17 +246,6 @@ auth_token = "test-token"
     }
 
     pub(super) fn write_server_config(&self, name: &str, key_prefix: &str) -> PathBuf {
-        self.write_server_config_with(name, key_prefix, "")
-    }
-
-    /// A server config with `extra` appended, for tests that need a table
-    /// the default deployment leaves out.
-    pub(super) fn write_server_config_with(
-        &self,
-        name: &str,
-        key_prefix: &str,
-        extra: &str,
-    ) -> PathBuf {
         let bind = reserve_loopback_address().to_string();
         let path = self
             .temp_dir
@@ -267,7 +256,6 @@ auth_token = "test-token"
             r#"
 bind = "{bind}"
 content_token_secret = "test-content-token-secret"
-writer_id = "{name}"
 
 [auth]
 kind = "bearer_token"
@@ -277,7 +265,7 @@ token = "test-token"
 kind = "local_fs"
 root = "{}"
 key_prefix = "{key_prefix}"
-{extra}"#,
+"#,
             store_root.display()
         );
         fs::write(&path, contents).expect("write server config");

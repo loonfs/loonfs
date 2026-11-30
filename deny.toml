@@ -17,7 +17,7 @@ multiple-versions = "deny"
 skip = [
     { crate = "thiserror@1", reason = "dialoguer 0.11 uses thiserror 1, and the workspace uses 2" },
     { crate = "thiserror-impl@1", reason = "the derive behind dialoguer's thiserror 1" },
-    { crate = "base64@0.23", reason = "object_store 0.14 and reqwest 0.13 use base64 0.23, and the workspace, hyper-util, pem, and ureq use 0.22" },
+    { crate = "base64@0.23", reason = "object_store 0.14 and reqwest 0.13 use base64 0.23, and the workspace, hyper-util, and ureq use 0.22" },
     { crate = "getrandom@0.2", reason = "ring 0.17 uses getrandom 0.2" },
     { crate = "getrandom@0.4", reason = "rand 0.10 (through object_store) and tempfile use getrandom 0.4, and the workspace uses 0.3" },
     { crate = "digest@0.11", reason = "object_store's md-5 0.11 and aws-sigv4's sha2 0.11 and hmac 0.13 use digest 0.11, and crc-fast and the workspace's sha2 and hmac use 0.10" },

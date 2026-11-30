@@ -2134,11 +2134,8 @@ fn cp_and_mv_place_the_source_inside_an_existing_directory_in_both_modes() {
 #[test]
 fn a_remote_put_replays_its_exact_request_after_the_upload_session_is_gone() {
     let harness = Harness::new();
-    let server = harness.start_external_server(harness.write_server_config_with(
-        "remote",
-        "put-recovery",
-        "\n[inline_content]\ninline_content_threshold_bytes = 0\n",
-    ));
+    let server =
+        harness.start_external_server(harness.write_server_config("remote", "put-recovery"));
     assert_success(&harness.run(&[
         "profile",
         "create",
@@ -2151,8 +2148,11 @@ fn a_remote_put_replays_its_exact_request_after_the_upload_session_is_gone() {
     ]));
     assert_success(&harness.run(&["namespace", "create", "demo"]));
     assert_success(&harness.run(&["use", "demo"]));
+    // One byte more than the server inlines in a commit by default, so the
+    // put opens an upload session.
+    let content = vec![b'r'; 64 * 1024 + 1];
     let payload = harness.temp_dir.path().join("payload");
-    fs::write(&payload, b"retained request").expect("source");
+    fs::write(&payload, &content).expect("source");
     let args = [
         "--json",
         "put",
@@ -2194,5 +2194,5 @@ fn a_remote_put_replays_its_exact_request_after_the_upload_session_is_gone() {
         0,
         "replay never creates or reads an upload session"
     );
-    assert_eq!(download(&harness, "/file", "readback"), b"retained request");
+    assert_eq!(download(&harness, "/file", "readback"), content);
 }
