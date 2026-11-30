@@ -1,20 +1,27 @@
 //! The LoonFS HTTP API as a library: the routes and handlers that serve a
-//! LoonFS runtime, the OpenAPI document that describes them, and the
-//! maintenance [`Scheduler`] that a host builds over its [`Namespaces`] table.
-//! Hosts own configuration, listeners, shutdown, and operational routes.
+//! LoonFS runtime, the OpenAPI document that describes them, the maintenance
+//! [`Scheduler`] that a host builds over its [`Namespaces`] table, the probe
+//! routes, and the order of a host's shutdown ([`serve_until_shutdown`]).
+//! A host passes its configuration, its listener and its shutdown signal,
+//! and adds its other operational routes. The crate's README describes how a
+//! host composes these parts.
 
 #![warn(missing_docs)]
 
+mod host;
 mod http;
 mod scheduler;
 mod state;
 
+pub use host::serve_until_shutdown;
 pub use http::metrics::HttpMetrics;
 #[cfg(feature = "openapi")]
 pub use http::openapi_document;
 pub use http::request_limit::RequestLimit;
 pub use http::usage::{UsageRecorder, UsageReport};
-pub use http::{authenticate_routes, error_response, observe_routes, panic_message, router};
+pub use http::{
+    authenticate_routes, error_response, observe_routes, panic_message, probe_routes, router,
+};
 pub use scheduler::{
     CollectionReport, GrepIndexing, RunningScheduler, Scheduler, SchedulerConfig, SchedulerState,
     DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS, DEFAULT_MAINTENANCE_INTERVAL_MS,
@@ -24,5 +31,5 @@ pub use scheduler::{
 pub use state::{
     AuthPolicy, HeldNamespace, HostState, HttpConfig, HttpHandles, HttpState, Namespaces,
     WriterSessions, DEFAULT_MAX_CONCURRENT_DOWNLOADS, DEFAULT_MAX_CONCURRENT_UPLOADS,
-    DEFAULT_REQUEST_DEADLINE_MS,
+    DEFAULT_MAX_IN_FLIGHT_REQUESTS, DEFAULT_REQUEST_DEADLINE_MS,
 };

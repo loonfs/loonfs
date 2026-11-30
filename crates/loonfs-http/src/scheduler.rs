@@ -293,6 +293,27 @@ pub struct SchedulerConfig {
     pub send_operations: bool,
 }
 
+impl Default for SchedulerConfig {
+    /// Returns the `DEFAULT_*` constants of this crate, with both halves of
+    /// the round on, which is the setting of a store with one host.
+    ///
+    /// A deployment of several nodes turns `send_operations` off on every
+    /// node, because a node that sends operations claims the namespaces that
+    /// other nodes write, and leaves `collection_pass` on in at most one
+    /// process, because a second pass doubles the pass's requests.
+    fn default() -> Self {
+        Self {
+            max_concurrent_maintenance: DEFAULT_MAX_CONCURRENT_MAINTENANCE,
+            maintenance_interval_ms: DEFAULT_MAINTENANCE_INTERVAL_MS,
+            metadata_retry_interval_ms: DEFAULT_METADATA_RETRY_INTERVAL_MS,
+            round_interval_ms: DEFAULT_ROUND_INTERVAL_MS,
+            idle_session_close_after_ms: DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
+            collection_pass: true,
+            send_operations: true,
+        }
+    }
+}
+
 struct SchedulerInner {
     store: SharedObjectStore,
     /// The maintenance of the runtime that `namespaces` was built from, which

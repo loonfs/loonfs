@@ -288,10 +288,11 @@ string_id! {
     /// The label of a writer, which a manifest's writer block records when the
     /// writer claims a namespace.
     ///
-    /// The reference server adds an ID that it generates at start to the
-    /// writer ID in its config, so each run of the server has its own writer
-    /// ID. An embedded caller supplies the whole writer ID, so two runs can use
-    /// the same writer ID.
+    /// A host that builds its writer ID with `WriterId::generate` adds an ID
+    /// that it generates at start, such as `srv_3s0drmj8em84yb4mnetqkz2j0x`,
+    /// to a label, so each run of the host has its own writer ID. An embedded
+    /// caller can supply the whole writer ID instead, and then two runs can
+    /// use the same writer ID.
     WriterId,
     error = WriterIdValidationError,
     validate = |value: &str| {
@@ -305,6 +306,41 @@ string_id! {
             ));
         }
         Ok(())
+    }
+}
+
+/// The prefix of the ID that [`WriterId::generate`] adds to a label.
+const GENERATED_WRITER_ID_PREFIX: &str = "srv";
+
+/// Most bytes of the label that [`WriterId::generate`] accepts: the writer ID
+/// limit minus the hyphen and the generated ID that it adds.
+pub const MAX_WRITER_ID_LABEL_BYTES: usize =
+    MAX_WRITER_ID_BYTES - 1 - GENERATED_WRITER_ID_PREFIX.len() - 1 - GENERATED_ID_BODY_BYTES;
+
+impl WriterId {
+    /// Generates the writer ID of one run of a host from `label`, a hyphen,
+    /// and a generated ID with the prefix `srv`, such as
+    /// `loonfs-server-1-srv_3s0drmj8em84yb4mnetqkz2j0x`.
+    ///
+    /// Two hosts started with one label, or one host after a restart, get
+    /// different writer IDs, so a manifest's writer block identifies the run
+    /// that claimed the namespace. Fails when `label` is longer than
+    /// [`MAX_WRITER_ID_LABEL_BYTES`].
+    pub fn generate(label: &WriterId) -> Result<Self, WriterIdValidationError> {
+        let label = label.as_str();
+        if label.len() > MAX_WRITER_ID_LABEL_BYTES {
+            return Err(WriterIdValidationError::new(
+                label,
+                format!(
+                    "must be {MAX_WRITER_ID_LABEL_BYTES} bytes or fewer, because a generated ID \
+                     is added to it"
+                ),
+            ));
+        }
+        Self::parse(format!(
+            "{label}-{}",
+            generated_id(GENERATED_WRITER_ID_PREFIX)
+        ))
     }
 }
 

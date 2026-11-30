@@ -22,6 +22,7 @@ use super::handlers_namespace::{
     get_capabilities, get_namespace, get_namespace_diagnostics, get_next_merge_range,
     list_namespaces, merge_fork, replay_fork,
 };
+use super::handlers_probes::{get_health, get_readiness};
 use super::handlers_query::{
     disable_grep_index, enable_grep_index, get_grep_index, grep, grep_index_not_maintained,
     grep_queries_not_served,
@@ -242,7 +243,8 @@ fn gated<T: Clone + Send + Sync + 'static>(
     }
 }
 
-/// Builds contract routes. Hosts register their own health, readiness, and metrics routes.
+/// Builds the contract routes. A host adds the probe routes with
+/// [`probe_routes`] and registers its own operational routes, such as metrics.
 pub fn router(state: HttpState) -> Router {
     let mut authenticated = add_routes(&state, Router::new());
     authenticated = if state.options.serves_maintenance {
@@ -256,6 +258,24 @@ pub fn router(state: HttpState) -> Router {
         Arc::clone(&state),
     );
     observe(authenticated.fallback(route_not_found), state)
+}
+
+/// Builds the probe routes, which a host merges into the router of [`router`].
+///
+/// `GET /health` returns `ok` while the process runs, and `GET /readiness`
+/// returns `ready` until the runtime's shutdown begins and 503
+/// `shutting_down` from then on.
+///
+/// The probes need no authentication, so a load balancer can call them, and
+/// the request limit admits them when it's full (see
+/// [Authentication and transport](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#authentication-and-transport)).
+pub fn probe_routes(state: &HttpState) -> Router {
+    let state = Arc::new(state.clone());
+    let probes = Router::new()
+        .route("/health", get(get_health))
+        .route("/readiness", get(get_readiness))
+        .with_state(Arc::clone(&state));
+    observe(probes, state)
 }
 
 /// 404 for paths outside the served surface. Deliberately unauthenticated:

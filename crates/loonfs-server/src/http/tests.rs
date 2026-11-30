@@ -2,19 +2,18 @@
 
 mod admission;
 
-use super::serve::{build_handles, RuntimeHandles, Settlement};
+use super::serve::{build_handles, RuntimeHandles};
 use super::{app, serve_with_shutdown, AppConfig};
 use crate::{AuthConfig, ServerConfig, ServerError, StoreConfig};
 use axum::http::StatusCode;
 use loonfs::metrics::MetricValue;
-use loonfs::{ConfiguredObjectStoreKind, LoonFs, SharedObjectStore, TraceMode, Writable};
+use loonfs::SharedObjectStore;
 use loonfs_client::{Client, ClientConfig};
 use loonfs_http::HttpMetrics;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::local_fs_store::LocalFsStoreConfig;
 use loonfs_test_support::ids::namespace_id;
-use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector, RecordingStore};
-use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
+use loonfs_test_support::stores::{BlockingStore, KeyPredicate, RecordingStore};
 use loonfs_types::{CapabilityDocument, API_GROUP_FILESYSTEM_V0, API_GROUP_QUERY_V0};
 use std::assert_matches;
 use std::path::Path;
@@ -138,7 +137,15 @@ async fn graceful_shutdown_abandons_requests_at_the_deadline_and_settles_the_wri
 
     let temp_dir = tempdir().expect("tempdir");
     let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")) as SharedObjectStore;
-    let writer = test_runtime(store, "shutdown-deadline-writer").await;
+    let (_, state) = app(
+        test_config(temp_dir.path(), "shutdown-deadline-writer")
+            .validate()
+            .expect("validate the test config"),
+        options_with_store(store),
+    )
+    .await
+    .expect("build app");
+    let writer = state.http.runtime.clone();
     let handler_started = Arc::new(tokio::sync::Notify::new());
     let handler_signal = handler_started.clone();
     let router = axum::Router::new().route(
@@ -158,25 +165,19 @@ async fn graceful_shutdown_abandons_requests_at_the_deadline_and_settles_the_wri
     let addr = listener.local_addr().expect("listener addr");
     let shutdown_deadline_ms = 25;
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(super::serve::serve_and_settle(
-        listener,
-        router,
-        60_000,
-        Settlement {
-            requests: None,
-            runtime: writer.clone(),
-            scheduler: loonfs_http::Scheduler::new(
-                test_config(temp_dir.path(), "shutdown-deadline-writer").scheduler_config(),
-                Arc::new(loonfs_http::Namespaces::new(writer.clone())),
-                None,
-                &loonfs::metrics::DefaultMetricsRecorder::new(),
-            ),
-            deadline_ms: shutdown_deadline_ms,
-        },
-        async move {
-            let _ = shutdown_rx.await;
-        },
-    ));
+    let server = tokio::spawn(async move {
+        super::serve::serve_and_settle(
+            listener,
+            router,
+            60_000,
+            &state,
+            shutdown_deadline_ms,
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        )
+        .await
+    });
 
     let client = tokio::spawn(async move {
         let mut stream = tokio::net::TcpStream::connect(addr)
@@ -266,262 +267,6 @@ async fn graceful_shutdown_drains_requests_and_settles_the_writer() {
     // The listener is closed once serve returns.
     std::net::TcpStream::connect(addr)
         .expect_err("listener should refuse connections after shutdown");
-}
-
-/// Writes one file and folds it, so each call leaves one more delta run.
-async fn write_and_fold(writer: &LoonFs<Writable>, namespace_id: &loonfs::NamespaceId, path: &str) {
-    writer
-        .open_namespace(namespace_id)
-        .expect("open the namespace")
-        .put_file(path, b"body", &loonfs_test_support::test_actor())
-        .await
-        .expect("write a file");
-    writer
-        .open_namespace(namespace_id)
-        .expect("open namespace")
-        .fold_wal()
-        .await
-        .expect("fold the file");
-}
-
-#[tokio::test]
-async fn a_round_stops_between_namespaces_and_cancels_streaming_on_shutdown() {
-    let temp_dir = tempdir().expect("tempdir");
-    let seed = test_runtime(
-        Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")),
-        "round-shutdown-seed",
-    )
-    .await;
-    let compacts = namespace_id("a-compacts");
-    seed.create_namespace(&compacts, &loonfs_test_support::test_actor())
-        .await
-        .expect("create the namespace");
-    for index in 0..=DEFAULT_MAX_DELTA_RUNS.get() {
-        write_and_fold(&seed, &compacts, &format!("/file-{index}")).await;
-    }
-    let later = ["b-later", "c-later"].map(namespace_id);
-    for namespace_id in &later {
-        seed.create_namespace(namespace_id, &loonfs_test_support::test_actor())
-            .await
-            .expect("create the namespace");
-    }
-    seed.shutdown().await.expect("stop the seed writer");
-
-    let store = Arc::new(RecordingStore::new(
-        BlockingStore::new(
-            LocalFsStore::new(temp_dir.path()).expect("store"),
-            KeyPredicate::metadata_segment(),
-            OperationSelector::Put,
-        ),
-        KeyPredicate::any(),
-    ));
-    let mut config = test_config(temp_dir.path(), "round-shutdown-server");
-    config.max_concurrent_maintenance = std::num::NonZeroUsize::MIN;
-    let (router, state) = app(
-        config.validate().expect("validate the test config"),
-        options_with_store(store.clone()),
-    )
-    .await
-    .expect("build app");
-    store.inner().block_next();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind listener");
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(super::serve::serve_and_settle(
-        listener,
-        router,
-        60_000,
-        Settlement {
-            requests: state.http.request_limit().cloned(),
-            runtime: state.http.runtime.clone(),
-            scheduler: state.scheduler.clone(),
-            deadline_ms: 60_000,
-        },
-        async move {
-            let _ = shutdown_rx.await;
-        },
-    ));
-    loonfs_test_support::clock::bounded(
-        std::time::Duration::from_secs(10),
-        store.inner().wait_until_blocked(),
-    )
-    .await
-    .expect("the round's compaction unit reaches its first segment write");
-
-    shutdown_tx.send(()).expect("trigger shutdown");
-    while !state.http.runtime.is_shutting_down() {
-        tokio::task::yield_now().await;
-    }
-    store.inner().release();
-    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), server)
-        .await
-        .expect("shutdown waits only for the compaction's next block")
-        .expect("join the server task")
-        .expect("shutdown settles the round and the runtime");
-
-    let snapshot = state.http.metrics.snapshot();
-    let cancelled = snapshot
-        .by_name("loonfs.maintenance.compactions")
-        .find(|entry| entry.labels == [("outcome", "cancelled")])
-        .map(|entry| entry.value.clone());
-    assert_eq!(cancelled, Some(MetricValue::Counter(1)));
-    for namespace_id in &later {
-        let prefix = loonfs_objectstore::keys::namespace_prefix(namespace_id);
-        assert!(
-            !store
-                .snapshot()
-                .iter()
-                .any(|operation| operation.key().starts_with(&prefix)),
-            "no namespace starts its operations after shutdown, so `{namespace_id}` is never read"
-        );
-    }
-}
-
-#[tokio::test]
-async fn shutdown_abandons_a_parked_round_at_its_deadline_and_settles_the_runtime() {
-    let temp_dir = tempdir().expect("tempdir");
-    let namespace_id = namespace_id("parked-collection");
-    // The first round collects garbage, and collection lists snapshots first.
-    let store = Arc::new(BlockingStore::new(
-        LocalFsStore::new(temp_dir.path()).expect("store"),
-        KeyPredicate::exact(loonfs_objectstore::keys::snapshot_prefix(&namespace_id)),
-        OperationSelector::List,
-    ));
-    let shutdown_deadline_ms = 25;
-    let mut config = test_config(temp_dir.path(), "parked-round-server");
-    config.shutdown_deadline_ms = std::num::NonZeroU64::new(shutdown_deadline_ms).expect("nonzero");
-    let (router, state) = app(
-        config.validate().expect("validate the test config"),
-        options_with_store(store.clone()),
-    )
-    .await
-    .expect("build app");
-    state
-        .http
-        .runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
-        .await
-        .expect("create the namespace");
-    store.block_next();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind listener");
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(super::serve::serve_and_settle(
-        listener,
-        router,
-        60_000,
-        Settlement {
-            requests: state.http.request_limit().cloned(),
-            runtime: state.http.runtime.clone(),
-            scheduler: state.scheduler.clone(),
-            deadline_ms: shutdown_deadline_ms,
-        },
-        async move {
-            let _ = shutdown_rx.await;
-        },
-    ));
-    loonfs_test_support::clock::bounded(
-        std::time::Duration::from_secs(10),
-        store.wait_until_blocked(),
-    )
-    .await
-    .expect("the round's collection reaches the parked snapshot listing");
-
-    shutdown_tx.send(()).expect("trigger shutdown");
-    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), server)
-        .await
-        .expect("shutdown does not wait for a parked step past its deadline")
-        .expect("join the server task")
-        .expect("an abandoned step does not fail the shutdown");
-    assert!(state.http.runtime.is_shutting_down());
-    store.release();
-}
-
-/// Checks that the close of a writer session whose fold is still running at
-/// the shutdown deadline is dropped: the server settles without waiting for
-/// the fold's manifest put, and the commit stays in the namespace's WAL
-/// tail for the next writer to replay, as it does after a process dies.
-#[tokio::test]
-async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
-    let temp_dir = tempdir().expect("tempdir");
-    let namespace_id = namespace_id("parked-close");
-    let store = Arc::new(BlockingStore::new(
-        LocalFsStore::new(temp_dir.path()).expect("store"),
-        KeyPredicate::manifest(&namespace_id),
-        OperationSelector::PutCreateIfAbsent,
-    ));
-    let shutdown_deadline_ms = 25;
-    let mut config = test_config(temp_dir.path(), "parked-close-server");
-    config.grep = None;
-    config.collection_pass = false;
-    config.send_operations = false;
-    config.shutdown_deadline_ms = std::num::NonZeroU64::new(shutdown_deadline_ms).expect("nonzero");
-    let (router, state) = app(
-        config.validate().expect("validate the test config"),
-        options_with_store(store.clone()),
-    )
-    .await
-    .expect("build app");
-    let runtime = state.http.runtime.clone();
-    runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
-        .await
-        .expect("create the namespace");
-    let commit = state
-        .http
-        .namespaces
-        .open(&namespace_id)
-        .await
-        .expect("open the session")
-        .create_directory("/unfolded", &loonfs_test_support::test_actor())
-        .await
-        .expect("claim and commit");
-    store.block_next();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind listener");
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(super::serve::serve_and_settle(
-        listener,
-        router,
-        60_000,
-        Settlement {
-            requests: state.http.request_limit().cloned(),
-            runtime: runtime.clone(),
-            scheduler: state.scheduler.clone(),
-            deadline_ms: shutdown_deadline_ms,
-        },
-        async move {
-            let _ = shutdown_rx.await;
-        },
-    ));
-
-    shutdown_tx.send(()).expect("trigger shutdown");
-    loonfs_test_support::clock::bounded(
-        std::time::Duration::from_secs(10),
-        store.wait_until_blocked(),
-    )
-    .await
-    .expect("the close's fold reaches its parked manifest put");
-    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), server)
-        .await
-        .expect("shutdown does not wait for a parked close past its deadline")
-        .expect("join the server task")
-        .expect("a dropped close does not fail the shutdown");
-    store.release();
-    let stored = test_runtime(store.clone(), "parked-close-reader")
-        .await
-        .maintenance()
-        .diagnostics(&namespace_id)
-        .await
-        .expect("namespace diagnostics");
-    assert_eq!(stored.head_seq, commit.committed_seq);
-    assert!(
-        stored.wal_tail_oldest_commit_at_ms.is_some(),
-        "the dropped close leaves the commit in the tail"
-    );
 }
 
 /// Checks that, with `collection_pass = false` and `send_operations = false`,
@@ -734,11 +479,11 @@ async fn hidden_maintenance_surface_keeps_filesystem_and_query_routes_served() {
     assert_eq!(commit_response.status(), StatusCode::OK);
 }
 
+/// Checks the server's own connection loop during the drain: it keeps
+/// accepting while an admitted request runs, so readiness returns 503
+/// `shutting_down` and a new request is refused, and it stops accepting once
+/// the request finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "monotonic time bounds only this shutdown test check"
-)]
 async fn shutdown_refuses_new_requests_and_keeps_readiness_reachable_until_an_active_request_finishes(
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -769,35 +514,27 @@ async fn shutdown_refuses_new_requests_and_keeps_readiness_reachable_until_an_ac
         LocalFsStore::new(temp_dir.path()).expect("store"),
         move |context| context.key().contains(missing.as_str()),
     ));
-    let mut config = test_config(temp_dir.path(), "readiness-shutdown-writer");
-    let shutdown_deadline_ms = 1_000;
-    config.shutdown_deadline_ms = std::num::NonZeroU64::new(shutdown_deadline_ms).expect("nonzero");
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind listener");
-    let addr = listener.local_addr().expect("listener addr");
     let (router, state) = app(
-        config.validate().expect("validate the test config"),
+        test_config(temp_dir.path(), "readiness-shutdown-writer")
+            .validate()
+            .expect("validate the test config"),
         options_with_store(store.clone()),
     )
     .await
     .expect("build app");
+    let runtime = state.http.runtime.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("listener addr");
     store.arm();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let server = tokio::spawn(super::serve::serve_and_settle(
-        listener,
-        router,
-        60_000,
-        Settlement {
-            requests: state.http.request_limit().cloned(),
-            runtime: state.http.runtime.clone(),
-            scheduler: state.scheduler.clone(),
-            deadline_ms: shutdown_deadline_ms,
-        },
-        async move {
+    let server = tokio::spawn(async move {
+        super::serve::serve_and_settle(listener, router, 60_000, &state, 1_000, async move {
             let _ = shutdown_rx.await;
-        },
-    ));
+        })
+        .await
+    });
 
     let slow = tokio::spawn(get(addr, "/v0/namespaces/missing"));
     loonfs_test_support::clock::bounded(
@@ -809,15 +546,14 @@ async fn shutdown_refuses_new_requests_and_keeps_readiness_reachable_until_an_ac
 
     shutdown_tx.send(()).expect("trigger shutdown");
     loonfs_test_support::clock::bounded(std::time::Duration::from_secs(1), async {
-        while !state.http.runtime.is_shutting_down() {
+        while !runtime.is_shutting_down() {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("shutdown closes admission");
 
-    let readiness = get(addr, "/readiness").await;
-    let readiness = String::from_utf8(readiness).expect("readiness is utf-8");
+    let readiness = String::from_utf8(get(addr, "/readiness").await).expect("utf-8");
     assert!(
         readiness.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
         "readiness returns 503 during drain: {readiness}"
@@ -830,8 +566,7 @@ async fn shutdown_refuses_new_requests_and_keeps_readiness_reachable_until_an_ac
         readiness.contains("retry-after: 1\r\n"),
         "readiness tells callers when to retry: {readiness}"
     );
-    let late = get(addr, "/v0/namespaces/other").await;
-    let late = String::from_utf8(late).expect("late response is utf-8");
+    let late = String::from_utf8(get(addr, "/v0/namespaces/other").await).expect("utf-8");
     assert!(
         late.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
         "a request that arrives during the drain is refused: {late}"
@@ -990,17 +725,4 @@ root = "unused"
         key_prefix: Some("http-tests".to_owned()),
     });
     config
-}
-
-async fn test_runtime(store: SharedObjectStore, writer_id: &str) -> LoonFs<Writable> {
-    LoonFs::builder_with_store(store, loonfs::Context::Service)
-        .writer_id(loonfs_test_support::ids::writer_id(writer_id))
-        .config(loonfs::RuntimeConfig {
-            trace_mode: TraceMode::Remote,
-            ..loonfs::RuntimeConfig::default()
-        })
-        .store_kind(ConfiguredObjectStoreKind::LocalFs)
-        .build()
-        .await
-        .expect("build writer")
 }

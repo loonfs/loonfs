@@ -9,9 +9,7 @@ use loonfs_grep::GramIndexBuildPolicy;
 use loonfs_http::AuthPolicy;
 use loonfs_types::config::{non_blank, validate_non_empty, ConfigFieldError};
 use loonfs_types::env::{AUTH_TOKEN_ENV, CONTENT_TOKEN_SECRET_ENV};
-use loonfs_types::{
-    generated_id, SecretString, WriterId, GENERATED_ID_BODY_BYTES, MAX_WRITER_ID_BYTES,
-};
+use loonfs_types::{SecretString, WriterId};
 use std::env;
 use std::fs;
 use std::net::SocketAddr;
@@ -238,33 +236,16 @@ pub(super) fn validate_positive(field: &'static str, value: u64) -> Result<()> {
     }))
 }
 
-/// The prefix of the ID that the server generates for its writer ID.
-const GENERATED_WRITER_ID_PREFIX: &str = "srv";
-
-/// Most bytes of the configured `writer_id`: the writer ID limit minus the
-/// hyphen and the generated ID that the server adds.
-const MAX_CONFIGURED_WRITER_ID_BYTES: usize =
-    MAX_WRITER_ID_BYTES - 1 - GENERATED_WRITER_ID_PREFIX.len() - 1 - GENERATED_ID_BODY_BYTES;
-
 impl ServerConfig {
     /// Returns the server's writer ID, and rejects a configured `writer_id`
     /// too long to take the generated ID.
     fn writer_id(&self) -> Result<WriterId> {
-        let configured = self.writer_id.as_str();
-        if configured.len() > MAX_CONFIGURED_WRITER_ID_BYTES {
-            return Err(ServerError::Config(ConfigFieldError::Invalid {
+        WriterId::generate(&self.writer_id).map_err(|error| {
+            ServerError::Config(ConfigFieldError::Invalid {
                 field: "writer_id",
-                reason: format!(
-                    "{configured:?} must be {MAX_CONFIGURED_WRITER_ID_BYTES} bytes or fewer, \
-                     because the server adds a generated ID to it"
-                ),
-            }));
-        }
-        Ok(WriterId::parse(format!(
-            "{configured}-{}",
-            generated_id(GENERATED_WRITER_ID_PREFIX)
-        ))
-        .expect("a configured writer ID within its limit should take the generated ID"))
+                reason: format!("{:?} {}", error.value(), error.reason()),
+            })
+        })
     }
 }
 
