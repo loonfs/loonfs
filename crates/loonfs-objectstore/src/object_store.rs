@@ -479,8 +479,7 @@ pub(crate) fn invalid_request(key: &str, message: &str) -> ObjectStoreError {
 /// Implementations must satisfy the
 /// [required guarantees](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#31-required-operations).
 ///
-/// Direct reads are read-after-write consistent for each key. Prefix listings
-/// may lag behind direct reads.
+/// Direct reads are read-after-write consistent for each key.
 #[async_trait]
 pub trait ObjectStore: Send + Sync + Debug {
     /// Selects the checksum verified on upload and returned by `head`.

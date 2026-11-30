@@ -270,8 +270,8 @@ const _: () = assert!(GC_SAFETY_MARGIN_MS >= 1000);
 /// its publication, and the provider applies it within its request bound, so
 /// an object older than the budget plus the request bound plus the clock
 /// allowance was written before any manifest put still in flight was planned.
-/// A WAL put has no budget, because no process deletes the fences and floor
-/// objects that a late WAL put collides with. The grace window is at least
+/// A WAL put has no budget, because no process deletes the fences that a
+/// late WAL put collides with. The grace window is at least
 /// this long. Collection roots only the
 /// current manifest and the manifests that snapshots keep. A read whose
 /// manifest a newer one replaced can find a segment collected, and then the

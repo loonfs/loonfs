@@ -54,8 +54,7 @@
 //! compaction units over its namespace while a unit is due. A runtime starts
 //! no other maintenance by itself. A host that wants more, such as folding
 //! a quiet session's tail at the fold age, finishing compaction a session left due after its last fold,
-//! or collecting garbage, calls the operations on [`LoonFs::maintenance`] on
-//! a schedule of its own. Each namespace has one fold path and one
+//! or collecting garbage, runs it on a schedule of its own. Each namespace has one fold path and one
 //! compaction path in a runtime, which the session and every maintenance
 //! call share, so a call waits for a fold or a compaction unit in progress
 //! instead of repeating it.

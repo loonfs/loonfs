@@ -272,7 +272,7 @@ Manifest publications can update layout or control state without creating a comm
 
 ### 2.3 Numbered objects and generated IDs
 
-Manifest numbers (`manifest_no`) and WAL numbers (`wal_no`) are separate 1-based per-namespace counters formatted as 20 zero-padded decimal digits so lexicographic order matches numeric order (e.g. `wal/00000000000000000002.wal.zst`). Every numbered object is created with put-if-absent, and losers reload the winner before retrying. Payload namespace ID and object number MUST match the key.
+Manifest numbers (`manifest_no`) and WAL numbers (`wal_no`) are separate 1-based per-namespace counters formatted as 20 zero-padded decimal digits so lexicographic order matches numeric order (e.g. `wal/00000000000000000002.wal.zst`). Every numbered object is created with put-if-absent. Payload namespace ID and object number MUST match the key.
 
 Generated IDs use a prefix plus 26 lowercase Crockford base 32 characters (`0123456789abcdefghjkmnpqrstvwxyz`, encoding 2 leading zero bits + 128 bits, so the first character is `0`-`7`):
 
@@ -2219,7 +2219,7 @@ Publication and garbage collection rely on the timing relationships below. [C.4]
 | `PROVIDER_PUBLICATION_REQUEST_BOUND_MS` | 300,000 | Retry budget (120 s) plus max final backoff (15 s) plus payload-sized final request (120 s), rounded up to 5 minutes. |
 | `GC_SAFETY_MARGIN_MS` | 300,000 | Combined allowance for relative clock error, timestamp precision, and scheduling delays. |
 | `PUBLICATION_COMPLETION_BOUND_MS` | 1,500,000 | Publication completion bound: `METADATA_PUBLICATION_BUDGET_MS + PROVIDER_PUBLICATION_REQUEST_BOUND_MS + GC_SAFETY_MARGIN_MS`. |
-| `READ_REVALIDATION_BOUND_MS` | 1,200,000 | Max staleness a read can request, max manifest check interval an operator can configure, and max cached-view age before an `eventual` read rechecks. Doesn't bound publication bases or writer positions. |
+| `READ_REVALIDATION_BOUND_MS` | 1,200,000 | Max staleness and max manifest check interval an operator can configure, and max cached-view age before an `eventual` read rechecks. Doesn't bound publication bases or writer positions. |
 | `GC_GRACE_WINDOW_MS` | 86,400,000 | Shared grace window (`T`, 24 hours). Unreferenced segments MUST be at least `T` old before deletion, tombstones retire after `T`, and retention advances never pass commits younger than `T`. |
 | `METADATA_COMPACTION_BUDGET_MS` | 43,200,000 | Max time, with the clock allowance, from a compaction unit's first output write to the start of the put that lists its output. |
 | `MAX_BUILD_OUTPUT_AGE_MS` | 42,900,000 | Max provider age of a compaction unit's oldest output, by the writer's clock, at the start of the put that lists it: `METADATA_COMPACTION_BUDGET_MS - GC_SAFETY_MARGIN_MS`. |
@@ -2291,7 +2291,7 @@ Direct multipart uploads also follow provider limits (in the reference implement
 
 Attribute limits count raw UTF-8 bytes before JSON escaping or CBOR encoding. Path limits apply to canonical request paths.
 
-Because LoonFS plans [merges](glossary.md#merge) internally rather than parsing them from a request body, merges aren't subject to API request limits on operations, preconditions, or content references. Instead, merges are bounded by `MAX_WAL_OBJECT_BYTES` (failing with `merge_too_large`) and by the reference server's `max_merge_bytes` memory allowance (see `merge_too_large` in the API's [Standard error contract](api.md#3-standard-error-contract)).
+Because LoonFS plans [merges](glossary.md#merge) internally rather than parsing them from a request body, merges aren't subject to API request limits on operations, preconditions, or content references. Instead, merges are bounded by `MAX_WAL_OBJECT_BYTES` (failing with `merge_too_large`) and by the `max_merge_bytes` memory allowance (see `merge_too_large` in the API's [Standard error contract](api.md#3-standard-error-contract)).
 
 ### C.4 Reference-implementation sizing and admission defaults
 
@@ -2337,7 +2337,7 @@ Grep validates `status` and `reorganize` strictly and rejects unknown versions, 
 
 Indexing progresses in bounded units of work called **steps** (backfill, build, or reorganization steps), executed sequentially in a run of steps for one namespace at a time. Each step starts from the pending entry left by earlier steps in the same run (not the last published manifest, so steps don't re-index unpublished `texts` rows), writes new segments, and updates the pending entry. New runs are numbered one above the highest `run_no` in the pending entry (including any in-progress reorganization), starting at 0 when empty. Run numbers only need to be unique within the current entry and can be reused once old runs disappear.
 
-Grep batches publications instead of writing a manifest per step: it publishes once the pending changes reach one maintenance interval in age (5 seconds by default in the reference server and CLI) and when the run of steps finishes. Batching keeps grep to roughly one manifest every 5 seconds so writers and cached readers don't churn through more than 8 manifests and trigger full tail rediscoveries (see [Replaying the visible WAL](#42-replaying-the-visible-wal)). A crash loses at most one interval's work, whose orphaned segments garbage collection cleans up.
+Grep batches publications instead of writing a manifest per step: it publishes once the pending changes reach one maintenance interval in age (5 seconds by default in the reference server and CLI) and when the run of steps finishes. Batching keeps grep to roughly one manifest every 5 seconds. A crash loses at most one interval's work, whose orphaned segments garbage collection cleans up.
 
 To publish pending changes, grep:
 

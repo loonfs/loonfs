@@ -317,9 +317,8 @@ impl ExecutionBudgetBuilder {
     }
 
     /// Sets the maximum number of WAL tails folded at once. Session folds,
-    /// [`Maintenance`](crate::Maintenance) folds, namespace deletions, and
-    /// the creation of snapshots and forks of the current head
-    /// all take a fold permit, because each may fold. Defaults to
+    /// namespace deletions, and the creation of snapshots and forks of the
+    /// current head all take a fold permit, because each may fold. Defaults to
     /// [`DEFAULT_MAX_CONCURRENT_FOLDS`].
     pub fn max_concurrent_folds(mut self, limit: NonZeroUsize) -> Self {
         self.max_concurrent_folds = limit;
@@ -327,8 +326,7 @@ impl ExecutionBudgetBuilder {
     }
 
     /// Sets the maximum number of metadata compaction units run at once,
-    /// whether sessions or [`Maintenance`](crate::Maintenance) calls start
-    /// them. A compaction never
+    /// whether sessions or maintenance calls start them. A compaction never
     /// has a fold permit. Defaults to
     /// [`DEFAULT_MAX_CONCURRENT_COMPACTIONS`].
     pub fn max_concurrent_compactions(mut self, limit: NonZeroUsize) -> Self {
@@ -340,8 +338,7 @@ impl ExecutionBudgetBuilder {
     /// [`Maintenance::gc`](crate::Maintenance::gc) and
     /// [`Maintenance::gc_pool`](crate::Maintenance::gc_pool) calls come from a
     /// scheduler or a caller. Each collection keeps a live set of up to
-    /// [`MAX_COLLECTION_BYTES`](crate::MAX_COLLECTION_BYTES). The reference
-    /// server sets this to its `max_concurrent_maintenance`. Defaults to
+    /// [`MAX_COLLECTION_BYTES`](crate::MAX_COLLECTION_BYTES). Defaults to
     /// [`DEFAULT_MAX_CONCURRENT_COLLECTIONS`].
     pub fn max_concurrent_collections(mut self, limit: NonZeroUsize) -> Self {
         self.max_concurrent_collections = limit;
