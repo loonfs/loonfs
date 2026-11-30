@@ -1,6 +1,16 @@
-//! The OpenAPI description of the metrics route, which a host implements.
+//! The metrics route, `/metrics`, which a host adds to the contract routes
+//! with [`metrics_routes`](crate::metrics_routes).
 
-#[utoipa::path(
+use super::exposition::{render_metrics, METRICS_CONTENT_TYPE};
+use crate::HttpState;
+use axum::extract::State;
+use axum::http::header::CONTENT_TYPE;
+use axum::response::{IntoResponse, Response};
+use std::sync::Arc;
+
+#[cfg_attr(
+    feature = "openapi",
+    utoipa::path(
         get,
         operation_id = "get_metrics",
         extensions(
@@ -19,9 +29,12 @@
             (status = 401, description = "Missing or invalid bearer token", body = loonfs_types::ErrorResponse),
             crate::http::openapi::UnavailableResponses
         )
+    )
 )]
-#[expect(
-    dead_code,
-    reason = "OpenAPI metadata for a route implemented by the host"
-)]
-fn get_metrics() {}
+pub(super) async fn get_metrics(State(state): State<Arc<HttpState>>) -> Response {
+    (
+        [(CONTENT_TYPE, METRICS_CONTENT_TYPE)],
+        render_metrics(&state),
+    )
+        .into_response()
+}

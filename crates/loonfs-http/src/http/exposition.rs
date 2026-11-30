@@ -1,4 +1,5 @@
-//! Prometheus rendering for the server's operational metrics route.
+//! The Prometheus rendering of a host's metrics, which the metrics route
+//! returns ([`metrics_routes`](crate::metrics_routes)).
 
 mod caches;
 mod prometheus;
@@ -7,18 +8,31 @@ use self::caches::{
     render_grep_block_cache, render_grep_worker_block_cache, render_metadata_cache,
 };
 use self::prometheus::{render_snapshot, write_counter, write_gauge};
-use super::AppState;
+use crate::{GrepIndexing, HttpState, RequestLimit};
 use loonfs::PermitCounts;
 use loonfs_grep::GrepPublicationStats;
-use loonfs_http::{GrepIndexing, RequestLimit};
 
-/// Renders the recorder's snapshot, then the values that a scrape reads from
-/// the server's state, such as the caches' stats and the free transfer slots.
-pub(super) fn render(state: &AppState) -> String {
-    let http = &state.http;
+/// The `Content-Type` of [`render_metrics`]'s text, the Prometheus text
+/// exposition format 0.0.4.
+pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
+
+/// Renders the metrics of the host of `state` in the Prometheus text
+/// exposition format 0.0.4, as [`metrics_routes`](crate::metrics_routes)
+/// returns them.
+///
+/// The text has the snapshot of the recorder of [`HttpState::metrics`], which
+/// the HTTP API and a runtime built with that recorder report to, and then
+/// the values that a scrape reads from the state: the stats of the runtime's
+/// metadata cache and of grep's caches, the grep steps that are running and
+/// waiting, the process's resident set size on Linux, and the free transfer
+/// slots. A host without grep gets no grep series, because zeros would
+/// suggest an idle cache. A host that serves several states in one process
+/// calls this for each state and combines the texts itself.
+pub fn render_metrics(state: &HttpState) -> String {
+    let http = state;
     let mut rendered = render_snapshot(&http.metrics.snapshot());
     render_metadata_cache(&mut rendered, &http.runtime.metadata_cache().stats());
-    // A server that doesn't serve grep has no grep cache. Reporting zeros
+    // A host that doesn't serve grep has no grep cache. Reporting zeros
     // would incorrectly suggest that the cache is idle.
     if let Some(service) = &http.grep_service {
         render_grep_block_cache(&mut rendered, &service.block_cache_stats());
@@ -34,7 +48,7 @@ pub(super) fn render(state: &AppState) -> String {
         http.download_permits().available_permits(),
         http.request_limit().map_or(0, RequestLimit::in_flight),
     );
-    // A server that doesn't maintain grep publishes no grep entries, and
+    // A host that doesn't maintain grep publishes no grep entries, and
     // zeros would suggest that its index steps publish nothing.
     if let Some(worker) = grep_worker {
         render_grep_publications(&mut rendered, worker.publication_stats());

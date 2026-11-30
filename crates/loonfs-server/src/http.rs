@@ -2,7 +2,6 @@
 
 mod connection_limit;
 mod host_routes;
-mod metrics;
 mod serve;
 #[cfg(test)]
 mod tests;

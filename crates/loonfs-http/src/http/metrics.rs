@@ -30,8 +30,8 @@ pub(super) fn route_label(matched_route: Option<&str>) -> &'static str {
     }
 }
 
-/// The recorder of the HTTP API's request metrics, which a host renders on
-/// its `/metrics` route
+/// The recorder of the HTTP API's request metrics, which
+/// [`metrics_routes`](crate::metrics_routes) renders on the `/metrics` route
 /// ([`GET /metrics`](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#619-get-metrics)).
 ///
 /// A runtime built with [`HttpMetrics::recorder`] records its metrics here
