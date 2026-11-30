@@ -1,4 +1,4 @@
-//! The routes that the server adds outside `/v0`: health, readiness and
+//! The routes that the host adds outside `/v0`: health, readiness and
 //! metrics.
 
 use crate::common::http_split_support::test_config;

@@ -127,3 +127,82 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
     drop(handle);
     runtime.shutdown().await.expect("shut down the runtime");
 }
+
+/// Checks that, with `collection_pass = false` and `send_operations = false`,
+/// the host builds the scheduler over the HTTP API's table of writer
+/// sessions, and that `Scheduler::run_due_steps` closes an idle session in
+/// that table without a store request.
+#[tokio::test]
+async fn run_due_steps_closes_an_idle_session_when_the_host_makes_no_round() {
+    use crate::common::http_split_support::test_config;
+    use crate::common::{app, GrepMode};
+    use loonfs::metrics::MetricValue;
+
+    let temp_dir = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    for (index, mode) in [true, false].into_iter().enumerate() {
+        let mut app_config = test_config(
+            temp_dir.path().join("store"),
+            "unmaintained-host",
+            "unmaintained-host",
+        );
+        app_config.object_store = Some(store.clone());
+        app_config.grep = GrepMode::Disabled;
+        app_config.serves_maintenance = mode;
+        app_config.scheduler.collection_pass = false;
+        app_config.scheduler.send_operations = false;
+        app_config.scheduler.idle_session_close_after_ms = std::num::NonZeroU64::MIN;
+        let (_, state) = app(app_config).await;
+        // The table keeps the session open after the handle is dropped,
+        // until the scheduler closes it.
+        let sessions_open = || {
+            state
+                .http
+                .metrics
+                .snapshot()
+                .by_name("loonfs.publisher.sessions_open")
+                .find_map(|entry| match entry.value {
+                    MetricValue::Gauge(value) => Some(value),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+
+        let embedded_ns = namespace_id(&format!("unmaintained-embedded-{index}"));
+        state
+            .http
+            .runtime
+            .create_namespace(&embedded_ns, &test_actor())
+            .await
+            .expect("create namespace");
+        drop(
+            state
+                .http
+                .namespaces
+                .open(&embedded_ns)
+                .await
+                .expect("open session"),
+        );
+        assert_eq!(sessions_open(), 1);
+
+        store.take();
+        let opened_ms = state.http.runtime.monotonic_timer().monotonic_now_ms();
+        while state.http.runtime.monotonic_timer().monotonic_now_ms() <= opened_ms + 1 {
+            tokio::task::yield_now().await;
+        }
+        state.scheduler.run_due_steps().await;
+        assert_eq!(
+            sessions_open(),
+            0,
+            "`Scheduler::run_due_steps` closes an idle session with `serves_maintenance = {mode}`"
+        );
+        assert!(
+            store.take().is_empty(),
+            "`Scheduler::run_due_steps` makes no store request for a session that never published"
+        );
+        state.http.runtime.shutdown().await.expect("shutdown");
+    }
+}

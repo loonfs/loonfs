@@ -1,10 +1,15 @@
 //! Request refusal, probe access, and store traffic at the host limit.
 
-use super::*;
+use crate::common::app;
+use crate::common::http_split_support::test_config;
 use axum::body::{Body, Bytes};
-use axum::http::Request;
+use axum::http::{Request, StatusCode};
+use loonfs_objectstore::local_fs_store::LocalFsStore;
+use loonfs_test_support::stores::{BlockingStore, KeyPredicate, RecordingStore};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::task::Poll;
+use tempfile::tempdir;
 use tower::ServiceExt;
 
 #[tokio::test]
@@ -14,14 +19,14 @@ async fn full_request_admission_refuses_an_unsent_body_and_keeps_probes_availabl
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let mut config = test_config(directory.path(), "admission-writer");
-    config.max_in_flight_requests = std::num::NonZeroUsize::MIN;
-    let (router, state) = app(
-        config.validate().expect("validate the test config"),
-        options_with_store(store.clone()),
-    )
-    .await
-    .expect("app");
+    let mut config = test_config(
+        directory.path().join("store"),
+        "admission-writer",
+        "http-tests",
+    );
+    config.max_in_flight_requests = Some(std::num::NonZeroUsize::MIN);
+    config.object_store = Some(store.clone());
+    let (router, state) = app(config).await;
     let limit = state.http.request_limit().expect("request limit");
     let before = store.counts();
     let first_polls = Arc::new(AtomicUsize::new(0));
@@ -174,7 +179,7 @@ fn unsent_body(polls: &Arc<AtomicUsize>) -> Body {
 }
 
 #[tokio::test]
-async fn a_full_server_answers_busy_before_the_client_sends_any_body_byte() {
+async fn a_full_host_answers_busy_before_the_client_sends_any_body_byte() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let directory = tempdir().expect("temporary store");
@@ -182,14 +187,14 @@ async fn a_full_server_answers_busy_before_the_client_sends_any_body_byte() {
         LocalFsStore::new(directory.path()).expect("store"),
         |_| true,
     ));
-    let mut config = test_config(directory.path(), "unsent-body-writer");
-    config.max_in_flight_requests = std::num::NonZeroUsize::MIN;
-    let (router, state) = app(
-        config.validate().expect("validate the test config"),
-        options_with_store(store.clone()),
-    )
-    .await
-    .expect("app");
+    let mut config = test_config(
+        directory.path().join("store"),
+        "unsent-body-writer",
+        "http-tests",
+    );
+    config.max_in_flight_requests = Some(std::num::NonZeroUsize::MIN);
+    config.object_store = Some(store.clone());
+    let (router, state) = app(config).await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
