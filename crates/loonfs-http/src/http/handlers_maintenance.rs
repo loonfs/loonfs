@@ -4,6 +4,7 @@
 use super::error::ApiResponseError;
 
 use super::{AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoBody, NoQuery};
+use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::Json;
 use loonfs::{
@@ -59,8 +60,11 @@ pub(super) async fn run_maintenance_job(
                 ApiResponseError::runtime(error).with_body_field_params(&["/max_wal_tail_objects"])
             })?;
             let options = &options;
-            return state
-                .run_as_writer(&namespace_id, Context::Service, |namespace| async move {
+            return run_as_writer(
+                &state.namespaces,
+                &namespace_id,
+                Context::Service,
+                |namespace| async move {
                     namespace
                         .maintain_metadata_while_due_with_options(
                             &loonfs::MaintenanceCancellation::new(),
@@ -69,8 +73,9 @@ pub(super) async fn run_maintenance_job(
                         .await
                         .map(|response| Json(RunMaintenanceJobResponse::Metadata(response)))
                         .map_err(ApiResponseError::runtime)
-                })
-                .await;
+                },
+            )
+            .await;
         }
         RunMaintenanceJobRequest::Gc(GcRequest {}) => state
             .maintenance
@@ -82,27 +87,35 @@ pub(super) async fn run_maintenance_job(
                 ApiResponseError::runtime(error).with_body_field_params(&["/cutoff_at_ms"])
             })?;
             let options = &options;
-            return state
-                .run_as_writer(&namespace_id, Context::Service, |namespace| async move {
+            return run_as_writer(
+                &state.namespaces,
+                &namespace_id,
+                Context::Service,
+                |namespace| async move {
                     namespace
                         .advance_retention_floor_with_options(options)
                         .await
                         .map(|response| Json(RunMaintenanceJobResponse::Retention(response)))
                         .map_err(ApiResponseError::runtime)
-                })
-                .await;
+                },
+            )
+            .await;
         }
         RunMaintenanceJobRequest::RetentionWindow(request) => {
             let retention_window_ms = request.retention_window_ms;
-            return state
-                .run_as_writer(&namespace_id, Context::Service, |namespace| async move {
+            return run_as_writer(
+                &state.namespaces,
+                &namespace_id,
+                Context::Service,
+                |namespace| async move {
                     namespace
                         .set_retention_window(retention_window_ms)
                         .await
                         .map(|response| Json(RunMaintenanceJobResponse::RetentionWindow(response)))
                         .map_err(ApiResponseError::runtime)
-                })
-                .await;
+                },
+            )
+            .await;
         }
     };
     response.map(Json).map_err(ApiResponseError::runtime)

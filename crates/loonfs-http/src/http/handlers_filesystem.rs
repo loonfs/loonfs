@@ -11,6 +11,7 @@ use super::query_params::{
     read_through, required_query_param,
 };
 use super::{acquire_download_permit, AppJson, AppQuery, HttpState, NamespaceIdPath, NoQuery};
+use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::response::Response;
 use axum::Json;
@@ -667,8 +668,11 @@ pub(super) async fn create_commit(
         &content_tokens,
         &inline_content,
     );
-    let response = state
-        .run_as_writer(&namespace_id, context, |namespace| async move {
+    let response = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context,
+        |namespace| async move {
             let committed = if put_content_refs.is_empty() {
                 namespace.commit(request_ref.clone()).await
             } else {
@@ -703,11 +707,12 @@ pub(super) async fn create_commit(
                 namespace.commit_candidate(candidate).await
             };
             committed.map_err(|error| ApiResponseError::runtime(error).with_commit_field_param())
-        })
-        .await
-        // Failed and uncertain outcomes echo the idempotency key the caller
-        // can resubmit under (API spec, "Commit responses and safe retry").
-        .map_err(|error| error.with_commit_id(&request.commit_id))?;
+        },
+    )
+    .await
+    // Failed and uncertain outcomes echo the idempotency key the caller
+    // can resubmit under (API spec, "Commit responses and safe retry").
+    .map_err(|error| error.with_commit_id(&request.commit_id))?;
     Ok(Json(response))
 }
 

@@ -302,11 +302,13 @@ async fn a_request_that_found_its_namespace_missing_leaves_a_session_that_claime
     .await
     .expect("app");
     let created = namespace_id("created-in-between");
-    let first = state
-        .open_writer(&created, loonfs::Context::Service)
-        .await
-        .map_err(|error| error.code())
-        .expect("open");
+    let first = crate::state::open_writer::<loonfs::Error>(
+        &state.namespaces,
+        &created,
+        loonfs::Context::Service,
+    )
+    .await
+    .expect("open");
     let error = first
         .create_directory("/first", &loonfs_test_support::test_actor())
         .await
