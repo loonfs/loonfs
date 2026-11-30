@@ -688,11 +688,14 @@ async fn a_window_change_and_an_extension_entry_take_their_turns_with_a_fold() {
         let mut change = std::pin::pin!(fixture
             .namespace
             .set_retention_window(Some(retention_window(0))));
-        let mut entry = std::pin::pin!(fixture.namespace.publish_extension(
-            &basis,
-            &name,
-            ExtensionEntry::new(1, Vec::new(), serde_json::Map::new()),
-        ));
+        let mut entry =
+            std::pin::pin!(fixture
+                .namespace
+                .install_extension(loonfs_core::ExtensionBuild::new(
+                    &basis,
+                    name.clone(),
+                    ExtensionEntry::new(1, Vec::new(), serde_json::Map::new()),
+                )));
         assert_matches!(
             bounded(Duration::from_millis(200), async {
                 futures::future::select(change.as_mut(), entry.as_mut()).await;

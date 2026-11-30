@@ -1505,7 +1505,11 @@ async fn a_read_after_an_extension_publication_starts_from_the_sessions_position
     let published = maintenance
         .open_namespace(&namespace)
         .expect("open namespace")
-        .publish_extension(&basis, &name, entry.clone())
+        .install_extension(loonfs_core::ExtensionBuild::new(
+            &basis,
+            name.clone(),
+            entry.clone(),
+        ))
         .await
         .expect("publish the entry");
     let loonfs_core::ExtensionPublication::Published {

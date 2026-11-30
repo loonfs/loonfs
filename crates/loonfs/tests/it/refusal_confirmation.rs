@@ -4,6 +4,7 @@
 //! publication's record instead of falling back to the read cache.
 
 use crate::writer_position_reads::{fixture, peer, Fixture, Parked};
+use loonfs::engine::ExtensionBuild;
 use loonfs::test_support::writer_position_manifest_no;
 use loonfs::{DeleteNamespaceOptions, ErrorCode, NamespaceSessionStatus};
 use loonfs_objectstore::keys::{metadata_manifest_object, metadata_manifest_prefix};
@@ -501,8 +502,9 @@ enum Unconfirmed {
     ReceiptReplay,
     /// A window change to the window that the manifest already has.
     SameWindow,
-    /// An extension's change whose starting entry another change replaced.
-    SupersededExtension,
+    /// An extension's install that is refused, because another change
+    /// replaced the entry that the build started from.
+    RefusedExtension,
     /// A load of an extension's basis from the session's position.
     ExtensionBasis,
 }
@@ -534,7 +536,7 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
     for case in [
         Unconfirmed::ReceiptReplay,
         Unconfirmed::SameWindow,
-        Unconfirmed::SupersededExtension,
+        Unconfirmed::RefusedExtension,
         Unconfirmed::ExtensionBasis,
     ] {
         let name = format!("unconfirmed-{case:?}").to_lowercase();
@@ -554,9 +556,9 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
                     .await
                     .expect("the window change"),
             ),
-            Unconfirmed::SupersededExtension => drop(
+            Unconfirmed::RefusedExtension => drop(
                 namespace
-                    .publish_extension(&basis, &grep, entry(1))
+                    .install_extension(ExtensionBuild::new(&basis, grep.clone(), entry(1)))
                     .await
                     .expect("the extension's change"),
             ),
@@ -575,8 +577,8 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
                 .await
                 .map(drop),
             Unconfirmed::SameWindow => namespace.set_retention_window(Some(window)).await.map(drop),
-            Unconfirmed::SupersededExtension => namespace
-                .publish_extension(&basis, &grep, entry(2))
+            Unconfirmed::RefusedExtension => namespace
+                .install_extension(ExtensionBuild::new(&basis, grep.clone(), entry(2)))
                 .await
                 .map(drop),
             Unconfirmed::ExtensionBasis => namespace.load_extension_basis().await.map(drop),

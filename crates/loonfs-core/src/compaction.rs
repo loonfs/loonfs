@@ -11,7 +11,7 @@ pub(crate) mod retention;
 pub(crate) mod run_iterator;
 pub(crate) mod step;
 
-pub use self::publication::{InstallRefusal, VerifiedCompactionBuild};
+pub use self::publication::{InstallRefusal, InstallRefusedError, VerifiedCompactionBuild};
 pub use self::run_iterator::{
     refill_iterators, select_next_iterator, SegmentBlockLoader, SegmentRowIterator,
 };

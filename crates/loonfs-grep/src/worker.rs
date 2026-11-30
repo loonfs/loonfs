@@ -17,8 +17,8 @@ use crate::cache::GrepBlockCache;
 use crate::entry::{GrepEntry, GrepIndexStatus};
 use crate::reads::NamespaceReads;
 use crate::{GrepError, GrepStepBudget, Result};
-use loonfs::engine::ExtensionBasis;
 use loonfs::engine::{DecodedBlockCacheConfig, DecodedBlockCacheStats};
+use loonfs::engine::{ExtensionBasis, InstallRefusal};
 use loonfs::{CoreError, LoonFs, Namespace, ReadOnly, Writable};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::segment_blocks::{
@@ -90,17 +90,25 @@ impl Default for GramIndexBuildPolicy {
 /// already-enabled namespace may be backfilling or active.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrepEnableOutcome {
-    Enabled { state: GrepIndexStatus },
-    AlreadyEnabled { state: GrepIndexStatus },
-    Superseded,
+    Enabled {
+        state: GrepIndexStatus,
+    },
+    AlreadyEnabled {
+        state: GrepIndexStatus,
+    },
+    /// The install of the enable's change was refused for the reason that
+    /// the refusal records, so nothing was published.
+    Refused(InstallRefusal),
 }
 
 /// Result of disabling grep for one namespace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrepDisableOutcome {
     Disabled,
     NotEnabled,
-    Superseded,
+    /// The install of the disable's change was refused for the reason that
+    /// the refusal records, so nothing was published.
+    Refused(InstallRefusal),
 }
 
 /// Outcome of one bounded build or backfill step.
@@ -124,10 +132,11 @@ pub enum GrepBuildOutcome {
     BackfillRestarted {
         captured_seq: CommitSeq,
     },
-    /// Another process changed grep's entry before the step's publication,
-    /// so the step's change and every change pending before it weren't
-    /// published.
-    Superseded,
+    /// The install of the step's change was refused, such as when grep's
+    /// entry changed before the step's publication, so the step's change and
+    /// every change pending before it weren't published. The refusal
+    /// records the reason.
+    Refused(InstallRefusal),
 }
 
 /// Outcome of one bounded reorganize step.
@@ -150,10 +159,11 @@ pub enum GrepReorganizeOutcome {
     /// it drops, or because the retention floor passed that sequence. The
     /// next step starts a new reorganization.
     Abandoned,
-    /// Another process changed grep's entry before the step's publication,
-    /// so the step's change and every change pending before it weren't
-    /// published.
-    Superseded,
+    /// The install of the step's change was refused, such as when grep's
+    /// entry changed before the step's publication, so the step's change and
+    /// every change pending before it weren't published. The refusal
+    /// records the reason.
+    Refused(InstallRefusal),
 }
 
 /// Bounded writer of grep's index.
@@ -276,7 +286,7 @@ impl<S: ObjectStore + Clone> GrepWorker<S> {
         }
         let captured_seq = steps.start_backfill().await?;
         Ok(match steps.publish().await? {
-            GrepPublishOutcome::Superseded => GrepEnableOutcome::Superseded,
+            GrepPublishOutcome::Refused(refusal) => GrepEnableOutcome::Refused(refusal),
             GrepPublishOutcome::Published | GrepPublishOutcome::NothingPending => {
                 GrepEnableOutcome::Enabled {
                     state: backfill_status(captured_seq),
@@ -303,7 +313,7 @@ impl<S: ObjectStore + Clone> GrepWorker<S> {
         }
         // Nothing is pending when grep is disabled or was never enabled.
         Ok(match steps.publish().await? {
-            GrepPublishOutcome::Superseded => GrepDisableOutcome::Superseded,
+            GrepPublishOutcome::Refused(refusal) => GrepDisableOutcome::Refused(refusal),
             GrepPublishOutcome::Published => GrepDisableOutcome::Disabled,
             GrepPublishOutcome::NothingPending => GrepDisableOutcome::NotEnabled,
         })

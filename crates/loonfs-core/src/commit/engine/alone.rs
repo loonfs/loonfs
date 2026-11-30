@@ -168,23 +168,27 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         Ok(report)
     }
 
-    /// Publishes an extension's change as one publication of this session's
-    /// lane (see [`NamespaceStore::publish_extension_from`](crate::namespace::store::NamespaceStore::publish_extension_from)). A basis of
-    /// another namespace returns `invalid_request` before the session claims
-    /// anything (see [`ExtensionBasis::ensure_for`](crate::manifest::extension::ExtensionBasis::ensure_for)).
-    pub async fn publish_extension(
+    /// Installs an extension's build result. The install checks its outputs with their
+    /// HEADs (see [`NamespaceStore::verify_extension_outputs`](crate::namespace::store::NamespaceStore::verify_extension_outputs)),
+    /// and publishes its change as one publication of this session's lane
+    /// (see [`NamespaceStore::install_extension_in_turn`](crate::namespace::store::NamespaceStore::install_extension_in_turn)).
+    /// A build of another namespace returns `invalid_request` before the
+    /// session claims anything (see [`ExtensionBuild::ensure_for`](crate::manifest::extension::ExtensionBuild::ensure_for)).
+    pub async fn install_extension(
         &mut self,
-        basis: &crate::manifest::extension::ExtensionBasis,
-        name: &loonfs_types::ExtensionName,
-        entry: loonfs_types::format::manifest::ExtensionEntry,
+        build: crate::manifest::extension::ExtensionBuild,
     ) -> crate::Result<UnitReport<crate::manifest::extension::ExtensionPublication>> {
-        basis.ensure_for(&self.namespace.namespace_id)?;
+        build.ensure_for(&self.namespace.namespace_id)?;
+        let verified = match self.namespace.verify_extension_outputs(build).await? {
+            Ok(verified) => verified,
+            Err(refused) => return Ok(UnitReport::from_store(refused)),
+        };
         let lane = self.publication_lane();
         let mut guard = lane.lock().await;
         let turn = self.lane_turn(&mut guard).await?;
         let report = self
             .namespace
-            .publish_extension_from(turn, basis, name, entry)
+            .install_extension_in_turn(turn, &verified)
             .await?;
         drop(guard);
         self.follow_alone();

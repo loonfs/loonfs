@@ -72,8 +72,8 @@ A run of index steps changes a copy of the entry in memory (the "pending entry")
 
 1. The run loads the current manifest.
 2. Each step writes its segments and records its change in the pending entry.
-3. Once the change is one maintenance interval old, or when the run ends, the run publishes the change as a publication of the writer session's [publication lane](../specs/glossary.md#publication-lane). The change builds on the session's newest published manifest. A fold, a compaction or a window change copies grep's entry unchanged, so LoonFS creates the next manifest over it with put-if-absent.
-4. If that manifest's entry isn't the one that the run started from, such as when the index was disabled through the same writer session, the run publishes nothing, and its next step loads the current manifest and plans again.
+3. Once the change is one maintenance interval old, or when the run ends, the run installs the change as an extension's build result, which lists the entry that the run started from and the new entry (see [Building outside the writer](one-writer-per-namespace.md#building-outside-the-writer)). The install sends one HEAD for each segment that the new entry lists with a descriptor that the starting entry doesn't list, and then publishes the change as a publication of the writer session's [publication lane](../specs/glossary.md#publication-lane). The change builds on the session's newest published manifest. A fold, a compaction or a window change copies grep's entry unchanged, so LoonFS creates the next manifest over it with put-if-absent.
+4. If that manifest's entry isn't the one that the run started from, such as when the index was disabled through the same writer session, the install is refused and publishes nothing, and the run's next step loads the current manifest and plans again. An install whose new segment is missing, has another checksum, or is too old is refused the same way.
 
 A query reads grep's entry from the manifest of its read view, so the index is as current as the view, and the query sends no request to find the index. [Grep extension format](../specs/format.md#appendix-d-grep-extension-format) defines the entry and its publication.
 
@@ -148,6 +148,8 @@ Embedded CLI profiles don't run any index work after a write. `loonfs maintenanc
 
 - `--no-wait` returns after the index is enabled.
 - `--max-steps` and `--deadline-ms` limit the wait. When either one runs out, the command prints its progress and exits with a nonzero status.
+
+The writer can refuse to install a step's change, as it refuses any build result. When another publication changed the index's entry first, the next step plans from that entry. Any other refusal (an output segment that the store returns without a checksum, for example) would refuse every later step the same way, so the command fails with the refusal, as the scheduler's index step does.
 
 Running the command again brings an index that has fallen behind up to the namespace head.
 

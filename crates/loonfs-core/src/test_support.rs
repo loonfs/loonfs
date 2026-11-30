@@ -834,24 +834,28 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 }
 
-/// An extension's publication that a test makes in a writer session's
+/// An extension's install that a test makes in a writer session's
 /// publication lane.
 impl<S: ObjectStore> NamespaceStore<S> {
-    /// Publishes an extension's change as one publication of `lane`, the
-    /// lane of a writer session that has its epoch (see
-    /// [`NamespaceStore::publish_extension_from`]).
-    pub async fn publish_extension_in_lane(
+    /// Installs `build`, an extension's build result, as one publication of
+    /// `lane`, the lane of a writer session that has its epoch. The install checks the
+    /// build's outputs with their HEADs (see
+    /// [`NamespaceStore::verify_extension_outputs`]), and publishes in a turn
+    /// of the lane (see [`NamespaceStore::install_extension_in_turn`]).
+    pub async fn install_extension_in_lane(
         &self,
         lane: &crate::publish::PublicationLane,
-        basis: &crate::ExtensionBasis,
-        name: &loonfs_types::ExtensionName,
-        entry: loonfs_types::format::manifest::ExtensionEntry,
+        build: crate::ExtensionBuild,
     ) -> crate::Result<crate::publish::UnitReport<crate::ExtensionPublication>> {
+        let verified = match self.verify_extension_outputs(build).await? {
+            Ok(verified) => verified,
+            Err(refused) => return Ok(crate::publish::UnitReport::from_store(refused)),
+        };
         let mut guard = lane.lock().await;
         let turn = guard
             .turn()
-            .expect("an extension publishes in the lane of a session with its epoch");
-        self.publish_extension_from(turn, basis, name, entry).await
+            .expect("an extension installs in the lane of a session with its epoch");
+        self.install_extension_in_turn(turn, &verified).await
     }
 }
 
