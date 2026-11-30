@@ -59,8 +59,8 @@ impl NamespacePublisher {
     /// a close, a fence or a delete of the session does, after
     /// [`MAX_REFUSED_COMPACTION_UNITS`] refused units in a row, or after it
     /// publishes [`MAX_COMPACTION_UNITS_PER_CALL`] units. `cancellation`
-    /// stops the loop before its next unit, and a unit in progress at its
-    /// next block. The response's
+    /// stops the loop before its next unit, and a unit in progress before its
+    /// turn in the publication lane (see [`Self::compact_once`]). The response's
     /// outcome is [`MetadataMaintenanceOutcome::CaughtUp`] only when the call
     /// stopped because no unit was due.
     pub(super) async fn compact_namespace(
@@ -170,6 +170,11 @@ impl NamespacePublisher {
     /// The install then sends one HEAD for each output, still outside the
     /// lane, and publishes in one turn of the lane (see
     /// [`Self::lane_turn`]), with its fold and its other publications.
+    /// `cancellation` ends those HEADs and the wait for the lane too, so a
+    /// unit cancelled before its turn returns `Cancelled` without waiting for
+    /// a slow store or for the session's other publications. In its turn,
+    /// the install checks `cancellation` once more before it publishes, and
+    /// a publication that has started runs to its end.
     pub(super) async fn compact_once(
         &self,
         observed: Option<Held<LoadedManifest>>,
@@ -221,11 +226,19 @@ impl NamespacePublisher {
                 CompactionBuildOutcome::Ended(outcome) => return Ok(outcome),
                 CompactionBuildOutcome::Built(build) => build,
             };
-            let verified = match namespace.verify_compaction_outputs(build).await? {
-                Ok(verified) => verified,
-                Err(refused) => return Ok(refused),
+            let verified = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Ok(CompactionUnitOutcome::Cancelled),
+                verified = namespace.verify_compaction_outputs(build) => match verified? {
+                    Ok(verified) => verified,
+                    Err(refused) => return Ok(refused),
+                },
             };
-            let mut lane = self.lock_lane().await;
+            let mut lane = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Ok(CompactionUnitOutcome::Cancelled),
+                lane = self.lock_lane() => lane,
+            };
             let turn = self.lane_turn(&mut lane).await?;
             Ok(namespace
                 .install_compaction_in_turn(turn, verified, cancellation)
