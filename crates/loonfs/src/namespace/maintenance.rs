@@ -262,12 +262,20 @@ impl Namespace<Writable> {
     /// read no commit above the floor, so nothing becomes due before a later
     /// commit is folded.
     ///
-    /// A caller calls again at a time in the future. A time that isn't in
-    /// the future means an advance is due now, and when such a call moved
-    /// nothing, the commit above the floor is still in the WAL tail, so the
-    /// caller runs [`Self::maintain_metadata_while_due`], whose fold
-    /// publishes it, before it calls again. Without a time, the caller calls
-    /// again only after the namespace has new commits or a window.
+    /// The time is about an advance toward
+    /// [`RetentionTarget::Window`](crate::RetentionTarget::Window), whatever
+    /// this call's target was, so the caller makes that advance at the time,
+    /// not this call again. A call toward
+    /// [`RetentionTarget::Head`](crate::RetentionTarget::Head) advances as
+    /// far as the grace window allows, past commits that the window keeps,
+    /// and a call toward a fixed [`RetentionTarget::Seq`](crate::RetentionTarget::Seq)
+    /// can report a time that isn't in the future on every call. A time that
+    /// isn't in the future means the window advance is due now, and when
+    /// that advance moved nothing, the commit above the floor is still in the
+    /// WAL tail, so the caller runs [`Self::maintain_metadata_while_due`],
+    /// whose fold publishes it, before the next advance. Without a time, the
+    /// caller advances again only after the namespace has new commits or a
+    /// window.
     pub async fn advance_retention_floor_with_options(
         &self,
         options: &AdvanceRetentionFloorOptions,

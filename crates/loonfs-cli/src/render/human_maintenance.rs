@@ -203,7 +203,7 @@ pub(super) fn human_maintenance_ran(ran: &MaintenanceRan) -> String {
             );
             match retention.next_due_at_ms {
                 Some(due_at_ms) => format!(
-                    "{summary}\nthe next advance under the window comes due at {}",
+                    "{summary}\nan advance under the namespace's retention window comes due at {} (run `loonfs maintenance retention advance --before` with that time minus the window)",
                     format_utc_ms(due_at_ms)
                 ),
                 None => summary,
