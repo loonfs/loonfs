@@ -101,18 +101,17 @@ memory_limit_bytes = 4294967296
 
 # Milliseconds between the scheduler's runs of each open session's due steps.
 # Each run makes the session's metadata step when it's due, then the first
-# due step of collection, index, and close. Defaults to 5000 (5 seconds).
+# due step of index and close. The session steps don't collect garbage.
+# Defaults to 5000 (5 seconds).
 #maintenance_interval_ms = 5000
 
 # Milliseconds before a metadata step that left work runs again. Defaults to
 # 300000 (5 minutes).
 #metadata_retry_interval_ms = 300000
 
-# Least milliseconds between collections for sessions whose published seq moved. Defaults to 3600000 (1 hour).
-#gc_interval_ms = 3600000
-
 # Milliseconds between sweeps, which list every namespace in the store and
-# run each one's due steps, with collection. The first sweep runs at start.
+# run each one's due steps, and make every collection of a namespace or a
+# pool. The first sweep runs at start.
 # Defaults to 86400000 (24 hours). An idle namespace costs no request between
 # sweeps.
 #sweep_interval_ms = 86400000

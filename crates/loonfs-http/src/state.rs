@@ -444,13 +444,12 @@ impl WriterRequestError for loonfs::Error {
 /// The state that a host keeps beside each writer session that
 /// [`Namespaces`] keeps.
 pub trait HostState: Send + 'static {
-    /// Returns the state of a session that the table opened at
-    /// `opened_at_ms`, on the runtime's monotonic timer.
-    fn new(opened_at_ms: u64) -> Self;
+    /// Returns the state of a session that the table opened.
+    fn new() -> Self;
 }
 
 impl HostState for () {
-    fn new(_opened_at_ms: u64) -> Self {}
+    fn new() -> Self {}
 }
 
 /// The writable handle this host keeps for each namespace.
@@ -645,7 +644,7 @@ impl<S: HostState> Namespaces<S> {
                             last_opened_at_ms: now_ms,
                             closing: None,
                             index_dirty: false,
-                            host_state: S::new(now_ms),
+                            host_state: S::new(),
                         })),
                     );
                     return Ok(handle);

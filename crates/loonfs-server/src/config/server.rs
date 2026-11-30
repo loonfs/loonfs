@@ -113,13 +113,14 @@ pub struct ServerConfig {
     /// that this server doesn't write.
     #[serde(default = "default_serve_maintenance_api")]
     pub serve_maintenance_api: bool,
-    /// Whether this server's scheduler runs the store's sweeps, the scheduled
-    /// retention floor advances, and the collection steps. A server that
-    /// doesn't sweep still folds, compacts, and indexes the namespaces that it
-    /// writes. A sweep claims any namespace that has work due, including one
-    /// that another server writes, so keep it `true` only on a store with one
-    /// server. With more than one server on a store, set it to `false` on
-    /// every server and run maintenance jobs against each namespace's writer.
+    /// Whether this server's scheduler runs the store's sweeps, which make
+    /// the scheduled retention floor advances and every collection that the
+    /// scheduler makes. A server that doesn't sweep still folds, compacts,
+    /// and indexes the namespaces that it writes. A sweep claims any
+    /// namespace that has work due, including one that another server
+    /// writes, so keep it `true` only on a store with one server. With more
+    /// than one server on a store, set it to `false` on every server and run
+    /// maintenance jobs against each namespace's writer.
     /// With this and [`Self::serve_maintenance_api`] both `false`, nothing
     /// collects and no floor advances unless another process calls the
     /// maintenance jobs.
@@ -207,9 +208,6 @@ pub struct ServerConfig {
     /// Defaults to 300000.
     #[serde(default = "default_metadata_retry_interval_ms")]
     pub metadata_retry_interval_ms: NonZeroU64,
-    /// Least milliseconds between collections for sessions whose seq moved. Defaults to 3600000 (1 hour).
-    #[serde(default = "default_gc_interval_ms")]
-    pub gc_interval_ms: NonZeroU64,
     /// Milliseconds between sweeps, which list every namespace in the store
     /// and run each one's due steps; the first sweep runs at start. Defaults
     /// to 86400000 (24 hours).
@@ -370,10 +368,6 @@ fn default_metadata_retry_interval_ms() -> NonZeroU64 {
     loonfs_http::DEFAULT_METADATA_RETRY_INTERVAL_MS
 }
 
-fn default_gc_interval_ms() -> NonZeroU64 {
-    loonfs_http::DEFAULT_GC_INTERVAL_MS
-}
-
 fn default_sweep_interval_ms() -> NonZeroU64 {
     loonfs_http::DEFAULT_SWEEP_INTERVAL_MS
 }
@@ -428,7 +422,6 @@ impl ServerConfig {
             max_concurrent_maintenance: self.max_concurrent_maintenance,
             maintenance_interval_ms: self.maintenance_interval_ms,
             metadata_retry_interval_ms: self.metadata_retry_interval_ms,
-            gc_interval_ms: self.gc_interval_ms,
             sweep_interval_ms: self.sweep_interval_ms,
             idle_session_close_after_ms: self.idle_session_close_after_ms,
             sweep_store: self.sweep_store,

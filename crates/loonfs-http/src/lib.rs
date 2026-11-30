@@ -17,7 +17,7 @@ pub use http::usage::{UsageRecorder, UsageReport};
 pub use http::{authenticate_routes, error_response, observe_routes, panic_message, router};
 pub use scheduler::{
     GrepIndexing, RunningScheduler, Scheduler, SchedulerConfig, SchedulerState, SweepReport,
-    DEFAULT_GC_INTERVAL_MS, DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS, DEFAULT_MAINTENANCE_INTERVAL_MS,
+    DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS, DEFAULT_MAINTENANCE_INTERVAL_MS,
     DEFAULT_MAX_CONCURRENT_MAINTENANCE, DEFAULT_METADATA_RETRY_INTERVAL_MS,
     DEFAULT_SWEEP_INTERVAL_MS,
 };

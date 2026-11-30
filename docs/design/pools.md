@@ -93,7 +93,7 @@ A maintenance job can run on a pool as well as on a namespace. `POST /v0/mainten
 
 A pool's result includes `pool_id`, the `deleted` counts (`content_objects` and `upload_sessions`), the `retained` counts, `listed_bytes` for the objects under the pool's prefix that the collection listed (the member entries included), `next_reclamation_at_ms`, and `skipped`. The result doesn't report the deletion of a member entry. A pool's collection reports `content_deletion_pool_budget` or `content_deletion_unreadable_member` in `skipped` for the reasons in [The pool's collection](#the-pools-collection). A namespace's `gc` job reports no content objects or upload sessions, its result has no `skipped` list, and its `listed_bytes` covers the namespace's own prefix.
 
-The reference server's [sweep](../specs/glossary.md#sweep) collects pools. A sweep runs every listed namespace's steps, and then runs a collection of every pool that it lists under `pools/`, with the same concurrency. A pool is listed while any object is under its prefix. A session's collection step collects the namespace and nothing else, so a pool's content and upload records are collected by sweeps. The server records a failed collection of a pool under the call name `pool_gc`, and the next sweep tries the collection again. A listed pool that returns `pool_not_found` isn't a failure, because the pool's prefix can empty between the listing and the collection.
+The reference server's [sweep](../specs/glossary.md#sweep) collects pools. A sweep runs every listed namespace's steps, and then runs a collection of every pool that it lists under `pools/`, with the same concurrency. A pool is listed while any object is under its prefix. The server records a failed collection of a pool under the call name `pool_gc`, and the next sweep tries the collection again. A listed pool that returns `pool_not_found` isn't a failure, because the pool's prefix can empty between the listing and the collection.
 
 An application that meters storage reads a pool's stored bytes from the pool job's `listed_bytes`, and a namespace's metadata bytes from the namespace job's `listed_bytes`.
 
@@ -110,7 +110,7 @@ This section lists what the design costs, compared with a pool stored under the 
 - Storage is measured for a pool, and a member's share of a pool's content isn't visible from object keys. Upload admission limits apply to each member, and nothing else limits a pool's content.
 - A namespace can't move to another pool, because `pool_id` is set when the namespace is created.
 - The sweep lists a pool while any object is under its prefix, so it runs a collection of a pool with no members until the age rules have deleted every object under the pool's prefix.
-- A pool's content is collected by sweeps (once a day by default), and not by a session's collection step.
+- A pool's content is collected by sweeps (once a day by default).
 
 ## Alternatives considered
 
