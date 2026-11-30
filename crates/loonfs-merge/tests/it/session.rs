@@ -313,13 +313,19 @@ async fn a_fork_point_below_the_floor_fails_the_session_before_it_merges() {
     }
 }
 
-/// Checks that a busy server, and a merge that lost its race on every
-/// attempt (`store_contention`), leave the session in its state instead of
-/// failing it, and that the next step sends the same request and commits.
+/// Checks that a busy server, a merge that lost its race on every attempt
+/// (`store_contention`), and a merge that another writer fenced on both of
+/// the server's attempts (`writer_fenced`) leave the session in its state
+/// instead of failing it, and that the next step sends the same request and
+/// commits.
 #[tokio::test]
-async fn a_busy_server_or_a_lost_race_leaves_the_state_as_it_was_and_the_next_step_sends_the_same_merge(
+async fn a_busy_server_a_lost_race_or_a_fence_leaves_the_state_as_it_was_and_the_next_step_sends_the_same_merge(
 ) {
-    for code in [ErrorCode::ServerBusy, ErrorCode::StoreContention] {
+    for code in [
+        ErrorCode::ServerBusy,
+        ErrorCode::StoreContention,
+        ErrorCode::WriterFenced,
+    ] {
         let mechanics = ScriptedMechanics::new([
             Answer::range(10, 20),
             Answer::ForkSnapshots(Vec::new()),
