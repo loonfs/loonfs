@@ -52,7 +52,7 @@ impl Writer {
             .await
             .expect("build a compaction unit")
         {
-            CompactionBuildOutcome::Built(build) => build,
+            CompactionBuildOutcome::Built { build, .. } => build,
             CompactionBuildOutcome::Ended(outcome) => {
                 panic!("a unit is due, but it ended {outcome:?}")
             }
@@ -60,35 +60,33 @@ impl Writer {
     }
 
     /// Checks the outputs of `build` with their HEADs.
-    async fn verify_unit(&self, build: CompactionBuild) -> crate::VerifiedCompactionBuild {
+    async fn verify_unit(&self, build: CompactionBuild) -> crate::VerifiedBuild {
         self.namespace()
-            .verify_compaction_outputs(build)
+            .verify_build(crate::Build::MetadataCompaction(build))
             .await
             .expect("head the unit's outputs")
             .expect("the unit's outputs are written")
     }
 
     /// Installs `verified` in the session's publication lane.
-    async fn install_unit(
-        &self,
-        verified: crate::VerifiedCompactionBuild,
-    ) -> CompactionUnitOutcome {
+    async fn install_unit(&self, verified: crate::VerifiedBuild) -> crate::InstallTurnOutcome {
         let lane = self.engine.publication_lane();
         let mut guard = lane.lock().await;
         self.namespace()
-            .install_compaction_in_turn(
-                guard.acquired_turn(),
-                verified,
-                &MaintenanceCancellation::default(),
-            )
+            .install_in_turn(guard.acquired_turn(), &verified)
             .await
             .expect("install a compaction unit")
+            .value
     }
 
     /// Installs `build` in the session's publication lane.
     async fn publish_unit(&self, build: CompactionBuild) -> CompactionUnitOutcome {
         self.namespace()
-            .install_compaction_in_lane(build, &self.engine.publication_lane())
+            .install_compaction_in_lane(
+                build,
+                crate::CompactionBuildReport::default(),
+                &self.engine.publication_lane(),
+            )
             .await
             .expect("install a compaction unit")
     }
@@ -166,18 +164,79 @@ async fn a_fold_publication_refuses_another_namespaces_writes() {
         .await;
 }
 
-/// Checks that a compaction unit's install refuses the output that a unit
-/// built from another namespace's runs.
+/// Checks that the install of a unit built from another namespace's runs
+/// returns `invalid_request` before any request, whatever the result lists,
+/// as a result decoded from another process can.
 #[tokio::test]
-#[should_panic(
-    expected = "a compaction unit installs the output that it built for its own namespace"
-)]
-async fn a_compaction_install_refuses_another_namespaces_output() {
+async fn a_compaction_install_refuses_another_namespaces_build() {
     let mut source = Writer::open_namespace("unit-source").await;
     let position = source.fold_until_compaction_due().await;
     let build = source.write_unit(&position).await;
     let other = Writer::open_namespace("unit-other").await;
-    let _ = other.namespace().verify_compaction_outputs(build).await;
+    other.store.reset();
+    let error = other
+        .namespace()
+        .verify_build(crate::Build::MetadataCompaction(build))
+        .await
+        .expect_err("a build of another namespace");
+    assert_eq!(error.code(), crate::ErrorCode::InvalidRequest, "{error:?}");
+    assert_eq!(
+        loonfs_test_support::stores::request_lines(&other.store.take()),
+        Vec::<String>::new()
+    );
+}
+
+/// Checks that a compaction unit's result that lists no input run or no
+/// input segment can't be built, so no install meets a result with no run
+/// to place its output beside.
+#[tokio::test]
+async fn a_compaction_build_without_inputs_is_an_invalid_request() {
+    let mut writer = Writer::open_namespace("no-inputs").await;
+    let position = writer.fold_until_compaction_due().await;
+    let built = writer.write_unit(&position).await;
+    for (input_runs, input_segments) in [
+        (Vec::new(), built.input_segments.clone()),
+        (built.input_runs.clone(), Vec::new()),
+    ] {
+        let error = CompactionBuild::from_parts(
+            built.planned_from().clone(),
+            built.group,
+            input_runs,
+            input_segments,
+            Vec::new(),
+        )
+        .expect_err("a result without inputs");
+        assert_eq!(error.code(), crate::ErrorCode::InvalidRequest, "{error:?}");
+    }
+}
+
+/// Checks that a result whose input segments the manifest that the install
+/// publishes over doesn't list with equal descriptors is refused because its
+/// inputs are gone: segments that the input runs don't list at all, and the
+/// input runs' own segment IDs with another stored checksum. So no input set
+/// that a decoded result names reaches the placement of its output.
+#[tokio::test]
+async fn a_unit_whose_input_segments_differ_from_the_basis_is_refused() {
+    let mut writer = Writer::open_namespace("unlisted-inputs").await;
+    let position = writer.fold_until_compaction_due().await;
+    let built = writer.write_unit(&position).await;
+    let mut other_checksum = built.input_segments.clone();
+    other_checksum[0].checksum = loonfs_types::Checksum::crc64nvme(b"other bytes");
+    for input_segments in [built.output_segments.clone(), other_checksum] {
+        let build = CompactionBuild::from_parts(
+            built.planned_from().clone(),
+            built.group,
+            built.input_runs.clone(),
+            input_segments,
+            built.output_segments.clone(),
+        )
+        .expect("a result with inputs");
+        let verified = writer.verify_unit(build).await;
+        assert_matches!(
+            writer.install_unit(verified).await,
+            crate::InstallTurnOutcome::Refused(crate::InstallRefusal::InputsGone)
+        );
+    }
 }
 
 /// Checks that a compaction unit whose input runs a publication of its
@@ -196,9 +255,9 @@ async fn a_unit_whose_inputs_moved_before_its_turn_is_refused_without_a_request(
         CompactionUnitOutcome::Published { .. }
     );
     writer.store.reset();
-    assert_eq!(
+    assert_matches!(
         writer.install_unit(second).await,
-        CompactionUnitOutcome::Refused(crate::InstallRefusal::InputsGone)
+        crate::InstallTurnOutcome::Refused(crate::InstallRefusal::InputsGone)
     );
     assert_eq!(
         loonfs_test_support::stores::request_lines(&writer.store.take()),

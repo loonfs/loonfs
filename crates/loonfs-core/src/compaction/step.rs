@@ -14,16 +14,17 @@
 
 use super::group_compaction::{run_metadata_compaction, GroupCompactionReport};
 use super::plan::{plan_compaction, select_family_group, MetadataCompactionSpec};
-use super::publication::{input_segment_keys, InstallRefusal};
+use super::publication::{input_segments, InstallRefusal};
 use crate::engine::NamespaceEngine;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
+use crate::install::InstallTurnOutcome;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
 use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::ManifestRef;
+use loonfs_types::format::manifest::MetadataSegmentRef;
 use loonfs_types::{MetadataSkippedWork, NamespaceId, RunNo};
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -78,6 +79,36 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     }
 }
 
+impl CompactionUnitOutcome {
+    /// Returns how a compaction unit that built `build` and wrote `report`
+    /// ended after `turn`, the turn of its install.
+    pub fn installed(
+        build: &CompactionBuild,
+        report: CompactionBuildReport,
+        turn: &InstallTurnOutcome,
+    ) -> Self {
+        match turn {
+            InstallTurnOutcome::Published { manifest, .. } => Self::Published {
+                group: build.group,
+                manifest: manifest.clone(),
+                input_runs: build.input_runs.len(),
+                rows_read: report.rows_read,
+                rows_written: report.rows_written,
+                input_bytes: report.input_bytes,
+                output_bytes: report.output_bytes,
+                output_segments: build.output_segments.len(),
+                skipped: report.skipped,
+            },
+            InstallTurnOutcome::Refused(refusal) => Self::Refused(refusal.clone()),
+        }
+    }
+
+    /// Logs this outcome of a unit of `group` of namespace `namespace_id`.
+    pub fn log(&self, namespace_id: &NamespaceId, group: MetadataFamilyGroup) {
+        log_unit_outcome(namespace_id, group, self);
+    }
+}
+
 /// How the build of a compaction unit ended (see
 /// [`NamespaceEngine::build_metadata_compaction_unit`]).
 #[derive(Debug)]
@@ -86,20 +117,25 @@ pub enum CompactionBuildOutcome {
     /// or the build was cancelled while it wrote.
     Ended(CompactionUnitOutcome),
     /// The build wrote its output segments.
-    Built(CompactionBuild),
+    Built {
+        /// The build result, which an install publishes.
+        build: CompactionBuild,
+        /// What the build read and wrote.
+        report: CompactionBuildReport,
+    },
 }
 
 /// The result of a compaction unit's build, which an install of the unit
-/// publishes (see
-/// [`NamespaceStore::verify_compaction_outputs`](crate::NamespaceStore::verify_compaction_outputs)).
+/// publishes (see [`Build`](crate::Build)).
 ///
 /// It records the manifest that the build planned from, the family group,
 /// the input runs with the segments that the build read from them, and the
-/// output segments. It records no clock, retention floor, placement or run
-/// number, because the install dates the outputs by their provider
-/// timestamps and places the output run in the manifest that it publishes
-/// over.
-#[derive(Debug)]
+/// output segments, which the build wrote with fresh IDs. It records no
+/// clock, retention floor, placement or run number, because the install
+/// dates the outputs by their provider timestamps and places the output run
+/// in the manifest that it publishes over. It is plain data, so a process
+/// other than the writer can build it and send it to the writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionBuild {
     /// The manifest that the build planned from, whose head a base output
     /// is placed at.
@@ -107,32 +143,134 @@ pub struct CompactionBuild {
     pub(crate) group: MetadataFamilyGroup,
     /// The input runs, in compaction order.
     pub(crate) input_runs: Vec<RunNo>,
-    /// The object keys of the group's segments in the input runs, which the
-    /// manifest that the install publishes over must still list.
-    pub(crate) input_segment_keys: BTreeSet<String>,
-    /// What the build read and wrote, with the output segments
-    /// (`output_segments`), which the build wrote with fresh IDs.
-    pub(crate) report: GroupCompactionReport,
+    /// The descriptors of the group's segments in the input runs, in the
+    /// order of the input runs and then of each run's descriptors, which the
+    /// manifest that the install publishes over must still list, equal.
+    pub(crate) input_segments: Vec<MetadataSegmentRef>,
+    /// The output run's segment descriptors.
+    pub(crate) output_segments: Vec<MetadataSegmentRef>,
 }
 
 impl CompactionBuild {
+    /// Returns the result of a build of `group` that planned from the
+    /// manifest that `planned_from` refers to, read `input_runs` with the
+    /// segments that `input_segments` lists (the group's descriptors in each
+    /// input run, in the order of `input_runs`, as that manifest lists
+    /// them), and wrote
+    /// `output_segments`, as a process that receives a result from another
+    /// process decodes it.
+    ///
+    /// A result that lists no input run or no input segment returns
+    /// `invalid_request`, because it replaces nothing and an install would
+    /// have no run to place its output beside. Every other check of a result
+    /// is its install's, which refuses a result whose inputs or outputs fail
+    /// it.
+    pub fn from_parts(
+        planned_from: ManifestRef,
+        group: MetadataFamilyGroup,
+        input_runs: Vec<RunNo>,
+        input_segments: Vec<MetadataSegmentRef>,
+        output_segments: Vec<MetadataSegmentRef>,
+    ) -> Result<Self> {
+        if input_runs.is_empty() || input_segments.is_empty() {
+            return Err(CoreError::CompactionBuildWithoutInputs {
+                namespace_id: planned_from.owner_namespace_id,
+            });
+        }
+        Ok(Self {
+            planned_from,
+            group,
+            input_runs,
+            input_segments,
+            output_segments,
+        })
+    }
+
     /// Returns the result of a build that ran `spec`, planned from the
     /// manifest that `planned_from` refers to, read the segments that
-    /// `input_segment_keys` lists, and wrote `report`.
+    /// `input_segments` lists, and wrote `output_segments`.
     pub(crate) fn new(
         planned_from: ManifestRef,
         spec: &MetadataCompactionSpec,
-        input_segment_keys: BTreeSet<String>,
-        report: GroupCompactionReport,
+        input_segments: Vec<MetadataSegmentRef>,
+        output_segments: Vec<MetadataSegmentRef>,
     ) -> Self {
         Self {
             planned_from,
             group: spec.group(),
             input_runs: spec.inputs().to_vec(),
-            input_segment_keys,
-            report,
+            input_segments,
+            output_segments,
         }
     }
+
+    /// Returns the reference of the manifest that the build planned from.
+    pub fn planned_from(&self) -> &ManifestRef {
+        &self.planned_from
+    }
+
+    /// Returns the family group that the build compacted.
+    pub fn group(&self) -> MetadataFamilyGroup {
+        self.group
+    }
+
+    /// Returns the input runs, in compaction order.
+    pub fn input_runs(&self) -> &[RunNo] {
+        &self.input_runs
+    }
+
+    /// Returns the descriptors of the group's segments in the input runs,
+    /// in the order of the input runs.
+    pub fn input_segments(&self) -> &[MetadataSegmentRef] {
+        &self.input_segments
+    }
+
+    /// Returns the descriptors of the output run's segments.
+    pub fn output_segments(&self) -> &[MetadataSegmentRef] {
+        &self.output_segments
+    }
+}
+
+/// What a compaction unit's build read and wrote, which the process that
+/// ran the build logs and records in its metrics.
+///
+/// It isn't part of the build result, because a writer that installs a
+/// result that another process built doesn't take that process's account
+/// of its own work.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionBuildReport {
+    pub rows_read: u64,
+    pub rows_written: u64,
+    pub input_bytes: u64,
+    pub output_bytes: u64,
+    /// The work that the build skipped at a limit, each reason once.
+    pub skipped: Vec<MetadataSkippedWork>,
+}
+
+/// Splits `report`, what one group compaction built, into the output
+/// segments that its build result lists and the rest of its account.
+pub(crate) fn split_group_report(
+    report: GroupCompactionReport,
+) -> (Vec<MetadataSegmentRef>, CompactionBuildReport) {
+    let GroupCompactionReport {
+        output_segments,
+        rows_read,
+        rows_written,
+        input_bytes,
+        output_bytes,
+        skipped,
+        ..
+    } = report;
+    (
+        output_segments,
+        CompactionBuildReport {
+            rows_read,
+            rows_written,
+            input_bytes,
+            output_bytes,
+            skipped,
+        },
+    )
 }
 
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
@@ -170,9 +308,8 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         // What the unit is about to read, recorded before it reads anything.
         // The install compares the manifest against this, so the run it
         // publishes stands in for exactly the segments it compacted.
-        let input_segment_keys =
-            input_segment_keys(&segments.scan_runs, spec.group(), spec.inputs())
-                .expect("a plan should list runs of the manifest it was made from");
+        let input_segments = input_segments(&segments.scan_runs, spec.group(), spec.inputs())
+            .expect("a plan should list runs of the manifest it was made from");
         tracing::debug!(
             namespace_id = self.namespace.namespace_id.as_str(),
             job_id = spec.job_id().as_str(),
@@ -192,12 +329,26 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         )
         .await?;
         match ran {
-            Ok(report) => Ok(CompactionBuildOutcome::Built(CompactionBuild::new(
-                basis.manifest(),
-                &spec,
-                input_segment_keys,
-                report,
-            ))),
+            Ok(report) => {
+                let (output_segments, report) = split_group_report(report);
+                tracing::debug!(
+                    namespace_id = self.namespace.namespace_id.as_str(),
+                    job_id = spec.job_id().as_str(),
+                    rows_read = report.rows_read,
+                    rows_written = report.rows_written,
+                    output_segments = output_segments.len(),
+                    "metadata compaction unit built"
+                );
+                Ok(CompactionBuildOutcome::Built {
+                    build: CompactionBuild::new(
+                        basis.manifest(),
+                        &spec,
+                        input_segments,
+                        output_segments,
+                    ),
+                    report,
+                })
+            }
             Err(stopped) => {
                 log_unit_outcome(&self.namespace.namespace_id, spec.group(), &stopped);
                 Ok(CompactionBuildOutcome::Ended(stopped))

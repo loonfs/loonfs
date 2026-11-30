@@ -8,7 +8,6 @@
 
 use super::*;
 use loonfs_core::publish::{UnitBasis, UnitReport};
-use loonfs_core::ExtensionPublication;
 use loonfs_objectstore::layout::manifest_no_of;
 use loonfs_test_support::stores::RecordedOperation;
 use loonfs_types::format::manifest::ExtensionEntry;
@@ -688,14 +687,13 @@ async fn a_window_change_and_an_extension_entry_take_their_turns_with_a_fold() {
         let mut change = std::pin::pin!(fixture
             .namespace
             .set_retention_window(Some(retention_window(0))));
-        let mut entry =
-            std::pin::pin!(fixture
-                .namespace
-                .install_extension(loonfs_core::ExtensionBuild::new(
-                    &basis,
-                    name.clone(),
-                    ExtensionEntry::new(1, Vec::new(), serde_json::Map::new()),
-                )));
+        let mut entry = std::pin::pin!(fixture.namespace.install(loonfs_core::Build::Extension(
+            loonfs_core::ExtensionBuild::new(
+                &basis,
+                name.clone(),
+                ExtensionEntry::new(1, Vec::new(), serde_json::Map::new()),
+            )
+        )));
         assert_matches!(
             bounded(Duration::from_millis(200), async {
                 futures::future::select(change.as_mut(), entry.as_mut()).await;
@@ -709,7 +707,7 @@ async fn a_window_change_and_an_extension_entry_take_their_turns_with_a_fold() {
         changed.expect("change the window");
         assert_matches!(
             published.expect("publish the entry"),
-            ExtensionPublication::Published { .. }
+            loonfs_core::InstallOutcome::Installed { .. }
         );
     }
     let folded = bounded(Duration::from_secs(10), fold)

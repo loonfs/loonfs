@@ -14,6 +14,7 @@ mod append_read_extents;
 mod attributes;
 mod attribution_rows;
 mod binding_version;
+mod builds;
 mod bulk_file_reads;
 mod cache_seeding;
 mod capability_conformance;

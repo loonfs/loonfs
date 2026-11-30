@@ -558,7 +558,11 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
             ),
             Unconfirmed::RefusedExtension => drop(
                 namespace
-                    .install_extension(ExtensionBuild::new(&basis, grep.clone(), entry(1)))
+                    .install(loonfs::Build::Extension(ExtensionBuild::new(
+                        &basis,
+                        grep.clone(),
+                        entry(1),
+                    )))
                     .await
                     .expect("the extension's change"),
             ),
@@ -578,7 +582,11 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
                 .map(drop),
             Unconfirmed::SameWindow => namespace.set_retention_window(Some(window)).await.map(drop),
             Unconfirmed::RefusedExtension => namespace
-                .install_extension(ExtensionBuild::new(&basis, grep.clone(), entry(2)))
+                .install(loonfs::Build::Extension(ExtensionBuild::new(
+                    &basis,
+                    grep.clone(),
+                    entry(2),
+                )))
                 .await
                 .map(drop),
             Unconfirmed::ExtensionBasis => namespace.load_extension_basis().await.map(drop),

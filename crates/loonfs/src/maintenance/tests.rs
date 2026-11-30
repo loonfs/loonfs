@@ -1505,20 +1505,19 @@ async fn a_read_after_an_extension_publication_starts_from_the_sessions_position
     let published = maintenance
         .open_namespace(&namespace)
         .expect("open namespace")
-        .install_extension(loonfs_core::ExtensionBuild::new(
-            &basis,
-            name.clone(),
-            entry.clone(),
+        .install(loonfs_core::Build::Extension(
+            loonfs_core::ExtensionBuild::new(&basis, name.clone(), entry.clone()),
         ))
         .await
         .expect("publish the entry");
-    let loonfs_core::ExtensionPublication::Published {
-        basis: published, ..
+    let loonfs_core::InstallOutcome::Installed {
+        manifest: published,
+        ..
     } = published
     else {
         panic!("no other publication races the test's own");
     };
-    assert!(published.manifest().manifest_no > basis.manifest().manifest_no);
+    assert!(published.manifest_no > basis.manifest().manifest_no);
 
     store.reset();
     let pinned = maintenance

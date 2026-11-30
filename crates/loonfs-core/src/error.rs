@@ -137,15 +137,24 @@ pub enum CoreError {
     /// read of the whole file uses.
     #[error("a ranged read doesn't verify the file, so it takes no resumed prefix")]
     PrefixForRangedRead,
-    /// An extension's change was given a basis that another namespace's
-    /// manifest was loaded from.
+    /// An install was given a build result that planned from another
+    /// namespace's manifest.
     #[error(
-        "invalid extension basis: it was loaded from namespace `{basis_namespace_id}`, not \
-         `{namespace_id}`"
+        "build of another namespace: it planned from a manifest of namespace \
+         `{planned_namespace_id}`, not `{namespace_id}`"
     )]
-    InvalidExtensionBasis {
+    BuildOfAnotherNamespace {
         namespace_id: loonfs_types::NamespaceId,
-        basis_namespace_id: loonfs_types::NamespaceId,
+        planned_namespace_id: loonfs_types::NamespaceId,
+    },
+    /// A compaction unit's build result listed no input segment, so it
+    /// replaces nothing and has no place among the namespace's runs.
+    #[error(
+        "compaction build without inputs: a result for namespace `{namespace_id}` lists no \
+         input segment"
+    )]
+    CompactionBuildWithoutInputs {
+        namespace_id: loonfs_types::NamespaceId,
     },
     /// The requested range starts at or past the end of the file. No data
     /// was read.
@@ -555,7 +564,8 @@ impl CoreError {
             | CoreError::ResumePrefixIncomplete { .. }
             | CoreError::ResumedPrefix(_)
             | CoreError::PrefixForRangedRead
-            | CoreError::InvalidExtensionBasis { .. } => ErrorCode::InvalidRequest,
+            | CoreError::BuildOfAnotherNamespace { .. }
+            | CoreError::CompactionBuildWithoutInputs { .. } => ErrorCode::InvalidRequest,
             CoreError::RangeNotSatisfiable { .. } => ErrorCode::RangeNotSatisfiable,
             CoreError::SnapshotNotFound { .. } | CoreError::SnapshotManifestMissing { .. } => {
                 ErrorCode::SnapshotNotFound
@@ -775,7 +785,8 @@ impl CoreError {
             | CoreError::ResumePrefixIncomplete { .. }
             | CoreError::ResumedPrefix(_)
             | CoreError::PrefixForRangedRead
-            | CoreError::InvalidExtensionBasis { .. }
+            | CoreError::BuildOfAnotherNamespace { .. }
+            | CoreError::CompactionBuildWithoutInputs { .. }
             | CoreError::RangeNotSatisfiable { .. }
             | CoreError::ExpectedFile { .. }
             | CoreError::ExpectedDirectory { .. }

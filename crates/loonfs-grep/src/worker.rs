@@ -19,7 +19,7 @@ use crate::reads::NamespaceReads;
 use crate::{GrepError, GrepStepBudget, Result};
 use loonfs::engine::{DecodedBlockCacheConfig, DecodedBlockCacheStats};
 use loonfs::engine::{ExtensionBasis, InstallRefusal};
-use loonfs::{CoreError, LoonFs, Namespace, ReadOnly, Writable};
+use loonfs::{Build, CoreError, LoonFs, Namespace, ReadOnly, Writable};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::segment_blocks::{
     DEFAULT_MAX_DELTA_RUNS, DEFAULT_MAX_ROWS_PER_SEGMENT, DEFAULT_TARGET_BLOCK_BYTES,
@@ -175,7 +175,9 @@ pub enum GrepReorganizeOutcome {
 /// published as the namespace's writer session, which claims the namespace
 /// first when it has no writer epoch. A run of steps loads the manifest
 /// that its change builds on from the session's position, so the change and
-/// its publication start from the same manifest. The worker reads namespace
+/// its publication start from the same manifest. A process other than the
+/// namespace's writer builds the index through a read-only handle with
+/// [`Self::build`] instead, and the writer installs the result. The worker reads namespace
 /// state otherwise, grep's entry for [`Self::entry`] and [`Self::index_due`]
 /// included, through a read-only `LoonFs`, so a read of the index opens no
 /// writer session. Scheduling is external to this type. A build or reorganize step that finds work waits for a permit
@@ -254,6 +256,29 @@ impl<S: ObjectStore + Clone> GrepWorker<S> {
         publish_interval_ms: u64,
     ) -> GrepSteps<'_, S> {
         GrepSteps::new(self, namespace, publish_interval_ms)
+    }
+
+    /// Runs one step of the namespace's grep index as a builder, a process
+    /// other than the namespace's writer, and returns the step's change as
+    /// an extension's build result, or `None` when the step changed nothing,
+    /// such as when the index isn't enabled or is up to date.
+    ///
+    /// The step is the step that [`GrepSteps::step`] runs, planned from the
+    /// current manifest of `namespace_id` that the worker's read-only
+    /// runtime loads, which also serves every other read of the step. It
+    /// writes its segments to the worker's store and publishes nothing, so
+    /// it claims nothing and opens no writer session. The namespace's writer
+    /// installs the result with
+    /// [`Namespace::install`](loonfs::Namespace::install), which refuses it
+    /// when grep's entry changed since the manifest that the step read.
+    pub async fn build(
+        &self,
+        namespace_id: &NamespaceId,
+        policy: GramIndexBuildPolicy,
+    ) -> Result<Option<Build>> {
+        let mut steps = GrepSteps::builder(self, &self.reader.namespace(namespace_id));
+        steps.step(policy).await?;
+        Ok(steps.into_build())
     }
 
     /// Loads the namespace's current manifest through the read-only handle,

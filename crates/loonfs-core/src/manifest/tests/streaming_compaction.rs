@@ -7,7 +7,7 @@ use super::*;
 use crate::compaction::group_compaction::{run_metadata_compaction, GroupCompactionReport};
 use crate::compaction::plan::MetadataCompactionSpec;
 use crate::compaction::plan::{group_run_descriptors, plan_group};
-use crate::compaction::publication::input_segment_keys;
+use crate::compaction::publication::{input_segment_keys, input_segments};
 use crate::compaction::step::MaintenanceCancellation;
 use crate::in_flight::STORE_READS_IN_FLIGHT;
 use crate::segment::row::manifest_row_commit_seq;
@@ -368,6 +368,7 @@ async fn run_compaction<S: ObjectStore + ?Sized>(
 /// it, which the install compares its basis against.
 struct PlannedInputs {
     planned_from: loonfs_types::format::control::ManifestRef,
+    segments: Vec<loonfs_types::format::manifest::MetadataSegmentRef>,
     segment_keys: BTreeSet<String>,
 }
 
@@ -380,6 +381,8 @@ async fn input_keys_now<S: ObjectStore + ?Sized>(
     let segments = load_current_manifest_segments(store, namespace_id).await;
     PlannedInputs {
         planned_from: segments.loaded_manifest().manifest(),
+        segments: input_segments(&segments.scan_runs, spec.group(), spec.inputs())
+            .expect("the input must be present"),
         segment_keys: input_segment_keys(&segments.scan_runs, spec.group(), spec.inputs())
             .expect("the input must be present"),
     }
@@ -395,9 +398,14 @@ fn build_of(
     CompactionBuild::new(
         inputs.planned_from.clone(),
         spec,
-        inputs.segment_keys.clone(),
-        result.clone(),
+        inputs.segments.clone(),
+        result.output_segments.clone(),
     )
+}
+
+/// The account of a unit that wrote `result`.
+fn report_of(result: &GroupCompactionReport) -> crate::CompactionBuildReport {
+    crate::compaction::step::split_group_report(result.clone()).1
 }
 
 /// The production install, called the way the job driver calls it.
@@ -441,7 +449,13 @@ async fn try_finalize_streaming_compaction<S: ObjectStore + Clone>(
     result: &GroupCompactionReport,
     cancellation: &MaintenanceCancellation,
 ) -> crate::Result<CompactionUnitOutcome> {
-    publish_compaction_over_current(fixture, build_of(spec, input_keys, result), cancellation).await
+    publish_compaction_over_current(
+        fixture,
+        build_of(spec, input_keys, result),
+        report_of(result),
+        cancellation,
+    )
+    .await
 }
 
 /// The same, for the tests where anything but a publication is a failure.
@@ -2564,7 +2578,11 @@ async fn an_output_that_ages_past_the_bound_after_its_heads_is_refused_at_the_pu
         .expect("claim the namespace");
     let verified = fixture
         .namespace()
-        .verify_compaction_outputs(build_of(&built.spec, &built.input, &built.result))
+        .verify_build(crate::Build::MetadataCompaction(build_of(
+            &built.spec,
+            &built.input,
+            &built.result,
+        )))
         .await
         .expect("head the outputs")
         .expect("the outputs are at the bound when the HEADs run");
@@ -2573,19 +2591,19 @@ async fn an_output_that_ages_past_the_bound_after_its_heads_is_refused_at_the_pu
     let lane = session.publication_lane();
     let outcome = fixture
         .namespace()
-        .install_compaction_in_turn(
-            lane.lock().await.acquired_turn(),
-            verified,
-            &MaintenanceCancellation::default(),
-        )
+        .install_in_turn(lane.lock().await.acquired_turn(), &verified)
         .await
-        .expect("install the build");
+        .expect("install the build")
+        .value;
+    let crate::InstallTurnOutcome::Refused(refusal) = outcome else {
+        panic!("an output past the bound is refused: {outcome:?}");
+    };
     assert_eq!(
-        outcome,
-        CompactionUnitOutcome::Refused(crate::InstallRefusal::OutputTooOld {
+        refusal,
+        crate::InstallRefusal::OutputTooOld {
             oldest_written_at_ms: NOW_MS - MAX_BUILD_OUTPUT_AGE_MS,
             now_ms: NOW_MS + 1,
-        })
+        }
     );
     assert_eq!(store.counts().puts, 0, "a refused install puts nothing");
 }
@@ -2640,7 +2658,7 @@ async fn a_unit_built_before_a_retention_advance_installs_after_it() {
         .await
         .expect("the session's position");
     let planned_head_seq = position.read_basis().basis.manifest().head_seq;
-    let crate::CompactionBuildOutcome::Built(build) = engine
+    let crate::CompactionBuildOutcome::Built { build, report } = engine
         .build_compaction_from(&position)
         .await
         .expect("build a compaction unit")
@@ -2664,6 +2682,7 @@ async fn a_unit_built_before_a_retention_advance_installs_after_it() {
     let outcome = publish_compaction_over_current(
         &maintenance(&store, &namespace),
         build,
+        report,
         &MaintenanceCancellation::default(),
     )
     .await
@@ -2931,7 +2950,7 @@ async fn a_unit_loads_no_manifest_to_plan_and_heads_each_output_once() {
         .successor()
         .expect("next manifest number");
     store.reset();
-    let crate::CompactionBuildOutcome::Built(build) = engine
+    let crate::CompactionBuildOutcome::Built { build, report } = engine
         .build_compaction_from(&position)
         .await
         .expect("build a compaction unit")
@@ -2940,7 +2959,6 @@ async fn a_unit_loads_no_manifest_to_plan_and_heads_each_output_once() {
     };
     let built = store.take();
     let mut heads = build
-        .report
         .output_segments
         .iter()
         .map(|output| format!("head {}", metadata_segment_object_key(output)))
@@ -2949,7 +2967,7 @@ async fn a_unit_loads_no_manifest_to_plan_and_heads_each_output_once() {
     assert!(!heads.is_empty(), "the unit writes output segments");
     let outcome = engine
         .namespace
-        .install_compaction_in_lane(build, &session.publication_lane())
+        .install_compaction_in_lane(build, report, &session.publication_lane())
         .await
         .expect("install a compaction unit");
     assert_matches!(

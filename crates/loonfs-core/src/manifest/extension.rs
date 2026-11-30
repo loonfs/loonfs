@@ -6,7 +6,7 @@ use crate::commit::publication_lane::LaneTurn;
 use crate::commit::unit_report::{UnitBasis, UnitReport};
 use crate::compaction::publication::{BuildOutput, InstallRefusal};
 use crate::engine::{NamespaceEngine, RuntimeReadContext};
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::manifest::publish::AddedSegments;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
@@ -19,7 +19,7 @@ use loonfs_types::format::control::ManifestRef;
 use loonfs_types::format::manifest::{
     ExtensionEntry, ExtensionSegmentRef, NamespaceManifestPayload,
 };
-use loonfs_types::{ExtensionName, NamespaceId};
+use loonfs_types::ExtensionName;
 use std::collections::BTreeMap;
 
 /// The manifest that an extension's change builds on, and when it was
@@ -50,14 +50,15 @@ impl ExtensionBasis {
 
 /// The result of an extension's build, the change from the entry that the
 /// build started from to a new entry, which an install publishes (see
-/// [`NamespaceStore::verify_extension_outputs`]).
+/// [`Build`](crate::Build)).
 ///
 /// It records the manifest that the build planned from, the extension's
 /// name, the entry that the build started from, and the new entry. Its
 /// outputs are the segments that the new entry lists with a descriptor that
 /// the starting entry doesn't list. It records no clock, because the install dates the outputs by their
-/// provider timestamps.
-#[derive(Debug, Clone)]
+/// provider timestamps. It is plain data, so a process other than the writer
+/// can build it and send it to the writer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtensionBuild {
     planned_from: ManifestRef,
     name: ExtensionName,
@@ -79,18 +80,46 @@ impl ExtensionBuild {
         }
     }
 
-    /// Checks that this build planned from a manifest of `namespace_id`, the
-    /// namespace that installs it, or returns `invalid_extension_basis`,
-    /// which a caller returns before it claims anything.
-    pub fn ensure_for(&self, namespace_id: &NamespaceId) -> Result<()> {
-        let basis_namespace_id = &self.planned_from.owner_namespace_id;
-        if basis_namespace_id == namespace_id {
-            return Ok(());
+    /// Returns the result of a build that planned from the manifest that
+    /// `planned_from` refers to and changes the entry of extension `name`
+    /// from `started_from` (`None` when that manifest has none) to `entry`,
+    /// as a process that receives a result from another process decodes it.
+    ///
+    /// Every check of the result is its install's, which refuses a result
+    /// whose starting entry is gone or whose outputs or entry fail a check.
+    pub fn from_parts(
+        planned_from: ManifestRef,
+        name: ExtensionName,
+        started_from: Option<ExtensionEntry>,
+        entry: ExtensionEntry,
+    ) -> Self {
+        Self {
+            planned_from,
+            name,
+            started_from,
+            entry,
         }
-        Err(CoreError::InvalidExtensionBasis {
-            namespace_id: namespace_id.clone(),
-            basis_namespace_id: basis_namespace_id.clone(),
-        })
+    }
+
+    /// Returns the reference of the manifest that the build planned from.
+    pub fn planned_from(&self) -> &ManifestRef {
+        &self.planned_from
+    }
+
+    /// Returns the extension's name.
+    pub fn name(&self) -> &ExtensionName {
+        &self.name
+    }
+
+    /// Returns the entry that the build started from, or `None` when the
+    /// manifest that it planned from has none.
+    pub fn started_from(&self) -> Option<&ExtensionEntry> {
+        self.started_from.as_ref()
+    }
+
+    /// Returns the new entry.
+    pub fn entry(&self) -> &ExtensionEntry {
+        &self.entry
     }
 
     /// Returns the build's outputs, the segments of the new entry whose
@@ -134,7 +163,7 @@ impl ExtensionBuild {
 
 /// An extension's build result whose outputs one HEAD each found with the
 /// checksums that their descriptors record, from
-/// [`NamespaceStore::verify_extension_outputs`].
+/// [`NamespaceStore::verify_build`].
 ///
 /// An install takes only this value, so no install skips the HEADs.
 #[derive(Debug, Clone)]
@@ -143,24 +172,6 @@ pub struct VerifiedExtensionBuild {
     /// The outputs' oldest provider timestamp, which the publication checks
     /// immediately before its put. A change without a new segment adds none.
     added: AddedSegments,
-}
-
-/// How an extension's install ended.
-#[derive(Debug, Clone)]
-pub enum ExtensionPublication {
-    /// The change is in the manifest after the session's newest published
-    /// manifest.
-    Published {
-        /// The basis that the next change builds on: the published manifest,
-        /// loaded now.
-        basis: ExtensionBasis,
-    },
-    /// The install published nothing, for the reason that the refusal
-    /// records, such as a newer change that replaced the entry that the
-    /// build started from. Nothing references the build's new segments, so
-    /// a collection deletes them by age, and the next change loads the
-    /// current manifest.
-    Refused(InstallRefusal),
 }
 
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
@@ -199,23 +210,23 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// descriptor that the entry that the build started from doesn't list
     /// (see [`ExtensionBuild`]), so a change that adds no segment,
     /// such as an enable or a disable, sends no request. The call returns
-    /// `Refused` for the first output that fails a check.
+    /// the refusal for the first output that fails a check.
     ///
     /// # Panics
     ///
     /// Panics if `build` planned from a manifest of another namespace, which
-    /// a caller checks first with [`ExtensionBuild::ensure_for`].
-    pub async fn verify_extension_outputs(
+    /// a caller checks first with [`Build::ensure_for`](crate::Build::ensure_for).
+    pub(crate) async fn verify_extension_outputs(
         &self,
         build: ExtensionBuild,
-    ) -> Result<std::result::Result<VerifiedExtensionBuild, ExtensionPublication>> {
+    ) -> Result<std::result::Result<VerifiedExtensionBuild, InstallRefusal>> {
         assert_eq!(
             build.planned_from.owner_namespace_id, self.namespace_id,
             "an extension installs the change that it built for its own namespace"
         );
         match self.verify_build_outputs(build.outputs()).await? {
             Ok(added) => Ok(Ok(VerifiedExtensionBuild { build, added })),
-            Err(refusal) => Ok(Err(self.extension_refused(&build.name, refusal))),
+            Err(refusal) => Ok(Err(refusal)),
         }
     }
 
@@ -237,16 +248,16 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// The put doesn't wait for the session's commits, and it records the
     /// published manifest as the session's newest published manifest, as a
     /// fold does.
-    pub async fn install_extension_in_turn(
+    pub(crate) async fn install_extension_in_turn(
         &self,
         turn: LaneTurn<'_>,
         verified: &VerifiedExtensionBuild,
-    ) -> Result<UnitReport<ExtensionPublication>> {
+    ) -> Result<UnitReport<std::result::Result<Held<LoadedManifest>, InstallRefusal>>> {
         let publication = self.start_clock();
         let VerifiedExtensionBuild { build, added } = verified;
         let writer_epoch = turn.writer_epoch();
         let refused = |refusal| UnitReport {
-            value: self.extension_refused(&build.name, refusal),
+            value: Err(refusal),
             basis: UnitBasis::Session { writer_epoch },
         };
         let mut payload = turn.basis().manifest().payload().clone();
@@ -260,30 +271,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .publish_manifest_in_turn(turn, payload, *added, &publication)
             .await
         {
-            Ok(published) => Ok(UnitReport::from_store(ExtensionPublication::Published {
-                basis: ExtensionBasis {
-                    basis: published,
-                    loaded: publication.observe(),
-                },
-            })),
+            Ok(published) => Ok(UnitReport::from_store(Ok(published))),
             Err(error) => Ok(refused(InstallRefusal::from_publication_error(error)?)),
         }
-    }
-
-    /// Returns the outcome of an install of extension `name`'s change that
-    /// `refusal` refused, after logging it.
-    fn extension_refused(
-        &self,
-        name: &ExtensionName,
-        refusal: InstallRefusal,
-    ) -> ExtensionPublication {
-        tracing::info!(
-            namespace_id = self.namespace_id.as_str(),
-            extension = name.as_str(),
-            ?refusal,
-            "extension install refused"
-        );
-        ExtensionPublication::Refused(refusal)
     }
 }
 

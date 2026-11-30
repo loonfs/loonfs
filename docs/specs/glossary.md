@@ -235,6 +235,18 @@ A setting, in milliseconds, of how old the oldest unfolded commit of a [WAL tail
 
 Rewriting a window of runs within one family group (up to 8 runs by default) into fewer runs while dropping obsolete rows, without altering any retained view. Publishes once at the end. See [Retention and compaction](format.md#10-retention-and-compaction).
 
+### Build
+
+The work of a [compaction](#compaction) unit or of an extension's steps, such as grep's, without its publication. A build reads the namespace as any reader does, plans from the manifest that it read, writes output segments with fresh IDs, and publishes nothing. Its "build result" lists the manifest that it planned from, its inputs (a family group's input runs with their segments, or the extension entry that the build started from) and its outputs, and refers to no writer, so any process can build and the namespace's writer installs the result. See [Streaming compaction](format.md#104-streaming-compaction).
+
+### Builder
+
+A process that builds outside the namespace's writer, through a read-only handle, and hands its build results to the writer to [install](#install). A builder claims nothing, opens no writer session, and puts no WAL object and no manifest. For example, a deployment can run builders that compact namespaces whose writers have `writer_builds` turned off. See [Building outside the writer](../design/one-writer-per-namespace.md#building-outside-the-writer).
+
+### Install
+
+The one publication of a [build](#build) result, by the namespace's writer, in a turn of its [publication lane](#publication-lane). The install checks each output with a HEAD before the turn, refuses the result when its inputs are gone or an output is missing, too old or unreadable, and otherwise publishes the manifest that lists the outputs in place of the inputs. The writer's own compaction units and grep steps install the same way as a builder's results. See [Streaming compaction](format.md#104-streaming-compaction).
+
 ### Retention floor
 
 The sequence boundary below which full history is no longer guaranteed. Above the floor, file history and trash are complete. At or below the floor:

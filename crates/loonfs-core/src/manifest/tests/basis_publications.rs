@@ -276,7 +276,7 @@ async fn a_window_change_and_an_extension_entry_put_with_no_request_first() {
         [("put", manifest(4)), ("get", boundary(&namespace_id))]
     );
     let published = engine
-        .install_extension(crate::ExtensionBuild::new(
+        .install(crate::Build::Extension(crate::ExtensionBuild::new(
             &basis,
             loonfs_types::ExtensionName::parse("grep").expect("name"),
             loonfs_types::format::manifest::ExtensionEntry::new(
@@ -284,13 +284,10 @@ async fn a_window_change_and_an_extension_entry_put_with_no_request_first() {
                 Vec::new(),
                 serde_json::Map::new(),
             ),
-        ))
+        )))
         .await
         .expect("publish the entry");
-    assert_matches!(
-        published.value,
-        crate::ExtensionPublication::Published { .. }
-    );
+    assert_matches!(published.value, crate::InstallTurnOutcome::Published { .. });
     assert_eq!(
         control_requests(&namespace_id, &store.take()),
         [("put", manifest(5)), ("get", boundary(&namespace_id))]

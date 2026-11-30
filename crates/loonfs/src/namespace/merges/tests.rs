@@ -1337,13 +1337,12 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
             serde_json::Map::new(),
         );
         let published = fork
-            .install_extension(crate::engine::ExtensionBuild::new(&basis, name, entry))
+            .install(crate::Build::Extension(crate::engine::ExtensionBuild::new(
+                &basis, name, entry,
+            )))
             .await
             .expect("publish the extension's entry");
-        assert_matches!(
-            published,
-            crate::engine::ExtensionPublication::Published { .. }
-        );
+        assert_matches!(published, crate::InstallOutcome::Installed { .. });
         blocking.release();
     };
     clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS + 1);
