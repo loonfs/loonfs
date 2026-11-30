@@ -4,7 +4,7 @@ use super::{GcRequest, GcResponse, PoolGcResponse};
 use crate::control::ManifestRef;
 use crate::manifest::{ExtensionEntry, MetadataSegmentRef};
 use crate::metadata_rows::MetadataFamilyGroup;
-use crate::{CommitSeq, ExtensionName, ManifestNo, NamespaceId, RetentionWindow, RunNo};
+use crate::{CommitSeq, ErrorCode, ExtensionName, ManifestNo, NamespaceId, RetentionWindow, RunNo};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
@@ -277,6 +277,44 @@ pub enum InstallRefusal {
     /// A reason from a newer server.
     #[serde(other)]
     Unknown,
+}
+
+impl InstallRefusal {
+    /// Returns `Ok` when the install found the build's inputs gone, and
+    /// otherwise the refusal as an [`InstallRefusedError`].
+    ///
+    /// A build planned again from the current manifest starts from what
+    /// replaced the gone inputs, so its install can succeed, and the caller
+    /// goes on: an index step plans its next step, and a route returns
+    /// `store_contention` for the client to send again. Any other refusal,
+    /// such as an output that the store returns without a modification time,
+    /// would refuse a build planned again in the same way, and each attempt
+    /// writes segments that no manifest lists, so the caller returns the
+    /// error with the refusal.
+    pub fn ensure_retryable(self) -> Result<(), InstallRefusedError> {
+        match self {
+            Self::InputsGone => Ok(()),
+            refusal => Err(InstallRefusedError { refusal }),
+        }
+    }
+}
+
+/// The error of an install that a refusal other than
+/// [`InstallRefusal::InputsGone`] refused, which a build planned again would
+/// meet too (see [`InstallRefusal::ensure_retryable`]).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("install refused: {refusal:?}")]
+pub struct InstallRefusedError {
+    /// Why the install published nothing.
+    pub refusal: InstallRefusal,
+}
+
+impl InstallRefusedError {
+    /// Returns `server_error`, because a client can't change the outcome by
+    /// sending the request again.
+    pub fn code(&self) -> ErrorCode {
+        ErrorCode::ServerError
+    }
 }
 
 /// One maintenance job for one pool.

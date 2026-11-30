@@ -26,6 +26,7 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::ManifestRef;
 use loonfs_types::format::manifest::MetadataSegmentRef;
 use loonfs_types::{MetadataSkippedWork, NamespaceId, RunNo};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Notify;
@@ -164,8 +165,8 @@ impl CompactionBuild {
     /// A result that lists no input run or no input segment returns
     /// `invalid_request`, because it replaces nothing and an install would
     /// have no run to place its output beside, and so does a result that
-    /// lists a segment twice among its inputs or among its outputs, before
-    /// an install sends a HEAD for it. Every other check of a result
+    /// lists an input run twice, or a segment twice among its inputs or
+    /// among its outputs, before an install sends a HEAD for it. Every other check of a result
     /// is its install's, which refuses a result whose inputs or outputs fail
     /// it.
     pub fn from_parts(
@@ -179,6 +180,13 @@ impl CompactionBuild {
             return Err(CoreError::CompactionBuildWithoutInputs {
                 namespace_id: planned_from.owner_namespace_id,
             });
+        }
+        let mut listed_runs = BTreeSet::new();
+        if let Some(run_no) = input_runs
+            .iter()
+            .find(|run_no| !listed_runs.insert(**run_no))
+        {
+            return Err(CoreError::BuildListsRunTwice { run_no: *run_no });
         }
         for segments in [&input_segments, &output_segments] {
             ensure_segments_listed_once(segments.iter().map(metadata_segment_object_key))?;
@@ -410,8 +418,10 @@ pub(super) fn log_unit_outcome(
 
 /// A token that stops the maintenance that takes it.
 ///
-/// It stops a compaction unit at its next block, and it ends the waits of a
-/// unit, a fold or a snapshot for a lock or a permit. A host's call has one,
+/// It stops a compaction unit's build at its next block, it ends the HEADs
+/// of the unit's install and its wait for its turn in the publication lane,
+/// and it ends the waits of a unit, a fold or a snapshot for a lock or a
+/// permit. A host's call has one,
 /// and so does a writer session, whose stop the session's close, its fence
 /// and the runtime's shutdown set. Clones share one state.
 #[derive(Debug, Clone, Default)]

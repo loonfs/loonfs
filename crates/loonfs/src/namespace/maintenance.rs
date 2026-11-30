@@ -69,11 +69,12 @@ impl Namespace<Writable> {
     /// unit whose put loses to another writer's claim returns
     /// `writer_fenced`. Setting
     /// `cancellation` ends a wait for a lock or a permit and drops a fold in
-    /// progress at once, and a running compaction unit stops at its next
-    /// block. A close, a fence or the runtime's shutdown sets the session's
-    /// stop, which ends the same waits and stops a running unit at its next
-    /// block, but lets a fold that has its fold permit run to its end, and
-    /// the call then returns the session's refusal: `writer_fenced`,
+    /// progress at once, a running compaction unit stops at its build's next
+    /// block, and a unit's install stops at once while it checks its outputs
+    /// or waits for its turn in the publication lane. A close, a fence or the
+    /// runtime's shutdown sets the session's stop, which ends the same waits
+    /// and stops a running unit in the same places, but lets a fold that has
+    /// its fold permit run to its end, and the call then returns the session's refusal: `writer_fenced`,
     /// `writer_session_closed` or `shutting_down`. The close and the
     /// runtime's drain wait for the call to end. A unit whose position's
     /// manifest or segments a collection deleted drops the session's

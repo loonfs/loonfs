@@ -80,7 +80,12 @@ pub(crate) enum MaintenanceIndexCommand {
     /// only records the entry, so without --max-steps or --deadline-ms the
     /// command waits until a builder has built the backfill. On an
     /// embedded profile, the command runs as the namespace's writer, so it
-    /// fences a server that writes the namespace.
+    /// fences a server that writes the namespace. The writer can refuse to
+    /// publish a step's changes. When another publication changed the index
+    /// first, the next step plans from that change, and for any other reason
+    /// (such as an object store that returns no checksum) the command fails
+    /// with the reason, because every later step would be refused the same
+    /// way.
     Enable(MaintenanceIndexEnableArgs),
     /// Disable the grep index.
     ///

@@ -356,20 +356,16 @@ pub(super) fn map_grep_error(error: GrepError) -> ApiResponseError {
 ///
 /// When another enable or disable changed grep's entry first, the inputs
 /// are gone and the same request can succeed when it's sent again, so the
-/// error is `store_contention`. An enable or a disable adds no segment, so
-/// any other refusal is a manifest that readers would refuse, which a bug
-/// in the server makes and a retry makes again, so the error is
-/// `server_error`, as for an invalid candidate on any other publication.
+/// error is `store_contention`. Any other refusal returns `server_error`
+/// with the refusal, by the rule that the scheduler's index step and the
+/// CLI's wait for the index apply too ([`InstallRefusal::ensure_retryable`]).
 fn grep_publication_refused(refusal: InstallRefusal) -> ApiResponseError {
-    match refusal {
-        InstallRefusal::InputsGone => ApiResponseError::new(
+    match refusal.ensure_retryable() {
+        Ok(()) => ApiResponseError::new(
             loonfs_types::ErrorCode::StoreContention,
             "another grep index publication changed the namespace first; retry",
         )
         .with_cause(loonfs_types::ErrorCause::LostRace),
-        refusal => ApiResponseError::new(
-            loonfs_types::ErrorCode::ServerError,
-            &format!("the grep index publication was refused: {refusal:?}"),
-        ),
+        Err(error) => ApiResponseError::new(error.code(), &error.to_string()),
     }
 }
