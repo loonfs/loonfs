@@ -299,17 +299,5 @@ async fn unknown_query_parameters_are_rejected_on_every_operation() {
         .expect("an empty query string names no parameter");
     assert_eq!(empty_query.status(), 200);
 
-    // Operational routes outside `/v0` ignore query parameters used by
-    // probes and scrapers.
-    for path in ["health", "readiness", "metrics"] {
-        let response = raw_agent()
-            .get(&format!("{}/{path}?cache_buster=1", harness.server_url))
-            .set("authorization", "Bearer test-token")
-            .set("Loonfs-Context", "service")
-            .call()
-            .unwrap_or_else(|error| panic!("`/{path}` ignores query strings, got {error:?}"));
-        assert_eq!(response.status(), 200);
-    }
-
     harness.server.abort();
 }

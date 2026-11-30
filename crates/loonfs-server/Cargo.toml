@@ -35,9 +35,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-form_urlencoded.workspace = true
 futures.workspace = true
-http-body-util.workspace = true
 loonfs = { workspace = true, features = ["test-support"] }
 loonfs-client.workspace = true
 loonfs-core = { workspace = true, features = ["test-support"] }

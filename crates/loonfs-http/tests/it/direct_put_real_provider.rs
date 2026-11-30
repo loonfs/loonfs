@@ -1,11 +1,11 @@
 // Ignored real-provider tests exercise the full server/client/direct-object-store path.
 
-use crate::common::{start_server, test_config};
+use crate::common::{start_server, test_config, HostConfig};
 use loonfs_client::{Client, ClientError, DownloadOptions, NamespacePath};
 use loonfs_objectstore::gcs::GcpGcsStoreConfig;
 use loonfs_objectstore::ObjectStoreExtension;
+use loonfs_objectstore::StoreConfig;
 use loonfs_objectstore::{GcpGcsCredentials, ObjectStore};
-use loonfs_server::{ServerConfig, StoreConfig};
 use loonfs_test_support::http::raw_agent;
 use loonfs_types::{
     Checksum, ChecksumAlgorithm, Commit, CommitId, CommitRequest, CommitSeq, CompleteUploadBody,
@@ -55,7 +55,7 @@ fn direct_put_of(begin: &UploadSession) -> (ChecksumAlgorithm, &ObjectTransfer) 
     }
 }
 
-async fn direct_put_round_trip(signed_write: SignedWriteHeaders, config: ServerConfig) {
+async fn direct_put_round_trip(signed_write: SignedWriteHeaders, config: HostConfig) {
     let harness = start_server(config).await;
 
     let namespace = "direct-put-e2e";
@@ -634,9 +634,8 @@ async fn gcp_gcs_signed_capabilities_are_scoped_bounded_and_single_use() {
         "gcs-signed-capabilities",
     );
     // Keep the test payload above both proxy limits without uploading a large file.
-    let proxy_cap = std::num::NonZeroU64::new(PROXY_CAP_BYTES).expect("nonzero proxy cap");
-    server_config.max_upload_bytes = proxy_cap;
-    server_config.max_download_bytes = Some(proxy_cap);
+    server_config.max_upload_bytes = PROXY_CAP_BYTES;
+    server_config.runtime.max_read_content_bytes = PROXY_CAP_BYTES;
     let harness = start_server(server_config).await;
 
     let namespace = "gcs-capabilities";

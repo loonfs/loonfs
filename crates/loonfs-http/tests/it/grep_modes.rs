@@ -1,6 +1,7 @@
 //! In-process HTTP matrix for the four things a deployment can do about
 //! grep: answer searches, keep the index built, both, or neither.
 
+use crate::common::{app, GrepMode, Host, HostConfig};
 use axum::body::{to_bytes, Body};
 use axum::http::{Method, Request, StatusCode};
 use axum::Router;
@@ -10,7 +11,7 @@ use loonfs_grep::{GramIndexBuildPolicy, GrepBuildOutcome, GrepWorker};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::local_fs_store::LocalFsStoreConfig;
 use loonfs_objectstore::SharedObjectStore;
-use loonfs_server::{app, AppConfig, ServerConfig, StoreConfig};
+use loonfs_objectstore::StoreConfig;
 use loonfs_types::GrepIndex;
 use loonfs_types::{
     CapabilityDocument, CommitSeq, ErrorResponse, GrepResponse, NamespaceId,
@@ -29,14 +30,7 @@ use tower::ServiceExt;
 async fn disabled_mode_returns_not_supported_and_omits_grep_capabilities() {
     let temp_dir = tempdir().expect("store tempdir");
     let (_store, _writer, namespace_id) = seed_namespace(temp_dir.path(), "disabled").await;
-    let (router, server) = app(
-        test_config(temp_dir.path(), None)
-            .validate()
-            .expect("validate the test config"),
-        AppConfig::default(),
-    )
-    .await
-    .expect("build app");
+    let (router, server) = app(test_config(temp_dir.path(), None)).await;
 
     let capabilities = capabilities(&router).await;
     assert!(!capabilities.features.contains_key(FEATURE_QUERY_GREP));
@@ -97,14 +91,7 @@ async fn gc_reports_only_the_core_counts_where_the_deployment_maintains_no_index
     for mode in [None] {
         let temp_dir = tempdir().expect("store tempdir");
         let (_store, _writer, namespace_id) = seed_namespace(temp_dir.path(), "unmaintained").await;
-        let (router, server) = app(
-            test_config(temp_dir.path(), mode)
-                .validate()
-                .expect("validate the test config"),
-            AppConfig::default(),
-        )
-        .await
-        .expect("build app");
+        let (router, server) = app(test_config(temp_dir.path(), mode)).await;
         let response = send(
             &router,
             Method::POST,
@@ -130,14 +117,7 @@ async fn gc_reports_only_the_core_counts_where_the_deployment_maintains_no_index
 async fn grep_get_query_parameters_use_the_list_route_grammar() {
     let temp_dir = tempdir().expect("store tempdir");
     let (_store, _writer, namespace_id) = seed_namespace(temp_dir.path(), "query-grammar").await;
-    let (router, server) = app(
-        test_config(temp_dir.path(), Some(true))
-            .validate()
-            .expect("validate the test config"),
-        AppConfig::default(),
-    )
-    .await
-    .expect("build app");
+    let (router, server) = app(test_config(temp_dir.path(), Some(true))).await;
     let path = query_path(&namespace_id);
 
     let response = send(&router, Method::GET, &path, None).await;
@@ -208,14 +188,7 @@ async fn grep_get_query_parameters_use_the_list_route_grammar() {
 async fn serving_and_maintaining_enables_queries_and_disables_per_namespace() {
     let temp_dir = tempdir().expect("store tempdir");
     let (store, _writer, namespace_id) = seed_namespace(temp_dir.path(), "both").await;
-    let (router, server) = app(
-        test_config(temp_dir.path(), Some(true))
-            .validate()
-            .expect("validate the test config"),
-        AppConfig::default(),
-    )
-    .await
-    .expect("build app");
+    let (router, server) = app(test_config(temp_dir.path(), Some(true))).await;
     assert!(maintains_grep_index(&server));
     // Before anything is enabled the status route answers honestly rather
     // than inventing a namespace-not-found.
@@ -449,14 +422,7 @@ async fn one_round_after_restart_resumes_stale_and_mid_backfill_namespaces() {
 
     // Nothing in this process has touched either namespace, so one round
     // builds both indexes up to their heads.
-    let (router, server) = app(
-        test_config(temp_dir.path(), Some(true))
-            .validate()
-            .expect("validate the test config"),
-        AppConfig::default(),
-    )
-    .await
-    .expect("reopen app");
+    let (router, server) = app(test_config(temp_dir.path(), Some(true))).await;
     let stale_response = grep(&router, &stale, "stale steady needle").await;
     assert_eq!(stale_response.matches.len(), 1);
     let not_materialized = send(
@@ -493,14 +459,7 @@ async fn an_invalid_grep_pattern_reports_the_pattern_param() {
         .expect("open the namespace");
     worker.enable(&session).await.expect("enable grep");
     drive_worker_to_current(&worker, &session, GramIndexBuildPolicy::default()).await;
-    let (router, server) = app(
-        test_config(temp_dir.path(), Some(true))
-            .validate()
-            .expect("validate the test config"),
-        AppConfig::default(),
-    )
-    .await
-    .expect("build app");
+    let (router, server) = app(test_config(temp_dir.path(), Some(true))).await;
 
     let response = send(
         &router,
@@ -529,14 +488,7 @@ async fn a_server_that_serves_no_queries_keeps_the_index_built() {
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    let (router, server) = app(
-        test_config(temp_dir.path(), Some(false))
-            .validate()
-            .expect("validate the test config"),
-        AppConfig::default(),
-    )
-    .await
-    .expect("build app");
+    let (router, server) = app(test_config(temp_dir.path(), Some(false))).await;
     assert!(maintains_grep_index(&server));
 
     let capabilities = capabilities(&router).await;
@@ -601,8 +553,8 @@ async fn a_server_that_serves_no_queries_keeps_the_index_built() {
         .expect("settle the server writer");
 }
 
-/// Checks that a server with a `[grep]` table, `collection_pass = false` and
-/// `send_operations = false` lists nothing, serves the index routes, and
+/// Checks that a server that composes grep, with `collection_pass` and
+/// `send_operations` off, lists nothing, serves the index routes, and
 /// builds the index of a
 /// namespace whose session it keeps: the enable claims the namespace as its
 /// writer, and the session steps build the index up to the head.
@@ -621,14 +573,9 @@ async fn a_server_without_rounds_builds_the_index_of_its_own_sessions() {
         .await
         .expect("write file");
     let mut config = test_config(temp_dir.path(), Some(true));
-    config.collection_pass = false;
-    config.send_operations = false;
-    let (router, server) = app(
-        config.validate().expect("validate the test config"),
-        AppConfig::default(),
-    )
-    .await
-    .expect("build app");
+    config.scheduler.collection_pass = false;
+    config.scheduler.send_operations = false;
+    let (router, server) = app(config).await;
     assert!(maintains_grep_index(&server));
     let report = server.scheduler.run_round().await;
     assert_eq!(
@@ -642,7 +589,7 @@ async fn a_server_without_rounds_builds_the_index_of_its_own_sessions() {
         index_status(&router, &namespace_id).await.status,
         loonfs_types::GrepIndexStatus::Backfilling { .. }
     );
-    server.run_due_steps().await;
+    server.scheduler.run_due_steps().await;
     assert_eq!(watermark(&store, &namespace_id).await, CommitSeq(1));
     assert_eq!(
         grep(&router, &namespace_id, "unindexed needle")
@@ -684,9 +631,9 @@ async fn seed_namespace(
     (store, writer, namespace_id)
 }
 
-/// Returns the test config with no `[grep]` table for `None`, and with a
-/// table whose `serve_queries` is `serve_queries` otherwise.
-fn test_config(store_root: &Path, serve_queries: Option<bool>) -> ServerConfig {
+/// Returns the test config without grep for `None`, with the index alone
+/// for `Some(false)`, and with the index and the queries for `Some(true)`.
+fn test_config(store_root: &Path, serve_queries: Option<bool>) -> HostConfig {
     let mut config = crate::common::test_config(
         StoreConfig::LocalFs(LocalFsStoreConfig {
             root: store_root.display().to_string(),
@@ -696,12 +643,12 @@ fn test_config(store_root: &Path, serve_queries: Option<bool>) -> ServerConfig {
         "test-content-token-secret",
         &format!("grep-mode-{serve_queries:?}"),
     );
-    config.grep = serve_queries.map(|serve_queries| loonfs_server::GrepConfig {
-        serve_queries,
-        max_cache_bytes: None,
-        worker: Default::default(),
-    });
-    config.max_concurrent_maintenance = const { NonZeroUsize::new(2).unwrap() };
+    config.grep = match serve_queries {
+        None => GrepMode::Disabled,
+        Some(false) => GrepMode::Index,
+        Some(true) => GrepMode::IndexAndQueries,
+    };
+    config.scheduler.max_concurrent_maintenance = const { NonZeroUsize::new(2).unwrap() };
     config
 }
 
@@ -709,13 +656,13 @@ fn test_config(store_root: &Path, serve_queries: Option<bool>) -> ServerConfig {
 /// build for the sessions that the round's operations opened or marked, so
 /// the durable state read next is the state that the round and the steps
 /// left.
-async fn round(server: &loonfs_server::AppState) {
+async fn round(server: &Host) {
     assert!(server.scheduler.run_round().await.complete);
-    server.run_due_steps().await;
+    server.scheduler.run_due_steps().await;
 }
 
 /// Whether this deployment serves the index-maintenance routes.
-fn maintains_grep_index(server: &loonfs_server::AppState) -> bool {
+fn maintains_grep_index(server: &Host) -> bool {
     server.http.grep_indexing.is_some()
 }
 
