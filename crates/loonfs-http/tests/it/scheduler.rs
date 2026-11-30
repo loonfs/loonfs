@@ -2,12 +2,7 @@
 
 use loonfs::metrics::DefaultMetricsRecorder;
 use loonfs::{LoonFs, Maintenance, NamespaceId, SharedObjectStore};
-use loonfs_http::{
-    Namespaces, Scheduler, SchedulerConfig, SchedulerState, WriterSessions as _,
-    DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS, DEFAULT_MAINTENANCE_INTERVAL_MS,
-    DEFAULT_MAX_CONCURRENT_MAINTENANCE, DEFAULT_METADATA_RETRY_INTERVAL_MS,
-    DEFAULT_ROUND_INTERVAL_MS,
-};
+use loonfs_http::{Namespaces, Scheduler, SchedulerConfig, SchedulerState, WriterSessions as _};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::{namespace_id, writer_id};
@@ -72,15 +67,7 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
     let maintenance = runtime.maintenance();
     let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
     let scheduler = Scheduler::new(
-        SchedulerConfig {
-            max_concurrent_maintenance: DEFAULT_MAX_CONCURRENT_MAINTENANCE,
-            maintenance_interval_ms: DEFAULT_MAINTENANCE_INTERVAL_MS,
-            metadata_retry_interval_ms: DEFAULT_METADATA_RETRY_INTERVAL_MS,
-            round_interval_ms: DEFAULT_ROUND_INTERVAL_MS,
-            idle_session_close_after_ms: DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
-            collection_pass: true,
-            send_operations: true,
-        },
+        SchedulerConfig::default(),
         Arc::clone(&namespaces),
         None,
         &DefaultMetricsRecorder::new(),
