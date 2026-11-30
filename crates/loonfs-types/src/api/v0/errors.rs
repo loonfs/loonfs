@@ -241,9 +241,8 @@ pub enum ErrorCause {
     /// published.
     PublicationBudget,
     /// For `store_contention`: another publication changed the namespace first on every attempt
-    /// that LoonFS made. For example, another commit took the WAL number, or a newer manifest
-    /// replaced the one that the request read, and garbage collection deleted the older
-    /// manifest's segments.
+    /// that LoonFS made. For example, a newer manifest replaced the one that the request
+    /// read, and garbage collection deleted the older manifest's segments.
     LostRace,
     /// For `outcome_unknown`: the server cancelled the request at its `request_deadline_ms`.
     Deadline,

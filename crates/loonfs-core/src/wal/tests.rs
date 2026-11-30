@@ -419,13 +419,13 @@ async fn a_stale_writer_collides_with_the_fence_and_writes_nothing_else() {
     );
     active.load_position_alone().await.expect("takeover fence");
     store.reset();
-    for expected in [ErrorCode::StoreContention, ErrorCode::WriterFenced] {
+    for _ in 0..2 {
         assert_eq!(
             publish(&mut stale, "stale")
                 .await
                 .expect_err("displaced writer")
                 .code(),
-            expected
+            ErrorCode::WriterFenced
         );
     }
     assert_eq!(store.counts().puts, 1);
@@ -973,7 +973,7 @@ async fn a_writer_resuming_after_a_collection_collides_with_the_kept_fence() {
             .remove(0)
             .expect_err("the late put collides with the kept fence")
             .code(),
-        ErrorCode::StoreContention,
+        ErrorCode::WriterFenced,
     );
     let fence = decode_wal_object_envelope_zstd(
         &blocked

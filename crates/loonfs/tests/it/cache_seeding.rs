@@ -438,11 +438,11 @@ fn runtime_wal_tail_cache_skips_oversized_projection() {
     assert!(stats.wal_tails.cached_decoded_bytes <= budget);
 }
 
-/// Checks that after a WAL publication conflict, the next write reloads
-/// the namespace, and that a read after it starts from the writer's new
-/// position and sends no request.
+/// Checks that after WAL puts whose outcome is unknown, the next write
+/// claims the namespace again, and that a read after it starts from the
+/// writer's new position and sends no request.
 #[test]
-fn wal_publication_conflict_recovers_and_moves_the_writer_position() {
+fn a_lost_wal_publication_recovers_and_moves_the_writer_position() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = namespace_id("demo");
     let raw_store = Arc::new(RuntimeStoreProbe::new(temp_dir.path(), &namespace_id));
@@ -464,7 +464,7 @@ fn wal_publication_conflict_recovers_and_moves_the_writer_position() {
     raw_store.fail_wal_publish();
     assert_core_error_kind(
         fs.create_directory_blocking(&namespace_id, "/stale", &loonfs_test_support::test_actor()),
-        ErrorCode::StoreContention,
+        ErrorCode::OutcomeUnknown,
     );
 
     raw_store.allow_wal_publish();
@@ -473,7 +473,7 @@ fn wal_publication_conflict_recovers_and_moves_the_writer_position() {
         "/after-stale",
         &loonfs_test_support::test_actor(),
     )
-    .expect("write succeeds after the WAL publication conflict");
+    .expect("write succeeds after the lost WAL publication");
 
     block_on(fs.writer.drain()).expect("drain");
     recording.reset();

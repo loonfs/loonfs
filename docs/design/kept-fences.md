@@ -40,12 +40,12 @@ To publish a batch, a writer:
 1. Plans the batch against its [writer position](../specs/glossary.md#writer-position) and builds one WAL object at `tip + 1`.
 2. Checks the content-admission evidence, and puts the object with put-if-absent, however old its tip observation is.
 3. If the put succeeds, the batch is committed. The writer moves its position and acknowledges the requests, with no check of the elapsed time.
-4. If the put collides, runs discovery, as after any collision. A higher writer epoch means that the writer is fenced.
+4. If the put collides, reads the newest manifest. Its higher writer epoch means that the writer is fenced.
 5. If the put's outcome is unknown, drops its position, as in [Failed and unknown outcomes](../specs/format.md#64-failed-and-unknown-outcomes). The writer loses its writer epoch at the unknown outcome, so its next publication claims a new epoch and writes a fence (see [Writer ownership](../specs/format.md#61-writer-ownership)), and the fence's discovery reads the number back.
 
 The session's successor probe still runs every second by default, so the session learns of claims and folds between commits (see [Replaying the visible WAL](../specs/format.md#42-replaying-the-visible-wal)), but the put doesn't wait for the probe.
 
-In the example in [The problem](#the-problem), the writer resumes on Wednesday and puts its batch at 31. The put collides with fence 31, which is still there, so the writer runs discovery, finds epoch 6, and returns `writer_fenced` instead of acknowledging the batch.
+In the example in [The problem](#the-problem), the writer resumes on Wednesday and puts its batch at 31. The put collides with fence 31, which is still there, so the writer reads the newest manifest, finds epoch 6, and returns `writer_fenced` instead of acknowledging the batch.
 
 Why is there no check after a successful put? The put succeeds only at a number where no object was ever created (see [Why the put can't reuse an emptied number](#why-the-put-cant-reuse-an-emptied-number)). A fold covers only WAL objects that exist, so that number is above every manifest's `folded_wal_no`, and every reader replays the batch.
 
@@ -61,7 +61,7 @@ A writer session `W` with writer epoch 5 has tip 30. When `W` observed tip 30 (b
 
 So the only object that can take 31 after `W`'s observation is a fence, and no process deletes a fence, so `W`'s put collides. The argument is true whenever the provider applies the put.
 
-The same argument covers a deleted namespace. Deletion runs under an acquired writer epoch, so the deleting session wrote a fence. A stale writer's put collides, its discovery finds the tombstone (or the retired boundary), and it returns `namespace_deleted`.
+The same argument covers a deleted namespace. Deletion runs under an acquired writer epoch, so the deleting session wrote a fence. A stale writer's put collides, and its read of the newest manifest finds the deleting session's higher epoch and returns `writer_fenced`, or finds the retired boundary and returns `namespace_deleted`.
 
 A fence put isn't covered, because a writer may legally commit at the numbers that it uses. [The check after a fence put](#the-check-after-a-fence-put) covers it.
 
