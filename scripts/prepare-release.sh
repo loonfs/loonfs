@@ -7,12 +7,11 @@ usage() {
 Usage: prepare-release.sh --version <version>
 
 Updates the workspace version references, regenerates the OpenAPI
-document, and refreshes Cargo.lock. Its workspace and chart version checks
-match the release workflow; its OpenAPI specification test matches CI:
+document, and refreshes Cargo.lock. Its workspace version check matches
+the release workflow; its OpenAPI specification test matches CI:
 
   Cargo.toml               workspace.package.version and the pinned
                            versions of the published workspace crates
-  Chart.yaml               version and appVersion of the server chart
   docs/specs/openapi.json  regenerated from the server
   Cargo.lock               refreshed by the regeneration build
 
@@ -59,7 +58,6 @@ esac
 repo_root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 
-chart="crates/loonfs-server/deploy/helm/loonfs-server/Chart.yaml"
 spec="docs/specs/openapi.json"
 
 git diff --quiet && git diff --cached --quiet \
@@ -94,26 +92,14 @@ if [ -n "$stale" ]; then
 $stale"
 fi
 
-sed "s/^version: .*\$/version: $version/
-     s/^appVersion: .*\$/appVersion: \"$version\"/" \
-    "$chart" > "$chart.tmp"
-mv "$chart.tmp" "$chart"
-
 # Regenerate the document because it includes the release version.
 # Cargo also refreshes Cargo.lock while building the OpenAPI generator.
 cargo run -p loonfs-http --features openapi --bin loonfs-openapi -- "$spec"
 
-# The workspace and chart versions must match the release tag.
+# The workspace version must match the release tag.
 resolved=$(cargo pkgid -p loonfs-cli | sed 's/.*#//')
 [ "$resolved" = "$version" ] \
     || die "cargo resolves loonfs-cli to $resolved, expected $version"
-
-chart_version=$(sed -n 's/^version: *//p' "$chart" | tr -d '"')
-app_version=$(sed -n 's/^appVersion: *//p' "$chart" | tr -d '"')
-[ "$chart_version" = "$version" ] \
-    || die "chart version is $chart_version, expected $version"
-[ "$app_version" = "$version" ] \
-    || die "chart appVersion is $app_version, expected $version"
 
 grep -q "\"version\": \"$version\"" "$spec" \
     || die "regenerated spec does not carry version $version"
