@@ -36,8 +36,7 @@ use tokio::task::{JoinError, JoinHandle};
 /// across sizes, and the test checks that it stays within this value.
 pub const SSD_INDEX_ENTRY_BYTES: usize = 168;
 
-/// The least that the tier charges a block against its budget, which is
-/// also the block size that the server's sizing formula assumes.
+/// The least that the tier charges a block against its budget.
 ///
 /// The index charges each block its stored length or this, whichever is
 /// larger, so a tier keeps at most one block for each 4 KiB of its budget,

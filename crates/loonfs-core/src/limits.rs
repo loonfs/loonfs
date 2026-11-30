@@ -50,8 +50,7 @@ pub const MAX_PENDING_SEGMENT_BYTES: usize = 32 * 1024 * 1024;
 /// full writes nothing to disk and records a rejection. One ranged GET of a
 /// metadata read fetches at most 4 MiB of blocks, so 64 MiB keeps the blocks
 /// of 16 such GETs while the writer catches up, and a local SSD writes
-/// 64 MiB in well under a second. The server's sizing formula includes this
-/// memory in `fixed`.
+/// 64 MiB in well under a second.
 pub const SSD_WRITE_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Stored bytes of metadata segment blocks that one refill of a scan asks

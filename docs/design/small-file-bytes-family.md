@@ -11,7 +11,7 @@ This note proposes a change to where LoonFS stores the bytes of small files once
 - [Content roots](../specs/format.md#119-content-roots): when a tail revision delta can leave out its layout.
 - [Metadata rows and row keys](../specs/format.md#a6-metadata-rows-and-row-keys) and [Row retention during a base compaction](../specs/format.md#103-row-retention-during-a-base-compaction): the new family, its group, and its retention.
 
-In the API specification, [Download transport](../specs/api.md#610-download-transport) would change for small files. The design notes [Block cache](block-cache.md) and [Cache ownership](cache-ownership.md) would list the new family's memory budget beside the segment budget, and the self-hosting guide's [Resource sizing](../../crates/loonfs-server/docs/self-hosting.md#resource-sizing) would list one more inline setting.
+In the API specification, [Download transport](../specs/api.md#610-download-transport) would change for small files. The design notes [Block cache](block-cache.md) and [Cache ownership](cache-ownership.md) would list the new family's memory budget beside the segment budget.
 
 ## What small files cost a fold today
 
@@ -83,7 +83,7 @@ Why does an append move the chain to content objects, instead of writing a longe
 
 This section describes the setting that controls which small files a fold stores as bytes rows, and what happens when it changes.
 
-A fold stores a qualifying chain as a bytes row when the chain's size is at most the row threshold of the runtime that runs the fold. The threshold is writer policy, like the inline threshold, and it isn't stored in the namespace. It's configured like the other inline settings, as a new field of `InlineContentPolicy`, which an embedded host sets with `RuntimeConfig::inline_content`, and as a new key in the server's `[inline_content]` table, which [Resource sizing](../../crates/loonfs-server/docs/self-hosting.md#resource-sizing) documents. Every fold reads the threshold from its own runtime.
+A fold stores a qualifying chain as a bytes row when the chain's size is at most the row threshold of the runtime that runs the fold. The threshold is writer policy, like the inline threshold, and it isn't stored in the namespace. It's configured like the other inline settings, as a new field of `InlineContentPolicy`, which an embedded host sets with `RuntimeConfig::inline_content`. Every fold reads the threshold from its own runtime.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |

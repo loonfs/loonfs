@@ -204,7 +204,6 @@ These sections of the specs and guides describe this design.
 | API, [`GET /filesystem/content` and `GET /inodes/{inode_id}/content`](../specs/api.md#67-get-filesystemcontent-and-get-inodesinode_idcontent) and [Download transport](../specs/api.md#610-download-transport) | The inode-addressed read and download routes return `inode_not_found` for an inode that an expired deletion hides, even while its revision rows are kept. |
 | API, [Authorization](../specs/api.md#authorization) | A snapshot read of an inode that an expired deletion hides at the head requires an administrator. |
 | API, [Deleting, retaining, and reclaiming](../specs/api.md#deleting-retaining-and-reclaiming) | The reference server's round sends each namespace an advance under the namespace's window, the server records its `retention_window_ms` setting as the window of a namespace created without a window, and deleting a tree reclaims its content once the deletion expires. |
-| The [self-hosting guide](../../crates/loonfs-server/docs/self-hosting.md#background-maintenance) and the example configs | The `retention_window_ms` setting, which the server records as the window of each namespace created without a window, and how the round sends advances and sends a failed advance again. |
 | [Maintenance hosting](maintenance-hosting.md) | The round's retention advance, which folds the namespace and then publishes the floor, and which runs in the namespace's open session beside its steps. |
 
 ## Alternatives considered

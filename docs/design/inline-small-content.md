@@ -10,7 +10,7 @@ The storage format defines the durable rules:
 - [WAL records](../specs/format.md#a5-wal-records) defines the record and its limits.
 - [Content in a fingerprint](../specs/format.md#b2-content-in-a-fingerprint) defines the fingerprint form.
 
-In the API specification, [Commit responses and safe retry](../specs/api.md#52-commit-responses-and-safe-retry) covers inline commits and retries. [Resource sizing](../../crates/loonfs-server/docs/self-hosting.md#resource-sizing) in the self-hosting guide lists the writer settings. This note explains why the design takes this shape.
+In the API specification, [Commit responses and safe retry](../specs/api.md#52-commit-responses-and-safe-retry) covers inline commits and retries. This note explains why the design takes this shape.
 
 ## Why commits carry small files
 

@@ -469,10 +469,9 @@ fn a_merge_records_bound_counts_its_conflict_report() {
 /// the layout), and a directory create plans 1,844 bytes. The passages are
 /// the `merge_too_large` sizing in `docs/specs/api.md` and the merge
 /// allowance in `docs/design/merge.md`. The file create's bound, or a
-/// figure derived from it, is also in the merge allowance in
-/// `crates/loonfs-server/docs/self-hosting.md`, on
-/// `DEFAULT_MAX_MERGE_BYTES` in `crates/loonfs/src/execution_budget.rs`,
-/// and on `MERGE_PEAK_PER_PLANNED_BYTE` in
+/// figure derived from it, is also on `DEFAULT_MAX_MERGE_BYTES` in
+/// `crates/loonfs/src/execution_budget.rs` and on
+/// `MERGE_PEAK_PER_PLANNED_BYTE` in
 /// `crates/loonfs/src/publisher/admission.rs`.
 #[test]
 fn a_merges_creates_plan_the_bytes_that_the_docs_state() {
