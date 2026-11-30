@@ -256,24 +256,18 @@ struct Covered {
     sum: Collected,
 }
 
-/// The default of [`SchedulerConfig::max_concurrent_maintenance`], which the
-/// reference server's config uses.
+/// The default of [`SchedulerConfig::max_concurrent_maintenance`].
 pub const DEFAULT_MAX_CONCURRENT_MAINTENANCE: NonZeroUsize = NonZeroUsize::new(8).unwrap();
-/// The default of [`SchedulerConfig::maintenance_interval_ms`], which the
-/// reference server's config uses.
+/// The default of [`SchedulerConfig::maintenance_interval_ms`].
 pub const DEFAULT_MAINTENANCE_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(5_000).unwrap();
-/// The default of [`SchedulerConfig::metadata_retry_interval_ms`], which the
-/// reference server's config uses.
+/// The default of [`SchedulerConfig::metadata_retry_interval_ms`].
 pub const DEFAULT_METADATA_RETRY_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(300_000).unwrap();
-/// The default of [`SchedulerConfig::round_interval_ms`], which the
-/// reference server's config uses.
+/// The default of [`SchedulerConfig::round_interval_ms`].
 pub const DEFAULT_ROUND_INTERVAL_MS: NonZeroU64 = NonZeroU64::new(86_400_000).unwrap();
-/// The default of [`SchedulerConfig::idle_session_close_after_ms`], which the
-/// reference server's config uses.
+/// The default of [`SchedulerConfig::idle_session_close_after_ms`].
 pub const DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS: NonZeroU64 = NonZeroU64::new(1_800_000).unwrap();
 
-/// The cadence and limits of the scheduler, under the names of the
-/// reference server's config settings.
+/// The cadence and limits of the scheduler.
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerConfig {
     /// How many namespaces the scheduler runs steps on at once, shared by

@@ -470,8 +470,7 @@ fn a_merge_records_bound_counts_its_conflict_report() {
 /// the `merge_too_large` sizing in `docs/specs/api.md` and the merge
 /// allowance in `docs/design/merge.md`. The file create's bound, or a
 /// figure derived from it, is also in the merge allowance in
-/// `crates/loonfs-server/docs/self-hosting.md`, on `max_merge_bytes` in
-/// `crates/loonfs-server/config/local-fs.example.toml`, on
+/// `crates/loonfs-server/docs/self-hosting.md`, on
 /// `DEFAULT_MAX_MERGE_BYTES` in `crates/loonfs/src/execution_budget.rs`,
 /// and on `MERGE_PEAK_PER_PLANNED_BYTE` in
 /// `crates/loonfs/src/publisher/admission.rs`.

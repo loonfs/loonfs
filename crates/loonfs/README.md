@@ -1,6 +1,6 @@
 # loonfs
 
-`loonfs` is the embedded LoonFS runtime. You'd use it to read and write LoonFS namespaces from your own Rust process, which reads and writes the object store directly. If you'd rather run LoonFS as a separate process that many clients share, use [`loonfs-server`](../loonfs-server), the standalone server over this crate, and connect to it with [`loonfs-client`](../loonfs-client), the async HTTP client for that server.
+`loonfs` is the embedded LoonFS runtime. You'd use it to read and write LoonFS namespaces from your own Rust process, which reads and writes the object store directly. If you'd rather run LoonFS as a separate process that many clients share, serve the HTTP API with [`loonfs-http`](../loonfs-http), or try it with [`loonfs-server`](../loonfs-server), the development server, and connect with [`loonfs-client`](../loonfs-client), the async HTTP client.
 
 The crate has two main types. A `LoonFs` is the runtime. It has the object-store client and the read budgets, and it reads through a `MetadataCache`. A `Namespace` handle acts on one namespace, so its methods don't take a namespace ID. Both types come in one of two modes, `ReadOnly` or `Writable`, and the write methods exist only on the writable types, so calling one on a read-only handle doesn't compile.
 

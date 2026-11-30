@@ -49,8 +49,8 @@ use std::time::Duration;
 /// none makes the shutdown fail.
 ///
 /// What a dropped listener does with its open connections depends on the
-/// listener. A listener whose future runs its connections, as
-/// `loonfs-server`'s does, ends them and their requests when it's dropped.
+/// listener. A listener whose future runs its connections ends them and
+/// their requests when it's dropped.
 /// `axum::serve` runs each connection in a task of its own, so its requests
 /// keep running until the process exits. Either way, the runtime keeps its
 /// state correct, because its admission is closed (a new mutation or open

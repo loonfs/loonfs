@@ -61,7 +61,7 @@ pub struct PublicationPolicy {
     /// Not a key of the serde form: a host sets it from its own request
     /// deadline, so a commit that waits for the whole wait returns
     /// `maintenance_required` before the request's deadline passes. The
-    /// reference server uses half of its `request_deadline_ms`.
+    /// default is half of the default request deadline of `loonfs-http`.
     #[serde(skip)]
     pub write_stop_wait_budget_ms: u64,
 }
@@ -226,8 +226,8 @@ pub struct RuntimeConfig {
     /// With `false`, a session starts no compaction unit after its folds,
     /// [`Namespace::maintain_metadata_while_due`](crate::Namespace::maintain_metadata_while_due)
     /// folds when a fold is due and builds nothing, and a host that builds
-    /// index segments for its sessions, such as the reference server's
-    /// scheduler, builds none (it reads the setting with
+    /// index segments for its sessions, such as the scheduler of
+    /// `loonfs-http`, builds none (it reads the setting with
     /// [`LoonFs::writer_builds`](crate::LoonFs::writer_builds)). Builders,
     /// processes other than the writer, then build with
     /// [`Namespace::build_compaction_unit`](crate::Namespace::build_compaction_unit),

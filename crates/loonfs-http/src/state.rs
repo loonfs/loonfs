@@ -31,17 +31,16 @@ pub enum AuthPolicy {
     BearerToken(SecretString),
 }
 
-/// The default of [`HttpConfig::max_concurrent_uploads`], which the
-/// reference server's config and the CLI's embedded profile use.
+/// The default of [`HttpConfig::max_concurrent_uploads`], which the CLI's
+/// embedded profile uses.
 pub const DEFAULT_MAX_CONCURRENT_UPLOADS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
-/// The default of [`HttpConfig::max_concurrent_downloads`], which the
-/// reference server's config and the CLI's embedded profile use.
+/// The default of [`HttpConfig::max_concurrent_downloads`], which the CLI's
+/// embedded profile uses.
 pub const DEFAULT_MAX_CONCURRENT_DOWNLOADS: NonZeroUsize = NonZeroUsize::new(16).unwrap();
-/// The default of [`HttpConfig::request_deadline_ms`], which the reference
-/// server's config and the CLI's embedded profile use.
+/// The default of [`HttpConfig::request_deadline_ms`], which the CLI's
+/// embedded profile uses.
 pub const DEFAULT_REQUEST_DEADLINE_MS: u64 = 60_000;
-/// The default of [`HttpConfig::max_in_flight_requests`], which the
-/// reference server's config uses.
+/// The default of [`HttpConfig::max_in_flight_requests`].
 pub const DEFAULT_MAX_IN_FLIGHT_REQUESTS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// The options that a host sets for the HTTP API: the API groups it serves,

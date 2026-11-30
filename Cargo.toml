@@ -51,7 +51,6 @@ http-body = "1"
 http-body-util = "0.1"
 httpdate = "1.0.3"
 hyper = "1"
-hyper-util = "0.1"
 # Pinned exactly: name keys fold with this version's Unicode 17.0.0 data
 # (format.md, "Names and paths"), so a version bump is a format change.
 icu_casemap = "=2.1.1"
@@ -70,7 +69,6 @@ fs4 = "0.13"
 getrandom = "0.3"
 object_store = { version = "0.14.2", default-features = false, features = ["aws", "azure", "gcp"] }
 # Self-signed certificates for the TLS tests.
-rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
 # `rustls-no-provider` because the client builds its own TLS configuration
 # (`reqwest_transport.rs`), and reqwest's `rustls` feature would add the
@@ -111,7 +109,6 @@ loonfs-types = { path = "crates/loonfs-types", version = "0.6.0" }
 tempfile = "3"
 thiserror = "2"
 tokio = "1"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
