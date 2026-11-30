@@ -597,8 +597,8 @@ Profile create options
 
   loonfs profile create remote:
     --server-url <url>
-    --auth-token <token>               optional. A profile without one uses
-                                       LOONFS_AUTH_TOKEN at request time
+    --auth-token <token>               optional. LOONFS_AUTH_TOKEN overrides
+                                       it at request time
     --ca-cert-path <path>              optional. PEM bundle of extra
                                        certificate authorities to trust for
                                        an https server URL

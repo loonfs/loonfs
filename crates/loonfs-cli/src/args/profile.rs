@@ -253,7 +253,7 @@ pub(crate) struct RemoteServerArgs {
     #[arg(long, value_hint = ValueHint::Url)]
     pub server_url: Option<String>,
     /// Remote bearer token to store. An empty value clears the stored token,
-    /// and a profile without one uses LOONFS_AUTH_TOKEN at request time.
+    /// and LOONFS_AUTH_TOKEN overrides the stored token at request time.
     #[arg(long, value_hint = ValueHint::Other)]
     pub auth_token: Option<String>,
     /// PEM bundle of extra certificate authorities to trust for an

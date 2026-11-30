@@ -425,11 +425,10 @@ fn remote_client_config_from(
 ) -> ClientConfig {
     ClientConfig {
         server_url: server_url.to_owned(),
-        auth_token: auth_token.cloned().or_else(|| {
-            lookup(AUTH_TOKEN_ENV)
-                .filter(|token| !token.trim().is_empty())
-                .map(SecretString::from)
-        }),
+        auth_token: lookup(AUTH_TOKEN_ENV)
+            .filter(|token| !token.trim().is_empty())
+            .map(SecretString::from)
+            .or_else(|| auth_token.cloned()),
         // A command that mutates resolves its actor and sets it with
         // `Client::with_actor`.
         actor: None,
@@ -487,14 +486,14 @@ mod tests {
     use loonfs_types::SecretString;
 
     #[test]
-    fn a_remote_profile_takes_its_token_from_the_config_then_the_environment() {
+    fn a_remote_profile_takes_its_token_from_the_environment_then_the_config() {
         let stored = SecretString::from("stored-token");
         let from_config = remote_client_config_from(
             "https://loonfs.example.com",
             Some(&stored),
             None,
             TransientRetry::Retry,
-            |_| Some("env-token".to_owned()),
+            |_| None,
         );
         assert_eq!(
             from_config.auth_token.as_ref().map(SecretString::expose),
@@ -504,7 +503,7 @@ mod tests {
 
         let from_environment = remote_client_config_from(
             "https://loonfs.example.com",
-            None,
+            Some(&stored),
             None,
             TransientRetry::NoRetry,
             |name| {
