@@ -2377,11 +2377,11 @@ async fn an_install_refuses_an_output_that_its_head_does_not_show_written() {
             try_finalize_streaming_compaction(&fixture, &spec, &input, &result, &cancellation)
                 .await
                 .expect("install the build");
-        let segment_id = output.segment_id.clone();
+        let object_key = output_key.clone();
         let expected = match head {
-            Head::Missing => crate::InstallRefusal::OutputMissing { segment_id },
-            Head::OtherChecksum => crate::InstallRefusal::OutputChecksumMismatch { segment_id },
-            Head::NoTimestamp => crate::InstallRefusal::OutputWithoutTimestamp { segment_id },
+            Head::Missing => crate::InstallRefusal::OutputMissing { object_key },
+            Head::OtherChecksum => crate::InstallRefusal::OutputChecksumMismatch { object_key },
+            Head::NoTimestamp => crate::InstallRefusal::OutputWithoutTimestamp { object_key },
         };
         // Every output has the same metadata here except the deleted one, so
         // the first refusal that a response shows is the expected one.
@@ -2596,9 +2596,9 @@ async fn an_output_that_ages_past_the_bound_after_its_heads_is_refused_at_the_pu
 async fn an_install_refuses_an_output_of_another_namespace() {
     let built = built_bindings("foreign-output").await;
     let mut result = built.result.clone();
-    let segment_id = result.output_segments[0].segment_id.clone();
     result.output_segments[0].owner_namespace_id =
         NamespaceId::parse("another-namespace").expect("namespace");
+    let object_key = metadata_segment_object_key(&result.output_segments[0]);
     let store = RecordingStore::new(
         LocalFsStore::new(built._directory.path()).expect("store"),
         KeyPredicate::metadata_segment(),
@@ -2607,7 +2607,7 @@ async fn an_install_refuses_an_output_of_another_namespace() {
     assert_eq!(
         finalize_streaming_compaction(&fixture, &built.spec, &built.input, &result).await,
         CompactionUnitOutcome::Refused(crate::InstallRefusal::OutputOfAnotherNamespace {
-            segment_id
+            object_key
         })
     );
     assert_eq!(store.counts().heads, 0, "the install sends no HEAD");

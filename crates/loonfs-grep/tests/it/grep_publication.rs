@@ -1,26 +1,30 @@
 //! Grep's publications in the namespace manifest: the steps of one interval
-//! publish once, a step takes its turn in the session's publication lane and
-//! publishes nothing over another change of the entry, and an unknown
-//! outcome keeps what the put may list.
+//! publish once, a publication sends one HEAD for each segment that it
+//! adds, a step takes its turn in the session's publication lane and is
+//! refused over another change of the entry, and an unknown outcome keeps
+//! what the put may list.
 
 use crate::common::{
     control, fold_wal_and_advance_retention, page_request, writable_namespace, writer_session,
     GrepHost,
 };
 use loonfs::{LoonFs, NamespaceSessionStatus, SharedObjectStore, Writable};
-use loonfs_grep::entry::GrepIndexStatus;
+use loonfs_grep::entry::{grep_extension_name, GrepIndexStatus};
 use loonfs_grep::{
     GramIndexBuildPolicy, GrepBuildOutcome, GrepDisableOutcome, GrepEnableOutcome, GrepError,
-    GrepPublicationStats, GrepPublishOutcome,
+    GrepPublicationStats, GrepPublishOutcome, GrepReorganizeOutcome,
 };
-use loonfs_objectstore::keys::{extensions_prefix, metadata_manifest_prefix};
+use loonfs_objectstore::keys::{
+    extension_segment_prefix, extensions_prefix, metadata_manifest_prefix,
+};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{
-    BlockingStore, FailStore, InjectedError, KeyPredicate, OperationSelector,
+    BlockingStore, FailStore, InjectedError, KeyPredicate, OperationSelector, RecordingStore,
 };
-use loonfs_types::{ErrorCode, GrepRequest, GrepScope, ManifestNo, NamespaceId};
+use loonfs_types::{ErrorCode, GrepRequest, GrepScope, IndexSegmentId, ManifestNo, NamespaceId};
 use std::assert_matches;
+use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -126,7 +130,7 @@ async fn the_steps_of_a_run_publish_once_and_a_query_reads_the_published_entry()
         host.worker.publication_stats(),
         GrepPublicationStats {
             published: 2,
-            superseded: 0,
+            refused: 0,
         },
         "the enable and the run published, and an empty publication isn't one"
     );
@@ -135,6 +139,126 @@ async fn the_steps_of_a_run_publish_once_and_a_query_reads_the_published_entry()
         .await
         .expect("query the published index");
     assert_eq!(found.matches.len(), 3);
+}
+
+/// Returns the IDs of the segments that grep's published entry lists.
+async fn published_segments(
+    store: &SharedObjectStore,
+    namespace_id: &NamespaceId,
+) -> BTreeSet<IndexSegmentId> {
+    control::grep_entry(store, namespace_id)
+        .await
+        .expect("grep's entry")
+        .segments()
+        .map(|segment| segment.segment_id.clone())
+        .collect()
+}
+
+/// Runs build steps until the index is up to date, and returns the number
+/// of segments that they wrote.
+async fn build_until_up_to_date(steps: &mut loonfs_grep::GrepSteps<'_, SharedObjectStore>) -> u64 {
+    let mut written = 0;
+    loop {
+        match steps.build_step(one_file_steps()).await.expect("step") {
+            GrepBuildOutcome::Indexed {
+                segments_written, ..
+            } => written += segments_written,
+            GrepBuildOutcome::UpToDate { .. } => return written,
+            other => panic!("unexpected build outcome {other:?}"),
+        }
+    }
+}
+
+/// Checks that each publication of grep's entry sends one HEAD for each
+/// segment that it adds, and none for the segments that the entry it
+/// started from lists. The enable and the disable send none, a publication
+/// of build steps one for each segment that they wrote (3 for the backfill
+/// of three files, then 1 with those 3 listed), and a reorganize step's
+/// publication one for each output that it wrote (2 here), and none for
+/// the inputs that the outputs replace.
+#[tokio::test]
+async fn a_publication_sends_one_head_for_each_segment_that_it_adds() {
+    let directory = tempfile::tempdir().expect("directory");
+    let namespace_id = namespace_id("publication-heads");
+    let recording = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(extension_segment_prefix(
+            &namespace_id,
+            &grep_extension_name(),
+        )),
+    ));
+    let store: SharedObjectStore = recording.clone();
+    let _writer = seed(&store, &namespace_id, &["/a", "/b", "/c"]).await;
+    let host = GrepHost::new(&store).await;
+    let session = writer_session(&store, &namespace_id);
+    let heads = || recording.count(OperationSelector::Head);
+    recording.reset();
+    assert_matches!(
+        host.enable_of(&namespace_id).await,
+        Ok(GrepEnableOutcome::Enabled { .. })
+    );
+    assert_eq!(heads(), 0, "an enable adds no segment");
+
+    let mut steps = host.steps_of(&namespace_id, u64::MAX);
+    let mut listed = BTreeSet::new();
+    for (path, expected_heads) in [("/d", 3), ("/e", 1)] {
+        let written = build_until_up_to_date(&mut steps).await;
+        recording.reset();
+        assert_eq!(
+            steps.publish().await.expect("publish"),
+            GrepPublishOutcome::Published
+        );
+        let published = published_segments(&store, &namespace_id).await;
+        assert!(written > 0 && listed.is_subset(&published));
+        assert_eq!(
+            u64::try_from(heads()).expect("a count fits u64"),
+            written,
+            "one HEAD for each segment that the build steps wrote, after {} listed ones",
+            listed.len()
+        );
+        assert_eq!(published.len() - listed.len(), heads());
+        assert_eq!(heads(), expected_heads);
+        listed = published;
+        session
+            .put_file(path, b"needle\n", &loonfs_test_support::test_actor())
+            .await
+            .expect("file");
+    }
+
+    let reorganize = GramIndexBuildPolicy {
+        max_delta_runs: NonZeroUsize::MIN.saturating_add(1),
+        ..one_file_steps()
+    };
+    let GrepReorganizeOutcome::UnitWritten {
+        segments_written, ..
+    } = steps.reorganize_step(reorganize).await.expect("reorganize")
+    else {
+        panic!("the delta level is past its limit of two runs");
+    };
+    recording.reset();
+    assert_eq!(
+        steps.publish().await.expect("publish"),
+        GrepPublishOutcome::Published
+    );
+    let published = published_segments(&store, &namespace_id).await;
+    assert_eq!(
+        u64::try_from(heads()).expect("a count fits u64"),
+        segments_written,
+        "one HEAD for each output of the reorganize step"
+    );
+    assert_eq!(
+        published.difference(&listed).count(),
+        heads(),
+        "no HEAD for a segment that the entry already lists"
+    );
+    assert_eq!(heads(), 2, "the reorganize step's two outputs");
+
+    recording.reset();
+    assert_matches!(
+        host.disable_of(&namespace_id).await,
+        Ok(GrepDisableOutcome::Disabled)
+    );
+    assert_eq!(heads(), 0, "a disable adds no segment");
 }
 
 /// Checks that a rebootstrap and the backfill that it starts publish in one
@@ -198,7 +322,7 @@ async fn a_restart_and_its_finished_backfill_publish_together() {
 
 /// Checks that an enable whose publication loses its put to another
 /// writer's enable returns `writer_fenced`, which the server sends once
-/// more in a new session, instead of `Superseded`, and that the other enable
+/// more in a new session, instead of `Refused`, and that the other enable
 /// is published. The session has its writer epoch before the enable, so the
 /// put that loses is the enable's own.
 #[tokio::test]
@@ -432,7 +556,7 @@ async fn a_step_and_the_sessions_window_change_take_their_turns_in_the_lane() {
         host.worker.publication_stats(),
         GrepPublicationStats {
             published: 2,
-            superseded: 0,
+            refused: 0,
         },
         "the enable and the step published at their first puts"
     );
@@ -448,7 +572,7 @@ async fn a_step_and_the_sessions_window_change_take_their_turns_in_the_lane() {
 
 /// Checks that a step whose turn in the session's publication lane comes
 /// after the session's own disable, published while the step wrote its
-/// segments, publishes nothing and returns `Superseded`, and that the next
+/// segments, publishes nothing and returns `Refused`, and that the next
 /// enable builds from the disable's manifest.
 #[tokio::test]
 async fn a_step_whose_turn_comes_after_the_sessions_disable_publishes_nothing() {
@@ -487,14 +611,19 @@ async fn a_step_whose_turn_comes_after_the_sessions_disable_publishes_nothing() 
             gate.release();
         }
     );
-    assert_matches!(lost, Ok(GrepBuildOutcome::Superseded));
+    assert_matches!(
+        lost,
+        Ok(GrepBuildOutcome::Refused(
+            loonfs::engine::InstallRefusal::InputsGone
+        ))
+    );
     assert_eq!(
         host.worker.publication_stats(),
         GrepPublicationStats {
             published: 2,
-            superseded: 1,
+            refused: 1,
         },
-        "the enable and the disable published, and the step's change was superseded"
+        "the enable and the disable published, and the step's change was refused"
     );
     assert_matches!(
         host.worker.lifecycle(&namespace_id).await,

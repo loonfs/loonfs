@@ -242,7 +242,7 @@ impl GrepHost {
             GrepEnableOutcome::Enabled { state } | GrepEnableOutcome::AlreadyEnabled { state } => {
                 state
             }
-            GrepEnableOutcome::Superseded => {
+            GrepEnableOutcome::Refused(_) => {
                 panic!("enabling grep lost its publication, which a test must arrange on purpose")
             }
         };
@@ -283,12 +283,12 @@ impl GrepHost {
                 GrepProgress::Built(
                     GrepBuildOutcome::Indexed { .. }
                     | GrepBuildOutcome::BackfillRestarted { .. }
-                    | GrepBuildOutcome::Superseded,
+                    | GrepBuildOutcome::Refused(_),
                 )
                 | GrepProgress::Reorganized(
                     GrepReorganizeOutcome::UnitWritten { .. }
                     | GrepReorganizeOutcome::Abandoned
-                    | GrepReorganizeOutcome::Superseded,
+                    | GrepReorganizeOutcome::Refused(_),
                 ) => {}
                 // Nothing this loop does next would move the index, so the
                 // caller sees where it stopped rather than a spin.
@@ -312,7 +312,7 @@ impl GrepHost {
             GrepDisableOutcome::Disabled | GrepDisableOutcome::NotEnabled => {
                 self.worker.get_grep_index(namespace_id).await
             }
-            GrepDisableOutcome::Superseded => {
+            GrepDisableOutcome::Refused(_) => {
                 panic!("disabling grep lost its publication, which a test must arrange on purpose")
             }
         }
@@ -381,7 +381,11 @@ pub(crate) async fn publish_grep_entry(
     let published = maintenance
         .open_namespace(namespace_id)
         .expect("open namespace")
-        .publish_extension(&basis, &loonfs_grep::entry::grep_extension_name(), entry)
+        .install_extension(loonfs::engine::ExtensionBuild::new(
+            &basis,
+            loonfs_grep::entry::grep_extension_name(),
+            entry,
+        ))
         .await
         .expect("publish grep's entry");
     assert!(

@@ -276,15 +276,15 @@ async fn a_window_change_and_an_extension_entry_put_with_no_request_first() {
         [("put", manifest(4)), ("get", boundary(&namespace_id))]
     );
     let published = engine
-        .publish_extension(
+        .install_extension(crate::ExtensionBuild::new(
             &basis,
-            &loonfs_types::ExtensionName::parse("grep").expect("name"),
+            loonfs_types::ExtensionName::parse("grep").expect("name"),
             loonfs_types::format::manifest::ExtensionEntry::new(
                 1,
                 Vec::new(),
                 serde_json::Map::new(),
             ),
-        )
+        ))
         .await
         .expect("publish the entry");
     assert_matches!(

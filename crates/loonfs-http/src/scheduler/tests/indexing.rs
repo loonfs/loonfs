@@ -4,16 +4,21 @@ use super::{
     fold_age_ms, held_ids, scheduler_config, seed_writer, with_held, SchedulerServer,
     LONG_FOLD_AGE_MS,
 };
+use crate::scheduler::retries::MaintenanceCall;
 use crate::WriterSessions as _;
 use loonfs::{CommitSeq, SharedObjectStore};
 use loonfs_grep::entry::GrepIndexStatus;
 use loonfs_grep::GrepWorkerConfig;
+use loonfs_objectstore::layout::DurableObjectFamily;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::namespace_id;
-use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
+use loonfs_test_support::stores::{
+    BlockingStore, KeyPredicate, MetadataMapStore, OperationSelector, RecordingStore,
+};
 use loonfs_test_support::test_actor;
 use std::assert_matches;
 use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tempfile::tempdir;
 
@@ -383,5 +388,143 @@ async fn pending_reorganization_keeps_an_idle_session_open() {
         "a finished session closes without requests"
     );
     assert!(held_ids(&server.scheduler.inner.namespaces).is_empty());
+    server.runtime.shutdown().await.expect("shutdown");
+}
+
+/// A store over the local store in `directory` that reports grep's segments
+/// without a modification time while `undated` is set, and records the
+/// requests on them.
+fn undated_segments(
+    directory: &std::path::Path,
+    undated: &Arc<AtomicBool>,
+) -> Arc<RecordingStore<MetadataMapStore<LocalFsStore>>> {
+    let undated = Arc::clone(undated);
+    Arc::new(RecordingStore::new(
+        MetadataMapStore::new(
+            LocalFsStore::new(directory).expect("store"),
+            KeyPredicate::family(DurableObjectFamily::ExtensionSegment),
+            move |mut metadata| {
+                if undated.load(Ordering::SeqCst) {
+                    metadata.last_modified_at_ms = None;
+                }
+                metadata
+            },
+        ),
+        KeyPredicate::family(DurableObjectFamily::ExtensionSegment),
+    ))
+}
+
+/// Checks that an index step whose publication is refused for a reason that
+/// repeats (here a segment whose HEAD returns no modification time) counts
+/// one failed `grep_index` call, and that the steps after it build again
+/// only when the step's doubling failure backoff ends. Once the segments are
+/// dated, the step after the backoff builds and publishes.
+#[tokio::test]
+async fn an_index_publication_refused_for_an_undated_segment_fails_the_step() {
+    let directory = tempdir().expect("tempdir");
+    let undated = Arc::new(AtomicBool::new(false));
+    let store = undated_segments(directory.path(), &undated);
+    let config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let server = SchedulerServer::start(store.clone(), &config, 0).await;
+    let namespace_id = namespace_id("undated-index");
+    server
+        .runtime
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create");
+    let held = server
+        .scheduler
+        .inner
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("open");
+    held.put_file("/note", b"needle", &test_actor())
+        .await
+        .expect("commit");
+    undated.store(true, Ordering::SeqCst);
+    server.enable_index(&namespace_id).await;
+    server.scheduler.run_due_steps().await;
+    assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), 1);
+    assert!(store.counts().puts > 0, "the step wrote its segments");
+    assert_matches!(
+        server.grep_status(&namespace_id).await,
+        GrepIndexStatus::Backfilling { .. }
+    );
+
+    // The first failure's backoff is one interval and doubles with each
+    // failure in a row, so the steps build at intervals 1 and 3 and not at
+    // interval 2, where a step that counted the refusal as a success would
+    // build again.
+    let interval_ms = config.scheduler.maintenance_interval_ms.get();
+    for (failures, builds) in [(2, true), (2, false), (3, true)] {
+        store.reset();
+        server.run_steps_after(interval_ms).await;
+        assert_eq!(
+            store.counts().puts > 0,
+            builds,
+            "a build after {failures} failures"
+        );
+        assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), failures);
+    }
+
+    undated.store(false, Ordering::SeqCst);
+    server.run_steps_after(4 * interval_ms).await;
+    assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), 3);
+    assert_matches!(
+        server.grep_status(&namespace_id).await,
+        GrepIndexStatus::Active { .. }
+    );
+    server.runtime.shutdown().await.expect("shutdown");
+}
+
+/// Checks that an index step whose publication is refused because the
+/// session disabled and enabled the index again while the step wrote its
+/// segments counts no failure, and that the next interval's step builds the
+/// new entry.
+#[tokio::test]
+async fn an_index_publication_refused_for_inputs_gone_counts_no_failure() {
+    let directory = tempdir().expect("tempdir");
+    let gate = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::family(DurableObjectFamily::ExtensionSegment),
+        OperationSelector::Put,
+    ));
+    let config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let server = SchedulerServer::start(gate.clone(), &config, 0).await;
+    let namespace_id = namespace_id("replaced-index");
+    server
+        .runtime
+        .create_namespace(&namespace_id, &test_actor())
+        .await
+        .expect("create");
+    let held = server
+        .scheduler
+        .inner
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("open");
+    held.put_file("/note", b"needle", &test_actor())
+        .await
+        .expect("commit");
+    server.enable_index(&namespace_id).await;
+    gate.block_next();
+    tokio::join!(server.scheduler.run_due_steps(), async {
+        gate.wait_until_blocked().await;
+        server.disable_index(&namespace_id).await;
+        server.enable_index(&namespace_id).await;
+        gate.release();
+    });
+    assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), 0);
+
+    server
+        .run_steps_after(config.scheduler.maintenance_interval_ms.get())
+        .await;
+    assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), 0);
+    assert_matches!(
+        server.grep_status(&namespace_id).await,
+        GrepIndexStatus::Active { .. }
+    );
     server.runtime.shutdown().await.expect("shutdown");
 }

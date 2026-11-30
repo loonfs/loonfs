@@ -60,12 +60,12 @@ impl ResolvedTarget {
                     GrepProgress::Built(
                         GrepBuildOutcome::Indexed { .. }
                         | GrepBuildOutcome::BackfillRestarted { .. }
-                        | GrepBuildOutcome::Superseded,
+                        | GrepBuildOutcome::Refused(_),
                     )
                     | GrepProgress::Reorganized(
                         GrepReorganizeOutcome::UnitWritten { .. }
                         | GrepReorganizeOutcome::Abandoned
-                        | GrepReorganizeOutcome::Superseded,
+                        | GrepReorganizeOutcome::Refused(_),
                     ) => GrepWaitOutcome::Continue,
                     GrepProgress::Built(
                         GrepBuildOutcome::UpToDate { .. } | GrepBuildOutcome::NotEnabled,

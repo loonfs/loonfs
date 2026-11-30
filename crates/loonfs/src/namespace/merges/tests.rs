@@ -1337,7 +1337,7 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
             serde_json::Map::new(),
         );
         let published = fork
-            .publish_extension(&basis, &name, entry)
+            .install_extension(crate::engine::ExtensionBuild::new(&basis, name, entry))
             .await
             .expect("publish the extension's entry");
         assert_matches!(

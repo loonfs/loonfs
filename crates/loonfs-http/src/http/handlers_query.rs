@@ -7,6 +7,7 @@ use crate::http::error::ApiResponseError;
 use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::{Extension, Json};
+use loonfs::engine::InstallRefusal;
 use loonfs::SharedObjectStore;
 use loonfs_grep::{
     GrepDisableOutcome, GrepEnableOutcome, GrepError, GrepService, GrepWorker, NamespaceReads,
@@ -233,9 +234,7 @@ pub(super) async fn enable_grep_index(
     .await?;
     match outcome {
         GrepEnableOutcome::Enabled { .. } | GrepEnableOutcome::AlreadyEnabled { .. } => {}
-        GrepEnableOutcome::Superseded => {
-            return Err(grep_publication_conflict());
-        }
+        GrepEnableOutcome::Refused(refusal) => return Err(grep_publication_refused(refusal)),
     }
     // Read after the transition so every index endpoint reports bookkeeping
     // from the same durable root source as the status handler.
@@ -343,9 +342,7 @@ pub(super) async fn disable_grep_index(
     .await?;
     match outcome {
         GrepDisableOutcome::Disabled | GrepDisableOutcome::NotEnabled => {}
-        GrepDisableOutcome::Superseded => {
-            return Err(grep_publication_conflict());
-        }
+        GrepDisableOutcome::Refused(refusal) => return Err(grep_publication_refused(refusal)),
     }
     Ok(Json(read_grep_index_status(&worker, &namespace_id).await?))
 }
@@ -354,13 +351,25 @@ pub(super) fn map_grep_error(error: GrepError) -> ApiResponseError {
     ApiResponseError::from_error_response(error.code(), error.to_error_response())
 }
 
-/// Returns the error of a grep enable or disable that another enable or
-/// disable superseded. Nothing that this request asked for was published, so
-/// the same request can succeed when it's sent again.
-fn grep_publication_conflict() -> ApiResponseError {
-    ApiResponseError::new(
-        loonfs_types::ErrorCode::StoreContention,
-        "another grep index publication changed the namespace first; retry",
-    )
-    .with_cause(loonfs_types::ErrorCause::LostRace)
+/// Returns the error of a grep enable or disable whose install `refusal`
+/// refused. Nothing that this request asked for was published.
+///
+/// When another enable or disable changed grep's entry first, the inputs
+/// are gone and the same request can succeed when it's sent again, so the
+/// error is `store_contention`. An enable or a disable adds no segment, so
+/// any other refusal is a manifest that readers would refuse, which a bug
+/// in the server makes and a retry makes again, so the error is
+/// `server_error`, as for an invalid candidate on any other publication.
+fn grep_publication_refused(refusal: InstallRefusal) -> ApiResponseError {
+    match refusal {
+        InstallRefusal::InputsGone => ApiResponseError::new(
+            loonfs_types::ErrorCode::StoreContention,
+            "another grep index publication changed the namespace first; retry",
+        )
+        .with_cause(loonfs_types::ErrorCause::LostRace),
+        refusal => ApiResponseError::new(
+            loonfs_types::ErrorCode::ServerError,
+            &format!("the grep index publication was refused: {refusal:?}"),
+        ),
+    }
 }

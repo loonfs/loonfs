@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::limits::OPERATION_SNAPSHOT_TTL_MS;
-use crate::manifest::tests::extensions::{extension_run, extension_segment};
+use crate::manifest::tests::extensions::{extension_run, write_extension_segment};
 use loonfs_objectstore::keys::{extension_prefix, extension_segment_object_key};
 use loonfs_types::format::manifest::{ExtensionEntry, ExtensionSegmentRef};
 use loonfs_types::{ExtensionName, RunNo};
@@ -13,7 +13,7 @@ fn grep() -> ExtensionName {
     ExtensionName::parse("grep").expect("extension name")
 }
 
-/// Publishes the grep entry with one run of `segment` over the current
+/// Installs the grep entry with one run of `segment` over the current
 /// manifest.
 async fn publish_run<S: ObjectStore + Clone>(
     fixture: &crate::test_support::NamespaceFixture<S>,
@@ -27,28 +27,34 @@ async fn publish_run<S: ObjectStore + Clone>(
     let published = fixture
         .session()
         .await
-        .publish_extension(
+        .install_extension(crate::ExtensionBuild::new(
             &basis,
-            &grep(),
+            grep(),
             ExtensionEntry::new(
                 1,
                 vec![extension_run(RunNo(0), vec![segment])],
                 serde_json::Map::new(),
             ),
-        )
+        ))
         .await
-        .expect("publish");
+        .expect("install");
+    assert_matches!(
+        published.value,
+        crate::ExtensionPublication::Published { .. }
+    );
     assert_eq!(published.basis, crate::publish::UnitBasis::Store);
 }
 
-/// Writes the object of `segment` and returns its key.
-async fn write_segment(store: &LocalFsStore, segment: &ExtensionSegmentRef) -> String {
-    let key = extension_segment_object_key(&grep(), segment);
-    store
-        .put_if_absent(&key, Bytes::from_static(b"segment"))
-        .await
-        .expect("segment");
-    key
+/// Writes the object of segment `number` of `namespace_id`, and returns the
+/// segment's descriptor and key.
+async fn write_segment(
+    store: &LocalFsStore,
+    namespace_id: &NamespaceId,
+    number: u64,
+) -> (ExtensionSegmentRef, String) {
+    let segment = write_extension_segment(store, namespace_id, number).await;
+    let key = extension_segment_object_key(&grep(), &segment);
+    (segment, key)
 }
 
 async fn collect(store: &LocalFsStore, namespace_id: &NamespaceId) -> GcResponse {
@@ -73,16 +79,14 @@ async fn an_extension_segment_goes_once_no_root_lists_it() {
     fixture.create().await.expect("create");
     write_test_file(&fixture, "/one", "one").await;
     fixture.folded_manifest().await.expect("fold");
-    let first = extension_segment(&namespace_id, 1);
-    let first_key = write_segment(&store, &first).await;
+    let (first, first_key) = write_segment(&store, &namespace_id, 1).await;
     publish_run(&fixture, first).await;
     let snapshot = create_snapshot(&fixture)
         .await
         .expect("take a snapshot of the first entry");
-    let second = extension_segment(&namespace_id, 2);
-    let second_key = write_segment(&store, &second).await;
+    let (second, second_key) = write_segment(&store, &namespace_id, 2).await;
     publish_run(&fixture, second).await;
-    let orphan_key = write_segment(&store, &extension_segment(&namespace_id, 3)).await;
+    let (_, orphan_key) = write_segment(&store, &namespace_id, 3).await;
     let unrecognized = format!("{}hint.json", extension_prefix(&namespace_id, &grep()));
     store
         .put_if_absent(&unrecognized, Bytes::from_static(b"{}"))
@@ -139,8 +143,7 @@ async fn an_inherited_extension_segment_stays_until_no_fork_snapshot_keeps_it() 
     fixture.create().await.expect("create");
     write_test_file(&fixture, "/one", "one").await;
     fixture.folded_manifest().await.expect("fold");
-    let inherited = extension_segment(&source, 1);
-    let inherited_key = write_segment(&store, &inherited).await;
+    let (inherited, inherited_key) = write_segment(&store, &source, 1).await;
     publish_run(&fixture, inherited.clone()).await;
     fixture
         .engine()
@@ -166,8 +169,7 @@ async fn an_inherited_extension_segment_stays_until_no_fork_snapshot_keeps_it() 
             .collect::<Vec<_>>(),
         [&inherited]
     );
-    let replacement = extension_segment(&source, 2);
-    write_segment(&store, &replacement).await;
+    let (replacement, _) = write_segment(&store, &source, 2).await;
     publish_run(&fixture, replacement).await;
 
     for namespace_id in [&source, &fork] {

@@ -741,15 +741,15 @@ async fn a_failing_index_check_leaves_the_round_to_send_the_fold() {
         .await
         .expect("load the basis");
     let published = namespace
-        .publish_extension(
+        .install_extension(loonfs::engine::ExtensionBuild::new(
             &basis,
-            &grep_extension_name(),
+            grep_extension_name(),
             loonfs_types::format::manifest::ExtensionEntry::new(
                 3,
                 Vec::new(),
                 serde_json::Map::new(),
             ),
-        )
+        ))
         .await
         .expect("publish an entry of a newer version");
     assert_matches!(
@@ -1575,8 +1575,23 @@ async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests
                 .expect("fold the tail");
         }
         writer.shutdown().await.expect("stop the writer");
+        // The server's clock starts two days after the seed's, and an
+        // install refuses a grep segment whose provider timestamp is more
+        // than the age bound behind the writer's clock. So the store dates
+        // grep's segments two days later too, as a provider's clock would
+        // follow the writer's.
         let store = Arc::new(RecordingStore::new(
-            LocalFsStore::new(directory.path()).expect("local store"),
+            loonfs_test_support::stores::MetadataMapStore::new(
+                LocalFsStore::new(directory.path()).expect("local store"),
+                KeyPredicate::family(
+                    loonfs_objectstore::layout::DurableObjectFamily::ExtensionSegment,
+                ),
+                |mut metadata| {
+                    metadata.last_modified_at_ms =
+                        metadata.last_modified_at_ms.map(|at_ms| at_ms + 2 * DAY_MS);
+                    metadata
+                },
+            ),
             KeyPredicate::any(),
         ));
         let mut config =
