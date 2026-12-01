@@ -7,7 +7,7 @@ use crate::gc::deletes::AgeWindow;
 use crate::gc::session_cache::{CompletedUploadSession, CompletedUploadSessionCache};
 use crate::heap_bytes::HeapBytes;
 use crate::in_flight::STORE_READS_IN_FLIGHT;
-use crate::limits::{CONTENT_RECLAMATION_GRACE_WINDOW_MS, GC_GRACE_WINDOW_MS};
+use crate::limits::{COMPLETED_CONTENT_GRACE_MS, GC_GRACE_WINDOW_MS};
 use crate::pool_store::PoolStore;
 use crate::time::OperationClock;
 use crate::upload::abort::AbandonedUpload;
@@ -408,7 +408,7 @@ pub(super) fn sweep_completed_session(
 /// after `completed_at_ms` has passed at `now_ms`, and deletes them after
 /// that.
 fn completed_content_grace(now_ms: u64, completed_at_ms: u64) -> UploadSessionSweep {
-    let window = AgeWindow::after(completed_at_ms, CONTENT_RECLAMATION_GRACE_WINDOW_MS);
+    let window = AgeWindow::after(completed_at_ms, COMPLETED_CONTENT_GRACE_MS);
     if window.has_passed(now_ms) {
         UploadSessionSweep::Delete
     } else {

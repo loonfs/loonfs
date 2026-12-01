@@ -484,10 +484,10 @@ pub const COMPLETED_UPLOAD_ADMISSION_WINDOW_MS: u64 =
 /// are deleted. Every mint checks the upload's receipt issuance window.
 /// Immediately before the WAL put-if-absent, content proofs are checked
 /// against the request clock plus the whole attempt's elapsed monotonic time.
-pub const CONTENT_RECLAMATION_GRACE_WINDOW_MS: u64 = 8 * 24 * 60 * 60 * 1000;
+pub const COMPLETED_CONTENT_GRACE_MS: u64 = 8 * 24 * 60 * 60 * 1000;
 
 const _: () = assert!(
-    CONTENT_RECLAMATION_GRACE_WINDOW_MS
+    COMPLETED_CONTENT_GRACE_MS
         >= COMPLETED_UPLOAD_ADMISSION_WINDOW_MS + PUBLICATION_COMPLETION_BOUND_MS
 );
 

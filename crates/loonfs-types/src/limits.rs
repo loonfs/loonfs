@@ -8,7 +8,11 @@
 pub const READ_REVALIDATION_BOUND_MS: u64 = 1_200_000;
 
 /// How old an unreferenced object must be before a collection deletes it, in
-/// milliseconds. Every collection uses this one window.
+/// milliseconds.
+///
+/// Every collection uses this one window for unreferenced objects. A
+/// completed upload's records are kept for the completed-content grace, a
+/// separate constant in `loonfs-core`.
 ///
 /// A deleted namespace is retired once this window has passed since its
 /// deletion, and a retention advance moves the floor only past commits at

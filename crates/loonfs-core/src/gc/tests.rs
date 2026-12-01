@@ -3,9 +3,7 @@
 use crate::commit::engine::{CommitCandidate, NamespaceCommitEngine};
 use crate::error::CoreError;
 use crate::in_flight::{STORE_READS_IN_FLIGHT, STORE_WRITES_IN_FLIGHT};
-use crate::limits::{
-    CONTENT_RECLAMATION_GRACE_WINDOW_MS, GC_GRACE_WINDOW_MS, UPLOAD_SESSION_LEASE_MS,
-};
+use crate::limits::{COMPLETED_CONTENT_GRACE_MS, GC_GRACE_WINDOW_MS, UPLOAD_SESSION_LEASE_MS};
 use crate::manifest::tests::{compact_a_family_group, create_snapshot, write_test_file, writer_at};
 use crate::manifest::RetentionTarget;
 use crate::path::write::{CommitIntent, FilesystemOperation};
