@@ -808,8 +808,7 @@ async fn a_handle_without_a_session_snapshots_a_folded_head_only() {
     let store: SharedObjectStore =
         Arc::new(LocalFsStore::new(temp_dir.path()).expect("create local-fs store"));
     let fs = open_runtime_async(store.clone(), "snapshot-without-a-session").await;
-    let actor = loonfs_test_support::test_actor();
-    fs.create_namespace(&namespace_id, &actor)
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = fs.writer.namespace(&namespace_id);
@@ -833,10 +832,7 @@ async fn a_handle_without_a_session_snapshots_a_folded_head_only() {
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    writer
-        .create_directory("/docs", &actor)
-        .await
-        .expect("commit");
+    writer.create_directory("/docs").await.expect("commit");
     assert!(
         namespace
             .create_snapshot_if_folded()

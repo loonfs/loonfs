@@ -9,6 +9,7 @@ use crate::{
     Namespace, Result, Snapshot, Writable,
 };
 use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
+use loonfs_core::RuntimeReadContext;
 use loonfs_core::SnapshotPageCursor;
 use loonfs_types::PageRequest;
 use loonfs_types::SnapshotId;
@@ -101,7 +102,11 @@ impl<M: crate::Mode> Namespace<M> {
     /// nothing. A verification that finds the manifest replaced reads the
     /// manifest and the tail again, up to `MAX_CONTENTION_ATTEMPTS` attempts
     /// in all, and then returns `store_contention` (format spec, "Creating
-    /// and verifying a snapshot"). `options` are those of
+    /// and verifying a snapshot"). Each attempt checks that the handle's
+    /// subject administers the namespace at the head that the attempt read,
+    /// which is the head that the snapshot captures, so a subject that a
+    /// commit before that head replaced as administrator is refused with
+    /// `forbidden`. `options` are those of
     /// [`Namespace::<Writable>::create_snapshot_with_options`](Namespace::create_snapshot_with_options).
     pub async fn create_snapshot_if_folded_with_options(
         &self,
@@ -113,20 +118,25 @@ impl<M: crate::Mode> Namespace<M> {
                 let expires_at_ms = options
                     .ttl_ms
                     .map(|ttl_ms| expires_at_ms(self.core.now_ms(), ttl_ms));
-                let administrator = self.administrator().await?;
                 let store = self.core.namespace_store(&self.namespace_id);
+                let engine = self.core.reader_engine(&self.namespace_id);
                 let mut attempts = 1;
                 loop {
                     let anchor = {
                         let _permit = self.core.read_permit().await;
                         store.load_live_read_anchor(self.core.observation()).await?
                     };
+                    let administrator = match engine.find_administrator_without_read() {
+                        Some(administrator) => administrator,
+                        None => {
+                            let head = RuntimeReadContext::new(&anchor.held_basis(), None)?;
+                            engine.verify_administrator(&head).await?
+                        }
+                    };
                     if WalTailState::from(&anchor).has_commit() {
                         return Ok(None);
                     }
-                    let created = self
-                        .core
-                        .reader_engine(&self.namespace_id)
+                    let created = engine
                         .create_snapshot(
                             &administrator,
                             options.name.clone(),

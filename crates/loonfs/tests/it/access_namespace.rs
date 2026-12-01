@@ -493,3 +493,71 @@ async fn snapshot_admin_reads_accept_the_current_administrator() {
         b"snapshot payload"
     );
 }
+
+/// Checks that a snapshot through a handle without a writer session checks
+/// the subject's rights at the head that it captures. The namespace's
+/// administrator creates a snapshot. After a commit replaces the
+/// administrator, the former administrator is refused, both while that
+/// commit is in the WAL tail and after a fold, and the new administrator
+/// creates a snapshot.
+#[tokio::test]
+async fn a_snapshot_without_a_session_checks_rights_at_the_head_it_captures() {
+    let (_directory, writer, namespace) = create_namespace().await;
+    let fold = || async {
+        writer
+            .open_namespace(&namespace)
+            .expect("open namespace")
+            .fold_wal()
+            .await
+            .expect("fold the tail");
+    };
+    fold().await;
+    let former = writer
+        .with_context(subject("prn_root").into())
+        .namespace(&namespace);
+    former
+        .create_snapshot_if_folded()
+        .await
+        .expect("the administrator's snapshot")
+        .expect("the manifest covers the head");
+    commit_as(
+        &writer,
+        &namespace,
+        subject("prn_root"),
+        FilesystemOperation::UpdateAccess {
+            path: AbsolutePath::root(),
+            boundary: false,
+            grants: AccessGrants::new(BTreeMap::from([(
+                PrincipalId::parse("prn_new_root").expect("principal"),
+                AccessRight::Admin.into(),
+            )]))
+            .expect("grants"),
+            expected_inode_id: None,
+            expected_access_revision_no: None,
+        },
+    )
+    .await
+    .expect("replace the administrator");
+
+    let refused = |error: loonfs::Error| assert_eq!(error.code(), ErrorCode::Forbidden);
+    refused(
+        former
+            .create_snapshot_if_folded()
+            .await
+            .expect_err("the commit in the tail replaced the administrator"),
+    );
+    fold().await;
+    refused(
+        former
+            .create_snapshot_if_folded()
+            .await
+            .expect_err("the folded commit replaced the administrator"),
+    );
+    writer
+        .with_context(subject("prn_new_root").into())
+        .namespace(&namespace)
+        .create_snapshot_if_folded()
+        .await
+        .expect("the new administrator's snapshot")
+        .expect("the fold's manifest covers the head");
+}
