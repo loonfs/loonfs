@@ -66,7 +66,7 @@ impl Namespace<ReadOnly> {
             .await
             .map_err(Error::from)?;
         Ok(match built {
-            CompactionBuildOutcome::Built { build, .. } => Some(Build::MetadataCompaction(build)),
+            CompactionBuildOutcome::Built { build, .. } => Some(Build::Compaction(build)),
             CompactionBuildOutcome::Ended(outcome) => {
                 assert_eq!(
                     outcome,

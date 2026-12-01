@@ -148,7 +148,7 @@ async fn retention_advancement_uses_published_manifest_and_updates_floor_only() 
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("initial manifest already covers floor zero");
     assert_eq!(unchanged.retention_floor_seq, CommitSeq(0));
@@ -222,7 +222,7 @@ async fn retention_advancement_uses_published_manifest_and_updates_floor_only() 
     clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
     store.reset();
     let advanced = fixture
-        .advance_retention_floor(RetentionTarget::Head)
+        .advance_retention_floor(RetentionTarget::Head {})
         .await
         .expect("advance retention");
     assert_eq!(advanced.retention_floor_seq, head_seq);
@@ -305,8 +305,18 @@ async fn a_targeted_advance_stops_at_the_cutoff_or_the_sequence_and_never_lowers
             },
             CommitSeq(3),
         ),
-        (RetentionTarget::Seq(CommitSeq(2)), CommitSeq(3)),
-        (RetentionTarget::Seq(CommitSeq(99)), CommitSeq(4)),
+        (
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(2),
+            },
+            CommitSeq(3),
+        ),
+        (
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(99),
+            },
+            CommitSeq(4),
+        ),
     ] {
         let before = current_manifest_no(&store, &namespace_id).await;
         let floor = crate::test_support::NamespaceFixture::new(
@@ -323,7 +333,11 @@ async fn a_targeted_advance_stops_at_the_cutoff_or_the_sequence_and_never_lowers
         .retention_floor_seq;
         assert_eq!(floor, expected_floor, "{target:?}");
         assert_eq!(read_floor_seq(&store, &namespace_id).await, expected_floor);
-        if target == RetentionTarget::Seq(CommitSeq(2)) {
+        if target
+            == (RetentionTarget::Seq {
+                to_seq: CommitSeq(2),
+            })
+        {
             assert_eq!(
                 current_manifest_no(&store, &namespace_id).await,
                 before,
@@ -384,18 +398,30 @@ async fn an_advance_stops_below_the_first_commit_younger_than_the_grace_window()
         // Commit 3 is two windows old, but commit 2 is half a window old, so
         // the walk stops before commit 2 and the floor stays at 1. A commit
         // dated out of order can only stop the floor earlier.
-        (RetentionTarget::Seq(CommitSeq(3)), now_ms, CommitSeq(1)),
+        (
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(3),
+            },
+            now_ms,
+            CommitSeq(1),
+        ),
         // Commit 5 is half a window old, so the floor stops at commit 4.
-        (RetentionTarget::Head, now_ms + grace_ms, CommitSeq(4)),
+        (RetentionTarget::Head {}, now_ms + grace_ms, CommitSeq(4)),
         // A sequence above the head targets the head, and commit 6 is still
         // dated after the advance's clock.
         (
-            RetentionTarget::Seq(CommitSeq(99)),
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(99),
+            },
             now_ms + 2 * grace_ms,
             CommitSeq(5),
         ),
         // Commit 6 is exactly one window old, so the floor reaches the head.
-        (RetentionTarget::Head, now_ms + 4 * grace_ms, CommitSeq(6)),
+        (
+            RetentionTarget::Head {},
+            now_ms + 4 * grace_ms,
+            CommitSeq(6),
+        ),
     ] {
         let floor = crate::test_support::NamespaceFixture::new(
             &store,
@@ -612,17 +638,21 @@ async fn an_advance_sends_one_get_for_each_refill_of_commit_blocks_up_to_where_i
     for (target, expected_floor, last_read) in [
         // Commit 65 is the first commit younger than the window, so the walk
         // reads commits 1 to 65, and the floor moves to commit 64.
-        (RetentionTarget::Head, CommitSeq(64), CommitSeq(65)),
+        (RetentionTarget::Head {}, CommitSeq(64), CommitSeq(65)),
         // The sequence ends the walk after commit 14, the last row of the
         // first block, so the walk sends no GET after its first refill.
         (
-            RetentionTarget::Seq(CommitSeq(14)),
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(14),
+            },
             CommitSeq(14),
             CommitSeq(14),
         ),
         // Commit 65 ends the walk below the sequence.
         (
-            RetentionTarget::Seq(CommitSeq(100)),
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(100),
+            },
             CommitSeq(64),
             CommitSeq(65),
         ),
@@ -696,7 +726,7 @@ async fn an_advance_reads_one_commit_row_when_the_first_commit_above_the_floor_i
                 );
                 fixture
             }
-            .advance_retention_floor(RetentionTarget::Head)
+            .advance_retention_floor(RetentionTarget::Head {})
             .await
             .expect("advance the floor");
             assert_eq!(report.retention_floor_seq, floor, "{advance} advance");
@@ -728,7 +758,7 @@ async fn a_cutoff_or_a_window_older_than_the_grace_window_reads_the_commits_once
             None,
         ),
         (
-            RetentionTarget::Window,
+            RetentionTarget::Window {},
             loonfs_types::RetentionWindow::new(5 * grace_ms / 2).ok(),
         ),
     ] {
@@ -851,7 +881,7 @@ async fn a_window_advance_uses_the_namespace_window_and_keeps_the_floor_without_
             "setting the window that the namespace has publishes nothing"
         );
         assert_eq!(current_manifest_no(&store, &namespace_id).await, before);
-        let target = RetentionTarget::Window;
+        let target = RetentionTarget::Window {};
         let advanced = crate::test_support::NamespaceFixture::new(
             &store,
             &namespace_id,
@@ -936,7 +966,7 @@ async fn a_window_advance_under_a_recorded_window_shorter_than_the_grace_window_
         .await
         .expect("record a short window");
     let advanced = fixture
-        .advance_retention_floor(RetentionTarget::Window)
+        .advance_retention_floor(RetentionTarget::Window {})
         .await
         .expect("advance the floor");
     assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
@@ -1012,7 +1042,7 @@ async fn retention_floor_does_not_advance_past_a_missing_basis_segment() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect_err("missing basis segment blocks floor advancement");
     assert_matches!(
@@ -1093,7 +1123,7 @@ async fn retention_floor_does_not_advance_when_a_basis_segment_cannot_be_checked
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect_err("failed basis probe blocks floor advancement");
     assert_eq!(error.code(), ErrorCode::ServerError);
@@ -1690,7 +1720,7 @@ async fn snapshot_creation_deletes_its_snapshot_when_the_floor_passed_its_manife
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance floor");
     let store = loonfs_test_support::stores::RecordingStore::new(
@@ -2940,7 +2970,7 @@ async fn a_compaction_above_the_base_keeps_the_rows_that_shadow_it() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance the floor");
     assert!(
@@ -3095,7 +3125,7 @@ async fn repeated_churn_under_small_budgets_leaves_one_base_run_per_group() {
                 crate::test_support::grace_elapsed_after(context.now_ms),
             ),
         )
-        .advance_retention_floor(RetentionTarget::Head)
+        .advance_retention_floor(RetentionTarget::Head {})
         .await
         .expect("advance the floor past the deletions");
         let visible = visible_namespace(&store, &namespace_id).await;
@@ -3197,7 +3227,7 @@ async fn a_floor_past_a_snapshot_keeps_its_manifest_and_runs_readable_until_dele
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance floor");
     assert!(floor.retention_floor_seq > snapshot.captured_seq);

@@ -42,14 +42,14 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace_writer
-        .create_directory("/files", &actor)
+        .create_directory("/files")
         .await
         .expect("directory");
     let paths: Vec<_> = (0..FILES)

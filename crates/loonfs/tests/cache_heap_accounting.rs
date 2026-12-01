@@ -293,7 +293,8 @@ async fn seed(store: &SharedObjectStore, shape: &Shape) {
     for index in 0..shape.namespaces {
         let namespace_id = shape.namespace(index);
         writer
-            .create_namespace(&namespace_id, &shape.actor())
+            .with_actor(shape.actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         if shape.rows == Rows::Dense {

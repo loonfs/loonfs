@@ -6,8 +6,8 @@
 //! differently, and its replay commits report the conflict.
 
 use crate::{
-    AccessState, ActorId, AttributeChanges, DeleteOptions, ListOptions, LoonFs, Namespace,
-    PutFileOptions, ReplayForkResponse, Writable,
+    AccessState, AttributeChanges, DeleteOptions, ListOptions, LoonFs, Namespace, PutFileOptions,
+    ReplayForkResponse, Writable,
 };
 use futures::future::BoxFuture;
 use futures::FutureExt;
@@ -21,10 +21,6 @@ use loonfs_types::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tempfile::TempDir;
-
-fn actor() -> ActorId {
-    loonfs_test_support::test_actor()
-}
 
 /// Each conflict of a replay commit, as its kind and its path in the fork.
 type Report = Vec<(MergeConflictKind, Option<String>)>;
@@ -57,27 +53,19 @@ impl History {
             .writer_id(writer_id("rebase-writer"))
             .build()
             .await
-            .expect("runtime");
+            .expect("runtime")
+            .with_actor(loonfs_test_support::test_actor());
         let [main_id, fork_id] = ["main", "main-fork"].map(namespace_id);
-        runtime
-            .create_namespace(&main_id, &actor())
-            .await
-            .expect("main");
+        runtime.create_namespace(&main_id).await.expect("main");
         let main = runtime.open_namespace(&main_id).expect("open main");
-        main.put_file("/x.txt", b"base", &actor())
-            .await
-            .expect("seed");
+        main.put_file("/x.txt", b"base").await.expect("seed");
         set_attribute(&main, "/x.txt", "base").await;
-        main.create_directory("/d", &actor())
-            .await
-            .expect("seed a directory");
+        main.create_directory("/d").await.expect("seed a directory");
         for path in files {
-            main.put_file(path, b"base", &actor())
-                .await
-                .expect("seed a file");
+            main.put_file(path, b"base").await.expect("seed a file");
         }
         runtime
-            .fork_namespace(&main_id, &fork_id, &actor())
+            .fork_namespace(&main_id, &fork_id)
             .await
             .expect("fork");
         let fork = runtime.open_namespace(&fork_id).expect("open the fork");
@@ -100,12 +88,7 @@ impl History {
             None => {
                 let new_fork_id = namespace_id("main-rebase");
                 self.runtime
-                    .fork_namespace_for_rebase(
-                        self.main.id(),
-                        self.fork.id(),
-                        &new_fork_id,
-                        &actor(),
-                    )
+                    .fork_namespace_for_rebase(self.main.id(), self.fork.id(), &new_fork_id)
                     .await
                     .expect("the rebase's new fork");
                 self.runtime
@@ -113,10 +96,7 @@ impl History {
                     .expect("open the new fork")
             }
         };
-        let replayed = new_fork
-            .replay_fork(self.fork.id(), &actor())
-            .await
-            .expect("replay");
+        let replayed = new_fork.replay_fork(self.fork.id()).await.expect("replay");
         self.reports.push(summary(&replayed));
         self.new_fork = Some(new_fork);
     }
@@ -138,7 +118,7 @@ impl History {
         }
         let new_fork = self.new_fork.as_ref().expect("the new fork");
         self.main
-            .merge_fork(new_fork.id(), &actor())
+            .merge_fork(new_fork.id())
             .await
             .expect("merge the new fork");
         (tree(&self.main).await, self.reports)
@@ -166,7 +146,7 @@ impl History {
 
     async fn create_directory(&mut self, path: &str) {
         self.fork
-            .create_directory(path, &actor())
+            .create_directory(path)
             .await
             .expect("create a directory");
         self.split_here().await;
@@ -176,14 +156,14 @@ impl History {
     /// sequence.
     async fn delete(&mut self, path: &str) -> (InodeId, CommitSeq) {
         let inode_id = self.fork.stat(path).await.expect("stat").inode_id;
-        let deleted = self.fork.delete_path(path, &actor()).await.expect("delete");
+        let deleted = self.fork.delete_path(path).await.expect("delete");
         self.split_here().await;
         (inode_id, deleted.committed_seq)
     }
 
     async fn restore(&mut self, (inode_id, deletion_seq): (InodeId, CommitSeq)) {
         self.fork
-            .restore_deleted(inode_id, deletion_seq, &actor())
+            .restore_deleted(inode_id, deletion_seq)
             .await
             .expect("restore");
         self.split_here().await;
@@ -195,7 +175,6 @@ async fn delete_tree(namespace: &Namespace<Writable>, path: &str) {
     namespace
         .delete_path_with_options(
             path,
-            &actor(),
             &DeleteOptions {
                 behavior: DeleteDirectoryBehavior::Recursive,
                 ..DeleteOptions::default()
@@ -266,7 +245,7 @@ fn summary(replayed: &ReplayForkResponse) -> Report {
             (
                 conflict.kind,
                 conflict
-                    .ours
+                    .source
                     .as_ref()
                     .map(|version| version.path.to_string()),
             )
@@ -284,7 +263,6 @@ async fn write(namespace: &Namespace<Writable>, path: &str, bytes: &[u8]) {
         .put_file_with_options(
             path,
             bytes,
-            &actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..PutFileOptions::default()
@@ -299,7 +277,6 @@ async fn set_attribute(namespace: &Namespace<Writable>, path: &str, owner: &str)
     namespace
         .update_attributes(
             path,
-            &actor(),
             AttributeChanges {
                 set: BTreeMap::from([(attribute_key("owner"), attribute_text(owner))]),
                 ..AttributeChanges::default()
@@ -311,13 +288,13 @@ async fn set_attribute(namespace: &Namespace<Writable>, path: &str, owner: &str)
 
 async fn set_access(namespace: &Namespace<Writable>, path: &str, access: AccessState) {
     namespace
-        .update_access(path, &actor(), access)
+        .update_access(path, access)
         .await
         .expect("set access");
 }
 
 async fn rename(namespace: &Namespace<Writable>, from: &str, to: &str) {
-    namespace.move_path(from, to, &actor()).await.expect("move");
+    namespace.move_path(from, to).await.expect("move");
 }
 
 /// Access with a grant of `rights` to the principal `team`.
@@ -414,14 +391,10 @@ fn restore_then_delete(split: bool) -> BoxFuture<'static, History> {
     async move {
         let mut history = History::new(split).await;
         let x = history.fork.stat("/x.txt").await.expect("stat").inode_id;
-        let deleted = history
-            .fork
-            .delete_path("/x.txt", &actor())
-            .await
-            .expect("delete");
+        let deleted = history.fork.delete_path("/x.txt").await.expect("delete");
         history
             .main
-            .merge_fork(history.fork.id(), &actor())
+            .merge_fork(history.fork.id())
             .await
             .expect("merge the delete");
         write(&history.main, "/other.txt", b"main").await;
@@ -441,7 +414,7 @@ fn content_conflict_then_back(split: bool) -> BoxFuture<'static, History> {
         history.write("/x.txt", b"fork-1").await;
         history
             .fork
-            .restore_revision("/x.txt", RevisionNo(1), &actor())
+            .restore_revision("/x.txt", RevisionNo(1))
             .await
             .expect("restore the first revision");
         history.split_here().await;
@@ -491,11 +464,7 @@ fn file_in_a_directory_whose_move_is_skipped(split: bool) -> BoxFuture<'static, 
 fn move_into_a_deleted_directory_then_write(split: bool) -> BoxFuture<'static, History> {
     async move {
         let mut history = History::new(split).await;
-        history
-            .main
-            .delete_path("/d", &actor())
-            .await
-            .expect("delete");
+        history.main.delete_path("/d").await.expect("delete");
         history.rename("/x.txt", "/d/x.txt").await;
         history.write("/d/x.txt", b"fork-2").await;
         history
@@ -658,11 +627,7 @@ fn access_beside_a_content_conflict(split: bool) -> BoxFuture<'static, History> 
 fn move_into_a_deleted_directory_then_a_free_name(split: bool) -> BoxFuture<'static, History> {
     async move {
         let mut history = History::new(split).await;
-        history
-            .main
-            .delete_path("/d", &actor())
-            .await
-            .expect("delete");
+        history.main.delete_path("/d").await.expect("delete");
         history.rename("/x.txt", "/d/x.txt").await;
         history.write("/d/x.txt", b"fork-2").await;
         history.rename("/d/x.txt", "/y.txt").await;
@@ -733,11 +698,7 @@ fn file_moved_out_of_a_deleted_directory(split: bool) -> BoxFuture<'static, Hist
 fn file_that_main_deleted(split: bool) -> BoxFuture<'static, History> {
     async move {
         let mut history = History::new(split).await;
-        history
-            .main
-            .delete_path("/x.txt", &actor())
-            .await
-            .expect("delete");
+        history.main.delete_path("/x.txt").await.expect("delete");
         history.write("/x.txt", b"fork-1").await;
         history.set_attribute("/x.txt", "fork").await;
         history.rename("/x.txt", "/y.txt").await;
@@ -1032,7 +993,7 @@ async fn refused_merge(history: &History) -> (u64, (MergeConflictKind, Option<St
     let before = tree(&history.main).await;
     let error = history
         .main
-        .merge_fork(history.fork.id(), &actor())
+        .merge_fork(history.fork.id())
         .await
         .expect_err("the merge conflicts");
     let crate::Error::Core(crate::CoreError::MergeConflict {
@@ -1048,7 +1009,7 @@ async fn refused_merge(history: &History) -> (u64, (MergeConflictKind, Option<St
         "the merge applies nothing"
     );
     let path = conflict
-        .ours
+        .source
         .as_ref()
         .map(|version| version.path.to_string());
     (conflict_count, (conflict.kind, path))

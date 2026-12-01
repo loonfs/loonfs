@@ -15,7 +15,6 @@ use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{
     BlockingStore, KeyPredicate, MetadataMapStore, OperationSelector, RecordingStore,
 };
-use loonfs_test_support::test_actor;
 use std::assert_matches;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,7 +34,7 @@ async fn session_steps_index_publishes_and_lifecycle_changes_then_cost_nothing()
     let namespace_id = namespace_id("index-changes");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -47,7 +46,7 @@ async fn session_steps_index_publishes_and_lifecycle_changes_then_cost_nothing()
         .expect("open");
     for index in 0..2 {
         let commit = held
-            .put_file(&format!("/note-{index}"), b"needle", &test_actor())
+            .put_file(&format!("/note-{index}"), b"needle")
             .await
             .expect("publish");
         server
@@ -112,11 +111,7 @@ async fn enabling_an_empty_namespace_holds_it_and_session_steps_build_without_a_
     let held_id = namespace_id("empty-held");
     let unheld_id = namespace_id("empty-unheld");
     for id in [&held_id, &unheld_id] {
-        server
-            .runtime
-            .create_namespace(id, &test_actor())
-            .await
-            .expect("create");
+        server.runtime.create_namespace(id).await.expect("create");
     }
     let held = server
         .scheduler
@@ -174,7 +169,7 @@ async fn session_steps_that_dont_build_leave_the_index_backfilling() {
     let namespace_id = namespace_id("built-elsewhere");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -184,9 +179,7 @@ async fn session_steps_that_dont_build_leave_the_index_backfilling() {
         .open(&namespace_id)
         .await
         .expect("open");
-    held.put_file("/note", b"needle", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/note", b"needle").await.expect("publish");
     server.enable_index(&namespace_id).await;
     store.reset();
     for _ in 0..3 {
@@ -222,7 +215,7 @@ async fn a_session_written_at_every_interval_is_indexed_at_every_interval_and_st
     let namespace_id = namespace_id("steady");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     server.enable_index(&namespace_id).await;
@@ -233,7 +226,7 @@ async fn a_session_written_at_every_interval_is_indexed_at_every_interval_and_st
             .open(&namespace_id)
             .await
             .expect("open")
-            .put_file(&format!("/note-{index}"), b"needle", &test_actor())
+            .put_file(&format!("/note-{index}"), b"needle")
             .await
             .expect("publish");
         server
@@ -274,14 +267,14 @@ async fn session_steps_finish_a_backfill_without_a_local_commit_before_closing()
     let (writer, now_ms) = seed_writer(&shared).await;
     let namespace_id = namespace_id("pending-backfill");
     writer
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let session = writer.open_namespace(&namespace_id).expect("open");
     let files = super::super::MAX_GREP_STEPS_PER_INDEX_STEP + 4;
     for index in 0..files {
         session
-            .put_file(&format!("/file-{index}"), b"needle", &test_actor())
+            .put_file(&format!("/file-{index}"), b"needle")
             .await
             .expect("publish");
     }
@@ -364,7 +357,7 @@ async fn pending_reorganization_keeps_an_idle_session_open() {
     let namespace_id = namespace_id("pending-reorganization");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -380,7 +373,6 @@ async fn pending_reorganization_keeps_an_idle_session_open() {
         held.put_file(
             &format!("/file-{index}"),
             b"the quick brown fox jumps over the lazy dog",
-            &test_actor(),
         )
         .await
         .expect("publish");
@@ -474,7 +466,7 @@ async fn an_index_publication_refused_for_an_undated_segment_fails_the_step() {
     let namespace_id = namespace_id("undated-index");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -484,9 +476,7 @@ async fn an_index_publication_refused_for_an_undated_segment_fails_the_step() {
         .open(&namespace_id)
         .await
         .expect("open");
-    held.put_file("/note", b"needle", &test_actor())
-        .await
-        .expect("commit");
+    held.put_file("/note", b"needle").await.expect("commit");
     undated.store(true, Ordering::SeqCst);
     server.enable_index(&namespace_id).await;
     server.scheduler.run_due_steps().await;
@@ -540,7 +530,7 @@ async fn an_index_publication_refused_for_inputs_gone_counts_no_failure() {
     let namespace_id = namespace_id("replaced-index");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -550,9 +540,7 @@ async fn an_index_publication_refused_for_inputs_gone_counts_no_failure() {
         .open(&namespace_id)
         .await
         .expect("open");
-    held.put_file("/note", b"needle", &test_actor())
-        .await
-        .expect("commit");
+    held.put_file("/note", b"needle").await.expect("commit");
     server.enable_index(&namespace_id).await;
     gate.block_next();
     tokio::join!(server.scheduler.run_due_steps(), async {

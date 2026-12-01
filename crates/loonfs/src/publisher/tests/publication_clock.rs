@@ -43,7 +43,7 @@ async fn a_request_sent_again_replays_a_published_commit_after_its_content_proof
     .writer(store.clone())
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer

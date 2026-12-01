@@ -41,8 +41,8 @@ fn merge_merges_a_fork_and_abandons_a_conflicting_session_against_a_server() {
 
     // Both namespaces change `/a.txt`, so the fork's next merge conflicts,
     // and the default resolver leaves the session failed.
-    put(sandbox, "/a.txt", b"ours");
-    put("demo", "/a.txt", b"theirs");
+    put(sandbox, "/a.txt", b"source");
+    put("demo", "/a.txt", b"target");
     let failed = harness.run(&["--json", "merge", "demo", "--source", sandbox]);
 
     assert_failure(&failed);
@@ -51,7 +51,7 @@ fn merge_merges_a_fork_and_abandons_a_conflicting_session_against_a_server() {
     assert_eq!(status["status"], "failed", "{data}");
     assert_eq!(status["failure"]["kind"], "unresolved", "{data}");
     assert_eq!(
-        status["reports"][0]["conflicts"][0]["ours"]["path"],
+        status["reports"][0]["conflicts"][0]["source"]["path"],
         "/a.txt"
     );
     let new_fork_id = status["fork_id"]
@@ -104,5 +104,5 @@ fn merge_merges_a_fork_and_abandons_a_conflicting_session_against_a_server() {
         let new_fork_id = new_fork_id.as_str().expect("new fork ID");
         assert_failure(&harness.run(&["namespace", "show", new_fork_id]));
     }
-    assert_eq!(harness.run(&["cat", "/a.txt"]).stdout, b"theirs");
+    assert_eq!(harness.run(&["cat", "/a.txt"]).stdout, b"target");
 }

@@ -164,9 +164,12 @@ pub(super) fn human_maintenance_ran(ran: &MaintenanceRan) -> String {
                 "metadata maintenance for {}: {} ({} compaction units published)",
                 metadata.namespace_id,
                 match metadata.outcome {
-                    MetadataMaintenanceOutcome::CaughtUp => "caught up",
-                    MetadataMaintenanceOutcome::Due => "work still due, run again later",
-                    MetadataMaintenanceOutcome::Unknown => "outcome unknown to this CLI",
+                    MetadataMaintenanceOutcome::CaughtUp => "caught up".to_owned(),
+                    MetadataMaintenanceOutcome::Due => "work still due, run again later".to_owned(),
+                    MetadataMaintenanceOutcome::DueAt { due_at_ms } => {
+                        format!("the fold comes due at {}", format_utc_ms(due_at_ms))
+                    }
+                    MetadataMaintenanceOutcome::Unknown => "outcome unknown to this CLI".to_owned(),
                 },
                 metadata.compaction_units,
             )];
@@ -179,11 +182,6 @@ pub(super) fn human_maintenance_ran(ran: &MaintenanceRan) -> String {
                 }
                 .to_owned()
             }));
-            lines.extend(
-                metadata
-                    .next_due_at_ms
-                    .map(|due_at_ms| format!("the fold comes due at {}", format_utc_ms(due_at_ms))),
-            );
             lines.join("\n")
         }
         RunMaintenanceJobResponse::Gc(gc) => {
@@ -312,7 +310,7 @@ pub(super) fn human_grep_index_status(response: &GrepIndex) -> String {
 pub(super) fn human_due_maintenance(response: &DueMaintenanceResponse) -> String {
     let DueMaintenance {
         fold,
-        compaction,
+        compaction_due,
         retention_advance,
     } = response.maintenance;
     let fold = match fold {
@@ -332,11 +330,11 @@ pub(super) fn human_due_maintenance(response: &DueMaintenanceResponse) -> String
     let mut lines = vec![
         format!("due maintenance for {}", response.namespace_id),
         format!("fold: {fold}"),
-        format!("compaction: {}", due(compaction)),
+        format!("compaction: {}", due(compaction_due)),
         format!("retention advance: {retention_advance}"),
     ];
-    if let Some(index) = response.index {
-        lines.push(format!("index: {}", due(index)));
+    if let Some(grep_index_due) = response.grep_index_due {
+        lines.push(format!("grep index: {}", due(grep_index_due)));
     }
     lines.join("\n")
 }
@@ -496,9 +494,9 @@ fn merge_conflict_line(conflict: &MergeConflict) -> String {
         MergeConflictKind::Dependency => "dependency",
     };
     let version = conflict
-        .ours
+        .source
         .as_ref()
-        .or(conflict.theirs.as_ref())
+        .or(conflict.target.as_ref())
         .or(conflict.base.as_ref());
     match version {
         Some(version) => format!("conflict: {kind} {}", version.path),

@@ -665,10 +665,11 @@ pub trait ObjectStore: Send + Sync + Debug {
     ///
     /// The default sends one create. A provider store sends it again under
     /// one operation deadline. An earlier send may have written the object,
-    /// so a create that was sent again and finds the key occupied reads the
-    /// object, and succeeds when its bytes equal `bytes`. Any other object
-    /// returns [`ObjectStoreError::PreconditionFailed`], as an occupied key
-    /// does for a create that was sent once. When the key is empty again, or
+    /// so a create that was sent again and is then refused, because the key
+    /// is occupied or for any other reason, reads the object, and succeeds
+    /// when its bytes equal `bytes`. Any other object returns the refusal,
+    /// which is [`ObjectStoreError::PreconditionFailed`] for an occupied
+    /// key, as for a create that was sent once. When the key is empty, or
     /// the read fails, the write's outcome isn't known, and the call returns
     /// a transport failure.
     async fn put_if_absent_retried(&self, key: &str, bytes: Bytes) -> Result<ObjectMetadata> {

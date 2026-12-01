@@ -57,7 +57,6 @@ async fn due(router: &axum::Router, namespace_id: &NamespaceId) -> (StatusCode, 
 /// compaction is due, through a runtime that shuts down before the test's
 /// app starts, so no writer session compacts the namespaces on its own.
 async fn write_delta_runs(store: SharedObjectStore, namespaces: &[&NamespaceId]) {
-    let actor = loonfs_test_support::test_actor();
     let writer = LoonFs::builder_with_store(store, loonfs::Context::Service)
         .writer_id(writer_id("history-writer"))
         .config(loonfs::RuntimeConfig {
@@ -66,17 +65,18 @@ async fn write_delta_runs(store: SharedObjectStore, namespaces: &[&NamespaceId])
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = writer.clone();
     for namespace_id in namespaces {
         writer
-            .create_namespace(namespace_id, &actor)
+            .create_namespace(namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer.open_namespace(namespace_id).expect("open namespace");
         for index in 0..DEFAULT_MAX_DELTA_RUNS.get() + 2 {
             namespace
-                .put_file(&format!("/file-{index}"), b"body", &actor)
+                .put_file(&format!("/file-{index}"), b"body")
                 .await
                 .expect("put a file");
             // Each fold publishes the commit as its own delta run.
@@ -160,7 +160,7 @@ async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
     store.reset();
     let (status, body) = run(&router, &namespace, r#"{"kind":"metadata"}"#).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["outcome"], "caught_up");
+    assert_eq!(body["outcome"]["kind"], "caught_up");
     let units = body["compaction_units"]
         .as_u64()
         .expect("a count of compaction units");
@@ -222,7 +222,7 @@ async fn a_metadata_run_that_doesnt_build_reports_only_the_fold_and_the_due_repo
     store.reset();
     let (status, body) = run(&router, &namespace, r#"{"kind":"metadata"}"#).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["outcome"], "caught_up", "{body}");
+    assert_eq!(body["outcome"]["kind"], "caught_up", "{body}");
     assert_eq!(body["compaction_units"], 0, "{body}");
     assert_eq!(
         store.count(OperationSelector::Put),
@@ -232,7 +232,7 @@ async fn a_metadata_run_that_doesnt_build_reports_only_the_fold_and_the_due_repo
     );
     let (status, body) = due(&router, &namespace).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["compaction"], true, "{body}");
+    assert_eq!(body["compaction_due"], true, "{body}");
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 
@@ -250,7 +250,7 @@ async fn runtime_jobs_and_the_due_report_return_fixed_codes_for_a_missing_and_a_
     let deleted = namespace_id("deleted");
     state
         .runtime
-        .create_namespace(&deleted, &loonfs_test_support::test_actor())
+        .create_namespace(&deleted)
         .await
         .expect("create namespace");
     state
@@ -309,7 +309,7 @@ async fn a_pool_run_collects_the_pool_and_rejects_a_missing_or_invalid_pool() {
     .expect("app");
     let pool_id = state
         .runtime
-        .create_namespace(&namespace_id("pooled"), &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id("pooled"))
         .await
         .expect("create namespace")
         .pool_id;
@@ -484,15 +484,14 @@ async fn a_maintenance_job_for_a_namespace_another_runtime_writes_claims_it() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let namespace_id = namespace_id("written-elsewhere");
-    let actor = loonfs_test_support::test_actor();
     let other = loonfs::test_support::writer(store.clone(), "other-runtime").await;
     other
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let session = other.open_namespace(&namespace_id).expect("open namespace");
     session
-        .put_file("/tail.txt", b"tail", &actor)
+        .put_file("/tail.txt", b"tail")
         .await
         .expect("a commit in the tail");
     let epoch = || async {
@@ -528,7 +527,7 @@ async fn a_maintenance_job_for_a_namespace_another_runtime_writes_claims_it() {
         "the job claims the namespace"
     );
     let fenced = session
-        .put_file("/later.txt", b"later", &actor)
+        .put_file("/later.txt", b"later")
         .await
         .expect_err("the displaced writer's next commit");
     assert_eq!(fenced.code(), loonfs::ErrorCode::WriterFenced);
@@ -582,11 +581,11 @@ async fn the_due_report_of_an_idle_namespace_costs_the_same_with_or_without_a_se
             let mut report = serde_json::json!({
                 "namespace_id": "idle",
                 "fold": {"due": "on_wal_growth"},
-                "compaction": false,
+                "compaction_due": false,
                 "retention_advance": {"due": "no_window"},
             });
             if let Some(index) = index {
-                report["index"] = serde_json::json!(index);
+                report["grep_index_due"] = serde_json::json!(index);
             }
             report
         };
@@ -611,7 +610,7 @@ async fn the_due_report_of_an_idle_namespace_costs_the_same_with_or_without_a_se
         // runtime's fold did.
         let writer = sessions.open(&namespace).await.expect("open the session");
         writer
-            .put_file("/second", b"body", &loonfs_test_support::test_actor())
+            .put_file("/second", b"body")
             .await
             .expect("put a file");
         writer.fold_wal().await.expect("fold the tail");
@@ -687,15 +686,14 @@ async fn an_enable_that_doesnt_build_leaves_no_session() {
 /// Writes one commit to a new namespace and folds it, through a runtime
 /// that shuts down before the test's app starts.
 async fn write_one_folded_commit(store: SharedObjectStore, namespace_id: &NamespaceId) {
-    let actor = loonfs_test_support::test_actor();
     let writer = loonfs::test_support::writer(store, "history-writer").await;
     writer
-        .create_namespace(namespace_id, &actor)
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");
     namespace
-        .put_file("/file", b"body", &actor)
+        .put_file("/file", b"body")
         .await
         .expect("put a file");
     namespace.fold_wal().await.expect("fold the tail");
@@ -723,7 +721,7 @@ async fn the_due_report_of_an_initializing_namespace_is_not_found() {
     let writer = loonfs::test_support::writer(store.clone(), "creator").await;
     store.fail_all();
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect_err("the activation's put fails");
     store.clear();
@@ -779,7 +777,7 @@ fn edited_install_body(build: &Build, edit: impl FnOnce(&mut serde_json::Value))
 
 /// The output segment descriptors of `build`, a compaction unit's result.
 fn output_segments(build: &Build) -> Vec<MetadataSegmentRef> {
-    let InstallBuild::MetadataCompaction {
+    let InstallBuild::Compaction {
         output_segments, ..
     } = InstallBuild::from(build)
     else {
@@ -886,7 +884,10 @@ async fn an_install_job_claims_installs_a_builders_unit_and_refuses_it_again() {
     assert_eq!(installed["outcome"]["manifest_no"], after.manifest_no.0);
     assert_eq!(after.writer_epoch.0, before.writer_epoch.0 + 1, "one claim");
     let (_, due) = due(&router, &namespace).await;
-    assert_eq!(installed["outcome"]["compaction_due"], due["compaction"]);
+    assert_eq!(
+        installed["outcome"]["compaction_due"],
+        due["compaction_due"]
+    );
     let reader = builder(store.clone(), &namespace).await;
     for index in 0..DEFAULT_MAX_DELTA_RUNS.get() + 2 {
         let file = reader
@@ -960,7 +961,7 @@ async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_body_before_a
     for (route, body, expected) in [
         (
             &namespace,
-            r#"{"kind":"install","build":{"kind":"metadata_compaction"}}"#.to_owned(),
+            r#"{"kind":"install","build":{"kind":"compaction"}}"#.to_owned(),
             (StatusCode::BAD_REQUEST, "invalid_request"),
         ),
         (

@@ -1409,7 +1409,7 @@ fn external_remote_profile_executes_through_http() {
             "created_at_ms": json_data(&fork)["created_at_ms"],
             "created_by": "loonfs-cli",
             "fork_basis": {
-                "source_namespace_id": "demo",
+                "parent_namespace_id": "demo",
                 "fork_point_seq": 0,
                 "fork_point_snapshot_id": json_data(&fork)["fork_basis"]["fork_point_snapshot_id"]
             },

@@ -9,8 +9,8 @@ use crate::publisher::MergeReservation;
 use crate::runtime_core::HeadConfirmation;
 use crate::trace::{self, operation_span};
 use crate::{
-    ActorId, Commit, CommitId, Consistency, CoreError, Error, MergeConflict, MergeForkOptions,
-    Mode, Namespace, NamespaceId, NextMergeRangeResponse, Result, Writable,
+    Commit, CommitId, Consistency, CoreError, Error, MergeConflict, MergeForkOptions, Mode,
+    Namespace, NamespaceId, NextMergeRangeResponse, Result, Writable,
 };
 use futures::future::BoxFuture;
 use loonfs_core::limits::{MAX_CONTENTION_ATTEMPTS, OPERATION_SNAPSHOT_TTL_MS};
@@ -51,9 +51,10 @@ pub(crate) struct PlannedCommit<R = ()> {
 /// request, with the range that its first plan resolved, and the result.
 #[derive(Debug)]
 pub struct MergeReport<T> {
-    /// The caller's request, with `after_seq` and `through_seq` set to the
-    /// range of the first plan, or the caller's request as it was when the
-    /// call failed before a plan resolved a range.
+    /// The caller's request, with `actor_id` set to the handle's actor, and
+    /// with `after_seq` and `through_seq` set to the range of the first
+    /// plan. A call that failed before a plan resolved a range leaves the
+    /// range as the caller sent it.
     pub request: MergeRequest,
     /// The merge's commit, or the replay commit's response, or the error.
     pub result: Result<T>,
@@ -75,7 +76,7 @@ pub(crate) enum MergeOutcome<R = ()> {
 impl<M: Mode> Namespace<M> {
     /// Returns where the fork `source_namespace_id`'s next merge into this
     /// namespace starts, without planning the merge
-    /// ([API section 6.15](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#615-get-merges)).
+    /// ([API section 6.15](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#615-get-mergesnext)).
     ///
     /// The response has the fork point, the fork's head, the fork's newest
     /// merge into this namespace, and the fork sequence that the next merge
@@ -131,12 +132,8 @@ impl Namespace<Writable> {
     /// through the fork's head, as one commit.
     ///
     /// See [`Self::merge_fork_with_options`].
-    pub async fn merge_fork(
-        &self,
-        source_namespace_id: &NamespaceId,
-        actor: &ActorId,
-    ) -> Result<Commit> {
-        self.merge_fork_with_options(source_namespace_id, actor, &MergeForkOptions::default())
+    pub async fn merge_fork(&self, source_namespace_id: &NamespaceId) -> Result<Commit> {
+        self.merge_fork_with_options(source_namespace_id, &MergeForkOptions::default())
             .await
     }
 
@@ -165,7 +162,6 @@ impl Namespace<Writable> {
     pub async fn merge_fork_with_options(
         &self,
         source_namespace_id: &NamespaceId,
-        actor: &ActorId,
         options: &MergeForkOptions,
     ) -> Result<Commit> {
         self.merge(MergeRequest {
@@ -173,7 +169,7 @@ impl Namespace<Writable> {
             through_seq: options.through_seq,
             after_seq: None,
             commit_id: options.commit_id.clone().unwrap_or_else(CommitId::generate),
-            actor_id: actor.clone(),
+            actor_id: self.core.mutation_actor()?.clone(),
             message: options.message.clone(),
         })
         .await
@@ -189,11 +185,13 @@ impl Namespace<Writable> {
     /// form, because the report's request has the range that the first plan
     /// resolved, and sending that request plans the same merge, as a plan
     /// again after a stale plan does. A range that no longer starts where
-    /// the fork's next merge starts returns `merge_range_conflict`.
+    /// the fork's next merge starts returns `merge_range_conflict`. The merge
+    /// records this handle's actor, which replaces `request.actor_id`.
     pub async fn merge(&self, mut request: MergeRequest) -> MergeReport<Commit> {
         let result = trace::in_operation(
             operation_span!(self.core, "merge_fork", self.namespace_id),
             async {
+                request.actor_id = self.core.mutation_actor()?.clone();
                 let planned = self.plan_merge(&request, None).await?;
                 let (MergeOutcome::Found { commit, .. } | MergeOutcome::Committed { commit, .. }) =
                     self.commit_merge(&mut request, planned, |request, reservation| {

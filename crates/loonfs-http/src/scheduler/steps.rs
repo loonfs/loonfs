@@ -25,7 +25,7 @@ enum Close {
     /// The session is idle, and nothing else is due. `metadata_settled` is
     /// whether the session's metadata needs no more steps: the metadata step
     /// in the same run found it caught up, or the session has no current
-    /// writer position, so its metadata waits for a `metadata` operation.
+    /// writer position, so its metadata waits for a `metadata` job.
     Idle { metadata_settled: bool },
     /// The session can't maintain its namespace any more, because it was
     /// closed, or its namespace is gone.
@@ -95,7 +95,7 @@ impl Scheduler {
     /// fold age that its last step reported, whatever the position (see
     /// [`metadata_due`]). A session without a position isn't writing,
     /// so otherwise its namespace's metadata waits for a `metadata`
-    /// operation, as a namespace without a session does. A session that was
+    /// job, as a namespace without a session does. A session that was
     /// closed, or whose namespace is gone, closes as soon as no caller has its
     /// handle. A session that another writer fenced gets no step and no
     /// close, so it stays in the table and the host doesn't claim the
@@ -222,7 +222,7 @@ impl Scheduler {
                             // the scheduler retries the step on its backoff,
                             // until its backoff reaches the cap. Then the
                             // session closes, and its work waits for the
-                            // namespace's next session or an operation.
+                            // namespace's next session or a job.
                             let at_cap = |call: MaintenanceCall| {
                                 call.retry(&held.host_state)
                                     .is_some_and(|retry| self.backoff_at_cap(retry))
@@ -253,8 +253,8 @@ impl Scheduler {
             metadata_retry_interval_ms = config.metadata_retry_interval_ms.get(),
             round_interval_ms = config.round_interval_ms.get(),
             max_concurrent_maintenance = config.max_concurrent_maintenance.get(),
-            collection_pass = config.collection_pass,
-            send_operations = config.send_operations,
+            makes_collection_pass = config.makes_collection_pass,
+            sends_jobs = config.sends_jobs,
             writer_builds,
             builds_grep_index = inner.grep.is_some() && writer_builds,
             "maintenance scheduler started"

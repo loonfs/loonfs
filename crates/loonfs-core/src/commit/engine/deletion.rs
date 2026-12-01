@@ -32,9 +32,9 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// Deletion publishes a new manifest with the same writer-session checks as
     /// [`Self::publish_batch`]. Fenced sessions fail before accessing the store,
     /// and a put that another writer's claim won fences the session. A
-    /// session without its writer epoch claims it first, and the deletion
-    /// then starts from the claim's discovery, so it checks the expected head
-    /// after the claim. A deletion first checks the request's expected head
+    /// session without its writer epoch acquires it first, and the deletion
+    /// then starts from the acquisition's discovery, so it checks the expected
+    /// head after the acquisition. A deletion first checks the request's expected head
     /// against the position's head, then folds what arrived in the WAL tail
     /// since the deletion's ordinary fold, and then publishes the tombstone
     /// over the fold's manifest (see [`NamespaceStore::delete_namespace`](crate::namespace::store::NamespaceStore::delete_namespace)).

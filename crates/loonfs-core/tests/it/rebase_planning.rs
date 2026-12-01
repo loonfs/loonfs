@@ -374,8 +374,8 @@ impl Family {
 async fn a_rebase_whose_changes_all_apply_replays_them_into_the_new_fork() {
     let family = Family::new().await;
     family.write(&family.fork, "/new/c.txt", b"c").await;
-    family.write(&family.fork, "/docs/a.txt", b"ours").await;
-    family.write(&family.main, "/other.txt", b"theirs").await;
+    family.write(&family.fork, "/docs/a.txt", b"source").await;
+    family.write(&family.main, "/other.txt", b"target").await;
     let created = family.create_rebase().await;
     // The fork was made at main's sequence 2, after main's two seeding
     // commits, and the rebase forks main's head after `/other.txt`.
@@ -408,8 +408,8 @@ async fn a_rebase_whose_changes_all_apply_replays_them_into_the_new_fork() {
         );
     }
     for (path, bytes) in [
-        ("/docs/a.txt", &b"ours"[..]),
-        ("/other.txt", b"theirs"),
+        ("/docs/a.txt", &b"source"[..]),
+        ("/other.txt", b"target"),
         ("/new/c.txt", b"c"),
     ] {
         assert_eq!(
@@ -422,7 +422,7 @@ async fn a_rebase_whose_changes_all_apply_replays_them_into_the_new_fork() {
     family.merge_into_main(&family.rebase, "merge-1").await;
     assert_eq!(
         family.bytes(&family.main, "/docs/a.txt").await.as_deref(),
-        Some(&b"ours"[..])
+        Some(&b"source"[..])
     );
     assert_eq!(
         family.bytes(&family.main, "/new/c.txt").await.as_deref(),
@@ -435,12 +435,12 @@ async fn a_rebase_whose_changes_all_apply_replays_them_into_the_new_fork() {
 /// fork's version, and the new fork's version, while the fork's other
 /// change applies.
 #[tokio::test]
-async fn a_content_conflict_is_skipped_and_reported_with_base_ours_and_theirs() {
+async fn a_content_conflict_is_skipped_and_reported_with_base_source_and_target() {
     let family = Family::new().await;
     let base = family.version(&family.main, "/docs/a.txt").await;
-    family.write(&family.main, "/docs/a.txt", b"theirs").await;
-    family.write(&family.fork, "/docs/a.txt", b"ours").await;
-    family.write(&family.fork, "/docs/b.txt", b"ours").await;
+    family.write(&family.main, "/docs/a.txt", b"target").await;
+    family.write(&family.fork, "/docs/a.txt", b"source").await;
+    family.write(&family.fork, "/docs/b.txt", b"source").await;
     family.create_rebase().await;
 
     let replay = family.replay("replay-1", None).await.expect("replay");
@@ -451,25 +451,26 @@ async fn a_content_conflict_is_skipped_and_reported_with_base_ours_and_theirs() 
             inode_id,
             kind: MergeConflictKind::Content,
             base: Some(base),
-            ours: Some(family.version(&family.fork, "/docs/a.txt").await),
-            theirs: Some(family.version(&family.rebase, "/docs/a.txt").await),
+            source: Some(family.version(&family.fork, "/docs/a.txt").await),
+            target: Some(family.version(&family.rebase, "/docs/a.txt").await),
+            dependency: None,
         }]
     );
     assert_eq!(
         family.bytes(&family.rebase, "/docs/a.txt").await.as_deref(),
-        Some(&b"theirs"[..]),
+        Some(&b"target"[..]),
         "the new fork keeps main's version of the conflicting file"
     );
     assert_eq!(
         family.bytes(&family.rebase, "/docs/b.txt").await.as_deref(),
-        Some(&b"ours"[..])
+        Some(&b"source"[..])
     );
 }
 
 /// Checks that a directory create that conflicts on its name is skipped,
 /// and that the creates below it get `dependency` entries after it, in
 /// parent-before-child order, each with the skipped directory's version in
-/// the fork as `theirs`.
+/// the fork as `dependency`.
 #[tokio::test]
 async fn a_skipped_directory_create_skips_its_children_with_dependency_entries() {
     let family = Family::new().await;
@@ -481,7 +482,14 @@ async fn a_skipped_directory_create_skips_its_children_with_dependency_entries()
     let conflicts = replay.conflicts;
     let entries: Vec<_> = conflicts
         .iter()
-        .map(|conflict| (conflict.kind, conflict.inode_id, conflict.theirs.clone()))
+        .map(|conflict| {
+            (
+                conflict.kind,
+                conflict.inode_id,
+                conflict.target.clone(),
+                conflict.dependency.clone(),
+            )
+        })
         .collect();
     assert_eq!(
         entries,
@@ -490,15 +498,18 @@ async fn a_skipped_directory_create_skips_its_children_with_dependency_entries()
                 MergeConflictKind::Name,
                 family.inode(&family.fork, "/new").await,
                 Some(family.version(&family.main, "/new").await),
+                None,
             ),
             (
                 MergeConflictKind::Dependency,
                 family.inode(&family.fork, "/new/sub").await,
+                None,
                 Some(family.version(&family.fork, "/new").await),
             ),
             (
                 MergeConflictKind::Dependency,
                 family.inode(&family.fork, "/new/sub/c.txt").await,
+                None,
                 Some(family.version(&family.fork, "/new/sub").await),
             ),
         ]
@@ -514,12 +525,12 @@ async fn a_skipped_directory_create_skips_its_children_with_dependency_entries()
 /// applying. The fork moves `/docs/a.txt` out of `/docs` to a name that main
 /// took, and then deletes `/docs`. The move is a `name` conflict, and the
 /// delete of `/docs`, which would delete the file in the new fork, is a
-/// `dependency` entry whose `theirs` is the file's version in the fork, so
+/// `dependency` entry whose `dependency` is the file's version in the fork, so
 /// the new fork still has `/docs` with the file in it.
 #[tokio::test]
 async fn a_skipped_move_keeps_its_old_directorys_delete_from_applying() {
     let family = Family::new().await;
-    family.write(&family.main, "/taken.txt", b"theirs").await;
+    family.write(&family.main, "/taken.txt", b"target").await;
     family
         .fixture(&family.fork)
         .move_path("/docs/a.txt", "/taken.txt", None)
@@ -537,7 +548,14 @@ async fn a_skipped_move_keeps_its_old_directorys_delete_from_applying() {
     let entries: Vec<_> = replay
         .conflicts
         .into_iter()
-        .map(|conflict| (conflict.kind, conflict.inode_id, conflict.theirs))
+        .map(|conflict| {
+            (
+                conflict.kind,
+                conflict.inode_id,
+                conflict.target,
+                conflict.dependency,
+            )
+        })
         .collect();
     assert_eq!(
         entries,
@@ -546,10 +564,12 @@ async fn a_skipped_move_keeps_its_old_directorys_delete_from_applying() {
                 MergeConflictKind::Name,
                 family.inode(&family.fork, "/taken.txt").await,
                 Some(family.version(&family.main, "/taken.txt").await),
+                None,
             ),
             (
                 MergeConflictKind::Dependency,
                 family.inode(&family.main, "/docs").await,
+                None,
                 Some(moved),
             ),
         ]
@@ -586,14 +606,14 @@ async fn skip_the_restore_of_docs(family: &Family) -> (InodeId, Replay) {
         )
         .await
         .expect("restore /docs");
-    family.write(&family.fork, "/docs/a.txt", b"ours").await;
+    family.write(&family.fork, "/docs/a.txt", b"source").await;
     family.create_rebase().await;
     family
         .replay("replay-1", Some(deleted.committed_seq))
         .await
         .expect("replay the delete");
     family
-        .write(&family.rebase, "/docs/new.txt", b"theirs")
+        .write(&family.rebase, "/docs/new.txt", b"target")
         .await;
     let replay = family.replay("replay-2", None).await.expect("replay");
     (directory, replay)
@@ -609,7 +629,14 @@ async fn a_skipped_directory_restore_skips_the_changes_below_it() {
     let entries: Vec<_> = replay
         .conflicts
         .into_iter()
-        .map(|conflict| (conflict.kind, conflict.inode_id, conflict.theirs))
+        .map(|conflict| {
+            (
+                conflict.kind,
+                conflict.inode_id,
+                conflict.target,
+                conflict.dependency,
+            )
+        })
         .collect();
     assert_eq!(
         entries,
@@ -618,10 +645,12 @@ async fn a_skipped_directory_restore_skips_the_changes_below_it() {
                 MergeConflictKind::Name,
                 directory,
                 Some(family.version(&family.rebase, "/docs").await),
+                None,
             ),
             (
                 MergeConflictKind::Dependency,
                 family.inode(&family.fork, "/docs/a.txt").await,
+                None,
                 Some(family.version(&family.fork, "/docs").await),
             ),
         ]
@@ -644,7 +673,7 @@ async fn a_change_below_a_restore_that_an_earlier_replay_skipped_is_a_visibility
     let entries: Vec<_> = replay
         .conflicts
         .into_iter()
-        .map(|conflict| (conflict.kind, conflict.inode_id, conflict.theirs))
+        .map(|conflict| (conflict.kind, conflict.inode_id, conflict.target))
         .collect();
     assert_eq!(
         entries,
@@ -730,8 +759,8 @@ async fn a_rebase_in_two_pieces_continues_into_the_same_new_fork() {
 #[tokio::test]
 async fn a_retry_of_a_replay_commit_returns_its_report() {
     let family = Family::new().await;
-    family.write(&family.main, "/docs/a.txt", b"theirs").await;
-    family.write(&family.fork, "/docs/a.txt", b"ours").await;
+    family.write(&family.main, "/docs/a.txt", b"target").await;
+    family.write(&family.fork, "/docs/a.txt", b"source").await;
     family.create_rebase().await;
 
     let replay = family.replay("replay-1", None).await.expect("replay");
@@ -768,7 +797,7 @@ async fn a_resolvers_commit_between_pieces_makes_its_row_foreign_for_the_next_pi
     assert_eq!(
         conflicts
             .iter()
-            .map(|conflict| (conflict.kind, conflict.theirs.clone()))
+            .map(|conflict| (conflict.kind, conflict.target.clone()))
             .collect::<Vec<_>>(),
         [(
             MergeConflictKind::Content,
@@ -793,7 +822,7 @@ async fn a_replay_reads_main_through_the_snapshot_after_the_new_fork_compacts() 
     let family = Family::new().await;
     family.write(&family.fork, "/docs/a.txt", b"merged").await;
     let merged = family.merge_into_main(&family.fork, "merge-1").await;
-    family.write(&family.main, "/other.txt", b"theirs").await;
+    family.write(&family.main, "/other.txt", b"target").await;
     family
         .fixture(&family.fork)
         .delete_path("/docs", None)
@@ -812,7 +841,7 @@ async fn a_replay_reads_main_through_the_snapshot_after_the_new_fork_compacts() 
     assert!(family.entry(&family.rebase, "/docs").await.is_none());
     assert_eq!(
         family.bytes(&family.rebase, "/other.txt").await.as_deref(),
-        Some(&b"theirs"[..])
+        Some(&b"target"[..])
     );
 }
 
@@ -823,7 +852,7 @@ async fn a_replay_reads_main_through_the_snapshot_after_the_new_fork_compacts() 
 #[tokio::test]
 async fn a_subtree_change_on_main_before_the_rebase_is_found_through_the_snapshot() {
     let family = Family::new().await;
-    family.write(&family.main, "/docs/new.txt", b"theirs").await;
+    family.write(&family.main, "/docs/new.txt", b"target").await;
     family
         .fixture(&family.fork)
         .delete_path("/docs", None)
@@ -835,7 +864,7 @@ async fn a_subtree_change_on_main_before_the_rebase_is_found_through_the_snapsho
     let entries: Vec<_> = replay
         .conflicts
         .into_iter()
-        .map(|conflict| (conflict.kind, conflict.inode_id, conflict.theirs))
+        .map(|conflict| (conflict.kind, conflict.inode_id, conflict.target))
         .collect();
     assert_eq!(
         entries,
@@ -850,7 +879,7 @@ async fn a_subtree_change_on_main_before_the_rebase_is_found_through_the_snapsho
             .bytes(&family.rebase, "/docs/new.txt")
             .await
             .as_deref(),
-        Some(&b"theirs"[..])
+        Some(&b"target"[..])
     );
 }
 
@@ -988,8 +1017,8 @@ async fn a_merge_of_two_replay_pieces_covers_both_and_closes_the_fork() {
 #[tokio::test]
 async fn a_replay_piece_whose_every_change_conflicted_is_covered() {
     let family = Family::new().await;
-    family.write(&family.main, "/docs/a.txt", b"theirs").await;
-    let last = family.write(&family.fork, "/docs/a.txt", b"ours").await;
+    family.write(&family.main, "/docs/a.txt", b"target").await;
+    let last = family.write(&family.fork, "/docs/a.txt", b"source").await;
     family.create_rebase().await;
     let replay = family.replay("replay-1", None).await.expect("replay");
     assert_eq!(replay.conflicts.len(), 1);
@@ -1004,7 +1033,7 @@ async fn a_replay_piece_whose_every_change_conflicted_is_covered() {
     );
     assert_eq!(
         family.bytes(&family.main, "/docs/a.txt").await.as_deref(),
-        Some(&b"theirs"[..])
+        Some(&b"target"[..])
     );
 }
 
@@ -1096,8 +1125,8 @@ async fn the_split_hint_of_a_new_forks_merge_counts_its_covered_range() {
 #[tokio::test]
 async fn a_split_hint_through_a_piece_with_no_operation_is_admitted() {
     let family = Family::new().await;
-    family.write(&family.main, "/docs/a.txt", b"theirs").await;
-    family.write(&family.fork, "/docs/a.txt", b"ours").await;
+    family.write(&family.main, "/docs/a.txt", b"target").await;
+    family.write(&family.fork, "/docs/a.txt", b"source").await;
     family.create_rebase().await;
     let replay = family.replay("replay-1", None).await.expect("replay");
     assert_eq!(replay.conflicts.len(), 1);

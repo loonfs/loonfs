@@ -252,11 +252,7 @@ async fn serving_and_maintaining_enables_queries_and_disables_per_namespace() {
         .runtime
         .open_namespace(&namespace_id)
         .expect("open the namespace on the server's runtime")
-        .put_file(
-            "/note.txt",
-            b"automatic needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/note.txt", b"automatic needle\n")
         .await
         .expect("write file");
     assert_eq!(watermark(&store, &namespace_id).await, CommitSeq(0));
@@ -354,23 +350,20 @@ async fn one_round_after_restart_resumes_stale_and_mid_backfill_namespaces() {
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let stale = NamespaceId::parse("restart-stale").expect("namespace id");
     let backfill = NamespaceId::parse("restart-backfill").expect("namespace id");
     for namespace_id in [&stale, &backfill] {
         writer
-            .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("create namespace");
     }
     let stale_writer = writer.open_namespace(&stale).expect("open namespace");
     let backfill_writer = writer.open_namespace(&backfill).expect("open namespace");
     stale_writer
-        .put_file(
-            "/indexed.txt",
-            b"indexed before restart\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/indexed.txt", b"indexed before restart\n")
         .await
         .expect("write indexed file");
     for index in 0..3 {
@@ -378,7 +371,6 @@ async fn one_round_after_restart_resumes_stale_and_mid_backfill_namespaces() {
             .put_file(
                 &format!("/backfill-{index}.txt"),
                 format!("mid-backfill needle {index}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write backfill file");
@@ -393,11 +385,7 @@ async fn one_round_after_restart_resumes_stale_and_mid_backfill_namespaces() {
         .expect("enable stale namespace");
     drive_worker_to_current(&worker, &stale_writer, GramIndexBuildPolicy::default()).await;
     stale_writer
-        .put_file(
-            "/tail.txt",
-            b"stale steady needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/tail.txt", b"stale steady needle\n")
         .await
         .expect("write unindexed tail");
 
@@ -529,11 +517,7 @@ async fn a_server_that_serves_no_queries_keeps_the_index_built() {
     // the backfill, and the next round builds it up to the namespace's
     // head.
     namespace
-        .put_file(
-            "/note.txt",
-            b"unserved needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/note.txt", b"unserved needle\n")
         .await
         .expect("write file");
     assert_eq!(enable_grep(&router, &namespace_id).await, StatusCode::OK);
@@ -553,8 +537,8 @@ async fn a_server_that_serves_no_queries_keeps_the_index_built() {
         .expect("settle the server writer");
 }
 
-/// Checks that a server that composes grep, with `collection_pass` and
-/// `send_operations` off, lists nothing, serves the index routes, and
+/// Checks that a server that composes grep, with `makes_collection_pass` and
+/// `sends_jobs` off, lists nothing, serves the index routes, and
 /// builds the index of a
 /// namespace whose session it keeps: the enable claims the namespace as its
 /// writer, and the session steps build the index up to the head.
@@ -565,16 +549,12 @@ async fn a_server_without_rounds_builds_the_index_of_its_own_sessions() {
     writer
         .open_namespace(&namespace_id)
         .expect("open namespace")
-        .put_file(
-            "/note.txt",
-            b"unindexed needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/note.txt", b"unindexed needle\n")
         .await
         .expect("write file");
     let mut config = test_config(temp_dir.path(), Some(true));
-    config.scheduler.collection_pass = false;
-    config.scheduler.send_operations = false;
+    config.scheduler.makes_collection_pass = false;
+    config.scheduler.sends_jobs = false;
     let (router, server) = app(config).await;
     assert!(maintains_grep_index(&server));
     let report = server.scheduler.run_round().await;
@@ -622,10 +602,11 @@ async fn seed_namespace(
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = NamespaceId::parse(name).expect("namespace id");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     (store, writer, namespace_id)
@@ -653,7 +634,7 @@ fn test_config(store_root: &Path, serve_queries: Option<bool>) -> HostConfig {
 }
 
 /// Runs one maintenance round and then the session steps, whose index steps
-/// build for the sessions that the round's operations opened or marked, so
+/// build for the sessions that the round's jobs opened or marked, so
 /// the durable state read next is the state that the round and the steps
 /// left.
 async fn round(server: &Host) {
@@ -872,6 +853,7 @@ async fn grep_writer(store: &SharedObjectStore, actor: &str) -> LoonFs<Writable>
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// The api.md section 2.1 example is the reference deployment's document with

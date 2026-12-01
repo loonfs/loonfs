@@ -35,24 +35,22 @@ async fn a_replay_and_its_retry_fold_nothing() {
         .writer_id(writer_id("rebase-writer"))
         .build()
         .await
-        .expect("runtime");
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let [main_id, fork_id, rebase_id] = ["main", "main-fork", "main-rebase"].map(namespace_id);
-    runtime
-        .create_namespace(&main_id, &actor())
-        .await
-        .expect("main");
+    runtime.create_namespace(&main_id).await.expect("main");
     let main = runtime.open_namespace(&main_id).expect("open main");
-    main.put_file("/a.txt", b"a", &actor()).await.expect("seed");
+    main.put_file("/a.txt", b"a").await.expect("seed");
     runtime
-        .fork_namespace(&main_id, &fork_id, &actor())
+        .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
     let fork = runtime.open_namespace(&fork_id).expect("open the fork");
-    fork.put_file("/b.txt", b"b", &actor())
+    fork.put_file("/b.txt", b"b")
         .await
         .expect("write in the fork");
     runtime
-        .fork_namespace_for_rebase(&main_id, &fork_id, &rebase_id, &actor())
+        .fork_namespace_for_rebase(&main_id, &fork_id, &rebase_id)
         .await
         .expect("the rebase's new fork");
     let rebase = runtime
@@ -65,7 +63,7 @@ async fn a_replay_and_its_retry_fold_nothing() {
     let maintenance = runtime.maintenance();
     let unfolded = manifest_nos(&maintenance, [&fork_id, &rebase_id]).await;
     let replayed = rebase
-        .replay_fork_with_options(&fork_id, &actor(), &options)
+        .replay_fork_with_options(&fork_id, &options)
         .await
         .expect("the replay");
     assert_eq!(replayed.conflicts, Vec::new());
@@ -78,13 +76,13 @@ async fn a_replay_and_its_retry_fold_nothing() {
     assert_eq!(file.bytes, b"b");
     for namespace in [&fork, &rebase] {
         namespace
-            .put_file("/later.txt", b"later", &actor())
+            .put_file("/later.txt", b"later")
             .await
             .expect("a later commit");
     }
     let before = manifest_nos(&maintenance, [&fork_id, &rebase_id]).await;
     let retried = rebase
-        .replay_fork_with_options(&fork_id, &actor(), &options)
+        .replay_fork_with_options(&fork_id, &options)
         .await
         .expect("the retry");
     assert_eq!(retried.conflicts, Vec::new());
@@ -94,6 +92,35 @@ async fn a_replay_and_its_retry_fold_nothing() {
     );
 }
 
+/// Checks that a replay request records the actor of the handle that
+/// replays it, when the request names another actor, and that the report's
+/// request has the handle's actor.
+#[tokio::test]
+async fn a_replay_request_records_the_actor_of_its_handle() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let runtime = runtime_on(store, "rebase-writer").await;
+    let (fork_id, rebase_id) = rebase_with_one_conflict(&runtime).await;
+    let handle_actor = ActorId::parse("handle-actor").expect("actor id");
+    let rebase = runtime
+        .open_namespace(&rebase_id)
+        .expect("open the new fork")
+        .with_actor(handle_actor.clone());
+    let report = rebase
+        .replay(MergeRequest {
+            source_namespace_id: fork_id,
+            through_seq: None,
+            after_seq: None,
+            commit_id: CommitId::parse("replay-as-the-handle").expect("commit id"),
+            actor_id: ActorId::parse("request-actor").expect("actor id"),
+            message: None,
+        })
+        .await;
+    let replayed = report.result.expect("the replay");
+    assert_eq!(replayed.commit.committed_by, handle_actor);
+    assert_eq!(report.request.actor_id, handle_actor);
+}
+
 /// Builds a runtime on `store` with the writer `writer`.
 async fn runtime_on(store: Arc<LocalFsStore>, writer: &str) -> LoonFs<Writable> {
     LoonFs::builder_with_store(store, crate::Context::Service)
@@ -101,6 +128,7 @@ async fn runtime_on(store: Arc<LocalFsStore>, writer: &str) -> LoonFs<Writable> 
         .build()
         .await
         .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Creates `main` with `/a.txt`, forks it as `main-fork`, changes `/a.txt` in
@@ -109,16 +137,11 @@ async fn runtime_on(store: Arc<LocalFsStore>, writer: &str) -> LoonFs<Writable> 
 /// new fork's ID.
 async fn rebase_with_one_conflict(runtime: &LoonFs<Writable>) -> (NamespaceId, NamespaceId) {
     let [main_id, fork_id, rebase_id] = ["main", "main-fork", "main-rebase"].map(namespace_id);
-    runtime
-        .create_namespace(&main_id, &actor())
-        .await
-        .expect("main");
+    runtime.create_namespace(&main_id).await.expect("main");
     let main = runtime.open_namespace(&main_id).expect("open main");
-    main.put_file("/a.txt", b"base", &actor())
-        .await
-        .expect("seed");
+    main.put_file("/a.txt", b"base").await.expect("seed");
     runtime
-        .fork_namespace(&main_id, &fork_id, &actor())
+        .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
     let fork = runtime.open_namespace(&fork_id).expect("open the fork");
@@ -126,14 +149,14 @@ async fn rebase_with_one_conflict(runtime: &LoonFs<Writable>) -> (NamespaceId, N
         behavior: DestinationBehavior::Replace,
         ..PutFileOptions::default()
     };
-    fork.put_file_with_options("/a.txt", b"ours", &actor(), &replace)
+    fork.put_file_with_options("/a.txt", b"source", &replace)
         .await
         .expect("change the file in the fork");
-    main.put_file_with_options("/a.txt", b"theirs", &actor(), &replace)
+    main.put_file_with_options("/a.txt", b"target", &replace)
         .await
         .expect("change the file in main");
     runtime
-        .fork_namespace_for_rebase(&main_id, &fork_id, &rebase_id, &actor())
+        .fork_namespace_for_rebase(&main_id, &fork_id, &rebase_id)
         .await
         .expect("the rebase's new fork");
     (fork_id, rebase_id)
@@ -152,7 +175,7 @@ async fn replay(
     runtime
         .open_namespace(rebase_id)
         .expect("open the new fork")
-        .replay_fork_with_options(fork_id, &actor(), &options)
+        .replay_fork_with_options(fork_id, &options)
         .await
         .expect("the replay")
 }
@@ -211,21 +234,16 @@ async fn a_rebase_of_a_fork_below_its_own_floor_creates_nothing() {
     let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let (runtime, clock) = writer_with_offset_clock(store.clone(), "rebase-writer").await;
     let [main_id, fork_id, rebase_id] = ["main", "main-fork", "main-rebase"].map(namespace_id);
-    runtime
-        .create_namespace(&main_id, &actor())
-        .await
-        .expect("main");
+    runtime.create_namespace(&main_id).await.expect("main");
     let main = runtime.open_namespace(&main_id).expect("open main");
-    main.put_file("/a.txt", b"a", &actor()).await.expect("seed");
+    main.put_file("/a.txt", b"a").await.expect("seed");
     runtime
-        .fork_namespace(&main_id, &fork_id, &actor())
+        .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
     let fork = runtime.open_namespace(&fork_id).expect("open the fork");
     for path in ["/b.txt", "/c.txt"] {
-        fork.put_file(path, b"b", &actor())
-            .await
-            .expect("write in the fork");
+        fork.put_file(path, b"b").await.expect("write in the fork");
     }
     let maintenance = runtime.maintenance();
     fork.fold_wal().await.expect("fold the fork");
@@ -233,13 +251,13 @@ async fn a_rebase_of_a_fork_below_its_own_floor_creates_nothing() {
         .past_the_grace_window(fork.advance_retention_floor())
         .await
         .expect("advance the fork's floor");
-    main.put_file("/later.txt", b"later", &actor())
+    main.put_file("/later.txt", b"later")
         .await
         .expect("a commit in main's tail");
     let before = manifest_nos(&maintenance, [&main_id, &fork_id]).await;
 
     let error = runtime
-        .fork_namespace_for_rebase(&main_id, &fork_id, &rebase_id, &actor())
+        .fork_namespace_for_rebase(&main_id, &fork_id, &rebase_id)
         .await
         .expect_err("the fork's floor");
     assert_eq!(error.code(), ErrorCode::BelowRetentionFloor);
@@ -287,25 +305,22 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
         .writer_id(writer_id("rebase-writer"))
         .build()
         .await
-        .expect("runtime");
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let [main_id, fork_id, rebase_id] = ["main", "main-fork", "main-rebase"].map(namespace_id);
-    runtime
-        .create_namespace(&main_id, &actor())
-        .await
-        .expect("main");
+    runtime.create_namespace(&main_id).await.expect("main");
     let main = runtime.open_namespace(&main_id).expect("open main");
     for path in ["/d/x.txt", "/d/y.txt"] {
-        main.put_file(path, b"a", &actor()).await.expect("seed");
+        main.put_file(path, b"a").await.expect("seed");
     }
     runtime
-        .fork_namespace(&main_id, &fork_id, &actor())
+        .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
     let fork = runtime.open_namespace(&fork_id).expect("open the fork");
     let deleted = fork
         .delete_path_with_options(
             "/d",
-            &actor(),
             &DeleteOptions {
                 behavior: DeleteDirectoryBehavior::Recursive,
                 ..DeleteOptions::default()
@@ -316,7 +331,7 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
     drop(fork);
     runtime.drain().await.expect("end the fork's session");
     runtime
-        .fork_namespace_for_rebase(&main_id, &fork_id, &rebase_id, &actor())
+        .fork_namespace_for_rebase(&main_id, &fork_id, &rebase_id)
         .await
         .expect("the rebase's new fork");
     let rebase = runtime
@@ -344,7 +359,7 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
     assert_eq!(record.source_through_seq, deleted.committed_seq);
     assert_eq!(report, Vec::new());
     rebase
-        .put_file("/d/new.txt", b"new", &actor())
+        .put_file("/d/new.txt", b"new")
         .await
         .expect("another writer of the new fork");
 
@@ -368,7 +383,7 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
     let kinds: Vec<_> = replanned
         .report
         .iter()
-        .map(|conflict| (conflict.kind, conflict.ours.is_none()))
+        .map(|conflict| (conflict.kind, conflict.source.is_none()))
         .collect();
     assert_eq!(kinds, [(MergeConflictKind::Subtree, true)]);
     rebase

@@ -14,7 +14,6 @@ use loonfs_test_support::ids::{attribute_key, attribute_text, writer_id};
 use loonfs_test_support::stores::{
     BlockingStore, KeyPredicate, MetadataMapStore, OperationSelector,
 };
-use loonfs_test_support::test_actor;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -50,12 +49,10 @@ async fn segment_keys(store: &impl ObjectStore, namespace: &NamespaceId) -> BTre
 
 /// Creates `namespace` with [`SHARED_FILE`] in it.
 async fn create_namespace_with_shared_file(seed: &LoonFs<Writable>, namespace: &NamespaceId) {
-    seed.create_namespace(namespace, &test_actor())
-        .await
-        .expect("namespace");
+    seed.create_namespace(namespace).await.expect("namespace");
     seed.open_namespace(namespace)
         .expect("open namespace")
-        .put_file(SHARED_FILE, SHARED_FILE.as_bytes(), &test_actor())
+        .put_file(SHARED_FILE, SHARED_FILE.as_bytes())
         .await
         .expect("the shared file");
 }
@@ -67,7 +64,6 @@ async fn change_shared_file(seed: &LoonFs<Writable>, fork: &NamespaceId) {
         .put_file_with_options(
             SHARED_FILE,
             FORKED_CONTENT,
-            &test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()
@@ -86,7 +82,6 @@ async fn annotate_shared_file(
     namespace
         .update_attributes(
             SHARED_FILE,
-            &test_actor(),
             AttributeChanges {
                 set: BTreeMap::from([(attribute_key(key), attribute_text(value))]),
                 ..Default::default()
@@ -107,7 +102,7 @@ async fn fold_twice(seed: &LoonFs<Writable>, namespace: &NamespaceId) {
         .expect("annotate the shared file");
     for path in FOLDED_FILES {
         seed_namespace
-            .put_file(path, path.as_bytes(), &test_actor())
+            .put_file(path, path.as_bytes())
             .await
             .expect("file");
         seed_maintenance
@@ -163,7 +158,7 @@ async fn select_old_segments(
 /// waits.
 async fn claim(namespace: &Namespace<Writable>) {
     namespace
-        .create_directory("/claimed", &test_actor())
+        .create_directory("/claimed")
         .await
         .expect("the session claims the namespace");
 }
@@ -177,6 +172,7 @@ async fn seed_runtime(store: Arc<AgedBlockingStore>) -> LoonFs<Writable> {
         .build()
         .await
         .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Opens a runtime on `store` under `name`, which caches no segment of the
@@ -189,6 +185,7 @@ async fn cold_runtime(store: Arc<AgedBlockingStore>, name: &str) -> LoonFs<Writa
         .build()
         .await
         .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Waits until the plan's segment read is blocked, replaces the manifest of
@@ -307,9 +304,7 @@ async fn a_merge_planned_on_a_replaced_manifest_commits_on_the_current_one() {
     create_namespace_with_shared_file(&seed, &namespace).await;
     // The fork keeps the manifest before the folds below, so the collection
     // can remove the folds' segments once a compaction replaces them.
-    seed.fork_namespace(&namespace, &fork, &test_actor())
-        .await
-        .expect("fork");
+    seed.fork_namespace(&namespace, &fork).await.expect("fork");
     change_shared_file(&seed, &fork).await;
     fold_twice(&seed, &namespace).await;
     seed.shutdown().await.expect("end the seed writer");
@@ -319,8 +314,7 @@ async fn a_merge_planned_on_a_replaced_manifest_commits_on_the_current_one() {
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
     claim(&namespace_writer).await;
     store.block_next();
-    let actor = test_actor();
-    let merge = namespace_writer.merge_fork(&fork, &actor);
+    let merge = namespace_writer.merge_fork(&fork);
     let (merged, ()) = tokio::join!(
         merge,
         replace_and_collect(&store, &writer, &namespace_writer)
@@ -344,11 +338,9 @@ async fn a_replay_planned_on_a_replaced_manifest_commits_on_the_current_one() {
     let (store, old_segments) = aged_blocking_store(directory.path(), &rebase);
     let seed = seed_runtime(store.clone()).await;
     create_namespace_with_shared_file(&seed, &main).await;
-    seed.fork_namespace(&main, &fork, &test_actor())
-        .await
-        .expect("fork");
+    seed.fork_namespace(&main, &fork).await.expect("fork");
     change_shared_file(&seed, &fork).await;
-    seed.fork_namespace_for_rebase(&main, &fork, &rebase, &test_actor())
+    seed.fork_namespace_for_rebase(&main, &fork, &rebase)
         .await
         .expect("the rebase's new fork");
     fold_twice(&seed, &rebase).await;
@@ -359,8 +351,7 @@ async fn a_replay_planned_on_a_replaced_manifest_commits_on_the_current_one() {
     let rebase_writer = writer.open_namespace(&rebase).expect("open the new fork");
     claim(&rebase_writer).await;
     store.block_next();
-    let actor = test_actor();
-    let replay = rebase_writer.replay_fork(&fork, &actor);
+    let replay = rebase_writer.replay_fork(&fork);
     let (replayed, ()) = tokio::join!(replay, replace_and_collect(&store, &writer, &rebase_writer));
     let replayed = replayed.expect("the replay commits on the current manifest");
     assert_eq!(replayed.conflicts, Vec::new());
@@ -382,11 +373,10 @@ async fn a_merge_plan_that_finds_a_segment_missing_under_the_current_manifest_re
         .writer_id(writer_id("seed"))
         .build()
         .await
-        .expect("seed writer");
+        .expect("seed writer")
+        .with_actor(loonfs_test_support::test_actor());
     create_namespace_with_shared_file(&seed, &namespace).await;
-    seed.fork_namespace(&namespace, &fork, &test_actor())
-        .await
-        .expect("fork");
+    seed.fork_namespace(&namespace, &fork).await.expect("fork");
     change_shared_file(&seed, &fork).await;
     let inherited = segment_keys(store.as_ref(), &namespace).await;
     fold_twice(&seed, &namespace).await;
@@ -403,10 +393,11 @@ async fn a_merge_plan_that_finds_a_segment_missing_under_the_current_manifest_re
         .writer_id(writer_id("cold-writer"))
         .build()
         .await
-        .expect("cold writer");
+        .expect("cold writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
     expect_code(
-        namespace_writer.merge_fork(&fork, &test_actor()).await,
+        namespace_writer.merge_fork(&fork).await,
         ErrorCode::NamespaceCorrupt,
     );
     writer.shutdown().await.expect("shut down the writer");
@@ -430,13 +421,12 @@ async fn a_fork_whose_sources_layout_segment_is_missing_reports_corruption() {
         .writer_id(writer_id("seed"))
         .build()
         .await
-        .expect("seed writer");
-    seed.create_namespace(&source, &test_actor())
-        .await
-        .expect("namespace");
+        .expect("seed writer")
+        .with_actor(loonfs_test_support::test_actor());
+    seed.create_namespace(&source).await.expect("namespace");
     seed.open_namespace(&source)
         .expect("open the source")
-        .put_file(SHARED_FILE, &[b's'; 1024], &test_actor())
+        .put_file(SHARED_FILE, &[b's'; 1024])
         .await
         .expect("the shared file");
     seed.open_namespace(&source)
@@ -446,7 +436,7 @@ async fn a_fork_whose_sources_layout_segment_is_missing_reports_corruption() {
         .expect("fold the shared file");
     seed.open_namespace(&source)
         .expect("open the source")
-        .append_file(SHARED_FILE, b" and more", &test_actor())
+        .append_file(SHARED_FILE, b" and more")
         .await
         .expect("append to the shared file");
     let current = loonfs_core::test_support::namespace_store(store.clone(), &source)
@@ -473,9 +463,10 @@ async fn a_fork_whose_sources_layout_segment_is_missing_reports_corruption() {
         .writer_id(writer_id("forker"))
         .build()
         .await
-        .expect("forking runtime");
+        .expect("forking runtime")
+        .with_actor(loonfs_test_support::test_actor());
     expect_code(
-        forker.fork_namespace(&source, &fork, &test_actor()).await,
+        forker.fork_namespace(&source, &fork).await,
         ErrorCode::NamespaceCorrupt,
     );
     forker

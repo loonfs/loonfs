@@ -46,7 +46,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         depends_on: &HashMap<InodeId, Vec<InodeId>>,
     ) -> Result<MergeOperations> {
         let edges = self.edges().await?;
-        let mut order = Order::new(&self.plans, holders, depends_on, edges, self.theirs.view());
+        let mut order = Order::new(&self.plans, holders, depends_on, edges, self.target.view());
         order.run().await?;
         let mut operations = order.operations;
         operations.extend(
@@ -84,7 +84,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 None => {}
             }
         }
-        let view = self.theirs.view();
+        let view = self.target.view();
         let mut edges = HashMap::new();
         for start in starts {
             let mut inode_id = start;
@@ -133,7 +133,7 @@ struct Order<'p, 'v, S: ObjectStore + ?Sized> {
     depends_on: &'p HashMap<InodeId, Vec<InodeId>>,
     /// The merged-into namespace at its head, where a temporary name has to
     /// be free.
-    theirs: MetadataView<'v, 'v, S>,
+    target: MetadataView<'v, 'v, S>,
     /// Each inode's edge as the operations so far leave it, starting from
     /// the merged-into namespace's edges.
     edges: HashMap<InodeId, Edge>,
@@ -175,7 +175,7 @@ impl<'p, 'v, S: ObjectStore + ?Sized> Order<'p, 'v, S> {
         holders: &'p HashMap<InodeId, InodeId>,
         depends_on: &'p HashMap<InodeId, Vec<InodeId>>,
         edges: HashMap<InodeId, Edge>,
-        theirs: MetadataView<'v, 'v, S>,
+        target: MetadataView<'v, 'v, S>,
     ) -> Self {
         let mut pending_creates = HashSet::new();
         let mut pending_moves = HashMap::new();
@@ -198,7 +198,7 @@ impl<'p, 'v, S: ObjectStore + ?Sized> Order<'p, 'v, S> {
             plans,
             holders,
             depends_on,
-            theirs,
+            target,
             edges,
             pending_creates,
             pending_moves,
@@ -499,7 +499,7 @@ impl<'p, 'v, S: ObjectStore + ?Sized> Order<'p, 'v, S> {
             let placed = self.edges.values().any(|(parent, placed)| {
                 *parent == directory && NameKey::for_display_name(placed) == key
             });
-            if !placed && self.theirs.visible_child(directory, &key).await?.is_none() {
+            if !placed && self.target.visible_child(directory, &key).await?.is_none() {
                 return Ok(name);
             }
         }

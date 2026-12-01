@@ -161,7 +161,7 @@ impl Maintenance {
                     self.core.now_ms(),
                 );
                 let current = anchor.current_manifest();
-                let compaction = self.engine(namespace_id).metadata_compaction_due(current);
+                let compaction_due = self.engine(namespace_id).metadata_compaction_due(current);
                 let retention_advance = namespace
                     .retention_advance_due(
                         current,
@@ -170,7 +170,7 @@ impl Maintenance {
                     .await?;
                 Ok(DueMaintenance {
                     fold,
-                    compaction,
+                    compaction_due,
                     retention_advance,
                 })
             },

@@ -63,9 +63,13 @@ impl Fixture {
             ..crate::RuntimeConfig::default()
         })
         .monotonic_timer(Arc::new(ManualClock::new(0)));
-        let writer = configure(builder).build().await.expect("build writer");
+        let writer = configure(builder)
+            .build()
+            .await
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
@@ -351,11 +355,7 @@ async fn write_until_compaction_waits<'a>(
         *files += 1;
         fixture
             .namespace
-            .put_file(
-                &format!("/file-{files}"),
-                b"body",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file(&format!("/file-{files}"), b"body")
             .await
             .expect("put a file");
         fixture
@@ -442,7 +442,8 @@ async fn a_publication_behind_on_both_runs_returns_what_the_writers_load_finds()
         .writer_id(loonfs_test_support::ids::writer_id("rival"))
         .build()
         .await
-        .expect("the rival's runtime");
+        .expect("the rival's runtime")
+        .with_actor(loonfs_test_support::test_actor());
         let runs = std::sync::atomic::AtomicUsize::new(0);
         let (rival_ref, runs_ref, namespace_id) = (&rival, &runs, &fixture.namespace_id);
         let published: crate::Result<()> = publisher
@@ -453,7 +454,7 @@ async fn a_publication_behind_on_both_runs_returns_what_the_writers_load_finds()
                         rival_ref
                             .open_namespace(namespace_id)
                             .expect("open on the rival")
-                            .create_directory("/rival", &loonfs_test_support::test_actor())
+                            .create_directory("/rival")
                             .await
                             .expect("the rival claims with a commit");
                     }
@@ -521,9 +522,7 @@ async fn a_fold_and_a_compaction_never_put_one_manifest_number() {
     .expect("the compaction unit reaches its manifest put");
     bounded(
         Duration::from_secs(10),
-        fixture
-            .namespace
-            .put_file("/during", b"body", &loonfs_test_support::test_actor()),
+        fixture.namespace.put_file("/during", b"body"),
     )
     .await
     .expect("the commit is acknowledged while the unit's put is in flight")
@@ -616,7 +615,8 @@ async fn a_claim_waits_for_a_lane_item_in_flight() {
     .monotonic_timer(Arc::new(ManualClock::new(0)))
     .build()
     .await
-    .expect("build the other writer");
+    .expect("build the other writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace = other
         .open_namespace(&fixture.namespace_id)
         .expect("open a new session");
@@ -859,7 +859,8 @@ async fn a_unit_that_waits_for_a_claim_starts_from_the_kept_position() {
     .monotonic_timer(Arc::new(ManualClock::new(0)))
     .build()
     .await
-    .expect("build the other writer");
+    .expect("build the other writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace = other
         .open_namespace(&fixture.namespace_id)
         .expect("open a new session");
@@ -955,9 +956,10 @@ async fn a_fold_writes_its_segments_once_whatever_publishes_before_its_turn() {
             .monotonic_timer(Arc::new(ManualClock::new(0)))
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -1060,9 +1062,10 @@ async fn a_confirmation_that_finds_the_sessions_own_claim_loads_the_position_wit
             .monotonic_timer(Arc::new(ManualClock::new(0)))
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -1169,9 +1172,10 @@ async fn computed_twice_under_new_epochs(second_from_store: bool) -> crate::Resu
             })
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer

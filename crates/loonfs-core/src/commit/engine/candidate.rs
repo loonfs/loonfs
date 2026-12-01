@@ -111,6 +111,12 @@ impl CommitCandidate {
         self
     }
 
+    /// Uses the handle's actor as the actor that this publication records.
+    pub fn with_actor(mut self, actor: loonfs_types::ActorId) -> Self {
+        self.intent.actor_id = actor;
+        self
+    }
+
     /// Returns the actor of this candidate, which owns content staged for it.
     pub fn actor_id(&self) -> &loonfs_types::ActorId {
         &self.intent.actor_id

@@ -90,12 +90,12 @@ async fn a_retention_advance_expires_every_deletion_at_or_below_the_floor_withou
         .wall_clock(clock.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = writer.clone();
     let namespace_id = namespace_id("expiry");
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -158,16 +158,12 @@ async fn a_retention_advance_expires_every_deletion_at_or_below_the_floor_withou
         "only the deletion above the floor stays in the trash"
     );
     let error = namespace
-        .restore_deleted(deleted_roots(&deleted)[0], deleted.committed_seq, &actor)
+        .restore_deleted(deleted_roots(&deleted)[0], deleted.committed_seq)
         .await
         .expect_err("a restore at the floor");
     assert_eq!(error.code(), ErrorCode::NotDeleted, "{error:?}");
     namespace
-        .restore_deleted(
-            deleted_roots(&above_floor)[0],
-            above_floor.committed_seq,
-            &actor,
-        )
+        .restore_deleted(deleted_roots(&above_floor)[0], above_floor.committed_seq)
         .await
         .expect("a restore above the floor");
 }
@@ -181,11 +177,10 @@ async fn a_retention_advance_expires_every_deletion_at_or_below_the_floor_withou
 async fn a_forks_inherited_deletions_have_expired_and_its_first_write_commits_nothing_else() {
     let temp_dir = tempdir().expect("tempdir");
     let writer = writer(store(temp_dir.path()), "fork-expiry-writer").await;
-    let actor = loonfs_test_support::test_actor();
     let source_id = namespace_id("source");
     let fork_id = namespace_id("fork");
     writer
-        .create_namespace(&source_id, &actor)
+        .create_namespace(&source_id)
         .await
         .expect("create the source");
     let source = writer.open_namespace(&source_id).expect("open the source");
@@ -198,7 +193,7 @@ async fn a_forks_inherited_deletions_have_expired_and_its_first_write_commits_no
         .await
         .expect("delete directories");
     let fork = writer
-        .fork_namespace(&source_id, &fork_id, &actor)
+        .fork_namespace(&source_id, &fork_id)
         .await
         .expect("fork");
     assert_eq!(fork.retention_floor_seq, deleted.committed_seq);
@@ -212,7 +207,7 @@ async fn a_forks_inherited_deletions_have_expired_and_its_first_write_commits_no
     assert!(fork_trash.is_empty(), "{fork_trash:?}");
     let fork_writer = writer.open_namespace(&fork_id).expect("open the fork");
     let error = fork_writer
-        .restore_deleted(deleted_roots(&deleted)[0], deleted.committed_seq, &actor)
+        .restore_deleted(deleted_roots(&deleted)[0], deleted.committed_seq)
         .await
         .expect_err("the fork's first request");
     assert_eq!(error.code(), ErrorCode::NotDeleted, "{error:?}");

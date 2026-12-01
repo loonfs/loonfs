@@ -274,7 +274,7 @@ pub(crate) enum ViewStart {
     /// The session's position, once the store shows that its manifest is
     /// still there, and otherwise the writer's load.
     Position(Box<WriterPosition>),
-    /// The discovery of the session's claim.
+    /// The discovery of the session's acquisition.
     Anchor(Box<WriterAnchor>),
     /// The writer's load: the namespace's current state in the store.
     Load,

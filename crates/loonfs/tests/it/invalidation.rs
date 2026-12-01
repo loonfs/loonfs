@@ -38,6 +38,7 @@ async fn writer_with_cache(
     .build()
     .await
     .expect("build writer")
+    .with_actor(loonfs_test_support::test_actor())
 }
 
 fn tail_replays(recorder: &DefaultMetricsRecorder) -> u64 {
@@ -81,14 +82,14 @@ async fn takeover(
 ) {
     let writer_a = writer_with_cache(store, "writer-a", cache).await;
     writer_a
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer_a = writer_a
         .open_namespace(namespace_id)
         .expect("open namespace");
     namespace_writer_a
-        .put_file("/a1.txt", b"a", &loonfs_test_support::test_actor())
+        .put_file("/a1.txt", b"a")
         .await
         .expect("writer a first put");
 
@@ -97,13 +98,11 @@ async fn takeover(
         .open_namespace(namespace_id)
         .expect("open namespace");
     let takeover = namespace_writer_b
-        .put_file("/b1.txt", b"b", &loonfs_test_support::test_actor())
+        .put_file("/b1.txt", b"b")
         .await
         .expect("writer b takes over the epoch");
     expect_writer_fenced(
-        namespace_writer_a
-            .put_file("/a2.txt", b"a", &loonfs_test_support::test_actor())
-            .await,
+        namespace_writer_a.put_file("/a2.txt", b"a").await,
         "superseded writer surfaces fencing",
     );
     (writer_a, namespace_writer_a, namespace_writer_b, takeover)
@@ -121,7 +120,7 @@ async fn fenced_writer_stays_fenced_instead_of_reacquiring() {
     // The fenced session stays fenced on the next attempt too, and the live
     // writer keeps publishing undisturbed.
     let still_fenced = namespace_writer_a
-        .put_file("/a3.txt", b"a", &loonfs_test_support::test_actor())
+        .put_file("/a3.txt", b"a")
         .await
         .expect_err("fenced session never reacquires on its own");
     assert_matches!(
@@ -143,7 +142,7 @@ async fn fenced_writer_stays_fenced_instead_of_reacquiring() {
     assert_eq!(bytes.entry.head_seq, entry.head_seq);
     assert_eq!(bytes.bytes, b"b");
     namespace_writer_b
-        .put_file("/b2.txt", b"b", &loonfs_test_support::test_actor())
+        .put_file("/b2.txt", b"b")
         .await
         .expect("live writer is not fenced back");
 }
@@ -177,17 +176,16 @@ async fn a_session_behind_another_writer(
     namespace_id: &NamespaceId,
     delete: bool,
 ) -> (LoonFs<Writable>, Namespace<Writable>) {
-    let actor = loonfs_test_support::test_actor();
     let writer_a = writer_with_cache(store_a, "writer-a", |builder| builder).await;
     writer_a
-        .create_namespace(namespace_id, &actor)
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer_a = writer_a
         .open_namespace(namespace_id)
         .expect("open namespace");
     namespace_writer_a
-        .put_file("/a1.txt", b"a", &actor)
+        .put_file("/a1.txt", b"a")
         .await
         .expect("writer a puts a file");
     writer_a
@@ -205,7 +203,7 @@ async fn a_session_behind_another_writer(
         .open_namespace(namespace_id)
         .expect("open namespace");
     namespace_writer_b
-        .put_file("/b1.txt", b"b", &actor)
+        .put_file("/b1.txt", b"b")
         .await
         .expect("writer b takes over the epoch");
     if delete {
@@ -323,9 +321,7 @@ async fn fenced_writer_stays_fenced_with_zero_cache_limits() {
 
     let puts_after_fencing = counting.count(OperationSelector::Put);
     expect_writer_fenced(
-        namespace_writer_a
-            .put_file("/a3.txt", b"a", &loonfs_test_support::test_actor())
-            .await,
+        namespace_writer_a.put_file("/a3.txt", b"a").await,
         "fenced session stays fenced with caches disabled",
     );
     assert_eq!(
@@ -334,7 +330,7 @@ async fn fenced_writer_stays_fenced_with_zero_cache_limits() {
         "a fenced session publishes no manifest"
     );
     namespace_writer_b
-        .put_file("/b2.txt", b"b", &loonfs_test_support::test_actor())
+        .put_file("/b2.txt", b"b")
         .await
         .expect("live writer is not fenced back");
 }
@@ -362,14 +358,13 @@ async fn a_cached_view_at_the_boundary_loads_the_newest_manifest() {
     let namespace = reader.namespace(&namespace_id);
     let writer = writer(store.clone(), "collected-successor-writer").await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    let actor = loonfs_test_support::test_actor();
-    let put = |path: &'static str| namespace_writer.put_file(path, b"file", &actor);
+    let put = |path: &'static str| namespace_writer.put_file(path, b"file");
     put("/file.txt").await.expect("commit file");
     writer.drain().await.expect("drain");
     namespace
@@ -460,15 +455,14 @@ async fn a_refresh_probes_the_wal_before_the_manifest() {
     let namespace = reader.namespace(&namespace_id);
     let writer = writer(store.clone(), "probe-order-writer").await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    let actor = loonfs_test_support::test_actor();
     namespace_writer
-        .put_file("/file.txt", b"file", &actor)
+        .put_file("/file.txt", b"file")
         .await
         .expect("commit file");
     writer.drain().await.expect("drain");
@@ -479,7 +473,7 @@ async fn a_refresh_probes_the_wal_before_the_manifest() {
         .successor()
         .expect("next WAL number");
     namespace_writer
-        .put_file("/next.txt", b"file", &actor)
+        .put_file("/next.txt", b"file")
         .await
         .expect("commit above the view");
     writer.drain().await.expect("drain");
@@ -542,14 +536,13 @@ async fn a_warm_read_rediscovers_when_its_wal_probe_finds_a_collected_gap() {
     let namespace = reader.namespace(&namespace_id);
     let writer = writer(store.clone(), "collected-gap-writer").await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    let actor = loonfs_test_support::test_actor();
-    let put = |path: &'static str| namespace_writer.put_file(path, b"file", &actor);
+    let put = |path: &'static str| namespace_writer.put_file(path, b"file");
     put("/cached.txt").await.expect("first put");
     writer.drain().await.expect("drain");
     namespace.stat("/cached.txt").await.expect("cache a view");
@@ -597,17 +590,13 @@ async fn a_warm_read_rediscovers_when_its_wal_probe_finds_a_collected_gap() {
 async fn fill_other(store: &SharedObjectStore, other_id: &NamespaceId) {
     let setup = writer(store.clone(), "other-setup").await;
     setup
-        .create_namespace(other_id, &loonfs_test_support::test_actor())
+        .create_namespace(other_id)
         .await
         .expect("create other namespace");
     setup
         .open_namespace(other_id)
         .expect("open other namespace")
-        .put_file(
-            "/large.bin",
-            &[b'x'; 16 * 1024],
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/large.bin", &[b'x'; 16 * 1024])
         .await
         .expect("put large file");
     setup.drain().await.expect("drain");
@@ -659,7 +648,7 @@ async fn a_read_after_a_write_sends_no_request_and_replays_nothing() {
     })
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = writer
@@ -669,11 +658,7 @@ async fn a_read_after_a_write_sends_no_request_and_replays_nothing() {
     let namespace = reader.namespace(&namespace_id);
     for index in 0..3 {
         namespace_writer
-            .put_file(
-                &format!("/docs/warm-{index}.txt"),
-                b"warm",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file(&format!("/docs/warm-{index}.txt"), b"warm")
             .await
             .expect("warmup put");
     }
@@ -691,11 +676,7 @@ async fn a_read_after_a_write_sends_no_request_and_replays_nothing() {
 
     recording.take_get_keys();
     namespace_writer
-        .put_file(
-            "/docs/fresh.txt",
-            b"fresh",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/docs/fresh.txt", b"fresh")
         .await
         .expect("steady-state put");
     writer.drain().await.expect("drain");
@@ -740,14 +721,14 @@ async fn reads_after_maintenance_are_current_and_reuse_their_tail() {
     })
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace_writer
-        .put_file("/file.txt", b"file", &loonfs_test_support::test_actor())
+        .put_file("/file.txt", b"file")
         .await
         .expect("put file");
     let reader = writer.read_only();
@@ -806,17 +787,14 @@ async fn read_pressure_leaves_an_idle_writer_tail_and_its_next_publish_replays_n
     })
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     for path in ["/first.txt", "/second.txt"] {
-        namespace
-            .put_file(path, b"warm", &loonfs_test_support::test_actor())
-            .await
-            .expect("warm put");
+        namespace.put_file(path, b"warm").await.expect("warm put");
     }
     let replays = tail_replays(&recorder);
 
@@ -834,11 +812,7 @@ async fn read_pressure_leaves_an_idle_writer_tail_and_its_next_publish_replays_n
     assert!(cache.stats().wal_tails.cached_decoded_bytes > 0);
 
     let committed = namespace
-        .put_file(
-            "/after-pressure.txt",
-            b"after",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/after-pressure.txt", b"after")
         .await
         .expect("the publish succeeds after the read pressure");
     assert_eq!(

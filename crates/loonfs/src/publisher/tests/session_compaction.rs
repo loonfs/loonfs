@@ -19,10 +19,7 @@ async fn write_and_settle(
     namespace: &crate::Namespace<crate::Writable>,
     path: &str,
 ) {
-    namespace
-        .put_file(path, b"body", &loonfs_test_support::test_actor())
-        .await
-        .expect("put a file");
+    namespace.put_file(path, b"body").await.expect("put a file");
     namespace
         .wait_for_fold()
         .await
@@ -53,7 +50,7 @@ async fn session_one_fold_short<S: ObjectStore + ?Sized>(
 ) -> crate::Namespace<crate::Writable> {
     let namespace_id = NamespaceId::parse(name).expect("namespace id");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -127,7 +124,8 @@ async fn park_a_session_compaction_at(operation: OperationSelector) -> ParkedCom
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace = session_one_fold_short(&writer, store.inner(), "parked-compaction").await;
     let namespace_id = namespace.id().clone();
 
@@ -138,7 +136,7 @@ async fn park_a_session_compaction_at(operation: OperationSelector) -> ParkedCom
         permits.push(writer.execution_budget().compaction_permit().await);
     }
     namespace
-        .put_file("/file-due", b"body", &loonfs_test_support::test_actor())
+        .put_file("/file-due", b"body")
         .await
         .expect("put the file whose fold makes compaction due");
     namespace.wait_for_fold().await.expect("the fold settles");
@@ -164,11 +162,7 @@ async fn a_session_streaming_compaction_survives_its_own_next_fold() {
 
     parked
         .namespace
-        .put_file(
-            "/during-compaction",
-            b"written mid-job",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/during-compaction", b"written mid-job")
         .await
         .expect("put a file while the job is parked");
     parked
@@ -229,9 +223,9 @@ async fn a_session_compaction_reads_no_wal_objects() {
         .session_fold_at_wal_objects(FOLD_EVERY_WRITE)
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace = session_one_fold_short(&writer, store.inner(), namespace_id.as_str()).await;
-    let actor = loonfs_test_support::test_actor();
 
     // The session's compaction finds a unit due after this fold, and waits
     // for a permit while two more writes wait for their fold.
@@ -240,7 +234,7 @@ async fn a_session_compaction_reads_no_wal_objects() {
         compaction_permits.push(writer.execution_budget().compaction_permit().await);
     }
     namespace
-        .put_file("/file-due", b"body", &actor)
+        .put_file("/file-due", b"body")
         .await
         .expect("put the file whose fold makes compaction due");
     namespace.wait_for_fold().await.expect("the fold settles");
@@ -250,7 +244,7 @@ async fn a_session_compaction_reads_no_wal_objects() {
     }
     for path in ["/unfolded-1", "/unfolded-2"] {
         namespace
-            .put_file(path, b"body", &actor)
+            .put_file(path, b"body")
             .await
             .expect("put a file whose fold waits for a permit");
     }
@@ -320,7 +314,8 @@ async fn a_session_unit_after_a_fold_heads_each_output_then_puts_its_manifest() 
         .session_fold_at_wal_objects(FOLD_EVERY_WRITE)
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace = session_one_fold_short(&writer, store.inner(), namespace_id.as_str()).await;
 
     // The unit waits for a permit while the test records the store's
@@ -330,7 +325,7 @@ async fn a_session_unit_after_a_fold_heads_each_output_then_puts_its_manifest() 
         permits.push(writer.execution_budget().compaction_permit().await);
     }
     namespace
-        .put_file("/file-due", b"body", &loonfs_test_support::test_actor())
+        .put_file("/file-due", b"body")
         .await
         .expect("put the file whose fold makes compaction due");
     namespace.wait_for_fold().await.expect("the fold settles");
@@ -445,7 +440,8 @@ async fn a_session_that_doesnt_build_folds_and_leaves_its_compaction_unit_due() 
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace = session_one_fold_short(&writer, store.inner(), "built-elsewhere").await;
     let namespace_id = namespace.id().clone();
     let segment_keys = |manifest: &LoadedManifest| {
@@ -520,7 +516,7 @@ async fn a_session_that_doesnt_build_folds_and_leaves_its_compaction_unit_due() 
             .due_maintenance(&namespace_id)
             .await
             .expect("the due report")
-            .compaction,
+            .compaction_due,
         "the due report shows the unit that the session left"
     );
     writer.shutdown().await.expect("shut down writer");
@@ -539,6 +535,7 @@ async fn writer_that_doesnt_build(
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Checks that, when the runtime's writer sessions don't build, each metadata
@@ -553,7 +550,7 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
     let writer = writer_that_doesnt_build(store.clone()).await;
     let namespace_id = NamespaceId::parse("folded-here").expect("namespace id");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(&namespace_id).expect("open");
@@ -564,11 +561,7 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
     let mut unit_due = false;
     for write in 0..2 * DEFAULT_MIN_COMPACTION_RUNS.get() {
         namespace
-            .put_file(
-                &format!("/file-{write}"),
-                b"body",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file(&format!("/file-{write}"), b"body")
             .await
             .expect("put a file");
         let before = current_manifest(store.as_ref(), &namespace_id).await;
@@ -577,12 +570,8 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
             .await
             .expect("the metadata call");
         assert_eq!(
-            (
-                response.outcome,
-                response.compaction_units,
-                response.next_due_at_ms
-            ),
-            (crate::MetadataMaintenanceOutcome::CaughtUp, 0, None),
+            (response.outcome, response.compaction_units),
+            (crate::MetadataMaintenanceOutcome::CaughtUp, 0),
             "write {write}"
         );
         let after = current_manifest(store.as_ref(), &namespace_id).await;
@@ -592,7 +581,7 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
             .due_maintenance(&namespace_id)
             .await
             .expect("the due report")
-            .compaction;
+            .compaction_due;
         if unit_due {
             break;
         }
@@ -600,16 +589,18 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
     assert!(unit_due, "a call's fold makes a compaction unit due");
 
     namespace
-        .put_file("/young", b"body", &loonfs_test_support::test_actor())
+        .put_file("/young", b"body")
         .await
         .expect("put a file");
     let response = namespace
         .maintain_metadata_while_due(&cancellation)
         .await
         .expect("the metadata call");
-    assert_eq!(response.outcome, crate::MetadataMaintenanceOutcome::Due);
     assert!(
-        response.next_due_at_ms.is_some(),
+        matches!(
+            response.outcome,
+            crate::MetadataMaintenanceOutcome::DueAt { .. }
+        ),
         "the tail waits for the fold age: {response:?}"
     );
     writer.shutdown().await.expect("shut down writer");
@@ -629,12 +620,12 @@ async fn a_metadata_call_that_doesnt_build_returns_the_refusal_of_a_closing_sess
     ));
     let writer = writer_that_doesnt_build(store.clone()).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(&namespace_id).expect("open");
     namespace
-        .put_file("/file", b"body", &loonfs_test_support::test_actor())
+        .put_file("/file", b"body")
         .await
         .expect("put a file");
 
@@ -785,10 +776,10 @@ async fn a_cancelled_unit_waiting_for_the_lane_returns_without_its_turn() {
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("build writer");
-    let actor = loonfs_test_support::test_actor();
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(&namespace_id).expect("open");
@@ -806,7 +797,7 @@ async fn a_cancelled_unit_waiting_for_the_lane_returns_without_its_turn() {
             "each fold adds a run"
         );
         namespace
-            .put_file(&format!("/file-{write}"), b"body", &actor)
+            .put_file(&format!("/file-{write}"), b"body")
             .await
             .expect("put a file");
         namespace.fold_wal().await.expect("fold the write");
@@ -815,7 +806,7 @@ async fn a_cancelled_unit_waiting_for_the_lane_returns_without_its_turn() {
 
     // A fold keeps the lane while its manifest put is held.
     namespace
-        .put_file("/held-fold", b"body", &actor)
+        .put_file("/held-fold", b"body")
         .await
         .expect("put the file whose fold is held");
     store.block_next();
@@ -886,7 +877,8 @@ async fn a_runtime_runs_no_more_compactions_at_once_than_its_compaction_limit() 
         .execution_budget(one_compaction_at_a_time())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let mut sessions = Vec::new();
     for index in 0..4 {
         sessions.push(
@@ -898,11 +890,10 @@ async fn a_runtime_runs_no_more_compactions_at_once_than_its_compaction_limit() 
     // Every session's next fold makes compaction due while the one permit is
     // held, so all of them are ready to compact when it is released.
     let permit = writer.execution_budget().compaction_permit().await;
-    let actor = loonfs_test_support::test_actor();
     futures::future::try_join_all(
         sessions
             .iter()
-            .map(|namespace| namespace.put_file("/file-due", b"body", &actor)),
+            .map(|namespace| namespace.put_file("/file-due", b"body")),
     )
     .await
     .expect("every session writes at once");
@@ -947,16 +938,16 @@ async fn closing_a_session_does_not_wait_for_another_sessions_compaction() {
         .execution_budget(one_compaction_at_a_time())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let compacting = session_one_fold_short(&writer, store.inner(), "compacting").await;
     let closing = session_one_fold_short(&writer, store.inner(), "closing").await;
-    let actor = loonfs_test_support::test_actor();
 
     // The other session's compaction takes the only permit and parks at its first
     // segment write.
     let permit = writer.execution_budget().compaction_permit().await;
     compacting
-        .put_file("/file-due", b"body", &actor)
+        .put_file("/file-due", b"body")
         .await
         .expect("put the file whose fold makes compaction due");
     compacting.wait_for_fold().await.expect("the fold settles");
@@ -972,7 +963,7 @@ async fn closing_a_session_does_not_wait_for_another_sessions_compaction() {
 
     // This session's compaction is due and waits for that permit.
     closing
-        .put_file("/file-due", b"body", &actor)
+        .put_file("/file-due", b"body")
         .await
         .expect("put the file whose fold makes compaction due");
     closing.wait_for_fold().await.expect("the fold settles");
@@ -1043,7 +1034,8 @@ async fn the_compaction_loop_stops_after_three_refused_units() {
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace = session_one_fold_short(&writer, store.inner(), "slow-compaction").await;
 
     // The unit waits for a permit until the store dates every segment at
@@ -1053,7 +1045,7 @@ async fn the_compaction_loop_stops_after_three_refused_units() {
         permits.push(writer.execution_budget().compaction_permit().await);
     }
     namespace
-        .put_file("/file-due", b"body", &loonfs_test_support::test_actor())
+        .put_file("/file-due", b"body")
         .await
         .expect("put the file whose fold makes compaction due");
     namespace.wait_for_fold().await.expect("the fold settles");

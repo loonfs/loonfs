@@ -15,7 +15,7 @@ use crate::error::Result;
 use loonfs_client::ListChangesOptions;
 use loonfs_types::{
     AdvanceRetentionRequest, CommitSeq, GrepIndexStatus, MetadataMaintenanceRequest,
-    RunMaintenanceJobResponse, RunPoolMaintenanceJobResponse,
+    RetentionTarget, RunMaintenanceJobResponse, RunPoolMaintenanceJobResponse,
 };
 
 pub(crate) async fn run_maintenance_command(
@@ -199,9 +199,12 @@ async fn run_maintenance_retention_advance(
         .advance_retention_floor_with_options(
             context.namespace(),
             &AdvanceRetentionRequest {
-                to_seq: args.to_seq,
-                cutoff_at_ms: args.before,
-                window: args.window,
+                target: match (args.to_seq, args.before, args.window) {
+                    (Some(to_seq), _, _) => RetentionTarget::Seq { to_seq },
+                    (None, Some(cutoff_at_ms), _) => RetentionTarget::Cutoff { cutoff_at_ms },
+                    (None, None, true) => RetentionTarget::Window {},
+                    (None, None, false) => RetentionTarget::Head {},
+                },
             },
         )
         .await

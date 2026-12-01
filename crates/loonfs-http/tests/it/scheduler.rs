@@ -7,7 +7,6 @@ use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
-use loonfs_test_support::test_actor;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,15 +41,16 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
         .writer_id(writer_id("before-the-host"))
         .build()
         .await
-        .expect("build the writer");
+        .expect("build the writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&unheld, &test_actor())
+        .create_namespace(&unheld)
         .await
         .expect("create the namespace");
     writer
         .open_namespace(&unheld)
         .expect("open the namespace")
-        .put_file("/tail.txt", b"unfolded", &test_actor())
+        .put_file("/tail.txt", b"unfolded")
         .await
         .expect("write the tail");
     let now_ms = writer.now_ms();
@@ -63,7 +63,8 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
         .monotonic_timer(clock.clone())
         .build()
         .await
-        .expect("build the host runtime");
+        .expect("build the host runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = runtime.maintenance();
     let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
     let scheduler = Scheduler::new(
@@ -73,12 +74,12 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
         &DefaultMetricsRecorder::new(),
     );
     runtime
-        .create_namespace(&held, &test_actor())
+        .create_namespace(&held)
         .await
         .expect("create the namespace");
     let handle = namespaces.open(&held).await.expect("hold the session");
     handle
-        .put_file("/tail.txt", b"unfolded", &test_actor())
+        .put_file("/tail.txt", b"unfolded")
         .await
         .expect("write the tail");
 
@@ -114,7 +115,7 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
     assert_eq!(
         wal_tail_objects(&maintenance, &unheld).await,
         0,
-        "the round's operation folds the idle tail of a namespace without a session"
+        "the round's job folds the idle tail of a namespace without a session"
     );
 
     scheduler.cancel();
@@ -128,7 +129,7 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
     runtime.shutdown().await.expect("shut down the runtime");
 }
 
-/// Checks that, with `collection_pass = false` and `send_operations = false`,
+/// Checks that, with `makes_collection_pass = false` and `sends_jobs = false`,
 /// the host builds the scheduler over the HTTP API's table of writer
 /// sessions, and that `Scheduler::run_due_steps` closes an idle session in
 /// that table without a store request.
@@ -152,8 +153,8 @@ async fn run_due_steps_closes_an_idle_session_when_the_host_makes_no_round() {
         app_config.object_store = Some(store.clone());
         app_config.grep = GrepMode::Disabled;
         app_config.serves_maintenance = mode;
-        app_config.scheduler.collection_pass = false;
-        app_config.scheduler.send_operations = false;
+        app_config.scheduler.makes_collection_pass = false;
+        app_config.scheduler.sends_jobs = false;
         app_config.scheduler.idle_session_close_after_ms = std::num::NonZeroU64::MIN;
         let (_, state) = app(app_config).await;
         // The table keeps the session open after the handle is dropped,
@@ -175,7 +176,7 @@ async fn run_due_steps_closes_an_idle_session_when_the_host_makes_no_round() {
         state
             .http
             .runtime
-            .create_namespace(&embedded_ns, &test_actor())
+            .create_namespace(&embedded_ns)
             .await
             .expect("create namespace");
         drop(

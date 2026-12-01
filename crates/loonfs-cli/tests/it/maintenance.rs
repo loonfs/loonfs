@@ -39,7 +39,8 @@ async fn grep_allow_stale_serves_indexed_results_and_warns_for_jsonl() {
     .writer_id(loonfs_test_support::ids::writer_id("stale-grep-fixture"))
     .build()
     .await
-    .expect("build writer");
+    .expect("build writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace_id = loonfs_types::NamespaceId::parse("demo").expect("namespace id");
     let namespace = writer
         .open_namespace(&namespace_id)
@@ -943,7 +944,7 @@ fn maintenance_and_changes_commands_report_the_same_shapes_in_both_modes() {
         assert_success(&fold);
         let fold_data = json_data(&fold);
         assert_eq!(fold_data["kind"], "metadata");
-        assert_eq!(fold_data["outcome"], "caught_up");
+        assert_eq!(fold_data["outcome"]["kind"], "caught_up");
         assert_eq!(fold_data["compaction_units"], 0);
 
         // A delete of a deleted snapshot succeeds with the same response.
@@ -1053,7 +1054,7 @@ fn maintenance_and_changes_commands_report_the_same_shapes_in_both_modes() {
             due_data["retention_advance"],
             serde_json::json!({"due": "no_window"})
         );
-        assert!(due_data["compaction"].is_boolean(), "{due_data}");
+        assert!(due_data["compaction_due"].is_boolean(), "{due_data}");
         assert!(due_data["fold"]["due"].is_string(), "{due_data}");
         let due_human = harness.run(&["maintenance", "due", "--profile", profile]);
         assert_success(&due_human);
@@ -1087,7 +1088,7 @@ fn maintenance_and_changes_commands_report_the_same_shapes_in_both_modes() {
         let metadata_data = json_data(&metadata);
         assert_eq!(metadata_data["kind"], "metadata");
         assert_eq!(metadata_data["namespace_id"], "demo");
-        assert_eq!(metadata_data["outcome"], "caught_up");
+        assert_eq!(metadata_data["outcome"]["kind"], "caught_up");
         assert_eq!(metadata_data["compaction_units"], 0);
 
         let metadata_human = harness.run(&["maintenance", "metadata", "--profile", profile]);

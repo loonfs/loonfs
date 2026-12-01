@@ -15,18 +15,19 @@ let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
 let runtime = LoonFs::builder(store_config, Context::Service)
     .writer_id(WriterId::parse("server-a").expect("valid writer id"))
     .build()
-    .await?;
-runtime.create_namespace(&namespace_id, &actor_id).await?;
+    .await?
+    .with_actor(actor_id);
+runtime.create_namespace(&namespace_id).await?;
 
 let namespace = runtime.open_namespace(&namespace_id)?;
-namespace.put_file("/hello.txt", b"hello", &actor_id).await?;
+namespace.put_file("/hello.txt", b"hello").await?;
 let file = namespace.read_file("/hello.txt").await?;
 assert_eq!(file.bytes, b"hello");
 
 runtime.shutdown().await?;
 ```
 
-`store_config` is a `StoreConfig` for one object store (S3, Cloudflare R2, Google Cloud Storage, Azure Blob Storage, or a local directory). The `Context` is the authority that the runtime's reads and commits act in: `Context::Service`, which checks no rights, or a subject's principals, whose rights LoonFS checks. A host that serves many users builds the runtime in the service context and clones it with `LoonFs::with_context` for each request.
+`store_config` is a `StoreConfig` for one object store (S3, Cloudflare R2, Google Cloud Storage, Azure Blob Storage, or a local directory). The `Context` is the authority that the runtime's reads and commits act in: `Context::Service`, which checks no rights, or a subject's principals, whose rights LoonFS checks. A host that serves many users builds the runtime in the service context and clones it with `LoonFs::with_context` for each request. The actor that commits, uploads, and namespace creation and forks record is set with `with_actor` on the runtime or on a namespace handle, and the handles that a runtime returns have its actor. A mutation through a handle without an actor fails with `invalid_request`.
 
 Several runtimes in one process can share one `MetadataCache` and one `ExecutionBudget`. Pass them to `LoonFsBuilder::metadata_cache` and `LoonFsBuilder::execution_budget`. The cache stores decoded segment blocks and manifests, which runtimes over clones of one store share, and each runtime's namespace heads and WAL tails. The budget limits the reads, publications, folds, and compactions in flight across every runtime that uses it. A runtime that's given neither builds a private cache and budget with the default limits.
 

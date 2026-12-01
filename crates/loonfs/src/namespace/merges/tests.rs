@@ -59,22 +59,23 @@ async fn family_on(
         Some(clock) => builder.wall_clock(clock),
         None => builder,
     };
-    let runtime = builder.build().await.expect("runtime");
-    runtime
-        .create_namespace(&main_id, &actor())
+    let runtime = builder
+        .build()
         .await
-        .expect("main");
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
+    runtime.create_namespace(&main_id).await.expect("main");
     let main = runtime.open_namespace(&main_id).expect("open main");
     for path in ["/a.txt", "/d/x.txt", "/d/y.txt"] {
-        main.put_file(path, b"a", &actor()).await.expect("seed");
+        main.put_file(path, b"a").await.expect("seed");
     }
     let fork_id = namespace_id("main-fork");
     runtime
-        .fork_namespace(&main_id, &fork_id, &actor())
+        .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
     let fork = runtime.open_namespace(&fork_id).expect("open fork");
-    fork.put_file("/b.txt", b"b", &actor())
+    fork.put_file("/b.txt", b"b")
         .await
         .expect("write in the fork");
     Family {
@@ -111,7 +112,6 @@ impl Family {
         self.fork
             .delete_path_with_options(
                 "/d",
-                &actor(),
                 &DeleteOptions {
                     behavior: DeleteDirectoryBehavior::Recursive,
                     ..DeleteOptions::default()
@@ -172,7 +172,7 @@ impl Family {
     /// Commits a file in `main` that no merge here touches.
     async fn write_main(&self, path: &str) {
         self.main
-            .put_file(path, b"main", &actor())
+            .put_file(path, b"main")
             .await
             .expect("an unrelated write in main");
     }
@@ -215,7 +215,7 @@ impl Family {
             .await
             .expect("create the directories in the fork");
         self.main
-            .merge_fork(self.fork.id(), &actor())
+            .merge_fork(self.fork.id())
             .await
             .expect("merge the directories");
         for (from, to) in [("d", "m"), ("m", "d")] {
@@ -252,6 +252,25 @@ impl Family {
             .await?;
         Ok(commit)
     }
+}
+
+/// Checks that a merge request records the actor of the handle that merges
+/// it, when the request names another actor, and that the report's request
+/// has the handle's actor.
+#[tokio::test]
+async fn a_merge_request_records_the_actor_of_its_handle() {
+    let family = family().await;
+    let handle_actor = ActorId::parse("handle-actor").expect("actor id");
+    let mut request = family.request("merge-as-the-handle");
+    request.actor_id = ActorId::parse("request-actor").expect("actor id");
+    let report = family
+        .main
+        .with_actor(handle_actor.clone())
+        .merge(request)
+        .await;
+    let commit = report.result.expect("the merge");
+    assert_eq!(commit.committed_by, handle_actor);
+    assert_eq!(report.request.actor_id, handle_actor);
 }
 
 /// Checks that a merge candidate committed through `commit_candidate`
@@ -297,7 +316,6 @@ async fn a_merge_planned_before_another_commits_fails_the_range_check() {
         .main
         .merge_fork_with_options(
             family.fork.id(),
-            &actor(),
             &MergeForkOptions {
                 commit_id: Some(CommitId::parse("first").expect("commit id")),
                 ..MergeForkOptions::default()
@@ -342,7 +360,7 @@ async fn a_merge_keeps_its_reservation_from_its_plan() {
 
     family
         .fork
-        .put_file("/c.txt", b"c", &actor())
+        .put_file("/c.txt", b"c")
         .await
         .expect("write in the fork");
     let others = (0..budget.max_merge_bytes().get() / floor)
@@ -358,7 +376,7 @@ async fn a_merge_keeps_its_reservation_from_its_plan() {
     let head = family.main.metadata().await.expect("metadata").head_seq;
     let error = family
         .main
-        .merge_fork(family.fork.id(), &actor())
+        .merge_fork(family.fork.id())
         .await
         .expect_err("the allowance is full");
     assert_eq!(error.code(), ErrorCode::ServerBusy);
@@ -368,7 +386,7 @@ async fn a_merge_keeps_its_reservation_from_its_plan() {
     drop(others);
     family
         .main
-        .merge_fork(family.fork.id(), &actor())
+        .merge_fork(family.fork.id())
         .await
         .expect("the merge once the allowance has room");
 }
@@ -421,7 +439,7 @@ async fn a_merge_whose_plan_memory_doesnt_fit_beside_other_reservations_is_busy(
     let head = family.main.metadata().await.expect("metadata").head_seq;
     let error = family
         .main
-        .merge_fork(family.fork.id(), &actor())
+        .merge_fork(family.fork.id())
         .await
         .expect_err("the plan's memory doesn't fit");
     assert_eq!(error.code(), ErrorCode::ServerBusy);
@@ -447,16 +465,13 @@ async fn a_merge_after_the_forks_handle_is_dropped_merges_its_last_commit() {
     } = family().await;
     let fork_id = fork.id().clone();
     let last = fork
-        .put_file("/c.txt", b"c", &actor())
+        .put_file("/c.txt", b"c")
         .await
         .expect("write in the fork");
     drop(fork);
     runtime.drain().await.expect("end the fork's session");
 
-    let merged = main
-        .merge_fork(&fork_id, &actor())
-        .await
-        .expect("the merge");
+    let merged = main.merge_fork(&fork_id).await.expect("the merge");
     let record = merged.merge.expect("a merge record");
     assert_eq!(record.source_through_seq, last.committed_seq);
     let file = main
@@ -483,16 +498,13 @@ async fn a_merge_reads_the_forks_tail_above_a_folded_manifest() {
     let fork_id = fork.id().clone();
     fork.fold_wal().await.expect("fold the fork's first commit");
     let last = fork
-        .put_file("/c.txt", b"c", &actor())
+        .put_file("/c.txt", b"c")
         .await
         .expect("write in the fork");
     drop(fork);
     runtime.drain().await.expect("end the fork's session");
 
-    let merged = main
-        .merge_fork(&fork_id, &actor())
-        .await
-        .expect("the merge");
+    let merged = main.merge_fork(&fork_id).await.expect("the merge");
     let record = merged.merge.expect("a merge record");
     assert_eq!(record.source_through_seq, last.committed_seq);
     for (path, bytes) in [("/b.txt", &b"b"[..]), ("/c.txt", &b"c"[..])] {
@@ -575,7 +587,7 @@ async fn a_retry_of_a_merge_in_flight_commits_the_merge_once() {
     };
     let retried = family
         .main
-        .merge_fork_with_options(family.fork.id(), &actor(), &options)
+        .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("the retry");
     let head = family.main.metadata().await.expect("metadata").head_seq;
@@ -601,19 +613,19 @@ async fn a_retry_of_a_committed_merge_folds_nothing() {
     };
     let merged = family
         .main
-        .merge_fork_with_options(family.fork.id(), &actor(), &options)
+        .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("the merge");
     family.write_main("/later.txt").await;
     family
         .fork
-        .put_file("/c.txt", b"c", &actor())
+        .put_file("/c.txt", b"c")
         .await
         .expect("a later commit in the fork");
     let before = family.manifest_nos().await;
     let retried = family
         .main
-        .merge_fork_with_options(family.fork.id(), &actor(), &options)
+        .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("the retry");
     assert_eq!(retried, merged);
@@ -637,14 +649,15 @@ async fn a_retry_of_a_merge_that_another_runtime_committed_finds_the_receipt_aft
         .writer_id(writer_id("other-merge-writer"))
         .build()
         .await
-        .expect("the other runtime");
+        .expect("the other runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let options = MergeForkOptions {
         commit_id: Some(CommitId::parse("merge").expect("commit id")),
         ..MergeForkOptions::default()
     };
     let other_main = other.open_namespace(family.main.id()).expect("open main");
     let merged = other_main
-        .merge_fork_with_options(family.fork.id(), &actor(), &options)
+        .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("the merge in the other runtime");
     other
@@ -655,7 +668,7 @@ async fn a_retry_of_a_merge_that_another_runtime_committed_finds_the_receipt_aft
         .expect("delete the fork");
     let retried = family
         .main
-        .merge_fork_with_options(family.fork.id(), &actor(), &options)
+        .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("the retry");
     assert_eq!(retried.committed_seq, merged.committed_seq);
@@ -671,7 +684,7 @@ async fn a_merge_that_deletes_a_file_plans_again_after_a_write() {
     let family = family().await;
     family
         .fork
-        .delete_path("/a.txt", &actor())
+        .delete_path("/a.txt")
         .await
         .expect("delete in the fork");
     let request = family.request("delete-a");
@@ -680,8 +693,7 @@ async fn a_merge_that_deletes_a_file_plans_again_after_a_write() {
         .main
         .put_file_with_options(
             "/a.txt",
-            b"theirs",
-            &actor(),
+            b"target",
             &crate::PutFileOptions {
                 behavior: loonfs_types::DestinationBehavior::Replace,
                 ..crate::PutFileOptions::default()
@@ -750,7 +762,7 @@ async fn a_merge_that_moves_a_directory_expects_its_head() {
     let family = family().await;
     family
         .fork
-        .move_path("/d", "/e", &actor())
+        .move_path("/d", "/e")
         .await
         .expect("move the directory in the fork");
     let planned = family.plan(&family.request("move-d")).await;
@@ -780,7 +792,7 @@ async fn a_merge_through_a_temporary_name_plans_again_after_a_rename() {
     ] {
         family
             .fork
-            .move_path(from, to, &actor())
+            .move_path(from, to)
             .await
             .expect("swap the names in the fork");
     }
@@ -788,7 +800,7 @@ async fn a_merge_through_a_temporary_name_plans_again_after_a_rename() {
     let planned = family.plan(&request).await;
     family
         .main
-        .move_path("/d", "/e", &actor())
+        .move_path("/d", "/e")
         .await
         .expect("rename the directory in main");
 
@@ -864,8 +876,7 @@ async fn a_merge_plans_again_after_a_stale_revision() {
         .fork
         .put_file_with_options(
             "/a.txt",
-            b"ours",
-            &actor(),
+            b"source",
             &crate::PutFileOptions {
                 behavior: loonfs_types::DestinationBehavior::Replace,
                 ..crate::PutFileOptions::default()
@@ -879,8 +890,7 @@ async fn a_merge_plans_again_after_a_stale_revision() {
         .main
         .put_file_with_options(
             "/a.txt",
-            b"theirs",
-            &actor(),
+            b"target",
             &crate::PutFileOptions {
                 behavior: loonfs_types::DestinationBehavior::Replace,
                 ..crate::PutFileOptions::default()
@@ -913,7 +923,7 @@ async fn a_merge_plans_again_after_another_writer_takes_its_name() {
     let planned = family.plan(&request).await;
     family
         .main
-        .put_file("/b.txt", b"main", &actor())
+        .put_file("/b.txt", b"main")
         .await
         .expect("create the fork's name in main");
     let error = family
@@ -984,7 +994,7 @@ async fn a_second_plan_returns_the_merge_that_a_retry_committed() {
                 };
                 let commit = family
                     .main
-                    .merge_fork_with_options(family.fork.id(), &actor(), &options)
+                    .merge_fork_with_options(family.fork.id(), &options)
                     .await
                     .expect("the retry commits");
                 *retried.lock().expect("lock") = Some(commit);
@@ -1013,7 +1023,7 @@ async fn a_second_plan_after_another_merge_is_a_range_conflict() {
                 drop(reservation);
                 family
                     .main
-                    .merge_fork(family.fork.id(), &actor())
+                    .merge_fork(family.fork.id())
                     .await
                     .expect("another merge of the fork");
                 family.main.plan_merge(&request, None).await
@@ -1039,13 +1049,13 @@ async fn a_source_that_isnt_a_live_fork_returns_the_sources_error() {
     };
     let merged = family
         .main
-        .merge_fork_with_options(family.fork.id(), &actor(), &options)
+        .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("a merge before the delete");
     family.fork.delete().await.expect("delete the fork");
     let retried = family
         .main
-        .merge_fork_with_options(family.fork.id(), &actor(), &options)
+        .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("a retry after the delete");
     assert_eq!(retried, merged);
@@ -1055,7 +1065,7 @@ async fn a_source_that_isnt_a_live_fork_returns_the_sources_error() {
     ] {
         let error = family
             .main
-            .merge_fork(source, &actor())
+            .merge_fork(source)
             .await
             .expect_err("not a live fork");
         assert_eq!(error.code(), code, "{source}");
@@ -1071,7 +1081,7 @@ async fn a_source_that_isnt_a_live_fork_returns_the_sources_error() {
     assert_eq!(family.main.session_status(), NamespaceSessionStatus::Open);
     family
         .main
-        .put_file("/after.txt", b"after", &actor())
+        .put_file("/after.txt", b"after")
         .await
         .expect("main still takes writes");
 }
@@ -1098,7 +1108,7 @@ async fn a_merge_with_fresh_positions_sends_these_requests_in_order() {
     let (family, store) = recorded_family().await;
     family
         .main
-        .merge_fork(family.fork.id(), &actor())
+        .merge_fork(family.fork.id())
         .await
         .expect("the merge");
     let expected = [
@@ -1181,13 +1191,13 @@ async fn a_merge_writes_the_pieces_in_the_forks_tail_without_folding_the_fork() 
     let family = family().await;
     family
         .fork
-        .put_file("/c.txt", b"cc", &actor())
+        .put_file("/c.txt", b"cc")
         .await
         .expect("write in the fork");
     let before = family.manifest_nos().await;
     family
         .main
-        .merge_fork(family.fork.id(), &actor())
+        .merge_fork(family.fork.id())
         .await
         .expect("the merge");
     assert_eq!(
@@ -1216,8 +1226,7 @@ async fn a_merge_writes_the_pieces_in_the_forks_tail_without_folding_the_fork() 
 #[tokio::test]
 async fn a_merge_after_the_forks_fold_writes_only_the_appended_pieces() {
     let family = family().await;
-    let merger = actor();
-    let merge = || family.main.merge_fork(family.fork.id(), &merger);
+    let merge = || family.main.merge_fork(family.fork.id());
     merge().await.expect("the first merge");
     family.fork.fold_wal().await.expect("fold the fork");
     let (content_id, folded) = family.layout(&family.fork, "/b.txt").await;
@@ -1238,7 +1247,7 @@ async fn a_merge_after_the_forks_fold_writes_only_the_appended_pieces() {
     }
     family
         .fork
-        .append_file("/b.txt", b"++", &actor())
+        .append_file("/b.txt", b"++")
         .await
         .expect("append in the fork");
     merge().await.expect("the second merge");
@@ -1269,8 +1278,7 @@ async fn a_merge_folds_a_fork_whose_tail_has_a_commit_older_than_the_max_age() {
     let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let clock = Arc::new(ManualClock::at_system_time());
     let family = family_on(directory, store, Some(clock.clone())).await;
-    let merger = actor();
-    let merge = || family.main.merge_fork(family.fork.id(), &merger);
+    let merge = || family.main.merge_fork(family.fork.id());
     let before = family.manifest_nos().await;
     clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS);
     merge().await.expect("the first merge");
@@ -1281,7 +1289,7 @@ async fn a_merge_folds_a_fork_whose_tail_has_a_commit_older_than_the_max_age() {
     );
     family
         .fork
-        .put_file("/c.txt", b"c", &actor())
+        .put_file("/c.txt", b"c")
         .await
         .expect("write in the fork");
     clock.advance_ms(1);
@@ -1322,7 +1330,8 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
         .writer_id(writer_id("other-process"))
         .build()
         .await
-        .expect("the other process's runtime");
+        .expect("the other process's runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let replace = async {
         blocking.wait_until_blocked().await;
         let fork = other.open_namespace(&fork_id).expect("open the fork");
@@ -1346,8 +1355,7 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
     };
     clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS + 1);
     blocking.block_next();
-    let merger = actor();
-    let (merged, ()) = tokio::join!(family.main.merge_fork(&fork_id, &merger), replace);
+    let (merged, ()) = tokio::join!(family.main.merge_fork(&fork_id), replace);
     assert_eq!(
         merged
             .expect_err("the fork's session finds the claim")
@@ -1356,7 +1364,7 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
     );
     family
         .main
-        .merge_fork(&fork_id, &merger)
+        .merge_fork(&fork_id)
         .await
         .expect("the merge sent again");
     assert_eq!(family.fresh_read(&family.main, "/b.txt").await, b"b");
@@ -1377,9 +1385,7 @@ async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap() {
     let family = family().await;
     let main = &family.main;
     let mut expected = vec![b'a'; 4096];
-    main.put_file("/log", &expected, &actor())
-        .await
-        .expect("the file");
+    main.put_file("/log", &expected).await.expect("the file");
     let fold_main = || main.fold_wal();
     fold_main().await.expect("fold main");
     let mut extents = 1;
@@ -1387,18 +1393,18 @@ async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap() {
         let fork_id = namespace_id(&format!("cycle-{cycle}"));
         family
             .runtime
-            .fork_namespace(main.id(), &fork_id, &actor())
+            .fork_namespace(main.id(), &fork_id)
             .await
             .expect("fork");
         let fork = family.runtime.open_namespace(&fork_id).expect("open fork");
-        fork.append_file("/log", &[b'f'; 1024], &actor())
+        fork.append_file("/log", &[b'f'; 1024])
             .await
             .expect("append in the fork");
-        main.merge_fork(&fork_id, &actor()).await.expect("merge");
+        main.merge_fork(&fork_id).await.expect("merge");
         let (_, merged) = family.layout(main, "/log").await;
         assert_eq!(merged.extents.len(), extents + 1, "cycle {cycle}");
         assert!(merged.extents.len() <= 33, "cycle {cycle}");
-        main.append_file("/log", &[b'm'; 64], &actor())
+        main.append_file("/log", &[b'm'; 64])
             .await
             .expect("append in main");
         fold_main().await.expect("fold main");

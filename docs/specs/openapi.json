@@ -1328,7 +1328,7 @@
       "DueMaintenanceResponse": {
         "description": "The maintenance that the writer of a namespace has due, from the due report of the maintenance\nAPI.",
         "properties": {
-          "compaction": {
+          "compaction_due": {
             "description": "Whether a metadata compaction unit is due on the current manifest. A unit becomes due only\nwhen a publication changes the manifest's runs, such as a fold's, so this item has no time.",
             "type": "boolean"
           },
@@ -1336,7 +1336,7 @@
             "$ref": "#/components/schemas/FoldDue",
             "description": "When a fold of the WAL tail is due."
           },
-          "index": {
+          "grep_index_due": {
             "description": "Whether the namespace's grep index has work to build: a backfill, a reorganization, or a\nbuild of commits that the index doesn't cover yet. It's present on a server whose\nconfiguration includes the grep index, whether or not its writer builds, and absent on\nany other server.",
             "type": "boolean"
           },
@@ -1351,7 +1351,7 @@
         },
         "required": [
           "fold",
-          "compaction",
+          "compaction_due",
           "retention_advance",
           "namespace_id"
         ],
@@ -3280,19 +3280,73 @@
         "description": "A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded\nruntime return it.\n\nThe result records the manifest that the build planned from, its inputs and its outputs. A\ncompaction unit's result also records the tier that the build planned its output for. A\nresult records no time, floor or run number.",
         "discriminator": {
           "mapping": {
-            "extension": "#/components/schemas/InstallBuildExtension",
-            "metadata_compaction": "#/components/schemas/InstallBuildMetadataCompaction"
+            "compaction": "#/components/schemas/InstallBuildCompaction",
+            "extension": "#/components/schemas/InstallBuildExtension"
           },
           "propertyName": "kind"
         },
         "oneOf": [
           {
-            "$ref": "#/components/schemas/InstallBuildMetadataCompaction"
+            "$ref": "#/components/schemas/InstallBuildCompaction"
           },
           {
             "$ref": "#/components/schemas/InstallBuildExtension"
           }
         ]
+      },
+      "InstallBuildCompaction": {
+        "description": "A metadata compaction unit's result.",
+        "properties": {
+          "group": {
+            "$ref": "#/components/schemas/MetadataFamilyGroup",
+            "description": "The family group that the unit compacted."
+          },
+          "input_runs": {
+            "description": "The input runs, in compaction order.",
+            "items": {
+              "$ref": "#/components/schemas/RunNo"
+            },
+            "type": "array"
+          },
+          "input_segments": {
+            "description": "The descriptors of the group's segments in the input runs, as the manifest that the\nbuild planned from lists them, which the manifest that the install publishes over\nmust still list.",
+            "items": {
+              "$ref": "#/components/schemas/MetadataSegmentRef"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "compaction"
+            ],
+            "type": "string"
+          },
+          "output_segments": {
+            "description": "The descriptors of the output segments, which the build wrote with fresh IDs. Each\nrecords the namespace as its owner.",
+            "items": {
+              "$ref": "#/components/schemas/MetadataSegmentRef"
+            },
+            "type": "array"
+          },
+          "planned_from": {
+            "$ref": "#/components/schemas/ManifestRef",
+            "description": "The reference of the manifest that the build planned from, whose `head_seq` a base\noutput is placed at."
+          },
+          "planned_tier": {
+            "$ref": "#/components/schemas/RunTier",
+            "description": "The tier that the build planned its output for. It's `base` when the build's window\nincluded the group's oldest run in the manifest that the build planned from, so the\nbuild dropped the rows that a base may drop, and `delta` otherwise."
+          }
+        },
+        "required": [
+          "planned_from",
+          "group",
+          "planned_tier",
+          "input_runs",
+          "input_segments",
+          "output_segments",
+          "kind"
+        ],
+        "type": "object"
       },
       "InstallBuildExtension": {
         "description": "An extension's result, such as grep's, which lists its changes to the extension's entry\nagainst the change number of the entry that the build started from.",
@@ -3343,60 +3397,6 @@
         ],
         "type": "object"
       },
-      "InstallBuildMetadataCompaction": {
-        "description": "A metadata compaction unit's result.",
-        "properties": {
-          "group": {
-            "$ref": "#/components/schemas/MetadataFamilyGroup",
-            "description": "The family group that the unit compacted."
-          },
-          "input_runs": {
-            "description": "The input runs, in compaction order.",
-            "items": {
-              "$ref": "#/components/schemas/RunNo"
-            },
-            "type": "array"
-          },
-          "input_segments": {
-            "description": "The descriptors of the group's segments in the input runs, as the manifest that the\nbuild planned from lists them, which the manifest that the install publishes over\nmust still list.",
-            "items": {
-              "$ref": "#/components/schemas/MetadataSegmentRef"
-            },
-            "type": "array"
-          },
-          "kind": {
-            "enum": [
-              "metadata_compaction"
-            ],
-            "type": "string"
-          },
-          "output_segments": {
-            "description": "The descriptors of the output segments, which the build wrote with fresh IDs. Each\nrecords the namespace as its owner.",
-            "items": {
-              "$ref": "#/components/schemas/MetadataSegmentRef"
-            },
-            "type": "array"
-          },
-          "planned_from": {
-            "$ref": "#/components/schemas/ManifestRef",
-            "description": "The reference of the manifest that the build planned from, whose `head_seq` a base\noutput is placed at."
-          },
-          "planned_tier": {
-            "$ref": "#/components/schemas/RunTier",
-            "description": "The tier that the build planned its output for. It's `base` when the build's window\nincluded the group's oldest run in the manifest that the build planned from, so the\nbuild dropped the rows that a base may drop, and `delta` otherwise."
-          }
-        },
-        "required": [
-          "planned_from",
-          "group",
-          "planned_tier",
-          "input_runs",
-          "input_segments",
-          "output_segments",
-          "kind"
-        ],
-        "type": "object"
-      },
       "InstallJobOutcome": {
         "description": "Whether an `install` job published the build result's manifest or refused the result.\n\nA newer server can return an outcome that isn't listed here.",
         "discriminator": {
@@ -3419,7 +3419,7 @@
         "description": "The job published the manifest that lists the result's outputs in place of its inputs.",
         "properties": {
           "compaction_due": {
-            "description": "Whether a metadata compaction unit is due on that manifest, as the due report's\n`compaction` reports it. A builder of compaction units builds again while it's\n`true`.",
+            "description": "Whether a metadata compaction unit is due on that manifest, as the due report's\n`compaction_due` reports it. A builder of compaction units builds again while it's\n`true`.",
             "type": "boolean"
           },
           "kind": {
@@ -4063,6 +4063,10 @@
             "$ref": "#/components/schemas/MergeConflictVersion",
             "description": "The version that the fork started from, which is the merged-into namespace's version at\nthe fork point. It's absent for an inode that the fork created."
           },
+          "dependency": {
+            "$ref": "#/components/schemas/MergeConflictVersion",
+            "description": "The fork's version of the inode whose change was skipped (the directory, or the moved\ninode), so its path is the `source` path of that inode's own entry. It's present exactly\nwhen `kind` is `dependency`."
+          },
           "inode_id": {
             "$ref": "#/components/schemas/InodeId",
             "description": "The inode. It has the same ID in the fork and in the namespace being merged into."
@@ -4071,13 +4075,13 @@
             "$ref": "#/components/schemas/MergeConflictKind",
             "description": "Which check failed."
           },
-          "ours": {
+          "source": {
             "$ref": "#/components/schemas/MergeConflictVersion",
             "description": "The fork's version at the end of the merge's range. It's absent for an inode that the fork\ndeleted."
           },
-          "theirs": {
+          "target": {
             "$ref": "#/components/schemas/MergeConflictVersion",
-            "description": "The merged-into namespace's current version. It's absent when that namespace deleted or\nhides the inode. For a `name` conflict, it's the inode that has the name there. For a\n`dependency` conflict, it's the fork's version of the inode whose change was skipped (the\ndirectory, or the moved inode), so its path is the `ours` path of that inode's own entry."
+            "description": "The merged-into namespace's current version. It's absent when that namespace deleted or\nhides the inode, and for a `dependency` conflict. For a `name` conflict, it's the inode\nthat has the name there."
           }
         },
         "required": [
@@ -4164,12 +4168,78 @@
         "type": "string"
       },
       "MetadataMaintenanceOutcome": {
-        "description": "Whether metadata maintenance left work due for a namespace.",
-        "enum": [
-          "caught_up",
-          "due"
+        "description": "Whether metadata maintenance left work due for a namespace.\n\nA newer server can return an outcome that isn't listed here.",
+        "discriminator": {
+          "mapping": {
+            "caught_up": "#/components/schemas/MetadataMaintenanceOutcomeCaughtUp",
+            "due": "#/components/schemas/MetadataMaintenanceOutcomeDue",
+            "due_at": "#/components/schemas/MetadataMaintenanceOutcomeDueAt"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/MetadataMaintenanceOutcomeCaughtUp"
+          },
+          {
+            "$ref": "#/components/schemas/MetadataMaintenanceOutcomeDue"
+          },
+          {
+            "$ref": "#/components/schemas/MetadataMaintenanceOutcomeDueAt"
+          }
+        ]
+      },
+      "MetadataMaintenanceOutcomeCaughtUp": {
+        "description": "Nothing is due now, and nothing can become due without a new commit. On a server whose\n`writer_builds` setting is off, a compaction unit can still be due.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "caught_up"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
         ],
-        "type": "string"
+        "type": "object"
+      },
+      "MetadataMaintenanceOutcomeDue": {
+        "description": "Work is still due now, or the job couldn't tell. Another job continues the work at once.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "due"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "MetadataMaintenanceOutcomeDueAt": {
+        "description": "The only work left is a fold of the WAL tail, which becomes due when the tail's oldest\ncommit reaches the fold age at `due_at_ms`.",
+        "properties": {
+          "due_at_ms": {
+            "description": "A Unix time in milliseconds on the server's clock, which is the oldest commit's\n`committed_at_ms` plus the fold age.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "due_at"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "due_at_ms",
+          "kind"
+        ],
+        "type": "object"
       },
       "MetadataRowFamily": {
         "description": "Selects a metadata row family and its durable lookup ordering.\n\nSee [metadata rows and row keys](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a6-metadata-rows-and-row-keys).",
@@ -4340,27 +4410,27 @@
         "type": "object"
       },
       "NamespaceForkBasis": {
-        "description": "The source namespace and sequence that a forked namespace started from.",
+        "description": "The parent namespace and sequence that a forked namespace started from.",
         "properties": {
           "fork_point_seq": {
             "$ref": "#/components/schemas/CommitSeq",
-            "description": "The source namespace's sequence that the fork captured."
+            "description": "The parent namespace's sequence that the fork captured."
           },
           "fork_point_snapshot_id": {
             "$ref": "#/components/schemas/SnapshotId",
             "description": "The fork point snapshot, which keeps this namespace's state at `fork_point_seq` readable.\nThat state is the source's state at the fork point. A read of this namespace accepts the\nID as `snapshot_id`."
           },
+          "parent_namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "The namespace that the fork was taken from."
+          },
           "rebased_from": {
             "$ref": "#/components/schemas/NamespaceRebasedFrom",
             "description": "The fork whose unmerged commits a rebase replays into this namespace. Only a namespace that\na rebase created has this field."
-          },
-          "source_namespace_id": {
-            "$ref": "#/components/schemas/NamespaceId",
-            "description": "The namespace that the fork was taken from."
           }
         },
         "required": [
-          "source_namespace_id",
+          "parent_namespace_id",
           "fork_point_seq",
           "fork_point_snapshot_id"
         ],
@@ -5217,6 +5287,104 @@
         ],
         "type": "object"
       },
+      "RetentionTarget": {
+        "description": "Where a retention advance moves the floor.\n\nThe floor never moves down and never passes the folded manifest head. Whatever the target, the\nadvance also treats the time 24 hours (the garbage collection grace window) before its clock as\na cutoff, so the floor stops at or below the last commit made at or before that time, found by\nthe same walk as a `cutoff` target. A target at or below the current floor leaves the floor\nwhere it is.",
+        "discriminator": {
+          "mapping": {
+            "cutoff": "#/components/schemas/RetentionTargetCutoff",
+            "head": "#/components/schemas/RetentionTargetHead",
+            "seq": "#/components/schemas/RetentionTargetSeq",
+            "window": "#/components/schemas/RetentionTargetWindow"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RetentionTargetHead"
+          },
+          {
+            "$ref": "#/components/schemas/RetentionTargetSeq"
+          },
+          {
+            "$ref": "#/components/schemas/RetentionTargetCutoff"
+          },
+          {
+            "$ref": "#/components/schemas/RetentionTargetWindow"
+          }
+        ]
+      },
+      "RetentionTargetCutoff": {
+        "description": "The last commit made at or before a time.\n\nCommit times come from writers' clocks and need not increase with sequence, so the advance\nreads commits upward from the floor and stops at the first one made after the cutoff.",
+        "properties": {
+          "cutoff_at_ms": {
+            "description": "A Unix time in milliseconds.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "cutoff"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "cutoff_at_ms",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RetentionTargetHead": {
+        "description": "The folded manifest head.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "head"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RetentionTargetSeq": {
+        "description": "A sequence.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "seq"
+            ],
+            "type": "string"
+          },
+          "to_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The sequence to advance the floor to. If the folded manifest head is lower, the floor\nadvances to the head instead."
+          }
+        },
+        "required": [
+          "to_seq",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "RetentionTargetWindow": {
+        "description": "The last commit made at or before the server's current time minus the namespace's\nretention window. When the namespace has no window, the floor stays where it is.\n\nThe advance reads the namespace's window from the manifest that it plans from, so a host\nthat advances floors on a schedule needs no extra request to read each namespace's window.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "window"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
       "RevisionNo": {
         "description": "The number of one revision of a file's content. It increases with every new revision of the file, whether from a put, an append, a replacing copy, or a restore.",
         "format": "int64",
@@ -5313,25 +5481,15 @@
       "RunMaintenanceJobRequestRetention": {
         "description": "A job that advances the retention floor toward the folded manifest head, or toward the\ntarget that the request sets.\n\nThe floor doesn't pass a commit that's less than 24 hours old.",
         "properties": {
-          "cutoff_at_ms": {
-            "description": "A Unix time in milliseconds. The floor advances to the last commit made at or before this\ntime. LoonFS reads commits upward from the floor, and the first commit made after this time\nends the advance. This field can't be combined with `to_seq` or `window`.",
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
           "kind": {
             "enum": [
               "retention"
             ],
             "type": "string"
           },
-          "to_seq": {
-            "$ref": "#/components/schemas/CommitSeq",
-            "description": "The sequence to advance the floor to. If the folded manifest head is lower, the floor\nadvances to the head instead. This field can't be combined with `cutoff_at_ms` or\n`window`."
-          },
-          "window": {
-            "description": "Whether the floor advances under the namespace's own retention window, to the last commit\nmade at or before the server's current time minus the window, as `cutoff_at_ms` would for\nthat time. The job reads the window from the manifest that it plans from, and a namespace\nwithout a window keeps its floor. This field can't be combined with `to_seq` or\n`cutoff_at_ms`.",
-            "type": "boolean"
+          "target": {
+            "$ref": "#/components/schemas/RetentionTarget",
+            "description": "Where the floor advances to. Without it, the floor advances to the folded manifest head."
           }
         },
         "required": [
@@ -5488,12 +5646,6 @@
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The namespace that this job maintained."
           },
-          "next_due_at_ms": {
-            "description": "The time at which the WAL tail's oldest commit reaches the fold age, in Unix milliseconds\non the server's clock (the commit's `committed_at_ms` plus the fold age), when the outcome\nis `due` only because the tail waits for that age. It's absent when the outcome is\n`caught_up`, because nothing becomes due without a new commit, and when other work is due\nnow.",
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
           "outcome": {
             "$ref": "#/components/schemas/MetadataMaintenanceOutcome",
             "description": "Whether work is still due when the job returns."
@@ -5528,7 +5680,7 @@
             "description": "The namespace whose retention floor was advanced."
           },
           "next_due_at_ms": {
-            "description": "The earliest time, in Unix milliseconds on the server's clock, at which an advance under\nthe namespace's retention window would move the floor above `retention_floor_seq`, by what\nthe job read, whatever this job's own target was. It's the time at which the first commit above the floor becomes older than\nboth the window and the 24-hour grace window, and a time at or before the response means\nthat such an advance can move the floor now. It's absent when the namespace has no window,\nand when no such advance can move the floor before a commit that the job didn't read is\nfolded, such as a later commit. The job to send at that time, or at once for a time that\nisn't in the future, is a `retention` job with `window`. A job with no target or with a\nfixed `to_seq` is wrong at that time, because a job with no target advances as far as the\ngrace window allows, past commits that the window keeps, and a fixed `to_seq` can report a\ntime that isn't in the future on every call. When a job with `window` moves nothing and the time still isn't\nin the future, the commit above the floor is in the WAL tail, and a `metadata` job folds it\nfirst.",
+            "description": "The earliest time, in Unix milliseconds on the server's clock, at which an advance under\nthe namespace's retention window would move the floor above `retention_floor_seq`, by what\nthe job read, whatever this job's own target was. It's the time at which the first commit above the floor becomes older than\nboth the window and the 24-hour grace window, and a time at or before the response means\nthat such an advance can move the floor now. It's absent when the namespace has no window,\nand when no such advance can move the floor before a commit that the job didn't read is\nfolded, such as a later commit. The job to send at that time, or at once for a time that\nisn't in the future, is a `retention` job with a `window` target. A job with no target or with a\nfixed `to_seq` is wrong at that time, because a job with no target advances as far as the\ngrace window allows, past commits that the window keeps, and a fixed `to_seq` can report a\ntime that isn't in the future on every call. When a job with a `window` target moves nothing and the time still isn't\nin the future, the commit above the floor is in the WAL tail, and a `metadata` job folds it\nfirst.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
@@ -7099,7 +7251,7 @@
     },
     "/v0/maintenance/namespaces/{namespace_id}/jobs": {
       "post": {
-        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `metadata_compaction` result, or an extension's `extension` result, which lists its change of the extension's entry against the change number of the entry that the build started from, keeps each unchanged run by its number and each unchanged segment by its ID, and lists each added segment in full). It sends one HEAD for each output (each output segment, or each segment that an extension's result adds) and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a run or a segment twice, an extension's result whose `state` has a member that core reads, and an extension other than `grep` on a server that builds the grep index return `invalid_request` before any store request. For an extension's result, the job then reads the extension's current entry through the writer session (2 requests in a session that has a position, or a load of the current manifest in one without), returns `refused` with `inputs_gone` when the result doesn't apply to that entry, and returns `invalid_request` when the extension can't read the entry after the change or that entry moves the index back, before any HEAD. A compaction unit's outputs' HEADs run before the claim, so its install to a namespace that doesn't exist returns `refused` with `output_missing`, while an extension's install returns the namespace's error from its read. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs. An extension's result keeps a run in about 30 bytes and a segment in about 60, so its size follows its change, not the entry.",
+        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the `target` that the body sets, which is a sequence (`seq`), a time (`cutoff`), or the namespace's own retention window (`window`). A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `compaction` result, or an extension's `extension` result, which lists its change of the extension's entry against the change number of the entry that the build started from, keeps each unchanged run by its number and each unchanged segment by its ID, and lists each added segment in full). It sends one HEAD for each output (each output segment, or each segment that an extension's result adds) and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a run or a segment twice, an extension's result whose `state` has a member that core reads, and an extension other than `grep` on a server that builds the grep index return `invalid_request` before any store request. For an extension's result, the job then reads the extension's current entry through the writer session (2 requests in a session that has a position, or a load of the current manifest in one without), returns `refused` with `inputs_gone` when the result doesn't apply to that entry, and returns `invalid_request` when the extension can't read the entry after the change or that entry moves the index back, before any HEAD. A compaction unit's outputs' HEADs run before the claim, so its install to a namespace that doesn't exist returns `refused` with `output_missing`, while an extension's install returns the namespace's error from its read. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs. An extension's result keeps a run in about 30 bytes and a segment in about 60, so its size follows its change, not the entry.",
         "operationId": "run_maintenance_job",
         "parameters": [
           {
@@ -7460,7 +7612,7 @@
     },
     "/v0/maintenance/namespaces/{namespace_id}/writer_session/close": {
       "post": {
-        "description": "Closes this server's writer session of the namespace, for a planned move of the namespace to another server. The server refuses new work through the session, waits for the commits that the session admitted and for a running fold, cancels the session's metadata compaction, and then folds the commits left in the session's WAL tail, so the next writer doesn't replay them. The close never claims the namespace. It folds only from the position that the session keeps, under the session's writer epoch, so a session whose tail has no commit, or that has no position (it hasn't published since it opened, or it dropped its position after a put whose outcome is unknown or a failed load), closes without a store request, and reports `tail_folded` as `false` when it had no position. A request that already had the session's handle fails with 503 `writer_session_closed`. A request that arrives during the close waits for it and then opens a new session, and that session's first publication claims the namespace back, as does any later request to this server that claims (a write, a maintenance job, a grep index enable or disable, a deletion, a snapshot that folds, or an operation of this server's maintenance round when the server sends operations), so stop every such request to this server before you close the session. The response's `outcome` is `closed`, with the commits that the close waited for and whether it left the tail folded (`tail_folded`), when the server had an open writer session for the namespace and closed it, and `not_open` when it had none (including a namespace that doesn't exist), or when another writer had fenced the session. Closing a fenced session drops it, so this server's next write opens a new session, which claims the namespace. A request that arrives while another's close runs joins it and returns its outcome, and a request sent after it ended returns `not_open`. A request that reaches the server during its shutdown returns 503 `shutting_down` and closes nothing, because the shutdown closes every session. If the connection ends while the close runs, the close goes on to its end.",
+        "description": "Closes this server's writer session of the namespace, for a planned move of the namespace to another server. The server refuses new work through the session, waits for the commits that the session admitted and for a running fold, cancels the session's metadata compaction, and then folds the commits left in the session's WAL tail, so the next writer doesn't replay them. The close never claims the namespace. It folds only from the position that the session keeps, under the session's writer epoch, so a session whose tail has no commit, or that has no position (it hasn't published since it opened, or it dropped its position after a put whose outcome is unknown or a failed load), closes without a store request, and reports `tail_folded` as `false` when it had no position. A request that already had the session's handle fails with 503 `writer_session_closed`. A request that arrives during the close waits for it and then opens a new session, and that session's first publication claims the namespace back, as does any later request to this server that claims (a write, a maintenance job, a grep index enable or disable, a deletion, a snapshot that folds, or a job of this server's maintenance round when the server sends jobs), so stop every such request to this server before you close the session. The response's `outcome` is `closed`, with the commits that the close waited for and whether it left the tail folded (`tail_folded`), when the server had an open writer session for the namespace and closed it, and `not_open` when it had none (including a namespace that doesn't exist), or when another writer had fenced the session. Closing a fenced session drops it, so this server's next write opens a new session, which claims the namespace. A request that arrives while another's close runs joins it and returns its outcome, and a request sent after it ended returns `not_open`. A request that reaches the server during its shutdown returns 503 `shutting_down` and closes nothing, because the shutdown closes every session. If the connection ends while the close runs, the close goes on to its end.",
         "operationId": "close_writer_session",
         "parameters": [
           {
@@ -11883,146 +12035,6 @@
       }
     },
     "/v0/namespaces/{namespace_id}/merges": {
-      "get": {
-        "description": "Returns where the fork's next merge into the namespace starts, without planning the merge: the fork's newest merge into the namespace, the fork sequence that the next merge starts after, the fork point, and the fork's head. When the namespace is a rebase's new fork for the fork, the range continues the new fork's replay commits. When a retention floor would refuse the merge with `below_retention_floor`, the response's `outcome` says which floor instead of failing.",
-        "operationId": "get_next_merge_range",
-        "parameters": [
-          {
-            "description": "The namespace that the fork merges into.",
-            "in": "path",
-            "name": "namespace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/NamespaceId"
-            }
-          },
-          {
-            "description": "The fork whose next merge into the namespace the query reads. It has to be a fork of the\nnamespace, or the fork that a rebase replays into the namespace.",
-            "in": "query",
-            "name": "source_namespace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/NamespaceId"
-            }
-          },
-          {
-            "description": "How recently the read confirms the heads of the namespace and the fork. `eventual` (the\ndefault) reads at the heads that the server confirmed last while those confirmations are\nyounger than the server's `max_staleness_ms`, and `strong` confirms both heads before the\nread.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NextMergeRangeResponse"
-                }
-              }
-            },
-            "description": "The fork's next merge range",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Invalid request or consistency, or the source isn't a fork of this namespace",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Unauthorized",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Forbidden",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "The namespace or the fork doesn't exist, and `details.namespace_id` identifies which",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "410": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "The namespace or the fork was deleted, and `details.namespace_id` identifies which",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "503": {
-            "$ref": "#/components/responses/UnavailableResponse"
-          }
-        },
-        "summary": "Get a fork's next merge range",
-        "tags": [
-          "namespaces"
-        ],
-        "x-fern-request-name": "GetNextMergeRangeRequest",
-        "x-fern-sdk-group-name": [
-          "namespaces"
-        ],
-        "x-fern-sdk-method-name": "nextMergeRange",
-        "x-loonfs-authority": "required",
-        "x-loonfs-retry": "idempotent",
-        "x-loonfs-scope": "read"
-      },
       "post": {
         "description": "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `source_through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
         "operationId": "merge_fork",
@@ -12184,6 +12196,148 @@
         "x-loonfs-authority": "required",
         "x-loonfs-retry": "replayable",
         "x-loonfs-scope": "write"
+      }
+    },
+    "/v0/namespaces/{namespace_id}/merges/next": {
+      "get": {
+        "description": "Returns where the fork's next merge into the namespace starts, without planning the merge: the fork's newest merge into the namespace, the fork sequence that the next merge starts after, the fork point, and the fork's head. When the namespace is a rebase's new fork for the fork, the range continues the new fork's replay commits. When a retention floor would refuse the merge with `below_retention_floor`, the response's `outcome` says which floor instead of failing.",
+        "operationId": "get_next_merge_range",
+        "parameters": [
+          {
+            "description": "The namespace that the fork merges into.",
+            "in": "path",
+            "name": "namespace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NamespaceId"
+            }
+          },
+          {
+            "description": "The fork whose next merge into the namespace the query reads. It has to be a fork of the\nnamespace, or the fork that a rebase replays into the namespace.",
+            "in": "query",
+            "name": "source_namespace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NamespaceId"
+            }
+          },
+          {
+            "description": "How recently the read confirms the heads of the namespace and the fork. `eventual` (the\ndefault) reads at the heads that the server confirmed last while those confirmations are\nyounger than the server's `max_staleness_ms`, and `strong` confirms both heads before the\nread.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NextMergeRangeResponse"
+                }
+              }
+            },
+            "description": "The fork's next merge range",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request or consistency, or the source isn't a fork of this namespace",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The namespace or the fork doesn't exist, and `details.namespace_id` identifies which",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The namespace or the fork was deleted, and `details.namespace_id` identifies which",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/UnavailableResponse"
+          }
+        },
+        "summary": "Get a fork's next merge range",
+        "tags": [
+          "namespaces"
+        ],
+        "x-fern-request-name": "GetNextMergeRangeRequest",
+        "x-fern-sdk-group-name": [
+          "namespaces"
+        ],
+        "x-fern-sdk-method-name": "nextMergeRange",
+        "x-loonfs-authority": "required",
+        "x-loonfs-retry": "idempotent",
+        "x-loonfs-scope": "read"
       }
     },
     "/v0/namespaces/{namespace_id}/rebases": {

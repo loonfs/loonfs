@@ -7,10 +7,10 @@
 //! namespace deletion and a retention advance run in their caller's task,
 //! and pause the commit queue only for the fold of what arrived and their
 //! last manifest: the tombstone, or the advance's manifest.
-//! Every manifest publication of the session other than a claim (a fold, a
+//! Every manifest publication of the session other than an acquisition (a fold, a
 //! compaction unit, an extension entry, a window change, a retention
 //! advance's manifest, a deletion's manifests, and a snapshot's record put
-//! with its verification) takes its turn in the lane, and a claim keeps the
+//! with its verification) takes its turn in the lane, and an acquisition keeps the
 //! lane and the commit queue while it runs. A commit of a session that has
 //! its writer epoch never waits for a manifest put.
 //!
@@ -99,7 +99,7 @@ struct PublisherContext {
 ///
 /// The session's locks are taken in one order: the namespace's fold lock,
 /// then the publication lane, then the engine, which is the commit queue. No
-/// task takes the lane while it has the engine, so a claim, which keeps the
+/// task takes the lane while it has the engine, so an acquisition, which keeps the
 /// lane and the engine, can't wait for an item of the lane that waits for the
 /// engine.
 #[derive(Clone)]
@@ -475,12 +475,12 @@ impl NamespacePublisher {
     ///
     /// A session that has its writer epoch starts from its position, or from
     /// the writer's load, with the engine alone. A session without its epoch
-    /// claims it first, and a claim keeps the publication lane and the
-    /// engine, so the worker releases the engine, takes the lane, and takes
-    /// the engine again, in the order of the session's locks. The claim then
-    /// waits for the publication of the lane in flight, and the worker
-    /// releases the lane before the unit's put. A fenced session returns
-    /// `writer_fenced`.
+    /// acquires it first, and an acquisition keeps the publication lane and
+    /// the engine, so the worker releases the engine, takes the lane, and
+    /// takes the engine again, in the order of the session's locks. The
+    /// acquisition then waits for the publication of the lane in flight, and
+    /// the worker releases the lane before the unit's put. A fenced session
+    /// returns `writer_fenced`.
     pub(super) async fn lock_engine_for_unit(
         &self,
     ) -> std::result::Result<(LockedEngine<'_>, UnitStart), CoreError> {
@@ -494,8 +494,8 @@ impl NamespacePublisher {
         if let Some(start) = engine.kept_start()? {
             return Ok((engine, start));
         }
-        let claim = engine.claim(&lane).await?;
-        Ok((engine, UnitStart::Claimed(claim)))
+        let acquisition = engine.acquire(&lane).await?;
+        Ok((engine, UnitStart::Acquired(acquisition)))
     }
 
     pub(super) async fn lock_engine(&self) -> LockedEngine<'_> {

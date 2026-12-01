@@ -58,7 +58,8 @@ pub(crate) async fn shared_writer(
         })
         .build()
         .await
-        .expect("build the store's writer");
+        .expect("build the store's writer")
+        .with_actor(loonfs_test_support::test_actor());
     let mut writers = SHARED_WRITERS.lock().expect("the shared writers lock");
     if let Some((_, writer, clock)) = writers
         .iter()
@@ -409,7 +410,7 @@ pub(crate) async fn writable_namespace(
 ) -> (LoonFs<Writable>, Namespace<Writable>) {
     let (writer, _) = shared_writer(store).await;
     writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");

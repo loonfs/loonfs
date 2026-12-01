@@ -90,7 +90,7 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
     let writer = writer(store.clone(), "coldstat-writer").await;
     let maintenance = writer.clone();
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = writer
@@ -102,11 +102,7 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
     // that sorts past every name looked up below, so range pruning rules it
     // out of those lookups.
     namespace_writer
-        .put_file(
-            "/tree/dir-000000/seed.txt",
-            b"seed",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/tree/dir-000000/seed.txt", b"seed")
         .await
         .expect("seed the first manifest");
     maintenance
@@ -166,7 +162,6 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
             .put_file_with_options(
                 "/tree/dir-000000/hot.txt",
                 format!("hot {run}").as_bytes(),
-                &loonfs_test_support::test_actor(),
                 &loonfs::PutFileOptions {
                     behavior: loonfs::DestinationBehavior::Replace,
                     ..Default::default()

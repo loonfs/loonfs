@@ -85,17 +85,20 @@ async fn takeover(
         Some(objects) => builder.session_fold_at_wal_objects(objects),
         None => builder,
     };
-    let writer = builder.build().await.expect("writer A");
-    let actor = loonfs_test_support::test_actor();
+    let writer = builder
+        .build()
+        .await
+        .expect("writer A")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace
-        .create_directory("/a", &actor)
+        .create_directory("/a")
         .await
         .expect("A's first commit");
     writer.drain().await.expect("A's first commit settles");
@@ -126,6 +129,7 @@ impl Takeover {
             .build()
             .await
             .expect("writer B")
+            .with_actor(loonfs_test_support::test_actor())
     }
 
     async fn current_manifest_no(&self) -> ManifestNo {
@@ -146,7 +150,7 @@ impl Takeover {
             .expect("a read in A's runtime sees B's commit");
         let fenced = self
             .namespace
-            .create_directory("/after", &loonfs_test_support::test_actor())
+            .create_directory("/after")
             .await
             .expect_err("A's session is fenced");
         assert_eq!(fenced.code(), ErrorCode::WriterFenced);
@@ -163,10 +167,9 @@ impl Takeover {
     /// took over meanwhile. `during` releases the gate.
     async fn while_a_commit_waits(&self, during: impl std::future::Future<Output = ()>) {
         self.gate.block_next();
-        let actor = loonfs_test_support::test_actor();
         // The commit is boxed to keep the layout of this future under the
         // compiler's depth limit.
-        let commit = Box::pin(self.namespace.create_directory("/during", &actor));
+        let commit = Box::pin(self.namespace.create_directory("/during"));
         let (parked, ()) = futures::join!(commit, async {
             bounded(STEP, self.gate.wait_until_blocked())
                 .await
@@ -229,7 +232,7 @@ impl Takeover {
             .await
             .open_namespace(&self.namespace_id)
             .expect("open namespace")
-            .put_file("/b", b"b", &loonfs_test_support::test_actor())
+            .put_file("/b", b"b")
             .await
             .expect("B takes over and commits");
     }

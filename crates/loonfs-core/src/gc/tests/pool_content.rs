@@ -16,7 +16,7 @@ async fn compact_below_the_floor<S: ObjectStore>(store: &S, namespace_id: &Names
         crate::test_support::grace_elapsed_after(1_000),
     );
     crate::test_support::NamespaceFixture::new(store, namespace_id, &floor_writer)
-        .advance_retention_floor(RetentionTarget::Head)
+        .advance_retention_floor(RetentionTarget::Head {})
         .await
         .expect("advance floor");
     crate::test_support::NamespaceFixture::new(
@@ -215,7 +215,7 @@ async fn content_an_expired_deletion_hid_is_deleted_once_its_rows_are_removed() 
             crate::test_support::grace_elapsed_after(setup.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("move the floor past the deletion");
     // Each new file's WAL object records the advanced floor, and each collection

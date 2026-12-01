@@ -4,9 +4,9 @@ use crate::publish::FilesystemOperation;
 use crate::trace::{self, operation_span};
 use crate::Result;
 use crate::{
-    AccessState, ActorId, AppendFileByInodeOptions, AttributeChanges, BindingVersion, Commit,
-    CommitOptions, CopyOptions, DeleteByInodeOptions, DisplayName, InodeId, MoveOptions,
-    RevisionNo, UpdateAccessByInodeOptions, UpdateAttributesByInodeOptions,
+    AccessState, AppendFileByInodeOptions, AttributeChanges, BindingVersion, Commit, CommitOptions,
+    CopyOptions, DeleteByInodeOptions, DisplayName, InodeId, MoveOptions, RevisionNo,
+    UpdateAccessByInodeOptions, UpdateAttributesByInodeOptions,
 };
 use crate::{Namespace, Writable};
 use loonfs_types::u64_from_usize;
@@ -20,13 +20,11 @@ impl Namespace<Writable> {
         parent_inode_id: InodeId,
         display_name: &DisplayName,
         bytes: &[u8],
-        actor: &ActorId,
     ) -> Result<Commit> {
         self.create_file_by_inode_with_options(
             parent_inode_id,
             display_name,
             bytes,
-            actor,
             &CommitOptions::default(),
         )
         .await
@@ -45,7 +43,6 @@ impl Namespace<Writable> {
         parent_inode_id: InodeId,
         display_name: &DisplayName,
         bytes: &[u8],
-        actor: &ActorId,
         options: &CommitOptions,
     ) -> Result<Commit> {
         trace::in_operation(
@@ -56,6 +53,7 @@ impl Namespace<Writable> {
                 payload_class = trace::payload_class(u64_from_usize(bytes.len()))
             ),
             async {
+                let actor = self.core.mutation_actor()?;
                 let prepared_content = self.prepare_content_inner(bytes).await?;
                 let operation = FilesystemOperation::create_file_by_inode(
                     parent_inode_id,
@@ -76,13 +74,11 @@ impl Namespace<Writable> {
         inode_id: InodeId,
         expected_revision_no: RevisionNo,
         bytes: &[u8],
-        actor: &ActorId,
     ) -> Result<Commit> {
         self.put_file_by_inode_with_options(
             inode_id,
             expected_revision_no,
             bytes,
-            actor,
             &CommitOptions::default(),
         )
         .await
@@ -101,7 +97,6 @@ impl Namespace<Writable> {
         inode_id: InodeId,
         expected_revision_no: RevisionNo,
         bytes: &[u8],
-        actor: &ActorId,
         options: &CommitOptions,
     ) -> Result<Commit> {
         trace::in_operation(
@@ -112,6 +107,7 @@ impl Namespace<Writable> {
                 payload_class = trace::payload_class(u64_from_usize(bytes.len()))
             ),
             async {
+                let actor = self.core.mutation_actor()?;
                 let prepared_content = self.prepare_content_inner(bytes).await?;
                 let operation = FilesystemOperation::put_file_revision_by_inode(
                     inode_id,
@@ -127,16 +123,10 @@ impl Namespace<Writable> {
 
     /// Adds bytes to the end of a file inode as its next revision, wherever
     /// it is bound.
-    pub async fn append_file_by_inode(
-        &self,
-        inode_id: InodeId,
-        bytes: &[u8],
-        actor: &ActorId,
-    ) -> Result<Commit> {
+    pub async fn append_file_by_inode(&self, inode_id: InodeId, bytes: &[u8]) -> Result<Commit> {
         self.append_file_by_inode_with_options(
             inode_id,
             bytes,
-            actor,
             &AppendFileByInodeOptions::default(),
         )
         .await
@@ -148,7 +138,6 @@ impl Namespace<Writable> {
         &self,
         inode_id: InodeId,
         bytes: &[u8],
-        actor: &ActorId,
         options: &AppendFileByInodeOptions,
     ) -> Result<Commit> {
         trace::in_operation(
@@ -159,7 +148,7 @@ impl Namespace<Writable> {
                 payload_class = trace::payload_class(u64_from_usize(bytes.len()))
             ),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::append_file_by_inode(inode_id, bytes.to_vec(), options),
             ),
@@ -172,12 +161,10 @@ impl Namespace<Writable> {
         &self,
         parent_inode_id: InodeId,
         display_name: &DisplayName,
-        actor: &ActorId,
     ) -> Result<Commit> {
         self.create_directory_by_inode_with_options(
             parent_inode_id,
             display_name,
-            actor,
             &CommitOptions::default(),
         )
         .await
@@ -189,13 +176,12 @@ impl Namespace<Writable> {
         &self,
         parent_inode_id: InodeId,
         display_name: &DisplayName,
-        actor: &ActorId,
         options: &CommitOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "create_directory_by_inode", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 options,
                 FilesystemOperation::create_directory_by_inode(
                     parent_inode_id,
@@ -212,12 +198,10 @@ impl Namespace<Writable> {
         &self,
         inode_id: InodeId,
         expected_binding_version: &BindingVersion,
-        actor: &ActorId,
     ) -> Result<Commit> {
         self.delete_by_inode_with_options(
             inode_id,
             expected_binding_version,
-            actor,
             &DeleteByInodeOptions::default(),
         )
         .await
@@ -230,13 +214,12 @@ impl Namespace<Writable> {
         &self,
         inode_id: InodeId,
         expected_binding_version: &BindingVersion,
-        actor: &ActorId,
         options: &DeleteByInodeOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "delete_by_inode", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::delete_by_inode(
                     inode_id,
@@ -257,14 +240,12 @@ impl Namespace<Writable> {
         expected_binding_version: &BindingVersion,
         destination_parent_inode_id: InodeId,
         destination_display_name: &DisplayName,
-        actor: &ActorId,
     ) -> Result<Commit> {
         self.move_by_inode_with_options(
             inode_id,
             expected_binding_version,
             destination_parent_inode_id,
             destination_display_name,
-            actor,
             &MoveOptions::default(),
         )
         .await
@@ -278,13 +259,12 @@ impl Namespace<Writable> {
         expected_binding_version: &BindingVersion,
         destination_parent_inode_id: InodeId,
         destination_display_name: &DisplayName,
-        actor: &ActorId,
         options: &MoveOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "move_by_inode", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::move_by_inode(
                     inode_id,
@@ -305,13 +285,11 @@ impl Namespace<Writable> {
         inode_id: InodeId,
         destination_parent_inode_id: InodeId,
         destination_display_name: &DisplayName,
-        actor: &ActorId,
     ) -> Result<Commit> {
         self.copy_by_inode_with_options(
             inode_id,
             destination_parent_inode_id,
             destination_display_name,
-            actor,
             &CopyOptions::default(),
         )
         .await
@@ -324,13 +302,12 @@ impl Namespace<Writable> {
         inode_id: InodeId,
         destination_parent_inode_id: InodeId,
         destination_display_name: &DisplayName,
-        actor: &ActorId,
         options: &CopyOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "copy_by_inode", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::copy_by_inode(
                     inode_id,
@@ -349,12 +326,10 @@ impl Namespace<Writable> {
         &self,
         inode_id: InodeId,
         source_revision_no: RevisionNo,
-        actor: &ActorId,
     ) -> Result<Commit> {
         self.restore_revision_by_inode_with_options(
             inode_id,
             source_revision_no,
-            actor,
             &CommitOptions::default(),
         )
         .await
@@ -366,13 +341,12 @@ impl Namespace<Writable> {
         &self,
         inode_id: InodeId,
         source_revision_no: RevisionNo,
-        actor: &ActorId,
         options: &CommitOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "restore_revision_by_inode", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 options,
                 FilesystemOperation::restore_revision_by_inode(inode_id, source_revision_no),
             ),
@@ -384,12 +358,10 @@ impl Namespace<Writable> {
     pub async fn update_attributes_by_inode(
         &self,
         inode_id: InodeId,
-        actor: &ActorId,
         changes: AttributeChanges,
     ) -> Result<Commit> {
         self.update_attributes_by_inode_with_options(
             inode_id,
-            actor,
             changes,
             &UpdateAttributesByInodeOptions::default(),
         )
@@ -401,14 +373,13 @@ impl Namespace<Writable> {
     pub async fn update_attributes_by_inode_with_options(
         &self,
         inode_id: InodeId,
-        actor: &ActorId,
         changes: AttributeChanges,
         options: &UpdateAttributesByInodeOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "update_attributes_by_inode", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::update_attributes_by_inode(inode_id, changes, options),
             ),
@@ -420,12 +391,10 @@ impl Namespace<Writable> {
     pub async fn update_access_by_inode(
         &self,
         inode_id: InodeId,
-        actor: &ActorId,
         access: AccessState,
     ) -> Result<Commit> {
         self.update_access_by_inode_with_options(
             inode_id,
-            actor,
             access,
             &UpdateAccessByInodeOptions::default(),
         )
@@ -437,14 +406,13 @@ impl Namespace<Writable> {
     pub async fn update_access_by_inode_with_options(
         &self,
         inode_id: InodeId,
-        actor: &ActorId,
         access: AccessState,
         options: &UpdateAccessByInodeOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "update_access_by_inode", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::update_access_by_inode(inode_id, access, options),
             ),

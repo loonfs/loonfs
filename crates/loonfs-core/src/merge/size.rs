@@ -185,7 +185,7 @@ async fn measure_net_change<S: ObjectStore + ?Sized>(
     let end = fork_view.metadata_view_at(through_seq);
     let start = fork_view.metadata_view_at(after_seq);
     let memory = PlanningMemory::new(allowance.clone());
-    let (mut ours, mut before) = (
+    let (mut source, mut before) = (
         StateReader::new(end, &memory),
         StateReader::new(start, &memory),
     );
@@ -196,7 +196,7 @@ async fn measure_net_change<S: ObjectStore + ?Sized>(
     // bytes are checked before the loop as well as with each inode.
     memory.check_planned(planned_bytes)?;
     for inode_id in commits.touched {
-        let operations = match inode_change(&mut ours, &mut before, fork, inode_id).await? {
+        let operations = match inode_change(&mut source, &mut before, fork, inode_id).await? {
             Some(change) => net_change_operations(start, fork, inode_id, &change).await?,
             None => Vec::new(),
         };
@@ -231,42 +231,42 @@ async fn net_change_operations<S: ObjectStore + ?Sized>(
     change: &InodeChange,
 ) -> Result<Vec<FilesystemOperation>> {
     let InodeChange {
-        ours,
+        source,
         before,
         changed,
     } = change;
     let Some(before) = before else {
-        return Ok(create_plan(inode_id, ours)?
+        return Ok(create_plan(inode_id, source)?
             .as_ref()
             .map(InodePlan::operations)
             .unwrap_or_default());
     };
-    let binding = if !ours.is_visible() {
+    let binding = if !source.is_visible() {
         before.edge().map(|from| delete_change(fork, before, from))
-    } else if ours.edge().is_some() && before.edge().is_none() {
+    } else if source.edge().is_some() && before.edge().is_none() {
         match start.hiding_subtree_tombstone(inode_id).await? {
-            Some(deletion) => restore_change(deletion.committed_seq, ours)?,
+            Some(deletion) => restore_change(deletion.committed_seq, source)?,
             None => None,
         }
     } else {
-        move_change(fork, ours, before)?
+        move_change(fork, source, before)?
     };
     let mut updates = Vec::new();
-    if ours.is_visible() {
+    if source.is_visible() {
         if let (true, Some(row), Some(start_row)) =
-            (changed.content, &ours.revision, &before.revision)
+            (changed.content, &source.revision, &before.revision)
         {
             updates.push(revision_update(inode_id, row, start_row));
         }
         if changed.attributes {
-            updates.push(attributes_update(inode_id, ours, Some(before)));
+            updates.push(attributes_update(inode_id, source, Some(before)));
         }
         if changed.access {
-            updates.push(access_update(inode_id, ours, Some(before)));
+            updates.push(access_update(inode_id, source, Some(before)));
         }
     }
     Ok(binding
-        .map(|binding| binding.operation(inode_id, ours.kind))
+        .map(|binding| binding.operation(inode_id, source.kind))
         .into_iter()
         .chain(updates)
         .collect())

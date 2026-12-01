@@ -217,7 +217,7 @@ pub struct RuntimeConfig {
     /// and otherwise in the tail that it loads from the store. A host that
     /// runs steps for its sessions reads when a tail reaches the age, on the
     /// wall clock, from
-    /// [`MetadataMaintenanceResponse::next_due_at_ms`](crate::MetadataMaintenanceResponse::next_due_at_ms).
+    /// [`MetadataMaintenanceOutcome::DueAt`](crate::MetadataMaintenanceOutcome::DueAt).
     pub fold_age_ms: NonZeroU64,
     /// Whether the runtime's writer sessions build their namespaces'
     /// compaction output and index segments. Defaults to `true`.

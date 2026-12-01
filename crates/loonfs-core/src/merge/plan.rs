@@ -153,12 +153,12 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         record.covered_ranges = covered_ranges;
         let mut classifier = Classifier {
             main,
-            theirs: StateReader::new(main.metadata_view(), &memory),
+            target: StateReader::new(main.metadata_view(), &memory),
             base: StateReader::new(
                 snapshot.unwrap_or(main).metadata_view_at(fork_point_seq),
                 &memory,
             ),
-            ours: StateReader::new(
+            source: StateReader::new(
                 fork_view.metadata_view_at(record.source_through_seq),
                 &memory,
             ),
@@ -244,7 +244,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 &self.namespace.content_writes,
                 main.head(),
             ),
-            classifier.ours.view(),
+            classifier.source.view(),
             &fork_view.wal_tail,
             &applied,
         )

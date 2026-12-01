@@ -304,7 +304,7 @@ async fn a_call_through_the_table_of_sessions_returns_writer_fenced() {
             loonfs_types::Context::Service,
             |namespace| async move {
                 namespace
-                    .create_directory("/through-the-table", &loonfs_test_support::test_actor())
+                    .create_directory("/through-the-table")
                     .await
                     .map(|_| ())
             },

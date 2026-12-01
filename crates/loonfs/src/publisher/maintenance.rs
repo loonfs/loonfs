@@ -1,12 +1,13 @@
 //! The maintenance that a host drives through a writer session, and its
 //! admission, which the session's close and drain wait for.
 
+use super::compaction::outcome_without_unit;
 use super::registry::NamespaceSession;
 use super::{FoldWhen, NamespaceFold, NamespacePublisher, PublisherAdmissionStatus, WhenStopped};
 use crate::trace::phase_event;
 use crate::{
     CoreError, DeleteNamespaceOptions, DeleteNamespaceResponse, Error, MaintenanceCancellation,
-    MetadataMaintenanceOutcome, MetadataMaintenanceResponse, Result,
+    MetadataMaintenanceResponse, Result,
 };
 use loonfs_core::control::{Held, LoadedManifest};
 use loonfs_core::publish::{UnitBasis, WriterPosition};
@@ -157,26 +158,30 @@ impl AdmittedMaintenance<'_> {
     /// [`NamespacePublisher::compact_namespace`] describes, stopped by
     /// `cancellation` or by the session's stop. A runtime whose
     /// [`RuntimeConfig::writer_builds`](crate::RuntimeConfig::writer_builds)
-    /// is `false` runs no unit and reports nothing due. Either way, a call
+    /// is `false` runs no unit and reports no unit due. Either way, a call
     /// that ends once the session's stop is set returns the session's
     /// refusal.
     pub(crate) async fn compact_namespace(
         &self,
         observed: Option<Held<LoadedManifest>>,
+        fold_due_at_ms: Option<u64>,
         cancellation: &MaintenanceCancellation,
     ) -> Result<MetadataMaintenanceResponse> {
         let publisher = self.publisher();
         let response = if publisher.context.runtime_core.config().writer_builds {
             publisher
-                .compact_namespace(observed, &cancellation.joined(&publisher.stop))
+                .compact_namespace(
+                    observed,
+                    fold_due_at_ms,
+                    &cancellation.joined(&publisher.stop),
+                )
                 .await?
         } else {
             MetadataMaintenanceResponse {
                 namespace_id: publisher.namespace_id.clone(),
-                outcome: MetadataMaintenanceOutcome::CaughtUp,
+                outcome: outcome_without_unit(fold_due_at_ms),
                 compaction_units: 0,
                 skipped: Vec::new(),
-                next_due_at_ms: None,
             }
         };
         publisher.ensure_not_stopped()?;
@@ -221,7 +226,7 @@ impl AdmittedMaintenance<'_> {
     /// session's newest published manifest already has is confirmed first
     /// (see [`NamespacePublisher::run_confirmed`]). A session without a
     /// position first reads the newest manifest, with a read permit, and
-    /// returns the unchanged window without a claim when that manifest
+    /// returns the unchanged window without an acquisition when that manifest
     /// already has it.
     pub(crate) async fn set_retention_window(
         &self,
@@ -261,7 +266,7 @@ impl AdmittedMaintenance<'_> {
     /// [`NamespacePublisher::confirms`]). Otherwise, and for a session
     /// without a position, it returns `newest`, a fresh read of the newest
     /// manifest, which needs no check. A session that is fenced by then
-    /// returns `writer_fenced`. The load claims nothing, and it publishes
+    /// returns `writer_fenced`. The load acquires nothing, and it publishes
     /// nothing, so it takes no turn in the session's publication lane.
     pub(crate) async fn load_confirmed<T, Fut>(
         &self,

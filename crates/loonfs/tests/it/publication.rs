@@ -49,7 +49,7 @@ async fn park_two_puts(temp_dir: &Path) -> ParkedPuts {
     let store: SharedObjectStore = store_impl.clone();
     let writer = Arc::new(writer(store.clone(), "parked-writer").await);
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -59,12 +59,9 @@ async fn park_two_puts(temp_dir: &Path) -> ParkedPuts {
     // Stage the second put's content while the store is unblocked: once
     // callers start being cancelled, the only work still in flight is
     // publication, the thing under test.
-    let upload = namespace
-        .create_upload(&loonfs_test_support::test_actor())
-        .await
-        .expect("begin upload");
+    let upload = namespace.create_upload().await.expect("begin upload");
     let staged = namespace
-        .put_upload_content(&upload.upload_id, b"b", &loonfs_test_support::test_actor())
+        .put_upload_content(&upload.upload_id, b"b")
         .await
         .expect("stage second put content");
     let live_context = loonfs_core::test_support::namespace_store(&store, &namespace_id)
@@ -83,11 +80,7 @@ async fn park_two_puts(temp_dir: &Path) -> ParkedPuts {
     store_impl.arm();
     let first = {
         let namespace = namespace.clone();
-        tokio::spawn(async move {
-            namespace
-                .put_file("/a.txt", b"a", &loonfs_test_support::test_actor())
-                .await
-        })
+        tokio::spawn(async move { namespace.put_file("/a.txt", b"a").await })
     };
     store_impl.wait_until_blocked().await;
 

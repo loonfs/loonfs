@@ -29,9 +29,8 @@ async fn a_query_at_a_collected_cached_head_reads_the_newest_manifest() {
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let namespace_id = NamespaceId::parse("grep-collected-head").expect("namespace");
     let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
-    let actor = loonfs_test_support::test_actor();
     namespace
-        .put_file("/first.txt", b"needle one", &actor)
+        .put_file("/first.txt", b"needle one")
         .await
         .expect("commit the first file");
     writer.drain().await.expect("drain");
@@ -84,7 +83,7 @@ async fn a_query_at_a_collected_cached_head_reads_the_newest_manifest() {
         ("/second.txt", b"needle two"),
         ("/third.txt", b"needle six"),
     ] {
-        let commit = namespace.put_file(path, bytes, &actor).await.expect(path);
+        let commit = namespace.put_file(path, bytes).await.expect(path);
         head_seq = Some(commit.committed_seq);
         writer.drain().await.expect("drain");
         maintenance
@@ -153,9 +152,8 @@ async fn a_query_at_a_cached_head_whose_index_segment_was_deleted_reads_the_newe
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let namespace_id = NamespaceId::parse("grep-replaced-segment").expect("namespace");
     let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
-    let actor = loonfs_test_support::test_actor();
     namespace
-        .put_file("/first.txt", b"needle one", &actor)
+        .put_file("/first.txt", b"needle one")
         .await
         .expect("commit the first file");
     writer.drain().await.expect("drain");
@@ -183,7 +181,7 @@ async fn a_query_at_a_cached_head_whose_index_segment_was_deleted_reads_the_newe
     // A second file adds a delta run, and a reorganization at one delta run
     // merges both runs into new segments, which a newer manifest lists.
     let commit = namespace
-        .put_file("/second.txt", b"needle two", &actor)
+        .put_file("/second.txt", b"needle two")
         .await
         .expect("commit the second file");
     writer.drain().await.expect("drain");
@@ -231,11 +229,7 @@ async fn a_query_whose_current_manifest_lists_a_missing_index_segment_is_corrupt
     let namespace_id = NamespaceId::parse("grep-missing-segment").expect("namespace");
     let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
     namespace
-        .put_file(
-            "/first.txt",
-            b"needle one",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/first.txt", b"needle one")
         .await
         .expect("commit the file");
     writer.drain().await.expect("drain");

@@ -29,6 +29,7 @@ async fn runtime(store: &SharedObjectStore, name: &str) -> LoonFs<Writable> {
         .build()
         .await
         .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// The store of a namespace that runtime `a` created and wrote one file to,
@@ -49,14 +50,9 @@ async fn created(name: &str) -> Created {
     let store: SharedObjectStore = recording.clone();
     let namespace_id = namespace_id(name);
     let a = runtime(&store, &format!("{name}-a")).await;
-    a.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
-        .await
-        .expect("create");
+    a.create_namespace(&namespace_id).await.expect("create");
     let handle = a.open_namespace(&namespace_id).expect("open");
-    handle
-        .put_file("/a", b"a", &loonfs_test_support::test_actor())
-        .await
-        .expect("write");
+    handle.put_file("/a", b"a").await.expect("write");
     Created {
         recording,
         namespace_id,
@@ -132,13 +128,13 @@ async fn a_clone_of_a_closed_session_publishes_nothing_and_claims_nothing() {
 
     let reopened = a.open_namespace(&namespace_id).expect("a new session");
     reopened
-        .put_file("/b", b"b", &loonfs_test_support::test_actor())
+        .put_file("/b", b"b")
         .await
         .expect("the new session claims and commits");
     let error = clone.fold_wal().await.expect_err("the clone stays closed");
     assert_eq!(error.code(), ErrorCode::WriterSessionClosed);
     reopened
-        .put_file("/c", b"c", &loonfs_test_support::test_actor())
+        .put_file("/c", b"c")
         .await
         .expect("nothing fenced the new session");
     a.shutdown().await.expect("shutdown");
@@ -200,13 +196,12 @@ async fn an_extension_basis_of_another_namespace_is_refused_before_a_claim() {
         a,
         handle,
     } = created("basis-source").await;
-    let actor = loonfs_test_support::test_actor();
     let other = namespace_id("basis-target");
-    a.create_namespace(&other, &actor)
+    a.create_namespace(&other)
         .await
         .expect("create the other namespace");
     let fork = namespace_id("basis-fork");
-    a.fork_namespace(&source, &fork, &actor)
+    a.fork_namespace(&source, &fork)
         .await
         .expect("fork the namespace");
     let basis = handle
@@ -310,12 +305,10 @@ async fn gated(name: &str, family: fn(&NamespaceId) -> String) -> Gated {
     let store: SharedObjectStore = gate.clone();
     let clock = Arc::new(ManualClock::at_system_time());
     let a = clocked_runtime(&store, &clock, &format!("{name}-a")).await;
-    a.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
-        .await
-        .expect("create");
+    a.create_namespace(&namespace_id).await.expect("create");
     let handle = a.open_namespace(&namespace_id).expect("open");
     handle
-        .put_file("/a", b"a", &loonfs_test_support::test_actor())
+        .put_file("/a", b"a")
         .await
         .expect("the session claims with a commit");
     Gated {
@@ -339,6 +332,7 @@ async fn clocked_runtime(
         .build()
         .await
         .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Polls `work` for a moment and asserts that it's still waiting.
@@ -415,7 +409,7 @@ async fn a_deletion_whose_fold_loses_to_another_writers_fold_is_fenced() {
     }
     let b_session = b.open_namespace(&gated.namespace_id).expect("open on b");
     b_session
-        .put_file("/b", b"b", &loonfs_test_support::test_actor())
+        .put_file("/b", b"b")
         .await
         .expect("b claims with a commit");
     b_session.fold_wal().await.expect("b folds the tail");
@@ -501,7 +495,6 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
         }
         let b = clocked_runtime(&gated.store, &gated.clock, &format!("{name}-b")).await;
         let on_b = b.open_namespace(&gated.namespace_id).expect("open on b");
-        let actor = loonfs_test_support::test_actor();
         let close = async {
             if !fenced {
                 gated.handle.clone().close().await;
@@ -509,12 +502,12 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
         };
         tokio::pin!(close);
         if fenced {
-            on_b.put_file("/b", b"b", &actor)
+            on_b.put_file("/b", b"b")
                 .await
                 .expect("b claims with a commit");
             let error = gated
                 .handle
-                .put_file("/c", b"c", &actor)
+                .put_file("/c", b"c")
                 .await
                 .expect_err("b's claim fences a's session");
             assert_eq!(error.code(), ErrorCode::WriterFenced, "{name}: {error:?}");
@@ -530,7 +523,7 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
         };
         let error = gated
             .a
-            .fork_namespace(&gated.namespace_id, &fork_id, &actor)
+            .fork_namespace(&gated.namespace_id, &fork_id)
             .await
             .expect_err("the source's session refuses the fork's fold");
         assert_eq!(error.code(), refusal, "{name}: {error:?}");
@@ -541,11 +534,11 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
             // exists, so the fork is still refused and b is still the writer.
             let error = gated
                 .a
-                .fork_namespace(&gated.namespace_id, &fork_id, &actor)
+                .fork_namespace(&gated.namespace_id, &fork_id)
                 .await
                 .expect_err("the session stays fenced while its handle exists");
             assert_eq!(error.code(), ErrorCode::WriterFenced, "{name}: {error:?}");
-            on_b.put_file("/d", b"d", &actor)
+            on_b.put_file("/d", b"d")
                 .await
                 .expect("b is still the writer");
         }
@@ -611,7 +604,7 @@ async fn gated_advance(name: &str) -> Gated {
     gated.handle.fold_wal().await.expect("fold the commit");
     gated
         .handle
-        .put_file("/b", b"b", &loonfs_test_support::test_actor())
+        .put_file("/b", b"b")
         .await
         .expect("a commit for the advance's ordinary fold");
     gated.clock.advance_ms(2 * GC_GRACE_WINDOW_MS);
@@ -724,7 +717,7 @@ async fn an_advance_whose_fold_loses_to_another_writers_claim_is_fenced() {
     let b = clocked_runtime(&gated.store, &gated.clock, "claim-during-advance-b").await;
     b.open_namespace(&gated.namespace_id)
         .expect("open on b")
-        .put_file("/c", b"c", &loonfs_test_support::test_actor())
+        .put_file("/c", b"c")
         .await
         .expect("b claims with a commit");
     gated.gate.release();

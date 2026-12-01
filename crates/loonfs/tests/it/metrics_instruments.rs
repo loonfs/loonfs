@@ -28,7 +28,7 @@ fn a_writer_with_a_recorder_reports_stores_and_publications() {
         })
         .await;
         fs.writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = fs
@@ -37,11 +37,7 @@ fn a_writer_with_a_recorder_reports_stores_and_publications() {
             .expect("open namespace");
         for file in 0..writes {
             namespace
-                .put_file(
-                    &format!("/docs/file-{file}.txt"),
-                    b"body",
-                    &loonfs_test_support::test_actor(),
-                )
+                .put_file(&format!("/docs/file-{file}.txt"), b"body")
                 .await
                 .expect("put file");
         }
@@ -133,7 +129,7 @@ fn reads_record_their_head_sources_and_the_cache_stats_record_retained_bytes() {
         let setup = writer(store(temp_dir.path()), "head-cache-setup").await;
         for namespace_id in [&first, &second] {
             setup
-                .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+                .create_namespace(namespace_id)
                 .await
                 .expect("create namespace");
         }

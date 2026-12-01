@@ -153,7 +153,8 @@ pub(super) async fn test_app_with_sessions(
         .store_kind(ConfiguredObjectStoreKind::LocalFs)
         .metrics_recorder(metrics.recorder())
         .build()
-        .await?;
+        .await?
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = runtime.maintenance();
     let grep_worker = || {
         GrepWorker::new(
@@ -251,7 +252,7 @@ pub(super) async fn serve(router: axum::Router) -> (Client, SocketAddr, JoinHand
         ClientConfig {
             server_url: format!("http://{addr}"),
             auth_token: Some("test-token".into()),
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: None,
             disable_transient_retry: false,
             ca_cert_path: None,

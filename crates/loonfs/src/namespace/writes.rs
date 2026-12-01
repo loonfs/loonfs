@@ -31,13 +31,8 @@ fn single_operation(
 
 impl Namespace<Writable> {
     /// Writes file bytes to a path, refusing to replace an existing file.
-    pub async fn put_file(
-        &self,
-        absolute_path: &str,
-        bytes: &[u8],
-        actor: &ActorId,
-    ) -> Result<Commit> {
-        self.put_file_with_options(absolute_path, bytes, actor, &PutFileOptions::default())
+    pub async fn put_file(&self, absolute_path: &str, bytes: &[u8]) -> Result<Commit> {
+        self.put_file_with_options(absolute_path, bytes, &PutFileOptions::default())
             .await
     }
 
@@ -53,7 +48,6 @@ impl Namespace<Writable> {
         &self,
         absolute_path: &str,
         bytes: &[u8],
-        actor: &ActorId,
         options: &PutFileOptions,
     ) -> Result<Commit> {
         trace::in_operation(
@@ -64,6 +58,7 @@ impl Namespace<Writable> {
                 payload_class = trace::payload_class(u64_from_usize(bytes.len()))
             ),
             async {
+                let actor = self.core.mutation_actor()?;
                 let prepared_content = self.prepare_content_inner(bytes).await?;
                 self.put_file_prepared_inner(absolute_path, prepared_content, actor, options)
                     .await
@@ -74,13 +69,8 @@ impl Namespace<Writable> {
 
     /// Writes a file from a payload read once from its source, refusing to
     /// replace an existing file.
-    pub async fn put_file_stream(
-        &self,
-        absolute_path: &str,
-        body: ByteStream,
-        actor: &ActorId,
-    ) -> Result<Commit> {
-        self.put_file_stream_with_options(absolute_path, body, actor, &PutFileOptions::default())
+    pub async fn put_file_stream(&self, absolute_path: &str, body: ByteStream) -> Result<Commit> {
+        self.put_file_stream_with_options(absolute_path, body, &PutFileOptions::default())
             .await
     }
 
@@ -96,7 +86,6 @@ impl Namespace<Writable> {
         &self,
         absolute_path: &str,
         body: ByteStream,
-        actor: &ActorId,
         options: &PutFileOptions,
     ) -> Result<Commit> {
         trace::in_operation(
@@ -107,6 +96,7 @@ impl Namespace<Writable> {
                 payload_class = "streamed"
             ),
             async {
+                let actor = self.core.mutation_actor()?;
                 let prepared_content = self.prepare_content_stream_inner(body).await?;
                 self.put_file_prepared_inner(absolute_path, prepared_content, actor, options)
                     .await
@@ -121,12 +111,10 @@ impl Namespace<Writable> {
         &self,
         absolute_path: &str,
         prepared_content: PreparedContent,
-        actor: &ActorId,
     ) -> Result<Commit> {
         self.put_file_prepared_with_options(
             absolute_path,
             prepared_content,
-            actor,
             &PutFileOptions::default(),
         )
         .await
@@ -143,7 +131,6 @@ impl Namespace<Writable> {
         &self,
         absolute_path: &str,
         prepared_content: PreparedContent,
-        actor: &ActorId,
         options: &PutFileOptions,
     ) -> Result<Commit> {
         trace::in_operation(
@@ -153,7 +140,12 @@ impl Namespace<Writable> {
                 self.namespace_id,
                 payload_class = trace::payload_class(prepared_content.content_ref().size_bytes)
             ),
-            self.put_file_prepared_inner(absolute_path, prepared_content, actor, options),
+            self.put_file_prepared_inner(
+                absolute_path,
+                prepared_content,
+                self.core.mutation_actor()?,
+                options,
+            ),
         )
         .await
     }
@@ -175,13 +167,8 @@ impl Namespace<Writable> {
     }
 
     /// Adds bytes to the end of a file as its next revision.
-    pub async fn append_file(
-        &self,
-        absolute_path: &str,
-        bytes: &[u8],
-        actor: &ActorId,
-    ) -> Result<Commit> {
-        self.append_file_with_options(absolute_path, bytes, actor, &AppendFileOptions::default())
+    pub async fn append_file(&self, absolute_path: &str, bytes: &[u8]) -> Result<Commit> {
+        self.append_file_with_options(absolute_path, bytes, &AppendFileOptions::default())
             .await
     }
 
@@ -195,7 +182,6 @@ impl Namespace<Writable> {
         &self,
         absolute_path: &str,
         bytes: &[u8],
-        actor: &ActorId,
         options: &AppendFileOptions,
     ) -> Result<Commit> {
         trace::in_operation(
@@ -206,7 +192,7 @@ impl Namespace<Writable> {
                 payload_class = trace::payload_class(u64_from_usize(bytes.len()))
             ),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::append_file(
                     loonfs_core::path::parse_mutation_path(absolute_path)?,
@@ -219,8 +205,8 @@ impl Namespace<Writable> {
     }
 
     /// Creates a directory at an absolute path, failing when its parent is missing.
-    pub async fn create_directory(&self, absolute_path: &str, actor: &ActorId) -> Result<Commit> {
-        self.create_directory_with_options(absolute_path, actor, &CreateDirectoryOptions::default())
+    pub async fn create_directory(&self, absolute_path: &str) -> Result<Commit> {
+        self.create_directory_with_options(absolute_path, &CreateDirectoryOptions::default())
             .await
     }
 
@@ -228,13 +214,12 @@ impl Namespace<Writable> {
     pub async fn create_directory_with_options(
         &self,
         absolute_path: &str,
-        actor: &ActorId,
         options: &CreateDirectoryOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "create_directory", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::create_directory(
                     loonfs_core::path::parse_mutation_path(absolute_path)?,
@@ -246,8 +231,8 @@ impl Namespace<Writable> {
     }
 
     /// Deletes a file or empty directory path.
-    pub async fn delete_path(&self, absolute_path: &str, actor: &ActorId) -> Result<Commit> {
-        self.delete_path_with_options(absolute_path, actor, &DeleteOptions::default())
+    pub async fn delete_path(&self, absolute_path: &str) -> Result<Commit> {
+        self.delete_path_with_options(absolute_path, &DeleteOptions::default())
             .await
     }
 
@@ -260,13 +245,12 @@ impl Namespace<Writable> {
     pub async fn delete_path_with_options(
         &self,
         absolute_path: &str,
-        actor: &ActorId,
         options: &DeleteOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "delete_path", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::delete_path(
                     loonfs_core::path::parse_mutation_path(absolute_path)?,
@@ -279,19 +263,9 @@ impl Namespace<Writable> {
 
     /// Moves a path within the same namespace, refusing to replace the
     /// destination.
-    pub async fn move_path(
-        &self,
-        source_path: &str,
-        destination_path: &str,
-        actor: &ActorId,
-    ) -> Result<Commit> {
-        self.move_path_with_options(
-            source_path,
-            destination_path,
-            actor,
-            &MoveOptions::default(),
-        )
-        .await
+    pub async fn move_path(&self, source_path: &str, destination_path: &str) -> Result<Commit> {
+        self.move_path_with_options(source_path, destination_path, &MoveOptions::default())
+            .await
     }
 
     /// Moves a path within the same namespace.
@@ -299,13 +273,12 @@ impl Namespace<Writable> {
         &self,
         source_path: &str,
         destination_path: &str,
-        actor: &ActorId,
         options: &MoveOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "move_path", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::move_path(
                     loonfs_core::path::parse_mutation_path(source_path)?,
@@ -319,19 +292,9 @@ impl Namespace<Writable> {
 
     /// Copies a file to a new path in the same namespace, refusing to replace
     /// the destination.
-    pub async fn copy_path(
-        &self,
-        source_path: &str,
-        destination_path: &str,
-        actor: &ActorId,
-    ) -> Result<Commit> {
-        self.copy_path_with_options(
-            source_path,
-            destination_path,
-            actor,
-            &CopyOptions::default(),
-        )
-        .await
+    pub async fn copy_path(&self, source_path: &str, destination_path: &str) -> Result<Commit> {
+        self.copy_path_with_options(source_path, destination_path, &CopyOptions::default())
+            .await
     }
 
     /// Copies a file to a new path in the same namespace. The new file
@@ -340,13 +303,12 @@ impl Namespace<Writable> {
         &self,
         source_path: &str,
         destination_path: &str,
-        actor: &ActorId,
         options: &CopyOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "copy_path", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::copy_path(
                     loonfs_core::path::parse_mutation_path(source_path)?,
@@ -363,12 +325,10 @@ impl Namespace<Writable> {
         &self,
         absolute_path: &str,
         source_revision_no: RevisionNo,
-        actor: &ActorId,
     ) -> Result<Commit> {
         self.restore_revision_with_options(
             absolute_path,
             source_revision_no,
-            actor,
             &CommitOptions::default(),
         )
         .await
@@ -380,13 +340,12 @@ impl Namespace<Writable> {
         &self,
         absolute_path: &str,
         source_revision_no: RevisionNo,
-        actor: &ActorId,
         options: &CommitOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "restore_revision", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 options,
                 FilesystemOperation::restore_revision(
                     loonfs_core::path::parse_mutation_path(absolute_path)?,
@@ -401,12 +360,10 @@ impl Namespace<Writable> {
     pub async fn update_attributes(
         &self,
         absolute_path: &str,
-        actor: &ActorId,
         changes: AttributeChanges,
     ) -> Result<Commit> {
         self.update_attributes_with_options(
             absolute_path,
-            actor,
             changes,
             &UpdateAttributesOptions::default(),
         )
@@ -422,14 +379,13 @@ impl Namespace<Writable> {
     pub async fn update_attributes_with_options(
         &self,
         absolute_path: &str,
-        actor: &ActorId,
         changes: AttributeChanges,
         options: &UpdateAttributesOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "update_attributes", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::update_attributes(
                     loonfs_core::path::parse_mutation_path(absolute_path)?,
@@ -442,33 +398,22 @@ impl Namespace<Writable> {
     }
 
     /// Replaces a visible inode's access row, including the root.
-    pub async fn update_access(
-        &self,
-        absolute_path: &str,
-        actor: &ActorId,
-        access: AccessState,
-    ) -> Result<Commit> {
-        self.update_access_with_options(
-            absolute_path,
-            actor,
-            access,
-            &UpdateAccessOptions::default(),
-        )
-        .await
+    pub async fn update_access(&self, absolute_path: &str, access: AccessState) -> Result<Commit> {
+        self.update_access_with_options(absolute_path, access, &UpdateAccessOptions::default())
+            .await
     }
 
     /// Replaces a visible inode's access row, including the root, under optional inode and revision preconditions.
     pub async fn update_access_with_options(
         &self,
         absolute_path: &str,
-        actor: &ActorId,
         access: AccessState,
         options: &UpdateAccessOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "update_access", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::update_access(
                     loonfs_types::AbsolutePath::parse(absolute_path)
@@ -487,15 +432,9 @@ impl Namespace<Writable> {
         &self,
         inode_id: InodeId,
         deletion_seq: CommitSeq,
-        actor: &ActorId,
     ) -> Result<Commit> {
-        self.restore_deleted_with_options(
-            inode_id,
-            deletion_seq,
-            actor,
-            &RestoreDeletedOptions::default(),
-        )
-        .await
+        self.restore_deleted_with_options(inode_id, deletion_seq, &RestoreDeletedOptions::default())
+            .await
     }
 
     /// Restores a deleted file or subtree where `options` says.
@@ -503,13 +442,12 @@ impl Namespace<Writable> {
         &self,
         inode_id: InodeId,
         deletion_seq: CommitSeq,
-        actor: &ActorId,
         options: &RestoreDeletedOptions,
     ) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "restore_deleted", self.namespace_id),
             self.commit_one(
-                actor,
+                self.core.mutation_actor()?,
                 &options.commit,
                 FilesystemOperation::restore_deleted(inode_id, deletion_seq, &options.destination),
             ),
@@ -526,6 +464,9 @@ impl Namespace<Writable> {
     /// error of a request that stops names the operation that stopped it.
     /// Operations that introduce new external content require
     /// [`Self::commit_prepared`].
+    ///
+    /// The commit records this handle's actor, as every mutation does, and
+    /// this handle's actor replaces `request.actor_id`.
     pub async fn commit(&self, request: CommitIntent) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "commit", self.namespace_id),
@@ -540,6 +481,7 @@ impl Namespace<Writable> {
     /// inline and appended bytes total more than 4 MiB is refused with
     /// `invalid_request`.
     /// One prepared value covers every operation that uses its content ref.
+    /// The commit records this handle's actor, as for [`Self::commit`].
     pub async fn commit_prepared(
         &self,
         request: CommitIntent,
@@ -558,7 +500,8 @@ impl Namespace<Writable> {
     /// caller abandons only its result delivery, never the publication.
     ///
     /// A merge candidate is admitted under a reservation of the merge
-    /// allowance, as a merge route's commit is.
+    /// allowance, as a merge route's commit is. The commit records this
+    /// handle's actor, as for [`Self::commit`].
     pub async fn commit_candidate(&self, candidate: CommitCandidate) -> Result<Commit> {
         trace::in_operation(
             operation_span!(self.core, "commit_candidate", self.namespace_id),
@@ -571,6 +514,7 @@ impl Namespace<Writable> {
         &self,
         candidate: CommitCandidate,
     ) -> Result<Commit> {
+        let candidate = candidate.with_actor(self.core.mutation_actor()?.clone());
         if candidate.is_merge() {
             let reservation = self.session().reserve_merge()?;
             return self.submit_merge(candidate, &reservation).await;

@@ -97,7 +97,7 @@ pub(crate) enum FoldWhen {
     /// missing (the session never had a position, or a put whose outcome is
     /// unknown dropped the position and the epoch) it returns the session's
     /// refusal of new work without a store request, so this fold never loads
-    /// a position or claims the namespace.
+    /// a position or acquires a writer epoch.
     PositionHasCommit,
 }
 
@@ -235,13 +235,13 @@ impl NamespacePublisher {
     /// when nothing is due, and the check runs again under the fold lock,
     /// because a fold that had the lock may have folded the tail. Without a
     /// position, the check loads the tail from the store under the fold lock,
-    /// and claims nothing. A fold that is due is an item of the session's
+    /// and acquires nothing. A fold that is due is an item of the session's
     /// publication lane, which starts from the session's position, so a
-    /// session without its writer epoch claims it first (see
+    /// session without its writer epoch acquires it first (see
     /// [`Self::run_from_position`] and [`Self::lane_turn`]). Under
     /// [`FoldWhen::PositionHasCommit`], a session without a position or
     /// without its epoch returns its refusal of new work instead of loading
-    /// the tail or claiming (see [`Self::fold_under_turn`]). A check that loads the
+    /// the tail or acquiring (see [`Self::fold_under_turn`]). A check that loads the
     /// tail takes a read permit, which it releases before the fold waits for
     /// its fold permit.
     ///
@@ -284,7 +284,7 @@ impl NamespacePublisher {
         }
         if let (FoldWhen::Always, None) = (when, self.current_position()) {
             // A session without a position reads the tail first, so a fold
-            // of a tail with no WAL object publishes nothing and claims
+            // of a tail with no WAL object publishes nothing and acquires
             // nothing. The manifest that the read found may be another
             // writer's, so it isn't the session's newest published manifest,
             // and only the namespace's cached head takes its check.
@@ -356,7 +356,7 @@ impl NamespacePublisher {
     /// from (see
     /// [`NamespaceStore::publish_fold_in_turn`](loonfs_core::NamespaceStore::publish_fold_in_turn)).
     /// So the fold keeps the lane only for its put and the boundary read
-    /// after it, and a claim waits for that turn alone. The lane comes after
+    /// after it, and an acquisition waits for that turn alone. The lane comes after
     /// the fold lock and the fold permit, and before the engine, which the
     /// fold locks only to load a position that the session doesn't keep. A
     /// fold that has its permit runs to its end, so the session's stop
@@ -366,7 +366,7 @@ impl NamespacePublisher {
     /// position that the session keeps and takes only a turn of the lane
     /// under the session's epoch, and returns the session's refusal of new
     /// work (see [`Self::stopped_refusal`]) when either is missing, so it
-    /// loads no position and never claims.
+    /// loads no position and never acquires.
     pub(super) async fn fold_under_turn(&self, when: FoldWhen) -> Result<FoldedWalTail> {
         let core = &self.context.runtime_core;
         let namespace_id = &self.namespace_id;
@@ -442,9 +442,9 @@ impl NamespacePublisher {
     ///
     /// The manifest that covers the tail is a fold's when the session has a
     /// position, or when the tail has a commit, so such a snapshot folds, and
-    /// a session without its writer epoch claims it first. A tail of only
+    /// a session without its writer epoch acquires it first. A tail of only
     /// fences counts as empty. Otherwise the snapshot is taken at the current
-    /// manifest that the head was read from, and the call claims nothing.
+    /// manifest that the head was read from, and the call acquires nothing.
     /// The check of the tail takes a read permit, which it releases before
     /// the fold waits for its fold permit.
     /// Each attempt uses a fold that took its input after the attempt
@@ -520,7 +520,7 @@ impl NamespacePublisher {
     ///
     /// When the session has a position, the tail is the position's.
     /// Otherwise the check under [`FoldWhen::Due`] loads the current manifest
-    /// and the tail from the store, and claims nothing, and the check under
+    /// and the tail from the store, and acquires nothing, and the check under
     /// [`FoldWhen::PositionHasCommit`] returns the session's refusal of new
     /// work. Either way, the
     /// check dates the tail's oldest commit by its `committed_at_ms`, on the
@@ -579,13 +579,13 @@ impl NamespacePublisher {
 
     /// Returns the turn of a publication of the session's lane, which the
     /// caller keeps as `lane`, over the session's newest published manifest,
-    /// after a claim when the session has no writer epoch (see
+    /// after an acquisition when the session has no writer epoch (see
     /// `NamespaceCommitEngine::lane_turn`), which locks the engine. A fenced
     /// session returns `writer_fenced`. Every publication of the lane starts its turn here,
     /// so each checks the session's epoch in this one place.
     ///
     /// The caller keeps the lane and then locks the engine, which is the
-    /// order of the session's locks, so a claim keeps both queues.
+    /// order of the session's locks, so an acquisition keeps both queues.
     pub(super) async fn lane_turn<'g>(&self, lane: &'g mut LaneGuard<'_>) -> Result<LaneTurn<'g>> {
         drop(self.live_session()?);
         let lane = match lane.turn() {
@@ -602,7 +602,7 @@ impl NamespacePublisher {
     /// its put: the position that the session keeps, or,
     /// when it keeps none, the position that the engine loads as a commit
     /// loads its view. The load publishes nothing, so it takes the engine
-    /// alone, after a claim when the session has no writer epoch, which
+    /// alone, after an acquisition when the session has no writer epoch, which
     /// keeps the publication lane and the engine (see
     /// [`Self::lock_engine_for_unit`]). A fenced session returns
     /// `writer_fenced`.

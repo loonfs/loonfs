@@ -130,8 +130,7 @@ impl Client {
     /// move of the namespace to another server (maintenance API group).
     ///
     /// The server claims the namespace back at its next write, maintenance
-    /// job, or operation of its maintenance round, so a caller stops those
-    /// first.
+    /// job, or job of its maintenance round, so a caller stops those first.
     /// Idempotent.
     ///
     /// The server runs the close's drain without its request deadline, so
@@ -251,11 +250,10 @@ impl Client {
     }
 
     /// Advances the namespace's retention floor toward the target that
-    /// `options` sets: a sequence (`to_seq`), a time (`cutoff_at_ms`), or the
-    /// namespace's own retention window (`window`).
+    /// `options` sets: the folded manifest head, a sequence, a time, or the
+    /// namespace's own retention window.
     ///
-    /// The floor doesn't pass a commit that's less than 24 hours old. A
-    /// request that sets more than one target returns `invalid_request`.
+    /// The floor doesn't pass a commit that's less than 24 hours old.
     /// Retrying this request starts a distinct attempt.
     pub async fn advance_retention_floor_with_options(
         &self,

@@ -27,16 +27,16 @@ async fn superseded_session(
         )
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = NamespaceId::parse("fenced").expect("namespace id");
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let namespace = writer.open_namespace(&namespace_id).expect("open");
     namespace
-        .create_directory("/first", &actor)
+        .create_directory("/first")
         .await
         .expect("first writer");
     writer.drain().await.expect("first publication ends");
@@ -44,11 +44,12 @@ async fn superseded_session(
         .writer_id(loonfs_test_support::ids::writer_id("writer-b"))
         .build()
         .await
-        .expect("rival");
+        .expect("rival")
+        .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(&namespace_id)
         .expect("rival session")
-        .create_directory("/second", &actor)
+        .create_directory("/second")
         .await
         .expect("take over");
     rival.shutdown().await.expect("rival shutdown");
@@ -364,16 +365,16 @@ async fn a_compaction_unit_that_loses_its_put_to_a_claim_is_fenced_and_records_o
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = NamespaceId::parse("fenced-unit").expect("namespace id");
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let old = writer.open_namespace(&namespace_id).expect("open");
     for index in 0..loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS.get() + 2 {
-        old.create_directory(&format!("/d{index}"), &actor)
+        old.create_directory(&format!("/d{index}"))
             .await
             .expect("commit");
         old.fold_wal().await.expect("fold");
@@ -383,11 +384,12 @@ async fn a_compaction_unit_that_loses_its_put_to_a_claim_is_fenced_and_records_o
         .writer_id(loonfs_test_support::ids::writer_id("writer-b"))
         .build()
         .await
-        .expect("rival");
+        .expect("rival")
+        .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(&namespace_id)
         .expect("rival session")
-        .create_directory("/rival", &actor)
+        .create_directory("/rival")
         .await
         .expect("take over");
     rival.shutdown().await.expect("rival shutdown");

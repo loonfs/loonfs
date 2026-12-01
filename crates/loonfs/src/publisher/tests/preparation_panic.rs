@@ -106,7 +106,7 @@ async fn a_panic_in_a_commits_preparation_fails_it_and_is_recorded() {
     )
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer

@@ -192,10 +192,11 @@ mod tests {
         .writer_id(loonfs_test_support::ids::writer_id("replaced-reads"))
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
         let id = namespace_id("replaced-reads");
         runtime
-            .create_namespace(&id, &loonfs_test_support::test_actor())
+            .create_namespace(&id)
             .await
             .expect("create namespace");
         let namespace = runtime.namespace(&id);

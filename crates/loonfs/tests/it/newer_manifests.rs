@@ -30,9 +30,8 @@ async fn a_read_succeeds_when_every_wal_get_is_followed_by_a_newer_manifest() {
     let recording = Arc::new(RecordingStore::new(publishing.clone(), KeyPredicate::any()));
     let store: SharedObjectStore = objects.clone();
     let writer = writer(store, "busy").await;
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
@@ -40,7 +39,7 @@ async fn a_read_succeeds_when_every_wal_get_is_followed_by_a_newer_manifest() {
         .expect("open namespace");
     for index in 0..10 {
         namespace
-            .put_file(&format!("/file-{index}.txt"), b"file", &actor)
+            .put_file(&format!("/file-{index}.txt"), b"file")
             .await
             .expect("commit a file");
     }

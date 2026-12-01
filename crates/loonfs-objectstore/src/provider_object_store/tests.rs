@@ -930,14 +930,20 @@ async fn a_conditional_put_goes_once_to_the_client_that_never_resends() {
     assert_eq!(one_attempt.gets.load(Ordering::SeqCst), 0);
 }
 
-/// Checks the three ways a retried create settles: a send that the store
-/// applied before its answer was lost is found by the next send's read, a
-/// send that failed before the store applied it is followed by one that
+/// Checks the ways a retried create settles: a send that the store applied
+/// before its answer was lost is found by the read after a later send's
+/// refusal, whether that refusal is the occupied key or a permission error,
+/// a send that failed before the store applied it is followed by one that
 /// succeeds, and a failure of every send returns the transport error.
 #[tokio::test(start_paused = true)]
 async fn a_retried_create_is_sent_again_and_finds_the_object_that_a_lost_answer_wrote() {
     for (script, sends, reads) in [
         (vec![WriteScript::WriteThenFail], 2, 1),
+        (
+            vec![WriteScript::WriteThenFail, WriteScript::FailAuth],
+            2,
+            1,
+        ),
         (
             vec![
                 WriteScript::FailWithoutWriting,
@@ -985,8 +991,28 @@ async fn a_retried_create_is_sent_again_and_finds_the_object_that_a_lost_answer_
 /// that came before wrote it: a create that is sent once reads nothing,
 /// even when the stored bytes equal its own, and a create that was sent
 /// again reads the object and refuses other bytes.
+///
+/// Also checks that a permission error on a later send isn't the create's
+/// answer while the key is empty, because the first send can still write
+/// the object: the create returns a transport failure.
 #[tokio::test(start_paused = true)]
 async fn a_retried_create_takes_an_occupied_key_for_its_own_only_after_a_resend_and_equal_bytes() {
+    let flaky = Arc::new(FlakyStore::default());
+    let store = retrying_store(Arc::clone(&flaky));
+    script_puts(
+        &flaky,
+        [WriteScript::FailWithoutWriting, WriteScript::FailAuth],
+    );
+    let error = store
+        .put_if_absent_retried(
+            "namespaces/demo/wal/0000000004.json",
+            Bytes::from_static(b"commit"),
+        )
+        .await
+        .expect_err("the first send's outcome is unknown");
+    assert_matches!(error, ObjectStoreError::Transport { .. });
+    assert_eq!(flaky.gets.load(Ordering::SeqCst), 1);
+
     for (stored, script, sends, reads) in [
         (&b"commit"[..], vec![], 1, 0),
         (&b"fence"[..], vec![WriteScript::FailWithoutWriting], 2, 1),

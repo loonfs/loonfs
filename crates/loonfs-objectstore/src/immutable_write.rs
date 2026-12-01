@@ -41,13 +41,15 @@ where
 }
 
 /// Creates an object through `create`, sent again under `retry` while it
-/// fails with a retryable transport error, and settles a key that a create
-/// which was sent again finds occupied by the bytes stored there.
+/// fails with a retryable transport error, and settles a create that was
+/// sent again and then refused by the bytes stored at the key.
 ///
-/// An earlier send may have written the object, so stored bytes equal to
-/// `bytes` are the create's own write. Any other object returns the create's
-/// precondition failure. A key that is empty again, or a read that fails,
-/// returns a transport failure, because the write's outcome isn't known.
+/// An earlier send may have written the object, so the refusal of a later
+/// send, whether it is an occupied key or any other refusal, doesn't say
+/// what the create did. Stored bytes equal to `bytes` are the create's own
+/// write. Any other object returns the refusal. An empty key, or a read that
+/// fails, returns a transport failure, because an earlier send can still
+/// write the object, so the write's outcome isn't known.
 pub(crate) async fn create_retried<S, F, Fut>(
     store: &S,
     retry: &TransportRetry,
@@ -67,22 +69,27 @@ where
             create()
         })
         .await;
-    let conflict = match created {
-        Err(conflict @ ObjectStoreError::PreconditionFailed { .. }) if sends > 1 => conflict,
+    let refusal = match created {
+        Err(refusal) if sends > 1 && !matches!(refusal, ObjectStoreError::Transport { .. }) => {
+            refusal
+        }
         created => return created,
     };
     match store.get_with_metadata(key).await {
         Ok(Some(stored)) if stored.bytes == *bytes => Ok(stored.metadata),
-        Ok(Some(_)) => Err(conflict),
+        Ok(Some(_)) => Err(refusal),
         Ok(None) => Err(ObjectStoreError::transport(
             key,
-            "the key was occupied when the create was sent again, and is empty now",
+            format!(
+                "the create was sent again and refused ({}), and the key is empty",
+                refusal.public_message()
+            ),
         )),
         Err(error) => Err(ObjectStoreError::transport(
             key,
             format!(
-                "the key was occupied when the create was sent again, and the read of its \
-                 object failed: {}",
+                "the create was sent again and refused ({}), and the read of the key failed: {}",
+                refusal.public_message(),
                 error.public_message()
             ),
         )),
@@ -136,9 +143,9 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
-    /// Checks that a create which was sent again and finds its key occupied
-    /// returns a transport failure when the key is empty at the read,
-    /// because the create can't tell whether its object was written.
+    /// Checks that a create which was sent again and then refused returns a
+    /// transport failure when the key is empty at the read, whatever the
+    /// refusal, because an earlier send can still write the object.
     #[tokio::test(start_paused = true)]
     async fn a_retried_create_whose_occupied_key_is_empty_at_the_read_has_an_unknown_outcome() {
         let directory = tempfile::tempdir().expect("directory");
@@ -147,22 +154,30 @@ mod tests {
             loonfs_types::StdMonotonicTimer::default(),
         ));
         let key = "namespaces/demo/wal/0000000002.json";
-        let mut answers = vec![
+        for refusal in [
             ObjectStoreError::PreconditionFailed {
                 object_key: key.to_owned(),
             },
-            ObjectStoreError::retryable_transport(key, "timed out"),
-        ];
+            ObjectStoreError::PermissionDenied {
+                object_key: key.to_owned(),
+                message: "denied".to_owned(),
+            },
+        ] {
+            let mut answers = vec![
+                refusal,
+                ObjectStoreError::retryable_transport(key, "timed out"),
+            ];
 
-        let error = create_retried(&store, &retry, key, &Bytes::from_static(b"commit"), || {
-            let answer = answers.pop().expect("two sends");
-            async move { Err(answer) }
-        })
-        .await
-        .expect_err("the outcome is unknown");
+            let error = create_retried(&store, &retry, key, &Bytes::from_static(b"commit"), || {
+                let answer = answers.pop().expect("two sends");
+                async move { Err(answer) }
+            })
+            .await
+            .expect_err("the outcome is unknown");
 
-        assert_matches!(error, ObjectStoreError::Transport { .. });
-        assert!(answers.is_empty());
+            assert_matches!(error, ObjectStoreError::Transport { .. });
+            assert!(answers.is_empty());
+        }
     }
 
     #[test]

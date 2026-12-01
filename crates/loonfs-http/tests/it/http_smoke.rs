@@ -362,7 +362,7 @@ async fn http_namespace_fork_shares_content_and_diverges() {
     assert_eq!(forked.retention_floor_seq, CommitSeq(1));
     assert!(forked.created_at_ms > 0);
     let fork_basis = forked.fork_basis.expect("a fork has a fork basis");
-    assert_eq!(fork_basis.source_namespace_id, namespace_id("demo"));
+    assert_eq!(fork_basis.parent_namespace_id, namespace_id("demo"));
     assert_eq!(fork_basis.fork_point_seq, CommitSeq(1));
 
     let source_entry = harness
@@ -498,7 +498,7 @@ async fn http_namespace_fork_uses_the_snapshot_sequence() {
     assert_eq!(fork.head_seq, snapshot.captured_seq);
     assert!(fork.created_at_ms > 0);
     let fork_basis = fork.fork_basis.expect("a fork has a fork basis");
-    assert_eq!(fork_basis.source_namespace_id, source);
+    assert_eq!(fork_basis.parent_namespace_id, source);
     assert_eq!(fork_basis.fork_point_seq, snapshot.captured_seq);
     assert_eq!(
         fork_basis.fork_point_snapshot_id.manifest_no(),
@@ -583,7 +583,7 @@ async fn hidden_maintenance_surface_keeps_filesystem_and_query_routes_served() {
     state
         .http
         .runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let commit_response = router

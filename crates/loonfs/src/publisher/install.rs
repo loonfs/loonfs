@@ -53,8 +53,8 @@ impl NamespacePublisher {
     /// [`NamespaceStore::verify_build`](loonfs_core::NamespaceStore::verify_build)),
     /// without a read permit, as no maintenance of the session takes one, so
     /// a host's reads never hold up an install. A build of another namespace
-    /// returns `invalid_request` there, before anything is claimed. The
-    /// install then publishes in one turn of the lane, after a claim when the
+    /// returns `invalid_request` there, before anything is acquired. The
+    /// install then publishes in one turn of the lane, after an acquisition when the
     /// session has no writer epoch (see [`Self::lane_turn`]). `cancellation`
     /// ends the HEADs and the wait for the lane at once, so a slow store or
     /// the session's other publications don't hold up a close or the
@@ -73,7 +73,7 @@ impl NamespacePublisher {
         confirmation: Confirmation,
     ) -> Result<TurnInstall> {
         let compaction = match &build {
-            Build::MetadataCompaction(build) => Some(build.clone()),
+            Build::Compaction(build) => Some(build.clone()),
             Build::Extension(_) => None,
         };
         let installed = self

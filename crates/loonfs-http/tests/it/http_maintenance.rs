@@ -15,6 +15,7 @@ use loonfs_types::{
     CommitSeq, DeleteSnapshotResponse, ErrorCode, ErrorResponse, ManifestNo, PoolId, Snapshot,
     SnapshotId, SnapshotRecord, SnapshotRecordOwner,
 };
+use std::assert_matches;
 use tempfile::tempdir;
 
 type ApiResult<T> = Result<T, Box<ErrorResponse>>;
@@ -138,7 +139,11 @@ fn post_retention_advance(
     server_url: &str,
     namespace: &str,
 ) -> ApiResult<loonfs_types::RunMaintenanceJobResponse> {
-    post_retention_advance_with(server_url, namespace, serde_json::json!({}))
+    post_maintenance_json_body(
+        &format!("{server_url}/v0/maintenance/namespaces/{namespace}/jobs"),
+        "test-token",
+        serde_json::json!({ "kind": "retention" }),
+    )
 }
 
 fn post_retention_advance_with(
@@ -146,15 +151,10 @@ fn post_retention_advance_with(
     namespace: &str,
     target: serde_json::Value,
 ) -> ApiResult<loonfs_types::RunMaintenanceJobResponse> {
-    let mut request = target;
-    request
-        .as_object_mut()
-        .expect("retention targets are an object")
-        .insert("kind".to_owned(), serde_json::json!("retention"));
     post_maintenance_json_body(
         &format!("{server_url}/v0/maintenance/namespaces/{namespace}/jobs"),
         "test-token",
-        request,
+        serde_json::json!({ "kind": "retention", "target": target }),
     )
 }
 
@@ -249,15 +249,16 @@ async fn seed_with_a_departed_writer(
         ))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(namespace, &loonfs_test_support::test_actor())
+        .create_namespace(namespace)
         .await
         .expect("create namespace");
     writer
         .open_namespace(namespace)
         .expect("open namespace")
-        .put_file(path, bytes, &loonfs_test_support::test_actor())
+        .put_file(path, bytes)
         .await
         .expect("write file");
     // The writer departs without closing its session, as a process that
@@ -356,26 +357,16 @@ async fn http_maintenance_snapshot_and_retention_are_idempotent_and_soft() {
     let both = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "to_seq": 1, "cutoff_at_ms": 0 }),
+        serde_json::json!({ "kind": "seq", "to_seq": 1, "cutoff_at_ms": 0 }),
     )
-    .expect_err("a request names at most one target");
+    .expect_err("a target has one kind");
     assert_eq!(both.code, "invalid_request");
-    assert_eq!(both.param.as_deref(), Some("/cutoff_at_ms"));
-    for other in [
-        serde_json::json!({ "to_seq": 1, "window": true }),
-        serde_json::json!({ "cutoff_at_ms": 0, "window": true }),
-    ] {
-        let both = post_retention_advance_with(&server_url, namespace.as_str(), other)
-            .expect_err("the window is a third target");
-        assert_eq!(both.code, "invalid_request");
-        assert_eq!(both.param.as_deref(), Some("/window"));
-    }
     // The namespace has no retention window, so an advance under its window
     // keeps the floor and reports no time for the next one.
     let windowless = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "window": true }),
+        serde_json::json!({ "kind": "window" }),
     )
     .expect("advance retention under the window");
     let loonfs_types::RunMaintenanceJobResponse::Retention(windowless) = windowless else {
@@ -387,7 +378,7 @@ async fn http_maintenance_snapshot_and_retention_are_idempotent_and_soft() {
     let unmoved = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "cutoff_at_ms": 0 }),
+        serde_json::json!({ "kind": "cutoff", "cutoff_at_ms": 0 }),
     )
     .expect("advance retention to a cutoff");
     assert_eq!(retention_floor(unmoved), CommitSeq(0));
@@ -404,7 +395,7 @@ async fn http_maintenance_snapshot_and_retention_are_idempotent_and_soft() {
     let below = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "to_seq": 0 }),
+        serde_json::json!({ "kind": "seq", "to_seq": 0 }),
     )
     .expect("advance retention to a sequence below the floor");
     assert_eq!(retention_floor(below), advanced);
@@ -482,7 +473,7 @@ async fn http_retention_under_the_window_moves_the_floor_and_reports_the_next_ad
     let advanced = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "window": true }),
+        serde_json::json!({ "kind": "window" }),
     )
     .expect("advance under the window");
     let loonfs_types::RunMaintenanceJobResponse::Retention(advanced) = advanced else {
@@ -608,9 +599,9 @@ async fn http_metadata_run_reports_outcomes_not_errors() {
     assert_eq!(empty.code, "invalid_request");
 
     let young = post_metadata_run(&server_url, namespace.as_str()).expect("young tail step");
-    assert_eq!(
+    assert_matches!(
         upkeep(&young).outcome,
-        loonfs_types::MetadataMaintenanceOutcome::Due,
+        loonfs_types::MetadataMaintenanceOutcome::DueAt { .. },
         "a tail below the threshold stays due until it reaches the fold age"
     );
 
@@ -665,7 +656,9 @@ async fn http_metadata_run_folds_a_tail_once_its_oldest_commit_reaches_the_serve
         // both WAL objects in the tail, and the fold comes due later.
         (
             loonfs::DEFAULT_FOLD_AGE_MS.get(),
-            loonfs_types::MetadataMaintenanceOutcome::Due,
+            loonfs_types::MetadataMaintenanceOutcome::DueAt {
+                due_at_ms: committed_at_ms + loonfs::DEFAULT_FOLD_AGE_MS.get(),
+            },
             2,
         ),
         // The commit is older than a five-minute fold age, so the run folds it.
@@ -692,8 +685,8 @@ async fn http_metadata_run_folds_a_tail_once_its_oldest_commit_reaches_the_serve
         let mut config = test_config(store_root, "loonfs-server-fold-age", key_prefix);
         config.runtime.fold_age_ms =
             std::num::NonZeroU64::new(fold_age_ms).expect("a nonzero fold age");
-        config.scheduler.collection_pass = false;
-        config.scheduler.send_operations = false;
+        config.scheduler.makes_collection_pass = false;
+        config.scheduler.sends_jobs = false;
         let harness = start_server(config).await;
         let response = harness
             .client
@@ -754,8 +747,8 @@ async fn http_snapshot_manifest_consumption_is_strict_when_manifest_is_corrupted
         "loonfs-server-maintenance-corrupt",
         "http-maintenance-corrupt",
     );
-    warm_config.scheduler.collection_pass = false;
-    warm_config.scheduler.send_operations = false;
+    warm_config.scheduler.makes_collection_pass = false;
+    warm_config.scheduler.sends_jobs = false;
     let harness = start_server(warm_config).await;
     // A new server must read the corrupted manifest; the first server has a valid cached snapshot.
     let mut cold_config = test_config(
@@ -763,8 +756,8 @@ async fn http_snapshot_manifest_consumption_is_strict_when_manifest_is_corrupted
         "loonfs-server-cold-reader",
         "http-maintenance-corrupt",
     );
-    cold_config.scheduler.collection_pass = false;
-    cold_config.scheduler.send_operations = false;
+    cold_config.scheduler.makes_collection_pass = false;
+    cold_config.scheduler.sends_jobs = false;
     let cold = start_server(cold_config).await;
     let client = harness.client.clone();
     let cold_client = cold.client.clone();

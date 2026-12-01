@@ -24,22 +24,18 @@ fn runtime_publish_reuses_wal_tail_projection_for_sequential_writes() {
     let measured = open_runtime(object_store, "publish-tail");
 
     setup
-        .create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     setup
-        .create_directory_blocking(&namespace_id, "/seed-a", &loonfs_test_support::test_actor())
+        .create_directory_blocking(&namespace_id, "/seed-a")
         .expect("seed first WAL object");
     setup
-        .create_directory_blocking(&namespace_id, "/seed-b", &loonfs_test_support::test_actor())
+        .create_directory_blocking(&namespace_id, "/seed-b")
         .expect("seed second WAL object");
 
     raw_store.reset_wal_get_count();
     measured
-        .create_directory_blocking(
-            &namespace_id,
-            "/measured-a",
-            &loonfs_test_support::test_actor(),
-        )
+        .create_directory_blocking(&namespace_id, "/measured-a")
         .expect("first measured write loads existing tail");
     assert!(
         raw_store.wal_get_count() > 0,
@@ -48,11 +44,7 @@ fn runtime_publish_reuses_wal_tail_projection_for_sequential_writes() {
 
     raw_store.reset_wal_get_count();
     measured
-        .create_directory_blocking(
-            &namespace_id,
-            "/measured-b",
-            &loonfs_test_support::test_actor(),
-        )
+        .create_directory_blocking(&namespace_id, "/measured-b")
         .expect("second measured write advances cached publish tail");
     assert_eq!(
         raw_store.wal_get_count(),
@@ -74,9 +66,10 @@ async fn runtime_publish_reuses_wal_tail_projection_while_a_fold_runs() {
         .writer_id(loonfs_test_support::ids::writer_id("fold-projection"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
@@ -88,10 +81,7 @@ async fn runtime_publish_reuses_wal_tail_projection_while_a_fold_runs() {
         let tail_objects = number + 2;
         recording.reset();
         namespace
-            .create_directory(
-                &format!("/directory-{number}"),
-                &loonfs_test_support::test_actor(),
-            )
+            .create_directory(&format!("/directory-{number}"))
             .await
             .expect("publish directory");
         if tail_objects == FOLD_AT_WAL_OBJECTS.get() {
@@ -132,7 +122,7 @@ async fn runtime_publish_reuses_wal_tail_projection_while_a_fold_runs() {
     );
     recording.reset();
     namespace
-        .create_directory("/after-fold", &loonfs_test_support::test_actor())
+        .create_directory("/after-fold")
         .await
         .expect("publish after fold");
     let operations = recording.take();
@@ -185,15 +175,10 @@ fn a_cache_with_zero_limits_keeps_nothing() {
         )
     });
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/file.txt",
-        b"file",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/file.txt", b"file")
+        .expect("put file");
 
     block_on(fs.writer.drain()).expect("drain");
     raw_store.reset_wal_get_count();
@@ -216,15 +201,10 @@ fn two_namespaces_with_one_file(store: SharedObjectStore) -> (NamespaceId, Names
     let setup = open_runtime(store, "head-and-tail-setup");
     for (namespace_id, bytes) in [(&first, b"first"), (&other, b"other")] {
         setup
-            .create_namespace_blocking(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace_blocking(namespace_id)
             .expect("create namespace");
         setup
-            .put_file_blocking(
-                namespace_id,
-                "/file.txt",
-                bytes,
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file_blocking(namespace_id, "/file.txt", bytes)
             .expect("put file");
     }
     block_on(setup.writer.drain()).expect("drain");
@@ -327,7 +307,7 @@ async fn every_head_stays_cached_past_sixty_four_namespaces_under_the_default_bu
         .collect::<Vec<_>>();
     for namespace_id in &namespaces {
         setup
-            .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("create namespace");
     }
@@ -378,15 +358,10 @@ fn runtime_wal_tail_cache_skips_oversized_projection() {
     ));
     let object_store: SharedObjectStore = recording.clone();
     let fs = open_runtime(object_store.clone(), "tail-oversized-test");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/file.txt",
-        b"first",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/file.txt", b"first")
+        .expect("put file");
     block_on(fs.writer.drain()).expect("drain");
     let reader = block_on(
         loonfs::LoonFs::builder_with_store(object_store, loonfs::Context::Service)
@@ -454,26 +429,22 @@ fn a_lost_wal_publication_recovers_and_moves_the_writer_position() {
         })
     });
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.create_directory_blocking(&namespace_id, "/docs", &loonfs_test_support::test_actor())
+    fs.create_directory_blocking(&namespace_id, "/docs")
         .expect("create docs");
     fs.stat_path_blocking(&namespace_id, "/docs")
         .expect("prime read cache");
 
     raw_store.fail_wal_publish();
     assert_core_error_kind(
-        fs.create_directory_blocking(&namespace_id, "/stale", &loonfs_test_support::test_actor()),
+        fs.create_directory_blocking(&namespace_id, "/stale"),
         ErrorCode::OutcomeUnknown,
     );
 
     raw_store.allow_wal_publish();
-    fs.create_directory_blocking(
-        &namespace_id,
-        "/after-stale",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("write succeeds after the lost WAL publication");
+    fs.create_directory_blocking(&namespace_id, "/after-stale")
+        .expect("write succeeds after the lost WAL publication");
 
     block_on(fs.writer.drain()).expect("drain");
     recording.reset();
@@ -509,15 +480,10 @@ fn stat_and_list_use_materialized_segments_after_a_snapshot_without_content_read
         builder.metrics_recorder(recorder.clone())
     });
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/file.txt",
-        b"file",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/file.txt", b"file")
+        .expect("put file");
     fs.create_snapshot_blocking(&namespace_id)
         .expect("snapshot");
 
@@ -544,17 +510,12 @@ async fn a_concurrent_stat_and_list_return_the_file_and_count_two_head_reads() {
     )
     .await;
 
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    fs.put_file(
-        &namespace_id,
-        "/docs/file.txt",
-        b"file",
-        &loonfs_test_support::test_actor(),
-    )
-    .await
-    .expect("put file");
+    fs.put_file(&namespace_id, "/docs/file.txt", b"file")
+        .await
+        .expect("put file");
     fs.create_snapshot(&namespace_id).await.expect("snapshot");
 
     let heads = read_heads(&recorder);
@@ -579,15 +540,10 @@ fn repeated_materialized_stat_uses_metadata_segment_cache() {
     let namespace_id = namespace_id("demo");
     let fs = runtime(temp_dir.path(), "metadata-segment-cache-test");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/file.txt",
-        b"file",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/file.txt", b"file")
+        .expect("put file");
     fs.create_snapshot_blocking(&namespace_id)
         .expect("snapshot");
     block_on(fs.writer.drain()).expect("drain");
@@ -616,9 +572,9 @@ fn a_cached_head_anchor_serves_materialization_validation() {
     let object_store = raw_store.store();
     let fs = open_runtime(object_store, "control-cache-head-test");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.create_directory_blocking(&namespace_id, "/docs", &loonfs_test_support::test_actor())
+    fs.create_directory_blocking(&namespace_id, "/docs")
         .expect("create docs");
 
     fs.stat_path_blocking(&namespace_id, "/docs")
@@ -650,10 +606,10 @@ fn a_cached_head_anchor_probes_the_wal_after_an_external_commit() {
     let writer = open_runtime(store(temp_dir.path()), "control-cache-writer");
 
     writer
-        .create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     writer
-        .create_directory_blocking(&namespace_id, "/docs", &loonfs_test_support::test_actor())
+        .create_directory_blocking(&namespace_id, "/docs")
         .expect("create docs");
     reader
         .stat_path_blocking(&namespace_id, "/docs")
@@ -668,11 +624,7 @@ fn a_cached_head_anchor_probes_the_wal_after_an_external_commit() {
     assert_eq!(raw_store.manifest_gets.count(OperationSelector::List), 0);
 
     writer
-        .create_directory_blocking(
-            &namespace_id,
-            "/docs/new",
-            &loonfs_test_support::test_actor(),
-        )
+        .create_directory_blocking(&namespace_id, "/docs/new")
         .expect("advance head");
     raw_store.reset_control_get_counts();
     reader
@@ -687,7 +639,7 @@ fn root_stat_and_list_work_immediately_after_namespace_create() {
     let fs = runtime(temp_dir.path(), "initial-manifest-read-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
 
     let root = fs

@@ -22,7 +22,7 @@ async fn writable_namespace(root: &Path, writer_id: &str) -> (TestRuntime, Names
     let fs = open_runtime_async(store(root), writer_id).await;
     let namespace_id = namespace_id("demo");
     fs.writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = fs
@@ -38,9 +38,8 @@ async fn stat_inode_tracks_a_rename_and_retained_revisions_keep_the_same_identit
     let fs = open_runtime_async(store(temp_dir.path()), "inode-rename-test").await;
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    let actor = loonfs_test_support::test_actor();
     fs.writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = fs
@@ -48,14 +47,13 @@ async fn stat_inode_tracks_a_rename_and_retained_revisions_keep_the_same_identit
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace_writer
-        .put_file("/before.txt", b"one", &actor)
+        .put_file("/before.txt", b"one")
         .await
         .expect("put first revision");
     namespace_writer
         .put_file_with_options(
             "/before.txt",
             b"two",
-            &actor,
             &PutFileOptions {
                 behavior: loonfs::DestinationBehavior::Replace,
                 ..Default::default()
@@ -83,7 +81,7 @@ async fn stat_inode_tracks_a_rename_and_retained_revisions_keep_the_same_identit
     );
 
     namespace_writer
-        .move_path("/before.txt", "/after.txt", &actor)
+        .move_path("/before.txt", "/after.txt")
         .await
         .expect("rename file");
     let after = namespace
@@ -125,7 +123,7 @@ async fn stat_inode_tracks_a_rename_and_retained_revisions_keep_the_same_identit
     );
 
     namespace_writer
-        .delete_path("/after.txt", &actor)
+        .delete_path("/after.txt")
         .await
         .expect("delete file");
     let hidden = namespace
@@ -166,9 +164,8 @@ async fn stat_inode_preserves_the_nameless_root_and_revision_error_conventions()
     let fs = open_runtime_async(store(temp_dir.path()), "inode-error-test").await;
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    let actor = loonfs_test_support::test_actor();
     fs.writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = fs
@@ -186,7 +183,7 @@ async fn stat_inode_preserves_the_nameless_root_and_revision_error_conventions()
     assert_eq!(root, namespace.stat("/").await.expect("stat root path"));
 
     namespace_writer
-        .create_directory("/docs", &actor)
+        .create_directory("/docs")
         .await
         .expect("create directory");
     let directory = namespace.stat("/docs").await.expect("stat directory");
@@ -231,7 +228,7 @@ async fn stat_inode_and_stat_path_have_the_same_point_lookup_request_count() {
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
     fs.writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = fs
@@ -239,7 +236,7 @@ async fn stat_inode_and_stat_path_have_the_same_point_lookup_request_count() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace_writer
-        .put_file("/file.txt", b"body", &loonfs_test_support::test_actor())
+        .put_file("/file.txt", b"body")
         .await
         .expect("put file");
     let inode_id = namespace
@@ -289,7 +286,7 @@ async fn a_resumed_inode_stream_reads_only_the_rest_in_the_asked_chunks() {
     let (_fs, namespace) = writable_namespace(temp_dir.path(), "inode-stream-resume-test").await;
     let bytes: Vec<u8> = (0..251_u8).cycle().take(4 * 1024 + 17).collect();
     namespace
-        .put_file("/data.bin", &bytes, &loonfs_test_support::test_actor())
+        .put_file("/data.bin", &bytes)
         .await
         .expect("put file");
     let inode_id = namespace
@@ -328,9 +325,8 @@ async fn a_resumed_inode_stream_reads_only_the_rest_in_the_asked_chunks() {
 async fn create_directory_by_inode_binds_a_new_name_under_the_parent() {
     let temp_dir = tempdir().expect("tempdir");
     let (_fs, namespace) = writable_namespace(temp_dir.path(), "inode-mkdir-test").await;
-    let actor = loonfs_test_support::test_actor();
     namespace
-        .create_directory("/docs", &actor)
+        .create_directory("/docs")
         .await
         .expect("create parent");
     let docs = namespace.stat("/docs").await.expect("stat parent").inode_id;
@@ -340,7 +336,6 @@ async fn create_directory_by_inode_binds_a_new_name_under_the_parent() {
         .create_directory_by_inode_with_options(
             docs,
             &display_name("archive"),
-            &actor,
             &CommitOptions {
                 commit_id: Some(commit_id.clone()),
                 ..Default::default()
@@ -357,7 +352,7 @@ async fn create_directory_by_inode_binds_a_new_name_under_the_parent() {
     assert_eq!(created.parent_inode_id, Some(docs));
 
     let error = namespace
-        .create_directory_by_inode(docs, &display_name("archive"), &actor)
+        .create_directory_by_inode(docs, &display_name("archive"))
         .await
         .expect_err("a bound name is refused");
     assert_eq!(error.code(), ErrorCode::PathConflict);
@@ -367,15 +362,14 @@ async fn create_directory_by_inode_binds_a_new_name_under_the_parent() {
 async fn create_file_by_inode_writes_a_new_name_under_the_parent() {
     let temp_dir = tempdir().expect("tempdir");
     let (_fs, namespace) = writable_namespace(temp_dir.path(), "inode-create-file-test").await;
-    let actor = loonfs_test_support::test_actor();
     namespace
-        .create_directory("/docs", &actor)
+        .create_directory("/docs")
         .await
         .expect("create parent");
     let docs = namespace.stat("/docs").await.expect("stat parent").inode_id;
 
     namespace
-        .create_file_by_inode(docs, &display_name("report.txt"), b"first", &actor)
+        .create_file_by_inode(docs, &display_name("report.txt"), b"first")
         .await
         .expect("create file by inode");
     let created = namespace
@@ -386,7 +380,7 @@ async fn create_file_by_inode_writes_a_new_name_under_the_parent() {
     assert_eq!(created.entry.parent_inode_id, Some(docs));
 
     let error = namespace
-        .create_file_by_inode(docs, &display_name("report.txt"), b"second", &actor)
+        .create_file_by_inode(docs, &display_name("report.txt"), b"second")
         .await
         .expect_err("a bound name is refused");
     assert_eq!(error.code(), ErrorCode::PathConflict);
@@ -404,9 +398,8 @@ async fn create_file_by_inode_writes_a_new_name_under_the_parent() {
 async fn put_file_by_inode_follows_a_move_and_requires_the_current_revision() {
     let temp_dir = tempdir().expect("tempdir");
     let (_fs, namespace) = writable_namespace(temp_dir.path(), "inode-put-file-test").await;
-    let actor = loonfs_test_support::test_actor();
     namespace
-        .put_file("/draft.txt", b"one", &actor)
+        .put_file("/draft.txt", b"one")
         .await
         .expect("put first revision");
     let inode_id = namespace
@@ -415,12 +408,12 @@ async fn put_file_by_inode_follows_a_move_and_requires_the_current_revision() {
         .expect("stat file")
         .inode_id;
     namespace
-        .move_path("/draft.txt", "/final.txt", &actor)
+        .move_path("/draft.txt", "/final.txt")
         .await
         .expect("rename file");
 
     namespace
-        .put_file_by_inode(inode_id, RevisionNo(1), b"two", &actor)
+        .put_file_by_inode(inode_id, RevisionNo(1), b"two")
         .await
         .expect("put the next revision by inode");
     let current = namespace
@@ -432,7 +425,7 @@ async fn put_file_by_inode_follows_a_move_and_requires_the_current_revision() {
     assert_eq!(current.entry.revision_no(), Some(RevisionNo(2)));
 
     let error = namespace
-        .put_file_by_inode(inode_id, RevisionNo(1), b"three", &actor)
+        .put_file_by_inode(inode_id, RevisionNo(1), b"three")
         .await
         .expect_err("a stale revision is refused");
     assert_eq!(error.code(), ErrorCode::StaleRevision);
@@ -442,9 +435,8 @@ async fn put_file_by_inode_follows_a_move_and_requires_the_current_revision() {
 async fn append_file_by_inode_follows_a_move_and_checks_a_stated_revision() {
     let temp_dir = tempdir().expect("tempdir");
     let (_fs, namespace) = writable_namespace(temp_dir.path(), "inode-append-file-test").await;
-    let actor = loonfs_test_support::test_actor();
     namespace
-        .put_file("/draft.txt", b"one", &actor)
+        .put_file("/draft.txt", b"one")
         .await
         .expect("put first revision");
     let inode_id = namespace
@@ -453,12 +445,12 @@ async fn append_file_by_inode_follows_a_move_and_checks_a_stated_revision() {
         .expect("stat file")
         .inode_id;
     namespace
-        .move_path("/draft.txt", "/final.txt", &actor)
+        .move_path("/draft.txt", "/final.txt")
         .await
         .expect("rename file");
 
     namespace
-        .append_file_by_inode(inode_id, b" two", &actor)
+        .append_file_by_inode(inode_id, b" two")
         .await
         .expect("append by inode");
     let stale = AppendFileByInodeOptions {
@@ -466,7 +458,7 @@ async fn append_file_by_inode_follows_a_move_and_checks_a_stated_revision() {
         ..AppendFileByInodeOptions::default()
     };
     let error = namespace
-        .append_file_by_inode_with_options(inode_id, b" three", &actor, &stale)
+        .append_file_by_inode_with_options(inode_id, b" three", &stale)
         .await
         .expect_err("a stale revision is refused");
     assert_eq!(error.code(), ErrorCode::StaleRevision);
@@ -482,14 +474,13 @@ async fn append_file_by_inode_follows_a_move_and_checks_a_stated_revision() {
 async fn delete_by_inode_requires_the_current_binding_version() {
     let temp_dir = tempdir().expect("tempdir");
     let (_fs, namespace) = writable_namespace(temp_dir.path(), "inode-delete-test").await;
-    let actor = loonfs_test_support::test_actor();
     namespace
-        .put_file("/drafts/notes.txt", b"body", &actor)
+        .put_file("/drafts/notes.txt", b"body")
         .await
         .expect("put child");
     let stale = namespace.stat("/drafts").await.expect("stat directory");
     namespace
-        .move_path("/drafts", "/archive", &actor)
+        .move_path("/drafts", "/archive")
         .await
         .expect("rename directory");
     let current = namespace
@@ -506,13 +497,12 @@ async fn delete_by_inode_requires_the_current_binding_version() {
             &stale
                 .binding_version
                 .expect("a named entry has a binding version"),
-            &actor,
         )
         .await
         .expect_err("a stale binding version is refused");
     assert_eq!(error.code(), ErrorCode::BindingVersionMismatch);
     let error = namespace
-        .delete_by_inode(current.inode_id, &current_version, &actor)
+        .delete_by_inode(current.inode_id, &current_version)
         .await
         .expect_err("a non-empty directory needs a recursive delete");
     assert_eq!(error.code(), ErrorCode::DirectoryNotEmpty);
@@ -521,7 +511,6 @@ async fn delete_by_inode_requires_the_current_binding_version() {
         .delete_by_inode_with_options(
             current.inode_id,
             &current_version,
-            &actor,
             &DeleteByInodeOptions {
                 behavior: DeleteDirectoryBehavior::Recursive,
                 ..Default::default()
@@ -543,13 +532,12 @@ async fn delete_by_inode_requires_the_current_binding_version() {
 async fn move_by_inode_rebinds_under_a_parent_inode_at_the_current_binding_version() {
     let temp_dir = tempdir().expect("tempdir");
     let (_fs, namespace) = writable_namespace(temp_dir.path(), "inode-move-test").await;
-    let actor = loonfs_test_support::test_actor();
     namespace
-        .put_file("/inbox/report.txt", b"body", &actor)
+        .put_file("/inbox/report.txt", b"body")
         .await
         .expect("put file");
     namespace
-        .create_directory("/archive", &actor)
+        .create_directory("/archive")
         .await
         .expect("create destination");
     let archive = namespace
@@ -571,7 +559,6 @@ async fn move_by_inode_rebinds_under_a_parent_inode_at_the_current_binding_versi
             &version,
             archive,
             &display_name("2026.txt"),
-            &actor,
         )
         .await
         .expect("move by inode");
@@ -588,7 +575,6 @@ async fn move_by_inode_rebinds_under_a_parent_inode_at_the_current_binding_versi
             &version,
             archive,
             &display_name("2027.txt"),
-            &actor,
         )
         .await
         .expect_err("a stale binding version is refused");

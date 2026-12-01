@@ -646,7 +646,7 @@ async fn a_deletion_of_an_initializing_namespace_publishes_its_tombstone() {
     let writer = test_writer(store.clone() as SharedStore).await;
     store.fail_all();
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect_err("the member entry write fails");
     store.clear();

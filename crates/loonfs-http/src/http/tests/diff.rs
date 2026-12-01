@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use loonfs::{DestinationBehavior, PutFileOptions, SharedObjectStore};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::ManualClock;
-use loonfs_test_support::ids::{namespace_id, test_actor, writer_id};
+use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_types::{
     CommitSeq, DiffEntryKind, ErrorCode, ErrorResponse, ListDiffResponse, RevisionNo,
 };
@@ -28,29 +28,24 @@ struct Fixture {
 async fn fixture() -> Fixture {
     let directory = tempfile::tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-    let actor = test_actor();
     let writer = super::test_runtime(store.clone(), "diff-writer").await;
     writer
-        .create_namespace(&namespace_id("demo"), &actor)
+        .create_namespace(&namespace_id("demo"))
         .await
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id("demo"))
         .expect("open namespace");
     let from_seq = namespace
-        .put_file("/a.txt", b"one", &actor)
+        .put_file("/a.txt", b"one")
         .await
         .expect("put")
         .committed_seq;
-    namespace
-        .put_file("/b.txt", b"two", &actor)
-        .await
-        .expect("put");
+    namespace.put_file("/b.txt", b"two").await.expect("put");
     namespace
         .put_file_with_options(
             "/a.txt",
             b"three",
-            &actor,
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..PutFileOptions::default()
@@ -165,7 +160,7 @@ async fn a_diff_below_the_floor_returns_its_from_seq_and_the_floor() {
         .await
         .expect("fold the writes");
     let floor = other_writer
-        .advance_retention_floor(loonfs_core::RetentionTarget::Head)
+        .advance_retention_floor(loonfs_types::RetentionTarget::Head {})
         .await
         .expect("advance the floor")
         .retention_floor_seq;

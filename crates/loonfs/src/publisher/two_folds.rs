@@ -68,8 +68,8 @@ impl FoldTurn<'_> {
     /// (`namespace_not_found`, such as an initializing namespace) has no
     /// tail to fold, so `paused` runs and loads the namespace again with the
     /// lane and the commit queue kept. A session that loses its writer epoch
-    /// after the ordinary fold's publication claims at the start of
-    /// `paused`, which keeps the lane and the commit queue as a claim
+    /// after the ordinary fold's publication acquires at the start of
+    /// `paused`, which keeps the lane and the commit queue as an acquisition
     /// requires.
     pub(super) async fn fold_then_pause<T>(
         self,
