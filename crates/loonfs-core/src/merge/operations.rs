@@ -59,52 +59,53 @@ impl InodePlan {
 }
 
 /// Returns the plan of the create of `inode_id`, with its parent, name,
-/// content, attributes, and access at `ours`, its state in the fork, for a
+/// content, attributes, and access at `source`, its state in the fork, for a
 /// merge into a namespace that doesn't have the inode, or `None` when the
 /// inode isn't visible in the fork. An inode that the fork created and then
 /// deleted or hid has nothing to create.
-pub(super) fn create_plan(inode_id: InodeId, ours: &InodeState) -> Result<Option<InodePlan>> {
-    let Some(edge) = ours.edge().filter(|_| ours.is_visible()) else {
+pub(super) fn create_plan(inode_id: InodeId, source: &InodeState) -> Result<Option<InodePlan>> {
+    let Some(edge) = source.edge().filter(|_| source.is_visible()) else {
         return Ok(None);
     };
     let binding = BindingChange::Create {
         parent_inode_id: edge.parent_inode_id,
         display_name: display_name(&edge.display_name)?,
-        content_ref: ours.revision.as_ref().map(|row| row.content_ref.clone()),
+        content_ref: source.revision.as_ref().map(|row| row.content_ref.clone()),
     };
-    let updates = ours
+    let updates = source
         .attributes
         .is_some()
-        .then(|| attributes_update(inode_id, ours, None))
+        .then(|| attributes_update(inode_id, source, None))
         .into_iter()
         .chain(
-            ours.access
+            source
+                .access
                 .is_some()
-                .then(|| access_update(inode_id, ours, None)),
+                .then(|| access_update(inode_id, source, None)),
         )
         .collect();
     Ok(Some(InodePlan {
         inode_id,
-        kind: ours.kind,
+        kind: source.kind,
         binding: Some(binding),
         updates,
         hidden: true,
     }))
 }
 
-/// Returns the move of an inode whose row is bound both in `theirs`, its
-/// state in the merged-into namespace `namespace_id`, and in `ours`, its
-/// state in the fork, to the place where `ours` has it, or `None` when the
+/// Returns the move of an inode whose row is bound both in `target`, its
+/// state in the merged-into namespace `namespace_id`, and in `source`, its
+/// state in the fork, to the place where `source` has it, or `None` when the
 /// rows have the same parent and name or either row is unbound.
 pub(super) fn move_change(
     namespace_id: &NamespaceId,
-    ours: &InodeState,
-    theirs: &InodeState,
+    source: &InodeState,
+    target: &InodeState,
 ) -> Result<Option<BindingChange>> {
-    let (Some(from), Some(to)) = (theirs.edge(), ours.edge()) else {
+    let (Some(from), Some(to)) = (target.edge(), source.edge()) else {
         return Ok(None);
     };
-    if ours.same_binding(theirs) {
+    if source.same_binding(target) {
         return Ok(None);
     }
     Ok(Some(BindingChange::Move {
@@ -115,30 +116,30 @@ pub(super) fn move_change(
 }
 
 /// Returns the delete of an inode at `from`, the row that binds it in
-/// `theirs`, its state in the merged-into namespace `namespace_id`.
+/// `target`, its state in the merged-into namespace `namespace_id`.
 pub(super) fn delete_change(
     namespace_id: &NamespaceId,
-    theirs: &InodeState,
+    target: &InodeState,
     from: &Edge,
 ) -> BindingChange {
     BindingChange::Delete {
         expected_binding_version: crate::binding_version::encode(from.binding, namespace_id),
-        expected_revision_no: theirs
+        expected_revision_no: target
             .revision
             .as_ref()
-            .filter(|_| theirs.is_visible())
+            .filter(|_| target.is_visible())
             .map(|row| row.revision_no),
     }
 }
 
 /// Returns the restore that undoes the deletion at `deletion_seq` and binds
-/// the inode where `ours`, its state in the fork, has it, or `None` for the
+/// the inode where `source`, its state in the fork, has it, or `None` for the
 /// root, which has no binding row.
 pub(super) fn restore_change(
     deletion_seq: CommitSeq,
-    ours: &InodeState,
+    source: &InodeState,
 ) -> Result<Option<BindingChange>> {
-    let Some(to) = ours.edge() else {
+    let Some(to) = source.edge() else {
         return Ok(None);
     };
     Ok(Some(BindingChange::RestoreDeleted {
@@ -284,61 +285,61 @@ impl BindingChange {
 }
 
 /// Builds the revision update that sets a file's content to the fork's
-/// revision `ours`, against the revision `theirs`.
+/// revision `source`, against the revision `target`.
 pub(super) fn revision_update(
     inode_id: InodeId,
-    ours: &RevisionRecord,
-    theirs: &RevisionRecord,
+    source: &RevisionRecord,
+    target: &RevisionRecord,
 ) -> FilesystemOperation {
     FilesystemOperation::PutFileRevisionByInode {
         inode_id,
-        content: loonfs_types::FileContent::Ref(ours.content_ref.clone()),
-        expected_revision_no: theirs.revision_no,
+        content: loonfs_types::FileContent::Ref(source.content_ref.clone()),
+        expected_revision_no: target.revision_no,
     }
 }
 
 /// Builds the attribute update that sets an inode's attributes to the
-/// fork's, against `theirs`, or against no attributes for an inode that the
+/// fork's, against `target`, or against no attributes for an inode that the
 /// merge creates.
 pub(super) fn attributes_update(
     inode_id: InodeId,
-    ours: &InodeState,
-    theirs: Option<&InodeState>,
+    source: &InodeState,
+    target: Option<&InodeState>,
 ) -> FilesystemOperation {
-    let ours_attributes = ours.attributes();
-    let their_attributes = theirs.map(InodeState::attributes).unwrap_or_default();
+    let source_attributes = source.attributes();
+    let target_attributes = target.map(InodeState::attributes).unwrap_or_default();
     FilesystemOperation::UpdateAttributesByInode {
         inode_id,
-        set: ours_attributes
+        set: source_attributes
             .iter()
-            .filter(|(key, value)| their_attributes.get(key) != Some(value))
+            .filter(|(key, value)| target_attributes.get(key) != Some(value))
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
-        remove: their_attributes
+        remove: target_attributes
             .iter()
-            .filter(|(key, _)| ours_attributes.get(key).is_none())
+            .filter(|(key, _)| source_attributes.get(key).is_none())
             .map(|(key, _)| key.clone())
             .collect(),
-        expected_attributes_revision_no: theirs
-            .map(|theirs| attributes_revision_no(theirs.attributes.as_ref())),
+        expected_attributes_revision_no: target
+            .map(|target| attributes_revision_no(target.attributes.as_ref())),
     }
 }
 
 /// Builds the access update that sets an inode's boundary flag and direct
-/// grants to the fork's, against `theirs`, or against no access row for an
+/// grants to the fork's, against `target`, or against no access row for an
 /// inode that the merge creates.
 pub(super) fn access_update(
     inode_id: InodeId,
-    ours: &InodeState,
-    theirs: Option<&InodeState>,
+    source: &InodeState,
+    target: Option<&InodeState>,
 ) -> FilesystemOperation {
-    let (boundary, grants) = ours.access();
+    let (boundary, grants) = source.access();
     FilesystemOperation::UpdateAccessByInode {
         inode_id,
         boundary,
         grants,
-        expected_access_revision_no: theirs
-            .map(|theirs| access_revision_no(theirs.access.as_ref())),
+        expected_access_revision_no: target
+            .map(|target| access_revision_no(target.access.as_ref())),
     }
 }
 

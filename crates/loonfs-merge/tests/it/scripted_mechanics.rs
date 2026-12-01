@@ -416,8 +416,8 @@ pub(crate) fn conflict(path: &str) -> MergeConflict {
         "inode_id": "ino_000000r0000013kje0d47gc8kw",
         "kind": "content",
         "base": {"path": path},
-        "ours": {"path": path},
-        "theirs": {"path": path},
+        "source": {"path": path},
+        "target": {"path": path},
     }))
     .expect("a conflict should decode")
 }

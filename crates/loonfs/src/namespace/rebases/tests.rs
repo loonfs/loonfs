@@ -126,10 +126,10 @@ async fn rebase_with_one_conflict(runtime: &LoonFs<Writable>) -> (NamespaceId, N
         behavior: DestinationBehavior::Replace,
         ..PutFileOptions::default()
     };
-    fork.put_file_with_options("/a.txt", b"ours", &actor(), &replace)
+    fork.put_file_with_options("/a.txt", b"source", &actor(), &replace)
         .await
         .expect("change the file in the fork");
-    main.put_file_with_options("/a.txt", b"theirs", &actor(), &replace)
+    main.put_file_with_options("/a.txt", b"target", &actor(), &replace)
         .await
         .expect("change the file in main");
     runtime
@@ -368,7 +368,7 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
     let kinds: Vec<_> = replanned
         .report
         .iter()
-        .map(|conflict| (conflict.kind, conflict.ours.is_none()))
+        .map(|conflict| (conflict.kind, conflict.source.is_none()))
         .collect();
     assert_eq!(kinds, [(MergeConflictKind::Subtree, true)]);
     rebase

@@ -2679,15 +2679,15 @@ The merge plans at most four times. If the fourth plan's commit fails with one o
   - a name needed by a create or move is bound to another inode that the merge isn't deleting or moving away (`name`, noting that items under a deleted directory still occupy their names),
   - anything under a directory the fork deleted or moved changed after `fork_point_seq` (`subtree`), or
   - a deletion that the merge doesn't restore hides the inode, its current parent, or its destination parent (`visibility`). As an exception, deleting an inode already hidden by such a deletion is skipped (unless the merge restores that ancestor directory, in which case the merge restores the directory and then applies all fork changes below it). Undoing a deletion committed by an earlier merge of this fork succeeds while the deletion is still in trash, and becomes a `visibility` conflict once expired.
-- **Conflict entry (`details.conflict`).** Describes the conflicting inode with the smallest ID (with `details.conflict_count` reporting the total). Each version (`base`, `ours`, `theirs`) includes `path`, plus `revision_no` and `content_ref` for files (`base` can be read from this namespace by inode and revision while the fork stays mergeable):
+- **Conflict entry (`details.conflict`).** Describes the conflicting inode with the smallest ID (with `details.conflict_count` reporting the total). Each version (`base`, `source`, `target`) includes `path`, plus `revision_no` and `content_ref` for files (`base` can be read from this namespace by inode and revision while the fork stays mergeable):
 
 | Field | Meaning |
 | --- | --- |
 | `inode_id` | Conflicting inode ID (identical in both namespaces). |
 | `kind` | One of `content`, `binding`, `attributes`, `access`, `visibility`, `name`, or `subtree` (clients MUST tolerate other values). |
 | `base` | Target state at `fork_point_seq` (absent for inodes created in the fork). |
-| `ours` | Fork state at range end (absent for inodes deleted in the fork). |
-| `theirs` | Current target state (absent when deleted/hidden here, or the occupying inode for a `name` conflict). |
+| `source` | Fork state at range end (absent for inodes deleted in the fork). |
+| `target` | Current target state (absent when deleted/hidden here, or the occupying inode for a `name` conflict). |
 
 - **Authorization.** Checked against the net change (not intermediate temporary-name moves) in this namespace's access rows during planning and commit. Subjects also need `read` on every changed fork inode so they can't merge unreadable fork changes.
 
@@ -2836,7 +2836,7 @@ Replay commits created by [`POST /replays`](#617-post-replays) follow the merge 
 - **Skipping conflicts and cascading dependencies.** A replay commit applies non-conflicting changes and skips conflicting ones (recording only the merge record and no operations if everything conflicts, so later replays advance past the range). It skips each conflicting part of an existing inode's change on its own (the move, the content, the attributes, or the access), so a file's rename still applies when its content conflicts. When a create, a restore, or a delete conflicts, it skips the whole change, and so it does for an inode that a deletion hides in the rebase fork. If a later replay commit changes a skipped part again, the later replay commit reports that part again. Changes that depend on a skipped change are also skipped with `kind: "dependency"` (ordered after the entry they depend on): creating, restoring, moving into, or modifying below a directory whose create or restore was skipped, or deleting a directory that still contains an inode whose move out was skipped in the same replay commit. A replay commit doesn't read the moves that earlier replay commits skipped. If the fork deletes a directory in a later range, the later replay commit's delete removes everything below that directory in the new fork, including a file whose move out an earlier replay commit skipped. Only the earlier replay commit's report lists that file. Skipping a change that would have freed a name also skips the create or move taking that name with `kind: "name"`.
 - **Conflict ownership on the rebase fork.** Conflict classification runs against the rebase fork's current head. A row at or below the rebase fork's fork point is "the source fork's own" if written in the parent namespace at or below the source fork's fork point or by an earlier merge of the source fork. A row above the rebase fork's fork point is "the source fork's own" only if written by a replay commit (ordinary commits on the rebase fork, such as conflict-resolution edits, count as foreign). Undoing a deletion that an earlier merge already applied is a `visibility` conflict because inherited deletions start expired in the rebase fork.
 - **Preconditions during concurrent edits.** Because the rebase fork accepts ordinary commits while rebasing runs, replay commits use the same inode-addressed and head preconditions as merges and re-plan on race errors (for example, a concurrent create inside a directory the replay wanted to delete fails the replay commit's head precondition, and the next plan reports a `subtree` conflict while preserving the new file).
-- **Conflict entries and base reads.** Each conflict entry uses the `merge_conflict` entry shape plus `kind: "dependency"` (for `dependency`, `theirs` is the source fork's version of the skipped dependency inode, whose path matches that inode's `ours` path). Clients read `base` revisions from the rebase fork using `GET /inodes/{inode_id}/revisions/{revision_no}/content` with `snapshot_id` set to the rebase fork's `fork_basis.fork_point_snapshot_id`, which stays readable for the rebase fork's lifetime even after the parent's retention floor advances.
+- **Conflict entries and base reads.** Each conflict entry uses the `merge_conflict` entry shape plus `kind: "dependency"` and the `dependency` field. A `dependency` entry has no `target`, and its `dependency` is the source fork's version of the skipped dependency inode, whose path matches that inode's `source` path. Clients read `base` revisions from the rebase fork using `GET /inodes/{inode_id}/revisions/{revision_no}/content` with `snapshot_id` set to the rebase fork's `fork_basis.fork_point_snapshot_id`, which stays readable for the rebase fork's lifetime even after the parent's retention floor advances.
 
 ### 6.17 `POST /replays`
 
@@ -2890,8 +2890,8 @@ Loonfs-Context: service
       "inode_id": "ino_000000r0000013kje0d47gc8kw",
       "kind": "content",
       "base": {"path": "/docs/report.txt", "revision_no": 7, "content_ref": {"kind": "blob_v1", "content_id": "con_4z59p0wjvx9a8b2frdhhf6mat1", "size_bytes": 19482, "checksum": {"algorithm": "crc64nvme", "value": "42d..."}}},
-      "ours": {"path": "/docs/report.txt", "revision_no": 8, "content_ref": {"kind": "blob_v1", "content_id": "con_1p2q9w3e4r5t6y7v8j9k0a1s2d", "size_bytes": 20117, "checksum": {"algorithm": "crc64nvme", "value": "9c1..."}}},
-      "theirs": {"path": "/docs/report.txt", "revision_no": 8, "content_ref": {"kind": "blob_v1", "content_id": "con_4z59p0wjvx9a8b2frdhhf6mat2", "size_bytes": 20591, "checksum": {"algorithm": "crc64nvme", "value": "7ab..."}}}
+      "source": {"path": "/docs/report.txt", "revision_no": 8, "content_ref": {"kind": "blob_v1", "content_id": "con_1p2q9w3e4r5t6y7v8j9k0a1s2d", "size_bytes": 20117, "checksum": {"algorithm": "crc64nvme", "value": "9c1..."}}},
+      "target": {"path": "/docs/report.txt", "revision_no": 8, "content_ref": {"kind": "blob_v1", "content_id": "con_4z59p0wjvx9a8b2frdhhf6mat2", "size_bytes": 20591, "checksum": {"algorithm": "crc64nvme", "value": "7ab..."}}}
     }
   ]
 }

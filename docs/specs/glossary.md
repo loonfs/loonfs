@@ -291,6 +291,10 @@ A new namespace created as a zero-copy clone of another namespace at a point in 
 
 The namespace an operation reads from: for a fork, its parent namespace, and for a [merge](#merge) or [rebase](#rebase), the fork whose commits are being applied.
 
+### Target
+
+The namespace that a [merge](#merge) or a [rebase](#rebase)'s replay commit commits into. For a merge, it's normally the fork's parent namespace, and for a replay commit, it's the rebase's new fork. A merge conflict reports the inode's current version in the target as `target`.
+
 ### Fork point
 
 The source sequence at which a fork was created (`fork_basis.fork_point_seq`), including the source's WAL tail for live-head forks or the snapshot's folded head for snapshot forks. The fork's initial retention floor, fork point snapshot, and first merge or rebase all start at this sequence.
