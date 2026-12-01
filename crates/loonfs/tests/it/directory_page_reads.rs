@@ -43,14 +43,14 @@ async fn directory_pages_read_no_child_inode_or_revision_rows() {
     let writer = writer(store.clone(), "directory-page-writer").await;
     let maintenance = writer.clone();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace_writer
-        .create_directory("/files", &actor)
+        .create_directory("/files")
         .await
         .expect("directory");
     maintenance
@@ -66,11 +66,7 @@ async fn directory_pages_read_no_child_inode_or_revision_rows() {
     for batch in 0..12 {
         for index in batch * 25..(batch + 1) * 25 {
             namespace_writer
-                .put_file(
-                    &format!("/files/{index:03}.txt"),
-                    &vec![b'a'; index + 1],
-                    &actor,
-                )
+                .put_file(&format!("/files/{index:03}.txt"), &vec![b'a'; index + 1])
                 .await
                 .expect("create file");
         }
@@ -91,10 +87,10 @@ async fn directory_pages_read_no_child_inode_or_revision_rows() {
                 .expect("fold replacements");
         }
         namespace_writer
+            .with_actor(loonfs_types::ActorId::parse("editor").expect("actor"))
             .put_file_with_options(
                 &format!("/files/{index:03}.txt"),
                 &vec![b'b'; index + 2],
-                &loonfs_types::ActorId::parse("editor").expect("actor"),
                 &PutFileOptions {
                     behavior: DestinationBehavior::Replace,
                     ..Default::default()
@@ -224,7 +220,7 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
     let writer = writer(store.clone(), "cold-recursive-writer").await;
     let maintenance = writer.clone();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace_writer = writer

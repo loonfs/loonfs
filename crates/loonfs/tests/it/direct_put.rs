@@ -63,7 +63,7 @@ fn upload_flow_is_available_from_runtime() {
     let fs = runtime(temp_dir.path(), "upload-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let begin = fs
         .begin_upload_blocking(&namespace_id)
@@ -96,7 +96,7 @@ fn direct_put_upload_flow_validates_durable_object_on_complete() {
     let namespace_id = namespace_id("demo");
     let bytes = b"direct uploaded";
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let claim = direct_put_claim(bytes);
     let begin =
@@ -117,17 +117,12 @@ fn direct_put_upload_flow_validates_durable_object_on_complete() {
     let completed = block_on(namespace.complete_upload(
         &begin.session.upload_id,
         CompleteUploadBody::DirectPut { content: claim },
-        &loonfs_test_support::test_actor(),
     ))
     .expect("complete direct put");
     assert_eq!(completed.response.mode, UploadMode::DirectPut);
 
-    block_on(namespace.put_file_prepared(
-        "/docs/direct.txt",
-        completed.prepared,
-        &loonfs_test_support::test_actor(),
-    ))
-    .expect("publish direct put content");
+    block_on(namespace.put_file_prepared("/docs/direct.txt", completed.prepared))
+        .expect("publish direct put content");
     assert_eq!(
         fs.read_file_blocking(&namespace_id, "/docs/direct.txt")
             .expect("read direct put file")
@@ -148,7 +143,7 @@ fn direct_put_completion_proves_upload_without_reading_content() {
     let fs = open_runtime(object_store, "direct-put-probe-test");
     let bytes = b"direct uploaded, provider verified";
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let claim = direct_put_claim(bytes);
     let begin =
@@ -189,7 +184,7 @@ fn direct_put_completion_rejects_a_mis_declared_size() {
     let mut claim = direct_put_claim(bytes);
     claim.size_bytes += 1;
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let begin =
         block_on(fs.create_direct_put_upload_target(&namespace_id)).expect("begin direct put");
@@ -215,7 +210,7 @@ fn direct_put_completion_rejects_bytes_that_do_not_match_the_claim_and_keeps_the
     let delivered = b"different bytes, same length!";
     assert_eq!(promised.len(), delivered.len(), "size must not be the tell");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let claim = direct_put_claim(promised);
     let begin =
@@ -248,7 +243,7 @@ fn direct_put_completion_reports_a_failed_read_back_as_a_store_failure() {
     let fs = open_runtime(object_store, "direct-put-read-back-failure-test");
     let bytes = b"direct put bytes the store would not vouch for";
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace = fs
         .writer
@@ -276,10 +271,7 @@ fn direct_put_completion_reports_a_failed_read_back_as_a_store_failure() {
     );
     let loonfs::uploads::UploadSessionView {
         session: status, ..
-    } = block_on(
-        namespace.get_upload(&begin.session.upload_id, &loonfs_test_support::test_actor()),
-    )
-    .expect("get upload status");
+    } = block_on(namespace.get_upload(&begin.session.upload_id)).expect("get upload status");
     assert_matches!(
         status.status,
         UploadSessionStatus::Open { .. },
@@ -322,17 +314,12 @@ fn put_file_gates_publish_on_its_own_content_write_without_probing() {
         },
     );
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
 
     raw_store.reset();
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/direct.txt",
-        b"direct bytes",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file bytes");
+    fs.put_file_blocking(&namespace_id, "/docs/direct.txt", b"direct bytes")
+        .expect("put file bytes");
 
     // The put writes the blob exactly once and never reads it back: the
     // write's own ack is the durability proof the WAL put-if-absent waits on, so
@@ -347,7 +334,6 @@ fn put_file_gates_publish_on_its_own_content_write_without_probing() {
         &namespace_id,
         "/docs/direct.txt",
         b"replaced bytes",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             commit: loonfs_types::options::CommitOptions {
@@ -372,7 +358,7 @@ fn path_mutations_return_the_commit_id_they_committed_under() {
     let object_store = store(temp_dir.path());
     block_on(async {
         let fs = open_runtime_async(object_store, "commit-id-echo-test").await;
-        fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        fs.create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = fs
@@ -386,7 +372,6 @@ fn path_mutations_return_the_commit_id_they_committed_under() {
                 &namespace_id,
                 "/docs/a.txt",
                 b"alpha",
-                &loonfs_test_support::test_actor(),
                 &PutFileOptions {
                     commit: loonfs_types::options::CommitOptions {
                         preconditions: Vec::new(),
@@ -404,7 +389,7 @@ fn path_mutations_return_the_commit_id_they_committed_under() {
         // Without a caller-supplied id, the generated one is still returned,
         // so every caller holds a reconciliation handle.
         let generated = namespace
-            .create_directory("/docs/sub", &loonfs_test_support::test_actor())
+            .create_directory("/docs/sub")
             .await
             .expect("mkdir");
         assert!(!generated.commit_id.as_str().is_empty());
@@ -421,7 +406,7 @@ fn concurrent_puts_coalesce_into_one_wal_object() {
     block_on(async {
         let fs = open_runtime_async(object_store.clone(), "publication-batch-test").await;
         let namespace = fs.reader.namespace(&namespace_id);
-        fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        fs.create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace_writer = fs
@@ -439,19 +424,15 @@ fn concurrent_puts_coalesce_into_one_wal_object() {
         let mut prepared_contents = Vec::new();
         for bytes in [b"alpha" as &[u8], b"beta", b"gamma", b"delta"] {
             let begin = namespace_writer
-                .create_upload(&loonfs_test_support::test_actor())
+                .create_upload()
                 .await
                 .expect("begin upload");
             namespace_writer
-                .put_upload_content(&begin.upload_id, bytes, &loonfs_test_support::test_actor())
+                .put_upload_content(&begin.upload_id, bytes)
                 .await
                 .expect("upload content");
             let completed = namespace_writer
-                .complete_upload(
-                    &begin.upload_id,
-                    CompleteUploadBody::ServiceProxied {},
-                    &loonfs_test_support::test_actor(),
-                )
+                .complete_upload(&begin.upload_id, CompleteUploadBody::ServiceProxied {})
                 .await
                 .expect("complete upload");
             prepared_contents.push(
@@ -538,7 +519,7 @@ fn zero_interval_publishes_sequential_submissions_immediately() {
             })
         })
         .await;
-        fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        fs.create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let wal_objects_before = wal_object_count(&object_store, &namespace_id).await;
@@ -552,14 +533,9 @@ fn zero_interval_publishes_sequential_submissions_immediately() {
             ("/docs/b.txt", b"beta".as_slice()),
             ("/docs/c.txt", b"gamma".as_slice()),
         ] {
-            fs.put_file(
-                &namespace_id,
-                path,
-                bytes,
-                &loonfs_test_support::test_actor(),
-            )
-            .await
-            .expect("sequential put");
+            fs.put_file(&namespace_id, path, bytes)
+                .await
+                .expect("sequential put");
         }
 
         let wal_objects_after = wal_object_count(&object_store, &namespace_id).await;
@@ -585,7 +561,7 @@ fn a_transient_content_failure_fails_only_its_own_concurrent_put() {
         })
         .await;
         let namespace = fs.reader.namespace(&namespace_id);
-        fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        fs.create_namespace(&namespace_id)
             .await
             .expect("create namespace");
 
@@ -593,10 +569,9 @@ fn a_transient_content_failure_fails_only_its_own_concurrent_put() {
         // commit window. The local store doesn't retry it, so that put fails
         // and its peer commits.
         raw_store.fail_next(1);
-        let actor = loonfs_test_support::test_actor();
         let (a, b) = tokio::join!(
-            fs.put_file(&namespace_id, "/docs/a.txt", b"alpha", &actor),
-            fs.put_file(&namespace_id, "/docs/b.txt", b"beta", &actor),
+            fs.put_file(&namespace_id, "/docs/a.txt", b"alpha"),
+            fs.put_file(&namespace_id, "/docs/b.txt", b"beta"),
         );
 
         let mut committed = 0;
@@ -631,22 +606,16 @@ fn begin_upload_validates_controls_without_replay_reads() {
     let object_store = raw_store.store();
     let fs = open_runtime(object_store, "begin-upload-cache-test");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/hello.txt",
-        b"hello",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/hello.txt", b"hello")
+        .expect("put file");
     fs.create_snapshot_blocking(&namespace_id)
         .expect("snapshot");
     fs.put_file_with_options_blocking(
         &namespace_id,
         "/docs/hello.txt",
         b"updated",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             commit: loonfs_types::options::CommitOptions {
@@ -681,7 +650,7 @@ fn begin_upload_rejects_a_missing_namespace() {
         ErrorCode::NamespaceNotFound,
     );
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     fs.begin_upload_blocking(&namespace_id)
         .expect("a live namespace admits uploads");
@@ -708,7 +677,7 @@ fn begin_upload_rejects_a_malformed_head_when_cache_disabled() {
     );
 
     let head_bad = NamespaceId::parse("head-bad").expect("valid namespace id");
-    fs.create_namespace_blocking(&head_bad, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&head_bad)
         .expect("create head-bad namespace");
     block_on(replace_object(
         &raw_store,
@@ -728,7 +697,7 @@ fn a_mutation_request_appears_in_change_feed() {
     let fs = runtime(temp_dir.path(), "commit-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let commit_id = CommitId::parse("create-dir").expect("valid commit id");
     let response = fs
@@ -773,73 +742,45 @@ async fn a_deleted_namespace_refuses_upload_calls_but_still_aborts() {
     .writer_id(loonfs_test_support::ids::writer_id("deleted-uploads"))
     .build()
     .await
-    .expect("writer");
+    .expect("writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("demo");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    let staged = namespace
-        .create_upload(&loonfs_test_support::test_actor())
-        .await
-        .expect("begin upload");
+    let staged = namespace.create_upload().await.expect("begin upload");
     namespace
-        .put_upload_content(
-            &staged.upload_id,
-            b"staged",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_upload_content(&staged.upload_id, b"staged")
         .await
         .expect("upload content");
-    let completed = namespace
-        .create_upload(&loonfs_test_support::test_actor())
-        .await
-        .expect("begin upload");
+    let completed = namespace.create_upload().await.expect("begin upload");
     namespace
-        .put_upload_content(
-            &completed.upload_id,
-            b"completed",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_upload_content(&completed.upload_id, b"completed")
         .await
         .expect("upload content");
     namespace
-        .complete_upload(
-            &completed.upload_id,
-            CompleteUploadBody::ServiceProxied {},
-            &loonfs_test_support::test_actor(),
-        )
+        .complete_upload(&completed.upload_id, CompleteUploadBody::ServiceProxied {})
         .await
         .expect("complete upload");
     let multipart = namespace
-        .create_direct_multipart_upload_target(&loonfs_test_support::test_actor())
+        .create_direct_multipart_upload_target()
         .await
         .expect("begin multipart upload");
     namespace.delete().await.expect("delete namespace");
     recording.reset();
 
     let refusals = [
+        namespace.create_upload().await.map(|_| ()),
         namespace
-            .create_upload(&loonfs_test_support::test_actor())
+            .put_upload_content(&staged.upload_id, b"staged")
             .await
             .map(|_| ()),
         namespace
-            .put_upload_content(
-                &staged.upload_id,
-                b"staged",
-                &loonfs_test_support::test_actor(),
-            )
-            .await
-            .map(|_| ()),
-        namespace
-            .complete_upload(
-                &staged.upload_id,
-                CompleteUploadBody::ServiceProxied {},
-                &loonfs_test_support::test_actor(),
-            )
+            .complete_upload(&staged.upload_id, CompleteUploadBody::ServiceProxied {})
             .await
             .map(|_| ()),
         namespace
@@ -849,14 +790,10 @@ async fn a_deleted_namespace_refuses_upload_calls_but_still_aborts() {
                     part_number: 1,
                     checksum: Checksum::crc64nvme(b"part"),
                 }],
-                &loonfs_test_support::test_actor(),
             )
             .await
             .map(|_| ()),
-        namespace
-            .get_upload(&completed.upload_id, &loonfs_test_support::test_actor())
-            .await
-            .map(|_| ()),
+        namespace.get_upload(&completed.upload_id).await.map(|_| ()),
     ];
     for refusal in refusals {
         assert_eq!(
@@ -868,7 +805,7 @@ async fn a_deleted_namespace_refuses_upload_calls_but_still_aborts() {
     assert_eq!(recording.counts().deletes, 0);
 
     let aborted = namespace
-        .abort_upload(&staged.upload_id, &loonfs_test_support::test_actor())
+        .abort_upload(&staged.upload_id)
         .await
         .expect("abort in a deleted namespace");
     assert_matches!(aborted.status, UploadSessionStatus::Aborted { .. });

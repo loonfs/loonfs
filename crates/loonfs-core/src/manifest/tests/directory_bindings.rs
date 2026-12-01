@@ -293,7 +293,7 @@ async fn slot_versions_preserve_moves_name_reuse_and_snapshot_reads() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("floor at move");
     let (manifest_no, _) = crate::test_support::NamespaceFixture::new(
@@ -437,7 +437,7 @@ async fn a_lower_numbered_child_reusing_a_slot_survives_a_base_compaction() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("floor at the move");
     let (manifest_no, _) = crate::test_support::NamespaceFixture::new(
@@ -566,7 +566,7 @@ async fn a_child_moved_through_several_parents_keeps_its_current_edge_after_a_ba
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("floor at the last move");
     let (manifest_no, _) = crate::test_support::NamespaceFixture::new(

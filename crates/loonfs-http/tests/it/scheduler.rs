@@ -7,7 +7,6 @@ use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
-use loonfs_test_support::test_actor;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,15 +41,16 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
         .writer_id(writer_id("before-the-host"))
         .build()
         .await
-        .expect("build the writer");
+        .expect("build the writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&unheld, &test_actor())
+        .create_namespace(&unheld)
         .await
         .expect("create the namespace");
     writer
         .open_namespace(&unheld)
         .expect("open the namespace")
-        .put_file("/tail.txt", b"unfolded", &test_actor())
+        .put_file("/tail.txt", b"unfolded")
         .await
         .expect("write the tail");
     let now_ms = writer.now_ms();
@@ -63,7 +63,8 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
         .monotonic_timer(clock.clone())
         .build()
         .await
-        .expect("build the host runtime");
+        .expect("build the host runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = runtime.maintenance();
     let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
     let scheduler = Scheduler::new(
@@ -73,12 +74,12 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
         &DefaultMetricsRecorder::new(),
     );
     runtime
-        .create_namespace(&held, &test_actor())
+        .create_namespace(&held)
         .await
         .expect("create the namespace");
     let handle = namespaces.open(&held).await.expect("hold the session");
     handle
-        .put_file("/tail.txt", b"unfolded", &test_actor())
+        .put_file("/tail.txt", b"unfolded")
         .await
         .expect("write the tail");
 
@@ -175,7 +176,7 @@ async fn run_due_steps_closes_an_idle_session_when_the_host_makes_no_round() {
         state
             .http
             .runtime
-            .create_namespace(&embedded_ns, &test_actor())
+            .create_namespace(&embedded_ns)
             .await
             .expect("create namespace");
         drop(

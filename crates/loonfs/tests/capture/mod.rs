@@ -63,4 +63,5 @@ pub(crate) async fn writer(root: &Path, writer_id: &str) -> LoonFs<Writable> {
     .build()
     .await
     .expect("build writer")
+    .with_actor(loonfs_test_support::test_actor())
 }

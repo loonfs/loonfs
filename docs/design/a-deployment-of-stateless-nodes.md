@@ -70,7 +70,7 @@ When each job runs is up to the deployment. Whatever schedules the deployment's 
 
 Why doesn't the node's step advance the floor, as it folds at the fold age? The step covers only the sessions that the node has open, and a namespace that no node has open still needs its floor moved. So the deployment needs a schedule of advances anyway, and one schedule outside the nodes covers every namespace, open or not, with the same lane item. (A window is measured in days, so it needs no finer schedule than one advance a day, as [Advancing the floor on a schedule](retention-window.md#advancing-the-floor-on-a-schedule) explains.)
 
-The `retention` job has a target that advances the floor under the namespace's own window (`window`, which is `RetentionTarget::Window` in the library). The job reads the window from the manifest that it plans from, so the job scheduler sends the same job to every namespace. Without that target, the job scheduler would have to read each namespace's window before it sends the advance, or send the job's `cutoff_at_ms` from its own copy of the window. A namespace without a window keeps its floor, and the job reports no time for the next advance.
+The `retention` job has a target that advances the floor under the namespace's own window (`window`, which is `RetentionTarget::Window` in the library). The job reads the window from the manifest that it plans from, so the job scheduler sends the same job to every namespace. Without that target, the job scheduler would have to read each namespace's window before it sends the advance, or send a `cutoff` target computed from its own copy of the window. A namespace without a window keeps its floor, and the job reports no time for the next advance.
 
 ## Builders and the queue of due work
 

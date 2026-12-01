@@ -55,7 +55,6 @@ async fn fixture(configure: impl FnOnce(&mut TestOptions)) -> Fixture {
     ));
     let store: SharedObjectStore = recording.clone();
     let namespace_id = namespace_id("ranged");
-    let actor = loonfs_test_support::test_actor();
     let bytes: Vec<u8> = (0..=250_u8)
         .cycle()
         .take(FOLDED_BYTES + APPENDED_BYTES)
@@ -64,16 +63,17 @@ async fn fixture(configure: impl FnOnce(&mut TestOptions)) -> Fixture {
         .writer_id(writer_id("ranged-seed"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace
-        .put_file(PATH, &bytes[..FOLDED_BYTES], &actor)
+        .put_file(PATH, &bytes[..FOLDED_BYTES])
         .await
         .expect("revision 1");
     writer
@@ -90,7 +90,7 @@ async fn fixture(configure: impl FnOnce(&mut TestOptions)) -> Fixture {
         .await
         .expect("snapshot");
     namespace
-        .append_file(PATH, &bytes[FOLDED_BYTES..], &actor)
+        .append_file(PATH, &bytes[FOLDED_BYTES..])
         .await
         .expect("revision 2");
     let entry = namespace.stat(PATH).await.expect("stat");

@@ -87,7 +87,7 @@ async fn the_due_check_of_a_backfilling_entry_lists_no_files() {
     let namespace_id = NamespaceId::parse("due-backfill").expect("namespace id");
     let (_writer, namespace) = writable_namespace(&store, &namespace_id).await;
     namespace
-        .put_file("/a.txt", b"needle\n", &loonfs_test_support::test_actor())
+        .put_file("/a.txt", b"needle\n")
         .await
         .expect("write a file");
     let host = GrepHost::new(&store).await;
@@ -129,7 +129,6 @@ async fn grep_worker_lifecycle_backfills_queries_and_disables() {
             .put_file(
                 &format!("/before-{index}.txt"),
                 format!("snapshot needle {index}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write preexisting file");
@@ -210,11 +209,7 @@ async fn exhausted_run_numbers_fail_as_index_corruption_without_writing_the_mani
     let namespace_id = NamespaceId::parse("run-number-limit").expect("namespace id");
     let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
     namespace
-        .put_file(
-            "/initial.txt",
-            b"initial run number boundary needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/initial.txt", b"initial run number boundary needle\n")
         .await
         .expect("write initial file");
 
@@ -240,7 +235,6 @@ async fn exhausted_run_numbers_fail_as_index_corruption_without_writing_the_mani
         .put_file(
             "/incremental.txt",
             b"incremental run number boundary needle\n",
-            &loonfs_test_support::test_actor(),
         )
         .await
         .expect("write incremental file");
@@ -304,11 +298,7 @@ async fn a_retention_gap_restarts_a_fresh_backfill() {
     drive_worker_to_current(&host, &namespace_id, GramIndexBuildPolicy::default()).await;
 
     namespace
-        .put_file(
-            "/gap.txt",
-            b"retention gap needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/gap.txt", b"retention gap needle\n")
         .await
         .expect("write after watermark");
     let retention_floor_seq = fold_wal_and_advance_retention(&store, &namespace_id).await;
@@ -358,7 +348,6 @@ async fn retention_passing_a_backfill_sequence_restarts_the_backfill() {
             .put_file(
                 &format!("/before-{index}.txt"),
                 format!("handoff needle before {index}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write a file at the backfill sequence");
@@ -393,11 +382,7 @@ async fn retention_passing_a_backfill_sequence_restarts_the_backfill() {
     );
 
     namespace
-        .put_file(
-            "/during.txt",
-            b"handoff needle during\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/during.txt", b"handoff needle during\n")
         .await
         .expect("write during backfill");
     let retention_floor_seq = fold_wal_and_advance_retention(&store, &namespace_id).await;
@@ -508,7 +493,6 @@ async fn commits_during_backfill_are_indexed_once_by_the_feed_phase() {
             .put_file(
                 &format!("/before-{index}.txt"),
                 format!("overlap needle before {index}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write preexisting file");
@@ -540,18 +524,13 @@ async fn commits_during_backfill_are_indexed_once_by_the_feed_phase() {
     // Commits strictly after the snapshot's sequence: one new file, and a
     // replacement of a file the snapshot already captured.
     namespace
-        .put_file(
-            "/during.txt",
-            b"overlap needle during\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/during.txt", b"overlap needle during\n")
         .await
         .expect("write during backfill");
     namespace
         .put_file_with_options(
             "/before-0.txt",
             b"overlap needle replaced\n",
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: loonfs::DestinationBehavior::Replace,
                 ..Default::default()
@@ -600,11 +579,7 @@ async fn a_move_reindexes_nothing_and_answers_the_new_path() {
     let namespace_id = NamespaceId::parse("move-no-reindex").expect("namespace id");
     let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
     namespace
-        .put_file(
-            "/docs/note.txt",
-            b"moved needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/docs/note.txt", b"moved needle\n")
         .await
         .expect("write file");
     let host = GrepHost::new(&store).await;
@@ -614,11 +589,7 @@ async fn a_move_reindexes_nothing_and_answers_the_new_path() {
     let built_before = grep_built_through_seq(&store, &namespace_id).await;
 
     let moved = namespace
-        .move_path(
-            "/docs/note.txt",
-            "/docs/renamed.txt",
-            &loonfs_test_support::test_actor(),
-        )
+        .move_path("/docs/note.txt", "/docs/renamed.txt")
         .await
         .expect("move the indexed file");
     drive_worker_to_current(&host, &namespace_id, GramIndexBuildPolicy::default()).await;
@@ -654,7 +625,6 @@ async fn a_recursive_delete_hides_matches_and_a_restore_brings_them_back() {
             .put_file(
                 &format!("/docs/{name}.txt"),
                 format!("subtree needle {name}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write file");
@@ -680,7 +650,6 @@ async fn a_recursive_delete_hides_matches_and_a_restore_brings_them_back() {
     let deleted = namespace_writer
         .delete_path_with_options(
             "/docs",
-            &loonfs_test_support::test_actor(),
             &loonfs::DeleteOptions {
                 behavior: loonfs::DeleteDirectoryBehavior::Recursive,
                 ..Default::default()
@@ -708,7 +677,6 @@ async fn a_recursive_delete_hides_matches_and_a_restore_brings_them_back() {
         .restore_deleted_with_options(
             docs_inode_id,
             deleted.committed_seq,
-            &loonfs_test_support::test_actor(),
             &RestoreDeletedOptions {
                 destination: RestoreDeletedDestination::Path(
                     AbsolutePath::parse("/docs").expect("valid destination path"),
@@ -746,7 +714,6 @@ async fn restoring_a_subtree_deleted_before_backfill_needs_no_rebuild() {
             .put_file(
                 &format!("/docs/{name}.txt"),
                 format!("restored needle {name}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write file before delete");
@@ -759,7 +726,6 @@ async fn restoring_a_subtree_deleted_before_backfill_needs_no_rebuild() {
     let deleted = namespace_writer
         .delete_path_with_options(
             "/docs",
-            &loonfs_test_support::test_actor(),
             &loonfs::DeleteOptions {
                 behavior: loonfs::DeleteDirectoryBehavior::Recursive,
                 ..Default::default()
@@ -784,7 +750,6 @@ async fn restoring_a_subtree_deleted_before_backfill_needs_no_rebuild() {
         .restore_deleted_with_options(
             docs_inode_id,
             deleted.committed_seq,
-            &loonfs_test_support::test_actor(),
             &RestoreDeletedOptions {
                 destination: RestoreDeletedDestination::Path(
                     AbsolutePath::parse("/docs").expect("valid destination path"),
@@ -839,14 +804,13 @@ async fn a_failing_worker_step_never_blocks_a_concurrent_commit() {
     drive_worker_to_current(&host, &namespace_id, GramIndexBuildPolicy::default()).await;
     publish_entry_of_another_version(&host, &namespace_id).await;
 
-    let actor = loonfs_test_support::test_actor();
     let (build, commit) = tokio::join!(
         async {
             host.steps_of(&namespace_id, 0)
                 .build_step(GramIndexBuildPolicy::default())
                 .await
         },
-        namespace_writer.put_file("/during-failure.txt", b"isolated needle\n", &actor),
+        namespace_writer.put_file("/during-failure.txt", b"isolated needle\n"),
     );
     let error = build.expect_err("an unreadable grep entry fails the step");
     assert_eq!(error.code(), ErrorCode::IndexCorrupt);
@@ -869,10 +833,11 @@ async fn grep_entry_lifecycle_pins_not_materialized_error_surface() {
         .writer_id(loonfs_test_support::ids::writer_id("error-writer"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let host = GrepHost::new(&store).await;
@@ -921,20 +886,17 @@ async fn disable_resets_an_invalid_entry_and_enable_starts_a_new_backfill() {
         .writer_id(loonfs_test_support::ids::writer_id("invalid-entry-writer"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     writer
         .open_namespace(&namespace_id)
         .expect("open namespace")
-        .put_file(
-            "/reset.txt",
-            b"reset needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/reset.txt", b"reset needle\n")
         .await
         .expect("write a file");
     let host = GrepHost::new(&store).await;
@@ -1002,20 +964,17 @@ async fn enable_and_disable_refuse_an_entry_of_another_version_and_leave_it() {
         ))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     writer
         .open_namespace(&namespace_id)
         .expect("open namespace")
-        .put_file(
-            "/kept.txt",
-            b"kept needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/kept.txt", b"kept needle\n")
         .await
         .expect("write a file");
     let host = GrepHost::new(&store).await;
@@ -1089,11 +1048,7 @@ async fn planless_scan_covers_wal_revisions_at_or_below_index_watermark() {
     drive_worker_to_current(&host, &namespace_id, GramIndexBuildPolicy::default()).await;
 
     namespace
-        .put_file(
-            "/only-in-wal.txt",
-            b"x\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/only-in-wal.txt", b"x\n")
         .await
         .expect("write WAL-only file");
     drive_worker_to_current(&host, &namespace_id, GramIndexBuildPolicy::default()).await;
@@ -1303,7 +1258,6 @@ async fn grep_worker_pins_reorganized_tail_and_pagination_results() {
             .put_file(
                 &format!("/docs/file-{round}.txt"),
                 format!("shared needle {round}\nshared needle again {round}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write indexed file");
@@ -1319,11 +1273,7 @@ async fn grep_worker_pins_reorganized_tail_and_pagination_results() {
     drive_worker_to_current(&host, &namespace_id, policy).await;
 
     namespace
-        .put_file(
-            "/tail.txt",
-            b"tail-only needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/tail.txt", b"tail-only needle\n")
         .await
         .expect("write tail file");
 
@@ -1447,11 +1397,12 @@ async fn snapshot_backfill_matches_incremental_worker_results() {
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     for namespace_id in [&backfill_namespace, &incremental_namespace] {
         writer
-            .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("create namespace");
     }
@@ -1473,7 +1424,6 @@ async fn snapshot_backfill_matches_incremental_worker_results() {
                 .put_file(
                     &format!("/file-{index}.txt"),
                     format!("equivalence needle {index}\n").as_bytes(),
-                    &loonfs_test_support::test_actor(),
                 )
                 .await
                 .expect("write file");
@@ -1519,11 +1469,7 @@ async fn a_backfilling_manifest_never_reports_a_built_through_sequence() {
     let namespace_id = NamespaceId::parse("enable-honesty").expect("namespace id");
     let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
     namespace
-        .put_file(
-            "/note.txt",
-            b"honest needle\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/note.txt", b"honest needle\n")
         .await
         .expect("write file");
     let host = GrepHost::new(&store).await;
@@ -1608,10 +1554,11 @@ async fn enable_disable_and_warm_queries_read_and_write_no_grep_object() {
         .writer_id(loonfs_test_support::ids::writer_id("entry-query-tests"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let host = GrepHost::new(&store).await;
@@ -1680,11 +1627,12 @@ async fn grep_filters_candidates_the_subject_cannot_read() {
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     let namespace_id = NamespaceId::parse("grep-access").expect("namespace");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     loonfs::test_support::set_root_access(
@@ -1829,11 +1777,12 @@ async fn a_subject_without_history_follows_a_cursor_over_unchanged_files() {
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     let namespace_id = NamespaceId::parse("grep-pages-access").expect("namespace");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     loonfs::test_support::set_root_access(
@@ -1955,7 +1904,7 @@ async fn a_direct_build_policy_rejects_oversized_pages_without_panicking() {
     let namespace_id = NamespaceId::parse("policy-limit").expect("namespace");
     let host = GrepHost::new(&store).await;
     host.writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     host.enable_of(&namespace_id).await.expect("enable grep");

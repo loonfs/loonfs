@@ -41,19 +41,14 @@ fn a_created_snapshot_is_listed_with_its_expiry() {
     });
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/hello.txt",
-        b"hello",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/hello.txt", b"hello")
+        .expect("put file");
 
     let snapshot = block_on(
         namespace.create_snapshot_with_options(&CreateSnapshotOptions {
@@ -95,7 +90,7 @@ async fn snapshot_create_recovers_a_record_write_with_an_ambiguous_outcome() {
     );
     let object_store: SharedObjectStore = store.clone();
     let fs = open_runtime_async(object_store, "snapshot-ambiguous-write").await;
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = fs
@@ -139,7 +134,7 @@ async fn snapshot_extension_recovers_a_record_write_with_an_ambiguous_outcome() 
     );
     let object_store: SharedObjectStore = store.clone();
     let fs = open_runtime_async(object_store, "snapshot-ambiguous-extension").await;
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = fs
@@ -185,7 +180,7 @@ async fn a_snapshot_delete_succeeds_after_an_uncertain_write() {
     );
     let object_store: SharedObjectStore = store.clone();
     let fs = open_runtime_async(object_store, "snapshot-ambiguous-delete").await;
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = fs
@@ -234,19 +229,14 @@ async fn a_deleted_namespace_keeps_its_snapshot_inventory_and_snapshot_delete() 
     let source = namespace_id("source");
     let target = namespace_id("target");
 
-    fs.create_namespace(&source, &loonfs_test_support::test_actor())
+    fs.create_namespace(&source)
         .await
         .expect("create source namespace");
-    fs.put_file(
-        &source,
-        "/docs/hello.txt",
-        b"hello",
-        &loonfs_test_support::test_actor(),
-    )
-    .await
-    .expect("put source file");
+    fs.put_file(&source, "/docs/hello.txt", b"hello")
+        .await
+        .expect("put source file");
     fs.writer
-        .fork_namespace(&source, &target, &loonfs_test_support::test_actor())
+        .fork_namespace(&source, &target)
         .await
         .expect("fork source namespace");
     let snapshot = fs
@@ -278,7 +268,8 @@ async fn a_deleted_namespace_keeps_its_snapshot_inventory_and_snapshot_delete() 
         ))
         .build()
         .await
-        .expect("build deleting writer");
+        .expect("build deleting writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace = deleter.open_namespace(&source).expect("open namespace");
     namespace.delete().await.expect("delete source namespace");
 
@@ -288,7 +279,8 @@ async fn a_deleted_namespace_keeps_its_snapshot_inventory_and_snapshot_delete() 
         ))
         .build()
         .await
-        .expect("build post-delete runtime");
+        .expect("build post-delete runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = observer.clone();
     let listed = collect_snapshot_records(&maintenance.maintenance(), &source)
         .await
@@ -343,10 +335,11 @@ async fn snapshot_lookups_refuse_a_deleted_namespace_and_a_missing_one() {
         ))
         .build()
         .await
-        .expect("build deleting writer");
+        .expect("build deleting writer")
+        .with_actor(loonfs_test_support::test_actor());
     let source = namespace_id("source");
     deleter
-        .create_namespace(&source, &loonfs_test_support::test_actor())
+        .create_namespace(&source)
         .await
         .expect("create namespace");
     let namespace = deleter.open_namespace(&source).expect("open namespace");
@@ -362,7 +355,8 @@ async fn snapshot_lookups_refuse_a_deleted_namespace_and_a_missing_one() {
         ))
         .build()
         .await
-        .expect("build post-delete runtime");
+        .expect("build post-delete runtime")
+        .with_actor(loonfs_test_support::test_actor());
     for runtime in [deleter.read_only(), observer.read_only()] {
         assert_core_error_kind(
             runtime
@@ -404,15 +398,16 @@ async fn an_expired_snapshot_is_not_found_and_not_listed_but_stays_in_the_invent
         .wall_clock(clock.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let source = namespace_id("expiring");
     writer
-        .create_namespace(&source, &loonfs_test_support::test_actor())
+        .create_namespace(&source)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(&source).expect("open namespace");
     namespace
-        .put_file("/file", b"captured", &loonfs_test_support::test_actor())
+        .put_file("/file", b"captured")
         .await
         .expect("put file");
     let snapshot = namespace
@@ -443,7 +438,6 @@ async fn an_expired_snapshot_is_not_found_and_not_listed_but_stays_in_the_invent
             .fork_namespace_with_options(
                 &source,
                 &namespace_id("expired-fork"),
-                &loonfs_test_support::test_actor(),
                 &ForkNamespaceOptions {
                     snapshot_id: Some(snapshot.snapshot_id.clone()),
                 },
@@ -488,10 +482,11 @@ async fn shared_read_options_select_the_snapshot_for_paths_and_inodes() {
     .writer_id(loonfs_test_support::ids::writer_id("snapshot-options"))
     .build()
     .await
-    .expect("writer");
+    .expect("writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace = namespace_id("options");
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
@@ -503,7 +498,7 @@ async fn shared_read_options_select_the_snapshot_for_paths_and_inodes() {
     // revision's summary row.
     for bytes in [&b"first"[..], b"before"] {
         namespace_writer
-            .put_file_with_options("/file", bytes, &loonfs_test_support::test_actor(), &replace)
+            .put_file_with_options("/file", bytes, &replace)
             .await
             .expect("file");
     }
@@ -520,18 +515,10 @@ async fn shared_read_options_select_the_snapshot_for_paths_and_inodes() {
         .expect("snapshot");
     // A later revision and a deletion don't change what the snapshot lists.
     namespace_writer
-        .put_file_with_options(
-            "/file",
-            b"after the snapshot",
-            &loonfs_test_support::test_actor(),
-            &replace,
-        )
+        .put_file_with_options("/file", b"after the snapshot", &replace)
         .await
         .expect("replace");
-    namespace_writer
-        .delete_path("/file", &loonfs_test_support::test_actor())
-        .await
-        .expect("delete");
+    namespace_writer.delete_path("/file").await.expect("delete");
     let view = namespace_reader
         .read_view_at_snapshot(&snapshot.snapshot_id)
         .await
@@ -570,16 +557,16 @@ async fn reads_through_a_snapshot_view_read_the_captured_state() {
     .writer_id(loonfs_test_support::ids::writer_id("snapshot-file-options"))
     .build()
     .await
-    .expect("writer");
+    .expect("writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace = namespace_id("file-options");
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(&namespace, &actor)
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
     namespace_writer
-        .put_file("/file", b"before", &actor)
+        .put_file("/file", b"before")
         .await
         .expect("file");
     let snapshot = namespace_writer
@@ -590,7 +577,7 @@ async fn reads_through_a_snapshot_view_read_the_captured_state() {
         .await
         .expect("snapshot");
     namespace_writer
-        .append_file("/file", b" and after", &actor)
+        .append_file("/file", b" and after")
         .await
         .expect("append");
     let reader = writer.read_only().namespace(&namespace);
@@ -661,9 +648,8 @@ async fn a_fork_point_snapshot_reads_a_revision_that_the_sources_tail_replaced()
         |builder| builder,
     )
     .await;
-    let actor = loonfs_test_support::test_actor();
     let [source, fork] = ["source", "fork"].map(namespace_id);
-    fs.create_namespace(&source, &actor)
+    fs.create_namespace(&source)
         .await
         .expect("create source namespace");
     let replace = loonfs::PutFileOptions {
@@ -674,13 +660,13 @@ async fn a_fork_point_snapshot_reads_a_revision_that_the_sources_tail_replaced()
         (&b"forked"[..], loonfs::PutFileOptions::default()),
         (&b"replaced"[..], replace.clone()),
     ] {
-        fs.put_file_with_options(&source, "/file.txt", bytes, &actor, &options)
+        fs.put_file_with_options(&source, "/file.txt", bytes, &options)
             .await
             .expect("put a revision in the source's tail");
     }
     let forked = fs
         .writer
-        .fork_namespace(&source, &fork, &actor)
+        .fork_namespace(&source, &fork)
         .await
         .expect("fork source namespace");
     let snapshot_id = forked
@@ -694,7 +680,7 @@ async fn a_fork_point_snapshot_reads_a_revision_that_the_sources_tail_replaced()
         .fold_wal()
         .await
         .expect("fold the source's tail");
-    fs.put_file_with_options(&source, "/file.txt", b"later", &actor, &replace)
+    fs.put_file_with_options(&source, "/file.txt", b"later", &replace)
         .await
         .expect("put a later revision");
     // The floor advances to the folded head, so the later revision is folded
@@ -748,7 +734,6 @@ async fn a_fork_point_snapshot_reads_a_revision_that_the_sources_tail_replaced()
             .fork_namespace_with_options(
                 &fork,
                 &namespace_id("again"),
-                &actor,
                 &ForkNamespaceOptions {
                     snapshot_id: Some(snapshot_id),
                 },
@@ -768,8 +753,7 @@ async fn a_handle_without_a_session_uploads_and_edits_snapshots() {
     let store: SharedObjectStore =
         Arc::new(LocalFsStore::new(temp_dir.path()).expect("create local-fs store"));
     let fs = open_runtime_async(store.clone(), "changes-without-a-session").await;
-    let actor = loonfs_test_support::test_actor();
-    fs.create_namespace(&namespace_id, &actor)
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let snapshot = fs
@@ -784,9 +768,9 @@ async fn a_handle_without_a_session_uploads_and_edits_snapshots() {
         .expect("create snapshot");
 
     let namespace = fs.writer.namespace(&namespace_id);
-    let upload = namespace.create_upload(&actor).await.expect("begin upload");
+    let upload = namespace.create_upload().await.expect("begin upload");
     let staged = namespace
-        .put_upload_content(&upload.upload_id, b"bytes", &actor)
+        .put_upload_content(&upload.upload_id, b"bytes")
         .await
         .expect("put the upload's content");
     assert!(staged.content_ref().is_some());

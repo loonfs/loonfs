@@ -806,7 +806,7 @@ where
         ClientConfig {
             server_url: format!("http://{address}"),
             auth_token: None,
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: None,
             disable_transient_retry: true,
             ca_cert_path: None,

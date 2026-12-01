@@ -83,6 +83,7 @@ async fn runtime_at(
         .build()
         .await
         .unwrap_or_else(|error| panic!("build {writer}: {error}"))
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Whether `operation` is the put of a manifest whose floor is `floor`.
@@ -120,9 +121,8 @@ async fn an_advance_orders_the_restores_around_its_pause() {
         },
     ));
     let writer = runtime_at(gated.clone() as SharedStore, "writer-a", &clock).await;
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let namespace = writer
@@ -136,7 +136,7 @@ async fn an_advance_orders_the_restores_around_its_pause() {
     clock.advance_ms(crate::GC_GRACE_WINDOW_MS);
     let before = bounded(
         Duration::from_secs(10),
-        namespace.restore_deleted(restored, restored_seq, &actor),
+        namespace.restore_deleted(restored, restored_seq),
     )
     .await
     .expect("the restore before the advance settles")
@@ -153,12 +153,7 @@ async fn an_advance_orders_the_restores_around_its_pause() {
         .expect("the manifest with the new floor waits at its put");
     let restore_deleted = |inode_id, deletion_seq| {
         let namespace = namespace.clone();
-        let actor = actor.clone();
-        tokio::spawn(async move {
-            namespace
-                .restore_deleted(inode_id, deletion_seq, &actor)
-                .await
-        })
+        tokio::spawn(async move { namespace.restore_deleted(inode_id, deletion_seq).await })
     };
     // The restores wait behind the pause, at their admission or in the
     // queue, until the manifest with the new floor is published.
@@ -214,7 +209,7 @@ async fn a_cached_reader_drops_a_deletion_that_the_writers_advance_expired() {
     let writer_clock = Arc::new(ManualClock::at_system_time());
     let writer = runtime_at(store.clone(), "writer-a", &writer_clock).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let namespace = writer

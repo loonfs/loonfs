@@ -17,7 +17,7 @@ fn builder_object_store_metrics_recorder_instruments_object_store() {
             .object_store_metrics_recorder(recorder.clone())
     });
 
-    fs.create_namespace_blocking(&namespace_id("demo"), &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id("demo"))
         .expect("create namespace");
 
     let samples = recorder.samples();
@@ -36,15 +36,10 @@ fn filesystem_operations_match_core_semantics() {
     let fs = runtime(temp_dir.path(), "filesystem-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/hello.txt",
-        b"hello",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/hello.txt", b"hello")
+        .expect("put file");
 
     let stat = fs
         .stat_path_blocking(&namespace_id, "/docs/hello.txt")
@@ -67,7 +62,6 @@ fn filesystem_operations_match_core_semantics() {
         &namespace_id,
         "/docs/hello.txt",
         b"updated",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             commit: loonfs_types::options::CommitOptions {
@@ -85,20 +79,10 @@ fn filesystem_operations_match_core_semantics() {
         .expect("read replaced file");
     assert_eq!(read.bytes, b"updated");
 
-    fs.copy_path_blocking(
-        &namespace_id,
-        "/docs/hello.txt",
-        "/docs/copy.txt",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("copy file");
-    fs.move_path_blocking(
-        &namespace_id,
-        "/docs/copy.txt",
-        "/docs/moved.txt",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("move file");
+    fs.copy_path_blocking(&namespace_id, "/docs/hello.txt", "/docs/copy.txt")
+        .expect("copy file");
+    fs.move_path_blocking(&namespace_id, "/docs/copy.txt", "/docs/moved.txt")
+        .expect("move file");
     assert_eq!(
         fs.read_file_blocking(&namespace_id, "/docs/moved.txt")
             .expect("read moved copy")
@@ -114,15 +98,10 @@ fn forked_namespace_shares_content_then_diverges() {
     let source = namespace_id("demo");
     let clone = NamespaceId::parse("clone").expect("valid namespace id");
 
-    fs.create_namespace_blocking(&source, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&source)
         .expect("create source namespace");
-    fs.put_file_blocking(
-        &source,
-        "/docs/shared.txt",
-        b"source",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put source file");
+    fs.put_file_blocking(&source, "/docs/shared.txt", b"source")
+        .expect("put source file");
     fs.fork_namespace_blocking(&source, &clone)
         .expect("fork namespace");
 
@@ -138,7 +117,6 @@ fn forked_namespace_shares_content_then_diverges() {
         &clone,
         "/docs/shared.txt",
         b"clone",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             commit: loonfs_types::options::CommitOptions {

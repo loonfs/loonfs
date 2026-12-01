@@ -177,10 +177,11 @@ async fn a_batch_commits_once_and_matches_the_same_batch_embedded() {
     .writer_id(loonfs_test_support::ids::writer_id("loonfs-embedded-batch"))
     .build()
     .await
-    .expect("embedded writer");
+    .expect("embedded writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace = writer.namespace(&embedded_ns);
     writer
-        .create_namespace(&embedded_ns, &loonfs_test_support::test_actor())
+        .create_namespace(&embedded_ns)
         .await
         .expect("create embedded namespace");
     let namespace_writer = writer.open_namespace(&embedded_ns).expect("open namespace");
@@ -879,9 +880,10 @@ async fn a_commit_id_used_embedded_replays_over_http() {
         .writer_id(loonfs_test_support::ids::writer_id("loonfs-embedded-cross"))
         .build()
         .await
-        .expect("embedded writer");
+        .expect("embedded writer")
+        .with_actor(loonfs_test_support::test_actor());
         writer
-            .create_namespace(&namespace, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace)
             .await
             .expect("create namespace");
         let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");

@@ -20,7 +20,7 @@ use tempfile::tempdir;
 
 async fn create_namespace(writer: &LoonFs<Writable>, namespace_id: &NamespaceId) {
     writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
 }
@@ -54,7 +54,8 @@ async fn a_namespace_created_without_a_window_has_the_runtimes_default_window() 
         })
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     for (name, requested, expected) in [
         ("defaulted", None, default_window_ms),
         ("own", own_window_ms, own_window_ms),
@@ -63,7 +64,6 @@ async fn a_namespace_created_without_a_window_has_the_runtimes_default_window() 
         writer
             .create_namespace_with_options(
                 &namespace_id,
-                &loonfs_test_support::test_actor(),
                 &CreateNamespaceOptions {
                     retention_window_ms: requested,
                     ..CreateNamespaceOptions::default()
@@ -125,7 +125,7 @@ async fn opening_does_no_store_io_and_the_first_publish_acquires_the_epoch() {
     assert_eq!(writer_epoch(&store, &namespace_id).await, created);
 
     namespace
-        .create_directory("/first", &loonfs_test_support::test_actor())
+        .create_directory("/first")
         .await
         .expect("first publish");
     assert_eq!(writer_epoch(&store, &namespace_id).await, created + 1);
@@ -164,10 +164,7 @@ async fn concurrent_opens_share_one_session_and_one_epoch() {
 
     for (index, namespace) in namespaces.iter().enumerate() {
         namespace
-            .create_directory(
-                &format!("/from-{index}"),
-                &loonfs_test_support::test_actor(),
-            )
+            .create_directory(&format!("/from-{index}"))
             .await
             .expect("every handle publishes through the shared session");
     }
@@ -197,25 +194,18 @@ async fn close_drains_admitted_commits_folds_them_and_refuses_later_work_from_ev
     blocking.block_next();
     let first = tokio::spawn({
         let namespace = namespace.clone();
-        async move {
-            namespace
-                .create_directory("/first", &loonfs_test_support::test_actor())
-                .await
-        }
+        async move { namespace.create_directory("/first").await }
     });
     bounded(Duration::from_secs(10), blocking.wait_until_blocked())
         .await
         .expect("the first commit's WAL put is in flight");
-    let actor = loonfs_test_support::test_actor();
-    let mut second = Box::pin(clone.create_directory("/second", &actor));
+    let mut second = Box::pin(clone.create_directory("/second"));
     assert!(futures::poll!(second.as_mut()).is_pending());
 
     let mut close = Box::pin(namespace.close());
     assert!(futures::poll!(close.as_mut()).is_pending());
     expect_code(
-        clone
-            .create_directory("/third", &loonfs_test_support::test_actor())
-            .await,
+        clone.create_directory("/third").await,
         ErrorCode::WriterSessionClosed,
     );
 
@@ -265,9 +255,8 @@ async fn a_close_whose_fold_fails_ends_the_session_and_reports_the_tail_unfolded
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    let actor = loonfs_test_support::test_actor();
     let commit = namespace
-        .create_directory("/unfolded", &actor)
+        .create_directory("/unfolded")
         .await
         .expect("claim and commit");
 
@@ -293,7 +282,7 @@ async fn a_close_whose_fold_fails_ends_the_session_and_reports_the_tail_unfolded
     writer
         .open_namespace(&namespace_id)
         .expect("the next open starts a new session")
-        .create_directory("/after", &actor)
+        .create_directory("/after")
         .await
         .expect("the new session commits");
 }
@@ -332,7 +321,6 @@ enum Ending {
 /// tail unfolded.
 #[tokio::test]
 async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
-    let actor = loonfs_test_support::test_actor();
     let cases = [
         NothingToFold::NoPosition,
         NothingToFold::Fenced,
@@ -360,38 +348,38 @@ async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
             NothingToFold::NoPosition => {}
             NothingToFold::Fenced => {
                 namespace
-                    .create_directory("/first", &actor)
+                    .create_directory("/first")
                     .await
                     .expect("claim and commit");
                 let other = loonfs::test_support::writer(store.clone(), "other-writer").await;
                 other
                     .open_namespace(&namespace_id)
                     .expect("open the other writer")
-                    .create_directory("/other", &actor)
+                    .create_directory("/other")
                     .await
                     .expect("the other writer claims");
                 expect_code(
-                    namespace.create_directory("/fenced", &actor).await,
+                    namespace.create_directory("/fenced").await,
                     ErrorCode::WriterFenced,
                 );
             }
             NothingToFold::Deleted => {
                 namespace
-                    .create_directory("/first", &actor)
+                    .create_directory("/first")
                     .await
                     .expect("claim and commit");
                 namespace.delete().await.expect("delete the namespace");
             }
             NothingToFold::FoldedTail => {
                 namespace
-                    .create_directory("/first", &actor)
+                    .create_directory("/first")
                     .await
                     .expect("claim and commit");
                 namespace.fold_wal().await.expect("fold the tail");
             }
             NothingToFold::FencesOnly => {
                 expect_code(
-                    namespace.delete_path("/missing", &actor).await,
+                    namespace.delete_path("/missing").await,
                     ErrorCode::PathNotFound,
                 );
                 let stored = stored_state(&store, &namespace_id).await;
@@ -453,7 +441,7 @@ async fn an_open_during_the_closes_fold_is_refused_and_a_second_close_and_shutdo
         .open_namespace(&namespace_id)
         .expect("open namespace");
     let commit = namespace
-        .create_directory("/folded", &loonfs_test_support::test_actor())
+        .create_directory("/folded")
         .await
         .expect("claim and commit");
     let second_handle = namespace.clone();
@@ -530,9 +518,8 @@ async fn a_close_during_shutdown_joins_shutdowns_close_of_the_session() {
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    let actor = loonfs_test_support::test_actor();
     let commit = namespace
-        .create_directory("/folded", &actor)
+        .create_directory("/folded")
         .await
         .expect("claim and commit");
 
@@ -546,7 +533,7 @@ async fn a_close_during_shutdown_joins_shutdowns_close_of_the_session() {
         .await
         .expect("shutdown's fold puts its manifest");
     expect_code(
-        namespace.create_directory("/late", &actor).await,
+        namespace.create_directory("/late").await,
         ErrorCode::ShuttingDown,
     );
     let mut close = Box::pin(namespace.clone().close());
@@ -614,7 +601,7 @@ async fn a_close_whose_fold_finds_the_epoch_lost_claims_nothing() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace
-        .create_directory("/unfolded", &loonfs_test_support::test_actor())
+        .create_directory("/unfolded")
         .await
         .expect("claim and commit");
     let epoch = writer_epoch(&store, &namespace_id).await;
@@ -700,21 +687,20 @@ async fn a_close_after_an_unseen_displacement_loses_its_fold_and_claims_nothing(
         KeyPredicate::any(),
     ));
     let store: SharedObjectStore = recording.clone();
-    let actor = loonfs_test_support::test_actor();
     let displaced = writer(store.clone(), "displaced-writer").await;
     create_namespace(&displaced, &namespace_id).await;
     let namespace = displaced
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace
-        .create_directory("/displaced", &actor)
+        .create_directory("/displaced")
         .await
         .expect("claim and commit");
     let other = writer(store.clone(), "newer-writer").await;
     other
         .open_namespace(&namespace_id)
         .expect("open the newer writer")
-        .create_directory("/newer", &actor)
+        .create_directory("/newer")
         .await
         .expect("the newer writer claims");
     let newer_epoch = writer_epoch(&store, &namespace_id).await;
@@ -765,7 +751,7 @@ async fn reopening_after_close_starts_a_new_epoch() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace
-        .create_directory("/before", &loonfs_test_support::test_actor())
+        .create_directory("/before")
         .await
         .expect("first session publishes");
     let first_epoch = writer_epoch(&store, &namespace_id).await;
@@ -775,7 +761,7 @@ async fn reopening_after_close_starts_a_new_epoch() {
         .open_namespace(&namespace_id)
         .expect("reopen namespace");
     reopened
-        .create_directory("/after", &loonfs_test_support::test_actor())
+        .create_directory("/after")
         .await
         .expect("second session publishes");
     assert_eq!(writer_epoch(&store, &namespace_id).await, first_epoch + 1);
@@ -797,20 +783,18 @@ async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
         .open_namespace(&namespace_id)
         .expect("open writer B");
     handle_a
-        .create_directory("/a-one", &loonfs_test_support::test_actor())
+        .create_directory("/a-one")
         .await
         .expect("writer A acquires the epoch");
     handle_b
-        .create_directory("/b-one", &loonfs_test_support::test_actor())
+        .create_directory("/b-one")
         .await
         .expect("writer B takes over");
     let taken_over = writer_epoch(&store, &namespace_id).await;
 
     for path in ["/a-two", "/a-three"] {
         expect_code(
-            handle_a
-                .create_directory(path, &loonfs_test_support::test_actor())
-                .await,
+            handle_a.create_directory(path).await,
             ErrorCode::WriterFenced,
         );
     }
@@ -822,7 +806,7 @@ async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
         .open_namespace(&namespace_id)
         .expect("reopen writer A");
     reopened_a
-        .create_directory("/a-four", &loonfs_test_support::test_actor())
+        .create_directory("/a-four")
         .await
         .expect("the reopened session acquires a new epoch");
     assert_eq!(writer_epoch(&store, &namespace_id).await, taken_over + 1);
@@ -842,7 +826,7 @@ async fn dropping_the_last_clone_ends_the_session_and_a_kept_clone_keeps_it_open
         .expect("open namespace");
     let kept = namespace.clone();
     namespace
-        .create_directory("/first", &loonfs_test_support::test_actor())
+        .create_directory("/first")
         .await
         .expect("first session publishes");
     let first_epoch = writer_epoch(&store, &namespace_id).await;
@@ -852,7 +836,7 @@ async fn dropping_the_last_clone_ends_the_session_and_a_kept_clone_keeps_it_open
         .open_namespace(&namespace_id)
         .expect("open while a clone is kept");
     shared
-        .create_directory("/shared", &loonfs_test_support::test_actor())
+        .create_directory("/shared")
         .await
         .expect("the kept session publishes");
     assert_eq!(
@@ -872,7 +856,7 @@ async fn dropping_the_last_clone_ends_the_session_and_a_kept_clone_keeps_it_open
         .expect("reopen namespace");
     assert_eq!(reopened.session_status(), NamespaceSessionStatus::Open);
     reopened
-        .create_directory("/reopened", &loonfs_test_support::test_actor())
+        .create_directory("/reopened")
         .await
         .expect("the new session publishes");
     assert_eq!(
@@ -906,7 +890,7 @@ async fn a_read_only_handle_does_no_io_and_does_not_keep_the_session_open() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace_writer
-        .create_directory("/first", &loonfs_test_support::test_actor())
+        .create_directory("/first")
         .await
         .expect("first session publishes");
     let first_epoch = writer_epoch(&store, &namespace_id).await;
@@ -921,7 +905,7 @@ async fn a_read_only_handle_does_no_io_and_does_not_keep_the_session_open() {
         .open_namespace(&namespace_id)
         .expect("reopen namespace");
     reopened
-        .create_directory("/reopened", &loonfs_test_support::test_actor())
+        .create_directory("/reopened")
         .await
         .expect("the new session publishes");
     assert_eq!(
@@ -963,22 +947,17 @@ async fn shutdown_publishes_the_commits_open_handles_queued_and_folds_every_open
         .expect("open namespace");
     let idle = writer.open_namespace(&idle_id).expect("open namespace");
     let idle_commit = idle
-        .create_directory("/idle", &loonfs_test_support::test_actor())
+        .create_directory("/idle")
         .await
         .expect("claim and commit");
 
     blocking.block_next();
     let first = tokio::spawn({
         let namespace = namespace.clone();
-        async move {
-            namespace
-                .create_directory("/first", &loonfs_test_support::test_actor())
-                .await
-        }
+        async move { namespace.create_directory("/first").await }
     });
     blocking.wait_until_blocked().await;
-    let actor = loonfs_test_support::test_actor();
-    let mut queued = Box::pin(namespace.create_directory("/queued", &actor));
+    let mut queued = Box::pin(namespace.create_directory("/queued"));
     assert!(futures::poll!(queued.as_mut()).is_pending());
 
     let mut shutdown = Box::pin(writer.shutdown());

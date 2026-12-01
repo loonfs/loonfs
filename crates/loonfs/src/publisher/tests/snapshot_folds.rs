@@ -37,10 +37,11 @@ async fn writer_over(
         .execution_budget(execution_budget)
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     for namespace_id in namespaces {
         writer
-            .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("create namespace");
     }
@@ -69,7 +70,7 @@ fn start_creations(
         }),
         tokio::spawn(async move {
             fork_writer
-                .fork_namespace(&source, &target, &loonfs_test_support::test_actor())
+                .fork_namespace(&source, &target)
                 .await
                 .map(|_| ())
         }),
@@ -127,7 +128,6 @@ async fn creations_wait_for_a_fold_permit_when_they_fold() {
         writer.fork_namespace_with_options(
             &folded,
             &NamespaceId::parse("snapshot-fork").expect("namespace id"),
-            &loonfs_test_support::test_actor(),
             &crate::ForkNamespaceOptions {
                 snapshot_id: Some(snapshot.snapshot_id),
             },
@@ -212,7 +212,6 @@ async fn dropped_creations_return_their_fold_permits() {
             .fork_namespace(
                 &source,
                 &NamespaceId::parse("dropped-fork").expect("fork namespace id"),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .map(|_| ())

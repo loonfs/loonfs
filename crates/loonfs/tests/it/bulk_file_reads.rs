@@ -139,7 +139,7 @@ async fn snapshot_files(
 /// directories, a replaced file, a deleted subtree, a restored file, and a
 /// directory holding no files at all.
 async fn build_mixed_namespace(fs: &TestRuntime, namespace_id: &NamespaceId) {
-    fs.create_namespace(namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(namespace_id)
         .await
         .expect("create namespace");
     let namespace = fs
@@ -153,17 +153,12 @@ async fn build_mixed_namespace(fs: &TestRuntime, namespace_id: &NamespaceId) {
         ("/scratch/discarded.txt", &b"discarded"[..]),
         ("/notes/recovered.txt", &b"recovered"[..]),
     ] {
-        fs.put_file(
-            namespace_id,
-            path,
-            bytes,
-            &loonfs_test_support::test_actor(),
-        )
-        .await
-        .expect("put file");
+        fs.put_file(namespace_id, path, bytes)
+            .await
+            .expect("put file");
     }
     namespace
-        .create_directory("/empty", &loonfs_test_support::test_actor())
+        .create_directory("/empty")
         .await
         .expect("create a directory holding no files");
 
@@ -172,7 +167,6 @@ async fn build_mixed_namespace(fs: &TestRuntime, namespace_id: &NamespaceId) {
         namespace_id,
         "/docs/deep/charlie.txt",
         b"charlie again",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             ..Default::default()
@@ -186,7 +180,6 @@ async fn build_mixed_namespace(fs: &TestRuntime, namespace_id: &NamespaceId) {
     namespace
         .delete_path_with_options(
             "/scratch",
-            &loonfs_test_support::test_actor(),
             &DeleteOptions {
                 behavior: DeleteDirectoryBehavior::Recursive,
                 ..Default::default()
@@ -202,7 +195,7 @@ async fn build_mixed_namespace(fs: &TestRuntime, namespace_id: &NamespaceId) {
         .expect("stat before delete")
         .inode_id;
     let deletion_seq = namespace
-        .delete_path("/notes/recovered.txt", &loonfs_test_support::test_actor())
+        .delete_path("/notes/recovered.txt")
         .await
         .expect("delete file")
         .committed_seq;
@@ -210,7 +203,6 @@ async fn build_mixed_namespace(fs: &TestRuntime, namespace_id: &NamespaceId) {
         .restore_deleted_with_options(
             recovered_inode_id,
             deletion_seq,
-            &loonfs_test_support::test_actor(),
             &restore_deleted_at("/notes/restored.txt"),
         )
         .await
@@ -239,19 +231,13 @@ async fn snapshot_enumeration_answers_the_state_it_captured() {
 
     // Everything after the snapshot is the change feed's job, so none of
     // it may show up in the enumeration.
-    fs.put_file(
-        &namespace_id,
-        "/docs/added-later.txt",
-        b"added later",
-        &loonfs_test_support::test_actor(),
-    )
-    .await
-    .expect("create a file after the snapshot");
+    fs.put_file(&namespace_id, "/docs/added-later.txt", b"added later")
+        .await
+        .expect("create a file after the snapshot");
     fs.put_file_with_options(
         &namespace_id,
         "/docs/alpha.txt",
         b"alpha again",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             ..Default::default()
@@ -260,15 +246,11 @@ async fn snapshot_enumeration_answers_the_state_it_captured() {
     .await
     .expect("replace a file after the snapshot");
     namespace_writer
-        .delete_path("/docs/deep/bravo.txt", &loonfs_test_support::test_actor())
+        .delete_path("/docs/deep/bravo.txt")
         .await
         .expect("delete a file after the snapshot");
     namespace_writer
-        .move_path(
-            "/docs/deep/charlie.txt",
-            "/docs/charlie.txt",
-            &loonfs_test_support::test_actor(),
-        )
+        .move_path("/docs/deep/charlie.txt", "/docs/charlie.txt")
         .await
         .expect("move a file after the snapshot");
 
@@ -381,19 +363,13 @@ async fn a_listing_at_a_sequence_lists_the_files_as_they_were() {
     let at_seq = listed_files(&fs.reader, &namespace_id).await;
     let seq = namespace.metadata().await.expect("metadata").head_seq;
 
-    fs.put_file(
-        &namespace_id,
-        "/docs/added-later.txt",
-        b"added later",
-        &loonfs_test_support::test_actor(),
-    )
-    .await
-    .expect("create a file after the sequence");
+    fs.put_file(&namespace_id, "/docs/added-later.txt", b"added later")
+        .await
+        .expect("create a file after the sequence");
     fs.put_file_with_options(
         &namespace_id,
         "/docs/alpha.txt",
         b"alpha again",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             ..Default::default()
@@ -404,7 +380,7 @@ async fn a_listing_at_a_sequence_lists_the_files_as_they_were() {
     fs.writer
         .open_namespace(&namespace_id)
         .expect("open namespace")
-        .delete_path("/docs/deep/bravo.txt", &loonfs_test_support::test_actor())
+        .delete_path("/docs/deep/bravo.txt")
         .await
         .expect("delete a file after the sequence");
 
@@ -442,7 +418,7 @@ async fn snapshot_files_page_without_gaps_or_duplicates() {
     let fs = open_runtime_async(store(temp_dir.path()), "snapshot-files-paging-test").await;
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     for index in 0..5 {
@@ -450,7 +426,6 @@ async fn snapshot_files_page_without_gaps_or_duplicates() {
             &namespace_id,
             &format!("/docs/file-{index}.txt"),
             format!("body {index}").as_bytes(),
-            &loonfs_test_support::test_actor(),
         )
         .await
         .expect("put file");
@@ -495,7 +470,7 @@ async fn an_empty_namespace_answers_one_empty_page() {
     let fs = open_runtime_async(store(temp_dir.path()), "snapshot-files-empty-test").await;
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let snapshot = fs
@@ -524,16 +499,14 @@ async fn a_fork_targets_snapshot_enumerates_the_source_state() {
     let fs = open_runtime_async(store.clone(), "snapshot-files-fork-test").await;
     let source = namespace_id("source");
     let target = namespace_id("target");
-    fs.create_namespace(&source, &loonfs_test_support::test_actor())
+    fs.create_namespace(&source)
         .await
         .expect("create source namespace");
     for (path, bytes) in [
         ("/docs/alpha.txt", &b"alpha"[..]),
         ("/docs/deep/bravo.txt", &b"bravo"[..]),
     ] {
-        fs.put_file(&source, path, bytes, &loonfs_test_support::test_actor())
-            .await
-            .expect("put file");
+        fs.put_file(&source, path, bytes).await.expect("put file");
     }
     let at_fork = listed_files(&fs.reader, &source).await;
     // The source folds its tail, so the fork inherits the source's segments
@@ -545,7 +518,7 @@ async fn a_fork_targets_snapshot_enumerates_the_source_state() {
         .expect("fold the source");
 
     fs.writer
-        .fork_namespace(&source, &target, &loonfs_test_support::test_actor())
+        .fork_namespace(&source, &target)
         .await
         .expect("fork namespace");
 
@@ -611,17 +584,12 @@ async fn a_deleted_snapshot_refuses_enumeration_instead_of_answering_current_sta
     let fs = open_runtime_async(store(temp_dir.path()), "snapshot-files-release-test").await;
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    fs.put_file(
-        &namespace_id,
-        "/docs/alpha.txt",
-        b"alpha",
-        &loonfs_test_support::test_actor(),
-    )
-    .await
-    .expect("put file");
+    fs.put_file(&namespace_id, "/docs/alpha.txt", b"alpha")
+        .await
+        .expect("put file");
     let snapshot = fs
         .create_snapshot(&namespace_id)
         .await
@@ -655,7 +623,7 @@ async fn stat_current_files_by_inode_answers_the_whole_matrix_in_input_order() {
     let fs = open_runtime_async(store(temp_dir.path()), "resolve-current-files-test").await;
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = fs
@@ -671,14 +639,9 @@ async fn stat_current_files_by_inode_answers_the_whole_matrix_in_input_order() {
         ("/m/subtree/child.txt", &b"child"[..]),
         ("/m/recovered.txt", &b"recovered"[..]),
     ] {
-        fs.put_file(
-            &namespace_id,
-            path,
-            bytes,
-            &loonfs_test_support::test_actor(),
-        )
-        .await
-        .expect("put file");
+        fs.put_file(&namespace_id, path, bytes)
+            .await
+            .expect("put file");
     }
     let inode_of = |path: &'static str| {
         let fs = &fs;
@@ -703,7 +666,6 @@ async fn stat_current_files_by_inode_answers_the_whole_matrix_in_input_order() {
         &namespace_id,
         "/m/replaced.txt",
         b"second",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             ..Default::default()
@@ -712,29 +674,20 @@ async fn stat_current_files_by_inode_answers_the_whole_matrix_in_input_order() {
     .await
     .expect("replace file");
     namespace_writer
-        .move_path(
-            "/m/moved.txt",
-            "/m/moved-away.txt",
-            &loonfs_test_support::test_actor(),
-        )
+        .move_path("/m/moved.txt", "/m/moved-away.txt")
         .await
         .expect("move file");
     namespace_writer
-        .move_path(
-            "/m/carried",
-            "/m/carried-elsewhere",
-            &loonfs_test_support::test_actor(),
-        )
+        .move_path("/m/carried", "/m/carried-elsewhere")
         .await
         .expect("move directory");
     namespace_writer
-        .delete_path("/m/deleted.txt", &loonfs_test_support::test_actor())
+        .delete_path("/m/deleted.txt")
         .await
         .expect("delete file");
     namespace_writer
         .delete_path_with_options(
             "/m/subtree",
-            &loonfs_test_support::test_actor(),
             &DeleteOptions {
                 behavior: DeleteDirectoryBehavior::Recursive,
                 ..Default::default()
@@ -743,7 +696,7 @@ async fn stat_current_files_by_inode_answers_the_whole_matrix_in_input_order() {
         .await
         .expect("delete subtree");
     let recovered_deletion_seq = namespace_writer
-        .delete_path("/m/recovered.txt", &loonfs_test_support::test_actor())
+        .delete_path("/m/recovered.txt")
         .await
         .expect("delete file")
         .committed_seq;
@@ -751,7 +704,6 @@ async fn stat_current_files_by_inode_answers_the_whole_matrix_in_input_order() {
         .restore_deleted_with_options(
             recovered,
             recovered_deletion_seq,
-            &loonfs_test_support::test_actor(),
             &restore_deleted_at("/m/recovered-again.txt"),
         )
         .await
@@ -827,17 +779,12 @@ async fn stat_current_files_by_inode_refuses_a_batch_over_the_cap() {
     let fs = open_runtime_async(store(temp_dir.path()), "resolve-current-files-cap-test").await;
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    fs.put_file(
-        &namespace_id,
-        "/docs/alpha.txt",
-        b"alpha",
-        &loonfs_test_support::test_actor(),
-    )
-    .await
-    .expect("put file");
+    fs.put_file(&namespace_id, "/docs/alpha.txt", b"alpha")
+        .await
+        .expect("put file");
     let alpha = fs
         .stat(&namespace_id, "/docs/alpha.txt")
         .await
@@ -889,17 +836,12 @@ async fn read_content_ref_answers_bytes_and_refuses_over_budget_before_fetching(
     .await;
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    fs.put_file(
-        &namespace_id,
-        "/docs/alpha.txt",
-        b"alpha bytes",
-        &loonfs_test_support::test_actor(),
-    )
-    .await
-    .expect("put file");
+    fs.put_file(&namespace_id, "/docs/alpha.txt", b"alpha bytes")
+        .await
+        .expect("put file");
     let content_ref = fs
         .stat(&namespace_id, "/docs/alpha.txt")
         .await
@@ -949,17 +891,12 @@ async fn read_content_ref_refuses_bytes_that_do_not_match_the_reference() {
     .await;
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    fs.put_file(
-        &namespace_id,
-        "/docs/alpha.txt",
-        b"alpha bytes",
-        &loonfs_test_support::test_actor(),
-    )
-    .await
-    .expect("put file");
+    fs.put_file(&namespace_id, "/docs/alpha.txt", b"alpha bytes")
+        .await
+        .expect("put file");
     let content_ref = fs
         .stat(&namespace_id, "/docs/alpha.txt")
         .await
@@ -1007,11 +944,7 @@ async fn a_standalone_reader_serves_every_operation() {
         .await
         .expect("create snapshot");
     namespace_writer
-        .move_path(
-            "/docs/alpha.txt",
-            "/docs/alpha-moved.txt",
-            &loonfs_test_support::test_actor(),
-        )
+        .move_path("/docs/alpha.txt", "/docs/alpha-moved.txt")
         .await
         .expect("move a file after the snapshot");
 

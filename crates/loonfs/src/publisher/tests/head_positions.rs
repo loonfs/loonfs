@@ -46,6 +46,7 @@ async fn test_writer_with_recorder(
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Returns how many reads started from `source`: `position`, `refreshed`,
@@ -156,10 +157,11 @@ async fn an_advance_moves_the_sessions_position_onto_its_manifest() {
         .wall_clock(clock.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let namespace = writer
@@ -439,7 +441,8 @@ async fn a_read_position_that_cannot_follow_a_publication_is_removed_by_the_next
         .writer_id(loonfs_test_support::ids::writer_id("writer-b"))
         .build()
         .await
-        .expect("rival");
+        .expect("rival")
+        .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(namespace.id())
         .expect("open namespace")
@@ -608,7 +611,8 @@ async fn a_publication_of_the_lane_saves_the_next_reads_check() {
     .monotonic_timer(clock.clone())
     .build()
     .await
-    .expect("build writer");
+    .expect("build writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace = publish_once_into_each(
         &writer,
         &[NamespaceId::parse("demo").expect("valid namespace id")],
@@ -662,7 +666,8 @@ async fn a_fenced_session_keeps_no_read_position() {
         .writer_id(loonfs_test_support::ids::writer_id("writer-b"))
         .build()
         .await
-        .expect("rival");
+        .expect("rival")
+        .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(namespace.id())
         .expect("open namespace")
@@ -766,7 +771,7 @@ async fn a_read_during_a_session_fold_keeps_the_read_position() {
     let writer =
         test_writer_with_recorder(store.clone() as SharedStore, Arc::clone(&recorder)).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     loonfs_core::test_support::NamespaceFixture::new(
@@ -831,7 +836,7 @@ async fn a_fold_that_finds_the_manifest_current_keeps_an_unused_sessions_cached_
     let writer = test_writer_with_interval(recording.clone() as SharedStore, 0).await;
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let namespace = writer
@@ -866,6 +871,7 @@ async fn writer_with_a_long_staleness(store: SharedStore) -> crate::LoonFs<crate
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Waits until the session of `namespace` has no writer epoch.

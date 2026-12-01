@@ -74,24 +74,24 @@ async fn family() -> Family {
         })
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = writer.clone();
-    let actor = loonfs_test_support::test_actor();
     // The pool's member list is listed in key order, so the collection reads
     // the source's roots before the fork's.
     let source_id = namespace_id("a-source");
     let fork_id = namespace_id("b-fork");
     writer
-        .create_namespace(&source_id, &actor)
+        .create_namespace(&source_id)
         .await
         .expect("create the source");
     writer
-        .fork_namespace(&source_id, &fork_id, &actor)
+        .fork_namespace(&source_id, &fork_id)
         .await
         .expect("fork the source");
     let fork = writer.open_namespace(&fork_id).expect("open the fork");
     let v1_seq = fork
-        .put_file("/f", b"version 1", &actor)
+        .put_file("/f", b"version 1")
         .await
         .expect("put version 1")
         .committed_seq;
@@ -105,7 +105,6 @@ async fn family() -> Family {
         .put_file_with_options(
             "/f",
             b"version 2",
-            &actor,
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()
@@ -186,7 +185,6 @@ impl Family {
         self.source
             .merge_fork_with_options(
                 &self.fork_id,
-                &loonfs_test_support::test_actor(),
                 &MergeForkOptions {
                     through_seq: Some(self.v1_seq),
                     ..Default::default()
@@ -199,7 +197,9 @@ impl Family {
             .open_namespace(&self.fork_id)
             .expect("open namespace")
             .advance_retention_floor_with_options(&AdvanceRetentionFloorOptions {
-                target: RetentionTarget::Seq(self.v2_seq),
+                target: RetentionTarget::Seq {
+                    to_seq: self.v2_seq,
+                },
             })
             .await
             .expect("advance the fork's retention floor");

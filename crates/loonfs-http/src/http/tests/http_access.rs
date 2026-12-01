@@ -19,7 +19,7 @@ async fn principal_headers_are_parsed_and_rejected_with_the_header_named() {
     .expect("build app");
     state
         .runtime
-        .create_namespace(&namespace_id("demo"), &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id("demo"))
         .await
         .expect("namespace");
     let too_many = (0..65)

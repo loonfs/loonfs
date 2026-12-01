@@ -226,7 +226,7 @@ async fn every_publication_copies_the_entry_and_a_tombstone_empties_its_runs() {
     );
     clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
     fixture
-        .advance_retention_floor(RetentionTarget::Head)
+        .advance_retention_floor(RetentionTarget::Head {})
         .await
         .expect("advance");
     assert_eq!(

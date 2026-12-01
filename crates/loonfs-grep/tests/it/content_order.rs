@@ -94,7 +94,7 @@ async fn allow_stale_leaves_out_a_newer_revision_and_does_not_resurrect_a_deleti
     fixture.put("/changed.txt", b"stale needle newer\n").await;
     fixture
         .namespace
-        .delete_path("/deleted.txt", &loonfs_test_support::test_actor())
+        .delete_path("/deleted.txt")
         .await
         .expect("delete");
     // More files than one query scans, so the tail is over its budget.
@@ -153,7 +153,7 @@ async fn a_stale_search_keeps_its_first_pages_cut_after_the_index_moves() {
     // budget.
     fixture
         .namespace
-        .delete_path(&second, &loonfs_test_support::test_actor())
+        .delete_path(&second)
         .await
         .expect("delete the second file");
     fixture.copy(&third, &second).await;
@@ -234,11 +234,7 @@ async fn pages_after_the_first_read_at_the_cursors_head_sequence() {
     // After the first page, the second file loses its match, the third is
     // deleted, and a new file matches, and the index reaches all of it.
     fixture.put(&second, b"no match now\n").await;
-    fixture
-        .namespace
-        .delete_path(&third, &loonfs_test_support::test_actor())
-        .await
-        .expect("delete");
+    fixture.namespace.delete_path(&third).await.expect("delete");
     fixture.put("/four.txt", b"page needle four\n").await;
     fixture
         .host
@@ -354,7 +350,7 @@ async fn a_file_deleted_at_the_cursors_sequence_stays_out_after_a_restore() {
         .inode_id;
     let deletion = fixture
         .namespace
-        .delete_path("/deleted.txt", &loonfs_test_support::test_actor())
+        .delete_path("/deleted.txt")
         .await
         .expect("delete");
     fixture
@@ -367,11 +363,7 @@ async fn a_file_deleted_at_the_cursors_sequence_stays_out_after_a_restore() {
     assert_eq!(page_one.matches[0].path, first.as_str());
     fixture
         .namespace
-        .restore_deleted(
-            deleted,
-            deletion.committed_seq,
-            &loonfs_test_support::test_actor(),
-        )
+        .restore_deleted(deleted, deletion.committed_seq)
         .await
         .expect("restore_deleted");
     let page_two = fixture

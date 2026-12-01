@@ -14,7 +14,7 @@ use loonfs_test_support::bytes::incompressible_bytes;
 use loonfs_test_support::stores::{
     Intercept, InterceptStore, Interceptor, MemoryStore, OperationContext, OperationKind,
 };
-use loonfs_types::{ActorId, ChecksumAlgorithm, MonotonicTimer};
+use loonfs_types::{ChecksumAlgorithm, MonotonicTimer};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -128,29 +128,24 @@ where
 }
 
 /// Runs one session's turns, one commit at a time.
-async fn session_turns(
-    namespace: &Namespace<Writable>,
-    actor: &ActorId,
-    session: usize,
-    turns: usize,
-) {
+async fn session_turns(namespace: &Namespace<Writable>, session: usize, turns: usize) {
     let transcript = format!("/sessions/s-{session:03}/transcript.jsonl");
     let state = format!("/sessions/s-{session:03}/state.json");
     let replace = PutFileOptions {
         behavior: DestinationBehavior::Replace,
         ..PutFileOptions::default()
     };
-    retry_refusals(|| namespace.put_file(&transcript, b"{}\n", actor))
+    retry_refusals(|| namespace.put_file(&transcript, b"{}\n"))
         .await
         .expect("create the transcript");
     for turn in 0..turns {
         let seed = u64::try_from(session * 1_000_000 + turn).expect("a small seed");
         let line = incompressible_bytes(seed, APPEND_BYTES);
-        retry_refusals(|| namespace.append_file(&transcript, &line, actor))
+        retry_refusals(|| namespace.append_file(&transcript, &line))
             .await
             .expect("append to the transcript");
         let body = incompressible_bytes(!seed, STATE_BYTES);
-        retry_refusals(|| namespace.put_file_with_options(&state, &body, actor, &replace))
+        retry_refusals(|| namespace.put_file_with_options(&state, &body, &replace))
             .await
             .expect("replace the state file");
     }
@@ -176,18 +171,18 @@ async fn folds_for(shape: Shape) -> Folds {
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("build the writer");
-    let actor = loonfs_test_support::test_actor();
+        .expect("build the writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = loonfs_test_support::ids::namespace_id("sessions");
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open the namespace");
     stream::iter(0..shape.sessions)
-        .map(|session| session_turns(&namespace, &actor, session, shape.turns))
+        .map(|session| session_turns(&namespace, session, shape.turns))
         .buffer_unordered(shape.sessions)
         .collect::<Vec<()>>()
         .await;

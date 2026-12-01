@@ -147,7 +147,7 @@ async fn seed_bindings_workload<S: ObjectStore>(store: &S, namespace_id: &Namesp
         .await;
     clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
     fixture
-        .advance_retention_floor(RetentionTarget::Head)
+        .advance_retention_floor(RetentionTarget::Head {})
         .await
         .expect("advance the floor past the deletions");
     clock.set_ms(context.now_ms);
@@ -246,7 +246,7 @@ async fn seed_one_wide_directory(store: &LocalFsStore, namespace_id: &NamespaceI
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance the floor past the renames");
 
@@ -801,7 +801,7 @@ async fn a_base_compaction_prunes_only_at_its_manifests_floor() {
             crate::test_support::grace_elapsed_after(test_context().now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance the floor past the late deletion");
     let raised_floor = read_floor_seq(&store, &namespace_id).await;
@@ -887,7 +887,9 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Seq(CommitSeq(deletion_seq.0 - 1)))
+    .advance_retention_floor(RetentionTarget::Seq {
+        to_seq: CommitSeq(deletion_seq.0 - 1),
+    })
     .await
     .expect("advance the floor to the last revision");
     // Above the floor: two more revisions of the file that stays.
@@ -1230,7 +1232,7 @@ async fn seed_binding_history(
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance the floor past the deletions");
     crate::test_support::NamespaceFixture::new(store, namespace_id, &context)
@@ -2674,7 +2676,7 @@ async fn a_unit_built_before_a_retention_advance_installs_after_it() {
             crate::test_support::grace_elapsed_after(test_context().now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance the floor");
     let raised_floor = read_floor_seq(&store, &namespace).await;

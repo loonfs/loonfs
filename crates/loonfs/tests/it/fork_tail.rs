@@ -26,13 +26,12 @@ struct ForkedTail {
 async fn forked_tail() -> ForkedTail {
     let temp_dir = tempdir().expect("tempdir");
     let fs = open_runtime_async(store(temp_dir.path()), "fork-tail").await;
-    let actor = loonfs_test_support::test_actor();
     let [source, fork] = ["source", "fork"].map(namespace_id);
-    fs.create_namespace(&source, &actor)
+    fs.create_namespace(&source)
         .await
         .expect("create the source");
     for (path, bytes) in [("/kept.txt", "kept"), ("/log.txt", "a")] {
-        fs.put_file(&source, path, bytes.as_bytes(), &actor)
+        fs.put_file(&source, path, bytes.as_bytes())
             .await
             .expect("put a folded file");
     }
@@ -41,25 +40,25 @@ async fn forked_tail() -> ForkedTail {
         .fold_wal()
         .await
         .expect("fold");
-    fs.put_file(&source, "/file.txt", b"first", &actor)
+    fs.put_file(&source, "/file.txt", b"first")
         .await
         .expect("put the first revision");
     let replace = loonfs::PutFileOptions {
         behavior: loonfs::DestinationBehavior::Replace,
         ..Default::default()
     };
-    fs.put_file_with_options(&source, "/file.txt", b"second", &actor, &replace)
+    fs.put_file_with_options(&source, "/file.txt", b"second", &replace)
         .await
         .expect("replace the first revision in the tail");
     fs.namespace_writer(&source)
         .expect("the source's handle")
-        .append_file("/log.txt", b"b", &actor)
+        .append_file("/log.txt", b"b")
         .await
         .expect("append in the tail");
     let before = fs.maintenance.diagnostics(&source).await.expect("source");
     assert!(before.wal_tail_objects > 0);
     fs.writer
-        .fork_namespace(&source, &fork, &actor)
+        .fork_namespace(&source, &fork)
         .await
         .expect("fork the head");
     ForkedTail {
@@ -121,9 +120,8 @@ async fn a_fork_folds_the_sources_tail_into_itself_and_the_source_publishes_noth
         );
     }
 
-    let actor = loonfs_test_support::test_actor();
     let own = fs
-        .put_file(&forked.fork, "/own.txt", b"own", &actor)
+        .put_file(&forked.fork, "/own.txt", b"own")
         .await
         .expect("the fork's first commit");
     assert_eq!(own.committed_seq.0, source.head_seq.0 + 1);
@@ -269,7 +267,6 @@ async fn a_fork_of_a_user_snapshot_keeps_its_fork_point_snapshot_on_manifest_1()
         .fork_namespace_with_options(
             &forked.source,
             &target,
-            &loonfs_test_support::test_actor(),
             &loonfs::ForkNamespaceOptions {
                 snapshot_id: Some(snapshot.snapshot_id.clone()),
             },
@@ -306,16 +303,16 @@ async fn a_fork_folds_a_source_whose_tail_has_a_commit_older_than_the_max_age() 
         .wall_clock(clock.clone())
         .build()
         .await
-        .expect("runtime");
-    let actor = loonfs_test_support::test_actor();
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let [source_id, young_id, old_id] = ["source", "young", "old"].map(namespace_id);
     runtime
-        .create_namespace(&source_id, &actor)
+        .create_namespace(&source_id)
         .await
         .expect("create the source");
     let source = runtime.open_namespace(&source_id).expect("open the source");
     source
-        .put_file("/a.txt", b"a", &actor)
+        .put_file("/a.txt", b"a")
         .await
         .expect("a commit in the source's tail");
     let maintenance = runtime.clone();
@@ -331,7 +328,7 @@ async fn a_fork_folds_a_source_whose_tail_has_a_commit_older_than_the_max_age() 
 
     clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS);
     let young = runtime
-        .fork_namespace(&source_id, &young_id, &actor)
+        .fork_namespace(&source_id, &young_id)
         .await
         .expect("the first fork");
     assert_eq!(
@@ -343,12 +340,12 @@ async fn a_fork_folds_a_source_whose_tail_has_a_commit_older_than_the_max_age() 
     assert_eq!(young.fork_point_snapshot_id.manifest_no(), ManifestNo(2));
 
     source
-        .put_file("/b.txt", b"b", &actor)
+        .put_file("/b.txt", b"b")
         .await
         .expect("a second commit in the source's tail");
     clock.advance_ms(1);
     let old = runtime
-        .fork_namespace(&source_id, &old_id, &actor)
+        .fork_namespace(&source_id, &old_id)
         .await
         .expect("the second fork");
     let after = source_manifest_no().await;
@@ -382,16 +379,21 @@ async fn a_fork_from_a_stale_position_checks_the_tail_that_it_reads() {
             .wall_clock(clock.clone())
             .build()
     };
-    let a = runtime("fork-age-a").await.expect("runtime A");
-    let b = runtime("fork-age-b").await.expect("runtime B");
-    let actor = loonfs_test_support::test_actor();
+    let a = runtime("fork-age-a")
+        .await
+        .expect("runtime A")
+        .with_actor(loonfs_test_support::test_actor());
+    let b = runtime("fork-age-b")
+        .await
+        .expect("runtime B")
+        .with_actor(loonfs_test_support::test_actor());
     let [source_id, fork_id] = ["source", "fork"].map(namespace_id);
-    a.create_namespace(&source_id, &actor)
+    a.create_namespace(&source_id)
         .await
         .expect("create the source");
     a.open_namespace(&source_id)
         .expect("open the source in A")
-        .put_file("/a.txt", b"a", &actor)
+        .put_file("/a.txt", b"a")
         .await
         .expect("A's commit");
     let maintenance = a.clone();
@@ -403,7 +405,7 @@ async fn a_fork_from_a_stale_position_checks_the_tail_that_it_reads() {
         .expect("fold A's commit");
     b.open_namespace(&source_id)
         .expect("open the source in B")
-        .put_file("/b.txt", b"b", &actor)
+        .put_file("/b.txt", b"b")
         .await
         .expect("B's commit");
     let before = maintenance
@@ -415,7 +417,7 @@ async fn a_fork_from_a_stale_position_checks_the_tail_that_it_reads() {
 
     clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS + 1);
     let forked = a
-        .fork_namespace(&source_id, &fork_id, &actor)
+        .fork_namespace(&source_id, &fork_id)
         .await
         .expect("the fork");
     let after = maintenance
@@ -446,25 +448,24 @@ async fn a_fork_from_a_stale_position_checks_the_tail_that_it_reads() {
 /// without a claim, so the source's writer session isn't displaced.
 #[tokio::test]
 async fn a_fork_of_a_quiet_writers_head_claims_the_source_only_for_an_old_tail() {
-    let actor = loonfs_test_support::test_actor();
     for old in [false, true] {
         let temp_dir = tempdir().expect("tempdir");
         let store = store(temp_dir.path());
         let writer = loonfs::test_support::writer(store.clone(), "quiet-source").await;
         let [source, fork] = ["quiet-source", "quiet-fork"].map(namespace_id);
         writer
-            .create_namespace(&source, &actor)
+            .create_namespace(&source)
             .await
             .expect("create the source");
         let session = writer.open_namespace(&source).expect("open the source");
         session
-            .put_file("/tail.txt", b"tail", &actor)
+            .put_file("/tail.txt", b"tail")
             .await
             .expect("a commit in the source's tail");
         let epoch = writer_epoch(&store, &source).await;
         let (forker, clock) =
             loonfs::test_support::writer_with_offset_clock(store.clone(), "forker").await;
-        let forked = forker.fork_namespace(&source, &fork, &actor);
+        let forked = forker.fork_namespace(&source, &fork);
         // The grace window is longer than the max age, so the forker's clock
         // finds the commit too old.
         let forked = if old {
@@ -478,7 +479,7 @@ async fn a_fork_of_a_quiet_writers_head_claims_the_source_only_for_an_old_tail()
             epoch + u64::from(old),
             "old tail: {old}"
         );
-        let next = session.put_file("/next.txt", b"next", &actor).await;
+        let next = session.put_file("/next.txt", b"next").await;
         if old {
             assert_eq!(
                 next.expect_err("the claim displaces the writer").code(),

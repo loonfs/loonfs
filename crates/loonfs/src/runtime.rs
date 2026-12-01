@@ -158,6 +158,24 @@ impl<M> LoonFs<M> {
         }
     }
 
+    /// Returns the actor that this runtime's namespace creations and forks,
+    /// and the mutations through its namespace handles, record.
+    pub fn actor(&self) -> Option<&ActorId> {
+        self.core.actor()
+    }
+
+    /// Clones this runtime with the actor that its namespace creations and
+    /// forks, and the mutations through its namespace handles, record.
+    pub fn with_actor(&self, actor: ActorId) -> Self
+    where
+        M: Clone,
+    {
+        Self {
+            core: self.core.with_actor(actor),
+            mode: self.mode.clone(),
+        }
+    }
+
     /// Returns a runtime over the same store client and caches, for the same
     /// subject, that opens no writer session, so it commits nothing and
     /// publishes no manifest.
@@ -414,9 +432,8 @@ impl LoonFs<Writable> {
     pub async fn create_namespace(
         &self,
         namespace_id: &NamespaceId,
-        actor: &ActorId,
     ) -> Result<crate::NamespaceMetadata> {
-        self.create_namespace_with_options(namespace_id, actor, &CreateNamespaceOptions::default())
+        self.create_namespace_with_options(namespace_id, &CreateNamespaceOptions::default())
             .await
     }
 
@@ -430,7 +447,6 @@ impl LoonFs<Writable> {
     pub async fn create_namespace_with_options(
         &self,
         namespace_id: &NamespaceId,
-        actor: &ActorId,
         options: &CreateNamespaceOptions,
     ) -> Result<crate::NamespaceMetadata> {
         let options = CreateNamespaceOptions {
@@ -442,6 +458,7 @@ impl LoonFs<Writable> {
         trace::in_operation(
             operation_span!(self.core, "create_namespace", namespace_id),
             async {
+                let actor = self.core.mutation_actor()?;
                 let result = self
                     .engine(namespace_id)
                     .bootstrap_namespace(actor, &options)
@@ -461,12 +478,10 @@ impl LoonFs<Writable> {
         &self,
         source_namespace_id: &NamespaceId,
         new_namespace_id: &NamespaceId,
-        actor: &ActorId,
     ) -> Result<crate::NamespaceMetadata> {
         self.fork_namespace_with_options(
             source_namespace_id,
             new_namespace_id,
-            actor,
             &ForkNamespaceOptions::default(),
         )
         .await
@@ -488,12 +503,12 @@ impl LoonFs<Writable> {
         &self,
         source_namespace_id: &NamespaceId,
         new_namespace_id: &NamespaceId,
-        actor: &ActorId,
         options: &ForkNamespaceOptions,
     ) -> Result<crate::NamespaceMetadata> {
         trace::in_operation(
             operation_span!(self.core, "fork_namespace", source_namespace_id),
             async {
+                let actor = self.core.mutation_actor()?;
                 let administrator = self.namespace(source_namespace_id).administrator().await?;
                 let administrator = &administrator;
                 let target = self
@@ -643,18 +658,18 @@ mod tests {
         .writer_id(loonfs_test_support::ids::writer_id("fork-writer"))
         .build()
         .await
-        .expect("build writer");
-        let actor = loonfs_test_support::test_actor();
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
         let [source_id, taken_id] = ["source", "taken"].map(namespace_id);
         for id in [&source_id, &taken_id] {
             runtime
-                .create_namespace(id, &actor)
+                .create_namespace(id)
                 .await
                 .expect("create namespace");
         }
         let source = runtime.open_namespace(&source_id).expect("open source");
         source
-            .put_file("/file.txt", b"body", &actor)
+            .put_file("/file.txt", b"body")
             .await
             .expect("a commit in the source's tail");
         let maintenance = runtime.maintenance();
@@ -672,7 +687,7 @@ mod tests {
         assert!(before.1 > 0, "the source has a WAL tail to fold");
 
         let error = runtime
-            .fork_namespace(&source_id, &taken_id, &actor)
+            .fork_namespace(&source_id, &taken_id)
             .await
             .expect_err("the target exists");
         assert_eq!(error.code(), ErrorCode::NamespaceExists);
@@ -697,15 +712,14 @@ mod tests {
             KeyPredicate::any(),
         ));
         let runtime = crate::test_support::writer(store.clone(), "fork-writer").await;
-        let actor = loonfs_test_support::test_actor();
         let source_id = namespace_id("source");
         runtime
-            .create_namespace(&source_id, &actor)
+            .create_namespace(&source_id)
             .await
             .expect("create the source");
         let source = runtime.open_namespace(&source_id).expect("open the source");
         source
-            .put_file("/file.txt", b"body", &actor)
+            .put_file("/file.txt", b"body")
             .await
             .expect("a commit in the source's tail");
         store.reset();
@@ -744,11 +758,7 @@ mod tests {
         let source = source_with_a_tail().await;
         source
             .runtime
-            .fork_namespace(
-                &namespace_id("source"),
-                &namespace_id("source-fork"),
-                &loonfs_test_support::test_actor(),
-            )
+            .fork_namespace(&namespace_id("source"), &namespace_id("source-fork"))
             .await
             .expect("the fork");
         assert_eq!(
@@ -814,11 +824,7 @@ mod tests {
         let runtime = crate::test_support::writer(source.store.clone(), "cold-writer").await;
         source.store.reset();
         runtime
-            .fork_namespace(
-                &namespace_id("source"),
-                &namespace_id("source-fork"),
-                &loonfs_test_support::test_actor(),
-            )
+            .fork_namespace(&namespace_id("source"), &namespace_id("source-fork"))
             .await
             .expect("the fork");
         assert_eq!(
@@ -864,15 +870,16 @@ mod tests {
         ))
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         writer
             .open_namespace(&namespace_id)
             .expect("open namespace")
-            .put_file("/file.txt", b"body", &loonfs_test_support::test_actor())
+            .put_file("/file.txt", b"body")
             .await
             .expect("put file");
 
@@ -924,9 +931,10 @@ mod tests {
             .writer_id(loonfs_test_support::ids::writer_id(writer_id))
             .build()
             .await
-            .expect("build runtime");
+            .expect("build runtime")
+            .with_actor(loonfs_test_support::test_actor());
         runtime
-            .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("create namespace");
         (runtime, blocking)
@@ -948,11 +956,7 @@ mod tests {
         blocking.block_next();
         let put = tokio::spawn({
             let namespace = namespace.clone();
-            async move {
-                namespace
-                    .put_file("/parked.txt", b"body", &loonfs_test_support::test_actor())
-                    .await
-            }
+            async move { namespace.put_file("/parked.txt", b"body").await }
         });
         blocking.wait_until_blocked().await;
 
@@ -964,7 +968,7 @@ mod tests {
         // A mutation submitted into the drain would be work the drain then
         // has to wait for.
         let refused = namespace
-            .put_file("/late.txt", b"body", &loonfs_test_support::test_actor())
+            .put_file("/late.txt", b"body")
             .await
             .expect_err("a mutation submitted during the drain must be refused");
         assert_eq!(

@@ -258,7 +258,7 @@ The floor only moves forward, in a manifest that the namespace's writer publishe
 
 ### Retention window
 
-An optional per-namespace duration in milliseconds (at least the 24-hour [grace window](#grace-window)) controlling how much history an advance under the window keeps when it moves the [retention floor](#retention-floor). Such an advance is a `retention` [job](#job) with `window`, which a deployment's scheduler sends, or which a host's [round](#round) sends unless the host sets its scheduler's `sends_jobs` to `false`. Stored as `retention_window_ms` in the manifest (defaulting to the server's `namespace.default_retention_window_ms` when omitted on create). Namespaces without a window aren't advanced on a schedule. See [Advancing the retention floor](format.md#101-advancing-the-retention-floor).
+An optional per-namespace duration in milliseconds (at least the 24-hour [grace window](#grace-window)) controlling how much history an advance under the window keeps when it moves the [retention floor](#retention-floor). Such an advance is a `retention` [job](#job) with a `window` target, which a deployment's scheduler sends, or which a host's [round](#round) sends unless the host sets its scheduler's `sends_jobs` to `false`. Stored as `retention_window_ms` in the manifest (defaulting to the server's `namespace.default_retention_window_ms` when omitted on create). Namespaces without a window aren't advanced on a schedule. See [Advancing the retention floor](format.md#101-advancing-the-retention-floor).
 
 ### Control object
 
@@ -375,7 +375,7 @@ A commitless WAL object written by a new writer session at the next WAL number t
 
 ### Job
 
-One maintenance API request (`POST .../jobs`) and the work it executes, selected by `kind` (`metadata`, `retention`, `retention_window`, `install`, or `gc` on namespaces, or `gc` on pools). Jobs run to completion, return a report, and never create snapshots. A deployment can send jobs on a schedule (for example, a `retention` job with `window` to each namespace once a day), and a host's [round](#round) sends each namespace the `metadata` and `retention` jobs that the namespace's due report shows due, through the host's writer sessions instead of the API. See [Maintenance jobs](api.md#maintenance-jobs).
+One maintenance API request (`POST .../jobs`) and the work it executes, selected by `kind` (`metadata`, `retention`, `retention_window`, `install`, or `gc` on namespaces, or `gc` on pools). Jobs run to completion, return a report, and never create snapshots. A deployment can send jobs on a schedule (for example, a `retention` job with a `window` target to each namespace once a day), and a host's [round](#round) sends each namespace the `metadata` and `retention` jobs that the namespace's due report shows due, through the host's writer sessions instead of the API. See [Maintenance jobs](api.md#maintenance-jobs).
 
 ### Step
 

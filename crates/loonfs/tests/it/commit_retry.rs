@@ -78,7 +78,6 @@ async fn compact_receipt_past_horizon(
                 namespace_id,
                 &format!("/docs/filler-{round}.txt"),
                 b"filler\n",
-                &loonfs_test_support::test_actor(),
                 &options(&CommitId::parse(format!("filler-{round}")).expect("valid commit id")),
             )
             .await
@@ -131,7 +130,8 @@ async fn restart_replays_the_commit_actor_from_the_wal() {
         .expect("open namespace");
     let actor = ActorId::parse("replay-worker").expect("actor id");
     let committed = namespace_writer
-        .create_directory("/replayed", &actor)
+        .with_actor(actor.clone())
+        .create_directory("/replayed")
         .await
         .expect("commit attributed directory");
     drop(runtime);
@@ -160,23 +160,11 @@ async fn repeating_identical_inline_bytes_under_the_same_commit_id_replays() {
     let commit_id = CommitId::parse("pinned-put").expect("valid commit id");
 
     let first = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, b"stable bytes\n", &options(&commit_id))
         .await
         .expect("first put");
     let rerun = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, b"stable bytes\n", &options(&commit_id))
         .await
         .expect("identical inline bytes replay");
 
@@ -197,23 +185,11 @@ async fn reuploading_identical_bytes_above_the_inline_threshold_conflicts() {
     let payload = vec![7u8; 64 * 1024 + 1];
 
     let first = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            &payload,
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, &payload, &options(&commit_id))
         .await
         .expect("first put");
     let rerun = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            &payload,
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, &payload, &options(&commit_id))
         .await
         .expect_err("a fresh upload is a different request");
 
@@ -238,7 +214,6 @@ async fn a_changed_put_under_a_used_commit_id_still_conflicts() {
     let temp_dir = tempdir().expect("tempdir");
     let runtime = open_runtime_async(store(temp_dir.path()), "writer-a").await;
     let namespace_id = namespace(&runtime).await;
-    let actor = loonfs_test_support::test_actor();
     let cases = [
         "path",
         "bytes",
@@ -253,13 +228,7 @@ async fn a_changed_put_under_a_used_commit_id_still_conflicts() {
         let first_message = (case == "message").then_some("import batch");
         let first_options = options_with_message(&commit_id, first_message);
         let first = runtime
-            .put_file_with_options(
-                &namespace_id,
-                &path,
-                b"stable bytes\n",
-                &actor,
-                &first_options,
-            )
+            .put_file_with_options(&namespace_id, &path, b"stable bytes\n", &first_options)
             .await
             .expect("first put");
         let observed = runtime.stat(&namespace_id, &path).await.expect("stat path");
@@ -281,7 +250,7 @@ async fn a_changed_put_under_a_used_commit_id_still_conflicts() {
             other => panic!("no rerun change for {other}"),
         }
         let Err(error) = runtime
-            .put_file_with_options(&namespace_id, &rerun_path, rerun_bytes, &actor, &rerun)
+            .put_file_with_options(&namespace_id, &rerun_path, rerun_bytes, &rerun)
             .await
         else {
             panic!("{case}: the changed rerun replayed");
@@ -355,13 +324,7 @@ async fn a_single_put_does_not_replay_a_multi_operation_commit() {
         .expect("first two-operation commit");
 
     let error = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, b"stable bytes\n", &options(&commit_id))
         .await
         .expect_err("one put is not the two-operation commit that was made");
 
@@ -390,12 +353,7 @@ async fn prepared_content_replays_after_restart_with_the_same_message() {
         .await
         .expect("prepare content once");
     let first = namespace_writer
-        .put_file_prepared_with_options(
-            PATH,
-            prepared.clone(),
-            &loonfs_test_support::test_actor(),
-            &options(),
-        )
+        .put_file_prepared_with_options(PATH, prepared.clone(), &options())
         .await
         .expect("first put");
     drop(runtime);
@@ -405,12 +363,7 @@ async fn prepared_content_replays_after_restart_with_the_same_message() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     let rerun = namespace_writer
-        .put_file_prepared_with_options(
-            PATH,
-            prepared.clone(),
-            &loonfs_test_support::test_actor(),
-            &options(),
-        )
+        .put_file_prepared_with_options(PATH, prepared.clone(), &options())
         .await
         .expect("rerunning an identical request is idempotent");
 
@@ -478,13 +431,7 @@ async fn a_retention_trimmed_commit_seq_leaves_the_conflict_standing() {
     let commit_id = CommitId::parse("pinned-put").expect("valid commit id");
 
     let first = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, b"stable bytes\n", &options(&commit_id))
         .await
         .expect("first put");
 
@@ -508,13 +455,7 @@ async fn a_retention_trimmed_commit_seq_leaves_the_conflict_standing() {
     );
 
     let error = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, b"stable bytes\n", &options(&commit_id))
         .await
         .expect_err("fresh content must conflict while the receipt remains");
 
@@ -534,13 +475,7 @@ async fn a_retry_past_the_receipt_horizon_commits_again() {
     let commit_id = CommitId::parse("pinned-put").expect("valid commit id");
 
     let first = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, b"stable bytes\n", &options(&commit_id))
         .await
         .expect("first put");
 
@@ -559,13 +494,7 @@ async fn a_retry_past_the_receipt_horizon_commits_again() {
     // replay (which would return the original sequence without committing)
     // nor a conflict: it commits again.
     let retried = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, b"stable bytes\n", &options(&commit_id))
         .await
         .expect("a retry past the horizon is admitted as a new commit");
     assert!(
@@ -591,13 +520,7 @@ async fn concurrent_retries_past_the_receipt_horizon_commit_once() {
     let commit_id = CommitId::parse("concurrent-horizon-put").expect("valid commit id");
 
     let first = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, b"stable bytes\n", &options(&commit_id))
         .await
         .expect("first put");
     let last_seq = compact_receipt_past_horizon(&runtime, &namespace_id, first.committed_seq).await;
@@ -615,11 +538,10 @@ async fn concurrent_retries_past_the_receipt_horizon_commit_once() {
         .prepare_content(b"stable bytes\n")
         .await
         .expect("prepare the new attempt once");
-    let actor = loonfs_test_support::test_actor();
     let options = options(&commit_id);
     let (left, right) = tokio::join!(
-        namespace_writer.put_file_prepared_with_options(PATH, prepared.clone(), &actor, &options),
-        namespace_writer.put_file_prepared_with_options(PATH, prepared, &actor, &options),
+        namespace_writer.put_file_prepared_with_options(PATH, prepared.clone(), &options),
+        namespace_writer.put_file_prepared_with_options(PATH, prepared, &options),
     );
     let left = left.expect("first late retry");
     let right = right.expect("second late retry");
@@ -653,7 +575,6 @@ async fn an_unused_commit_id_is_an_ordinary_commit() {
             &namespace_id,
             PATH,
             b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
             &options(&CommitId::parse("first").expect("valid commit id")),
         )
         .await
@@ -663,7 +584,6 @@ async fn an_unused_commit_id_is_an_ordinary_commit() {
             &namespace_id,
             PATH,
             b"stable bytes\n",
-            &loonfs_test_support::test_actor(),
             &options(&CommitId::parse("second").expect("valid commit id")),
         )
         .await
@@ -686,21 +606,11 @@ async fn reuploading_an_identical_stream_under_the_same_commit_id_conflicts() {
     let payload = vec![7u8; 300_000];
 
     let first = namespace_writer
-        .put_file_stream_with_options(
-            PATH,
-            streamed(&payload, 64 * 1024),
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_stream_with_options(PATH, streamed(&payload, 64 * 1024), &options(&commit_id))
         .await
         .expect("first streamed put");
     let rerun = namespace_writer
-        .put_file_stream_with_options(
-            PATH,
-            streamed(&payload, 7_919),
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_stream_with_options(PATH, streamed(&payload, 7_919), &options(&commit_id))
         .await
         .expect_err("a fresh upload is a different request");
 
@@ -731,22 +641,11 @@ async fn a_streamed_reupload_conflicts_with_a_buffered_first_run() {
     let payload = vec![3u8; 100_000];
 
     let first = runtime
-        .put_file_with_options(
-            &namespace_id,
-            PATH,
-            &payload,
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_with_options(&namespace_id, PATH, &payload, &options(&commit_id))
         .await
         .expect("first buffered put");
     let rerun = namespace_writer
-        .put_file_stream_with_options(
-            PATH,
-            streamed(&payload, 8_192),
-            &loonfs_test_support::test_actor(),
-            &options(&commit_id),
-        )
+        .put_file_stream_with_options(PATH, streamed(&payload, 8_192), &options(&commit_id))
         .await
         .expect_err("a fresh upload is a different request");
 

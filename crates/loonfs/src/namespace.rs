@@ -6,7 +6,7 @@ use crate::runtime_core::RuntimeCore;
 use crate::trace::{self, operation_span};
 use crate::{CommitSeq, Consistency, LoonFs, Mode, NamespaceId, ReadOnly, Result, Writable};
 use loonfs_core::NamespaceWriterEngine;
-use loonfs_types::Context;
+use loonfs_types::{ActorId, Context};
 use std::fmt;
 use std::sync::Arc;
 
@@ -57,6 +57,9 @@ pub use merges::MergeReport;
 /// the session's `writer_fenced` while its work ends, then starts a new
 /// session even if clones of the dead session still exist.
 ///
+/// A mutation records the handle's actor, which [`Self::with_actor`] sets,
+/// and fails with `invalid_request` on a handle without one.
+///
 /// A read through a handle reads the live head at the handle's
 /// consistency, which is `eventual` on a new handle. [`Self::strong`] returns
 /// a copy of the handle whose reads are `strong`, and a read view from that
@@ -104,6 +107,26 @@ impl<M: Mode> Namespace<M> {
     {
         Self {
             core: self.core.with_context(&context),
+            ..self.clone()
+        }
+    }
+
+    /// Returns the actor that this handle's commits, uploads, merges, and
+    /// replays record.
+    pub fn actor(&self) -> Option<&ActorId> {
+        self.core.actor()
+    }
+
+    /// Clones this handle with the actor that its commits, uploads, merges,
+    /// and replays record.
+    ///
+    /// A copy of a writable handle shares its writer session.
+    pub fn with_actor(&self, actor: ActorId) -> Self
+    where
+        M: Clone,
+    {
+        Self {
+            core: self.core.with_actor(actor),
             ..self.clone()
         }
     }

@@ -25,11 +25,7 @@ async fn fork(fixture: &ContentFixture) -> (NamespaceId, Namespace<Writable>) {
     fixture
         .host
         .writer
-        .fork_namespace(
-            &fixture.namespace_id,
-            &fork_id,
-            &loonfs_test_support::test_actor(),
-        )
+        .fork_namespace(&fixture.namespace_id, &fork_id)
         .await
         .expect("fork");
     let handle = fixture
@@ -90,11 +86,7 @@ async fn a_fork_answers_from_the_inherited_index_before_any_step() {
     assert_eq!(found.built_through_seq, found.head_seq);
 
     fork_handle
-        .put_file(
-            "/b.txt",
-            b"inherited needle in the fork\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/b.txt", b"inherited needle in the fork\n")
         .await
         .expect("write the fork");
     assert_eq!(
@@ -202,11 +194,7 @@ async fn a_fork_reads_the_gap_and_then_its_own_commits() {
 
     let (fork_id, fork_handle) = fork(&fixture).await;
     let own = fork_handle
-        .put_file(
-            "/own.txt",
-            b"tail needle in the fork\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/own.txt", b"tail needle in the fork\n")
         .await
         .expect("write the fork")
         .committed_seq;
@@ -462,11 +450,7 @@ async fn a_forks_restart_publishes_after_clearing_an_inherited_reorganization() 
 
     let (fork_id, fork_handle) = fork(&fixture).await;
     fork_handle
-        .put_file(
-            "/own.txt",
-            b"both needle in the fork\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/own.txt", b"both needle in the fork\n")
         .await
         .expect("write the fork");
     let mut steps = fixture.host.steps_of(&fork_id, u64::MAX);

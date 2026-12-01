@@ -59,6 +59,7 @@ async fn runtime(
         .build()
         .await
         .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Builds the fixture. A's runtime keeps manifests in its segment cache
@@ -80,10 +81,8 @@ async fn fixture(name: &str, a_caches_manifests: bool, snapshot: bool) -> Fixtur
             .build()
     };
     let a = runtime(&store, &clock, &a_name, a_cache).await;
-    let actor = loonfs_test_support::test_actor();
     a.create_namespace_with_options(
         &namespace_id,
-        &actor,
         &CreateNamespaceOptions {
             retention_window_ms: Some(window(DAY_MS)),
             ..CreateNamespaceOptions::default()
@@ -94,7 +93,7 @@ async fn fixture(name: &str, a_caches_manifests: bool, snapshot: bool) -> Fixtur
     let namespace = a.open_namespace(&namespace_id).expect("open namespace");
     for index in 0..COMMITS {
         namespace
-            .put_file(&format!("/{index}.txt"), b"file", &actor)
+            .put_file(&format!("/{index}.txt"), b"file")
             .await
             .expect("put");
     }
@@ -150,7 +149,7 @@ impl Fixture {
             .open_namespace(&self.namespace_id)
             .expect("open namespace")
             .advance_retention_floor_with_options(&AdvanceRetentionFloorOptions {
-                target: RetentionTarget::Window,
+                target: RetentionTarget::Window {},
             })
             .await
     }
@@ -271,14 +270,13 @@ async fn an_advance_after_a_takeover_returns_writer_fenced() {
     fixture
         .clock
         .set_ms(fixture.clock.now_ms() - 2 * DAY_MS - GC_GRACE_WINDOW_MS);
-    let actor = loonfs_test_support::test_actor();
     let b_session = fixture
         .b
         .open_namespace(&fixture.namespace_id)
         .expect("open the namespace in B");
     for index in 0..2 {
         b_session
-            .put_file(&format!("/b{index}.txt"), b"file", &actor)
+            .put_file(&format!("/b{index}.txt"), b"file")
             .await
             .expect("put through B");
     }

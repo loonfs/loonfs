@@ -123,7 +123,7 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
     }
     let host = GrepHost::new(&store).await;
     host.writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let entry = GrepEntry::new(
