@@ -615,7 +615,7 @@ impl NamespacePublisher {
 
     /// Ends the session the first time this finds that its status ended it,
     /// whichever unit found out: cancels the session's stop, and so its
-    /// compaction, and records a fence in the `loonfs.publisher.displacements`
+    /// compaction, and records a fence in the `loonfs.publisher.sessions_fenced`
     /// metric, or drops the namespace's cached reads for a deleted
     /// namespace.
     ///
@@ -639,7 +639,7 @@ impl NamespacePublisher {
                 .runtime_core
                 .instruments()
                 .publisher
-                .displacement();
+                .session_fenced();
         } else {
             self.context
                 .runtime_core
