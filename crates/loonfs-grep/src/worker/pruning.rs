@@ -243,13 +243,11 @@ async fn values_since(
         let feed = reads
             .list_changes_after(after_seq, loonfs_types::MAX_PAGE_LIMIT as usize)
             .await?;
-        values.extend(
-            feed.changes
-                .iter()
-                .flat_map(|change| &change.events)
-                .filter_map(published_revision)
-                .map(|revision| ContentValue::of(revision.content_ref)),
-        );
+        for event in feed.changes.iter().flat_map(|change| &change.events) {
+            if let Some(revision) = published_revision(event)? {
+                values.insert(ContentValue::of(revision.content_ref));
+            }
+        }
         match feed.next_after_seq {
             Some(next_after_seq) => after_seq = next_after_seq,
             None => return Ok(values),
