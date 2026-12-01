@@ -1,6 +1,7 @@
 //! HTTP router and handler contracts.
 
 mod attribution;
+mod close_writer_session;
 mod diff;
 mod expired_reads;
 mod fenced_sessions;
@@ -13,7 +14,6 @@ mod namespace_listing;
 mod namespaces;
 mod ranged_reads;
 mod read_consistency;
-mod release;
 mod snapshot_deletion;
 mod surface;
 mod usage;
@@ -188,7 +188,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "no_replace",
     "no_window",
     "not_idempotent",
-    "not_writer",
+    "not_open",
     "on_commit",
     "on_wal_growth",
     "operation_id",

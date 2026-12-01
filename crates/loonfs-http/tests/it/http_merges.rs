@@ -133,9 +133,9 @@ impl Family {
                 .retention_floor_seq;
         self.harness
             .client
-            .release_writer_session(namespace)
+            .close_writer_session(namespace)
             .await
-            .expect("release the server's session");
+            .expect("close the server's session");
         floor
     }
 }

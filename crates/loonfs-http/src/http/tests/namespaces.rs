@@ -145,12 +145,12 @@ async fn a_deleted_namespace_leaves_no_writer_handle_in_the_host() {
     );
 
     assert_eq!(
-        namespaces.release(&deleted).await.expect("release"),
+        namespaces.close(&deleted).await.expect("close"),
         None,
         "the host kept a handle"
     );
     assert_matches!(
-        namespaces.release(&kept).await.expect("release"),
+        namespaces.close(&kept).await.expect("close"),
         Some(_),
         "the host holds the written namespace"
     );
@@ -226,7 +226,7 @@ async fn a_create_request_with_a_naming_field_is_rejected_and_leaves_no_writer_h
         StatusCode::NOT_FOUND
     );
     assert_eq!(
-        namespaces.release(&named).await.expect("release"),
+        namespaces.close(&named).await.expect("close"),
         None,
         "the host kept a handle"
     );
@@ -1063,7 +1063,7 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
                     .map(|closed| closed.is_some())
             } else {
                 namespaces
-                    .release(&namespace_id)
+                    .close(&namespace_id)
                     .await
                     .map(|report| report.is_some())
             }
@@ -1118,17 +1118,17 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
 }
 
 #[tokio::test]
-async fn a_release_refuses_held_handles_drains_admitted_commits_and_makes_a_waiting_open_start_a_new_session(
+async fn a_close_refuses_held_handles_drains_admitted_commits_and_makes_a_waiting_open_start_a_new_session(
 ) {
     let directory = tempdir().expect("tempdir");
-    let namespace_id = namespace_id("released");
+    let namespace_id = namespace_id("closed");
     let blocking = Arc::new(BlockingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::family(loonfs_objectstore::layout::DurableObjectFamily::WalObject),
         OperationSelector::PutCreateIfAbsent,
     ));
     let (_, state, namespaces) = test_app_with_sessions(
-        test_options(directory.path(), "releasing-host"),
+        test_options(directory.path(), "closing-host"),
         options_with_store(blocking.clone()),
     )
     .await
@@ -1148,20 +1148,20 @@ async fn a_release_refuses_held_handles_drains_admitted_commits_and_makes_a_wait
     });
     blocking.wait_until_blocked().await;
 
-    let mut releasing = Box::pin(namespaces.release(&namespace_id));
-    assert!(futures::poll!(releasing.as_mut()).is_pending());
+    let mut closing = Box::pin(namespaces.close(&namespace_id));
+    assert!(futures::poll!(closing.as_mut()).is_pending());
     wait_until_closed(&held).await;
     let error = held
         .create_directory("/refused", &actor)
         .await
-        .expect_err("a held handle during the release");
+        .expect_err("a held handle during the close");
     assert_eq!(error.code(), ErrorCode::WriterSessionClosed);
     let mut opening = Box::pin(state.namespaces.open(&namespace_id));
     assert!(futures::poll!(opening.as_mut()).is_pending());
 
     blocking.release();
     assert_eq!(
-        releasing.await.expect("release"),
+        closing.await.expect("close"),
         Some(CloseNamespaceReport {
             closed: Some(ClosedSession {
                 drained_commits: 1,
@@ -1189,12 +1189,12 @@ async fn a_release_refuses_held_handles_drains_admitted_commits_and_makes_a_wait
     );
 }
 
-/// Checks that a release of a namespace that the host never opened changes
-/// nothing, and that a release of a fenced session drops it without a claim,
+/// Checks that a close of a namespace that the host never opened changes
+/// nothing, and that a close of a fenced session drops it without a claim,
 /// so that the next open starts a new session.
 #[tokio::test]
-async fn a_release_without_an_open_session_claims_nothing_and_drops_a_fenced_session() {
-    let (directory, router, state, namespaces) = host("fenced-release-host").await;
+async fn a_close_without_an_open_session_claims_nothing_and_drops_a_fenced_session() {
+    let (directory, router, state, namespaces) = host("fenced-close-host").await;
     let (_, other) = test_app(
         test_options(directory.path(), "winning-host"),
         TestAppOptions::default(),
@@ -1224,10 +1224,7 @@ async fn a_release_without_an_open_session_claims_nothing_and_drops_a_fenced_ses
     let winning_epoch = writer_epoch(&state, &fenced).await;
 
     for namespace_id in [&never_opened, &fenced, &fenced] {
-        assert_eq!(
-            namespaces.release(namespace_id).await.expect("release"),
-            None
-        );
+        assert_eq!(namespaces.close(namespace_id).await.expect("close"), None);
     }
     assert!(namespaces.held_ids().is_empty(), "the fenced entry is gone");
     assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch);
@@ -1298,13 +1295,13 @@ async fn host_with_a_parked_fold(
     (state, namespaces, blocking, seq)
 }
 
-/// Checks that a release that arrives while a close of the same session
+/// Checks that a close that arrives while a close of the same session
 /// runs joins that close and returns its report, whichever close began
-/// first, and that an idle close that arrives during a release finds the
-/// session held by the release's close and does nothing. Each case ends
+/// first, and that an idle close that arrives during a close finds the
+/// session held by the first close and does nothing. Each case ends
 /// with one close and the entry gone.
 #[tokio::test]
-async fn a_release_during_a_close_of_the_session_shares_that_close() {
+async fn a_second_close_during_a_close_of_the_session_shares_that_close() {
     for first_is_idle in [false, true] {
         let directory = tempdir().expect("tempdir");
         let namespace_id = namespace_id("shared-close");
@@ -1316,11 +1313,11 @@ async fn a_release_during_a_close_of_the_session_shares_that_close() {
                     .close_if_idle(&namespace_id, seq, 1, |_| true)
                     .await
             } else {
-                namespaces.release(&namespace_id).await
+                namespaces.close(&namespace_id).await
             }
         });
         assert!(futures::poll!(first.as_mut()).is_pending());
-        let mut joining = Box::pin(namespaces.release(&namespace_id));
+        let mut joining = Box::pin(namespaces.close(&namespace_id));
         assert!(futures::poll!(joining.as_mut()).is_pending());
         assert_eq!(
             namespaces
@@ -1343,7 +1340,7 @@ async fn a_release_during_a_close_of_the_session_shares_that_close() {
                 fenced: false,
             })
         );
-        assert_eq!(joining.await.expect("the joining release"), report);
+        assert_eq!(joining.await.expect("the joining close"), report);
         assert!(
             namespaces.held_ids().is_empty(),
             "first is idle: {first_is_idle}"
@@ -1352,12 +1349,12 @@ async fn a_release_during_a_close_of_the_session_shares_that_close() {
     }
 }
 
-/// Checks that a release of a session that never claimed the namespace,
+/// Checks that a close of a session that never claimed the namespace,
 /// and of one whose tail has no commit, sends no store request: no put, and
-/// no claim. The first has no position, so the release can't show that the
+/// no claim. The first has no position, so the close can't show that the
 /// tail is folded.
 #[tokio::test]
-async fn a_release_of_a_session_without_a_commit_to_fold_sends_no_store_request() {
+async fn a_close_of_a_session_without_a_commit_to_fold_sends_no_store_request() {
     for claimed in [false, true] {
         let directory = tempdir().expect("tempdir");
         let store = Arc::new(loonfs_test_support::stores::RecordingStore::new(
@@ -1365,12 +1362,12 @@ async fn a_release_of_a_session_without_a_commit_to_fold_sends_no_store_request(
             KeyPredicate::any(),
         ));
         let (_, state, namespaces) = test_app_with_sessions(
-            test_options(directory.path(), "quiet-release-host"),
+            test_options(directory.path(), "quiet-close-host"),
             options_with_store(store.clone()),
         )
         .await
         .expect("host");
-        let namespace_id = namespace_id("quiet-release");
+        let namespace_id = namespace_id("quiet-close");
         create_namespace(&state, &namespace_id).await;
         let handle = state.namespaces.open(&namespace_id).await.expect("open");
         if claimed {
@@ -1383,7 +1380,7 @@ async fn a_release_of_a_session_without_a_commit_to_fold_sends_no_store_request(
         drop(handle);
         store.reset();
         assert_eq!(
-            namespaces.release(&namespace_id).await.expect("release"),
+            namespaces.close(&namespace_id).await.expect("close"),
             Some(CloseNamespaceReport {
                 closed: Some(ClosedSession {
                     drained_commits: 0,
@@ -1395,7 +1392,7 @@ async fn a_release_of_a_session_without_a_commit_to_fold_sends_no_store_request(
         );
         assert!(
             store.take().is_empty(),
-            "claimed: {claimed}, a release sends no request"
+            "claimed: {claimed}, a close sends no request"
         );
         state.runtime.shutdown().await.expect("shutdown");
     }

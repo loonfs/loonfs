@@ -34,11 +34,11 @@ pub use gc::{
     RetainedCandidates, RetainedReason,
 };
 pub use maintenance::{
-    AdvanceRetentionRequest, AdvanceRetentionResponse, DueMaintenance, DueMaintenanceResponse,
-    ExtensionRunChange, ExtensionSegmentChange, FoldDue, InstallBuild, InstallJobOutcome,
-    InstallRefusal, InstallRefusedError, InstallRequest, InstallResponse,
-    MetadataMaintenanceOutcome, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
-    MetadataSkippedWork, ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse,
+    AdvanceRetentionRequest, AdvanceRetentionResponse, CloseWriterSessionOutcome,
+    CloseWriterSessionResponse, DueMaintenance, DueMaintenanceResponse, ExtensionRunChange,
+    ExtensionSegmentChange, FoldDue, InstallBuild, InstallJobOutcome, InstallRefusal,
+    InstallRefusedError, InstallRequest, InstallResponse, MetadataMaintenanceOutcome,
+    MetadataMaintenanceRequest, MetadataMaintenanceResponse, MetadataSkippedWork,
     RetentionAdvanceDue, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
     RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse, SetRetentionWindowRequest,
     SetRetentionWindowResponse,

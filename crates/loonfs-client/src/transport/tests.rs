@@ -1207,12 +1207,13 @@ async fn a_namespace_created_or_forked_without_an_id_sends_none() {
     );
 }
 
-/// Checks that a release of a writer session is sent without the operation
+/// Checks that a close of a writer session is sent without the operation
 /// deadline: two attempts that each end at the 60-second inactivity timeout
 /// take longer than the 90-second deadline, and the third attempt, which
-/// joins the server's close, returns `released`.
+/// joins the server's close, returns `closed`.
 #[tokio::test(start_paused = true)]
-async fn a_release_retries_past_the_operation_deadline_until_an_attempt_returns() {
+async fn a_close_of_a_writer_session_retries_past_the_operation_deadline_until_an_attempt_returns()
+{
     let calls = Arc::new(AtomicU64::new(0));
     let service = tower::service_fn({
         let calls = Arc::clone(&calls);
@@ -1224,7 +1225,7 @@ async fn a_release_retries_past_the_operation_deadline_until_an_attempt_returns(
                 }
                 let body = serde_json::json!({
                     "namespace_id": "demo",
-                    "outcome": "released",
+                    "outcome": "closed",
                     "drained_commits": 1,
                     "tail_folded": true,
                 });
@@ -1255,20 +1256,20 @@ async fn a_release_retries_past_the_operation_deadline_until_an_attempt_returns(
     client.timer = clock.clone();
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
 
-    let release = client.release_writer_session(&namespace_id);
-    tokio::pin!(release);
+    let close = client.close_writer_session(&namespace_id);
+    tokio::pin!(close);
     for attempt in 1..=2 {
         while calls.load(Ordering::SeqCst) < attempt {
-            assert!(futures::poll!(&mut release).is_pending());
+            assert!(futures::poll!(&mut close).is_pending());
             tokio::time::advance(Duration::from_millis(250)).await;
         }
-        assert!(futures::poll!(&mut release).is_pending());
+        assert!(futures::poll!(&mut close).is_pending());
         advance_time(&clock, 60_001).await;
     }
-    let response = release.await.expect("the third attempt's release");
+    let response = close.await.expect("the third attempt's close");
     assert_eq!(
         response.outcome,
-        loonfs_types::ReleaseWriterSessionOutcome::Released {
+        loonfs_types::CloseWriterSessionOutcome::Closed {
             drained_commits: 1,
             tail_folded: true,
         }

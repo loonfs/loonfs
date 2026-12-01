@@ -1,29 +1,29 @@
-//! The release route: its responses, and the store requests of the next
-//! server's first commit after a release.
+//! The close route: its responses, and the store requests of the next
+//! server's first commit after a close.
 
 use super::namespaces::{create_directory, create_namespace, writer_epoch};
 use super::*;
 use loonfs_test_support::stores::{request_lines, RecordedOperation, RecordingStore};
 
-async fn release(router: &axum::Router, namespace_id: &NamespaceId) -> serde_json::Value {
-    let uri = format!("/v0/maintenance/namespaces/{namespace_id}/release");
+async fn close(router: &axum::Router, namespace_id: &NamespaceId) -> serde_json::Value {
+    let uri = format!("/v0/maintenance/namespaces/{namespace_id}/writer_session/close");
     let (status, _, bytes) = fixtures::send(router, request("POST", &uri, None, &[])).await;
     assert_eq!(status, StatusCode::OK, "{bytes:?}");
-    serde_json::from_slice(&bytes).expect("release response")
+    serde_json::from_slice(&bytes).expect("close response")
 }
 
-/// Checks that a release of the server's open session returns `released`
-/// and claims nothing, and that a release of a namespace without an open
-/// session on the server returns `not_writer`: one the server never opened,
+/// Checks that a close of the server's open session returns `closed`
+/// and claims nothing, and that a close of a namespace without an open
+/// session on the server returns `not_open`: one the server never opened,
 /// one that doesn't exist, one whose session another writer fenced, and one
-/// that the server has just released.
+/// that the server has just closed.
 #[tokio::test]
-async fn a_release_returns_released_for_an_open_session_and_not_writer_otherwise() {
+async fn a_close_request_returns_closed_for_an_open_session_and_not_open_otherwise() {
     let directory = tempdir().expect("tempdir");
     let store =
         || -> SharedObjectStore { Arc::new(LocalFsStore::new(directory.path()).expect("store")) };
     let (router, state) = test_app(
-        test_options(directory.path(), "releasing-host"),
+        test_options(directory.path(), "closing-host"),
         options_with_store(store()),
     )
     .await
@@ -34,16 +34,16 @@ async fn a_release_returns_released_for_an_open_session_and_not_writer_otherwise
     )
     .await
     .expect("other host");
-    let released = namespace_id("released");
+    let closed = namespace_id("closed");
     let fenced = namespace_id("fenced");
     let never_opened = namespace_id("never-opened");
-    for namespace_id in [&released, &fenced, &never_opened] {
+    for namespace_id in [&closed, &fenced, &never_opened] {
         create_namespace(&state, namespace_id).await;
     }
-    for namespace_id in [&released, &fenced] {
+    for namespace_id in [&closed, &fenced] {
         create_directory(&router, namespace_id, "/first").await;
     }
-    let epoch = writer_epoch(&state, &released).await;
+    let epoch = writer_epoch(&state, &closed).await;
     create_directory(&other, &fenced, "/winner").await;
     let old = state.namespaces.open(&fenced).await.expect("old session");
     old.create_directory("/refused", &loonfs_test_support::test_actor())
@@ -51,35 +51,35 @@ async fn a_release_returns_released_for_an_open_session_and_not_writer_otherwise
         .expect_err("the old session is fenced");
 
     assert_eq!(
-        release(&router, &released).await,
+        close(&router, &closed).await,
         serde_json::json!({
-            "namespace_id": "released",
-            "outcome": "released",
+            "namespace_id": "closed",
+            "outcome": "closed",
             "drained_commits": 0,
             "tail_folded": true,
         })
     );
-    assert_eq!(writer_epoch(&state, &released).await, epoch, "no claim");
+    assert_eq!(writer_epoch(&state, &closed).await, epoch, "no claim");
     let missing = namespace_id("missing");
-    for namespace_id in [&released, &fenced, &never_opened, &missing] {
+    for namespace_id in [&closed, &fenced, &never_opened, &missing] {
         assert_eq!(
-            release(&router, namespace_id).await,
-            serde_json::json!({"namespace_id": namespace_id, "outcome": "not_writer"}),
+            close(&router, namespace_id).await,
+            serde_json::json!({"namespace_id": namespace_id, "outcome": "not_open"}),
         );
     }
 
-    let uri = format!("/v0/maintenance/namespaces/{released}/release");
+    let uri = format!("/v0/maintenance/namespaces/{closed}/writer_session/close");
     let (status, _, bytes) = fixtures::send(&router, request("POST", &uri, Some("{}"), &[])).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{bytes:?}");
 }
 
-/// Checks that a release whose fold can't put its manifest still returns
-/// `released`, reports the tail unfolded, and claims nothing, so the next
-/// writer replays the tail that the release left.
+/// Checks that a close whose fold can't put its manifest still returns
+/// `closed`, reports the tail unfolded, and claims nothing, so the next
+/// writer replays the tail that the close left.
 #[tokio::test]
-async fn a_release_whose_fold_fails_returns_released_with_the_tail_unfolded() {
+async fn a_close_request_whose_fold_fails_returns_closed_with_the_tail_unfolded() {
     let directory = tempdir().expect("tempdir");
-    let namespace_id = namespace_id("unfolded-release");
+    let namespace_id = namespace_id("unfolded-close");
     let failing = Arc::new(loonfs_test_support::stores::FailStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::manifest(&namespace_id),
@@ -87,7 +87,7 @@ async fn a_release_whose_fold_fails_returns_released_with_the_tail_unfolded() {
         loonfs_test_support::stores::InjectedError::Transport("manifest puts refused".to_owned()),
     ));
     let (router, state) = test_app(
-        test_options(directory.path(), "unfolded-release-host"),
+        test_options(directory.path(), "unfolded-close-host"),
         options_with_store(failing.clone()),
     )
     .await
@@ -98,10 +98,10 @@ async fn a_release_whose_fold_fails_returns_released_with_the_tail_unfolded() {
 
     failing.fail_all();
     assert_eq!(
-        release(&router, &namespace_id).await,
+        close(&router, &namespace_id).await,
         serde_json::json!({
-            "namespace_id": "unfolded-release",
-            "outcome": "released",
+            "namespace_id": "unfolded-close",
+            "outcome": "closed",
             "drained_commits": 0,
             "tail_folded": false,
         })
@@ -110,12 +110,12 @@ async fn a_release_whose_fold_fails_returns_released_with_the_tail_unfolded() {
     assert_eq!(writer_epoch(&state, &namespace_id).await, epoch, "no claim");
 }
 
-/// Checks that an open of a held session and a release of it, once the
+/// Checks that an open of a held session and a close of it, once the
 /// runtime's shutdown has closed admission, return `shutting_down` at once
 /// and start no close, so neither sends a store request, and that the
 /// shutdown then closes the session and folds its tail.
 #[tokio::test]
-async fn an_open_or_a_release_during_shutdown_returns_shutting_down_and_starts_no_close() {
+async fn an_open_or_a_close_request_during_shutdown_returns_shutting_down_and_starts_no_close() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = namespace_id("refused-in-shutdown");
     let recording = Arc::new(RecordingStore::new(
@@ -139,7 +139,7 @@ async fn an_open_or_a_release_during_shutdown_returns_shutting_down_and_starts_n
         .await
         .expect_err("an open during shutdown");
     assert_eq!(refused.code(), ErrorCode::ShuttingDown);
-    let uri = format!("/v0/maintenance/namespaces/{namespace_id}/release");
+    let uri = format!("/v0/maintenance/namespaces/{namespace_id}/writer_session/close");
     let (status, _, bytes) = fixtures::send(&router, request("POST", &uri, None, &[])).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{bytes:?}");
     let body: serde_json::Value = serde_json::from_slice(&bytes).expect("error body");
@@ -159,27 +159,27 @@ async fn an_open_or_a_release_during_shutdown_returns_shutting_down_and_starts_n
 /// How the first server leaves a namespace before a second server writes it.
 #[derive(Debug, Clone, Copy)]
 enum Departure {
-    /// The first server releases the namespace.
-    Release,
+    /// The first server closes the namespace.
+    Close,
     /// The first server's runtime shuts down.
     Shutdown,
-    /// The first server stops without a release or a shutdown, as a process
+    /// The first server stops without a close or a shutdown, as a process
     /// that dies does.
     Death,
 }
 
 /// Pins the store requests of the first commit that a second server sends
 /// after the first server left the namespace. The open reads nothing. After
-/// a release or shutdown the claim finds an empty tail, and the commit sends
+/// a close or shutdown the claim finds an empty tail, and the commit sends
 /// 8 reads and 3 puts. After a death the claim reads the three WAL objects
 /// in windows of 1, 2 and 4, for a total of 14 reads and 3 puts.
 #[tokio::test]
-async fn the_next_servers_first_commit_after_a_release_a_shutdown_or_a_death_sends_these_requests()
-{
-    for departure in [Departure::Release, Departure::Shutdown, Departure::Death] {
+async fn the_next_servers_first_commit_after_a_close_request_a_shutdown_or_a_death_sends_these_requests(
+) {
+    for departure in [Departure::Close, Departure::Shutdown, Departure::Death] {
         let requests = next_servers_first_commit(departure).await;
         match departure {
-            Departure::Release | Departure::Shutdown => {
+            Departure::Close | Departure::Shutdown => {
                 assert_eq!(
                     request_lines(&requests),
                     FIRST_COMMIT_AFTER_A_FOLDED_TAIL,
@@ -201,7 +201,7 @@ async fn the_next_servers_first_commit_after_a_release_a_shutdown_or_a_death_sen
 
 /// The requests of the second server's first commit when the first server
 /// left the namespace folded. The first server's fence and two commits are
-/// WAL objects 1 to 3, and the release or the shutdown folded them into
+/// WAL objects 1 to 3, and the close or the shutdown folded them into
 /// manifest 4, so the claim finds WAL 4 missing in its first
 /// window.
 const FIRST_COMMIT_AFTER_A_FOLDED_TAIL: [&str; 11] = [
@@ -249,8 +249,8 @@ async fn next_servers_first_commit(departure: Departure) -> Vec<RecordedOperatio
     create_directory(&first, &namespace_id, "/first").await;
     create_directory(&first, &namespace_id, "/second").await;
     match departure {
-        Departure::Release => {
-            assert_eq!(release(&first, &namespace_id).await["outcome"], "released");
+        Departure::Close => {
+            assert_eq!(close(&first, &namespace_id).await["outcome"], "closed");
         }
         Departure::Shutdown => state.runtime.shutdown().await.expect("shutdown"),
         Departure::Death => {}

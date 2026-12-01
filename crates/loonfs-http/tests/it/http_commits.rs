@@ -398,9 +398,9 @@ async fn a_replay_from_retained_commit_metadata_keeps_its_events() {
     // so the test releases that session, as a deployment does.
     harness
         .client
-        .release_writer_session(&namespace)
+        .close_writer_session(&namespace)
         .await
-        .expect("release the server's session");
+        .expect("close the server's session");
     assert!(
         advanced.retention_floor_seq >= committed.committed_seq,
         "the floor must cover the commit for this to test anything: floor {:?}, commit {:?}",

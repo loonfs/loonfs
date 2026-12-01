@@ -132,11 +132,11 @@ async fn a_fenced_commit_returns_writer_fenced_and_the_host_stays_fenced() {
     assert_eq!(replayed.committed_seq, committed.committed_seq);
 }
 
-/// Checks that a release drops a fenced session and reports that the host
+/// Checks that a close drops a fenced session and reports that the host
 /// wasn't the writer, and that the host's next write opens a new session,
 /// whose first publication claims the namespace.
 #[tokio::test]
-async fn a_release_lets_a_fenced_host_claim_the_namespace_again() {
+async fn a_close_lets_a_fenced_host_claim_the_namespace_again() {
     let (directory, router, state, namespaces) = host("released-host").await;
     let (other_router, _, _) = test_app_with_sessions(
         test_options(directory.path(), "winning-host"),
@@ -160,11 +160,11 @@ async fn a_release_lets_a_fenced_host_claim_the_namespace_again() {
     assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
     assert_eq!(error_body(&bytes).code, ErrorCode::WriterFenced.as_str());
 
-    let release = format!("/v0/maintenance/namespaces/{namespace_id}/release");
-    let (status, bytes) = send(&router, Method::POST, &release, String::new()).await;
+    let close = format!("/v0/maintenance/namespaces/{namespace_id}/writer_session/close");
+    let (status, bytes) = send(&router, Method::POST, &close, String::new()).await;
     assert_eq!(status, StatusCode::OK, "{bytes:?}");
-    let released: serde_json::Value = serde_json::from_slice(&bytes).expect("release");
-    assert_eq!(released["outcome"], "not_writer", "{released}");
+    let closed: serde_json::Value = serde_json::from_slice(&bytes).expect("release");
+    assert_eq!(closed["outcome"], "not_open", "{closed}");
     assert!(namespaces.held_ids().is_empty());
     assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
 
