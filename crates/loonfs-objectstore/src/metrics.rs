@@ -41,8 +41,9 @@ pub struct ObjectStoreMetricSample {
     /// Retries are what makes an otherwise unexplained `elapsed_micros`
     /// readable. The count covers LoonFS's own retries inside the store this
     /// wrapper measures, including the retries of
-    /// [`crate::ObjectStore::put_immutable_verified`], which records one
-    /// sample for the whole write. The provider client's internal retries
+    /// [`crate::ObjectStore::put_immutable_verified`] and
+    /// [`crate::ObjectStore::put_if_absent_retried`], each of which records
+    /// one sample for the whole write. The provider client's internal retries
     /// of reads, listings, and deletes aren't visible here, and a listing
     /// stream always reports `1`.
     pub attempts: u32,
@@ -601,6 +602,23 @@ where
             ObjectStoreOperation::Put,
             key,
             self.inner.put_immutable_verified(key, bytes),
+            classify_result,
+            |_, sample| {
+                sample.bytes_in = Some(bytes_in);
+                sample.put_mode = Some(PutModeKind::CreateIfAbsent);
+            },
+        )
+        .await
+    }
+
+    /// Forwarded so the inner store's own retries run. One `put` sample
+    /// covers the whole write, retries included.
+    async fn put_if_absent_retried(&self, key: &str, bytes: Bytes) -> Result<ObjectMetadata> {
+        let bytes_in = bytes.len() as u64;
+        self.measure(
+            ObjectStoreOperation::Put,
+            key,
+            self.inner.put_if_absent_retried(key, bytes),
             classify_result,
             |_, sample| {
                 sample.bytes_in = Some(bytes_in);

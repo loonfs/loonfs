@@ -1,4 +1,5 @@
-//! Verified writes for objects whose keys name immutable bytes.
+//! Creates that are sent again after a transport failure, and that settle
+//! an occupied key by the object stored there.
 
 use crate::object_store::Result;
 use crate::retry::TransportRetry;
@@ -36,6 +37,55 @@ where
             .await
         }
         written => written,
+    }
+}
+
+/// Creates an object through `create`, sent again under `retry` while it
+/// fails with a retryable transport error, and settles a key that a create
+/// which was sent again finds occupied by the bytes stored there.
+///
+/// An earlier send may have written the object, so stored bytes equal to
+/// `bytes` are the create's own write. Any other object returns the create's
+/// precondition failure. A key that is empty again, or a read that fails,
+/// returns a transport failure, because the write's outcome isn't known.
+pub(crate) async fn create_retried<S, F, Fut>(
+    store: &S,
+    retry: &TransportRetry,
+    key: &str,
+    bytes: &Bytes,
+    mut create: F,
+) -> Result<ObjectMetadata>
+where
+    S: ObjectStore + ?Sized,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<ObjectMetadata>>,
+{
+    let mut sends = 0_u32;
+    let created = retry
+        .run(key, "put_if_absent_retried", bytes.len() as u64, || {
+            sends += 1;
+            create()
+        })
+        .await;
+    let conflict = match created {
+        Err(conflict @ ObjectStoreError::PreconditionFailed { .. }) if sends > 1 => conflict,
+        created => return created,
+    };
+    match store.get_with_metadata(key).await {
+        Ok(Some(stored)) if stored.bytes == *bytes => Ok(stored.metadata),
+        Ok(Some(_)) => Err(conflict),
+        Ok(None) => Err(ObjectStoreError::transport(
+            key,
+            "the key was occupied when the create was sent again, and is empty now",
+        )),
+        Err(error) => Err(ObjectStoreError::transport(
+            key,
+            format!(
+                "the key was occupied when the create was sent again, and the read of its \
+                 object failed: {}",
+                error.public_message()
+            ),
+        )),
     }
 }
 
@@ -85,6 +135,35 @@ pub(crate) fn verify_stored_checksum(
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    /// Checks that a create which was sent again and finds its key occupied
+    /// returns a transport failure when the key is empty at the read,
+    /// because the create can't tell whether its object was written.
+    #[tokio::test(start_paused = true)]
+    async fn a_retried_create_whose_occupied_key_is_empty_at_the_read_has_an_unknown_outcome() {
+        let directory = tempfile::tempdir().expect("directory");
+        let store = crate::local_fs_store::LocalFsStore::new(directory.path()).expect("store");
+        let retry = TransportRetry::new(std::sync::Arc::new(
+            loonfs_types::StdMonotonicTimer::default(),
+        ));
+        let key = "namespaces/demo/wal/0000000002.json";
+        let mut answers = vec![
+            ObjectStoreError::PreconditionFailed {
+                object_key: key.to_owned(),
+            },
+            ObjectStoreError::retryable_transport(key, "timed out"),
+        ];
+
+        let error = create_retried(&store, &retry, key, &Bytes::from_static(b"commit"), || {
+            let answer = answers.pop().expect("two sends");
+            async move { Err(answer) }
+        })
+        .await
+        .expect_err("the outcome is unknown");
+
+        assert_matches!(error, ObjectStoreError::Transport { .. });
+        assert!(answers.is_empty());
+    }
 
     #[test]
     fn occupied_keys_require_an_equal_stored_checksum_in_the_same_algorithm() {

@@ -631,6 +631,36 @@ async fn recv_commit(receiver: oneshot::Receiver<crate::Result<Commit>>, label: 
         .unwrap_or_else(|err| panic!("{label} failed: {err}"))
 }
 
+/// Receives the `outcome_unknown` of a commit whose WAL put lost its answer.
+async fn recv_unknown_outcome(receiver: oneshot::Receiver<crate::Result<Commit>>, label: &str) {
+    let error = receiver
+        .await
+        .unwrap_or_else(|err| panic!("{label} receiver dropped: {err}"))
+        .expect_err("a commit whose WAL put loses its answer has an unknown outcome");
+    assert_eq!(error.code(), ErrorCode::OutcomeUnknown, "{label}");
+}
+
+/// Sends the commit that creates the directory `name` twice, on a store that
+/// loses the answer of the next WAL put. The first request returns
+/// `outcome_unknown`, which ends the session's writer epoch. The second
+/// claims a new epoch and returns the commit, from its receipt when the
+/// store wrote the first request's put.
+async fn commit_again_after_an_unknown_outcome(
+    publisher: &NamespacePublisher,
+    name: &str,
+) -> Commit {
+    let namespace_id = publisher.namespace_id.clone();
+    let send = || {
+        admit_commit(
+            publisher,
+            &namespace_id,
+            create_directory_request(name, name),
+        )
+    };
+    recv_unknown_outcome(send(), name).await;
+    recv_commit(send(), name).await
+}
+
 #[tokio::test]
 async fn publisher_splits_batches_at_the_wal_bound_in_admission_order() {
     for extra_bytes in [0, 1] {
@@ -1244,17 +1274,19 @@ async fn a_sequential_follow_up_publishes_at_once() {
     }
 }
 
+/// Checks that a commit whose WAL put is written and loses its answer
+/// returns `outcome_unknown`, and that the same request sent again replays
+/// the commit's receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publisher_resolves_unknown_head_outcome_by_replaying_receipt() {
+async fn a_request_sent_again_after_an_unknown_outcome_replays_its_receipt() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(lost_wal_put_ack_store(temp_dir.path(), &namespace_id));
     let shared = store.clone() as SharedStore;
     let (_session, publisher) = session_publisher(shared, &namespace_id, TestCore::default()).await;
 
-    // One clean commit first, so the session holds its writer epoch. Epoch
-    // acquisition is a WAL put too, and this test is about the
-    // publication swap.
+    // One clean commit first, so the session has its writer epoch. A claim
+    // puts a WAL object too, and this test is about a commit's put.
     let warm = recv_commit(
         admit_commit(
             &publisher,
@@ -1266,47 +1298,19 @@ async fn publisher_resolves_unknown_head_outcome_by_replaying_receipt() {
     .await;
     assert_eq!(warm.committed_seq, CommitSeq(1));
 
-    // The commit is written but the CAS acknowledgement is lost. The publisher
-    // retries with the same commit id and replays the durable receipt
-    // instead of reporting `outcome_unknown` to the waiter.
     store.fail_next(1);
-    let response = recv_commit(
-        admit_commit(
-            &publisher,
-            &namespace_id,
-            create_directory_request("unknown-ack", "unknown-ack"),
-        ),
-        "unknown-ack",
-    )
-    .await;
-    assert_eq!(response.committed_seq, CommitSeq(2));
+    let replayed = commit_again_after_an_unknown_outcome(&publisher, "unknown-ack").await;
+    assert_eq!(replayed.committed_seq, CommitSeq(2));
 }
 
-/// Checks that a candidate whose attempt settled keeps that result while the
-/// publisher publishes another candidate of its batch again. A replay of a
-/// committed request settles from its receipt, the new commit's WAL put is
-/// written but loses its answer, and every later request to the namespace
-/// fails, so the new commit stays `outcome_unknown`.
+/// Checks that a replay of a committed request keeps the result of its
+/// receipt when the WAL put of its batch is written and loses its answer,
+/// and that the batch's new commit returns `outcome_unknown`.
 #[tokio::test]
-async fn a_failed_retry_keeps_the_result_a_batch_already_settled() {
+async fn a_replay_keeps_its_result_when_its_batchs_put_has_an_unknown_outcome() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    let answer_lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let lost = Arc::clone(&answer_lost);
-    let namespace_prefix = loonfs_objectstore::keys::namespace_prefix(&namespace_id);
-    let store = Arc::new(FailStore::matching(
-        lost_wal_put_ack_store(temp_dir.path(), &namespace_id),
-        move |operation| {
-            let refused =
-                lost.load(AtomicOrdering::SeqCst) && operation.key().starts_with(&namespace_prefix);
-            if matches!(operation.kind(), OperationKind::Put { bytes, mode: PutMode::CreateIfAbsent } if is_publication(bytes))
-            {
-                lost.store(true, AtomicOrdering::SeqCst);
-            }
-            refused
-        },
-        InjectedError::PermissionDenied("namespace refused".to_owned()),
-    ));
+    let store = Arc::new(lost_wal_put_ack_store(temp_dir.path(), &namespace_id));
     let (_session, publisher) =
         session_publisher(store.clone(), &namespace_id, TestCore::unpaced()).await;
     let settled = || create_directory_request("settled", "settled");
@@ -1315,10 +1319,8 @@ async fn a_failed_retry_keeps_the_result_a_batch_already_settled() {
         "settled",
     )
     .await;
-    answer_lost.store(false, AtomicOrdering::SeqCst);
 
-    store.fail_all();
-    store.inner().fail_next(1);
+    store.fail_next(1);
     let replay = admit_commit(&publisher, &namespace_id, settled());
     let unresolved = admit_commit(
         &publisher,
@@ -1332,17 +1334,12 @@ async fn a_failed_retry_keeps_the_result_a_batch_already_settled() {
         .collect::<Vec<_>>();
     assert_eq!(batches, [2], "both candidates share one batch");
 
-    let error = unresolved
-        .await
-        .expect("unresolved receiver")
-        .expect_err("the lost answer stays unknown");
-    assert_eq!(error.code(), ErrorCode::OutcomeUnknown);
+    recv_unknown_outcome(unresolved, "unresolved").await;
     assert_eq!(
         recv_commit(replay, "replay").await.committed_seq,
         first.committed_seq,
-        "a settled replay is not replaced by the failed retry"
+        "the replay's result doesn't depend on the batch's put"
     );
-    assert!(answer_lost.load(AtomicOrdering::SeqCst));
 }
 
 /// Checks that a deletion folds the WAL tail with the runtime's configured

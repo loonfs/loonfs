@@ -930,6 +930,88 @@ async fn a_conditional_put_goes_once_to_the_client_that_never_resends() {
     assert_eq!(one_attempt.gets.load(Ordering::SeqCst), 0);
 }
 
+/// Checks the three ways a retried create settles: a send that the store
+/// applied before its answer was lost is found by the next send's read, a
+/// send that failed before the store applied it is followed by one that
+/// succeeds, and a failure of every send returns the transport error.
+#[tokio::test(start_paused = true)]
+async fn a_retried_create_is_sent_again_and_finds_the_object_that_a_lost_answer_wrote() {
+    for (script, sends, reads) in [
+        (vec![WriteScript::WriteThenFail], 2, 1),
+        (
+            vec![
+                WriteScript::FailWithoutWriting,
+                WriteScript::FailWithoutWriting,
+            ],
+            3,
+            0,
+        ),
+    ] {
+        let flaky = Arc::new(FlakyStore::default());
+        let store = retrying_store(Arc::clone(&flaky));
+        script_puts(&flaky, script);
+        let key = "namespaces/demo/wal/0000000002.json";
+
+        store
+            .put_if_absent_retried(key, Bytes::from_static(b"commit"))
+            .await
+            .expect("the create settles as written");
+
+        assert_eq!(flaky.puts.load(Ordering::SeqCst), sends);
+        assert_eq!(flaky.gets.load(Ordering::SeqCst), reads);
+        assert_eq!(
+            store.get(key, None).await.expect("get"),
+            Some(Bytes::from_static(b"commit"))
+        );
+    }
+
+    let flaky = Arc::new(FlakyStore::default());
+    let store = retrying_store(Arc::clone(&flaky));
+    script_puts(&flaky, (0..11).map(|_| WriteScript::FailWithoutWriting));
+    let error = store
+        .put_if_absent_retried(
+            "namespaces/demo/wal/0000000003.json",
+            Bytes::from_static(b"commit"),
+        )
+        .await
+        .expect_err("the retry budget ends without an answer");
+    assert_matches!(error, ObjectStoreError::Transport { .. });
+    assert_eq!(error.kind(), crate::ObjectStoreErrorKind::Other);
+    assert_eq!(flaky.puts.load(Ordering::SeqCst), 11);
+    assert_eq!(flaky.gets.load(Ordering::SeqCst), 0);
+}
+
+/// Checks that an occupied key is another writer's object unless a send
+/// that came before wrote it: a create that is sent once reads nothing,
+/// even when the stored bytes equal its own, and a create that was sent
+/// again reads the object and refuses other bytes.
+#[tokio::test(start_paused = true)]
+async fn a_retried_create_takes_an_occupied_key_for_its_own_only_after_a_resend_and_equal_bytes() {
+    for (stored, script, sends, reads) in [
+        (&b"commit"[..], vec![], 1, 0),
+        (&b"fence"[..], vec![WriteScript::FailWithoutWriting], 2, 1),
+    ] {
+        let flaky = Arc::new(FlakyStore::default());
+        let store = retrying_store(Arc::clone(&flaky));
+        let key = "namespaces/demo/wal/0000000002.json";
+        store
+            .put_if_absent(key, Bytes::copy_from_slice(stored))
+            .await
+            .expect("another writer's object");
+        script_puts(&flaky, script);
+
+        assert_matches!(
+            store
+                .put_if_absent_retried(key, Bytes::from_static(b"commit"))
+                .await,
+            Err(ObjectStoreError::PreconditionFailed { .. })
+        );
+
+        assert_eq!(flaky.puts.load(Ordering::SeqCst), 1 + sends);
+        assert_eq!(flaky.gets.load(Ordering::SeqCst), reads);
+    }
+}
+
 #[tokio::test]
 async fn non_transport_provider_errors_are_not_retried() {
     let flaky = Arc::new(FlakyStore::default());

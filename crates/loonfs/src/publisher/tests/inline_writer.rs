@@ -233,16 +233,18 @@ async fn check_terminal_reload_failure(include_replay: bool) {
 }
 
 /// Checks that a put whose outcome is unknown starts no fold, though its WAL
-/// object reaches the fold trigger, and that the batch's retry starts the
-/// fold once the tail it reads from the store includes that object.
+/// object reaches the fold trigger, and that the same request sent again
+/// starts the fold once the tail it reads from the store includes that
+/// object.
 #[tokio::test]
 async fn the_fold_trigger_waits_for_the_reloaded_tail_after_an_unknown_outcome() {
     let directory = tempdir().expect("directory");
     let namespace = NamespaceId::parse("inline-unknown-fold").expect("namespace");
     let armed = Arc::new(AtomicBool::new(false));
     let (lost_ack, lost) = lost_wal_ack_store(directory.path(), &namespace, &armed);
-    // Parks the retry's first read of the tail, which starts after the
-    // attempt that lost the acknowledgement has checked the fold trigger.
+    // Parks the first read of the request that is sent again, which starts
+    // after the request that lost the acknowledgement has checked the fold
+    // trigger.
     let store = Arc::new(BlockingStore::matching(lost_ack, move |operation| {
         lost.load(Ordering::SeqCst) && !matches!(operation.kind(), OperationKind::Put { .. })
     }));
@@ -275,17 +277,22 @@ async fn the_fold_trigger_waits_for_the_reloaded_tail_after_an_unknown_outcome()
     let folds = hold_every_fold_permit(&writer).await;
     armed.store(true, Ordering::SeqCst);
     let unknown = put_options("unknown");
+    let error = namespace_writer
+        .put_file_with_options("/file", b"four", &actor, &unknown)
+        .await
+        .expect_err("the put's answer is lost");
+    assert_eq!(error.code(), ErrorCode::OutcomeUnknown);
     let (put, ()) = tokio::join!(
         namespace_writer.put_file_with_options("/file", b"four", &actor, &unknown),
         async {
             bounded(Duration::from_secs(10), store.wait_until_blocked())
                 .await
-                .expect("the retry reads the tail from the store");
+                .expect("the request sent again reads the tail from the store");
             assert!(publisher_state(&publisher).fold.is_none());
             store.release();
         }
     );
-    put.expect("the retry finds the receipt of the put that was written");
+    put.expect("the request sent again finds the receipt of the put that was written");
     assert!(publisher_state(&publisher).fold.is_some());
     drop(folds);
     namespace_writer.wait_for_fold().await.expect("fold");

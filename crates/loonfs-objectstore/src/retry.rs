@@ -2,9 +2,9 @@
 //! LoonFS's own retry loop, and the warnings that loop logs.
 //!
 //! The retrying provider client retries the requests it sends. LoonFS
-//! retries the requests it signs itself, verified immutable writes, and a
-//! delete whose attempt timed out, through [`TransportRetry::run`]. A
-//! conditional publication is one attempt.
+//! retries the requests it signs itself, verified immutable writes, retried
+//! creates, and a delete whose attempt timed out, through
+//! [`TransportRetry::run`]. Every other conditional write is one attempt.
 
 use crate::attempts::count_retry_attempt;
 use crate::{

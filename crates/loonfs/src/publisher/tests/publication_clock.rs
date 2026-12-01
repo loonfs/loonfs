@@ -1,12 +1,16 @@
-//! Runtime retries keep wall timestamps paired with the retry clock's origin
-//! and re-plan an attempt whose publish budget expired.
+//! Publications keep wall timestamps paired with the publication clock's
+//! origin: a request sent again replays a commit whose content proof has
+//! expired since, and a first publish after a slow claim commits.
 
 use super::*;
 
-async fn publish_after_retry_delay(
-    remaining_ms: u64,
-    apply_then_fail: bool,
-) -> crate::Result<Commit> {
+/// Checks that a commit that was written while its content proof was valid
+/// replays from its receipt when the same request is sent again after the
+/// proof expired. The first request's WAL put is written and loses its
+/// answer, and the clock passes the proof's expiry during that put.
+#[tokio::test]
+async fn a_request_sent_again_replays_a_published_commit_after_its_content_proof_expires() {
+    let remaining_ms = 5;
     let directory = tempdir().expect("directory");
     let namespace_id = NamespaceId::parse("retry-clock").expect("namespace");
     let clock = Arc::new(ManualClock::new(0));
@@ -20,8 +24,8 @@ async fn publish_after_retry_delay(
             if operation.key().starts_with(&wal_prefix)
                 && matches!(operation.kind(), OperationKind::Put { bytes, mode: PutMode::CreateIfAbsent } if is_publication(bytes))
             {
-                // Both wall and monotonic time advance together. Only the first
-                // matching put fails; the retry itself consumes no further time.
+                // Both wall and monotonic time advance together. Only the
+                // first matching put fails.
                 delayed.set_ms(delay_until.load(AtomicOrdering::SeqCst));
                 true
             } else {
@@ -30,11 +34,7 @@ async fn publish_after_retry_delay(
         },
         InjectedError::Transport("publication response unavailable".to_owned()),
     );
-    let store = Arc::new(if apply_then_fail {
-        store.apply_then_fail()
-    } else {
-        store
-    });
+    let store = Arc::new(store.apply_then_fail());
     let writer = TestCore {
         timer: clock.clone(),
         wall_clock: clock.clone(),
@@ -106,29 +106,17 @@ async fn publish_after_retry_delay(
         vec![prepared],
     );
     store.fail_next(1);
-    publisher.submit(candidate).await
-}
-
-#[tokio::test]
-async fn runtime_retry_does_not_expire_a_still_valid_content_proof() {
-    publish_after_retry_delay(15, false)
+    let error = publisher
+        .submit(candidate.clone())
         .await
-        .expect("ten milliseconds of retry time must not consume fifteen milliseconds of validity");
-}
-
-#[tokio::test]
-async fn runtime_retry_preserves_uncertainty_when_the_content_proof_expires() {
-    let error = publish_after_retry_delay(5, false)
-        .await
-        .expect_err("an expired proof cannot resolve the earlier publication outcome");
+        .expect_err("the put's answer is lost");
     assert_eq!(error.code(), ErrorCode::OutcomeUnknown);
-}
-
-#[tokio::test]
-async fn runtime_retry_replays_a_published_commit_after_its_content_proof_expires() {
-    publish_after_retry_delay(5, true)
+    assert!(clock.now_ms() > expires, "the proof has expired");
+    let replayed = publisher
+        .submit(candidate)
         .await
         .expect("expiry after the put starts must not undo the published commit");
+    assert_eq!(replayed.committed_seq, CommitSeq(1));
 }
 
 #[tokio::test]

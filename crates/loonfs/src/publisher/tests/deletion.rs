@@ -368,10 +368,11 @@ async fn a_deletion_whose_session_loses_its_epoch_at_the_pause_claims_and_return
         newest.writer_epoch > epoch_before,
         "the deletion claimed a new writer epoch"
     );
+    recv_unknown_outcome(lost, "lost-answer").await;
     assert_eq!(
-        recv_commit(lost, "lost-answer").await.committed_seq,
+        commit_now(&publisher, "lost-answer").await.committed_seq,
         CommitSeq(2),
-        "the commit's retry finds its receipt"
+        "the commit sent again finds its receipt"
     );
 }
 

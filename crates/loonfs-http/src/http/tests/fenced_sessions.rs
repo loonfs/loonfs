@@ -4,10 +4,7 @@ use super::fixtures::test_app_with_sessions;
 use super::namespaces::{create_directory, create_namespace, host, send, writer_epoch};
 use super::*;
 use axum::http::Method;
-use loonfs_objectstore::layout::wal_no_of;
 use loonfs_test_support::clock::bounded;
-use loonfs_types::WalNo;
-use std::sync::Mutex;
 use std::time::Duration;
 
 /// Returns the namespace's head, read from the store.
@@ -49,18 +46,6 @@ async fn head_seq(state: &HttpState, namespace_id: &NamespaceId) -> u64 {
 /// Returns the response's error body.
 fn error_body(bytes: &Bytes) -> loonfs_types::ErrorResponse {
     serde_json::from_slice(bytes).expect("error body")
-}
-
-/// Matches the create-if-absent put of the WAL object whose number is in
-/// `target`. Each test that uses it writes one namespace.
-fn wal_put_at(target: &Mutex<Option<WalNo>>, operation: &OperationContext<'_>) -> bool {
-    OperationSelector::PutCreateIfAbsent.matches(operation.kind())
-        && wal_no_of(operation.key()).is_some_and(|wal_no| {
-            *target
-                .lock()
-                .expect("the target lock should not be poisoned")
-                == Some(wal_no)
-        })
 }
 
 /// Checks that a commit whose session another host fenced returns
@@ -336,93 +321,4 @@ async fn a_call_through_the_table_of_sessions_returns_writer_fenced() {
         loonfs::NamespaceSessionStatus::Fenced
     );
     assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
-}
-
-#[tokio::test]
-async fn a_request_whose_unknown_outcome_is_followed_by_a_fence_returns_outcome_unknown_once() {
-    let directory = tempdir().expect("tempdir");
-    let target = Arc::new(Mutex::new(None));
-    let predicate = |target: &Arc<Mutex<Option<WalNo>>>| {
-        let target = Arc::clone(target);
-        move |operation: &OperationContext<'_>| wal_put_at(&target, operation)
-    };
-    // The outer store fails the commit's put without an answer, and the
-    // inner store keeps the next put at that number, the fence of the
-    // session's new claim, waiting.
-    let blocking = BlockingStore::matching(
-        LocalFsStore::new(directory.path()).expect("store"),
-        predicate(&target),
-    );
-    let failing = Arc::new(FailStore::matching(
-        blocking,
-        predicate(&target),
-        InjectedError::Transport("the response was lost".to_owned()),
-    ));
-    let (router, state, _) = test_app_with_sessions(
-        test_options(directory.path(), "unknown-host"),
-        options_with_store(failing.clone()),
-    )
-    .await
-    .expect("host");
-    let (_, other, _) = test_app_with_sessions(
-        test_options(directory.path(), "winning-host"),
-        options_with_store(Arc::new(
-            LocalFsStore::new(directory.path()).expect("store"),
-        )),
-    )
-    .await
-    .expect("other host");
-    let namespace_id = namespace_id("unknown-then-fenced");
-    create_namespace(&state, &namespace_id).await;
-    create_directory(&router, &namespace_id, "/first").await;
-    let epoch_before = writer_epoch(&state, &namespace_id).await;
-
-    let put_no = wal_tip(&state, &namespace_id).await + 1;
-    *target.lock().expect("target lock") = Some(WalNo(put_no));
-    failing.fail_next(1);
-    failing.inner().block_next();
-    let uri = format!("/v0/namespaces/{namespace_id}/commits");
-    let body = serde_json::json!({
-        "commit_id": "unknown-then-fenced",
-        "operations": [{"kind": "create_directory", "path": "/unknown"}],
-    })
-    .to_string();
-    let request = tokio::spawn({
-        let router = router.clone();
-        async move { send(&router, Method::POST, &uri, body).await }
-    });
-    bounded(
-        Duration::from_secs(10),
-        failing.inner().wait_until_blocked(),
-    )
-    .await
-    .expect("the new claim's fence put waits");
-    other
-        .namespaces
-        .open(&namespace_id)
-        .await
-        .expect("winner")
-        .create_directory("/winner", &loonfs_test_support::test_actor())
-        .await
-        .expect("claim while the fence waits");
-    failing.inner().release();
-
-    let (_, bytes) = request.await.expect("join the request");
-    let error = error_body(&bytes);
-    assert_eq!(
-        error.code,
-        ErrorCode::OutcomeUnknown.as_str(),
-        "{}",
-        error.message
-    );
-    // The session's new claim and the winner's claim raised the epoch once
-    // each, and the host didn't claim again.
-    assert_eq!(writer_epoch(&state, &namespace_id).await, epoch_before + 2);
-    assert_eq!(
-        newest_writer(&state, &namespace_id)
-            .await
-            .writer_id
-            .as_str(),
-        "winning-host"
-    );
 }

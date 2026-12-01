@@ -38,24 +38,18 @@ impl WalPublishError {
 
 /// Returns whether a candidate with this result is published again.
 ///
-/// An unknown outcome and a basis manifest that a newer manifest replaced are
-/// published again, and the next attempt plans on the current manifest. The
-/// retry keeps the commit ID, so a candidate that already committed replays
-/// its receipt.
+/// A candidate whose basis manifest a newer manifest replaced is published
+/// again, and the next attempt plans on the current manifest. A candidate
+/// whose put had an unknown outcome isn't published again, because the store
+/// already sent the put again for as long as its retry policy allows.
 pub fn is_retryable_wal_publish(result: &Result<Commit>) -> bool {
-    matches!(
-        result,
-        Err(CoreError::WalPublish(WalPublishError::OutcomeUnknown(_))
-            | CoreError::ManifestReplaced { .. })
-    )
+    matches!(result, Err(CoreError::ManifestReplaced { .. }))
 }
 
 /// Records one attempt's results and returns the candidates to publish again.
 ///
-/// A candidate is published again only while its own result is retried. A
-/// settled result is not attempted again, so a later failure cannot replace
-/// it. A later failure also does not prove that an earlier put with an unknown
-/// outcome failed; only a success or a receipt replay settles that.
+/// A candidate is published again only while its own result is retried, and
+/// a settled result isn't attempted again, so no later result replaces it.
 pub fn settle_publish_attempt<C>(
     results: &mut [Option<Result<Commit>>],
     attempted: impl IntoIterator<Item = (usize, C)>,
@@ -66,13 +60,7 @@ pub fn settle_publish_attempt<C>(
         if is_retryable_wal_publish(&current) {
             pending.push((index, candidate));
         }
-        let unknown = matches!(
-            &results[index],
-            Some(Err(CoreError::WalPublish(error))) if matches!(error, WalPublishError::OutcomeUnknown(_))
-        );
-        if !(unknown && current.is_err()) {
-            results[index] = Some(current);
-        }
+        results[index] = Some(current);
     }
     pending
 }

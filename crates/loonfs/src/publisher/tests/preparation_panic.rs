@@ -154,10 +154,10 @@ async fn a_panic_in_a_commits_preparation_fails_it_and_is_recorded() {
 /// batch accepted, when the batch's WAL put then has an unknown outcome.
 /// The put's failure doesn't change the panicking
 /// commit's result, the publisher doesn't prepare it again, and
-/// `loonfs.publisher.panics` records the panic once. The neighbor commits
-/// when the publisher publishes the batch again.
+/// `loonfs.publisher.panics` records the panic once. The neighbor returns
+/// the put's `outcome_unknown`.
 #[tokio::test]
-async fn a_failed_put_after_a_panic_in_preparation_publishes_the_batch_again() {
+async fn a_failed_put_after_a_panic_in_preparation_keeps_the_panics_result() {
     for panicking_first in [true, false] {
         let injected = InjectedError::Transport("lost WAL put".to_owned());
         let case = format!("panicking first: {panicking_first}");
@@ -214,13 +214,9 @@ async fn a_failed_put_after_a_panic_in_preparation_publishes_the_batch_again() {
             .expect("panicking receiver")
             .expect_err("the panicking commit fails");
         assert_preparation_panicked(&error);
-        recv_commit(neighbor, "neighbor").await;
+        recv_unknown_outcome(neighbor, "neighbor").await;
         assert_eq!(store.attempts(), 1, "{case}: prepared once");
         assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1, "{case}");
-        assert_eq!(
-            store.inner().attempts(),
-            2,
-            "{case}: one WAL put in each attempt"
-        );
+        assert_eq!(store.inner().attempts(), 1, "{case}: one WAL put");
     }
 }

@@ -239,8 +239,8 @@ pub const PROVIDER_ATTEMPT_TIMEOUT_MS: u64 = duration_ms(PROVIDER_ATTEMPT_TIMEOU
 /// Allowance for publication request phases, including retry admission, final
 /// backoff and a payload-sized final attempt.
 ///
-/// Conditional publications always use a single request, even when their bodies
-/// are large.
+/// Each send of a conditional publication is a single request, even when its
+/// body is large.
 pub const PROVIDER_PUBLICATION_REQUEST_BOUND_MS: u64 =
     duration_ms(PROVIDER_PUBLICATION_REQUEST_BOUND);
 
