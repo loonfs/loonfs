@@ -120,10 +120,12 @@ async fn a_fenced_commit_returns_writer_fenced_and_the_host_stays_fenced() {
 /// Checks that a fenced host still names the namespace's writer once its
 /// shutdown has begun. The table reads the session's fence, so a write
 /// returns `writer_fenced` with the other host's writer block, where a
-/// write through a session that isn't fenced returns `shutting_down`.
+/// write through a session that isn't fenced returns `shutting_down`. A
+/// close of the fenced session during the shutdown returns `shutting_down`
+/// and leaves the session in the table.
 #[tokio::test]
 async fn a_fenced_host_returns_writer_fenced_while_it_shuts_down() {
-    let (directory, router, state, _namespaces) = host("leaving-host").await;
+    let (directory, router, state, namespaces) = host("leaving-host").await;
     let (other_router, _, _) = test_app_with_sessions(
         test_options(directory.path(), "winning-host"),
         TestAppOptions::default(),
@@ -160,6 +162,12 @@ async fn a_fenced_host_returns_writer_fenced_while_it_shuts_down() {
             .expect("the newer writer");
         assert_eq!(active_writer.active_writer_id.as_str(), "winning-host");
     }
+
+    let close = format!("/v0/maintenance/namespaces/{namespace_id}/writer_session/close");
+    let (status, bytes) = send(&router, Method::POST, &close, String::new()).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{bytes:?}");
+    assert_eq!(error_body(&bytes).code, ErrorCode::ShuttingDown.as_str());
+    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
 }
 
 /// Checks that a close drops a fenced session and reports that the host

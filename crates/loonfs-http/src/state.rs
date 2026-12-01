@@ -523,8 +523,8 @@ impl<S: HostState> Namespaces<S> {
     /// running (see [`Self::begin_close`]), unless the runtime's shutdown has
     /// begun. Then it returns `shutting_down` and starts nothing, because the
     /// runtime's shutdown closes every session (see [`LoonFs::shutdown`]). An
-    /// open, [`WriterSessions::close`] and the scheduler's close of a
-    /// session each close it through this.
+    /// open and the scheduler's close of a session each close it through
+    /// this.
     fn close_unless_shutting_down(
         &self,
         namespace_id: &NamespaceId,
@@ -698,7 +698,10 @@ impl<S: HostState> Namespaces<S> {
     /// close that's running. An open of the namespace that's under way
     /// claims the namespace, so the close waits for it and closes its
     /// session. So a host never claims a namespace after it answered a close
-    /// of it, unless a later request opens the namespace.
+    /// of it, unless a later request opens the namespace. Once the runtime's
+    /// shutdown has begun, the call returns `shutting_down`, and it starts
+    /// no close and drops no session, because the shutdown closes every
+    /// session (see [`LoonFs::shutdown`]).
     async fn close_held(
         &self,
         namespace_id: &NamespaceId,
@@ -706,6 +709,9 @@ impl<S: HostState> Namespaces<S> {
         loop {
             let wait = {
                 let mut handles = self.lock();
+                if self.runtime.is_shutting_down() {
+                    return Err(loonfs::CoreError::ShuttingDown.into());
+                }
                 match handles.get(namespace_id) {
                     Some(entry) => {
                         let mut held = entry
@@ -720,11 +726,7 @@ impl<S: HostState> Namespaces<S> {
                             tracing::warn!(%namespace_id, "host closed a fenced writer session");
                             return Ok(None);
                         }
-                        Underway::Close(self.close_unless_shutting_down(
-                            namespace_id,
-                            entry,
-                            &mut held,
-                        )?)
+                        Underway::Close(self.begin_close(namespace_id, entry, &mut held))
                     }
                     None => match lock_opens(&self.opening).get(namespace_id) {
                         Some(opening) => Underway::Open(opening.clone()),

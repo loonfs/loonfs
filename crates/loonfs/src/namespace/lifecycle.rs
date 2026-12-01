@@ -125,7 +125,11 @@ impl Namespace<Writable> {
     /// slow store's HEAD. From the moment this is called, commits
     /// and deletes through every clone of this handle fail with
     /// `writer_session_closed`, and so does [`LoonFs::open_namespace`] for
-    /// this namespace until the drain and the fold finish.
+    /// this namespace until the drain and the fold finish. A session that
+    /// another writer fenced still fails with `writer_fenced`, and a session
+    /// that found its namespace deleted with `namespace_deleted`, after a
+    /// close and during the runtime's shutdown (see
+    /// [`SessionEnd`](crate::SessionEnd)).
     ///
     /// The fold publishes the commits above the manifest of the session's
     /// position, so the next writer's claim replays no commit of this
