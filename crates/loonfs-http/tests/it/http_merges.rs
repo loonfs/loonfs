@@ -520,7 +520,7 @@ async fn a_rebase_replays_into_a_new_fork_and_a_retry_returns_the_report() {
     let new_fork = namespace_id("rebase");
     let created = family.fork_for_rebase(&new_fork).await.expect("rebase");
     let basis = created.fork_basis.as_ref().expect("a fork basis");
-    assert_eq!(basis.source_namespace_id, family.main);
+    assert_eq!(basis.parent_namespace_id, family.main);
     assert_eq!(
         basis.rebased_from,
         Some(NamespaceRebasedFrom {

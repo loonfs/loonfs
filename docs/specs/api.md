@@ -1352,7 +1352,7 @@ Returns the metadata of one namespace without listing all namespaces. A missing 
 | `namespace_id` | Durable namespace ID. |
 | `created_at_ms` | Creation time in Unix milliseconds. |
 | `created_by` | Actor that created or forked the namespace. |
-| `fork_basis` | Present only on forks. Records `source_namespace_id`, `fork_point_seq` (the source sequence captured), `fork_point_snapshot_id` (keeps the fork's state at the fork point readable), and `rebased_from` on rebase forks ([`POST /forks`](#613-post-forks)). |
+| `fork_basis` | Present only on forks. Records `parent_namespace_id`, `fork_point_seq` (the source sequence captured), `fork_point_snapshot_id` (keeps the fork's state at the fork point readable), and `rebased_from` on rebase forks ([`POST /forks`](#613-post-forks)). |
 | `pool_id` | The namespace's [pool](glossary.md#pool), under whose prefix content objects and upload records are stored ([File contents and ownership](format.md#15-file-contents-and-ownership)). Generated on create, inherited on fork. |
 | `head_seq` | Current visible commit sequence. |
 | `retention_floor_seq` | Current retention floor. Change-feed requests with `after_seq >= retention_floor_seq` succeed. |
@@ -1375,7 +1375,7 @@ The maintenance endpoint `GET /v0/maintenance/namespaces/{ns}/diagnostics` retur
 | `namespace_id` | Durable namespace ID. |
 | `created_at_ms` | Creation time in Unix milliseconds. |
 | `created_by` | Actor that created or forked the namespace. |
-| `fork_basis` | Present only on forks (`source_namespace_id`, `fork_point_seq`, `fork_point_snapshot_id`, and optional `rebased_from`). |
+| `fork_basis` | Present only on forks (`parent_namespace_id`, `fork_point_seq`, `fork_point_snapshot_id`, and optional `rebased_from`). |
 | `head_seq` | Current visible commit sequence. |
 | `retention_floor_seq` | Current retention floor. |
 | `current_manifest_no` | Current manifest number, present from namespace creation. |
@@ -2544,7 +2544,7 @@ Loonfs-Context: service
   "created_at_ms": 1752625000000,
   "created_by": "usr_8f3c",
   "fork_basis": {
-    "source_namespace_id": "demo",
+    "parent_namespace_id": "demo",
     "fork_point_seq": 418,
     "fork_point_snapshot_id": "snp_0000000000001bk81xx02a36fb"
   },
@@ -2558,7 +2558,7 @@ Loonfs-Context: service
 
 | Field | Meaning |
 | --- | --- |
-| `source_namespace_id` | Source namespace captured by the fork. |
+| `parent_namespace_id` | Parent namespace captured by the fork. |
 | `fork_point_seq` | Source sequence captured as the fork point. |
 | `fork_point_snapshot_id` | Fork snapshot on this namespace pinning its state at `fork_point_seq` (readable via `snapshot_id`, see [Snapshots](#snapshots)). |
 | `rebased_from` | Present only on rebase forks created by [`POST /rebases`](#616-post-rebases) (never by this route), recording the rebased fork (`source_namespace_id`) and starting sequence (`resume_after_seq`). |
@@ -2794,7 +2794,7 @@ Loonfs-Context: service
   "created_at_ms": 1752625200000,
   "created_by": "usr_8f3c",
   "fork_basis": {
-    "source_namespace_id": "demo",
+    "parent_namespace_id": "demo",
     "fork_point_seq": 431,
     "fork_point_snapshot_id": "snp_0000000000001b82r3jhza68dy",
     "rebased_from": {"source_namespace_id": "demo-branch", "resume_after_seq": 418}
@@ -2863,7 +2863,7 @@ Loonfs-Context: service
     "created_at_ms": 1752625200000,
     "created_by": "usr_8f3c",
     "fork_basis": {
-      "source_namespace_id": "demo",
+      "parent_namespace_id": "demo",
       "fork_point_seq": 431,
       "fork_point_snapshot_id": "snp_0000000000001b82r3jhza68dy",
       "rebased_from": {"source_namespace_id": "demo-branch", "resume_after_seq": 418}

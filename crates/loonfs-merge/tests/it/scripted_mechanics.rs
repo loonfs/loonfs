@@ -464,11 +464,11 @@ fn refused(code: ErrorCode, details: Box<ErrorDetails>) -> ClientError {
 
 fn namespace(
     namespace_id: &NamespaceId,
-    source_namespace_id: &NamespaceId,
+    parent_namespace_id: &NamespaceId,
     rebased_from: Option<&NamespaceId>,
 ) -> NamespaceMetadata {
     let mut basis = json!({
-        "source_namespace_id": source_namespace_id,
+        "parent_namespace_id": parent_namespace_id,
         "fork_point_seq": 10,
         "fork_point_snapshot_id": "snp_0000000000000g000000000001",
     });

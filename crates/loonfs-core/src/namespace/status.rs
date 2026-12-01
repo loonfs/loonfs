@@ -70,7 +70,7 @@ pub struct NamespaceStorageDiagnostics {
 
 fn fork_basis(basis: Option<ForkBasis>) -> Option<NamespaceForkBasis> {
     basis.map(|basis| NamespaceForkBasis {
-        source_namespace_id: basis.manifest.owner_namespace_id,
+        parent_namespace_id: basis.manifest.owner_namespace_id,
         fork_point_seq: basis.fork_point_seq,
         fork_point_snapshot_id: basis.fork_point_snapshot_id,
         rebased_from: basis.rebased_from.map(|rebased_from| NamespaceRebasedFrom {
