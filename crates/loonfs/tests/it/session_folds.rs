@@ -73,7 +73,7 @@ async fn family() -> Family {
         .with_actor(loonfs_test_support::test_actor());
     let [main_id, fork_id] = ["main", "main-fork"].map(namespace_id);
     runtime.create_namespace(&main_id).await.expect("main");
-    let main = runtime.open_namespace(&main_id).expect("open main");
+    let main = runtime.open_namespace(&main_id).await.expect("open main");
     main.put_file("/seed.txt", b"seed")
         .await
         .expect("seed main");
@@ -81,7 +81,10 @@ async fn family() -> Family {
         .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
-    let fork = runtime.open_namespace(&fork_id).expect("open the fork");
+    let fork = runtime
+        .open_namespace(&fork_id)
+        .await
+        .expect("open the fork");
     Family {
         blocking,
         store,
@@ -150,6 +153,7 @@ impl Family {
             Operation::FoldWal => {
                 self.runtime
                     .open_namespace(fork_id)
+                    .await
                     .expect("open namespace")
                     .fold_wal()
                     .await
@@ -161,6 +165,7 @@ impl Family {
                 };
                 self.runtime
                     .open_namespace(fork_id)
+                    .await
                     .expect("open namespace")
                     .maintain_metadata_while_due_with_options(
                         &MaintenanceCancellation::new(),
@@ -262,6 +267,7 @@ async fn a_delete_waits_for_a_requested_fold() {
     let maintenance = family.maintenance();
     let handle = maintenance
         .open_namespace(family.fork.id())
+        .await
         .expect("open namespace");
     let folded = handle.fold_wal();
     tokio::pin!(folded);
@@ -302,7 +308,7 @@ async fn a_session_folds_at_the_publication_that_finds_its_oldest_commit_past_th
         .create_namespace(&namespace_id)
         .await
         .expect("create");
-    let namespace = runtime.open_namespace(&namespace_id).expect("open");
+    let namespace = runtime.open_namespace(&namespace_id).await.expect("open");
     let maintenance = runtime.clone();
     let fold_age_ms = RuntimeConfig::default().fold_age_ms.get();
     // The first commit is the oldest, and each later one comes 5 minutes

@@ -76,6 +76,7 @@ async fn hosted_subject_cannot_commit_a_foreign_bare_content_reference() {
     let namespace = state
         .runtime
         .open_namespace(&source)
+        .await
         .expect("open namespace");
     state
         .runtime

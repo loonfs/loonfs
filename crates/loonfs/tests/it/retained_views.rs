@@ -57,7 +57,10 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
     .await;
     let writer = runtime.writer.with_context(subject.clone().into());
     let source_namespace = writer.namespace(&source);
-    let namespace_writer = writer.open_namespace(&source).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&source)
+        .await
+        .expect("open namespace");
     namespace_writer
         .create_directory_with_options(
             "/docs/nested",
@@ -178,6 +181,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
             "folded" => {
                 let folded = runtime
                     .namespace_writer(&source)
+                    .await
                     .expect("open namespace")
                     .fold_wal()
                     .await
@@ -209,6 +213,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
                     .committed_seq;
                 runtime
                     .namespace_writer(&source)
+                    .await
                     .expect("open namespace")
                     .fold_wal()
                     .await
@@ -222,6 +227,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
             "rebuilt" => {
                 let rebuilt = runtime
                     .namespace_writer(&source)
+                    .await
                     .expect("open namespace")
                     .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
                     .await

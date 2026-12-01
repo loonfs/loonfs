@@ -36,6 +36,7 @@ async fn forked_tail() -> ForkedTail {
             .expect("put a folded file");
     }
     fs.namespace_writer(&source)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -51,6 +52,7 @@ async fn forked_tail() -> ForkedTail {
         .await
         .expect("replace the first revision in the tail");
     fs.namespace_writer(&source)
+        .await
         .expect("the source's handle")
         .append_file("/log.txt", b"b")
         .await
@@ -126,6 +128,7 @@ async fn a_fork_folds_the_sources_tail_into_itself_and_the_source_publishes_noth
         .expect("the fork's first commit");
     assert_eq!(own.committed_seq.0, source.head_seq.0 + 1);
     fs.namespace_writer(&forked.fork)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -166,6 +169,7 @@ async fn the_forks_fold_and_the_sources_fold_write_their_own_span_objects() {
     let forks = loonfs_core::test_support::span_object_keys(&objects, &pool_id, &content_id).await;
     assert_eq!(forks.len(), 1, "the fork's fold writes the source's pieces");
     fs.namespace_writer(&forked.source)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -310,7 +314,10 @@ async fn a_fork_folds_a_source_whose_tail_has_a_commit_older_than_the_max_age() 
         .create_namespace(&source_id)
         .await
         .expect("create the source");
-    let source = runtime.open_namespace(&source_id).expect("open the source");
+    let source = runtime
+        .open_namespace(&source_id)
+        .await
+        .expect("open the source");
     source
         .put_file("/a.txt", b"a")
         .await
@@ -356,7 +363,10 @@ async fn a_fork_folds_a_source_whose_tail_has_a_commit_older_than_the_max_age() 
         ManifestNo(1),
         "the fork starts from the manifest that the source's fold published"
     );
-    let fork = runtime.open_namespace(&old_id).expect("open the fork");
+    let fork = runtime
+        .open_namespace(&old_id)
+        .await
+        .expect("open the fork");
     for (path, bytes) in [("/a.txt", b"a"), ("/b.txt", b"b")] {
         assert_eq!(fork.read_file(path).await.expect(path).bytes, bytes);
     }
@@ -392,6 +402,7 @@ async fn a_fork_from_a_stale_position_checks_the_tail_that_it_reads() {
         .await
         .expect("create the source");
     a.open_namespace(&source_id)
+        .await
         .expect("open the source in A")
         .put_file("/a.txt", b"a")
         .await
@@ -399,11 +410,13 @@ async fn a_fork_from_a_stale_position_checks_the_tail_that_it_reads() {
     let maintenance = a.clone();
     maintenance
         .open_namespace(&source_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
         .expect("fold A's commit");
     b.open_namespace(&source_id)
+        .await
         .expect("open the source in B")
         .put_file("/b.txt", b"b")
         .await
@@ -436,7 +449,7 @@ async fn a_fork_from_a_stale_position_checks_the_tail_that_it_reads() {
         ManifestNo(1),
         "the fork starts from the manifest that the source's fold published"
     );
-    let fork = a.open_namespace(&fork_id).expect("open the fork");
+    let fork = a.open_namespace(&fork_id).await.expect("open the fork");
     for (path, bytes) in [("/a.txt", b"a"), ("/b.txt", b"b")] {
         assert_eq!(fork.read_file(path).await.expect(path).bytes, bytes);
     }
@@ -457,7 +470,10 @@ async fn a_fork_of_a_quiet_writers_head_claims_the_source_only_for_an_old_tail()
             .create_namespace(&source)
             .await
             .expect("create the source");
-        let session = writer.open_namespace(&source).expect("open the source");
+        let session = writer
+            .open_namespace(&source)
+            .await
+            .expect("open the source");
         session
             .put_file("/tail.txt", b"tail")
             .await
@@ -490,6 +506,7 @@ async fn a_fork_of_a_quiet_writers_head_claims_the_source_only_for_an_old_tail()
         }
         let forked_file = forker
             .open_namespace(&fork)
+            .await
             .expect("open the fork")
             .read_file("/tail.txt")
             .await

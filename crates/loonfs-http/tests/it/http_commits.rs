@@ -184,7 +184,10 @@ async fn a_batch_commits_once_and_matches_the_same_batch_embedded() {
         .create_namespace(&embedded_ns)
         .await
         .expect("create embedded namespace");
-    let namespace_writer = writer.open_namespace(&embedded_ns).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&embedded_ns)
+        .await
+        .expect("open namespace");
     let first_prepared = namespace_writer
         .prepare_content(FIRST_BYTES)
         .await
@@ -886,7 +889,10 @@ async fn a_commit_id_used_embedded_replays_over_http() {
             .create_namespace(&namespace)
             .await
             .expect("create namespace");
-        let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+        let namespace_writer = writer
+            .open_namespace(&namespace)
+            .await
+            .expect("open namespace");
         let receipt = namespace_writer
             .commit(CommitIntent {
                 subject: None,

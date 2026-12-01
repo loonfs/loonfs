@@ -50,12 +50,13 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
     writer.create_namespace(&source).await.expect("source");
     writer
         .open_namespace(&source)
+        .await
         .expect("open the source")
         .create_directory("/dirs")
         .await
         .expect("directory");
     writer.fork_namespace(&source, &fork).await.expect("fork");
-    let fork_writer = writer.open_namespace(&fork).expect("open the fork");
+    let fork_writer = writer.open_namespace(&fork).await.expect("open the fork");
     let paths: Vec<_> = (0..DIRECTORIES)
         .map(|index| AbsolutePath::parse(format!("/dirs/d-{index:05}")).expect("directory path"))
         .collect();
@@ -81,6 +82,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
         through_seq = Some(commit.committed_seq);
         maintenance
             .open_namespace(&fork)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -90,6 +92,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
         assert!(pass < 16, "compaction catches up");
         let report = maintenance
             .open_namespace(&fork)
+            .await
             .expect("open namespace")
             .maintain_metadata_while_due(&MaintenanceCancellation::new())
             .await
@@ -104,6 +107,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
         .expect("a later directory");
     maintenance
         .open_namespace(&fork)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -154,6 +158,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
     let merger = loonfs::test_support::writer(recording.clone(), "cold-merge-merger").await;
     merger
         .open_namespace(&source)
+        .await
         .expect("open the source")
         .merge_fork_with_options(
             &fork,

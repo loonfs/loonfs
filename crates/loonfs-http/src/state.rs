@@ -625,7 +625,7 @@ impl<S: HostState> Namespaces<S> {
         let mut waited = false;
         loop {
             let closing = {
-                let mut handles = self.lock();
+                let handles = self.lock();
                 if let Some(entry) = handles.get(namespace_id) {
                     let mut held = entry
                         .lock()
@@ -640,26 +640,14 @@ impl<S: HostState> Namespaces<S> {
                             Some(self.close_unless_shutting_down(namespace_id, entry, &mut held)?)
                         }
                     }
-                } else if waited {
-                    let handle = self.runtime.open_namespace(namespace_id)?;
-                    let now_ms = self.timer.monotonic_now_ms();
-                    handles.insert(
-                        namespace_id.clone(),
-                        Arc::new(Mutex::new(HeldNamespace {
-                            handle: handle.clone(),
-                            last_opened_at_ms: now_ms,
-                            closing: None,
-                            index_dirty: false,
-                            host_state: S::new(),
-                        })),
-                    );
-                    return Ok(handle);
                 } else {
                     None
                 }
             };
             if let Some(closing) = closing {
                 closing.await?;
+            } else if waited {
+                return self.open_and_hold(namespace_id).await;
             } else {
                 // A session outside the table that was fenced or closed
                 // refuses an open until its work ends.
@@ -667,6 +655,29 @@ impl<S: HostState> Namespaces<S> {
                 waited = true;
             }
         }
+    }
+
+    /// Opens the namespace's session in the runtime and puts its handle in
+    /// the table. The open runs without the table lock, so requests for
+    /// other namespaces don't wait for it. When another request put a handle
+    /// in the table meanwhile, the table keeps that one. Both handles are of
+    /// the runtime's one session of the namespace.
+    async fn open_and_hold(
+        &self,
+        namespace_id: &NamespaceId,
+    ) -> loonfs::Result<Namespace<Writable>> {
+        let handle = self.runtime.open_namespace(namespace_id).await?;
+        let now_ms = self.timer.monotonic_now_ms();
+        self.lock().entry(namespace_id.clone()).or_insert_with(|| {
+            Arc::new(Mutex::new(HeldNamespace {
+                handle: handle.clone(),
+                last_opened_at_ms: now_ms,
+                closing: None,
+                index_dirty: false,
+                host_state: S::new(),
+            }))
+        });
+        Ok(handle)
     }
 
     /// Rechecks the seq, idle age, and exclusive ownership under the table lock.

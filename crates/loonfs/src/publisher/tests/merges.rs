@@ -192,6 +192,7 @@ async fn merges_that_fit_the_allowance_are_admitted_together() {
     let writer = core.writer(store).await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let smaller = namespace.session().publisher.clone();
     assert_matches!(

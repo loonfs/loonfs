@@ -51,6 +51,7 @@ async fn segment_keys(store: &impl ObjectStore, namespace: &NamespaceId) -> BTre
 async fn create_namespace_with_shared_file(seed: &LoonFs<Writable>, namespace: &NamespaceId) {
     seed.create_namespace(namespace).await.expect("namespace");
     seed.open_namespace(namespace)
+        .await
         .expect("open namespace")
         .put_file(SHARED_FILE, SHARED_FILE.as_bytes())
         .await
@@ -60,6 +61,7 @@ async fn create_namespace_with_shared_file(seed: &LoonFs<Writable>, namespace: &
 /// Replaces [`SHARED_FILE`]'s content with [`FORKED_CONTENT`] in `fork`.
 async fn change_shared_file(seed: &LoonFs<Writable>, fork: &NamespaceId) {
     seed.open_namespace(fork)
+        .await
         .expect("open the fork")
         .put_file_with_options(
             SHARED_FILE,
@@ -95,7 +97,10 @@ async fn annotate_shared_file(
 /// [`SHARED_FILE`], so its newest attributes row is in a segment that the
 /// collection removes.
 async fn fold_twice(seed: &LoonFs<Writable>, namespace: &NamespaceId) {
-    let seed_namespace = seed.open_namespace(namespace).expect("open namespace");
+    let seed_namespace = seed
+        .open_namespace(namespace)
+        .await
+        .expect("open namespace");
     let seed_maintenance = seed.clone();
     annotate_shared_file(&seed_namespace, "folded", "yes")
         .await
@@ -107,6 +112,7 @@ async fn fold_twice(seed: &LoonFs<Writable>, namespace: &NamespaceId) {
             .expect("file");
         seed_maintenance
             .open_namespace(namespace)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -270,7 +276,10 @@ async fn a_write_planned_on_a_replaced_manifest_commits_on_the_current_one() {
     select_old_segments(store.as_ref(), &namespace, &old_segments).await;
 
     let writer = cold_runtime(store.clone(), "cold-writer").await;
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     claim(&namespace_writer).await;
     store.block_next();
     let write = annotate_shared_file(&namespace_writer, "written", "cold");
@@ -311,7 +320,10 @@ async fn a_merge_planned_on_a_replaced_manifest_commits_on_the_current_one() {
     select_old_segments(store.as_ref(), &namespace, &old_segments).await;
 
     let writer = cold_runtime(store.clone(), "cold-writer").await;
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     claim(&namespace_writer).await;
     store.block_next();
     let merge = namespace_writer.merge_fork(&fork);
@@ -348,7 +360,10 @@ async fn a_replay_planned_on_a_replaced_manifest_commits_on_the_current_one() {
     select_old_segments(store.as_ref(), &rebase, &old_segments).await;
 
     let writer = cold_runtime(store.clone(), "cold-writer").await;
-    let rebase_writer = writer.open_namespace(&rebase).expect("open the new fork");
+    let rebase_writer = writer
+        .open_namespace(&rebase)
+        .await
+        .expect("open the new fork");
     claim(&rebase_writer).await;
     store.block_next();
     let replay = rebase_writer.replay_fork(&fork);
@@ -395,7 +410,10 @@ async fn a_merge_plan_that_finds_a_segment_missing_under_the_current_manifest_re
         .await
         .expect("cold writer")
         .with_actor(loonfs_test_support::test_actor());
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     expect_code(
         namespace_writer.merge_fork(&fork).await,
         ErrorCode::NamespaceCorrupt,
@@ -425,16 +443,19 @@ async fn a_fork_whose_sources_layout_segment_is_missing_reports_corruption() {
         .with_actor(loonfs_test_support::test_actor());
     seed.create_namespace(&source).await.expect("namespace");
     seed.open_namespace(&source)
+        .await
         .expect("open the source")
         .put_file(SHARED_FILE, &[b's'; 1024])
         .await
         .expect("the shared file");
     seed.open_namespace(&source)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
         .expect("fold the shared file");
     seed.open_namespace(&source)
+        .await
         .expect("open the source")
         .append_file(SHARED_FILE, b" and more")
         .await

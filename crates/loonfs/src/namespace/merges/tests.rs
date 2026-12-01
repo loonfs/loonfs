@@ -65,7 +65,7 @@ async fn family_on(
         .expect("runtime")
         .with_actor(loonfs_test_support::test_actor());
     runtime.create_namespace(&main_id).await.expect("main");
-    let main = runtime.open_namespace(&main_id).expect("open main");
+    let main = runtime.open_namespace(&main_id).await.expect("open main");
     for path in ["/a.txt", "/d/x.txt", "/d/y.txt"] {
         main.put_file(path, b"a").await.expect("seed");
     }
@@ -74,7 +74,7 @@ async fn family_on(
         .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
-    let fork = runtime.open_namespace(&fork_id).expect("open fork");
+    let fork = runtime.open_namespace(&fork_id).await.expect("open fork");
     fork.put_file("/b.txt", b"b")
         .await
         .expect("write in the fork");
@@ -655,13 +655,17 @@ async fn a_retry_of_a_merge_that_another_runtime_committed_finds_the_receipt_aft
         commit_id: Some(CommitId::parse("merge").expect("commit id")),
         ..MergeForkOptions::default()
     };
-    let other_main = other.open_namespace(family.main.id()).expect("open main");
+    let other_main = other
+        .open_namespace(family.main.id())
+        .await
+        .expect("open main");
     let merged = other_main
         .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("the merge in the other runtime");
     other
         .open_namespace(family.fork.id())
+        .await
         .expect("open the fork")
         .delete()
         .await
@@ -1334,7 +1338,7 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
         .with_actor(loonfs_test_support::test_actor());
     let replace = async {
         blocking.wait_until_blocked().await;
-        let fork = other.open_namespace(&fork_id).expect("open the fork");
+        let fork = other.open_namespace(&fork_id).await.expect("open the fork");
         let basis = fork
             .load_extension_basis()
             .await
@@ -1396,7 +1400,11 @@ async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap() {
             .fork_namespace(main.id(), &fork_id)
             .await
             .expect("fork");
-        let fork = family.runtime.open_namespace(&fork_id).expect("open fork");
+        let fork = family
+            .runtime
+            .open_namespace(&fork_id)
+            .await
+            .expect("open fork");
         fork.append_file("/log", &[b'f'; 1024])
             .await
             .expect("append in the fork");

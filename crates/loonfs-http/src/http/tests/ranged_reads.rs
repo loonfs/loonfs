@@ -71,6 +71,7 @@ async fn fixture(configure: impl FnOnce(&mut TestOptions)) -> Fixture {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .put_file(PATH, &bytes[..FOLDED_BYTES])
@@ -78,6 +79,7 @@ async fn fixture(configure: impl FnOnce(&mut TestOptions)) -> Fixture {
         .expect("revision 1");
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await

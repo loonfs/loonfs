@@ -37,6 +37,7 @@ async fn a_query_at_a_collected_cached_head_reads_the_newest_manifest() {
     let maintenance = writer.clone();
     maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -88,6 +89,7 @@ async fn a_query_at_a_collected_cached_head_reads_the_newest_manifest() {
         writer.drain().await.expect("drain");
         maintenance
             .open_namespace(namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await

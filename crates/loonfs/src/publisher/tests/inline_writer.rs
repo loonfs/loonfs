@@ -103,7 +103,10 @@ async fn check_terminal_reload_failure(include_replay: bool) {
         .create_namespace(&namespace)
         .await
         .expect("namespace");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     let mut warmup_options = crate::CreateDirectoryOptions::default();
     warmup_options.commit.commit_id = Some(CommitId::parse("warmup").expect("commit"));
     let warmup = namespace_writer
@@ -257,7 +260,10 @@ async fn the_fold_trigger_waits_for_the_reloaded_tail_after_an_unknown_outcome()
         .create_namespace(&namespace)
         .await
         .expect("namespace");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     namespace_writer
         .create_directory("/warmup")
         .await
@@ -368,7 +374,10 @@ async fn writer_with(
         .create_namespace(&namespace)
         .await
         .expect("namespace");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     namespace_writer
         .create_directory("/warmup")
         .await
@@ -656,6 +665,7 @@ async fn a_put_and_an_append_over_the_wal_object_budget_stay_in_the_wal() {
         if fold {
             writer
                 .open_namespace(&namespace)
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await
@@ -706,7 +716,10 @@ async fn retained_receipts_answer_retries_when_content_writes_fail() {
             .create_namespace(&namespace)
             .await
             .expect("namespace");
-        let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+        let namespace_writer = writer
+            .open_namespace(&namespace)
+            .await
+            .expect("open namespace");
         let prepared = namespace_writer
             .prepare_content(bytes)
             .await
@@ -1002,7 +1015,10 @@ async fn a_fold_that_leaves_the_tail_over_the_trigger_folds_again() {
         .create_namespace(&namespace)
         .await
         .expect("namespace");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     namespace_writer
         .create_directory("/warmup")
         .await
@@ -1074,7 +1090,10 @@ async fn commit_two_values(
     namespace: &NamespaceId,
     label: &str,
 ) {
-    let namespace_writer = writer.open_namespace(namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(namespace)
+        .await
+        .expect("open namespace");
     let prepared = vec![
         namespace_writer
             .prepare_content(b"more")
@@ -1189,6 +1208,7 @@ async fn wal_bytes_make_automatic_and_explicit_folds_due_before_wal_object_count
             // fold. A step that found nothing due would return at once.
             let handle = maintenance
                 .open_namespace(&namespace)
+                .await
                 .expect("open namespace");
             let step = handle.maintain_metadata_while_due_with_options(&cancellation, &options);
             tokio::pin!(step);
@@ -1221,6 +1241,7 @@ async fn wal_bytes_make_automatic_and_explicit_folds_due_before_wal_object_count
         let folded_manifest_no = current_manifest_no().await;
         maintenance
             .open_namespace(&namespace)
+            .await
             .expect("open namespace")
             .maintain_metadata_while_due_with_options(&cancellation, &options)
             .await
@@ -1274,7 +1295,10 @@ async fn a_metadata_step_without_a_current_position_counts_the_wal_bytes_that_it
         .create_namespace(&namespace)
         .await
         .expect("namespace");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     store.fail_all();
     put_large_files_until_the_fold_trigger(&writer, &namespace, &namespace_writer).await;
     let _ = namespace_writer.wait_for_fold().await;
@@ -1302,6 +1326,7 @@ async fn a_metadata_step_without_a_current_position_counts_the_wal_bytes_that_it
     let manifest_no_before = current_manifest_no().await;
     writer
         .open_namespace(&namespace)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
         .await
@@ -1427,7 +1452,10 @@ async fn a_delayed_fold_callback_preserves_a_freshly_observed_tail() {
         .create_namespace(&namespace)
         .await
         .expect("namespace");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     namespace_writer
         .put_file_with_options("/first", b"four", &put_options("first"))
         .await
@@ -1436,6 +1464,7 @@ async fn a_delayed_fold_callback_preserves_a_freshly_observed_tail() {
     store.hold_next();
     let namespace_2 = maintenance
         .open_namespace(&namespace)
+        .await
         .expect("open namespace");
     let fold = namespace_2.fold_wal();
     let publish_after_fold = async {

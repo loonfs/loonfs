@@ -50,7 +50,10 @@ async fn snapshot_fold_reads(creation: SnapshotCreation, max_segment_bytes: usiz
         .create_namespace(&demo())
         .await
         .expect("create namespace");
-    let namespace = runtime.open_namespace(&demo()).expect("open namespace");
+    let namespace = runtime
+        .open_namespace(&demo())
+        .await
+        .expect("open namespace");
     for path in ["/first.log", "/second.log"] {
         namespace
             .put_file(path, b"first line\n")
@@ -60,6 +63,7 @@ async fn snapshot_fold_reads(creation: SnapshotCreation, max_segment_bytes: usiz
     let maintenance = runtime.clone();
     maintenance
         .open_namespace(&demo())
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -87,6 +91,7 @@ async fn snapshot_fold_reads(creation: SnapshotCreation, max_segment_bytes: usiz
             SnapshotCreation::Fold => {
                 maintenance
                     .open_namespace(&demo())
+                    .await
                     .expect("open namespace")
                     .fold_wal()
                     .await
@@ -178,13 +183,17 @@ async fn same_shape_store(
         .create_namespace(&demo())
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(&demo()).expect("open namespace");
+    let namespace = writer
+        .open_namespace(&demo())
+        .await
+        .expect("open namespace");
     namespace
         .put_file(FOLDED, bytes)
         .await
         .expect("put the folded file");
     writer
         .open_namespace(&demo())
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -540,6 +549,7 @@ async fn closing_one_runtime_leaves_the_cache_and_the_other_usable() {
     assert_reads(&reopened.read_only(), b"first").await;
     reopened
         .open_namespace(&demo())
+        .await
         .expect("open namespace")
         .put_file("/after.txt", b"after")
         .await
@@ -718,12 +728,16 @@ async fn small_content_objects_are_read_from_the_store_once() {
     for (size, content_gets) in [(1024, 1), (2 * 1024 * 1024, 2)] {
         for read in ["buffered", "stream"] {
             let (writer, store, _root) = recorded_writer(MetadataCache::default()).await;
-            let namespace = writer.open_namespace(&demo()).expect("open namespace");
+            let namespace = writer
+                .open_namespace(&demo())
+                .await
+                .expect("open namespace");
             let bytes = vec![7; size];
             namespace.put_file(FOLDED, &bytes).await.expect("put file");
             // A fold writes inline bytes to a content object.
             writer
                 .open_namespace(&demo())
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await
@@ -796,7 +810,10 @@ async fn reads_of_empty_files_keep_no_content_objects() {
             .max_content_object_bytes(max_content_object_bytes)
             .build();
         let (writer, _store, _root) = recorded_writer(cache.clone()).await;
-        let namespace = writer.open_namespace(&demo()).expect("open namespace");
+        let namespace = writer
+            .open_namespace(&demo())
+            .await
+            .expect("open namespace");
         let paths: Vec<String> = (0..32).map(|index| format!("/empty-{index}")).collect();
         for path in &paths {
             namespace
@@ -808,6 +825,7 @@ async fn reads_of_empty_files_keep_no_content_objects() {
         // so the files are folded first.
         writer
             .open_namespace(&demo())
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -847,7 +865,10 @@ async fn write_long_named_entries(root: &Path) {
         .create_namespace(&demo())
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(&demo()).expect("open namespace");
+    let namespace = writer
+        .open_namespace(&demo())
+        .await
+        .expect("open namespace");
     namespace
         .create_directory("/dirs")
         .await
@@ -882,6 +903,7 @@ async fn write_long_named_entries(root: &Path) {
         .expect("create the entries");
     writer
         .open_namespace(&demo())
+        .await
         .expect("open namespace")
         .fold_wal()
         .await

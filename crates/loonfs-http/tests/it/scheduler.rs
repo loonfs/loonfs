@@ -49,6 +49,7 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
         .expect("create the namespace");
     writer
         .open_namespace(&unheld)
+        .await
         .expect("open the namespace")
         .put_file("/tail.txt", b"unfolded")
         .await

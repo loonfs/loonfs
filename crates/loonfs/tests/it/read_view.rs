@@ -52,6 +52,7 @@ async fn read_during_compaction_and_collection(
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace)
+        .await
         .expect("open namespace");
     for name in ["a", "b"] {
         runtime
@@ -60,6 +61,7 @@ async fn read_during_compaction_and_collection(
             .expect("file");
         runtime
             .namespace_writer(&namespace)
+            .await
             .expect("open namespace")
             .maintain_metadata_while_due_with_options(
                 &loonfs::MaintenanceCancellation::new(),
@@ -70,6 +72,7 @@ async fn read_during_compaction_and_collection(
         compact_until_done(
             &runtime
                 .namespace_writer(&namespace)
+                .await
                 .expect("open namespace"),
         )
         .await;
@@ -149,12 +152,14 @@ async fn read_during_compaction_and_collection(
             .expect("replace captured file");
         runtime
             .namespace_writer(&namespace)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
             .expect("fold replacement");
         let compacted = runtime
             .namespace_writer(&namespace)
+            .await
             .expect("open namespace")
             .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
             .await
@@ -256,6 +261,7 @@ async fn snapshot_views_with_and_without_an_expiry_keep_missing_segments_corrupt
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     runtime
         .put_file(&namespace_id, "/file", b"content")
@@ -339,6 +345,7 @@ async fn snapshot_views_with_and_without_an_expiry_report_their_deleted_snapshot
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     runtime
         .put_file(&namespace_id, "/file", b"content")
@@ -431,6 +438,7 @@ async fn a_namespace_listing_at_a_snapshot_resumes_only_a_cursor_of_that_snapsho
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for name in ["a", "c", "e", "g"] {
         runtime
@@ -549,6 +557,7 @@ async fn snapshot_directory_cursor_resumes_only_at_its_snapshot() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for name in ["a", "c", "e", "g"] {
         runtime
@@ -837,6 +846,7 @@ async fn a_view_at_an_earlier_sequence_reads_that_sequence_until_the_floor_passe
 
     runtime
         .namespace_writer(&namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due_with_options(
             &loonfs::MaintenanceCancellation::new(),
@@ -882,6 +892,7 @@ async fn a_view_lists_every_retained_revision_with_its_wal_tail() {
         .expect("create a");
     runtime
         .namespace_writer(&namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due_with_options(
             &loonfs::MaintenanceCancellation::new(),
@@ -903,6 +914,7 @@ async fn a_view_lists_every_retained_revision_with_its_wal_tail() {
         .expect("create b");
     runtime
         .namespace_writer(&namespace_id)
+        .await
         .expect("open namespace")
         .delete_path("/b.txt")
         .await
@@ -978,6 +990,7 @@ async fn a_view_below_the_manifest_head_lists_full_pages_of_retained_revisions()
     }
     runtime
         .namespace_writer(&namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due_with_options(
             &loonfs::MaintenanceCancellation::new(),
@@ -1027,6 +1040,7 @@ async fn snapshot_read_views_serve_captured_state_and_enforce_release() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     runtime
         .put_file(&namespace_id, "/pinned.txt", b"captured")
@@ -1147,6 +1161,7 @@ async fn a_reader_judges_snapshot_expiry_on_its_own_wall_clock() {
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let snapshot = namespace_writer
         .create_snapshot_with_options(&CreateSnapshotOptions {
@@ -1210,6 +1225,7 @@ async fn a_missing_current_segment_stays_corrupt_and_manifest_read_failures_prop
     runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await

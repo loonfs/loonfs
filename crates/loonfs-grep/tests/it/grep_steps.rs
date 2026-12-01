@@ -175,7 +175,7 @@ async fn a_run_of_steps_reorganizes_a_full_delta_level_while_builds_are_due() {
         max_delta_runs: nonzero_usize(2),
         ..GramIndexBuildPolicy::default()
     };
-    let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0);
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0).await;
     let mut reorganized_while_backfilling = 0;
     for _ in 0..64 {
         let (before, _) = fixture.published().await;
@@ -223,7 +223,7 @@ async fn build_step_index_reads_stay_bounded_while_a_writer_keeps_committing() {
         max_mid_runs: nonzero_usize(4),
         ..GramIndexBuildPolicy::default()
     };
-    let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0);
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0).await;
     let mut builds = 0;
     let mut most_reads = 0;
     for round in 0..ROUNDS {
@@ -275,7 +275,7 @@ async fn two_build_steps_over_the_same_runs_read_each_texts_block_once() {
             )
         })
         .collect();
-    let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0);
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0).await;
     let mut backfill_gets = Vec::new();
     // Each commit copies the backfilled files, so each build step looks up
     // every backfilled value in the backfill's runs.

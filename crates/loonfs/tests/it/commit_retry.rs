@@ -103,6 +103,7 @@ async fn compact_receipt_past_horizon(
     // the run families holding the receipt are rebuilt above the floor.
     let compacted = runtime
         .namespace_writer(namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
         .await
@@ -127,6 +128,7 @@ async fn restart_replays_the_commit_actor_from_the_wal() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let actor = ActorId::parse("replay-worker").expect("actor id");
     let committed = namespace_writer
@@ -288,6 +290,7 @@ async fn a_single_put_does_not_replay_a_multi_operation_commit() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit_id = CommitId::parse("pinned-batch").expect("valid commit id");
 
@@ -344,6 +347,7 @@ async fn prepared_content_replays_after_restart_with_the_same_message() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit_id = CommitId::parse("pinned-put").expect("valid commit id");
     let options = || options_with_message(&commit_id, Some("import batch"));
@@ -361,6 +365,7 @@ async fn prepared_content_replays_after_restart_with_the_same_message() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let rerun = namespace_writer
         .put_file_prepared_with_options(PATH, prepared.clone(), &options())
@@ -382,6 +387,7 @@ async fn a_changed_message_on_a_direct_commit_still_conflicts() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit_id = CommitId::parse("pinned-commit").expect("valid commit id");
     let request = |message: &str| {
@@ -532,6 +538,7 @@ async fn concurrent_retries_past_the_receipt_horizon_commit_once() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     let prepared = namespace_writer
@@ -601,6 +608,7 @@ async fn reuploading_an_identical_stream_under_the_same_commit_id_conflicts() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit_id = CommitId::parse("pinned-stream").expect("valid commit id");
     let payload = vec![7u8; 300_000];
@@ -636,6 +644,7 @@ async fn a_streamed_reupload_conflicts_with_a_buffered_first_run() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit_id = CommitId::parse("pinned-either-way").expect("valid commit id");
     let payload = vec![3u8; 100_000];

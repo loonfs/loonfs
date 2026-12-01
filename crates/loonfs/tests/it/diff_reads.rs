@@ -40,6 +40,7 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
     let writer = writer(store.clone(), "cold-diff-writer").await;
     let maintenance = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     writer
         .create_namespace(&namespace_id)
@@ -47,6 +48,7 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
         .expect("namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .create_directory("/files")

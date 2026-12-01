@@ -82,6 +82,7 @@ async fn the_steps_of_a_run_publish_once_and_a_query_reads_the_published_entry()
     let _session = host
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("hold the writer session");
     assert_matches!(
         host.enable_of(&namespace_id).await,
@@ -89,7 +90,7 @@ async fn the_steps_of_a_run_publish_once_and_a_query_reads_the_published_entry()
     );
     let enabled = manifest_no(&store, &namespace_id).await;
 
-    let mut steps = host.steps_of(&namespace_id, u64::MAX);
+    let mut steps = host.steps_of(&namespace_id, u64::MAX).await;
     let mut indexed = 0;
     loop {
         match steps.build_step(one_file_steps()).await.expect("step") {
@@ -187,7 +188,7 @@ async fn a_publication_sends_one_head_for_each_segment_that_it_adds() {
     let store: SharedObjectStore = recording.clone();
     let _writer = seed(&store, &namespace_id, &["/a", "/b", "/c"]).await;
     let host = GrepHost::new(&store).await;
-    let session = writer_session(&store, &namespace_id);
+    let session = writer_session(&store, &namespace_id).await;
     let heads = || recording.count(OperationSelector::Head);
     recording.reset();
     assert_matches!(
@@ -196,7 +197,7 @@ async fn a_publication_sends_one_head_for_each_segment_that_it_adds() {
     );
     assert_eq!(heads(), 0, "an enable adds no segment");
 
-    let mut steps = host.steps_of(&namespace_id, u64::MAX);
+    let mut steps = host.steps_of(&namespace_id, u64::MAX).await;
     let mut listed = BTreeSet::new();
     for (path, expected_heads) in [("/d", 3), ("/e", 1)] {
         let written = build_until_up_to_date(&mut steps).await;
@@ -273,7 +274,7 @@ async fn a_close_during_a_publications_heads_returns_the_sessions_refusal() {
     let host = GrepHost::new(&gated).await;
     host.enable_of(&namespace_id).await.expect("enable");
     let before = manifest_no(&base, &namespace_id).await;
-    let mut steps = host.steps_of(&namespace_id, u64::MAX);
+    let mut steps = host.steps_of(&namespace_id, u64::MAX).await;
     assert!(build_until_up_to_date(&mut steps).await > 0);
 
     gate.block_next();
@@ -281,7 +282,7 @@ async fn a_close_during_a_publications_heads_returns_the_sessions_refusal() {
         gate.wait_until_blocked().await;
         let closed = loonfs_test_support::clock::bounded(
             std::time::Duration::from_secs(10),
-            writer_session(&gated, &namespace_id).close(),
+            writer_session(&gated, &namespace_id).await.close(),
         )
         .await
         .expect("the close returns while the HEAD is held");
@@ -319,13 +320,14 @@ async fn a_restart_and_its_finished_backfill_publish_together() {
     };
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/b", b"needle\n")
         .await
         .expect("file");
     fold_wal_and_advance_retention(&store, &namespace_id).await;
 
-    let mut steps = host.steps_of(&namespace_id, u64::MAX);
+    let mut steps = host.steps_of(&namespace_id, u64::MAX).await;
     assert_matches!(
         steps.build_step(one_file_steps()).await,
         Ok(GrepBuildOutcome::BackfillRestarted { .. }),
@@ -377,7 +379,7 @@ async fn an_enable_that_loses_to_another_writers_enable_is_fenced() {
     let gated: SharedObjectStore = gate.clone();
     let host = GrepHost::new(&gated).await;
     let rival = GrepHost::new(&base).await;
-    let held = writer_session(&gated, &namespace_id);
+    let held = writer_session(&gated, &namespace_id).await;
     held.put_file("/claim", b"claim")
         .await
         .expect("the session claims the namespace with a commit");
@@ -416,7 +418,7 @@ async fn a_run_of_steps_that_another_writer_displaced_ends_fenced() {
     let namespace_id = namespace_id("displaced-steps");
     let _writer = seed(&base, &namespace_id, &["/a", "/b"]).await;
     let host = GrepHost::new(&base).await;
-    let held = writer_session(&base, &namespace_id);
+    let held = writer_session(&base, &namespace_id).await;
     assert_matches!(
         host.worker.enable(&held).await,
         Ok(GrepEnableOutcome::Enabled { .. })
@@ -504,7 +506,7 @@ async fn an_enable_whose_put_has_an_unknown_outcome_fails() {
     let host = GrepHost::new(&shared).await;
     // The session claims the namespace first, so the put that fails is the
     // enable's own.
-    let held = writer_session(&shared, &namespace_id);
+    let held = writer_session(&shared, &namespace_id).await;
     held.put_file("/claim", b"claim")
         .await
         .expect("the session claims the namespace with a commit");
@@ -539,6 +541,7 @@ async fn a_step_and_the_sessions_window_change_take_their_turns_in_the_lane() {
     let session = host
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open the session");
     host.worker.enable(&session).await.expect("enable");
     let window_ms = 2 * loonfs::GC_GRACE_WINDOW_MS;
@@ -630,6 +633,7 @@ async fn a_step_whose_turn_comes_after_the_sessions_disable_publishes_nothing() 
     let _session = host
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open the session");
     host.enable_of(&namespace_id).await.expect("enable");
 
@@ -637,6 +641,7 @@ async fn a_step_whose_turn_comes_after_the_sessions_disable_publishes_nothing() 
     let (lost, ()) = tokio::join!(
         async {
             host.steps_of(&namespace_id, 0)
+                .await
                 .build_step(one_file_steps())
                 .await
         },
@@ -721,7 +726,7 @@ async fn an_enable_or_disable_whose_put_loses_its_response_reads_back_whose_mani
         let other = GrepHost::new(&rival_store).await;
         // The host's session claims the namespace first, so the injected
         // failures hit the grep publications' puts.
-        let held = writer_session(&gated, &namespace_id);
+        let held = writer_session(&gated, &namespace_id).await;
         held.put_file("/claim", b"claim")
             .await
             .expect("the session claims the namespace with a commit");
@@ -771,7 +776,7 @@ async fn a_builder_builds_a_grep_step_through_a_reader_and_the_writer_installs_i
     let namespace_id = namespace_id("builder-step");
     let _writer = seed(&store, &namespace_id, &["/a", "/b"]).await;
     let host = GrepHost::new(&store).await;
-    let session = writer_session(&store, &namespace_id);
+    let session = writer_session(&store, &namespace_id).await;
     assert_matches!(
         host.enable_of(&namespace_id).await,
         Ok(GrepEnableOutcome::Enabled { .. })

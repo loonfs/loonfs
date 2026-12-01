@@ -40,7 +40,7 @@ async fn fixture(name: &str) -> Fixture {
         .create_namespace(&namespace_id)
         .await
         .expect("create");
-    let session = writer.open_namespace(&namespace_id).expect("open");
+    let session = writer.open_namespace(&namespace_id).await.expect("open");
     // A fold per commit leaves a delta run per commit, and a fold that a
     // host calls starts no compaction of the session's.
     for index in 0..2 * DEFAULT_MAX_DELTA_RUNS.get() {
@@ -281,7 +281,10 @@ async fn a_claim_between_the_build_and_the_install_installs_under_the_new_writer
     let fixture = fixture("claim-between").await;
     let build = fixture.build().await;
     let (_, third) = writer(&fixture.store, "builds-third").await;
-    let claimed = third.open_namespace(&fixture.namespace_id).expect("open");
+    let claimed = third
+        .open_namespace(&fixture.namespace_id)
+        .await
+        .expect("open");
     claimed
         .put_file("/third.txt", b"third")
         .await
@@ -309,7 +312,10 @@ async fn a_claim_between_the_build_and_the_install_installs_under_the_new_writer
 async fn a_result_planned_ahead_of_a_fenced_session_returns_writer_fenced() {
     let fixture = fixture("planned-ahead").await;
     let (_, third) = writer(&fixture.store, "builds-ahead").await;
-    let claimed = third.open_namespace(&fixture.namespace_id).expect("open");
+    let claimed = third
+        .open_namespace(&fixture.namespace_id)
+        .await
+        .expect("open");
     claimed
         .put_file("/ahead.txt", b"ahead")
         .await
@@ -422,7 +428,7 @@ async fn a_writer_that_doesnt_build_installs_a_builders_result() {
         .create_namespace(&namespace_id)
         .await
         .expect("create");
-    let session = writer.open_namespace(&namespace_id).expect("open");
+    let session = writer.open_namespace(&namespace_id).await.expect("open");
     for index in 0..2 * DEFAULT_MAX_DELTA_RUNS.get() {
         session
             .put_file(&format!("/note-{index}"), b"data")

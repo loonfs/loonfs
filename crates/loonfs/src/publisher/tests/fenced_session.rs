@@ -34,7 +34,7 @@ async fn superseded_session(
         .create_namespace(&namespace_id)
         .await
         .expect("create");
-    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     namespace
         .create_directory("/first")
         .await
@@ -48,6 +48,7 @@ async fn superseded_session(
         .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(&namespace_id)
+        .await
         .expect("rival session")
         .create_directory("/second")
         .await
@@ -88,7 +89,7 @@ async fn assert_old_handle_refuses_submission(delete: bool) {
     let first_error = discover_fence(&old).await;
     writer.drain().await.expect("fenced work ends");
     let publisher = &old.session().publisher;
-    let replacement = writer.open_namespace(old.id()).expect("replacement");
+    let replacement = writer.open_namespace(old.id()).await.expect("replacement");
     assert!(!Arc::ptr_eq(
         &publisher.state,
         &replacement.session().publisher.state
@@ -151,7 +152,7 @@ async fn a_fenced_session_starts_no_fold_or_compaction() {
     let (writer, old, _) = superseded_session(store.clone()).await;
     discover_fence(&old).await;
     writer.drain().await.expect("fenced work ends");
-    let replacement = writer.open_namespace(old.id()).expect("replacement");
+    let replacement = writer.open_namespace(old.id()).await.expect("replacement");
     let publisher = &old.session().publisher;
     let requests = store.counts();
     assert!(publisher.start_fold().is_none());
@@ -162,6 +163,7 @@ async fn a_fenced_session_starts_no_fold_or_compaction() {
     assert_eq!(
         maintenance
             .open_namespace(old.id())
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -221,7 +223,7 @@ async fn a_candidate_charged_before_fencing_is_refused_at_queue_insertion() {
         .expect("admit before fencing");
     discover_fence(&old).await;
     writer.drain().await.expect("fenced work ends");
-    let _replacement = writer.open_namespace(old.id()).expect("replacement");
+    let _replacement = writer.open_namespace(old.id()).await.expect("replacement");
     let (sender, _receiver) = oneshot::channel();
     let admission = publisher.admit(
         candidate.candidate.commit_id().clone(),
@@ -281,6 +283,7 @@ async fn a_fenced_session_refuses_its_queued_work_and_leaves_with_its_last_handl
     assert_eq!(
         writer
             .open_namespace(old.id())
+            .await
             .expect_err("queued work still belongs to old session")
             .code(),
         ErrorCode::WriterFenced
@@ -372,7 +375,7 @@ async fn a_compaction_unit_that_loses_its_put_to_a_claim_is_fenced_and_records_o
         .create_namespace(&namespace_id)
         .await
         .expect("create");
-    let old = writer.open_namespace(&namespace_id).expect("open");
+    let old = writer.open_namespace(&namespace_id).await.expect("open");
     for index in 0..loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS.get() + 2 {
         old.create_directory(&format!("/d{index}"))
             .await
@@ -388,6 +391,7 @@ async fn a_compaction_unit_that_loses_its_put_to_a_claim_is_fenced_and_records_o
         .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(&namespace_id)
+        .await
         .expect("rival session")
         .create_directory("/rival")
         .await

@@ -50,6 +50,7 @@ async fn a_streamed_put_holds_one_part_of_its_payload() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let payload = payload(PAYLOAD_BYTES);
 

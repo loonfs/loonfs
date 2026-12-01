@@ -34,6 +34,7 @@ fn a_writer_with_a_recorder_reports_stores_and_publications() {
         let namespace = fs
             .writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         for file in 0..writes {
             namespace

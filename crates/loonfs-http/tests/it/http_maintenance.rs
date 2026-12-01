@@ -257,6 +257,7 @@ async fn seed_with_a_departed_writer(
         .expect("create namespace");
     writer
         .open_namespace(namespace)
+        .await
         .expect("open namespace")
         .put_file(path, bytes)
         .await

@@ -270,7 +270,7 @@ async fn session_steps_finish_a_backfill_without_a_local_commit_before_closing()
         .create_namespace(&namespace_id)
         .await
         .expect("create");
-    let session = writer.open_namespace(&namespace_id).expect("open");
+    let session = writer.open_namespace(&namespace_id).await.expect("open");
     let files = super::super::MAX_GREP_STEPS_PER_INDEX_STEP + 4;
     for index in 0..files {
         session

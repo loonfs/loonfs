@@ -57,7 +57,7 @@ impl History {
             .with_actor(loonfs_test_support::test_actor());
         let [main_id, fork_id] = ["main", "main-fork"].map(namespace_id);
         runtime.create_namespace(&main_id).await.expect("main");
-        let main = runtime.open_namespace(&main_id).expect("open main");
+        let main = runtime.open_namespace(&main_id).await.expect("open main");
         main.put_file("/x.txt", b"base").await.expect("seed");
         set_attribute(&main, "/x.txt", "base").await;
         main.create_directory("/d").await.expect("seed a directory");
@@ -68,7 +68,10 @@ impl History {
             .fork_namespace(&main_id, &fork_id)
             .await
             .expect("fork");
-        let fork = runtime.open_namespace(&fork_id).expect("open the fork");
+        let fork = runtime
+            .open_namespace(&fork_id)
+            .await
+            .expect("open the fork");
         Self {
             _directory: directory,
             runtime,
@@ -93,6 +96,7 @@ impl History {
                     .expect("the rebase's new fork");
                 self.runtime
                     .open_namespace(&new_fork_id)
+                    .await
                     .expect("open the new fork")
             }
         };

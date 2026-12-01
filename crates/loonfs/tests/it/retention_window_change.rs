@@ -90,7 +90,10 @@ async fn fixture(name: &str, a_caches_manifests: bool, snapshot: bool) -> Fixtur
     )
     .await
     .expect("namespace");
-    let namespace = a.open_namespace(&namespace_id).expect("open namespace");
+    let namespace = a
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
     for index in 0..COMMITS {
         namespace
             .put_file(&format!("/{index}.txt"), b"file")
@@ -98,6 +101,7 @@ async fn fixture(name: &str, a_caches_manifests: bool, snapshot: bool) -> Fixtur
             .expect("put");
     }
     a.open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -136,6 +140,7 @@ impl Fixture {
     async fn set_window_in_b(&self, window_ms: Option<u64>) {
         self.b
             .open_namespace(&self.namespace_id)
+            .await
             .expect("open namespace")
             .set_retention_window(window_ms.map(window))
             .await
@@ -147,6 +152,7 @@ impl Fixture {
     async fn advance_by_window_in_a(&self) -> loonfs::Result<loonfs::AdvanceRetentionResponse> {
         self.a
             .open_namespace(&self.namespace_id)
+            .await
             .expect("open namespace")
             .advance_retention_floor_with_options(&AdvanceRetentionFloorOptions {
                 target: RetentionTarget::Window {},
@@ -273,6 +279,7 @@ async fn an_advance_after_a_takeover_returns_writer_fenced() {
     let b_session = fixture
         .b
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open the namespace in B");
     for index in 0..2 {
         b_session

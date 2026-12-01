@@ -96,6 +96,7 @@ async fn takeover(
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .create_directory("/a")
@@ -188,6 +189,7 @@ impl Takeover {
         let folded = self
             .writer
             .open_namespace(&self.namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -231,6 +233,7 @@ impl Takeover {
         self.peer(None)
             .await
             .open_namespace(&self.namespace_id)
+            .await
             .expect("open namespace")
             .put_file("/b", b"b")
             .await

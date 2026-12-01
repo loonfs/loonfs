@@ -87,6 +87,7 @@ async fn takeover(
         .expect("create namespace");
     let namespace_writer_a = writer_a
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer_a
         .put_file("/a1.txt", b"a")
@@ -96,6 +97,7 @@ async fn takeover(
     let namespace_writer_b = writer(store.clone(), "writer-b")
         .await
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace");
     let takeover = namespace_writer_b
         .put_file("/b1.txt", b"b")
@@ -183,6 +185,7 @@ async fn a_session_behind_another_writer(
         .expect("create namespace");
     let namespace_writer_a = writer_a
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer_a
         .put_file("/a1.txt", b"a")
@@ -190,6 +193,7 @@ async fn a_session_behind_another_writer(
         .expect("writer a puts a file");
     writer_a
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -201,6 +205,7 @@ async fn a_session_behind_another_writer(
     let namespace_writer_b = writer(store_b.clone(), "writer-b")
         .await
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer_b
         .put_file("/b1.txt", b"b")
@@ -241,6 +246,7 @@ async fn a_delete_after_another_writers_delete_is_fenced_and_a_new_session_finds
     );
     let retried = writer_a
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .delete()
         .await
@@ -363,6 +369,7 @@ async fn a_cached_view_at_the_boundary_loads_the_newest_manifest() {
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let put = |path: &'static str| namespace_writer.put_file(path, b"file");
     put("/file.txt").await.expect("commit file");
@@ -385,6 +392,7 @@ async fn a_cached_view_at_the_boundary_loads_the_newest_manifest() {
         writer.drain().await.expect("drain");
         writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -460,6 +468,7 @@ async fn a_refresh_probes_the_wal_before_the_manifest() {
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .put_file("/file.txt", b"file")
@@ -485,6 +494,7 @@ async fn a_refresh_probes_the_wal_before_the_manifest() {
         recording.inner().wait_until_blocked().await;
         writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -541,6 +551,7 @@ async fn a_warm_read_rediscovers_when_its_wal_probe_finds_a_collected_gap() {
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let put = |path: &'static str| namespace_writer.put_file(path, b"file");
     put("/cached.txt").await.expect("first put");
@@ -555,6 +566,7 @@ async fn a_warm_read_rediscovers_when_its_wal_probe_finds_a_collected_gap() {
     }
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -595,6 +607,7 @@ async fn fill_other(store: &SharedObjectStore, other_id: &NamespaceId) {
         .expect("create other namespace");
     setup
         .open_namespace(other_id)
+        .await
         .expect("open other namespace")
         .put_file("/large.bin", &[b'x'; 16 * 1024])
         .await
@@ -653,6 +666,7 @@ async fn a_read_after_a_write_sends_no_request_and_replays_nothing() {
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let reader = writer.read_only();
     let namespace = reader.namespace(&namespace_id);
@@ -726,6 +740,7 @@ async fn reads_after_maintenance_are_current_and_reuse_their_tail() {
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .put_file("/file.txt", b"file")
@@ -740,6 +755,7 @@ async fn reads_after_maintenance_are_current_and_reuse_their_tail() {
 
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -792,6 +808,7 @@ async fn read_pressure_leaves_an_idle_writer_tail_and_its_next_publish_replays_n
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for path in ["/first.txt", "/second.txt"] {
         namespace.put_file(path, b"warm").await.expect("warm put");

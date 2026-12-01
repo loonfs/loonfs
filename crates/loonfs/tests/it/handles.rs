@@ -96,6 +96,7 @@ fn writer_reader_and_maintenance_share_a_namespace_through_store_config() {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         namespace
             .put_file("/docs/hello.txt", b"hello")
@@ -163,6 +164,7 @@ fn standalone_reader_builds_without_writer_identity() {
             .expect("create namespace");
         let namespace_writer = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         namespace_writer
             .put_file("/docs/hello.txt", b"hello")
@@ -220,6 +222,7 @@ fn maintenance_invalidates_the_runtimes_shared_read_caches() {
             .expect("create namespace");
         let namespace_writer = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         let reader = writer.read_only();
         let namespace = reader.namespace(&namespace_id);
@@ -239,6 +242,7 @@ fn maintenance_invalidates_the_runtimes_shared_read_caches() {
             .expect("leave a tail below the threshold");
         let folded = maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -288,9 +292,11 @@ fn put_file_and_prepare_then_put_commit_equivalent_state() {
         let bytes = b"equivalent content";
         let prepared_namespace_writer = writer
             .open_namespace(&prepared_namespace)
+            .await
             .expect("open namespace");
         let simple_namespace_writer = writer
             .open_namespace(&simple_namespace)
+            .await
             .expect("open namespace");
         let commit_id = CommitId::parse("equivalent-put").expect("valid commit id");
         let options = PutFileOptions {
@@ -367,6 +373,7 @@ fn an_ordinary_writer_folds_on_its_own_without_scheduled_maintenance() {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         for round in 0..=(wal_tail_object_threshold() * 2) {
             namespace
@@ -427,6 +434,7 @@ fn a_commit_at_a_preexisting_write_stopped_tail_waits_for_the_fold_and_is_commit
             .expect("create namespace");
         let stalled_namespace_writer = stalled
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         let mut replay_options = CreateDirectoryOptions::default();
         replay_options.commit.commit_id =
@@ -454,6 +462,7 @@ fn a_commit_at_a_preexisting_write_stopped_tail_waits_for_the_fold_and_is_commit
             .with_actor(loonfs_test_support::test_actor());
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         blocking.block_next();
         let replay = namespace
@@ -537,6 +546,7 @@ fn a_failed_fold_preserves_the_write_stop_until_the_store_recovers() {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         // The seed leaves room for a few commits below the write stop. The
         // first of them starts the session's fold, which fails, and the rest
@@ -621,6 +631,7 @@ fn an_over_limit_commit_at_the_write_stop_is_refused_without_waiting_for_a_fold(
         blocking.arm();
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         let request = CommitIntent {
             commit_id: CommitId::parse("over-limit").expect("commit id"),
@@ -670,6 +681,7 @@ fn a_threshold_crossing_publish_returns_before_its_fold_completes() {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         loonfs_core::test_support::NamespaceFixture::new(
             blocking.inner(),
@@ -734,6 +746,7 @@ fn a_shut_down_writer_refuses_mutations_and_keeps_reading() {
             .expect("create namespace");
         let namespace_writer = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         namespace_writer
             .put_file("/docs/hello.txt", b"hello")
@@ -962,6 +975,7 @@ fn maintenance_snapshot_and_retention_are_explicit_one_shot_calls() {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         namespace
             .put_file("/docs/hello.txt", b"hello")
@@ -985,6 +999,7 @@ fn maintenance_snapshot_and_retention_are_explicit_one_shot_calls() {
         let maintenance = maintenance_runtime.clone();
         let snapshot = maintenance_runtime
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .create_snapshot_with_options(&loonfs::CreateSnapshotOptions {
                 name: Some("handle-snapshot".to_owned()),
@@ -995,6 +1010,7 @@ fn maintenance_snapshot_and_retention_are_explicit_one_shot_calls() {
         assert!(snapshot.snapshot_id.manifest_no() > ManifestNo(0));
         let retention = maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .advance_retention_floor()
             .await
@@ -1033,6 +1049,7 @@ async fn namespace_deletion_drops_cached_reads_even_when_its_answer_is_lost() {
             .expect("namespace");
         let namespace_writer = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         namespace_writer
             .put_file("/file", b"data")
@@ -1040,6 +1057,7 @@ async fn namespace_deletion_drops_cached_reads_even_when_its_answer_is_lost() {
             .expect("put");
         writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await

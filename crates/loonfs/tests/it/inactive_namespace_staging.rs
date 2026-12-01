@@ -182,6 +182,7 @@ async fn assert_every_staging_commits(harness: &Harness, namespace_id: &Namespac
     let namespace = harness
         .writer
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace");
     namespace.put_file("/put", BYTES).await.expect("put a file");
     namespace
@@ -272,6 +273,7 @@ async fn staging_waits_until_an_interrupted_create_finishes() {
         let namespace = harness
             .writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
 
         assert_every_staging_is_refused(
@@ -312,6 +314,7 @@ async fn staging_is_refused_after_a_delete() {
     let namespace = harness
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let token = issue_token(&harness, &namespace).await;
     let redeemed = namespace
@@ -354,6 +357,7 @@ async fn inline_content_is_prepared_and_its_commit_is_refused_while_a_create_is_
     let namespace = harness
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     let prepared = namespace

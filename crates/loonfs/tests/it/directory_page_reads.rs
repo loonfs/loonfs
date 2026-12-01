@@ -48,6 +48,7 @@ async fn directory_pages_read_no_child_inode_or_revision_rows() {
         .expect("namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .create_directory("/files")
@@ -55,6 +56,7 @@ async fn directory_pages_read_no_child_inode_or_revision_rows() {
         .expect("directory");
     maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -72,6 +74,7 @@ async fn directory_pages_read_no_child_inode_or_revision_rows() {
         }
         maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -81,6 +84,7 @@ async fn directory_pages_read_no_child_inode_or_revision_rows() {
         if replaced % 25 == 24 {
             maintenance
                 .open_namespace(&namespace_id)
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await
@@ -101,6 +105,7 @@ async fn directory_pages_read_no_child_inode_or_revision_rows() {
     }
     maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -225,6 +230,7 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
         .expect("namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let prepared = namespace_writer
         .prepare_content(b"x")
@@ -265,6 +271,7 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
             .expect("commit tree batch");
         maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -272,6 +279,7 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
     }
     let report = maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due(&MaintenanceCancellation::new())
         .await

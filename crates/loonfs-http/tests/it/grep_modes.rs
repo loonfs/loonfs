@@ -251,6 +251,7 @@ async fn serving_and_maintaining_enables_queries_and_disables_per_namespace() {
         .http
         .runtime
         .open_namespace(&namespace_id)
+        .await
         .expect("open the namespace on the server's runtime")
         .put_file("/note.txt", b"automatic needle\n")
         .await
@@ -360,8 +361,11 @@ async fn one_round_after_restart_resumes_stale_and_mid_backfill_namespaces() {
             .await
             .expect("create namespace");
     }
-    let stale_writer = writer.open_namespace(&stale).expect("open namespace");
-    let backfill_writer = writer.open_namespace(&backfill).expect("open namespace");
+    let stale_writer = writer.open_namespace(&stale).await.expect("open namespace");
+    let backfill_writer = writer
+        .open_namespace(&backfill)
+        .await
+        .expect("open namespace");
     stale_writer
         .put_file("/indexed.txt", b"indexed before restart\n")
         .await
@@ -444,6 +448,7 @@ async fn an_invalid_grep_pattern_reports_the_pattern_param() {
     let session = grep_writer(&store, "bad-pattern-grep-worker")
         .await
         .open_namespace(&namespace_id)
+        .await
         .expect("open the namespace");
     worker.enable(&session).await.expect("enable grep");
     drive_worker_to_current(&worker, &session, GramIndexBuildPolicy::default()).await;
@@ -475,6 +480,7 @@ async fn a_server_that_serves_no_queries_keeps_the_index_built() {
     let (store, writer, namespace_id) = seed_namespace(temp_dir.path(), "maintain-only").await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let (router, server) = app(test_config(temp_dir.path(), Some(false))).await;
     assert!(maintains_grep_index(&server));
@@ -548,6 +554,7 @@ async fn a_server_without_rounds_builds_the_index_of_its_own_sessions() {
     let (store, writer, namespace_id) = seed_namespace(temp_dir.path(), "no-round").await;
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/note.txt", b"unindexed needle\n")
         .await

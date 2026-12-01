@@ -480,6 +480,7 @@ async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_p
         server
             .maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -714,6 +715,7 @@ async fn session_steps_keep_a_fenced_session_and_close_the_session_of_a_deleted_
     held.put_file("/mine", b"data").await.expect("publish");
     other
         .open_namespace(&fenced)
+        .await
         .expect("open the other writer's session")
         .put_file("/theirs", b"data")
         .await
@@ -864,6 +866,7 @@ async fn a_session_stays_fenced_after_its_index_step_finds_another_runtimes_dele
         .with_actor(loonfs_test_support::test_actor());
     other
         .open_namespace(&namespace_id)
+        .await
         .expect("open the other runtime's session")
         .delete()
         .await
@@ -974,7 +977,7 @@ async fn a_session_that_maintained_itself_leaves_the_session_steps_nothing_to_do
         .create_namespace(&namespace_id)
         .await
         .expect("create");
-    let held = runtime.open_namespace(&namespace_id).expect("open");
+    let held = runtime.open_namespace(&namespace_id).await.expect("open");
     held.put_file("/note", b"data").await.expect("publish");
     runtime.drain().await.expect("self-maintenance finishes");
     let recorder = loonfs::metrics::DefaultMetricsRecorder::new();

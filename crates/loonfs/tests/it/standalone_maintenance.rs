@@ -36,6 +36,7 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .put_file("/file.txt", b"body")
@@ -86,6 +87,7 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
     clock.set_ms(COMMITTED_AT_MS + fold_age_ms - 1);
     maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due(&cancellation)
         .await
@@ -98,6 +100,7 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
     clock.set_ms(COMMITTED_AT_MS + fold_age_ms);
     patient
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due(&cancellation)
         .await
@@ -109,6 +112,7 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
     );
     maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due(&cancellation)
         .await
@@ -117,6 +121,7 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
     assert_eq!(folded.wal_tail_objects, 0, "{folded:?}");
     maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due(&cancellation)
         .await
@@ -150,6 +155,7 @@ async fn injected_wall_time_collects_objects_the_system_clock_keeps() {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     assert_eq!(
         namespace
@@ -175,6 +181,7 @@ async fn injected_wall_time_collects_objects_the_system_clock_keeps() {
     let future = future_runtime.clone();
     let snapshot = future_runtime
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .create_snapshot_with_options(&CreateSnapshotOptions {
             name: Some("pinned".to_owned()),

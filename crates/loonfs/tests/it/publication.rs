@@ -54,6 +54,7 @@ async fn park_two_puts(temp_dir: &Path) -> ParkedPuts {
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     // Stage the second put's content while the store is unblocked: once

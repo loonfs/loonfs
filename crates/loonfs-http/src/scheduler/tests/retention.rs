@@ -80,6 +80,7 @@ impl SchedulerServer {
     pub(super) async fn commit(&self, namespace_id: &NamespaceId, path: &str) -> CommitSeq {
         self.runtime
             .open_namespace(namespace_id)
+            .await
             .expect("open the namespace")
             .put_file(path, b"history")
             .await
@@ -116,6 +117,7 @@ async fn seed_history(server: &SchedulerServer) -> History {
     server
         .runtime
         .open_namespace(&deleted)
+        .await
         .expect("open the namespace")
         .delete()
         .await
@@ -132,6 +134,7 @@ async fn seed_history(server: &SchedulerServer) -> History {
         server
             .maintenance
             .open_namespace(namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -206,6 +209,7 @@ async fn seed_two_commits(
         server
             .maintenance
             .open_namespace(namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -277,6 +281,7 @@ async fn each_round_uses_the_window_that_the_namespace_has_when_the_round_runs()
         server
             .maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .set_retention_window(window_ms.map(window))
             .await
@@ -385,6 +390,7 @@ async fn a_fenced_job_fails_and_the_host_claims_nothing() {
             .with_actor(loonfs_test_support::test_actor());
         other
             .open_namespace(&namespace_id)
+            .await
             .expect("open")
             .put_file("/theirs.txt", b"theirs")
             .await
@@ -500,6 +506,7 @@ async fn a_round_without_jobs_moves_no_floor_and_opens_no_session() {
     server
         .maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -552,6 +559,7 @@ async fn a_failing_advance_fails_once_per_round_until_it_succeeds() {
     server
         .maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -617,6 +625,7 @@ async fn an_idle_round_costs_the_same_requests_whichever_window_applies() {
             .expect("create the namespace");
         writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open the namespace")
             .put_file("/old.txt", b"history")
             .await
@@ -624,6 +633,7 @@ async fn an_idle_round_costs_the_same_requests_whichever_window_applies() {
         writer.drain().await.expect("drain");
         writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -756,6 +766,7 @@ async fn a_rounds_advance_publishes_its_floor_as_the_namespaces_writer() {
         server
             .maintenance
             .open_namespace(namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -766,6 +777,7 @@ async fn a_rounds_advance_publishes_its_floor_as_the_namespaces_writer() {
     server
         .maintenance
         .open_namespace(&recent_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -842,6 +854,7 @@ async fn folded_history(name: &str) -> FoldedHistory {
     seeding
         .maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -894,6 +907,7 @@ async fn a_snapshot_of_a_tail_of_only_fences_neither_folds_nor_claims() {
     claiming
         .maintenance
         .open_namespace(&history.namespace_id)
+        .await
         .expect("open namespace")
         .set_retention_window(Some(window(2 * WINDOW_MS)))
         .await
@@ -909,6 +923,7 @@ async fn a_snapshot_of_a_tail_of_only_fences_neither_folds_nor_claims() {
     fenced
         .maintenance
         .open_namespace(&history.namespace_id)
+        .await
         .expect("open namespace")
         .create_snapshot()
         .await

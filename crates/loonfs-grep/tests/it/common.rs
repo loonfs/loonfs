@@ -91,17 +91,21 @@ pub(crate) fn share_writer(store: &SharedObjectStore, writer: &LoonFs<Writable>)
 
 /// Opens `namespace_id` on the one writable runtime of `store` (see
 /// [`shared_writer`]), which a grep host on `store` registered.
-pub(crate) fn writer_session(
+pub(crate) async fn writer_session(
     store: &SharedObjectStore,
     namespace_id: &NamespaceId,
 ) -> Namespace<Writable> {
-    let writers = SHARED_WRITERS.lock().expect("the shared writers lock");
-    let (_, writer, _) = writers
+    let writer = SHARED_WRITERS
+        .lock()
+        .expect("the shared writers lock")
         .iter()
         .find(|(shared, _, _)| Arc::ptr_eq(shared, store))
-        .expect("a grep host on the store registered its writer");
+        .expect("a grep host on the store registered its writer")
+        .1
+        .clone();
     writer
         .open_namespace(namespace_id)
+        .await
         .expect("open the namespace's writer session")
 }
 
@@ -177,13 +181,13 @@ impl GrepHost {
     /// the writer session of the store's one writable runtime (see
     /// [`writer_session`]), so the worker publishes as the namespace's
     /// writer.
-    pub(crate) fn steps_of(
+    pub(crate) async fn steps_of(
         &self,
         namespace_id: &NamespaceId,
         publish_interval_ms: u64,
     ) -> GrepSteps<'_, SharedObjectStore> {
         self.worker.steps(
-            &writer_session(&self.store, namespace_id),
+            &writer_session(&self.store, namespace_id).await,
             publish_interval_ms,
         )
     }
@@ -195,7 +199,7 @@ impl GrepHost {
         namespace_id: &NamespaceId,
     ) -> loonfs_grep::Result<GrepEnableOutcome> {
         self.worker
-            .enable(&writer_session(&self.store, namespace_id))
+            .enable(&writer_session(&self.store, namespace_id).await)
             .await
     }
 
@@ -206,7 +210,7 @@ impl GrepHost {
         namespace_id: &NamespaceId,
     ) -> loonfs_grep::Result<GrepDisableOutcome> {
         self.worker
-            .disable(&writer_session(&self.store, namespace_id))
+            .disable(&writer_session(&self.store, namespace_id).await)
             .await
     }
 
@@ -271,7 +275,9 @@ impl GrepHost {
         namespace_id: &NamespaceId,
         captured_seq: CommitSeq,
     ) -> Result<GrepIndexStatus, GrepError> {
-        let mut steps = self.steps_of(namespace_id, DEFAULT_GREP_PUBLISH_INTERVAL_MS);
+        let mut steps = self
+            .steps_of(namespace_id, DEFAULT_GREP_PUBLISH_INTERVAL_MS)
+            .await;
         loop {
             let status = match steps.pending_status() {
                 Some(status) => status.clone(),
@@ -377,12 +383,14 @@ pub(crate) async fn publish_grep_entry(
 ) {
     let basis = maintenance
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace")
         .load_extension_basis()
         .await
         .expect("load the basis");
     let published = maintenance
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace")
         .install(loonfs::Build::Extension(
             loonfs::engine::ExtensionBuild::new(
@@ -413,7 +421,10 @@ pub(crate) async fn writable_namespace(
         .create_namespace(namespace_id)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     (writer, namespace)
 }
 
@@ -433,10 +444,12 @@ pub(crate) async fn drive_worker_step(
     policy: GramIndexBuildPolicy,
 ) {
     host.steps_of(namespace_id, 0)
+        .await
         .build_step(policy)
         .await
         .expect("grep build step");
     host.steps_of(namespace_id, 0)
+        .await
         .reorganize_step(policy)
         .await
         .expect("grep reorganize step");
@@ -450,11 +463,13 @@ pub(crate) async fn drive_worker_to_current(
     for _ in 0..512 {
         let build = host
             .steps_of(namespace_id, 0)
+            .await
             .build_step(policy)
             .await
             .expect("grep build step");
         let reorganize = host
             .steps_of(namespace_id, 0)
+            .await
             .reorganize_step(policy)
             .await
             .expect("grep reorganize step");
@@ -510,7 +525,10 @@ pub(crate) async fn fold_wal_and_advance_retention(
     namespace_id: &NamespaceId,
 ) -> CommitSeq {
     let (writer, clock) = shared_writer(store).await;
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     namespace
         .maintain_metadata_while_due_with_options(
             &loonfs::MaintenanceCancellation::new(),

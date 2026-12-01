@@ -55,6 +55,7 @@ async fn session_one_fold_short<S: ObjectStore + ?Sized>(
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for write in 0..DEFAULT_MIN_COMPACTION_RUNS.get() {
         let runs = current_manifest(store, &namespace_id)
@@ -553,7 +554,7 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
         .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     let every_object = crate::MaintainMetadataOptions {
         max_wal_tail_objects: NonZeroU64::MIN,
     };
@@ -623,7 +624,7 @@ async fn a_metadata_call_that_doesnt_build_returns_the_refusal_of_a_closing_sess
         .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     namespace
         .put_file("/file", b"body")
         .await
@@ -782,7 +783,7 @@ async fn a_cancelled_unit_waiting_for_the_lane_returns_without_its_turn() {
         .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     for write in 0.. {
         let runs = current_manifest(store.inner().inner(), &namespace_id)
             .await
@@ -994,6 +995,7 @@ async fn closing_a_session_does_not_wait_for_another_sessions_compaction() {
 
     let reopened = writer
         .open_namespace(closing.id())
+        .await
         .expect("reopen the closed namespace");
     write_and_settle(&writer, &reopened, "/after-close").await;
     assert!(

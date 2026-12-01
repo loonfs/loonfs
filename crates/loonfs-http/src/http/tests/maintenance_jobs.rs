@@ -73,7 +73,10 @@ async fn write_delta_runs(store: SharedObjectStore, namespaces: &[&NamespaceId])
             .create_namespace(namespace_id)
             .await
             .expect("create namespace");
-        let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+        let namespace = writer
+            .open_namespace(namespace_id)
+            .await
+            .expect("open namespace");
         for index in 0..DEFAULT_MAX_DELTA_RUNS.get() + 2 {
             namespace
                 .put_file(&format!("/file-{index}"), b"body")
@@ -82,6 +85,7 @@ async fn write_delta_runs(store: SharedObjectStore, namespaces: &[&NamespaceId])
             // Each fold publishes the commit as its own delta run.
             maintenance
                 .open_namespace(namespace_id)
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await
@@ -256,6 +260,7 @@ async fn runtime_jobs_and_the_due_report_return_fixed_codes_for_a_missing_and_a_
     state
         .runtime
         .open_namespace(&deleted)
+        .await
         .expect("open namespace")
         .delete()
         .await
@@ -489,7 +494,10 @@ async fn a_maintenance_job_for_a_namespace_another_runtime_writes_claims_it() {
         .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    let session = other.open_namespace(&namespace_id).expect("open namespace");
+    let session = other
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
     session
         .put_file("/tail.txt", b"tail")
         .await
@@ -653,7 +661,10 @@ async fn an_enable_that_doesnt_build_leaves_no_session() {
     let namespace = namespace_id("indexed-elsewhere");
     write_one_folded_commit(store.clone(), &namespace).await;
     let enabler = loonfs::test_support::writer(store.clone(), "enabler").await;
-    let enabled = enabler.open_namespace(&namespace).expect("open namespace");
+    let enabled = enabler
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     GrepWorker::new(
         enabler.object_store(),
         enabler.read_only(),
@@ -691,7 +702,10 @@ async fn write_one_folded_commit(store: SharedObjectStore, namespace_id: &Namesp
         .create_namespace(namespace_id)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     namespace
         .put_file("/file", b"body")
         .await
@@ -1297,7 +1311,10 @@ async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
     // Another runtime publishes the large entry and shuts down, so the
     // test's app has no session of the namespace when the job arrives.
     let seed = loonfs::test_support::writer(store.clone(), "large-entry-seed").await;
-    let handle = seed.open_namespace(&namespace).expect("open namespace");
+    let handle = seed
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     let basis = handle.load_extension_basis().await.expect("basis");
     let installed = handle
         .install(Build::Extension(loonfs::engine::ExtensionBuild::new(
@@ -1433,6 +1450,7 @@ async fn an_install_job_refuses_foreign_outputs_and_meets_a_missing_or_deleted_n
     state
         .runtime
         .open_namespace(&namespace)
+        .await
         .expect("open namespace")
         .delete()
         .await

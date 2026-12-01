@@ -90,7 +90,10 @@ async fn commit_through_the_stale_session(
         .create_namespace(&namespace_id)
         .await
         .expect("create");
-    let session = runtime_a.open_namespace(&namespace_id).expect("open in A");
+    let session = runtime_a
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open in A");
     session
         .put_file("/before.txt", b"before")
         .await
@@ -99,6 +102,7 @@ async fn commit_through_the_stale_session(
     let runtime_b = writer(store.clone(), &format!("{name}-b")).await;
     runtime_b
         .open_namespace(&namespace_id)
+        .await
         .expect("open in B")
         .delete()
         .await

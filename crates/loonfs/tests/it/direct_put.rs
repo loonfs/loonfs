@@ -113,7 +113,7 @@ fn direct_put_upload_flow_validates_durable_object_on_complete() {
     block_on(direct_store.put_if_absent(&begin.object_key, Bytes::copy_from_slice(bytes)))
         .expect("write direct object");
 
-    let namespace = fs.namespace_writer(&namespace_id).expect("open namespace");
+    let namespace = block_on(fs.namespace_writer(&namespace_id)).expect("open namespace");
     let completed = block_on(namespace.complete_upload(
         &begin.session.upload_id,
         CompleteUploadBody::DirectPut { content: claim },
@@ -245,10 +245,7 @@ fn direct_put_completion_reports_a_failed_read_back_as_a_store_failure() {
 
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace = block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     let claim = direct_put_claim(bytes);
     let begin =
         block_on(fs.create_direct_put_upload_target(&namespace_id)).expect("begin direct put");
@@ -364,6 +361,7 @@ fn path_mutations_return_the_commit_id_they_committed_under() {
         let namespace = fs
             .writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
 
         let commit_id = CommitId::parse("retry-key-1").expect("valid commit id");
@@ -412,6 +410,7 @@ fn concurrent_puts_coalesce_into_one_wal_object() {
         let namespace_writer = fs
             .writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
 
         // Stage every file's content first: a put publishes only after its
@@ -475,7 +474,10 @@ fn concurrent_puts_coalesce_into_one_wal_object() {
         let put_b = admitted_put("batch-b", "/docs/b.txt", content_b);
         let put_c = admitted_put("batch-c", "/docs/c.txt", content_c);
         let put_d = admitted_put("batch-d", "/docs/d.txt", content_d);
-        let namespace_writer = fs.namespace_writer(&namespace_id).expect("open namespace");
+        let namespace_writer = fs
+            .namespace_writer(&namespace_id)
+            .await
+            .expect("open namespace");
 
         let puts = tokio::join!(
             namespace_writer.commit_candidate(CommitCandidate::prepared(put_a.0, put_a.1)),
@@ -751,6 +753,7 @@ async fn a_deleted_namespace_refuses_upload_calls_but_still_aborts() {
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let staged = namespace.create_upload().await.expect("begin upload");
     namespace

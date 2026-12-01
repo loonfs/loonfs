@@ -650,7 +650,7 @@ async fn a_deletion_of_an_initializing_namespace_publishes_its_tombstone() {
         .await
         .expect_err("the member entry write fails");
     store.clear();
-    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     namespace.delete().await.expect("the deletion");
     assert!(newest_manifest(store.as_ref(), &namespace_id)
         .await
@@ -672,7 +672,7 @@ async fn a_stale_deletion_on_a_session_without_an_epoch_folds_once() {
     let (_seeded, _publisher) = seeded_publisher(store.clone(), &namespace_id).await;
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let writer = test_writer_with_cache(store, MetadataCache::default(), recorder.clone()).await;
-    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     assert!(matches!(
         *namespace.session().publisher.lane.session_status().lock(),
         WriterSessionStatus::Unacquired

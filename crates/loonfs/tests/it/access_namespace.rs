@@ -90,9 +90,18 @@ async fn namespace_operations_need_an_administrator_or_the_service_context() {
     root.fork_namespace(&namespace, &fork)
         .await
         .expect("root fork");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
-    let root_namespace_writer = root.open_namespace(&namespace).expect("open namespace");
-    let member_namespace_writer = member.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
+    let root_namespace_writer = root
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
+    let member_namespace_writer = member
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     member_fork_namespace
         .stat("/")
         .await
@@ -143,7 +152,7 @@ async fn commit_as(
     subject: Subject,
     operation: FilesystemOperation,
 ) -> Result<loonfs_types::Commit, loonfs::Error> {
-    let namespace_writer = writer.open_namespace(namespace)?;
+    let namespace_writer = writer.open_namespace(namespace).await?;
     namespace_writer
         .commit(
             CommitIntent::single(
@@ -171,7 +180,10 @@ fn create_directory(path: &str) -> FilesystemOperation {
 async fn the_service_context_sets_the_administrators() {
     let (_temp_dir, writer, namespace) = create_namespace().await;
     let namespace_reader = writer.namespace(&namespace);
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     commit_as(
         &writer,
         &namespace,
@@ -270,7 +282,10 @@ async fn a_revoked_administrator_cannot_delete_a_snapshot_through_the_former_wri
     })
     .await;
     let root = writer.with_context(subject("prn_root").into());
-    let namespace_writer = root.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = root
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     let snapshot = namespace_writer
         .create_snapshot_with_options(&CreateSnapshotOptions {
             name: Some("protected".to_owned()),
@@ -339,7 +354,10 @@ async fn a_revoked_administrator_cannot_delete_a_snapshot_through_the_former_wri
 async fn a_scoped_writer_uses_its_subject_for_commits_and_the_actor_owns_its_uploads() {
     let (_directory, writer, namespace) = create_namespace().await;
     let scoped = writer.with_context(subject("prn_root").into());
-    let scoped_namespace_writer = scoped.open_namespace(&namespace).expect("open namespace");
+    let scoped_namespace_writer = scoped
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     scoped_namespace_writer
         .put_file("/scoped", b"bytes")
         .await
@@ -373,7 +391,10 @@ async fn snapshot_after_administrator_change() -> (
     let (directory, writer, namespace) = create_namespace().await;
     let root = writer.with_context(subject("prn_root").into());
     let namespace_reader = root.namespace(&namespace);
-    let namespace_writer = root.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = root
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     namespace_writer
         .put_file("/file", b"snapshot payload")
         .await
@@ -509,6 +530,7 @@ async fn a_snapshot_without_a_session_checks_rights_at_the_head_it_captures() {
     let fold = || async {
         writer
             .open_namespace(&namespace)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -591,6 +613,7 @@ async fn a_writer_sessions_snapshot_checks_rights_at_the_manifest_it_captures() 
     let root = snapshotter
         .with_context(subject("prn_root").into())
         .open_namespace(&namespace)
+        .await
         .expect("open namespace");
 
     gate.block_next();

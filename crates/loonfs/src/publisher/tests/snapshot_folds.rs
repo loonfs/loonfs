@@ -50,11 +50,14 @@ async fn writer_over(
 
 /// Starts a snapshot and a fork of the current head of `namespace_id`, each
 /// on its own task, in that order.
-fn start_creations(
+async fn start_creations(
     writer: &crate::LoonFs<crate::Writable>,
     namespace_id: &NamespaceId,
 ) -> Vec<JoinHandle<crate::Result<()>>> {
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     let fork_writer = writer.clone();
     let source = namespace_id.clone();
     let target = NamespaceId::parse(format!("{namespace_id}-fork")).expect("fork namespace id");
@@ -102,6 +105,7 @@ async fn creations_wait_for_a_fold_permit_when_they_fold() {
     seed_unfolded_tail(store.as_ref(), &unfolded).await;
     let snapshot = writer
         .open_namespace(&folded)
+        .await
         .expect("open namespace")
         .create_snapshot_with_options(&crate::CreateSnapshotOptions {
             name: Some("fork-basis".to_owned()),
@@ -114,8 +118,8 @@ async fn creations_wait_for_a_fold_permit_when_they_fold() {
     assert_eq!(wal_tail_objects(store.as_ref(), &folded).await, 0);
 
     let permits = hold_every_fold_permit(&writer).await;
-    let mut creations = start_creations(&writer, &unfolded);
-    creations.extend(start_creations(&writer, &folded));
+    let mut creations = start_creations(&writer, &unfolded).await;
+    creations.extend(start_creations(&writer, &folded).await);
     // A snapshot of a tail with a commit folds under its namespace's fold
     // lock, and a fork folds the source's tail into itself without that
     // lock, so the snapshot and the fork of the unfolded namespace both wait
@@ -167,10 +171,10 @@ async fn creations_started_together_fold_one_at_a_time_at_a_limit_of_one() {
     }
 
     store.reset_peak();
-    let creations = namespaces
-        .iter()
-        .flat_map(|namespace_id| start_creations(&writer, namespace_id))
-        .collect::<Vec<_>>();
+    let mut creations = Vec::new();
+    for namespace_id in &namespaces {
+        creations.extend(start_creations(&writer, namespace_id).await);
+    }
     finish(creations).await;
 
     assert_eq!(
@@ -201,6 +205,7 @@ async fn dropped_creations_return_their_fold_permits() {
     store.block_next();
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let snapshot = tokio::spawn(async move { namespace.create_snapshot().await.map(|_| ()) });
     store.wait_until_blocked().await;

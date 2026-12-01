@@ -51,6 +51,7 @@ async fn fixture(
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     Fixture {
         _directory: directory,
@@ -370,6 +371,7 @@ async fn another_namespace_publishes_while_a_commit_waits_at_the_write_stop() {
     let other = fixture
         .writer
         .open_namespace(&other_id)
+        .await
         .expect("open the other namespace");
     let commit = start_commit_at_the_write_stop(&fixture).await;
 
@@ -483,6 +485,7 @@ async fn an_unknown_outcome_before_the_write_stop_keeps_outcome_unknown() {
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     seed_wal_tail(failing.inner(), &namespace_id, MAX_UNFOLDED_WAL_OBJECTS - 2).await;
 

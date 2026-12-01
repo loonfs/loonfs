@@ -302,6 +302,7 @@ async fn seed(store: &SharedObjectStore, shape: &Shape) {
         }
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         namespace
             .commit_candidate(shape.candidate(
@@ -314,6 +315,7 @@ async fn seed(store: &SharedObjectStore, shape: &Shape) {
             .expect("seed commit");
         maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .maintain_metadata_while_due_with_options(
                 &loonfs::MaintenanceCancellation::new(),

@@ -164,6 +164,7 @@ async fn planless_scan_returns_exact_materialized_and_wal_boundary_revisions_onc
     let namespace = fixture
         .writer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .put_file("/materialized.txt", b"x materialized\n")
@@ -173,6 +174,7 @@ async fn planless_scan_returns_exact_materialized_and_wal_boundary_revisions_onc
     fixture
         .maintenance
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due_with_options(
             &loonfs::MaintenanceCancellation::new(),
@@ -238,6 +240,7 @@ async fn planless_scan_deduplicates_an_inode_revised_across_materialization() {
     let namespace = fixture
         .writer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .put_file("/overlap.txt", b"x materialized revision\n")
@@ -246,6 +249,7 @@ async fn planless_scan_deduplicates_an_inode_revised_across_materialization() {
     fixture
         .maintenance
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due_with_options(
             &loonfs::MaintenanceCancellation::new(),

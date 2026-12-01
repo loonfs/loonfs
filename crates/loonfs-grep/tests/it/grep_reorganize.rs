@@ -158,6 +158,7 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
     recording.reset();
     let outcome = host
         .steps_of(&namespace_id, 0)
+        .await
         .reorganize_step(GramIndexBuildPolicy {
             max_delta_runs: nonzero_usize(8),
             max_decoded_input_rows_per_step: nonzero_usize(65_536),

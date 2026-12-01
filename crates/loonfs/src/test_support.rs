@@ -78,7 +78,7 @@ pub async fn advance_retention_floor_past_the_grace_window(
     namespace_id: &crate::NamespaceId,
 ) -> crate::Result<crate::AdvanceRetentionResponse> {
     let (runtime, clock) = writer_with_offset_clock(store, "retention-advance").await;
-    let namespace = runtime.open_namespace(namespace_id)?;
+    let namespace = runtime.open_namespace(namespace_id).await?;
     let advanced = clock
         .past_the_grace_window(async {
             namespace.fold_wal().await?;
@@ -142,6 +142,7 @@ pub async fn set_root_access(
     );
     writer
         .open_namespace(namespace_id)
+        .await
         .expect("open the namespace")
         .with_actor(test_actor())
         .update_access(

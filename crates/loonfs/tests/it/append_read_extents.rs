@@ -33,6 +33,7 @@ async fn warm_read_of_an_appended_file_gets_every_extent_at_once() {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let maintenance = writer.clone();
     let mut expected = Vec::new();
@@ -46,6 +47,7 @@ async fn warm_read_of_an_appended_file_gets_every_extent_at_once() {
         expected.extend_from_slice(&line);
         maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await

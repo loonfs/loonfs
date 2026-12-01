@@ -279,7 +279,10 @@ async fn expected_typed_errors_use_debug_or_warn_and_keep_completion_fields() {
         .create_namespace(&namespace)
         .await
         .expect("create namespace");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     let upload = namespace_writer
         .create_upload()
         .await
