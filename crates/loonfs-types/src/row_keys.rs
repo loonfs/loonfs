@@ -955,7 +955,7 @@ mod tests {
                         extents: vec![crate::ContentExtent {
                             content_id: crate::ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff")
                                 .expect("content id"),
-                            object: crate::ExtentObject::Whole,
+                            object: crate::ExtentObject::Whole {},
                             object_bytes: 5,
                             object_checksum: crate::Checksum::crc64nvme(b""),
                             offset: 0,

@@ -94,7 +94,7 @@ impl<M: Mechanics, R: Resolver> MergeSession<M, R> {
                         NextMergeRangeOutcome::Unknown => {
                             break 'recover MergeSessionStatus::Failed {
                                 fork_id: new_fork.namespace_id.clone(),
-                                failure: MergeFailure::UnknownRangeOutcome,
+                                failure: MergeFailure::UnknownRangeOutcome {},
                                 reports: Vec::new(),
                             };
                         }
@@ -120,7 +120,7 @@ impl<M: Mechanics, R: Resolver> MergeSession<M, R> {
                 status_after_range(&fork_id, range.source_head_seq, &range.outcome, &[])
             };
             let status = match status {
-                MergeSessionStatus::Merged => {
+                MergeSessionStatus::Merged {} => {
                     status_with_nothing_left(
                         &mechanics,
                         &namespace_id,
@@ -148,7 +148,7 @@ impl<M: Mechanics, R: Resolver> MergeSession<M, R> {
             let Some(new_fork_id) = new_fork_id(&new_fork_ids) else {
                 break MergeSessionStatus::Failed {
                     fork_id: fork_id.clone(),
-                    failure: MergeFailure::NewForkLimit,
+                    failure: MergeFailure::NewForkLimit {},
                     reports: Vec::new(),
                 };
             };

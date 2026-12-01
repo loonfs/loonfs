@@ -101,7 +101,7 @@ fn compacted_bindings_state() -> MetadataState {
     }
     builder.push_direntry_binding(binding(ROOT, KEEP, "keep", 1));
     builder.push_direntry_binding(DirentryBindingRecord {
-        state: DirentryBindingState::Unbound,
+        state: DirentryBindingState::Unbound {},
         ..binding(ROOT, KEEP, "keep", 5)
     });
     builder.push_direntry_binding(binding(KEEP, KEPT_FILE, "a.txt", 1));

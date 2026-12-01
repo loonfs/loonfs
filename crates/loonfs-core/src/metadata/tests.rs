@@ -86,7 +86,7 @@ fn unbound(
     delta_index: u32,
 ) -> DirentryBindingRecord {
     DirentryBindingRecord {
-        state: loonfs_types::format::manifest::DirentryBindingState::Unbound,
+        state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},
         ..bound(parent, name_key, name_key, child, kind, seq, delta_index)
     }
 }

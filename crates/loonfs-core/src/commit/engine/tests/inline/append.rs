@@ -511,7 +511,7 @@ async fn appends_reject_a_base_in_another_store_algorithm() {
                         creator_namespace_id: namespace_id.clone(),
                         extents: vec![loonfs_types::ContentExtent {
                             content_id,
-                            object: loonfs_types::ExtentObject::Whole,
+                            object: loonfs_types::ExtentObject::Whole {},
                             object_bytes: 6,
                             object_checksum: checksum.clone(),
                             offset: 0,
@@ -833,7 +833,7 @@ async fn a_fresh_chain_with_missing_resident_base_bytes_writes_nothing() {
                 creator_namespace_id: namespace_id.clone(),
                 extents: vec![loonfs_types::ContentExtent {
                     content_id: value.content_ref().content_id.clone(),
-                    object: loonfs_types::ExtentObject::Whole,
+                    object: loonfs_types::ExtentObject::Whole {},
                     object_bytes: offset as u64,
                     object_checksum: Checksum::crc64nvme(whole),
                     offset: 0,

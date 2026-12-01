@@ -360,7 +360,7 @@ async fn tail_extent_plan<S: ?Sized, L: LayoutLookup>(
     // write is a new span object with an ID of its own, so no other write,
     // in this namespace or another member of the pool, writes its key.
     let object = if newest.size_bytes == 0 {
-        ExtentObject::Whole
+        ExtentObject::Whole {}
     } else {
         ExtentObject::Span {
             object_id: SpanObjectId::generate(),

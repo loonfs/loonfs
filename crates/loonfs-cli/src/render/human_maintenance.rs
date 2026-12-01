@@ -399,7 +399,7 @@ pub(super) fn human_merge_session(
     let fork_id = &session.original_fork_id;
     let namespace_id = &session.namespace_id;
     match &session.status {
-        MergeSessionStatus::Merged => {
+        MergeSessionStatus::Merged {} => {
             let merges = steps
                 .iter()
                 .filter(|step| matches!(step, MergeSessionOutcome::MergeCommitted { .. }))
@@ -410,7 +410,7 @@ pub(super) fn human_merge_session(
                 _ => format!("merged `{fork_id}` into `{namespace_id}` in {merges} merges"),
             }
         }
-        MergeSessionStatus::Abandoned => format!(
+        MergeSessionStatus::Abandoned {} => format!(
             "abandoned the merge of `{fork_id}` into `{namespace_id}`, and deleted its new forks"
         ),
         MergeSessionStatus::Failed {
@@ -450,7 +450,7 @@ fn merge_failure(failure: &MergeFailure) -> String {
     match failure {
         MergeFailure::Refused { error } => format!("{} (`{}`)", error.message, error.code),
         MergeFailure::Unresolved { message } => message.clone(),
-        MergeFailure::NewForkLimit => format!(
+        MergeFailure::NewForkLimit {} => format!(
             "the session's rebases created {MAX_NEW_FORKS} new forks, the most that one \
              session creates"
         ),
@@ -476,7 +476,7 @@ fn merge_failure(failure: &MergeFailure) -> String {
              seq {}, and the fork's later commits didn't merge (`covered`)",
             source_through_seq.0
         ),
-        MergeFailure::UnknownRangeOutcome => {
+        MergeFailure::UnknownRangeOutcome {} => {
             "the server returned a next-range outcome unknown to this CLI".to_owned()
         }
     }

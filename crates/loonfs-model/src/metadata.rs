@@ -225,7 +225,7 @@ impl MetadataState {
                         child_inode_id: *child_inode_id,
                         committed_seq,
                         delta_index: *delta_index,
-                        state: DirentryBindingState::Unbound,
+                        state: DirentryBindingState::Unbound {},
                     });
                 }
                 WalDelta::AppendFileRevision {

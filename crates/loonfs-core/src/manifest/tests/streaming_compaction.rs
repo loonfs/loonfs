@@ -1305,7 +1305,7 @@ async fn install_synthetic_bindings_base(
                     seq: CommitSeq(2),
                     delta_index: delta,
                 },
-                state: loonfs_types::format::manifest::DirentryBindingState::Unbound,
+                state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},
             },
         ));
     }
@@ -3166,7 +3166,7 @@ async fn layout_compactions_prune_absent_chains_only_at_the_base_even_past_the_f
                 creator_namespace_id: namespace_id.clone(),
                 extents: vec![ContentExtent {
                     content_id,
-                    object: ExtentObject::Whole,
+                    object: ExtentObject::Whole {},
                     object_bytes: size_bytes,
                     object_checksum: loonfs_types::Checksum::crc64nvme(b""),
                     offset: 0,
