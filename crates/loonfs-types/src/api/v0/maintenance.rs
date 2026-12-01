@@ -148,7 +148,7 @@ pub struct InstallRequest {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InstallBuild {
     /// A metadata compaction unit's result.
-    MetadataCompaction {
+    Compaction {
         /// The reference of the manifest that the build planned from, whose `head_seq` a base
         /// output is placed at.
         planned_from: ManifestRef,
@@ -850,7 +850,7 @@ mod tests {
                     },
                 )),
             ),
-            (serde_json::json!({"kind": "metadata_compaction"}), None),
+            (serde_json::json!({"kind": "compaction"}), None),
             (
                 serde_json::json!({"kind": "gc"}),
                 Some(RunMaintenanceJobRequest::Gc(GcRequest::default())),
@@ -967,7 +967,7 @@ mod tests {
             "payload_checksum": format!("sha256:{}", "a".repeat(64))
         });
         let compaction = serde_json::json!({"kind": "install", "build": {
-            "kind": "metadata_compaction",
+            "kind": "compaction",
             "planned_from": planned_from,
             "group": "revisions",
             "planned_tier": "delta",

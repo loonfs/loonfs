@@ -29,8 +29,8 @@ use loonfs_types::{InstallBuild, InstallJobOutcome, NamespaceId};
 /// installs it under the same checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Build {
-    /// A compaction unit's result (`metadata_compaction`).
-    MetadataCompaction(CompactionBuild),
+    /// A compaction unit's result (`compaction`).
+    Compaction(CompactionBuild),
     /// An extension's result (`extension`), such as grep's.
     Extension(ExtensionBuild),
 }
@@ -39,7 +39,7 @@ impl Build {
     /// Returns the reference of the manifest that the build planned from.
     pub fn planned_from(&self) -> &ManifestRef {
         match self {
-            Self::MetadataCompaction(build) => build.planned_from(),
+            Self::Compaction(build) => build.planned_from(),
             Self::Extension(build) => build.planned_from(),
         }
     }
@@ -69,14 +69,14 @@ impl Build {
     /// [`ExtensionBuild::from_parts`]).
     pub fn from_request(request: InstallBuild) -> Result<Self> {
         Ok(match request {
-            InstallBuild::MetadataCompaction {
+            InstallBuild::Compaction {
                 planned_from,
                 group,
                 planned_tier,
                 input_runs,
                 input_segments,
                 output_segments,
-            } => Self::MetadataCompaction(CompactionBuild::from_parts(
+            } => Self::Compaction(CompactionBuild::from_parts(
                 planned_from,
                 group,
                 planned_tier,
@@ -107,7 +107,7 @@ impl From<&Build> for InstallBuild {
     /// Returns `build` as an `install` job's build result, with no loss.
     fn from(build: &Build) -> Self {
         match build {
-            Build::MetadataCompaction(build) => Self::MetadataCompaction {
+            Build::Compaction(build) => Self::Compaction {
                 planned_from: build.planned_from().clone(),
                 group: build.group(),
                 planned_tier: build.planned_tier(),
@@ -149,7 +149,7 @@ impl From<InstallOutcome> for InstallJobOutcome {
 /// An install takes only this value, so no install skips the HEADs.
 #[derive(Debug, Clone)]
 pub enum VerifiedBuild {
-    MetadataCompaction(VerifiedCompactionBuild),
+    Compaction(VerifiedCompactionBuild),
     Extension(VerifiedExtensionBuild),
 }
 
@@ -224,10 +224,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ) -> Result<std::result::Result<VerifiedBuild, InstallRefusal>> {
         build.ensure_for(&self.namespace_id)?;
         Ok(match build {
-            Build::MetadataCompaction(build) => self
+            Build::Compaction(build) => self
                 .verify_compaction_outputs(build)
                 .await?
-                .map(VerifiedBuild::MetadataCompaction),
+                .map(VerifiedBuild::Compaction),
             Build::Extension(build) => self
                 .verify_extension_outputs(build)
                 .await?
@@ -254,7 +254,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         verified: &VerifiedBuild,
     ) -> Result<UnitReport<InstallTurnOutcome>> {
         let installed = match verified {
-            VerifiedBuild::MetadataCompaction(verified) => {
+            VerifiedBuild::Compaction(verified) => {
                 self.install_compaction_in_turn(turn, verified).await?
             }
             VerifiedBuild::Extension(verified) => {

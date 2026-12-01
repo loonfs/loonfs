@@ -374,7 +374,7 @@ pub(super) async fn publish_compaction_over_current<S: ObjectStore + Clone>(
     }
     let verified = match fixture
         .namespace()
-        .verify_build(crate::Build::MetadataCompaction(build.clone()))
+        .verify_build(crate::Build::Compaction(build.clone()))
         .await?
     {
         Ok(verified) => verified,

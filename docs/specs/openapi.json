@@ -3206,19 +3206,73 @@
         "description": "A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded\nruntime return it.\n\nThe result records the manifest that the build planned from, its inputs and its outputs. A\ncompaction unit's result also records the tier that the build planned its output for. A\nresult records no time, floor or run number.",
         "discriminator": {
           "mapping": {
-            "extension": "#/components/schemas/InstallBuildExtension",
-            "metadata_compaction": "#/components/schemas/InstallBuildMetadataCompaction"
+            "compaction": "#/components/schemas/InstallBuildCompaction",
+            "extension": "#/components/schemas/InstallBuildExtension"
           },
           "propertyName": "kind"
         },
         "oneOf": [
           {
-            "$ref": "#/components/schemas/InstallBuildMetadataCompaction"
+            "$ref": "#/components/schemas/InstallBuildCompaction"
           },
           {
             "$ref": "#/components/schemas/InstallBuildExtension"
           }
         ]
+      },
+      "InstallBuildCompaction": {
+        "description": "A metadata compaction unit's result.",
+        "properties": {
+          "group": {
+            "$ref": "#/components/schemas/MetadataFamilyGroup",
+            "description": "The family group that the unit compacted."
+          },
+          "input_runs": {
+            "description": "The input runs, in compaction order.",
+            "items": {
+              "$ref": "#/components/schemas/RunNo"
+            },
+            "type": "array"
+          },
+          "input_segments": {
+            "description": "The descriptors of the group's segments in the input runs, as the manifest that the\nbuild planned from lists them, which the manifest that the install publishes over\nmust still list.",
+            "items": {
+              "$ref": "#/components/schemas/MetadataSegmentRef"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "enum": [
+              "compaction"
+            ],
+            "type": "string"
+          },
+          "output_segments": {
+            "description": "The descriptors of the output segments, which the build wrote with fresh IDs. Each\nrecords the namespace as its owner.",
+            "items": {
+              "$ref": "#/components/schemas/MetadataSegmentRef"
+            },
+            "type": "array"
+          },
+          "planned_from": {
+            "$ref": "#/components/schemas/ManifestRef",
+            "description": "The reference of the manifest that the build planned from, whose `head_seq` a base\noutput is placed at."
+          },
+          "planned_tier": {
+            "$ref": "#/components/schemas/RunTier",
+            "description": "The tier that the build planned its output for. It's `base` when the build's window\nincluded the group's oldest run in the manifest that the build planned from, so the\nbuild dropped the rows that a base may drop, and `delta` otherwise."
+          }
+        },
+        "required": [
+          "planned_from",
+          "group",
+          "planned_tier",
+          "input_runs",
+          "input_segments",
+          "output_segments",
+          "kind"
+        ],
+        "type": "object"
       },
       "InstallBuildExtension": {
         "description": "An extension's result, such as grep's, which lists its changes to the extension's entry\nagainst the change number of the entry that the build started from.",
@@ -3265,60 +3319,6 @@
           "version",
           "state",
           "runs",
-          "kind"
-        ],
-        "type": "object"
-      },
-      "InstallBuildMetadataCompaction": {
-        "description": "A metadata compaction unit's result.",
-        "properties": {
-          "group": {
-            "$ref": "#/components/schemas/MetadataFamilyGroup",
-            "description": "The family group that the unit compacted."
-          },
-          "input_runs": {
-            "description": "The input runs, in compaction order.",
-            "items": {
-              "$ref": "#/components/schemas/RunNo"
-            },
-            "type": "array"
-          },
-          "input_segments": {
-            "description": "The descriptors of the group's segments in the input runs, as the manifest that the\nbuild planned from lists them, which the manifest that the install publishes over\nmust still list.",
-            "items": {
-              "$ref": "#/components/schemas/MetadataSegmentRef"
-            },
-            "type": "array"
-          },
-          "kind": {
-            "enum": [
-              "metadata_compaction"
-            ],
-            "type": "string"
-          },
-          "output_segments": {
-            "description": "The descriptors of the output segments, which the build wrote with fresh IDs. Each\nrecords the namespace as its owner.",
-            "items": {
-              "$ref": "#/components/schemas/MetadataSegmentRef"
-            },
-            "type": "array"
-          },
-          "planned_from": {
-            "$ref": "#/components/schemas/ManifestRef",
-            "description": "The reference of the manifest that the build planned from, whose `head_seq` a base\noutput is placed at."
-          },
-          "planned_tier": {
-            "$ref": "#/components/schemas/RunTier",
-            "description": "The tier that the build planned its output for. It's `base` when the build's window\nincluded the group's oldest run in the manifest that the build planned from, so the\nbuild dropped the rows that a base may drop, and `delta` otherwise."
-          }
-        },
-        "required": [
-          "planned_from",
-          "group",
-          "planned_tier",
-          "input_runs",
-          "input_segments",
-          "output_segments",
           "kind"
         ],
         "type": "object"
@@ -7095,7 +7095,7 @@
     },
     "/v0/maintenance/namespaces/{namespace_id}/jobs": {
       "post": {
-        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `metadata_compaction` result, or an extension's `extension` result, which lists its change of the extension's entry against the change number of the entry that the build started from, keeps each unchanged run by its number and each unchanged segment by its ID, and lists each added segment in full). It sends one HEAD for each output (each output segment, or each segment that an extension's result adds) and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a run or a segment twice, an extension's result whose `state` has a member that core reads, and an extension other than `grep` on a server that builds the grep index return `invalid_request` before any store request. For an extension's result, the job then reads the extension's current entry through the writer session (2 requests in a session that has a position, or a load of the current manifest in one without), returns `refused` with `inputs_gone` when the result doesn't apply to that entry, and returns `invalid_request` when the extension can't read the entry after the change or that entry moves the index back, before any HEAD. A compaction unit's outputs' HEADs run before the claim, so its install to a namespace that doesn't exist returns `refused` with `output_missing`, while an extension's install returns the namespace's error from its read. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs. An extension's result keeps a run in about 30 bytes and a segment in about 60, so its size follows its change, not the entry.",
+        "description": "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the one target that `to_seq`, `cutoff_at_ms`, or `window` sets, where `window` advances it under the namespace's own retention window. A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `compaction` result, or an extension's `extension` result, which lists its change of the extension's entry against the change number of the entry that the build started from, keeps each unchanged run by its number and each unchanged segment by its ID, and lists each added segment in full). It sends one HEAD for each output (each output segment, or each segment that an extension's result adds) and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a run or a segment twice, an extension's result whose `state` has a member that core reads, and an extension other than `grep` on a server that builds the grep index return `invalid_request` before any store request. For an extension's result, the job then reads the extension's current entry through the writer session (2 requests in a session that has a position, or a load of the current manifest in one without), returns `refused` with `inputs_gone` when the result doesn't apply to that entry, and returns `invalid_request` when the extension can't read the entry after the change or that entry moves the index back, before any HEAD. A compaction unit's outputs' HEADs run before the claim, so its install to a namespace that doesn't exist returns `refused` with `output_missing`, while an extension's install returns the namespace's error from its read. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs. An extension's result keeps a run in about 30 bytes and a segment in about 60, so its size follows its change, not the entry.",
         "operationId": "run_maintenance_job",
         "parameters": [
           {

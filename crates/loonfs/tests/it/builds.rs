@@ -135,7 +135,7 @@ async fn a_reader_builds_a_unit_that_the_writer_installs() {
         "the build deletes nothing"
     );
 
-    let Build::MetadataCompaction(compaction) = &build else {
+    let Build::Compaction(compaction) = &build else {
         panic!("a compaction unit's build");
     };
     let mut outputs = compaction
