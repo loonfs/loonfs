@@ -674,7 +674,10 @@ impl<S: HostState> Namespaces<S> {
             let mut held = entry
                 .lock()
                 .expect("a held namespace lock should not be poisoned");
-            if !held.handle.is_exclusively_held()
+            // A fenced session stays in the table until a release, and a
+            // step that ran since the caller looked may have found the fence.
+            if held.handle.session_status() == NamespaceSessionStatus::Fenced
+                || !held.handle.is_exclusively_held()
                 || held.handle.last_published_seq() != expected_seq
                 || !is_quiet(&held)
                 || self

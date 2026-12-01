@@ -954,6 +954,67 @@ async fn an_idle_close_rechecks_the_seq_and_counts_subject_scoped_handles() {
     assert!(namespaces.held_ids().is_empty());
 }
 
+/// Checks that an idle close keeps a session that another writer fenced
+/// since the caller looked, as the scheduler's metadata step can find a
+/// fence before its close step. The session stays in the table, so the
+/// host's next write returns `writer_fenced` and claims nothing.
+#[tokio::test]
+async fn an_idle_close_keeps_a_session_that_another_writer_fenced() {
+    let directory = tempdir().expect("tempdir");
+    let timer = Arc::new(loonfs_test_support::clock::ManualClock::new(0));
+    let (router, state, namespaces) = test_app_with_sessions(
+        test_options(directory.path(), "idle-close-host"),
+        TestAppOptions {
+            monotonic_timer: Some(timer.clone()),
+            ..TestAppOptions::default()
+        },
+    )
+    .await
+    .expect("app");
+    let (_, other) = test_app(
+        test_options(directory.path(), "winning-host"),
+        TestAppOptions::default(),
+    )
+    .await
+    .expect("other host");
+    let actor = loonfs_test_support::test_actor();
+    let namespace_id = namespace_id("fenced-before-the-close");
+    create_namespace(&state, &namespace_id).await;
+    let held = state.namespaces.open(&namespace_id).await.expect("open");
+    let seq = held
+        .create_directory("/first", &actor)
+        .await
+        .expect("publish")
+        .committed_seq;
+    other
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("winner")
+        .create_directory("/winner", &actor)
+        .await
+        .expect("take over");
+    let winning_epoch = writer_epoch(&state, &namespace_id).await;
+    // The caller saw an open session, and its own fold then finds the fence.
+    let error = held.fold_wal().await.expect_err("the fold is fenced");
+    assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
+    drop(held);
+    timer.advance_ms(2);
+    assert_eq!(
+        namespaces
+            .close_if_idle(&namespace_id, Some(seq), 1, |_| true)
+            .await
+            .expect("idle close"),
+        None
+    );
+    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
+    let uri = format!("/v0/namespaces/{namespace_id}/commits");
+    let commit = r#"{"commit_id":"c","operations":[{"kind":"create_directory","path":"/c"}]}"#;
+    let (status, bytes) = send(&router, Method::POST, &uri, commit.to_owned()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+    assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
+}
+
 #[tokio::test]
 async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
     for (idle, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
