@@ -428,10 +428,10 @@ pub(crate) fn status_after_range(
             }
         }
         NextMergeRangeOutcome::RangeStartBelowFloor {
-            retention_floor_seq,
+            source_retention_floor_seq,
             ..
         } => MergeFailure::RangeStartBelowFloor {
-            retention_floor_seq,
+            source_retention_floor_seq,
         },
         NextMergeRangeOutcome::ForkPointBelowFloor {
             retention_floor_seq,

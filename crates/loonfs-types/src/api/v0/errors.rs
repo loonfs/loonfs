@@ -195,6 +195,10 @@ pub struct ErrorDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub source_after_seq: Option<CommitSeq>,
+    /// The fork's own retention floor, when a merge's range starts below it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub source_retention_floor_seq: Option<CommitSeq>,
     /// The number of inodes whose change a refused merge can't apply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]

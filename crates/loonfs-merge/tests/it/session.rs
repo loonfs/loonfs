@@ -234,7 +234,7 @@ async fn a_new_fork_whose_range_starts_below_its_floor_fails_with_the_reports() 
             outcome: NextMergeRangeOutcome::RangeStartBelowFloor {
                 merge: None,
                 next_after_seq: CommitSeq(40),
-                retention_floor_seq: CommitSeq(42),
+                source_retention_floor_seq: CommitSeq(42),
             },
         },
     ]);
@@ -255,7 +255,7 @@ async fn a_new_fork_whose_range_starts_below_its_floor_fails_with_the_reports() 
     assert_eq!(
         *failure,
         MergeFailure::RangeStartBelowFloor {
-            retention_floor_seq: CommitSeq(42)
+            source_retention_floor_seq: CommitSeq(42)
         }
     );
     assert_eq!(

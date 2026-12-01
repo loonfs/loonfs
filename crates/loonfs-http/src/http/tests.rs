@@ -454,6 +454,7 @@ fn error_detail_fields_match_the_api_spec_table() {
         expected_after_seq: Some(CommitSeq::from(9)),
         actual_after_seq: Some(CommitSeq::from(10)),
         source_after_seq: Some(CommitSeq::from(10)),
+        source_retention_floor_seq: Some(CommitSeq::from(12)),
         conflict_count: Some(1),
         merge_bound: Some(loonfs_types::MergeBound::WalObject),
         split_at_seq: Some(CommitSeq::from(11)),

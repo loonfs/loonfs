@@ -1463,6 +1463,10 @@
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The fork of a refused merge: the fork whose range conflicts, or whose range starts below\nits own retention floor."
           },
+          "source_retention_floor_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The fork's own retention floor, when a merge's range starts below it."
+          },
           "split_at_seq": {
             "$ref": "#/components/schemas/CommitSeq",
             "description": "The split hint of a merge that exceeded a bound: a fork sequence such that a merge of the\nfork's commits through it fits. It's absent when no shorter range fits."
@@ -4524,10 +4528,6 @@
             ],
             "type": "string"
           },
-          "retention_floor_seq": {
-            "$ref": "#/components/schemas/CommitSeq",
-            "description": "The fork's retention floor, which is above `next_after_seq`."
-          },
           "source_head_seq": {
             "$ref": "#/components/schemas/CommitSeq",
             "description": "The fork's head sequence when the server read it."
@@ -4535,11 +4535,15 @@
           "source_namespace_id": {
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The fork whose next merge range was queried."
+          },
+          "source_retention_floor_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The fork's retention floor, which is above `next_after_seq`."
           }
         },
         "required": [
           "next_after_seq",
-          "retention_floor_seq",
+          "source_retention_floor_seq",
           "outcome",
           "namespace_id",
           "source_namespace_id",
