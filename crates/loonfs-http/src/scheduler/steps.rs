@@ -90,12 +90,8 @@ impl Scheduler {
     /// Runs the session's metadata step, and then the first due step of
     /// index and close.
     ///
-    /// The metadata step runs when its retry time has come and the session has
-    /// a writer position, and once when the session's tail reaches the
-    /// fold age that its last step reported, whatever the position (see
-    /// [`metadata_due`]). A session without a position isn't writing,
-    /// so otherwise its namespace's metadata waits for a `metadata`
-    /// job, as a namespace without a session does. A session that was
+    /// The metadata step runs when its retry time has come (see
+    /// [`metadata_due`]). A session that was
     /// closed, or whose namespace is gone, closes as soon as no caller has its
     /// handle. A session that another writer fenced gets no step and no
     /// close, so it stays in the table and the host doesn't claim the
@@ -110,9 +106,8 @@ impl Scheduler {
         let Some(entry) = inner.namespaces.entry(namespace_id) else {
             return;
         };
-        let (writer, seq, positioned, metadata_due) = {
+        let (writer, seq, metadata_due) = {
             let held = lock(&entry);
-            let positioned = held.handle.has_current_writer_position();
             (
                 match held.session() {
                     HeldSession::Open(writer) => Some(writer),
@@ -120,8 +115,7 @@ impl Scheduler {
                     HeldSession::Ending => None,
                 },
                 held.handle.last_published_seq(),
-                positioned,
-                metadata_due(&held, positioned, inner.timer.monotonic_now_ms()),
+                metadata_due(&held, inner.timer.monotonic_now_ms()),
             )
         };
         let metadata = match &writer {
@@ -137,9 +131,7 @@ impl Scheduler {
             _ if !open => Due::Close(Close::Ended),
             Some(Err(code)) if code.is_namespace_gone() => Due::Close(Close::Ended),
             metadata => {
-                let metadata_settled = metadata.map_or(!positioned, |answer| {
-                    answer == Ok(MetadataMaintenanceOutcome::CaughtUp)
-                });
+                let metadata_settled = metadata == Some(Ok(MetadataMaintenanceOutcome::CaughtUp));
                 let held = lock(&entry);
                 let now_ms = inner.timer.monotonic_now_ms();
                 if self.index_pending(&held, seq)
@@ -353,17 +345,9 @@ pub(super) fn held_ids(
 }
 
 /// Returns whether a held session's metadata step is due at `now_ms`: its
-/// retry time has come, and the session has a writer position, or
-/// its tail has reached the fold age that its last step reported, or
-/// the session has committed since its last step. A step without a position
-/// reads the store, so it runs only for that fold, or once to date a
-/// tail that no step has seen, and its own report replaces the due time.
-fn metadata_due(held: &HeldNamespace<SchedulerState>, positioned: bool, now_ms: u64) -> bool {
-    let state = &held.host_state;
-    now_ms >= state.metadata_retry.retry_at_ms
-        && (positioned
-            || held.handle.last_published_seq() != state.last_step_seq
-            || state
-                .fold_due_at_ms
-                .is_some_and(|due_at_ms| now_ms >= due_at_ms))
+/// retry time has come. A step whose session's position shows nothing due
+/// sends no store request, and a session that keeps no position loads it for
+/// the step.
+fn metadata_due(held: &HeldNamespace<SchedulerState>, now_ms: u64) -> bool {
+    now_ms >= held.host_state.metadata_retry.retry_at_ms
 }

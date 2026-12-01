@@ -631,7 +631,7 @@ async fn the_due_report_of_an_idle_namespace_costs_the_same_with_or_without_a_se
         assert_eq!((status, &body), (StatusCode::OK, &report(index)));
         assert_eq!(requests(&store), idle_requests, "{grep:?} with a session");
         assert!(
-            writer.has_current_writer_position(),
+            loonfs::test_support::writer_position_manifest_no(&state.runtime, &namespace).is_some(),
             "the session keeps its position"
         );
 

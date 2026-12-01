@@ -209,9 +209,6 @@ pub(crate) enum NamespaceFold {
         /// milliseconds on the runtime's wall clock. `None` for a tail
         /// without a commit, such as a tail of fences alone.
         fold_due_at_ms: Option<u64>,
-        /// The current manifest, when the check loaded it from the store,
-        /// for a compaction unit to plan from.
-        observed: Option<Held<LoadedManifest>>,
     },
     /// The call folded the tail, or found it folded.
     Folded(Box<FoldedWalTail>),
@@ -239,18 +236,17 @@ impl NamespacePublisher {
     /// before it checks anything.
     ///
     /// The check of whether a fold is due reads the session's position (see
-    /// [`Self::current_position`]) and takes no fold lock and no fold permit
+    /// [`Self::writer_position`]), which a session that keeps none loads
+    /// first, with a read permit that it releases before the fold waits for
+    /// its fold permit. The check takes no fold lock and no fold permit
     /// when nothing is due, and the check runs again under the fold lock,
-    /// because a fold that had the lock may have folded the tail. Without a
-    /// position, the check loads the tail from the store under the fold lock,
-    /// and acquires nothing. A fold that is due is an item of the session's
+    /// because a fold that had the lock may have folded the tail. A fold
+    /// that is due is an item of the session's
     /// publication lane, which starts from the session's position (see
     /// [`Self::run_from_position`] and [`Self::lane_turn`]). Under
     /// [`FoldWhen::PositionHasCommit`], a session without a position
     /// returns its refusal of new work instead of loading
-    /// the tail (see [`Self::fold_under_turn`]). A check that loads the
-    /// tail takes a read permit, which it releases before the fold waits for
-    /// its fold permit.
+    /// it (see [`Self::fold_under_turn`]).
     ///
     /// The fold waits for a fold permit, and a fold that publishes records
     /// its manifest in the lane as the session's newest published manifest
@@ -266,10 +262,8 @@ impl NamespacePublisher {
         drop(self.live_session()?);
         let turns = &self.turns;
         let arrival = turns.started();
-        if self.current_position().is_some() {
-            if let Some(not_due) = self.fold_not_due(when).await? {
-                return Ok(not_due);
-            }
+        if let Some(not_due) = self.fold_not_due(when).await? {
+            return Ok(not_due);
         }
         let _turn = self
             .wait_unless_refused(
@@ -288,21 +282,6 @@ impl NamespacePublisher {
         }
         if let Some(not_due) = self.fold_not_due(when).await? {
             return Ok(not_due);
-        }
-        if let (FoldWhen::Always, None) = (when, self.current_position()) {
-            // A session without a position reads the tail first, so a fold
-            // of a tail with no WAL object publishes nothing and acquires
-            // nothing. The manifest that the read found may be another
-            // writer's, so it isn't the session's newest published manifest,
-            // and only the namespace's cached head takes its check.
-            let anchor = self.load_tail_anchor().await?;
-            if let Some(current) = FoldedWalTail::current_when_no_wal_object(&anchor) {
-                self.context
-                    .runtime_core
-                    .head_and_wal_tail_cache()
-                    .confirm_or_drop_head(&self.namespace_id, &current.current);
-                return Ok(NamespaceFold::Folded(Box::new(current)));
-            }
         }
         let _permit = self
             .wait_unless_refused(when_stopped, self.fold_permit())
@@ -437,12 +416,7 @@ impl NamespacePublisher {
     /// verification, for at most `MAX_CONTENTION_ATTEMPTS` snapshots (format
     /// spec, "Creating and verifying a snapshot").
     ///
-    /// The manifest that covers the tail is a fold's when the session has a
-    /// position, or when the tail has a commit, so such a snapshot folds. A tail of only
-    /// fences counts as empty. Otherwise the snapshot is taken at the current
-    /// manifest that the head was read from, and the call acquires nothing.
-    /// The check of the tail takes a read permit, which it releases before
-    /// the fold waits for its fold permit.
+    /// The manifest that covers the tail is a fold's, so a snapshot folds.
     /// Each attempt uses a fold that took its input after the attempt
     /// arrived, and folds only when no such fold has completed (see
     /// [`Self::fold`]).
@@ -501,12 +475,9 @@ impl NamespacePublisher {
             return Ok(folded.current);
         }
         drop(self.live_session()?);
-        if self.current_position().is_none() {
-            let anchor = self.load_tail_anchor().await?;
-            if !WalTailState::from(&anchor).has_commit() {
-                return Ok(anchor.held().clone());
-            }
-        }
+        // A session that keeps no position loads it before the wait for a
+        // fold permit, because the load takes a read permit.
+        self.writer_position().await?;
         let _permit = self.unless_stopped(self.fold_permit()).await?;
         Ok(self.fold_under_turn(FoldWhen::Always).await?.current)
     }
@@ -514,16 +485,19 @@ impl NamespacePublisher {
     /// Returns what a fold under `when` reports without folding, or `None`
     /// when a fold is due.
     ///
-    /// When the session has a position, the tail is the position's.
-    /// Otherwise the check under [`FoldWhen::Due`] loads the current manifest
-    /// and the tail from the store, and acquires nothing, and the check under
+    /// The tail is the position's. A session that keeps no position loads
+    /// it for the check under [`FoldWhen::Due`] and [`FoldWhen::Always`],
+    /// so that the fold that follows starts from it, and the check under
     /// [`FoldWhen::PositionHasCommit`] returns the session's refusal of new
     /// work. Either way, the
     /// check dates the tail's oldest commit by its `committed_at_ms`, on the
     /// runtime's wall clock.
     async fn fold_not_due(&self, when: FoldWhen) -> Result<Option<NamespaceFold>> {
         let max_wal_tail_objects = match when {
-            FoldWhen::Always => return Ok(None),
+            FoldWhen::Always => {
+                self.writer_position().await?;
+                return Ok(None);
+            }
             FoldWhen::PositionHasCommit => {
                 let position = self
                     .current_position()
@@ -531,7 +505,6 @@ impl NamespacePublisher {
                 let has_commit = position.wal_tail_oldest_commit_at_ms().is_some();
                 return Ok((!has_commit).then_some(NamespaceFold::NotDue {
                     fold_due_at_ms: None,
-                    observed: None,
                 }));
             }
             FoldWhen::Due {
@@ -539,13 +512,7 @@ impl NamespacePublisher {
             } => max_wal_tail_objects,
         };
         let core = &self.context.runtime_core;
-        let (tail, observed) = match self.current_position() {
-            Some(position) => (WalTailState::from(&position), None),
-            None => {
-                let anchor = self.load_tail_anchor().await?;
-                (WalTailState::from(&anchor), Some(anchor.held().clone()))
-            }
-        };
+        let tail = WalTailState::from(&self.writer_position().await?);
         let now_ms = core.now_ms();
         let fold_due_at_ms = match fold_due(core, max_wal_tail_objects, &tail, now_ms) {
             FoldDue::Now => return Ok(None),
@@ -554,23 +521,7 @@ impl NamespacePublisher {
             // server, which a client decodes.
             FoldDue::OnWalGrowth | FoldDue::Unknown => None,
         };
-        Ok(Some(NamespaceFold::NotDue {
-            fold_due_at_ms,
-            observed,
-        }))
-    }
-
-    /// Loads the namespace's current manifest and WAL tail for a check of
-    /// whether a fold is due by a session without a position, with a read
-    /// permit from the runtime's execution budget, which the check releases
-    /// before a fold waits for its fold permit.
-    async fn load_tail_anchor(&self) -> Result<NamespaceReadAnchor> {
-        let core = &self.context.runtime_core;
-        let _permit = core.read_permit().await;
-        Ok(core
-            .namespace_store(&self.namespace_id)
-            .load_live_read_anchor(core.observation())
-            .await?)
+        Ok(Some(NamespaceFold::NotDue { fold_due_at_ms }))
     }
 
     /// Returns the turn of a publication of the session's lane, which the
@@ -596,14 +547,18 @@ impl NamespacePublisher {
     /// its put: the position that the session keeps, or,
     /// when it keeps none, the position that the engine loads as a commit
     /// loads its view. The load publishes nothing, so it takes the engine
-    /// alone. A call that waited for the engine while another task loaded
-    /// the position returns that position. A fenced session returns
-    /// `writer_fenced`.
+    /// alone. It reads the manifest and the WAL tail from the store, so it
+    /// takes a read permit from the runtime's execution budget first, as a
+    /// read that settles a position does, and a session that keeps its
+    /// position takes none. A call that waited for the engine while another
+    /// task loaded the position returns that position. A fenced session
+    /// returns `writer_fenced`.
     pub(super) async fn writer_position(&self) -> Result<WriterPosition> {
         drop(self.live_session()?);
         if let Some(position) = self.current_position() {
             return Ok(position);
         }
+        let _permit = self.context.runtime_core.read_permit().await;
         let mut engine = self.lock_engine().await;
         if let Some(position) = engine.writer_position() {
             return Ok(position);

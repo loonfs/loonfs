@@ -167,11 +167,6 @@ impl NamespaceSession {
         self.publisher.lock_state().last_published_seq
     }
 
-    /// Whether the session has a writer position.
-    pub(crate) fn has_current_writer_position(&self) -> bool {
-        self.publisher.current_position().is_some()
-    }
-
     pub(crate) async fn wait_for_fold(&self) -> Result<()> {
         self.publisher.wait_for_fold().await
     }

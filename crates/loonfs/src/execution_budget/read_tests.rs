@@ -636,8 +636,8 @@ async fn a_second_read_at_a_snapshot_captures_after_the_first_read_ends() {
 }
 
 /// Checks that a snapshot and an explicit fold from a session without a
-/// position, whose check of the tail reads the WAL, take a read permit for
-/// that check and release it before they wait for a fold permit. While the
+/// position, which load the position and so read the WAL, take a read permit
+/// for that load and release it before they wait for a fold permit. While the
 /// test has the runtime's only read permit and every fold permit, the call
 /// waits for the read permit and reads no WAL object. Once the test releases
 /// the read permit, the call reads the tail and waits for a fold permit

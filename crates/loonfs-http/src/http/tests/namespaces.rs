@@ -440,13 +440,9 @@ async fn a_session_that_kept_its_epoch_without_a_position_commits_without_a_clai
     create_namespace(&state, &source).await;
     create_directory(&router, &source, "/first").await;
     loonfs::test_support::drop_namespace_view(&state.runtime, &source).await;
-    let entry = namespaces.entry(&source).expect("held entry");
+    assert!(namespaces.entry(&source).is_some(), "the session is held");
     assert!(
-        !entry
-            .lock()
-            .expect("entry")
-            .handle
-            .has_current_writer_position(),
+        loonfs::test_support::writer_position_manifest_no(&state.runtime, &source).is_none(),
         "the session has no position"
     );
 

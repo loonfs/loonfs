@@ -158,7 +158,7 @@ async fn a_clear_of_the_window_after_a_takeover_is_fenced_and_its_retry_clears_i
         handle: a_session,
     } = created("window-takeover").await;
     let store: SharedObjectStore = recording.clone();
-    assert!(a_session.has_current_writer_position());
+    assert!(loonfs::test_support::writer_position_manifest_no(&a, &namespace_id).is_some());
     let b = runtime(&store, "window-takeover-b").await;
     b.open_namespace(&namespace_id)
         .await
@@ -261,7 +261,7 @@ async fn an_advance_after_another_runtimes_deletion_returns_writer_fenced() {
         handle,
     } = created("advance-deleted").await;
     let store: SharedObjectStore = recording.clone();
-    assert!(handle.has_current_writer_position());
+    assert!(loonfs::test_support::writer_position_manifest_no(&a, &namespace_id).is_some());
     let b = runtime(&store, "advance-deleted-b").await;
     b.open_namespace(&namespace_id)
         .await

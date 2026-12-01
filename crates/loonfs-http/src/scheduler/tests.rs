@@ -1224,15 +1224,6 @@ impl SchedulerServer {
         .expect("a call that keeps retry state")
     }
 
-    /// When the held session's last metadata step said its tail reaches the
-    /// fold age.
-    fn fold_due_at_ms(&self, namespace_id: &NamespaceId) -> Option<u64> {
-        with_held(&self.scheduler.inner.namespaces, namespace_id, |held| {
-            held.host_state.fold_due_at_ms
-        })
-        .expect("a held session")
-    }
-
     /// Whether the held session's last metadata step left work due, so the
     /// scheduler waits for the metadata retry time before the next step.
     fn metadata_left_due(&self, namespace_id: &NamespaceId) -> bool {

@@ -289,7 +289,11 @@ async fn a_check_finds_a_cached_claim_with_its_successor_head() {
                 .diagnostics(&fixture.namespace_id)
                 .await
                 .expect("diagnostics");
-            assert!(fixture.namespace.has_current_writer_position());
+            assert!(loonfs::test_support::writer_position_manifest_no(
+                &fixture.writer,
+                &fixture.namespace_id
+            )
+            .is_some());
             fixture.read_past_the_claim(claim).await;
         })
         .await;

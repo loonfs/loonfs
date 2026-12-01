@@ -46,10 +46,6 @@ impl Scheduler {
         entry: &Mutex<HeldNamespace<SchedulerState>>,
     ) -> Result<MetadataMaintenanceOutcome, ErrorCode> {
         let inner = &self.inner;
-        // The seq before the step, so a commit during the step counts as one
-        // the step didn't see, and the next maintenance interval runs the
-        // step again.
-        let seq = lock(entry).handle.last_published_seq();
         let result = contain(
             writer
                 .maintain_metadata_while_due(&inner.stop)
@@ -72,23 +68,12 @@ impl Scheduler {
             }
             _ => None,
         };
-        let fold_due_at_ms =
-            fold_wait_ms.map(|wait_ms| inner.timer.monotonic_now_ms().saturating_add(wait_ms));
-        // A caught-up session whose position shows nothing due costs nothing
-        // to ask again. A step without a position read the store, so
-        // it waits for the retry interval. A tail that waits for its fold
-        // age is asked again at that age if it comes first.
-        let positioned = {
-            let mut held = lock(entry);
-            held.host_state.last_step_seq = seq;
-            if outcome.is_ok() {
-                held.host_state.fold_due_at_ms = fold_due_at_ms;
-            }
-            held.handle.has_current_writer_position()
-        };
+        // A caught-up session's position shows nothing due, so asking again
+        // costs nothing. A tail that waits for its fold age is asked again
+        // at that age, or after the retry interval if that comes first.
         let interval_ms = inner.config.metadata_retry_interval_ms.get();
         let work_wait_ms = match outcome {
-            Ok(MetadataMaintenanceOutcome::CaughtUp) if positioned => 0,
+            Ok(MetadataMaintenanceOutcome::CaughtUp) => 0,
             _ => fold_wait_ms.map_or(interval_ms, |wait_ms| wait_ms.min(interval_ms)),
         };
         self.record_step(
