@@ -20,6 +20,7 @@ use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup, MetadataRunMa
 use futures::{stream, StreamExt};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
+use loonfs_types::format::manifest::RunTier;
 use loonfs_types::format::manifest::{
     MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload,
 };
@@ -223,7 +224,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// planned from. The output is the group's base at the planned head when
     /// the build's window includes the group's oldest run in the basis, and
     /// otherwise a delta at its newest input's sequence, and its run number
-    /// is the basis's `next_run_no`. An empty output drops the inputs and
+    /// is the basis's `next_run_no`. A build that planned a base dropped the
+    /// rows that a base may drop, so the basis must not place its output as
+    /// a delta. An empty output drops the inputs and
     /// adds no run, and the replacement keeps every other run of the basis.
     /// A basis that fails a check, an output that is too old immediately
     /// before the put, and a replacement that a reader would refuse publish
@@ -255,8 +258,16 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 basis_head_seq: basis.head_seq,
             }));
         }
-        let manifest =
-            self.replacement_manifest(turn.basis().manifest().payload(), &runs, build)?;
+        let placement = installed_placement(
+            &runs,
+            build.group,
+            &build.input_runs,
+            build.planned_from.head_seq,
+        );
+        if build.planned_tier == RunTier::Base && placement.output_tier() == RunTier::Delta {
+            return Ok(refused(InstallRefusal::OlderRunBelowBase));
+        }
+        let manifest = self.replacement_manifest(basis, build, placement)?;
         match self
             .publish_manifest_in_turn(turn, manifest, *added, &publication)
             .await
@@ -267,13 +278,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 
     /// Returns the manifest that replaces `build`'s input runs in
-    /// `previous`, whose runs `runs` lists newest first, with the run that
-    /// the build's outputs make up (see [`Self::install_compaction_in_turn`]).
+    /// `previous` with the run that the build's outputs make up, at
+    /// `placement` (see [`Self::install_compaction_in_turn`]).
     fn replacement_manifest(
         &self,
         previous: &NamespaceManifestPayload,
-        runs: &[MetadataRunManifest],
         build: &CompactionBuild,
+        placement: CompactionPlacement,
     ) -> Result<NamespaceManifestPayload> {
         let input_segment_keys: BTreeSet<String> = build
             .input_segments
@@ -297,19 +308,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
             surviving,
             ReplacementOutput {
                 segments: build.output_segments.clone(),
-                // The build dropped rows by the placement that it planned,
-                // and the install places the output from its basis. The two
-                // agree whenever the build planned a base, because a run
-                // older than the build's window can join the group only by
-                // replacing the build's inputs, which the install refuses as
-                // inputs gone. A build planned as a delta whose older runs were
-                // replaced meanwhile becomes the base, and keeps every row.
-                placement: installed_placement(
-                    runs,
-                    build.group,
-                    &build.input_runs,
-                    build.planned_from.head_seq,
-                ),
+                // The build dropped rows by the tier that it planned, and
+                // the install places the output from its basis. The install
+                // refused a build that planned a base and whose output the
+                // basis would place as a delta. A build planned as a delta
+                // whose older runs were replaced meanwhile becomes the base,
+                // and keeps every row.
+                placement,
             },
         )
     }

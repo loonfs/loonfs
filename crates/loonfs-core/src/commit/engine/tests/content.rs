@@ -285,26 +285,13 @@ async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
     store.block_next();
     let candidates = vec![primary, alias, later, replay];
     let batch = OperationClock::start(publication.now_ms, timer.clone());
-    let publish = async {
-        let mut result = engine.publish_batch_alone(&candidates, &batch).await;
-        // The first attempt finds the proof expired after loading its view
-        // and aborts; the retry owner tries again from the same origin.
-        while result.results.iter().any(|result| {
-            matches!(
-                result,
-                Err(CoreError::WalPublish(
-                    crate::wal::WalPublishError::NumberTaken
-                ))
-            )
-        }) {
-            result = engine.publish_batch_alone(&candidates, &batch).await;
-        }
-        result
-    };
+    // The batch's first plan finds the proof expired after loading its view,
+    // sends nothing, and plans again against the same view.
+    let publish = engine.publish_batch_alone(&candidates, &batch);
     let advance = async {
         store.wait_until_blocked().await;
-        // Cross the inclusive proof deadline during the first view load only.
-        // Retrying the other candidate must not make this evidence valid again.
+        // Cross the inclusive proof deadline during the view load only. The
+        // second plan must not make this evidence valid again.
         timer.0.store(elapsed_ms, Ordering::SeqCst);
         store.release();
     };

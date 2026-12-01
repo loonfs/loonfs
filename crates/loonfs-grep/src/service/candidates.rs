@@ -391,7 +391,7 @@ pub(super) async fn tail_revisions(
             .await?;
         for change in &feed.changes {
             for (_, event) in resume.events_after(change)? {
-                if let Some(revision) = published_revision(event) {
+                if let Some(revision) = published_revision(event)? {
                     files.insert(
                         revision.inode_id,
                         TailRevision {

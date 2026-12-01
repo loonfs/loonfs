@@ -151,22 +151,16 @@ async fn a_panic_in_a_commits_preparation_fails_it_and_is_recorded() {
 
 /// Checks that a commit whose preparation panics gets `server_error` after
 /// one preparation, whether it comes before or after a commit that the
-/// batch accepted, and whether the batch's WAL put is then refused or has
-/// an unknown outcome. The put's failure doesn't change the panicking
+/// batch accepted, when the batch's WAL put then has an unknown outcome.
+/// The put's failure doesn't change the panicking
 /// commit's result, the publisher doesn't prepare it again, and
 /// `loonfs.publisher.panics` records the panic once. The neighbor commits
 /// when the publisher publishes the batch again.
 #[tokio::test]
 async fn a_failed_put_after_a_panic_in_preparation_publishes_the_batch_again() {
-    let refused = || InjectedError::PreconditionFailed;
-    let lost = || InjectedError::Transport("lost WAL put".to_owned());
-    for (panicking_first, injected) in [
-        (true, refused()),
-        (true, lost()),
-        (false, refused()),
-        (false, lost()),
-    ] {
-        let case = format!("panicking first: {panicking_first}, put error: {injected:?}");
+    for panicking_first in [true, false] {
+        let injected = InjectedError::Transport("lost WAL put".to_owned());
+        let case = format!("panicking first: {panicking_first}");
         let temp_dir = tempdir().expect("tempdir");
         let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
         let namespace_prefix = loonfs_objectstore::keys::namespace_prefix(&namespace_id);

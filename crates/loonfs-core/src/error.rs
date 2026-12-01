@@ -692,7 +692,6 @@ impl CoreError {
             CoreError::StaleHeadPrecondition { .. }
                 | CoreError::ManifestReplaced { .. }
                 | CoreError::HeadMoved(_)
-                | CoreError::WalPublish(WalPublishError::NumberTaken)
         )
     }
 
@@ -1375,14 +1374,12 @@ mod tests {
     /// attempt, which shares the lost race's code, doesn't.
     #[test]
     fn a_stale_basis_is_decided_from_the_variant() {
-        use crate::wal::WalPublishError;
-
         let stated = CoreError::StaleHeadPrecondition {
             expected: CommitSeq(41),
             actual: CommitSeq(45),
         }
         .at_precondition(0);
-        let lost = CoreError::WalPublish(WalPublishError::NumberTaken);
+        let lost = CoreError::HeadMoved("the manifest was replaced".to_owned());
         let contended = CoreError::contention_exhausted("namespaces/demo/manifests/2");
         assert_eq!(lost.code(), contended.code());
         for (error, stale) in [(stated, true), (lost, true), (contended, false)] {

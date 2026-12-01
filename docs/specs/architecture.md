@@ -65,7 +65,7 @@ Only one writer session can commit to a namespace at a time. LoonFS coordinates 
 1. The new writer publishes the next manifest with a higher writer epoch.
 2. It writes an empty WAL object (a "fence") with that epoch at the next WAL number.
 
-Commits from the old writer remain valid between steps 1 and 2. Once the fence is written, the old writer's next WAL put collides with an existing object, reloads the namespace, sees the higher epoch, and fails with `writer_fenced`.
+Commits from the old writer remain valid between steps 1 and 2. Once the fence is written, the old writer's next WAL put collides with it, and the old writer reads the newest manifest, sees the higher epoch, and fails with `writer_fenced`.
 
 If a commit response is lost, the client retries with the exact same commit ID and request. If the original commit succeeded, LoonFS replays its original result rather than committing twice.
 

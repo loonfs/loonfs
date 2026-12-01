@@ -513,7 +513,6 @@ mod tests {
     fn r2_store(endpoint_url: &str) -> ConfiguredObjectStore {
         ConfiguredObjectStore::cloudflare_r2(CloudflareR2StoreConfig {
             bucket: "bucket".to_owned(),
-            account_id: "account".to_owned(),
             endpoint_url: endpoint_url.to_owned(),
             credentials: CloudflareR2Credentials::Static {
                 access_key_id: "access".into(),
@@ -528,7 +527,6 @@ mod tests {
     async fn cloudflare_r2_presigner_uses_path_style_account_endpoint() {
         let store = ConfiguredObjectStore::cloudflare_r2(CloudflareR2StoreConfig {
             bucket: "bucket".to_owned(),
-            account_id: "account".to_owned(),
             endpoint_url: "https://account.r2.cloudflarestorage.com".to_owned(),
             credentials: CloudflareR2Credentials::Static {
                 access_key_id: "access".into(),
@@ -563,7 +561,6 @@ mod tests {
     fn configured_object_store_debug_redacts_presigner_credentials() {
         let store = ConfiguredObjectStore::cloudflare_r2(CloudflareR2StoreConfig {
             bucket: "bucket".to_owned(),
-            account_id: "account".to_owned(),
             endpoint_url: "https://account.r2.cloudflarestorage.com".to_owned(),
             credentials: CloudflareR2Credentials::Static {
                 access_key_id: FIXTURE_ACCESS_KEY_ID.into(),

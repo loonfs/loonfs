@@ -22,7 +22,6 @@ pub(crate) const AWS_S3_OPTIONAL_VARS: &[&str] = &[
 
 pub(crate) const CLOUDFLARE_R2_REQUIRED_VARS: &[&str] = &[
     "LOONFS_TEST_R2_BUCKET",
-    "LOONFS_TEST_R2_ACCOUNT_ID",
     "LOONFS_TEST_R2_ENDPOINT",
     "LOONFS_TEST_R2_ACCESS_KEY_ID",
     "LOONFS_TEST_R2_SECRET_ACCESS_KEY",
@@ -60,7 +59,6 @@ pub(crate) struct AwsS3ConformanceConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CloudflareR2ConformanceConfig {
     pub bucket: String,
-    pub account_id: String,
     pub endpoint: String,
     pub access_key_id: SecretString,
     pub secret_access_key: SecretString,
@@ -110,7 +108,6 @@ impl CloudflareR2ConformanceConfig {
     pub(crate) fn from_env() -> Result<Self, ProviderEnvError> {
         Ok(Self {
             bucket: required_env("LOONFS_TEST_R2_BUCKET")?,
-            account_id: required_env("LOONFS_TEST_R2_ACCOUNT_ID")?,
             endpoint: required_env("LOONFS_TEST_R2_ENDPOINT")?,
             access_key_id: required_env("LOONFS_TEST_R2_ACCESS_KEY_ID")?.into(),
             secret_access_key: required_env("LOONFS_TEST_R2_SECRET_ACCESS_KEY")?.into(),

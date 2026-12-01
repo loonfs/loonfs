@@ -589,7 +589,6 @@ mode = "embedded"
 [profiles.cloud.store]
 kind = "cloudflare_r2"
 bucket = "bucket"
-account_id = "account"
 endpoint_url = "https://account.r2.cloudflarestorage.com"
 
 [profiles.cloud.store.credentials]

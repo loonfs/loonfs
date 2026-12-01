@@ -46,7 +46,7 @@ pub struct ClientConfig {
     /// Off by default. When a refused response includes a `Retry-After`
     /// header, the retry waits that long (the reference server asks for one
     /// second), or returns the error when the 90-second limit can't fit the
-    /// wait. The retry
+    /// wait or the header asks for more than 30 minutes. The retry
     /// applies only to reads, commits (which include a durable replay
     /// identity), and operations whose repeat semantics are idempotent;
     /// lifecycle mutations

@@ -707,11 +707,11 @@ mod tests {
         assert_eq!(error, refused);
     }
 
-    /// Checks that a prepared commit whose WAL number other commits took on
-    /// every attempt keeps its record, because nothing was committed and
-    /// sending the same request again can succeed.
+    /// Checks that a prepared commit that returns `store_contention` keeps
+    /// its record, because nothing was committed and sending the same
+    /// request again can succeed.
     #[test]
-    fn a_commit_that_lost_its_wal_number_keeps_the_prepared_request() {
+    fn a_commit_that_lost_every_attempt_keeps_the_prepared_request() {
         let directory = tempfile::tempdir().expect("directory");
         let path = directory.path().join("upload.json");
         let journal = open(&path);
@@ -719,9 +719,9 @@ mod tests {
             .commit_prepared(&request(&journal), &journal.actor_id(), None)
             .expect("prepared request");
         let prepared = std::fs::read(&path).expect("prepared record");
-        let lost = CliError::from(loonfs::Error::from(loonfs::CoreError::WalPublish(
-            loonfs_core::publish::WalPublishError::NumberTaken,
-        )));
+        let lost = CliError::from(loonfs::Error::from(loonfs::CoreError::StoreContention {
+            object_key: "namespaces/demo/manifests/2".to_owned(),
+        }));
         assert_eq!(lost.code, ErrorCode::StoreContention.as_str());
         assert_eq!(journal.finish(Err(lost.clone())), Err(lost));
         assert_eq!(std::fs::read(&path).expect("preserved request"), prepared);

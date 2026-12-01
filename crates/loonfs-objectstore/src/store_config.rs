@@ -204,13 +204,11 @@ impl StoreConfig {
             }
             StoreConfig::CloudflareR2(CloudflareR2StoreConfig {
                 bucket,
-                account_id,
                 endpoint_url,
                 credentials,
                 ..
             }) => {
                 validate_non_empty("store.bucket", bucket)?;
-                validate_non_empty("store.account_id", account_id)?;
                 validate_r2_credentials(credentials)?;
                 validate_absolute_http_url("store.endpoint_url", endpoint_url)?;
                 validate_tls_on_proven_domains(
@@ -385,7 +383,6 @@ secret_access_key = "secret"
                 r#"
 kind = "cloudflare_r2"
 bucket = "bucket"
-account_id = "account"
 endpoint_url = "https://account.r2.cloudflarestorage.com"
 
 [credentials]
@@ -477,7 +474,6 @@ secret_access_key = "secret"
                 r#"
 kind = "cloudflare_r2"
 bucket = "bucket"
-account_id = "account"
 endpoint_url = "http://account.r2.cloudflarestorage.com"
 
 [credentials]
@@ -577,7 +573,6 @@ kind = "ambient"
             r#"
 kind = "cloudflare_r2"
 bucket = "bucket"
-account_id = "account"
 endpoint_url = "https://account.r2.cloudflarestorage.com"
 
 [credentials]
@@ -613,7 +608,6 @@ kind = "ambient"
             r#"
 kind = "cloudflare_r2"
 bucket = " "
-account_id = "account"
 endpoint_url = "https://example.com"
 
 [credentials]
@@ -721,7 +715,6 @@ session_token = "debug-session-token"
             r#"
 kind = "cloudflare_r2"
 bucket = "bucket"
-account_id = "account"
 endpoint_url = "https://account.r2.cloudflarestorage.com"
 
 [credentials]
@@ -792,7 +785,6 @@ kind = "ambient"
             r#"
 kind = "cloudflare_r2"
 bucket = "bucket"
-account_id = "account"
 endpoint_url = "https://account.r2.cloudflarestorage.com"
 key_prefix = "demo"
 
@@ -804,7 +796,6 @@ secret_access_key = "secret"
             r#"
 kind = "cloudflare_r2"
 bucket = "bucket"
-account_id = "account"
 endpoint_url = "https://account.r2.cloudflarestorage.com"
 
 [credentials]

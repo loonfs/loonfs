@@ -436,21 +436,19 @@ async fn a_fenced_session_stays_fenced_and_leaves_the_head_alone() {
         .remove(0)
         .expect("writer b takeover commit");
 
-    for expected in [ErrorCode::StoreContention, ErrorCode::WriterFenced] {
-        let result = engine_a
-            .publish_batch_alone(
-                vec![create_dir("from-a-second", "gamma")],
-                &writer_a.clock(),
-            )
-            .await;
-        assert_eq!(
-            result.results[0]
-                .as_ref()
-                .expect_err("displaced writer")
-                .code(),
-            expected
-        );
-    }
+    let result = engine_a
+        .publish_batch_alone(
+            vec![create_dir("from-a-second", "gamma")],
+            &writer_a.clock(),
+        )
+        .await;
+    assert_eq!(
+        result.results[0]
+            .as_ref()
+            .expect_err("displaced writer")
+            .code(),
+        ErrorCode::WriterFenced
+    );
     let epoch_after_fencing = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_state()
         .await
@@ -494,6 +492,34 @@ fn is_wal_put(operation: &RecordedOperation, namespace_id: &NamespaceId) -> bool
             mode: loonfs_objectstore::PutMode::CreateIfAbsent,
             ..
         } if key.starts_with(&wal_prefix(namespace_id))
+    )
+}
+
+/// Returns whether `operations` are a put-if-absent of a WAL object followed
+/// by one read of the namespace's newest manifest: the boundary, the list of
+/// the manifests above it, the newest manifest, and the boundary again.
+fn is_put_then_newest_manifest_read(
+    operations: &[RecordedOperation],
+    namespace_id: &NamespaceId,
+) -> bool {
+    let boundary = loonfs_objectstore::keys::boundary(namespace_id);
+    let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(namespace_id);
+    matches!(
+        operations,
+        [
+            put,
+            RecordedOperation::Get { key: first, .. }
+                | RecordedOperation::GetWithMetadata { key: first, .. },
+            RecordedOperation::List { prefix },
+            RecordedOperation::Get { key: manifest, .. }
+                | RecordedOperation::GetWithMetadata { key: manifest, .. },
+            RecordedOperation::Get { key: last, .. }
+                | RecordedOperation::GetWithMetadata { key: last, .. },
+        ] if is_wal_put(put, namespace_id)
+            && first == &boundary
+            && prefix == &manifests
+            && manifest.starts_with(&manifests)
+            && last == &boundary
     )
 }
 
@@ -614,15 +640,16 @@ async fn a_steady_writer_sends_only_its_wal_puts() {
 }
 
 /// Checks that a quiet writer whose next WAL number a new writer session's
-/// fence took collides with the fence, and that its retry runs discovery,
-/// which finds the new epoch.
+/// fence took collides with the fence, reads the newest manifest once, and
+/// returns `writer_fenced`, and that the fenced session's next batch sends
+/// no request.
 #[tokio::test]
 async fn a_quiet_writer_collides_with_a_takeover_fence_and_is_fenced() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = gated_store(&directory, KeyPredicate::new(|_| false));
     let (mut engine, timer, writer) = writer_after_one_publish(&store, &namespace_id).await;
-    crate::test_support::namespace_store(&store, &namespace_id)
+    let rival = crate::test_support::namespace_store(&store, &namespace_id)
         .acquire_writer_epoch(&context("writer-b").writer_id)
         .await
         .expect("writer b takes over");
@@ -633,15 +660,14 @@ async fn a_quiet_writer_collides_with_a_takeover_fence_and_is_fenced() {
     let collided = engine
         .publish_batch_alone(vec![create_dir("beta", "beta")], &deadline)
         .await;
-    assert_matches!(
-        collided.results.as_slice(),
-        [Err(CoreError::WalPublish(
-            crate::wal::WalPublishError::NumberTaken
-        ))]
-    );
+    let [Err(CoreError::WriterFenced(fence))] = collided.results.as_slice() else {
+        panic!("displaced writer: {:?}", collided.results);
+    };
+    assert_eq!(fence.active_epoch, rival.writer_epoch);
+    assert_eq!(fence.active_writer.writer_id, rival.writer_id);
     let operations = store.take();
     assert!(
-        matches!(operations.as_slice(), [put] if is_wal_put(put, &namespace_id)),
+        is_put_then_newest_manifest_read(&operations, &namespace_id),
         "{operations:?}"
     );
     let retried = engine
@@ -654,17 +680,13 @@ async fn a_quiet_writer_collides_with_a_takeover_fence_and_is_fenced() {
             .code(),
         ErrorCode::WriterFenced
     );
-    assert_eq!(
-        store.count(OperationSelector::Put),
-        0,
-        "the retry puts nothing"
-    );
+    assert!(store.take().is_empty(), "the fenced session sends nothing");
 }
 
 /// Checks that a writer whose next WAL number another writer takes while
 /// the writer's put is in flight is stopped by its own put. The put
-/// collides, the writer drops its position, and its retry finds that it was
-/// fenced.
+/// collides, and the writer drops its position, reads the newest manifest
+/// once, and returns `writer_fenced` with the other writer's epoch.
 #[tokio::test]
 async fn a_takeover_after_the_last_check_is_found_by_the_put() {
     let directory = tempdir().expect("tempdir");
@@ -695,49 +717,58 @@ async fn a_takeover_after_the_last_check_is_found_by_the_put() {
             rival
         }
     );
-    assert_matches!(
-        published.results.as_slice(),
-        [Err(CoreError::WalPublish(
-            crate::wal::WalPublishError::NumberTaken
-        ))]
-    );
-    assert!(engine.writer_position().is_none());
-    let operations = store.take();
-    assert!(
-        matches!(operations.as_slice(), [put] if is_wal_put(put, &namespace_id)),
-        "{operations:?}"
-    );
-
-    let retried = engine
-        .publish_batch_alone(vec![create_dir("beta", "beta")], &deadline)
-        .await;
-    let [Err(CoreError::WriterFenced(fence))] = retried.results.as_slice() else {
-        panic!("displaced writer: {:?}", retried.results);
+    let [Err(CoreError::WriterFenced(fence))] = published.results.as_slice() else {
+        panic!("displaced writer: {:?}", published.results);
     };
     assert_eq!(fence.active_epoch, rival.writer_epoch);
     assert_eq!(fence.fenced_epoch, WriterEpoch(rival.writer_epoch.0 - 1));
     assert_eq!(fence.active_writer.writer_id, rival.writer_id);
-    let boundary = loonfs_objectstore::keys::boundary(&namespace_id);
-    let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&namespace_id);
+    assert!(engine.writer_position().is_none());
     let operations = store.take();
     assert!(
-        matches!(
-            operations.as_slice(),
-            [
-                RecordedOperation::Get { key: first, .. }
-                    | RecordedOperation::GetWithMetadata { key: first, .. },
-                RecordedOperation::List { prefix },
-                RecordedOperation::Get { key: manifest, .. }
-                    | RecordedOperation::GetWithMetadata { key: manifest, .. },
-                RecordedOperation::Get { key: last, .. }
-                    | RecordedOperation::GetWithMetadata { key: last, .. },
-            ] if first == &boundary
-                && prefix == &manifests
-                && manifest.starts_with(&manifests)
-                && last == &boundary
-        ),
+        is_put_then_newest_manifest_read(&operations, &namespace_id),
         "{operations:?}"
     );
+}
+
+/// Checks that a store that refuses a commit's WAL put as taken, while the
+/// session's epoch is still the newest, returns `namespace_corrupt`, because
+/// only another writer's fence can take the number after the position's
+/// tip. The session isn't fenced, and its next commit loads the namespace
+/// and publishes.
+#[tokio::test]
+async fn a_taken_number_without_a_newer_writer_is_corruption() {
+    use loonfs_test_support::stores::{FailStore, InjectedError};
+
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let writer = context("writer-a");
+    let store = FailStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+        OperationSelector::PutCreateIfAbsent,
+        InjectedError::PreconditionFailed,
+    );
+    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &writer)
+        .create()
+        .await
+        .expect("bootstrap");
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        writer.writer_id.clone(),
+    );
+    publish_one(&mut engine, &writer, "alpha").await;
+
+    store.fail_next(1);
+    let refused = engine
+        .publish_batch_alone(vec![create_dir("beta", "beta")], &writer.clock())
+        .await;
+    assert_matches!(
+        refused.results.as_slice(),
+        [Err(CoreError::NamespaceCorrupt(_))]
+    );
+    assert!(engine.writer_position().is_none());
+    publish_one(&mut engine, &writer, "gamma").await;
 }
 
 /// Creates a writer that folds three times and moves its position after

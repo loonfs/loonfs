@@ -145,9 +145,6 @@ pub(crate) struct R2StoreArgs {
     /// R2 bucket name.
     #[arg(long, value_hint = ValueHint::Other)]
     pub bucket: Option<String>,
-    /// Cloudflare account ID.
-    #[arg(long, value_hint = ValueHint::Other)]
-    pub account_id: Option<String>,
     /// R2 endpoint URL.
     #[arg(long, value_hint = ValueHint::Url)]
     pub endpoint_url: Option<String>,
@@ -168,7 +165,6 @@ pub(crate) struct R2StoreArgs {
 impl R2StoreArgs {
     pub(crate) fn has_update_flags(&self) -> bool {
         self.bucket.is_some()
-            || self.account_id.is_some()
             || self.endpoint_url.is_some()
             || self.credential_source.is_some()
             || self.access_key_id.is_some()
