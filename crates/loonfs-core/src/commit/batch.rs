@@ -83,6 +83,19 @@ impl BatchOutcomeSlot {
             Self::Accepted | Self::AliasOf(_) => None,
         }
     }
+
+    /// Returns whether another plan of the same batch leaves this slot as it
+    /// is: a result that doesn't depend on the batch's accepted commits, or
+    /// an alias, which follows its primary's slot.
+    fn stands_without_the_batch(&self) -> bool {
+        match self {
+            Self::Settled {
+                depends_on_batch, ..
+            } => !depends_on_batch,
+            Self::AliasOf(_) => true,
+            Self::Accepted => false,
+        }
+    }
 }
 
 pub(crate) struct PublicationClock<'a> {
@@ -97,9 +110,11 @@ pub(crate) struct PublicationClock<'a> {
 /// evidence of every accepted candidate again right before the put. When a
 /// candidate's evidence has expired by then, the batch sends nothing and
 /// plans again against the same view at the time of that check, where
-/// admission refuses the candidate with its own error. Each plan after the
-/// first accepts fewer candidates than the plan before it, so the batch
-/// plans at most once per candidate.
+/// admission refuses the candidate with its own error. A result that an
+/// earlier plan settled without the batch stands, and the candidate isn't
+/// prepared again, so a commit whose preparation panicked keeps that error.
+/// Each plan after the first accepts fewer candidates than the plan before
+/// it, so the batch plans at most once per candidate.
 ///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
@@ -120,9 +135,10 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     );
     let namespace_id = &view.head().namespace_id;
     let mut admission_now_ms = clock.batch.observed_at_ms(&clock.attempt);
+    let mut settled = vec![None; candidates.len()];
     loop {
         let (mut slots, accepted_payloads) =
-            plan_batch(candidates, view, clock.batch, admission_now_ms).await;
+            plan_batch(candidates, view, clock.batch, admission_now_ms, &settled).await;
         let Some(commits) = WalCommits::new(accepted_payloads) else {
             return PublishBatchReport::unchanged(finish_batch_outcomes(&slots));
         };
@@ -138,6 +154,11 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
         let publication_now_ms = clock.batch.now_ms();
         if !accepted_content_still_valid(candidates, &slots, namespace_id, publication_now_ms) {
             admission_now_ms = publication_now_ms;
+            for (settled, slot) in settled.iter_mut().zip(slots) {
+                if slot.stands_without_the_batch() {
+                    *settled = Some(slot);
+                }
+            }
             continue;
         }
         let published = epoch.send_put(publish_wal_object(view.store(), &wal)).await;
@@ -162,13 +183,16 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
 }
 
 /// Plans `candidates` in order against `view`, with content evidence checked
-/// at `admission_now_ms`. Returns each candidate's slot, and the WAL records
-/// of the accepted candidates.
+/// at `admission_now_ms`. A candidate whose slot `settled` has, from an
+/// earlier plan of the batch, keeps that slot and isn't prepared again.
+/// Returns each candidate's slot, and the WAL records of the accepted
+/// candidates.
 async fn plan_batch<S: ObjectStore + ?Sized>(
     candidates: &[CommitCandidate],
     view: &PublishMetadataView<'_, S>,
     clock: &OperationClock,
     admission_now_ms: u64,
+    settled: &[Option<BatchOutcomeSlot>],
 ) -> (Vec<BatchOutcomeSlot>, Vec<WalCommitPayload>) {
     let batch_size = u64::try_from(candidates.len()).unwrap_or(u64::MAX);
     let namespace_id = &view.head().namespace_id;
@@ -192,6 +216,10 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
     );
     async {
         for (index, candidate) in candidates.iter().enumerate() {
+            if let Some(slot) = &settled[index] {
+                slots.push(slot.clone());
+                continue;
+            }
             let admission = prepare_candidate_request(
                 view,
                 &session,
