@@ -258,7 +258,9 @@ async fn a_publication_sends_one_head_for_each_segment_that_it_adds() {
 
 /// Checks that a close of the writer session while a publication's install
 /// waits for a HEAD of a segment that it adds ends the install at once with
-/// the session's refusal, so the close doesn't wait for a slow store.
+/// the session's refusal, so the close doesn't wait for a slow store, and
+/// that the install publishes nothing. The close's own fold of the WAL tail
+/// is the only manifest that the session publishes after its open.
 #[tokio::test]
 async fn a_close_during_a_publications_heads_returns_the_sessions_refusal() {
     let directory = tempfile::tempdir().expect("directory");
@@ -273,8 +275,10 @@ async fn a_close_during_a_publications_heads_returns_the_sessions_refusal() {
     let gated: SharedObjectStore = gate.clone();
     let host = GrepHost::new(&gated).await;
     host.enable_of(&namespace_id).await.expect("enable");
-    let before = manifest_no(&base, &namespace_id).await;
     let mut steps = host.steps_of(&namespace_id, u64::MAX).await;
+    // The open of the steps' writer session published its claim, so the
+    // manifest is compared from after the open.
+    let before = control::metadata_manifest(&base, &namespace_id).await;
     assert!(build_until_up_to_date(&mut steps).await > 0);
 
     gate.block_next();
@@ -286,16 +290,24 @@ async fn a_close_during_a_publications_heads_returns_the_sessions_refusal() {
         )
         .await
         .expect("the close returns while the HEAD is held");
-        assert!(closed.closed.is_some());
+        assert!(closed.closed.expect("the session closes").tail_folded);
     });
     assert_eq!(
         published.expect_err("the closed session refuses").code(),
         ErrorCode::WriterSessionClosed
     );
     gate.release();
+    // The close folds the seeded commit, which the session's position left
+    // in the WAL tail, and that fold is the only manifest after the open.
+    let after = control::metadata_manifest(&base, &namespace_id).await;
     assert_eq!(
-        manifest_no(&base, &namespace_id).await,
-        before,
+        Some(after.payload().manifest_no),
+        before.payload().manifest_no.successor().ok(),
+        "the close's fold is the only publication"
+    );
+    assert_eq!(
+        after.payload().extensions[&grep_extension_name()],
+        before.payload().extensions[&grep_extension_name()],
         "the install published nothing"
     );
 }

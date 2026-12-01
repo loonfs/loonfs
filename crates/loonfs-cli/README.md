@@ -15,7 +15,7 @@ Requests through an embedded profile work as follows:
 - **Downloads.** An interrupted download starts again from the beginning, through any profile. Progress for a single-file `loonfs get` counts the bytes received, but doesn't show a total.
 - **Uploads.** A file upload records its prepared commit request. If you rerun the command after the process restarts, the rerun submits that request again and renews its content token through the upload session, so the file isn't uploaded again.
 
-If another writer [fences](../../docs/specs/glossary.md#fence) an embedded profile's [writer session](../../docs/specs/glossary.md#writer-session), that session can't be used again. The request fails with `writer_fenced`, and so does every later write to that namespace by the same command. The next command starts a new writer session, whose first publication takes the namespace.
+If another writer [fences](../../docs/specs/glossary.md#fence) an embedded profile's [writer session](../../docs/specs/glossary.md#writer-session), that session can't be used again. The request fails with `writer_fenced`, and so does every later write to that namespace by the same command. The next command starts a new writer session, which takes the namespace.
 
 If writes to one namespace keep failing with `writer_fenced`, its traffic is being sent to two writers. Send all of that namespace's traffic to one writer.
 

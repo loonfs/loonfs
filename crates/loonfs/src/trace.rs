@@ -77,20 +77,6 @@ pub(crate) fn in_operation<T>(
         .instrument(span)
 }
 
-/// Runs `operation` in `span`, as [`in_operation`] does, for the one
-/// synchronous handle operation.
-pub(crate) fn in_operation_sync<T>(
-    span: tracing::Span,
-    operation: impl FnOnce() -> crate::Result<T>,
-) -> crate::Result<T> {
-    let _entered = span.enter();
-    let result = operation();
-    if let Err(error) = &result {
-        tracing::debug!(error = %error);
-    }
-    result
-}
-
 /// Opens a `loonfs.phase` debug span for `$phase`, a
 /// [`Phase`](loonfs_core::Phase), with the namespace, the runtime's mode and
 /// store kind, and the fields that follow.

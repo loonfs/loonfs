@@ -311,12 +311,14 @@ async fn the_tombstone_is_published_with_commits_still_paused() {
 }
 
 /// Checks that a deletion whose session loses its writer epoch at the pause
-/// claims the epoch itself, with the lane and the commit queue kept, and
-/// checks its expected head after the claim. The commit whose put was in
-/// flight at the pause was written but its response was lost, so the
-/// claim's discovery finds it, and the deletion returns `stale_head`.
+/// returns `writer_session_closed` and publishes nothing. The commit whose
+/// put was in flight at the pause was written but its response was lost,
+/// which ends the session. A new session claims at its open, and its
+/// claim's discovery finds the written commit, so its deletion with the
+/// same expected head returns `stale_head`, and the commit sent again finds
+/// its receipt.
 #[tokio::test]
-async fn a_deletion_whose_session_loses_its_epoch_at_the_pause_claims_and_returns_stale_head() {
+async fn a_deletion_whose_session_loses_its_epoch_at_the_pause_returns_writer_session_closed() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(BlockingStore::matching(
@@ -328,11 +330,9 @@ async fn a_deletion_whose_session_loses_its_epoch_at_the_pause_claims_and_return
         .apply_then_fail(),
         is_commit_put,
     ));
-    let (_seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    let (seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
     fold_the_tail(&publisher).await;
-    let epoch_before = newest_manifest(store.as_ref(), &namespace_id)
-        .await
-        .writer_epoch;
+    let before = newest_manifest(store.as_ref(), &namespace_id).await;
 
     store.block_next();
     store.inner().fail_next(1);
@@ -342,35 +342,50 @@ async fn a_deletion_whose_session_loses_its_epoch_at_the_pause_claims_and_return
         create_directory_request("lost-answer", "lost-answer"),
     );
     store.wait_until_blocked().await;
-    let delete = spawn_delete(
-        &publisher,
-        DeleteNamespaceOptions {
-            expected_head_seq: Some(CommitSeq(1)),
-        },
-    );
+    let expected_head = DeleteNamespaceOptions {
+        expected_head_seq: Some(CommitSeq(1)),
+    };
+    let delete = spawn_delete(&publisher, expected_head);
     wait_until_the_lane_is_kept(&publisher).await;
     store.release();
 
     let refused = settle_delete(delete, "the deletion")
         .await
+        .expect_err("the deletion of the ended session");
+    assert_eq!(refused.code(), ErrorCode::WriterSessionClosed);
+    assert_eq!(
+        newest_manifest(store.as_ref(), &namespace_id).await,
+        before,
+        "the deletion publishes nothing"
+    );
+    recv_unknown_outcome(lost, "lost-answer").await;
+
+    seeded._writer.wait_for_ended_session(&namespace_id).await;
+    let reopened = seeded
+        ._writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open a new session");
+    let publisher = &reopened.session().publisher;
+    let newest = newest_manifest(store.as_ref(), &namespace_id).await;
+    assert!(newest.status.is_active());
+    assert!(
+        newest.writer_epoch > before.writer_epoch,
+        "the new session claimed a new writer epoch"
+    );
+    let stale = settle_delete(spawn_delete(publisher, expected_head), "the new deletion")
+        .await
         .expect_err("the claim's discovery found the written commit");
     assert_matches!(
-        refused,
+        stale,
         Error::Core(CoreError::StaleHeadPrecondition {
             expected: CommitSeq(1),
             actual: CommitSeq(2),
             ..
         })
     );
-    let newest = newest_manifest(store.as_ref(), &namespace_id).await;
-    assert!(newest.status.is_active());
-    assert!(
-        newest.writer_epoch > epoch_before,
-        "the deletion claimed a new writer epoch"
-    );
-    recv_unknown_outcome(lost, "lost-answer").await;
     assert_eq!(
-        commit_now(&publisher, "lost-answer").await.committed_seq,
+        commit_now(publisher, "lost-answer").await.committed_seq,
         CommitSeq(2),
         "the commit sent again finds its receipt"
     );
@@ -472,14 +487,13 @@ fn has_ended_as_deleted(publisher: &NamespacePublisher) -> bool {
     ) && publisher.stop.is_cancelled()
 }
 
-/// Checks that a tombstone put whose outcome is unknown ends the session
-/// once a later unit finds the tombstone: the deletion returns
-/// `outcome_unknown`, the next commit claims, finds the tombstone and
-/// returns `namespace_deleted`, and from then on the session refuses work
-/// at admission without a request to the store, with its compaction
-/// cancelled.
+/// Checks that a tombstone put whose outcome is unknown ends the session:
+/// the deletion returns `outcome_unknown`, the session refuses a commit at
+/// admission with `writer_session_closed` without a request to the store,
+/// with its compaction cancelled, and the open of a new session finds the
+/// tombstone and returns `namespace_deleted`.
 #[tokio::test]
-async fn a_unit_that_finds_the_tombstone_after_an_unknown_tombstone_put_ends_the_session() {
+async fn an_unknown_tombstone_put_ends_the_session_and_an_open_finds_the_tombstone() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     // The boundary read after the tombstone's put fails, so the deletion
@@ -502,7 +516,7 @@ async fn a_unit_that_finds_the_tombstone_after_an_unknown_tombstone_put_ends_the
         ),
         KeyPredicate::any(),
     ));
-    let (_seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    let (seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
     fold_the_tail(&publisher).await;
 
     store.inner().fail_next(1);
@@ -513,22 +527,6 @@ async fn a_unit_that_finds_the_tombstone_after_an_unknown_tombstone_put_ends_the
     .await
     .expect_err("the boundary read after the tombstone's put failed");
     assert_eq!(unknown.code(), ErrorCode::OutcomeUnknown);
-    assert!(!has_ended_as_deleted(&publisher));
-
-    let found = bounded(
-        Duration::from_secs(10),
-        admit_commit(
-            &publisher,
-            &namespace_id,
-            create_directory_request("after", "after"),
-        ),
-    )
-    .await
-    .expect("the commit settles")
-    .expect("the commit's response")
-    .expect_err("the commit's claim finds the tombstone");
-    assert_eq!(found.code(), ErrorCode::NamespaceDeleted);
-    assert!(has_ended_as_deleted(&publisher));
 
     store.reset();
     assert_matches!(
@@ -537,23 +535,37 @@ async fn a_unit_that_finds_the_tombstone_after_an_unknown_tombstone_put_ends_the
             &namespace_id,
             create_directory_request("refused", "refused"),
         ),
-        Err(CoreError::NamespaceDeleted { .. })
+        Err(CoreError::WriterSessionClosed { .. })
     );
+    assert!(publisher.stop.is_cancelled(), "the compaction is cancelled");
     assert_eq!(
         store.counts(),
         loonfs_test_support::stores::StoreCounts::default()
     );
+
+    seeded._writer.wait_for_ended_session(&namespace_id).await;
+    let found = bounded(
+        Duration::from_secs(10),
+        seeded._writer.open_namespace(&namespace_id),
+    )
+    .await
+    .expect("the open settles")
+    .expect_err("the open finds the tombstone");
+    assert_eq!(found.code(), ErrorCode::NamespaceDeleted);
 }
 
 /// Checks that a deletion whose future is dropped while its ordinary fold's
-/// put is in flight leaves nothing locked: a commit, a fold and a second
-/// deletion run, and the second deletion ends the session.
+/// put is in flight leaves the outcome of that put unknown, which ends the
+/// session, and leaves nothing locked: a commit and a fold of the session
+/// return `writer_session_closed`, the session's work ends, the runtime's
+/// budget is free, and a commit, a fold and a second deletion of a new
+/// session run, and the second deletion ends the new session.
 #[tokio::test]
-async fn a_deletion_dropped_during_its_ordinary_fold_leaves_nothing_locked() {
+async fn a_deletion_dropped_during_its_ordinary_fold_ends_the_session_and_leaves_nothing_locked() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(HeldFoldAnswer::new(directory.path(), &namespace_id));
-    let (_seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    let (seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
 
     store.hold_next();
     let delete = spawn_delete(&publisher, DeleteNamespaceOptions::default());
@@ -561,34 +573,71 @@ async fn a_deletion_dropped_during_its_ordinary_fold_leaves_nothing_locked() {
     delete.abort();
     let _ = delete.await;
 
+    assert_matches!(
+        try_admit_commit(
+            &publisher,
+            &namespace_id,
+            create_directory_request("after-the-drop", "after-the-drop"),
+        ),
+        Err(CoreError::WriterSessionClosed { .. })
+    );
+    let fold = bounded(
+        Duration::from_secs(10),
+        publisher.fold(FoldWhen::Always, WhenStopped::Continue),
+    )
+    .await
+    .expect("the fold settles")
+    .err()
+    .expect("a fold of the ended session");
+    assert_eq!(fold.code(), ErrorCode::WriterSessionClosed);
+    let writer = &seeded._writer;
+    bounded(
+        Duration::from_secs(10),
+        writer.wait_for_ended_session(&namespace_id),
+    )
+    .await
+    .expect("the session's work ends");
     assert_eq!(
-        commit_now(&publisher, "after-the-drop").await.committed_seq,
+        writer.execution_budget().stats(),
+        crate::ExecutionBudgetStats::default(),
+        "the dropped deletion holds no permit"
+    );
+
+    let reopened = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open a new session");
+    let publisher = &reopened.session().publisher;
+    assert_eq!(
+        commit_now(publisher, "after-the-drop").await.committed_seq,
         CommitSeq(2)
     );
-    bounded(Duration::from_secs(10), fold_the_tail(&publisher))
+    bounded(Duration::from_secs(10), fold_the_tail(publisher))
         .await
         .expect("the fold runs");
     let deleted = settle_delete(
-        spawn_delete(&publisher, DeleteNamespaceOptions::default()),
+        spawn_delete(publisher, DeleteNamespaceOptions::default()),
         "the second deletion",
     )
     .await
     .expect("the second deletion");
     assert_eq!(deleted.head_seq, CommitSeq(2));
-    assert!(has_ended_as_deleted(&publisher));
+    assert!(has_ended_as_deleted(publisher));
 }
 
 /// Checks that a deletion whose future is dropped after its tombstone is
-/// written, before the deletion learns the put's outcome, leaves nothing
-/// locked, and that the first unit that finds the tombstone ends the
-/// session: a commit returns `namespace_deleted`, and so do a fold and a
-/// second deletion.
+/// written, before the deletion learns the put's outcome, leaves the
+/// outcome of the put unknown, which ends the session: a commit, a fold and
+/// a second deletion of the session return `writer_session_closed`, and the
+/// open of a new session finds the tombstone and returns
+/// `namespace_deleted`.
 #[tokio::test]
-async fn a_deletion_dropped_during_its_tombstone_put_ends_the_session_once_a_unit_finds_it() {
+async fn a_deletion_dropped_during_its_tombstone_put_ends_the_session_and_an_open_finds_the_tombstone(
+) {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(HeldFoldAnswer::new(directory.path(), &namespace_id));
-    let (_seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    let (seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
     fold_the_tail(&publisher).await;
 
     store.hold_next();
@@ -601,37 +650,39 @@ async fn a_deletion_dropped_during_its_tombstone_put_ends_the_session_once_a_uni
         .status
         .is_deleted());
 
-    let commit = bounded(
-        Duration::from_secs(10),
-        admit_commit(
+    assert_matches!(
+        try_admit_commit(
             &publisher,
             &namespace_id,
             create_directory_request("after", "after"),
         ),
-    )
-    .await
-    .expect("the commit settles")
-    .expect("the commit's response")
-    .expect_err("the commit's claim finds the tombstone");
-    assert_eq!(commit.code(), ErrorCode::NamespaceDeleted);
-    assert!(has_ended_as_deleted(&publisher));
+        Err(CoreError::WriterSessionClosed { .. })
+    );
     let fold = publisher
         .fold(FoldWhen::Always, WhenStopped::Continue)
         .await
         .err()
-        .expect("a fold of a deleted namespace");
-    assert_eq!(fold.code(), ErrorCode::NamespaceDeleted);
+        .expect("a fold of the ended session");
+    assert_eq!(fold.code(), ErrorCode::WriterSessionClosed);
     let second = settle_delete(
         spawn_delete(&publisher, DeleteNamespaceOptions::default()),
         "the second deletion",
     )
     .await
-    .expect_err("a second deletion of a deleted namespace");
-    assert_eq!(second.code(), ErrorCode::NamespaceDeleted);
+    .expect_err("a second deletion through the ended session");
+    assert_eq!(second.code(), ErrorCode::WriterSessionClosed);
+
+    seeded._writer.wait_for_ended_session(&namespace_id).await;
+    let found = seeded
+        ._writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect_err("the open finds the tombstone");
+    assert_eq!(found.code(), ErrorCode::NamespaceDeleted);
 }
 
-/// Checks that a session's deletion treats an initializing namespace as
-/// missing, and that the runtime deletes the namespace without a session.
+/// Checks that an open treats an initializing namespace as missing, and
+/// that the runtime deletes the namespace without a session.
 #[tokio::test]
 async fn an_initializing_namespace_is_deleted_without_a_session() {
     let directory = tempdir().expect("tempdir");
@@ -649,9 +700,8 @@ async fn an_initializing_namespace_is_deleted_without_a_session() {
         .await
         .expect_err("the member entry write fails");
     store.clear();
-    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
-    let refused = namespace
-        .delete()
+    let refused = writer
+        .open_namespace(&namespace_id)
         .await
         .expect_err("the namespace has no writer");
     assert_eq!(refused.code(), ErrorCode::NamespaceNotFound);
@@ -677,12 +727,12 @@ async fn an_initializing_namespace_is_deleted_without_a_session() {
     writer.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a deletion with a stale expected head, on a session that
-/// has no writer epoch yet, runs its ordinary fold and its pause once: the
-/// refusal reports the epoch of the session's claim, which the session's
-/// check confirms.
+/// Checks that a deletion with a stale expected head, on a new session of a
+/// namespace that another runtime's session committed to, runs its ordinary
+/// fold and its pause once: the refusal reports the epoch of the open's
+/// claim, which the session's check confirms.
 #[tokio::test]
-async fn a_stale_deletion_on_a_session_without_an_epoch_folds_once() {
+async fn a_stale_deletion_on_a_new_session_folds_once() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(LocalFsStore::new(directory.path()).expect("store")) as SharedStore;
@@ -690,10 +740,13 @@ async fn a_stale_deletion_on_a_session_without_an_epoch_folds_once() {
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let writer = test_writer_with_cache(store, MetadataCache::default(), recorder.clone()).await;
     let namespace = writer.open_namespace(&namespace_id).await.expect("open");
-    assert!(matches!(
-        *namespace.session().publisher.lane.session_status().lock(),
-        WriterSessionStatus::Unacquired
-    ));
+    assert!(
+        matches!(
+            *namespace.session().publisher.lane.session_status().lock(),
+            WriterSessionStatus::Acquired { .. }
+        ),
+        "the open claims"
+    );
 
     let refused = namespace
         .delete_with_options(&DeleteNamespaceOptions {

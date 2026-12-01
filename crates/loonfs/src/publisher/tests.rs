@@ -653,24 +653,33 @@ async fn recv_unknown_outcome(receiver: oneshot::Receiver<crate::Result<Commit>>
 }
 
 /// Sends the commit that creates the directory `name` twice, on a store that
-/// loses the answer of the next WAL put. The first request returns
-/// `outcome_unknown`, which ends the session's writer epoch. The second
-/// claims a new epoch and returns the commit, from its receipt when the
-/// store wrote the first request's put.
+/// loses the answer of the next WAL put. The first request, through
+/// `publisher`, returns `outcome_unknown`, which ends the session's writer
+/// epoch and the session. The second goes through a new session of the
+/// namespace in `writer`, whose open claims a new epoch, and returns the
+/// commit, from its receipt when the store wrote the first request's put.
+/// Returns the commit and the handle of the new session.
 async fn commit_again_after_an_unknown_outcome(
+    writer: &crate::LoonFs<crate::Writable>,
     publisher: &NamespacePublisher,
     name: &str,
-) -> Commit {
+) -> (Commit, crate::Namespace<crate::Writable>) {
     let namespace_id = publisher.namespace_id.clone();
-    let send = || {
+    let send = |publisher: &NamespacePublisher| {
         admit_commit(
             publisher,
             &namespace_id,
             create_directory_request(name, name),
         )
     };
-    recv_unknown_outcome(send(), name).await;
-    recv_commit(send(), name).await
+    recv_unknown_outcome(send(publisher), name).await;
+    writer.wait_for_ended_session(&namespace_id).await;
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open a new session after the unknown outcome");
+    let commit = recv_commit(send(&namespace.session().publisher), name).await;
+    (commit, namespace)
 }
 
 #[tokio::test]
@@ -1291,18 +1300,18 @@ async fn a_sequential_follow_up_publishes_at_once() {
 }
 
 /// Checks that a commit whose WAL put is written and loses its answer
-/// returns `outcome_unknown`, and that the same request sent again replays
-/// the commit's receipt.
+/// returns `outcome_unknown`, and that the same request sent again through
+/// a new session of the namespace replays the commit's receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_request_sent_again_after_an_unknown_outcome_replays_its_receipt() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(lost_wal_put_ack_store(temp_dir.path(), &namespace_id));
     let shared = store.clone() as SharedStore;
-    let (_session, publisher) = session_publisher(shared, &namespace_id, TestCore::default()).await;
+    let (session, publisher) = session_publisher(shared, &namespace_id, TestCore::default()).await;
 
-    // One clean commit first, so the session has its writer epoch. A claim
-    // puts a WAL object too, and this test is about a commit's put.
+    // One clean commit first, so the commit that the test sends twice is
+    // the session's second.
     let warm = recv_commit(
         admit_commit(
             &publisher,
@@ -1315,7 +1324,8 @@ async fn a_request_sent_again_after_an_unknown_outcome_replays_its_receipt() {
     assert_eq!(warm.committed_seq, CommitSeq(1));
 
     store.fail_next(1);
-    let replayed = commit_again_after_an_unknown_outcome(&publisher, "unknown-ack").await;
+    let (replayed, _reopened) =
+        commit_again_after_an_unknown_outcome(&session._writer, &publisher, "unknown-ack").await;
     assert_eq!(replayed.committed_seq, CommitSeq(2));
 }
 
@@ -1786,9 +1796,12 @@ async fn registry_close_admission_refuses_new_work_while_admitted_work_drains() 
 }
 
 /// Checks that a publisher worker contains a panic, counts it in
-/// `loonfs.publisher.panics`, and publishes the work queued behind it.
+/// `loonfs.publisher.panics`, and settles the work queued behind it. The
+/// panic leaves the outcome of the put unknown, so the session ends and the
+/// queued commit returns `writer_session_closed`. A new session of the
+/// namespace publishes that commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn worker_survives_panic_and_processes_later_queue_items() {
+async fn worker_survives_panic_and_settles_later_queue_items() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(PanicWalPutStore::new(temp_dir.path(), &namespace_id));
@@ -1835,19 +1848,31 @@ async fn worker_survives_panic_and_processes_later_queue_items() {
     wait_for_queued_candidates(&publisher, 1).await;
 
     store.release_into_panic();
-    writer.close_admission();
 
     let doomed_error = doomed
         .await
         .expect("doomed submit task")
         .expect_err("doomed commit did not complete");
     assert_eq!(doomed_error.code(), ErrorCode::OutcomeUnknown);
-    let queued_response = queued
+    let queued_error = queued
         .await
         .expect("queued submit task")
-        .expect("the surviving worker publishes queued work");
-    assert_eq!(queued_response.committed_seq, CommitSeq(1));
+        .expect_err("the surviving worker settles queued work of the ended session");
+    assert_eq!(queued_error.code(), ErrorCode::WriterSessionClosed);
     assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
+    writer.wait_for_ended_session(&namespace_id).await;
+    let reopened = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open a new session");
+    let queued_response = reopened
+        .commit_candidate(CommitCandidate::new(create_directory_request(
+            "queued", "queued",
+        )))
+        .await
+        .expect("a new session publishes the queued commit");
+    assert_eq!(queued_response.committed_seq, CommitSeq(1));
+    writer.close_admission();
 
     let drain_error = writer
         .drain()
@@ -2071,7 +2096,11 @@ async fn a_first_commit_with_an_unknown_outcome_drops_the_cached_head() {
 /// caller. The deletion waits at the put of its fold while a commit queues,
 /// and its tombstone put panics after the store keeps the tombstone. If that
 /// commit were acknowledged, its WAL object would come after the tombstone's
-/// folded WAL number, so no read would replay it.
+/// folded WAL number, so no read would replay it. The panic leaves the
+/// outcome of the tombstone put unknown, which ends the session, so the
+/// queued commit and a retried deletion through the session return
+/// `writer_session_closed`, and an open of a new session finds the
+/// tombstone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_commit() {
     let temp_dir = tempdir().expect("tempdir");
@@ -2143,7 +2172,7 @@ async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_co
         .expect("the queued commit settles")
         .expect("the queued commit's answer")
         .expect_err("a commit queued at the deletion's pause");
-    assert_eq!(queued_error.code(), ErrorCode::NamespaceDeleted);
+    assert_eq!(queued_error.code(), ErrorCode::WriterSessionClosed);
     let strong = namespace
         .strong()
         .head_metadata()
@@ -2155,8 +2184,14 @@ async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_co
         "the retried deletion",
     )
     .await
-    .expect_err("a retried deletion finds the tombstone");
-    assert_eq!(retried.code(), ErrorCode::NamespaceDeleted);
+    .expect_err("a retried deletion through the ended session");
+    assert_eq!(retried.code(), ErrorCode::WriterSessionClosed);
+    writer.wait_for_ended_session(&namespace_id).await;
+    let reopened = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect_err("an open after the tombstone");
+    assert_eq!(reopened.code(), ErrorCode::NamespaceDeleted);
 }
 
 /// Checks that `loonfs.publisher.queue_depth` reports the candidates queued
@@ -2385,10 +2420,6 @@ async fn a_fold_with_no_read_cache_moves_the_position_to_its_manifest() {
         .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         store.as_ref(),
         &namespace_id,
@@ -2400,6 +2431,10 @@ async fn a_fold_with_no_read_cache_moves_the_position_to_its_manifest() {
     .append_wal_objects(FOLD_AT_WAL_OBJECTS.get() - 1)
     .await
     .expect("seed the WAL tail below the fold threshold");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
 
     namespace
         .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -2454,10 +2489,6 @@ async fn a_runtime_fold_materializes_inline_content_and_reanchors_to_an_empty_ta
         .create_namespace(&namespace_id)
         .await
         .expect("namespace");
-    let namespace_writer = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         store.as_ref(),
         &namespace_id,
@@ -2469,6 +2500,10 @@ async fn a_runtime_fold_materializes_inline_content_and_reanchors_to_an_empty_ta
     .append_wal_objects(FOLD_AT_WAL_OBJECTS.get() - 1)
     .await
     .expect("seed tail");
+    let namespace_writer = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
     let value = InlineContent::new(
         loonfs_types::ContentId::generate(),
         Bytes::from_static(b"folded inline bytes"),
@@ -2572,10 +2607,6 @@ async fn a_failed_fold_keeps_the_position_until_the_next_fold() {
         .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         failing.as_ref(),
         &namespace_id,
@@ -2587,6 +2618,10 @@ async fn a_failed_fold_keeps_the_position_until_the_next_fold() {
     .append_wal_objects(FOLD_AT_WAL_OBJECTS.get() - 1)
     .await
     .expect("seed the WAL tail below the fold threshold");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
 
     failing.fail_next(1);
     namespace
@@ -2636,10 +2671,12 @@ async fn a_failed_fold_keeps_the_position_until_the_next_fold() {
 /// Checks that a session task contains a panic in its fold: the writer
 /// records the panic in `loonfs.publisher.panics` and in the count that a
 /// drain reports, and drops the session's position and the namespace's
-/// cached head. The session keeps publishing, and the fold after its next
-/// commit folds the tail.
+/// cached head. The panic leaves the outcome of the fold's put unknown, so
+/// the session ends and a commit through its handle returns
+/// `writer_session_closed`. A new session of the namespace publishes, and
+/// the fold after its commit folds the tail.
 #[tokio::test]
-async fn a_panicked_fold_drops_the_position_and_the_session_keeps_publishing() {
+async fn a_panicked_fold_drops_the_position_and_ends_the_session() {
     let temp_dir = tempdir().expect("tempdir");
     let store = Arc::new(loonfs_test_support::stores::PanicStore::panicking_on(
         LocalFsStore::new(temp_dir.path()).expect("store"),
@@ -2657,10 +2694,6 @@ async fn a_panicked_fold_drops_the_position_and_the_session_keeps_publishing() {
         .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         store.as_ref(),
         &namespace_id,
@@ -2672,6 +2705,10 @@ async fn a_panicked_fold_drops_the_position_and_the_session_keeps_publishing() {
     .append_wal_objects(FOLD_AT_WAL_OBJECTS.get() - 1)
     .await
     .expect("seed the WAL tail below the fold threshold");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
 
     store.arm();
     namespace
@@ -2701,6 +2738,19 @@ async fn a_panicked_fold_drops_the_position_and_the_session_keeps_publishing() {
     );
 
     store.disarm();
+    let closed = namespace
+        .commit_candidate(CommitCandidate::new(create_directory_request(
+            "after-panic",
+            "after-panic",
+        )))
+        .await
+        .expect_err("a commit through the ended session");
+    assert_eq!(closed.code(), ErrorCode::WriterSessionClosed);
+    writer.wait_for_ended_session(&namespace_id).await;
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open a new session");
     namespace
         .commit_candidate(CommitCandidate::new(create_directory_request(
             "after-panic",
@@ -3006,10 +3056,6 @@ async fn successful_delete_waits_for_fold_before_evicting_the_namespace_publishe
         .await
         .expect("bootstrap");
     let registry = writer.mode.publisher.clone();
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         blocking.inner(),
         &namespace_id,
@@ -3021,6 +3067,10 @@ async fn successful_delete_waits_for_fold_before_evicting_the_namespace_publishe
     .append_wal_objects(FOLD_AT_WAL_OBJECTS.get() - 1)
     .await
     .expect("seed the WAL tail below the fold threshold");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
 
     blocking.block_next();
     namespace
@@ -3083,20 +3133,17 @@ async fn successful_delete_waits_for_fold_before_evicting_the_namespace_publishe
         .expect_err("submission through the deleted session");
     assert_eq!(fast.code(), ErrorCode::NamespaceDeleted);
 
-    // A later open builds a fresh session whose submission still fails, now
-    // on the durable tombstone instead of the fast in-memory flag.
+    // A later open finds the durable tombstone instead of the fast
+    // in-memory flag, and leaves no session in the table.
     let reopened = writer
         .open_namespace(&namespace_id)
         .await
-        .expect("reopen namespace");
-    assert!(!std::ptr::eq(reopened.session(), namespace.session()));
-    let late = reopened
-        .commit_candidate(CommitCandidate::new(create_directory_request(
-            "late", "late",
-        )))
-        .await
-        .expect_err("submission after delete");
-    assert_eq!(late.code(), ErrorCode::NamespaceDeleted);
+        .expect_err("an open of the deleted namespace");
+    assert_eq!(reopened.code(), ErrorCode::NamespaceDeleted);
+    assert!(
+        registry.shared.lock_state().sessions.is_empty(),
+        "a refused open leaves no session in the table"
+    );
     writer.shutdown().await.expect("shut down after delete");
 }
 
@@ -3530,14 +3577,16 @@ async fn a_quiet_writer_commits_without_replaying_its_tail() {
         .await
         .expect("open namespace");
 
+    // The open's claim loaded the session's position, which every commit
+    // starts from, so no commit reads the tail from the store.
     let quiet_ms = 60 * 60 * 1000;
     for (commit_id, now_ms, replays) in [
-        ("first", 0, 1),
-        ("quiet", quiet_ms, 1),
+        ("first", 0, 0),
+        ("quiet", quiet_ms, 0),
         (
             "quieter",
             quiet_ms + loonfs_core::limits::READ_REVALIDATION_BOUND_MS,
-            1,
+            0,
         ),
     ] {
         timer.set_ms(now_ms);
@@ -3561,8 +3610,8 @@ async fn a_quiet_writer_commits_without_replaying_its_tail() {
 }
 
 /// Checks that with zero head and WAL-tail limits the read cache keeps
-/// nothing, and that each writer session keeps its own tail, so a session's
-/// second commit reads no tail from the store.
+/// nothing, and that each writer session keeps the tail that its open
+/// loaded, so no commit of a session reads its tail from the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zero_head_and_wal_tail_limits_cache_nothing_and_sessions_keep_their_tails() {
     let temp_dir = tempdir().expect("tempdir");
@@ -3600,8 +3649,8 @@ async fn zero_head_and_wal_tail_limits_cache_nothing_and_sessions_keep_their_tai
     );
     assert_eq!(
         counter(&recorder, "loonfs.publisher.tail_replays"),
-        u64::try_from(namespaces.len()).expect("small count"),
-        "only each session's first publish reads its tail from the store"
+        0,
+        "each session's open loaded its tail, so no publish reads a tail from the store"
     );
     assert_eq!(
         registry.shared.lock_state().sessions.len(),
@@ -3613,6 +3662,58 @@ async fn zero_head_and_wal_tail_limits_cache_nothing_and_sessions_keep_their_tai
         .shutdown()
         .await
         .expect("drain settles every publisher");
+}
+
+/// Checks that the claim of a new session takes one of the runtime's
+/// publication slots. While another namespace's commit keeps the only slot,
+/// an open of a namespace without a session waits for the slot, and it
+/// claims once the slot is free.
+#[tokio::test]
+async fn a_new_sessions_claim_waits_for_a_publication_slot() {
+    let temp_dir = tempdir().expect("tempdir");
+    let a = NamespaceId::parse("a").expect("namespace");
+    let b = NamespaceId::parse("b").expect("namespace");
+    let store = Arc::new(blocking_publication_store(temp_dir.path(), &a));
+    let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("one-slot-writer"))
+        .execution_budget(
+            ExecutionBudget::builder()
+                .max_concurrent_publications(NonZeroUsize::MIN)
+                .build(),
+        )
+        .build()
+        .await
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
+    for namespace in [&a, &b] {
+        writer.create_namespace(namespace).await.expect("bootstrap");
+    }
+    let writer_a = writer.open_namespace(&a).await.expect("open namespace");
+    store.block_next();
+    let first = tokio::spawn(async move {
+        writer_a
+            .commit_candidate(CommitCandidate::new(create_directory_request(
+                "first", "first",
+            )))
+            .await
+    });
+    store.wait_until_blocked().await;
+
+    let budget = writer.execution_budget().clone();
+    let mut opening = Box::pin(writer.open_namespace(&b));
+    assert!(futures::poll!(opening.as_mut()).is_pending());
+    let stats = budget.stats();
+    assert_eq!(
+        (stats.publications_running, stats.publications_waiting),
+        (1, 1),
+        "the claim of b waits for the slot that the commit to a keeps"
+    );
+    store.release();
+    first.await.expect("first task").expect("the commit to a");
+    let writer_b = opening.await.expect("the open claims b");
+    assert!(writer_b.session().publisher.has_writer_epoch());
+    drop(writer_b);
+    writer.shutdown().await.expect("drain");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3647,6 +3748,15 @@ async fn registry_shares_admission_and_publication_slots_after_caller_cancellati
     let registry = writer.mode.publisher.clone();
     let writer_a = writer.open_namespace(&a).await.expect("open namespace");
     let writer_b = writer.open_namespace(&b).await.expect("open namespace");
+    // The open of `b` claimed `b` and loaded the session's position.
+    let opened_position = writer_b
+        .session()
+        .publisher
+        .engine
+        .try_lock()
+        .expect("nothing else locks the engine of b")
+        .writer_position()
+        .expect("the open of b loaded its position");
     store.block_next();
     let first = {
         let writer_a = writer_a.clone();
@@ -3677,9 +3787,10 @@ async fn registry_shares_admission_and_publication_slots_after_caller_cancellati
         .engine
         .try_lock()
         .expect("waiting for a slot must not lock the other namespace's engine");
-    assert!(
-        engine.writer_position().is_none(),
-        "waiting for a slot must not read the other namespace's state"
+    assert_eq!(
+        engine.writer_position(),
+        Some(opened_position),
+        "waiting for a slot must not move the other namespace's position"
     );
     drop(engine);
     first.abort();

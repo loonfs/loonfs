@@ -891,9 +891,9 @@ impl FoldedHistory {
     }
 }
 
-/// Checks that a snapshot of a session without a position doesn't fold a
-/// tail of only fences: the snapshot is taken at the current manifest and
-/// claims nothing.
+/// Checks that a snapshot without a writer session doesn't fold a tail of
+/// only fences: the snapshot is taken at the current manifest and claims
+/// nothing.
 #[tokio::test]
 async fn a_snapshot_of_a_tail_of_only_fences_neither_folds_nor_claims() {
     let history = folded_history("snapshot-fences").await;
@@ -922,12 +922,11 @@ async fn a_snapshot_of_a_tail_of_only_fences_neither_folds_nor_claims() {
     );
     fenced
         .maintenance
-        .open_namespace(&history.namespace_id)
+        .namespace(&history.namespace_id)
+        .create_snapshot_if_folded()
         .await
-        .expect("open namespace")
-        .create_snapshot()
-        .await
-        .expect("a snapshot at the current manifest");
+        .expect("a snapshot at the current manifest")
+        .expect("a tail of only fences has no commit");
     assert_eq!(
         history.manifest(&fenced).await.manifest().manifest_no,
         before.manifest().manifest_no,

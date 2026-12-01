@@ -414,9 +414,11 @@ fn runtime_wal_tail_cache_skips_oversized_projection() {
     assert!(stats.wal_tails.cached_decoded_bytes <= budget);
 }
 
-/// Checks that after WAL puts whose outcome is unknown, the next write
-/// claims the namespace again, and that a read after it starts from the
-/// writer's new position and sends no request.
+/// Checks that a WAL put whose outcome is unknown ends the session, so the
+/// next write through its handle returns `writer_session_closed`, that a
+/// write after a new open, which claims the namespace again, succeeds, and
+/// that a read after it starts from the writer's new position and sends no
+/// request.
 #[test]
 fn a_lost_wal_publication_recovers_and_moves_the_writer_position() {
     let temp_dir = tempdir().expect("tempdir");
@@ -444,6 +446,11 @@ fn a_lost_wal_publication_recovers_and_moves_the_writer_position() {
     );
 
     raw_store.allow_wal_publish();
+    assert_core_error_kind(
+        fs.create_directory_blocking(&namespace_id, "/closed"),
+        ErrorCode::WriterSessionClosed,
+    );
+    block_on(fs.reopen_namespace_writer(&namespace_id)).expect("open a new session");
     fs.create_directory_blocking(&namespace_id, "/after-stale")
         .expect("write succeeds after the lost WAL publication");
 

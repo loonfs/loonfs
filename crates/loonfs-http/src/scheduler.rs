@@ -155,9 +155,9 @@ pub(crate) struct StepRetry {
 /// advance reads only folded commits and the metadata job folds a
 /// commit in the tail that is old enough for the window. Index work needs no
 /// job of its own. The round opens the namespace's session and marks
-/// its index, so the session stays open and its next index step builds. An
+/// its index, so the session stays open and its next index step builds. A
 /// job for a namespace without an open session opens one, which claims
-/// the namespace at its first publication, and a job whose session
+/// the namespace, and a job whose session
 /// another writer fenced fails with `writer_fenced`. So a host with more
 /// than one server on a store turns
 /// `sends_jobs` off on every server. A read that finds the namespace

@@ -130,8 +130,8 @@ impl SharedWriterSessionStatus {
     }
 
     /// Settles a put of the session at its end: a put whose outcome isn't
-    /// `known` ends the session's writer epoch, so the session's next
-    /// publication acquires (see
+    /// `known` ends the session's writer epoch, and with it the session,
+    /// which starts no unit after that (see
     /// [`SessionEpoch::send_put`](super::session_epoch::SessionEpoch::send_put)).
     /// A fenced session, or one whose namespace is gone, keeps its status.
     /// Returns whether the session still has its epoch.
@@ -142,7 +142,7 @@ impl SharedWriterSessionStatus {
     pub(crate) fn settle_put(&self, known: bool) -> bool {
         let mut status = self.lock();
         if !known && matches!(*status, WriterSessionStatus::Acquired { .. }) {
-            status.set(WriterSessionStatus::Unacquired);
+            status.set(WriterSessionStatus::EpochEnded);
         }
         matches!(*status, WriterSessionStatus::Acquired { .. })
     }

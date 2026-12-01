@@ -365,11 +365,28 @@ impl NamespacePublisher {
         }
         match *self.lane.session_status().lock() {
             WriterSessionStatus::Fenced(_) => NamespaceSessionStatus::Fenced,
-            WriterSessionStatus::NamespaceGone => NamespaceSessionStatus::Closed,
+            WriterSessionStatus::NamespaceGone | WriterSessionStatus::EpochEnded => {
+                NamespaceSessionStatus::Closed
+            }
             WriterSessionStatus::Unacquired | WriterSessionStatus::Acquired { .. } => {
                 NamespaceSessionStatus::Open
             }
         }
+    }
+
+    /// Claims the namespace for this session and loads its position, which
+    /// a session does once, when it opens (format spec, "Writer ownership").
+    /// A session that has its epoch claims nothing. An open of a session
+    /// that another open is claiming waits for that claim at the engine,
+    /// and finds the session's position. A claim puts a manifest and a
+    /// fence, so it takes one of the runtime's publication slots, as a
+    /// commit batch does.
+    pub(super) async fn claim(&self) -> crate::Result<()> {
+        if self.has_writer_epoch() {
+            return Ok(());
+        }
+        let _publication = self.context.admission.publication_permit().await;
+        self.writer_position().await.map(drop)
     }
 
     /// Removes this session from the table once it has ended and nothing it
@@ -410,16 +427,17 @@ impl NamespacePublisher {
     /// Whether the session, which `handles` handles refer to, is over and
     /// nothing it admitted can still publish (see
     /// [`NamespacePublisherState::has_ended`]). A session whose namespace is
-    /// gone is over even while handles exist. A fenced session is over as an
+    /// gone, or whose epoch a put with an unknown outcome ended, is over
+    /// even while handles exist. A fenced session is over as an
     /// open one is, once its last handle is dropped or it was closed, so the
     /// table still has it for a fold that the runtime starts by itself (see
     /// [`PublisherRegistry::open_session_for_fold`]).
     pub(super) fn has_ended_with(&self, handles: usize) -> bool {
-        let gone = matches!(
+        let over = matches!(
             *self.lane.session_status().lock(),
-            WriterSessionStatus::NamespaceGone
+            WriterSessionStatus::NamespaceGone | WriterSessionStatus::EpochEnded
         );
-        self.lock_state().has_ended(handles > 0 && !gone)
+        self.lock_state().has_ended(handles > 0 && !over)
     }
 
     pub(super) fn admitted_session(
@@ -441,8 +459,8 @@ impl NamespacePublisher {
     /// Returns the session's status, locked so that the status can't end the
     /// session while the caller decides on admission or a task start, or
     /// the refusal of a session that its status ended: `writer_fenced` for a
-    /// fenced session, and `namespace_deleted` for a session whose namespace
-    /// is gone.
+    /// fenced session, `namespace_deleted` for a session whose namespace
+    /// is gone, and `writer_session_closed` for a session whose epoch ended.
     pub(super) fn live_session(
         &self,
     ) -> std::result::Result<LockedWriterSessionStatus<'_>, CoreError> {
@@ -450,6 +468,11 @@ impl NamespacePublisher {
         match &*session {
             WriterSessionStatus::Fenced(fence) => Err(CoreError::WriterFenced(fence.clone())),
             WriterSessionStatus::NamespaceGone => Err(self.namespace_deleted()),
+            // A session claims once, at its open, so the session ends with
+            // its epoch, and the next open claims.
+            WriterSessionStatus::EpochEnded => Err(CoreError::WriterSessionClosed {
+                namespace_id: self.namespace_id.clone(),
+            }),
             WriterSessionStatus::Unacquired | WriterSessionStatus::Acquired { .. } => Ok(session),
         }
     }
@@ -474,13 +497,13 @@ impl NamespacePublisher {
     /// where the unit or the load starts.
     ///
     /// A session that has its writer epoch starts from its position, or from
-    /// the writer's load, with the engine alone. A session without its epoch
-    /// acquires it first, and an acquisition keeps the publication lane and
-    /// the engine, so the worker releases the engine, takes the lane, and
-    /// takes the engine again, in the order of the session's locks. The
-    /// acquisition then waits for the publication of the lane in flight, and
-    /// the worker releases the lane before the unit's put. A fenced session
-    /// returns `writer_fenced`.
+    /// the writer's load, with the engine alone. A new session, whose open
+    /// claims through this call (see [`Self::claim`]), acquires its epoch
+    /// first, and an acquisition keeps the publication lane and the engine,
+    /// so the call releases the engine, takes the lane, and takes the engine
+    /// again, in the order of the session's locks. A fenced session returns
+    /// `writer_fenced`, and a session whose epoch ended returns
+    /// `writer_session_closed`.
     pub(super) async fn lock_engine_for_unit(
         &self,
     ) -> std::result::Result<(LockedEngine<'_>, UnitStart), CoreError> {

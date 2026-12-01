@@ -54,8 +54,8 @@ impl NamespacePublisher {
     /// without a read permit, as no maintenance of the session takes one, so
     /// a host's reads never hold up an install. A build of another namespace
     /// returns `invalid_request` there, before anything is acquired. The
-    /// install then publishes in one turn of the lane, after an acquisition when the
-    /// session has no writer epoch (see [`Self::lane_turn`]). `cancellation`
+    /// install then publishes in one turn of the lane (see
+    /// [`Self::lane_turn`]). `cancellation`
     /// ends the HEADs and the wait for the lane at once, so a slow store or
     /// the session's other publications don't hold up a close or the
     /// runtime's shutdown, and the install publishes nothing when

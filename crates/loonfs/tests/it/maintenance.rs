@@ -190,12 +190,15 @@ fn namespace_diagnostics_and_step_reject_missing_namespace() {
     );
 }
 
+/// Checks that the diagnostics, a metadata maintenance step, and a GC run
+/// return `namespace_not_found` for a namespace whose manifests are gone,
+/// and that GC accepts a deleted namespace.
 #[test]
 fn namespace_diagnostics_and_step_reject_a_namespace_whose_manifests_are_gone() {
     let temp_dir = tempdir().expect("tempdir");
     let raw_store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("create local-fs store"));
     let object_store: SharedObjectStore = raw_store.clone();
-    let fs = open_runtime(object_store, "partial-status-test");
+    let fs = open_runtime(object_store.clone(), "partial-status-test");
     let namespace_id = namespace_id("demo");
 
     fs.create_namespace_blocking(&namespace_id)
@@ -210,8 +213,11 @@ fn namespace_diagnostics_and_step_reject_a_namespace_whose_manifests_are_gone() 
         fs.namespace_diagnostics_blocking(&namespace_id),
         ErrorCode::NamespaceNotFound,
     );
+    // The step runs in a runtime without the create's cached head, so the
+    // open of its session reads the manifests from the store.
+    let stepping = open_runtime(object_store, "partial-status-step");
     assert_core_error_kind(
-        fs.maintain_metadata_blocking(&namespace_id, metadata_options(1)),
+        stepping.maintain_metadata_blocking(&namespace_id, metadata_options(1)),
         ErrorCode::NamespaceNotFound,
     );
     assert_core_error_kind(
@@ -300,6 +306,10 @@ fn metadata_run_does_not_advance_retention() {
     assert_eq!(retention.retention_floor_seq, CommitSeq(2));
 }
 
+/// Checks that the fold, metadata maintenance, and retention wrappers each
+/// run one action: a fold of an empty tail publishes nothing, metadata
+/// maintenance folds and compacts without advancing the retention floor, and
+/// a retention advance moves only the floor.
 #[test]
 fn the_typed_wrappers_are_single_action_steps() {
     let temp_dir = tempdir().expect("tempdir");
@@ -312,14 +322,25 @@ fn the_typed_wrappers_are_single_action_steps() {
 
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
+    // The open claims with manifest 3, after the create's manifests 1 and 2,
+    // and its fence is the only WAL object of the tail. The first fold folds
+    // the fence into manifest 4, and the second finds no unfolded tail.
+    let folded = fs
+        .fold_wal_blocking(&namespace_id)
+        .expect("fold a tail of only the fence");
+    assert_eq!(
+        (folded.outcome, folded.manifest_no),
+        (FoldWalOutcome::Published, ManifestNo(4)),
+        "the wrapper folds the fence"
+    );
     store.reset();
     let folded = fs
         .fold_wal_blocking(&namespace_id)
         .expect("fold an empty tail");
     assert_eq!(
         (folded.outcome, folded.manifest_no),
-        (FoldWalOutcome::AlreadyCurrent, ManifestNo(2)),
-        "the wrapper folds a tail; it does not publish a manifest for a namespace with none"
+        (FoldWalOutcome::AlreadyCurrent, ManifestNo(4)),
+        "the wrapper folds a tail; it does not publish a manifest for an empty tail"
     );
     assert_eq!(store.count(OperationSelector::Put), 0);
 

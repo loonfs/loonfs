@@ -374,9 +374,10 @@ async fn a_metadata_step_waits_for_the_sessions_fold_instead_of_folding_the_tail
 /// Checks that a round's jobs fold every tail past the fold age: the
 /// tail of a held session with a writer position, the tail of a held session
 /// without a position, and the tail of a namespace without a session. The
-/// session without a position never published, so the session steps run no
-/// metadata step for it, and its tail, which an earlier writer left, waits
-/// for the round's `metadata` job.
+/// session without a position lost it after its open (here through the
+/// runtime's test hook), so the session steps run no metadata step for it,
+/// and its tail, which an earlier writer left, waits for the round's
+/// `metadata` job.
 #[tokio::test]
 async fn a_round_folds_every_tail_past_the_fold_age() {
     let directory = tempdir().expect("tempdir");
@@ -403,6 +404,7 @@ async fn a_round_folds_every_tail_past_the_fold_age() {
     let held = namespaces.open(&positioned).await.expect("open");
     held.put_file("/note", b"data").await.expect("publish");
     drop(namespaces.open(&unpositioned).await.expect("open"));
+    loonfs::test_support::drop_namespace_view(&server.runtime, &unpositioned).await;
     for _ in 0..3 {
         server
             .run_steps_after(config.scheduler.maintenance_interval_ms.get())
@@ -1252,7 +1254,7 @@ async fn a_close_whose_caller_is_dropped_still_removes_the_entry() {
         .await
         .expect("create");
     let held = namespaces.open(&namespace_id).await.expect("open");
-    held.put_file("/a", b"a").await.expect("claim and commit");
+    held.put_file("/a", b"a").await.expect("commit");
     blocking.block_next();
     let admitted = tokio::spawn({
         let held = held.clone();
@@ -1311,7 +1313,7 @@ async fn a_round_after_a_close_finds_no_fold_due_and_claims_nothing() {
         .expect("open")
         .put_file("/a", b"a")
         .await
-        .expect("claim and commit");
+        .expect("commit");
     let report = namespaces
         .close(&namespace_id)
         .await
@@ -1368,7 +1370,7 @@ async fn an_idle_close_at_the_metadata_backoff_cap_makes_one_fold_attempt() {
         .expect("open")
         .put_file("/tail.txt", b"unfolded")
         .await
-        .expect("claim and commit");
+        .expect("commit");
     store.fail_all();
 
     server.run_steps_after(fold_age_ms(&config) + 1).await;

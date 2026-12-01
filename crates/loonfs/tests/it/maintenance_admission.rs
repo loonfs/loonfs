@@ -561,12 +561,13 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
     }
 }
 
-/// Checks that a window change that changes nothing, on a session without a
-/// position, reads the newest manifest, returns the window, and leaves the
-/// store as it was: no claim's manifest, no fence. A change that does change
-/// the window still claims the namespace and publishes it.
+/// Checks that a window change that changes nothing, on a session that
+/// another runtime opened, reads the newest manifest, returns the window,
+/// and leaves the store as the open's claim left it: no manifest, no WAL
+/// object. A change that does change the window publishes it under the
+/// epoch that the open claimed.
 #[tokio::test]
-async fn a_window_change_that_changes_nothing_claims_nothing_without_a_position() {
+async fn a_window_change_that_changes_nothing_puts_nothing() {
     let Created {
         recording,
         namespace_id,
@@ -574,9 +575,14 @@ async fn a_window_change_that_changes_nothing_claims_nothing_without_a_position(
         handle,
     } = created("unchanged-window").await;
     let store: SharedObjectStore = recording.clone();
-    let before = current_manifest(&store, &namespace_id).await;
+    let created_manifest = current_manifest(&store, &namespace_id).await;
     let b = runtime(&store, "unchanged-window-b").await;
     let b_session = b.open_namespace(&namespace_id).await.expect("open on b");
+    let before = current_manifest(&store, &namespace_id).await;
+    assert!(
+        before.payload().writer_epoch > created_manifest.payload().writer_epoch,
+        "the open on b claims the namespace"
+    );
     recording.reset();
     let unchanged = b_session
         .set_retention_window(None)
@@ -600,9 +606,10 @@ async fn a_window_change_that_changes_nothing_claims_nothing_without_a_position(
         .expect("a window change");
     let after = current_manifest(&store, &namespace_id).await;
     assert_eq!(current_window(&store, &namespace_id).await, Some(DAY_MS));
-    assert!(
-        after.payload().writer_epoch > before.payload().writer_epoch,
-        "the change claims the namespace"
+    assert_eq!(
+        after.payload().writer_epoch,
+        before.payload().writer_epoch,
+        "the change publishes under the open's epoch"
     );
     drop((b_session, handle));
     b.shutdown().await.expect("shutdown b");

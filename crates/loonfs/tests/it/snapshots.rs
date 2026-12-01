@@ -219,8 +219,9 @@ async fn a_snapshot_delete_succeeds_after_an_uncertain_write() {
 }
 
 /// Checks that after a namespace is deleted, the snapshot inventory still
-/// lists its snapshot and fork snapshot, the snapshot can still be deleted, and a
-/// fork snapshot's ID returns `snapshot_not_found`.
+/// lists its snapshot and fork snapshot, the snapshot can still be deleted, a
+/// fork snapshot's ID returns `snapshot_not_found`, and a new snapshot and
+/// the open of a writer session return `namespace_deleted`.
 #[tokio::test]
 async fn a_deleted_namespace_keeps_its_snapshot_inventory_and_snapshot_delete() {
     let temp_dir = tempdir().expect("tempdir");
@@ -299,10 +300,7 @@ async fn a_deleted_namespace_keeps_its_snapshot_inventory_and_snapshot_delete() 
         .iter()
         .any(|record| record.snapshot_id == fork_snapshot_id));
 
-    let namespace = observer
-        .open_namespace(&source)
-        .await
-        .expect("open namespace");
+    let namespace = observer.namespace(&source);
     let deleted = namespace
         .delete_snapshot(&snapshot.snapshot_id)
         .await
@@ -318,11 +316,15 @@ async fn a_deleted_namespace_keeps_its_snapshot_inventory_and_snapshot_delete() 
     );
     assert_core_error_kind(
         namespace
-            .create_snapshot_with_options(&loonfs::CreateSnapshotOptions {
+            .create_snapshot_if_folded_with_options(&loonfs::CreateSnapshotOptions {
                 name: Some("after-delete".to_owned()),
                 ..loonfs::CreateSnapshotOptions::default()
             })
             .await,
+        ErrorCode::NamespaceDeleted,
+    );
+    assert_core_error_kind(
+        observer.open_namespace(&source).await,
         ErrorCode::NamespaceDeleted,
     );
 }
@@ -763,9 +765,9 @@ async fn a_fork_point_snapshot_reads_a_revision_that_the_sources_tail_replaced()
     );
 }
 
-/// Checks that a handle without a writer session runs an upload's steps and
-/// extends and deletes a snapshot, and that none of them claims the
-/// namespace.
+/// Checks that a handle without a writer session creates a snapshot, runs
+/// an upload's steps, and extends and deletes the snapshot, and that none of
+/// them claims the namespace.
 #[tokio::test]
 async fn a_handle_without_a_session_uploads_and_edits_snapshots() {
     let temp_dir = tempdir().expect("tempdir");
@@ -776,19 +778,15 @@ async fn a_handle_without_a_session_uploads_and_edits_snapshots() {
     fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
-    let snapshot = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace")
-        .create_snapshot_with_options(&CreateSnapshotOptions {
+    let namespace = fs.writer.namespace(&namespace_id);
+    let snapshot = namespace
+        .create_snapshot_if_folded_with_options(&CreateSnapshotOptions {
             name: None,
             ttl_ms: std::num::NonZeroU64::new(60_000),
         })
         .await
-        .expect("create snapshot");
-
-    let namespace = fs.writer.namespace(&namespace_id);
+        .expect("create snapshot")
+        .expect("the created namespace's manifest covers its head");
     let upload = namespace.create_upload().await.expect("begin upload");
     let staged = namespace
         .put_upload_content(&upload.upload_id, b"bytes")

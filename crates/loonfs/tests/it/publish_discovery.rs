@@ -13,6 +13,12 @@ use loonfs_test_support::stores::{
 };
 use std::sync::Arc;
 
+/// Checks that the open of a new runtime, which has no cached head, claims
+/// with one search for the newest manifest that the claim's publication and
+/// the check of the claim share, that the first commit after the open sends
+/// only its WAL put, and that the first commit after the session's own fold
+/// reads no manifest boundary, sends no manifest HEAD, and reads no WAL
+/// object.
 #[tokio::test]
 async fn acquisition_shares_discovery_and_an_own_fold_needs_none() {
     let directory = tempfile::tempdir().expect("directory");
@@ -47,22 +53,20 @@ async fn acquisition_shares_discovery_and_an_own_fold_needs_none() {
         .await
         .expect("fresh writer")
         .with_actor(loonfs_test_support::test_actor());
+    store.reset();
     let namespace = writer
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace");
-    store.reset();
-    namespace
-        .create_directory("/first")
-        .await
-        .expect("first publish");
-    writer.drain().await.expect("drain");
     let requests = store.take();
-    // The commit's WAL put is the last request.
-    assert!(
+    // The claim's one WAL put is its fence, at the first WAL number.
+    assert_eq!(
         requests
-            .last()
-            .is_some_and(|request| request.key().starts_with(&wal_prefix(&namespace_id))),
+            .iter()
+            .map(kind_and_key)
+            .filter(|(kind, key)| *kind == "put" && key.starts_with("wal "))
+            .collect::<Vec<_>>(),
+        [("put", "wal 1".to_owned())],
         "{requests:?}"
     );
     let boundary_gets = requests
@@ -88,8 +92,19 @@ async fn acquisition_shares_discovery_and_an_own_fold_needs_none() {
     }
     assert_eq!(
         requests.len(),
-        11,
-        "one claim, one fence, and one semantic publish share discovery; {requests:?}"
+        10,
+        "the claim and its fence share discovery; {requests:?}"
+    );
+    namespace
+        .create_directory("/first")
+        .await
+        .expect("first publish");
+    writer.drain().await.expect("drain");
+    let requests = store.take();
+    assert_eq!(
+        requests.iter().map(kind_and_key).collect::<Vec<_>>(),
+        [("put", "wal 2".to_owned())],
+        "the first commit after the open sends its WAL put; {requests:?}"
     );
 
     for number in 1..31 {
@@ -133,11 +148,12 @@ async fn acquisition_shares_discovery_and_an_own_fold_needs_none() {
     writer.shutdown().await.expect("shutdown");
 }
 
-/// Checks that the first commit after a create in the same runtime builds
-/// its claim on the manifest 2 that the create published, so the commit
-/// sends seven requests and no search for the newest manifest.
+/// Checks that the open after a create in the same runtime builds its claim
+/// on the manifest 2 that the create published, so the open sends the six
+/// requests of the claim and no search for the newest manifest, and the
+/// first commit after it sends only its WAL put.
 #[tokio::test]
-async fn the_first_commit_after_a_create_claims_on_the_created_manifest() {
+async fn the_open_after_a_create_claims_on_the_created_manifest() {
     let directory = tempfile::tempdir().expect("directory");
     let namespace_id = NamespaceId::parse("created").expect("namespace");
     let store = Arc::new(RecordingStore::new(
@@ -155,11 +171,17 @@ async fn the_first_commit_after_a_create_claims_on_the_created_manifest() {
         .create_namespace(&namespace_id)
         .await
         .expect("namespace");
+    store.reset();
     let namespace = writer
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace");
-    store.reset();
+    let requests = store.take();
+    assert_eq!(
+        requests.iter().map(kind_and_key).collect::<Vec<_>>(),
+        claim_requests(&namespace_id, ManifestNo(3)),
+        "{requests:?}"
+    );
     namespace
         .create_directory("/first")
         .await
@@ -168,7 +190,7 @@ async fn the_first_commit_after_a_create_claims_on_the_created_manifest() {
     let requests = store.take();
     assert_eq!(
         requests.iter().map(kind_and_key).collect::<Vec<_>>(),
-        first_commit_requests(&namespace_id, ManifestNo(3)),
+        [("put", "wal 2".to_owned())],
         "{requests:?}"
     );
     writer.shutdown().await.expect("shutdown");
@@ -265,10 +287,7 @@ async fn a_create_that_finds_the_namespace_claimed_leaves_the_first_read_to_disc
         store.inner().release();
     });
     created.expect("the create finds the namespace active");
-    let namespace = creator
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
+    let namespace = creator.namespace(&namespace_id);
     store.reset();
     namespace
         .stat("/acknowledged")
@@ -302,14 +321,14 @@ async fn a_create_that_finds_the_namespace_claimed_leaves_the_first_read_to_disc
     creator.shutdown().await.expect("shutdown creator");
 }
 
-/// Checks that the first commit on a fork's new namespace in the runtime
-/// that forked it builds its claim on the fork's active manifest 3, with the
-/// same seven requests as the first commit after a create. The fork folded
-/// the source's WAL tail into its manifest 2, and the commit's planning reads
-/// the segments of that fold from the segment cache, because the fork wrote
-/// them in this runtime.
+/// Checks that the open of a fork's new namespace in the runtime that forked
+/// it builds its claim on the fork's active manifest 3, with the same six
+/// requests as the open after a create, and that the first commit after it
+/// sends only its WAL put. The fork folded the source's WAL tail into its
+/// manifest 2, and the commit's planning reads the segments of that fold
+/// from the segment cache, because the fork wrote them in this runtime.
 #[tokio::test]
-async fn the_first_commit_after_a_fork_claims_on_the_forked_manifest() {
+async fn the_open_after_a_fork_claims_on_the_forked_manifest() {
     let directory = tempfile::tempdir().expect("directory");
     let source_id = NamespaceId::parse("source").expect("source");
     let fork_id = NamespaceId::parse("fork").expect("fork");
@@ -336,8 +355,14 @@ async fn the_first_commit_after_a_fork_claims_on_the_forked_manifest() {
         .fork_namespace(&source_id, &fork_id)
         .await
         .expect("fork");
-    let fork = writer.open_namespace(&fork_id).await.expect("open fork");
     store.reset();
+    let fork = writer.open_namespace(&fork_id).await.expect("open fork");
+    let requests = store.take();
+    assert_eq!(
+        requests.iter().map(kind_and_key).collect::<Vec<_>>(),
+        claim_requests(&fork_id, ManifestNo(4)),
+        "{requests:?}"
+    );
     fork.create_directory("/inherited/child")
         .await
         .expect("first publish");
@@ -345,7 +370,7 @@ async fn the_first_commit_after_a_fork_claims_on_the_forked_manifest() {
     let requests = store.take();
     assert_eq!(
         requests.iter().map(kind_and_key).collect::<Vec<_>>(),
-        first_commit_requests(&fork_id, ManifestNo(4)),
+        [("put", "wal 2".to_owned())],
         "{requests:?}"
     );
     writer.shutdown().await.expect("shutdown");
@@ -488,14 +513,11 @@ async fn a_directory_created_during_a_fold_is_seen_after_the_projection_is_dropp
     writer.shutdown().await.expect("shutdown");
 }
 
-/// Returns the requests of a first commit whose claim builds on manifest 2
-/// of `namespace_id` without a request first: the claim's put and the
-/// boundary read after the put, a WAL read for the tip, the fence, the
-/// successor check and boundary read after the fence, and the commit.
-fn first_commit_requests(
-    namespace_id: &NamespaceId,
-    claim_no: ManifestNo,
-) -> Vec<(&'static str, String)> {
+/// Returns the requests of an open whose claim of `namespace_id` builds on
+/// the manifest before `claim_no` without a request first: the claim's put
+/// and the boundary read after the put, a WAL read for the tip, the fence,
+/// and the successor check and boundary read after the fence.
+fn claim_requests(namespace_id: &NamespaceId, claim_no: ManifestNo) -> Vec<(&'static str, String)> {
     vec![
         ("put", metadata_manifest_object(namespace_id, &claim_no)),
         ("get", boundary(namespace_id)),
@@ -506,7 +528,6 @@ fn first_commit_requests(
             metadata_manifest_object(namespace_id, &ManifestNo(claim_no.0 + 1)),
         ),
         ("get", boundary(namespace_id)),
-        ("put", "wal 2".to_owned()),
     ]
 }
 

@@ -16,8 +16,9 @@ use std::future::Future;
 ///
 /// The session keeps its epoch across the put. A put whose outcome stays
 /// unknown, or whose future is dropped or panics while the put is in
-/// flight, ends the epoch at once, so the session has no position from then
-/// on, and its next publication claims a new epoch and writes a fence. A put
+/// flight, ends the epoch at once, and the session with it. The session has
+/// no position from then on and starts no unit, and a new session claims a
+/// new epoch and writes a fence. A put
 /// whose outcome the session learns changes nothing, so a known outcome
 /// never restores an epoch that an unknown outcome of a put in the other
 /// queue ended.
@@ -154,7 +155,7 @@ mod tests {
         assert_matches!(unknown, Err(crate::error::CoreError::OutcomeUnknown { .. }));
         assert_matches!(
             *session.lock(),
-            WriterSessionStatus::Unacquired,
+            WriterSessionStatus::EpochEnded,
             "the commit's known outcome leaves the session without its epoch"
         );
     }

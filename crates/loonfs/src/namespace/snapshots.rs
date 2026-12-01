@@ -246,7 +246,7 @@ impl Namespace<Writable> {
     ///
     /// A session with a position, or a namespace whose head has a commit
     /// above its manifest's head, folds the WAL tail first, as this session,
-    /// so a session without its writer epoch claims it first, and waits for
+    /// and waits for
     /// a fold permit from the runtime's execution budget. The fold is the
     /// namespace's one fold path, so it waits for a fold in progress, such as
     /// the session's own, and it starts from the session's position. A tail

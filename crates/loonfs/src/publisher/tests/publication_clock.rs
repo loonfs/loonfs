@@ -7,7 +7,8 @@ use super::*;
 /// Checks that a commit that was written while its content proof was valid
 /// replays from its receipt when the same request is sent again after the
 /// proof expired. The first request's WAL put is written and loses its
-/// answer, and the clock passes the proof's expiry during that put.
+/// answer, which ends the session, and the clock passes the proof's expiry
+/// during that put. The request sent again goes through a new session.
 #[tokio::test]
 async fn a_request_sent_again_replays_a_published_commit_after_its_content_proof_expires() {
     let remaining_ms = 5;
@@ -113,13 +114,23 @@ async fn a_request_sent_again_replays_a_published_commit_after_its_content_proof
         .expect_err("the put's answer is lost");
     assert_eq!(error.code(), ErrorCode::OutcomeUnknown);
     assert!(clock.now_ms() > expires, "the proof has expired");
-    let replayed = publisher
+    writer.wait_for_ended_session(&namespace_id).await;
+    let reopened = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open a new session");
+    let replayed = reopened
+        .session()
+        .publisher
         .submit(candidate)
         .await
         .expect("expiry after the put starts must not undo the published commit");
     assert_eq!(replayed.committed_seq, CommitSeq(1));
 }
 
+/// Checks that the first publish of a session whose claim was slow
+/// commits: the open's claim holds its first WAL read for ten minutes, and
+/// the session's first commit after the open commits.
 #[tokio::test]
 async fn a_first_publish_after_a_slow_claim_commits() {
     let directory = tempdir().expect("directory");
@@ -130,29 +141,33 @@ async fn a_first_publish_after_a_slow_claim_commits() {
         OperationSelector::Read,
     ));
     let clock = Arc::new(ManualClock::new(0));
-    let (_session, publisher) = session_publisher(
-        store.clone(),
-        &namespace_id,
-        TestCore {
-            timer: clock.clone(),
-            ..TestCore::unpaced()
-        },
-    )
+    let writer = TestCore {
+        timer: clock.clone(),
+        ..TestCore::unpaced()
+    }
+    .writer(store.clone())
     .await;
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("create namespace");
     // The claim's first WAL read, which follows its manifest put, is held
     // for ten minutes. The fence put and the commit's put have no time
     // limit, so the publish commits.
     store.block_next();
-    let (published, ()) = futures::join!(
-        publisher.submit(CommitCandidate::new(create_directory_request(
-            "first", "first"
-        ))),
-        async {
-            store.wait_until_blocked().await;
-            clock.set_ms(10 * 60 * 1000);
-            store.release();
-        }
-    );
+    let (opened, ()) = futures::join!(writer.open_namespace(&namespace_id), async {
+        store.wait_until_blocked().await;
+        clock.set_ms(10 * 60 * 1000);
+        store.release();
+    });
+    let namespace = opened.expect("the open claims");
+    let published = namespace
+        .session()
+        .publisher
+        .submit(CommitCandidate::new(create_directory_request(
+            "first", "first",
+        )))
+        .await;
     assert_eq!(
         published
             .expect("the publish commits after the slow claim")

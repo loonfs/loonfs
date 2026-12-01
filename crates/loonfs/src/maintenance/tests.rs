@@ -459,13 +459,14 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
         .await
         .expect("maintenance")
         .with_actor(loonfs_test_support::test_actor());
-    maintenance
+    // The session of `idle` stays open for the rest of the test, so the
+    // opens below share it and claim nothing. Its fold folds the claim's
+    // fence too, and the collections below collect what the claim replaced.
+    let idle_session = maintenance
         .open_namespace(&idle)
         .await
-        .expect("open namespace")
-        .fold_wal()
-        .await
-        .expect("fold the tail");
+        .expect("open namespace");
+    idle_session.fold_wal().await.expect("fold the tail");
     // The first collection of `retired` retires the deleted namespace, and
     // the second deletes what is left under its prefix.
     for namespace in [&idle, &retired, &retired] {
@@ -480,10 +481,7 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
     let cancelled = crate::MaintenanceCancellation::new();
     cancelled.cancel();
     assert_eq!(
-        maintenance
-            .open_namespace(&idle)
-            .await
-            .expect("open namespace")
+        idle_session
             .maintain_metadata_while_due(&cancelled)
             .await
             .expect("cancellation is not completion")
@@ -492,21 +490,22 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
     );
     assert_eq!(requests(store.counts()), [0; 4]);
 
-    // A load of a namespace lists its manifests once, and a load of a live
-    // namespace sends a HEAD request for the missing manifest after the
-    // current one and a read of the manifest boundary in its check of the
-    // manifest. A load of a retired namespace reads its boundary and lists
-    // nothing. A collection of a live namespace reads no WAL object and
+    // The metadata loop of `idle` runs in the session that the setup
+    // opened, from the position that the open loaded and the fold kept, so
+    // it finds the metadata caught up and sends no request. An open of a
+    // retired or a missing namespace loads the namespace and refuses it,
+    // and the loop never runs: the requests are the open's. A load of a
+    // namespace lists its manifests once, and a load of a retired namespace
+    // reads its boundary and lists nothing. A collection of a live namespace reads no WAL object and
     // sends no HEAD request, because its roots come from the manifest that
     // its find returns. It lists each of its five families once, the
     // snapshots included, and a collection of a retired
     // namespace lists the namespace's prefix once. Neither lists anything
     // under its pool's prefix. The live namespaces' manifests are in the
     // segment cache from the setup's folds and collections in this runtime,
-    // so neither the load nor the collection sends a GET for a manifest.
-    let heads = 1;
+    // so the collection sends no GET for a manifest.
     for (namespace, metadata_requests, metadata_error, gc_requests, gc_error) in [
-        (&idle, [4, heads, 1, 0], None, [2, 0, 6, 0], None),
+        (&idle, [0, 0, 0, 0], None, [2, 0, 6, 0], None),
         (
             &retired,
             [1, 0, 0, 0],
@@ -523,12 +522,14 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
         ),
     ] {
         store.reset();
-        let metadata = maintenance
-            .open_namespace(namespace)
-            .await
-            .expect("open namespace")
-            .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
-            .await;
+        let metadata = match maintenance.open_namespace(namespace).await {
+            Ok(session) => {
+                session
+                    .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+                    .await
+            }
+            Err(refused) => Err(refused),
+        };
         if metadata_error.is_none() {
             assert_eq!(
                 metadata
@@ -558,8 +559,13 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
     }
 }
 
+/// Checks that an advance that moves no floor, in a new session whose open
+/// loaded the newest manifest, checks its position with a HEAD of the next
+/// manifest and a read of the manifest boundary, reads a segment only when
+/// its scan needs one, and writes nothing: it reads no WAL object and
+/// publishes no manifest.
 #[tokio::test]
-async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothing() {
+async fn an_advance_that_moves_no_floor_checks_its_position_and_writes_nothing() {
     use crate::{AdvanceRetentionFloorOptions, CommitSeq, RetentionTarget};
     use loonfs_test_support::stores::{KeyPredicate, RecordedOperation, RecordingStore};
 
@@ -658,18 +664,22 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
             ))
             .await
             .expect("advance the floor");
-        let manifest = metadata_manifest_object(
-            &namespace,
-            &current_manifest_payload(store.as_ref(), &namespace)
-                .await
-                .manifest_no,
-        );
         for (target, reads_a_segment) in advances {
             let (maintenance, clock) = advancer().await;
             let maintenance = maintenance
                 .open_namespace(&namespace)
                 .await
                 .expect("open namespace");
+            // The open's claim published the newest manifest, and the
+            // advance's check of the position looks for the next one.
+            let next = metadata_manifest_object(
+                &namespace,
+                &current_manifest_payload(store.as_ref(), &namespace)
+                    .await
+                    .manifest_no
+                    .successor()
+                    .expect("next manifest number"),
+            );
             store.reset();
             let advanced =
                 clock
@@ -689,21 +699,21 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
                     RecordedOperation::List { prefix } if prefix.starts_with(&manifests) => {
                         "manifest listing".to_owned()
                     }
-                    RecordedOperation::Get { key, .. } if *key == manifest => "manifest".to_owned(),
+                    RecordedOperation::Head { key } if *key == next => "next manifest".to_owned(),
                     RecordedOperation::Get { key, .. } if key.starts_with(&segments) => {
                         "segment".to_owned()
                     }
                     other => format!("{other:?}"),
                 })
                 .collect();
-            let mut expected = vec!["boundary", "manifest listing", "manifest", "boundary"];
+            let mut expected = vec!["next manifest", "boundary"];
             if reads_a_segment {
                 expected.push("segment");
             }
             assert_eq!(
                 operations, expected,
-                "{target:?} finds the current manifest and plans from that manifest's floor, \
-                 with no read of the WAL and no claim"
+                "{target:?} checks the position and plans from its manifest's floor, \
+                 with no read of the WAL and no publication"
             );
         }
     }
@@ -772,8 +782,8 @@ async fn advance_toward(
 /// under the namespace's two-day window next moves the floor: when the
 /// commit that stopped the walk, or the earliest commit of the session's
 /// tail, is a window old, and no time when the namespace has no commit above
-/// the floor, no window, or a tail that a session without a position didn't
-/// read.
+/// the floor or no window. A session of another runtime dates the tail from
+/// the position that its open loaded.
 #[tokio::test]
 async fn a_window_advance_reports_when_the_next_one_moves_the_floor() {
     use crate::{CommitSeq, RetentionTarget};
@@ -813,14 +823,18 @@ async fn a_window_advance_reports_when_the_next_one_moves_the_floor() {
     let advanced = advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
     assert_eq!(advanced.next_due_at_ms, Some(31 * DAY_MS / 2));
-    // A session of another runtime has no position, so it plans from the
-    // newest manifest without the tail, and its floor stays at the head.
+    // A session of another runtime loads the tail at its open's claim, so
+    // it dates commit 3 from its position too, and its floor stays at 2.
     let other = windowed_writer(store, &clock, "other").await;
-    let unpositioned = other.open_namespace(&windowed).await.expect("open");
-    let advanced = advance_toward(&unpositioned, RetentionTarget::Window {}).await;
+    let positioned = other.open_namespace(&windowed).await.expect("open");
+    let advanced = advance_toward(&positioned, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
-    assert_eq!(advanced.next_due_at_ms, None, "the advance read no tail");
-    drop(unpositioned);
+    assert_eq!(
+        advanced.next_due_at_ms,
+        Some(31 * DAY_MS / 2),
+        "the advance dates the tail that the open loaded"
+    );
+    drop(positioned);
     other.shutdown().await.expect("shutdown");
 
     let unwindowed = folded_history(&writer, &clock, &namespace_id("unwindowed"), &[]).await;

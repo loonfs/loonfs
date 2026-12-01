@@ -294,14 +294,15 @@ async fn a_failed_first_fold_leaves_the_floor_where_it_was() {
 }
 
 /// Checks that an advance whose session loses its writer epoch before the
-/// pause continues from the position that the next publication's claim
-/// loads. The advance waits for the fold lock while a commit's put is
-/// written but its answer is lost, the same commit, sent again, claims and
-/// finds its receipt, and the advance then folds from the claim's position
-/// and publishes its floor under that claim's epoch, without a claim of its
-/// own.
+/// pause returns `writer_session_closed` and publishes nothing. The advance
+/// waits for the fold lock while a commit's put is written but its answer
+/// is lost, which ends the session. The same commit, sent again, opens a new
+/// session, which claims and finds the commit's receipt. The advance then
+/// returns `writer_session_closed`, the newest manifest is still the new
+/// session's claim, and an advance of the new session publishes the floor
+/// under the claim's epoch.
 #[tokio::test]
-async fn an_advance_whose_session_loses_its_epoch_before_the_pause_continues_from_the_claim() {
+async fn an_advance_whose_session_loses_its_epoch_before_the_pause_returns_writer_session_closed() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(
@@ -312,7 +313,7 @@ async fn an_advance_whose_session_loses_its_epoch_before_the_pause_continues_fro
         )
         .apply_then_fail(),
     );
-    let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    let (runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
     let epoch_before = newest_manifest(store.as_ref(), &namespace_id)
         .await
         .writer_epoch;
@@ -321,42 +322,53 @@ async fn an_advance_whose_session_loses_its_epoch_before_the_pause_continues_fro
     let advance = spawn_advance(&publisher, CommitSeq(1));
     let_the_worker_run().await;
     store.fail_next(1);
+    let (sent_again, reopened) =
+        commit_again_after_an_unknown_outcome(&runtime._writer, &publisher, "lost-answer").await;
     assert_eq!(
-        commit_again_after_an_unknown_outcome(&publisher, "lost-answer")
-            .await
-            .committed_seq,
+        sent_again.committed_seq,
         CommitSeq(2),
-        "the commit sent again claims and finds its receipt"
+        "the commit sent again finds its receipt"
     );
-    let claimed = newest_manifest(store.as_ref(), &namespace_id)
-        .await
-        .writer_epoch;
-    assert!(claimed > epoch_before, "the commit sent again claimed");
+    let claim = newest_manifest(store.as_ref(), &namespace_id).await;
+    assert!(claim.writer_epoch > epoch_before, "the new session claimed");
     drop(fold_lock);
 
+    let refused = settle_advance(advance, "the advance")
+        .await
+        .expect_err("the advance of the ended session");
+    assert_eq!(refused.code(), ErrorCode::WriterSessionClosed);
     assert_eq!(
-        settle_advance(advance, "the advance")
-            .await
-            .expect("the advance"),
+        newest_manifest(store.as_ref(), &namespace_id).await,
+        claim,
+        "the advance publishes nothing"
+    );
+    assert_eq!(
+        settle_advance(
+            spawn_advance(&reopened.session().publisher, CommitSeq(1)),
+            "the new session's advance"
+        )
+        .await
+        .expect("the new session's advance"),
         CommitSeq(1)
     );
     let floor = newest_manifest(store.as_ref(), &namespace_id).await;
     assert_eq!(floor.retention_floor_seq, CommitSeq(1));
     assert_eq!(floor.head_seq, CommitSeq(2));
     assert_eq!(
-        floor.writer_epoch, claimed,
-        "the advance publishes under the claim's epoch and claims nothing"
+        floor.writer_epoch, claim.writer_epoch,
+        "the new session's advance publishes under its claim's epoch"
     );
 }
 
 /// Checks that an advance whose session loses its writer epoch at the pause
-/// claims the epoch itself, with the lane and the commit queue kept, folds
-/// from the claim's position, and publishes the floor that it started with.
-/// The commit whose put was in flight at the pause was written but its
-/// answer was lost, so the claim's discovery finds it, and the manifest
-/// that records the floor folds it.
+/// returns `writer_session_closed` and publishes nothing. The commit whose
+/// put was in flight at the pause was written but its answer was lost,
+/// which ends the session. A new session claims at its open, and its claim's
+/// discovery finds the written commit, so its advance publishes the floor
+/// in a manifest that folds that commit, and the commit sent again finds
+/// its receipt.
 #[tokio::test]
-async fn an_advance_whose_session_loses_its_epoch_at_the_pause_claims_and_publishes_its_floor() {
+async fn an_advance_whose_session_loses_its_epoch_at_the_pause_returns_writer_session_closed() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(BlockingStore::matching(
@@ -368,11 +380,9 @@ async fn an_advance_whose_session_loses_its_epoch_at_the_pause_claims_and_publis
         .apply_then_fail(),
         is_commit_put,
     ));
-    let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    let (runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
     fold_the_tail(&publisher).await;
-    let epoch_before = newest_manifest(store.as_ref(), &namespace_id)
-        .await
-        .writer_epoch;
+    let before = newest_manifest(store.as_ref(), &namespace_id).await;
 
     store.block_next();
     store.inner().fail_next(1);
@@ -386,16 +396,37 @@ async fn an_advance_whose_session_loses_its_epoch_at_the_pause_claims_and_publis
     wait_until_the_lane_is_kept(&publisher).await;
     store.release();
 
+    let refused = settle_advance(advance, "the advance")
+        .await
+        .expect_err("the advance of the ended session");
+    assert_eq!(refused.code(), ErrorCode::WriterSessionClosed);
     assert_eq!(
-        settle_advance(advance, "the advance")
-            .await
-            .expect("the advance"),
+        newest_manifest(store.as_ref(), &namespace_id).await,
+        before,
+        "the advance publishes nothing"
+    );
+    recv_unknown_outcome(lost, "lost-answer").await;
+
+    runtime._writer.wait_for_ended_session(&namespace_id).await;
+    let reopened = runtime
+        ._writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open a new session");
+    let publisher = &reopened.session().publisher;
+    assert_eq!(
+        settle_advance(
+            spawn_advance(publisher, CommitSeq(1)),
+            "the new session's advance"
+        )
+        .await
+        .expect("the new session's advance"),
         CommitSeq(1)
     );
     let floor = newest_manifest(store.as_ref(), &namespace_id).await;
     assert!(
-        floor.writer_epoch > epoch_before,
-        "the advance claimed a new writer epoch"
+        floor.writer_epoch > before.writer_epoch,
+        "the new session claimed a new writer epoch"
     );
     assert_eq!(floor.retention_floor_seq, CommitSeq(1));
     assert_eq!(
@@ -403,9 +434,8 @@ async fn an_advance_whose_session_loses_its_epoch_at_the_pause_claims_and_publis
         CommitSeq(2),
         "the claim's discovery found the written commit"
     );
-    recv_unknown_outcome(lost, "lost-answer").await;
     assert_eq!(
-        commit_now(&publisher, "lost-answer").await.committed_seq,
+        commit_now(publisher, "lost-answer").await.committed_seq,
         CommitSeq(2),
         "the commit sent again finds its receipt"
     );

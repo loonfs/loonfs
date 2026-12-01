@@ -471,9 +471,9 @@ pub enum CloseWriterSessionOutcome {
         drained_commits: u64,
         /// Whether the close left the namespace's WAL tail folded, so the next writer replays
         /// no commit of this server. `false` when the close's fold failed, and when the
-        /// session had no position or lost its writer epoch, so the close didn't fold. A
-        /// session has no position when it hasn't published since it opened, or when it dropped
-        /// its position after a put whose outcome is unknown or a failed load. The move is safe
+        /// session had no position or a put with an unknown outcome had ended it, so the
+        /// close didn't fold. A session has no position when it dropped its position after
+        /// a failed load. The move is safe
         /// either way, because the next writer's claim fences this server, and that writer
         /// replays the tail that the close left.
         tail_folded: bool,

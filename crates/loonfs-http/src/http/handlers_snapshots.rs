@@ -60,20 +60,32 @@ pub(super) async fn create_snapshot(
         name: request.name,
         ttl_ms: request.ttl_ms,
     };
-    let snapshot = run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move {
-            namespace
-                .create_snapshot_with_options(options)
-                .await
-                .map_err(|error| {
-                    ApiResponseError::runtime(error).with_body_field_params(&["/name"])
-                })
-        },
-    )
-    .await?;
+    let to_response = |error| ApiResponseError::runtime(error).with_body_field_params(&["/name"]);
+    // A manifest that covers the head needs no fold, so the snapshot opens
+    // no session, whose open would claim the namespace.
+    let folded = state
+        .runtime_for(context.clone())
+        .namespace(&namespace_id)
+        .create_snapshot_if_folded_with_options(options)
+        .await
+        .map_err(to_response)?;
+    let snapshot = match folded {
+        Some(snapshot) => snapshot,
+        None => {
+            run_as_writer(
+                &state.namespaces,
+                &namespace_id,
+                context,
+                |namespace| async move {
+                    namespace
+                        .create_snapshot_with_options(options)
+                        .await
+                        .map_err(to_response)
+                },
+            )
+            .await?
+        }
+    };
     Ok(Json(snapshot))
 }
 

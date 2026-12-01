@@ -10,10 +10,11 @@ use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{KeyPredicate, RecordedOperation, RecordingStore};
 use std::sync::Arc;
 
-/// Checks that a runtime without a session folds a short tail once the
-/// tail's oldest commit reaches the runtime's fold age, while a newer commit
-/// in the tail is younger, and that a runtime with a longer fold age leaves
-/// the tail.
+/// Checks that a new session of a runtime that didn't write the tail folds
+/// a short tail once the tail's oldest commit reaches the runtime's fold
+/// age, while a newer commit in the tail is younger, that a runtime with a
+/// longer fold age leaves the tail, and that a second pass of the session
+/// that folded finds nothing to fold.
 #[tokio::test]
 async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_fold_age() {
     const COMMITTED_AT_MS: u64 = 1_750_000_000_000;
@@ -84,6 +85,8 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
     let tail_objects = diagnostics().await.wal_tail_objects;
     assert!(tail_objects > 0);
 
+    // Each open below starts a new session, whose claim adds its fence to
+    // the tail without folding it.
     clock.set_ms(COMMITTED_AT_MS + fold_age_ms - 1);
     maintenance
         .open_namespace(&namespace_id)
@@ -92,9 +95,10 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         .maintain_metadata_while_due(&cancellation)
         .await
         .expect("young tail");
+    let young = diagnostics().await;
     assert_eq!(
-        diagnostics().await.wal_tail_objects,
-        tail_objects,
+        (young.wal_tail_objects, young.wal_tail_oldest_commit_at_ms),
+        (tail_objects + 1, Some(COMMITTED_AT_MS)),
         "a tail whose oldest commit is younger than the fold age waits"
     );
     clock.set_ms(COMMITTED_AT_MS + fold_age_ms);
@@ -105,24 +109,23 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         .maintain_metadata_while_due(&cancellation)
         .await
         .expect("longer fold age");
+    let left = diagnostics().await;
     assert_eq!(
-        diagnostics().await.wal_tail_objects,
-        tail_objects,
+        (left.wal_tail_objects, left.wal_tail_oldest_commit_at_ms),
+        (tail_objects + 2, Some(COMMITTED_AT_MS)),
         "a runtime with a longer fold age leaves a short tail"
     );
-    maintenance
+    let session = maintenance
         .open_namespace(&namespace_id)
         .await
-        .expect("open namespace")
+        .expect("open namespace");
+    session
         .maintain_metadata_while_due(&cancellation)
         .await
         .expect("fold at the fold age");
     let folded = diagnostics().await;
     assert_eq!(folded.wal_tail_objects, 0, "{folded:?}");
-    maintenance
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace")
+    session
         .maintain_metadata_while_due(&cancellation)
         .await
         .expect("folded tail");

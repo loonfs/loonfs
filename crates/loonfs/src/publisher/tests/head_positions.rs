@@ -834,7 +834,9 @@ async fn a_read_during_a_session_fold_keeps_the_read_position() {
 
 /// Checks that an open session that hasn't committed keeps the cached head
 /// across a fold in its runtime that finds the manifest current, so the next
-/// read sends no request.
+/// read sends no request. The open's claim writes the session's fence to
+/// the WAL, so the session's first fold folds the fence, and its second
+/// fold finds the manifest current.
 #[tokio::test]
 async fn a_fold_that_finds_the_manifest_current_keeps_an_unused_sessions_cached_head() {
     let temp_dir = tempdir().expect("tempdir");
@@ -852,13 +854,9 @@ async fn a_fold_that_finds_the_manifest_current_keeps_an_unused_sessions_cached_
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace");
-    let folded = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace")
-        .fold_wal()
-        .await
-        .expect("fold");
+    let fence = namespace.fold_wal().await.expect("fold the claim's fence");
+    assert_eq!(fence.outcome, FoldWalOutcome::Published);
+    let folded = namespace.fold_wal().await.expect("fold");
     assert_eq!(folded.outcome, FoldWalOutcome::AlreadyCurrent);
 
     recording.reset();

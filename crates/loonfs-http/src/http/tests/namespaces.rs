@@ -302,13 +302,11 @@ async fn a_deletion_of_an_active_namespace_lists_no_manifests() {
     );
 }
 
-/// Checks that a request whose claim finds another writer's tombstone
-/// returns `namespace_deleted` and ends the held session, that the session
-/// stays in the table while another caller has its handle, and that once
-/// no other caller has it, the next request, whose new session finds the
-/// tombstone too, leaves no session in the table.
+/// Checks that a request for a namespace that another host deleted returns
+/// `namespace_deleted` from its session's open, and leaves no session in the
+/// table.
 #[tokio::test]
-async fn a_request_that_finds_its_namespace_deleted_leaves_no_session_in_the_host() {
+async fn a_request_for_a_deleted_namespace_leaves_no_session_in_the_host() {
     let (directory, router, state, namespaces) = host("holding-host").await;
     let (other_router, _, _) = test_app_with_sessions(
         test_options(directory.path(), "deleting-host"),
@@ -318,7 +316,6 @@ async fn a_request_that_finds_its_namespace_deleted_leaves_no_session_in_the_hos
     .expect("other host");
     let deleted = namespace_id("deleted");
     create_namespace(&state, &deleted).await;
-    let held = state.namespaces.open(&deleted).await.expect("held session");
     let uri = format!("/v0/namespaces/{deleted}");
     assert_eq!(
         send(&other_router, Method::DELETE, &uri, String::new())
@@ -333,20 +330,11 @@ async fn a_request_that_finds_its_namespace_deleted_leaves_no_session_in_the_hos
         "operations": [{"kind": "create_directory", "path": "/late"}],
     })
     .to_string();
-    let (_, bytes) = send(&router, Method::POST, &commits, body.clone()).await;
+    let (status, bytes) = send(&router, Method::POST, &commits, body).await;
+    assert_eq!(status, StatusCode::GONE, "{bytes:?}");
     let error: loonfs_types::ErrorResponse = serde_json::from_slice(&bytes).expect("error");
     assert_eq!(error.code, ErrorCode::NamespaceDeleted.as_str());
-    assert_eq!(held.session_status(), NamespaceSessionStatus::Closed);
-    assert_eq!(
-        namespaces.held_ids(),
-        std::slice::from_ref(&deleted),
-        "the test's handle keeps the session"
-    );
-    drop(held);
-    let (_, bytes) = send(&router, Method::POST, &commits, body).await;
-    let error: loonfs_types::ErrorResponse = serde_json::from_slice(&bytes).expect("error");
-    assert_eq!(error.code, ErrorCode::NamespaceDeleted.as_str());
-    wait_until_held(&namespaces, &[]).await;
+    assert!(namespaces.held_ids().is_empty());
 }
 
 #[tokio::test]
@@ -379,10 +367,10 @@ async fn a_create_request_with_a_naming_field_is_rejected_and_leaves_no_writer_h
 }
 
 /// Checks that a commit to a namespace that doesn't exist returns
-/// `namespace_not_found` from its claim and leaves no session in the table
-/// once it has returned, for many distinct names, that a create and a
-/// commit right after such a request succeed, and that the store sees only
-/// the claims' reads.
+/// `namespace_not_found` from its session's open and leaves no session in
+/// the table, for many distinct names and for two requests at once, that a
+/// create and a commit right after such a request succeed, and that the
+/// store sees only the claims' reads.
 #[tokio::test]
 async fn a_request_for_a_missing_namespace_leaves_no_session_in_the_host() {
     let directory = tempdir().expect("tempdir");
@@ -411,7 +399,12 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_in_the_host() {
         let error: loonfs_types::ErrorResponse = serde_json::from_slice(&bytes).expect("error");
         assert_eq!(error.code, ErrorCode::NamespaceNotFound.as_str());
     }
-    wait_until_held(&namespaces, &[]).await;
+    let at_once = namespace_id("missing-at-once");
+    let (first, second) = tokio::join!(commit(&at_once), commit(&at_once));
+    for (status, bytes) in [first, second] {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{bytes:?}");
+    }
+    assert!(namespaces.held_ids().is_empty());
     assert_eq!(
         store.count(OperationSelector::Put),
         0,
@@ -427,77 +420,11 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_in_the_host() {
     assert_eq!(namespaces.held_ids(), [created]);
 }
 
-/// Checks the race between a request that found its namespace missing and
-/// a request that commits after the namespace's creation through the same
-/// session. The first request keeps its handle until the second has
-/// committed, and then ends. The session has a writer position by then, so
-/// the end of the first request leaves it held, and the next commit claims
-/// nothing. Two requests at once for a missing namespace both return
-/// `namespace_not_found` and leave nothing.
-#[tokio::test]
-async fn a_request_that_found_its_namespace_missing_leaves_a_session_that_claimed_in_between() {
-    let directory = tempdir().expect("tempdir");
-    let store = Arc::new(loonfs_test_support::stores::RecordingStore::new(
-        LocalFsStore::new(directory.path()).expect("store"),
-        KeyPredicate::any(),
-    ));
-    let (router, state, namespaces) = test_app_with_sessions(
-        test_options(directory.path(), "race-host"),
-        options_with_store(store.clone()),
-    )
-    .await
-    .expect("app");
-    let created = namespace_id("created-in-between");
-    let first = crate::state::open_writer::<loonfs::Error>(
-        &state.namespaces,
-        &created,
-        loonfs::Context::Service,
-    )
-    .await
-    .expect("open");
-    let error = first
-        .create_directory("/first")
-        .await
-        .expect_err("the claim finds no namespace");
-    assert_eq!(error.code(), ErrorCode::NamespaceNotFound);
-    create_namespace(&state, &created).await;
-    create_directory(&router, &created, "/second").await;
-    // The second request has dropped its handle, so dropping the first
-    // request's handle checks a session that no other caller has, and that
-    // has the writer epoch of the second request's claim.
-    drop(first);
-    wait_until_held(&namespaces, std::slice::from_ref(&created)).await;
-    store.reset();
-    create_directory(&router, &created, "/third").await;
-    assert_eq!(
-        store.count(OperationSelector::PutCreateIfAbsent),
-        1,
-        "the commit puts its WAL object and claims nothing"
-    );
-
-    let missing = namespace_id("missing");
-    let body = serde_json::json!({
-        "commit_id": "c",
-        "operations": [{"kind": "create_directory", "path": "/a"}],
-    })
-    .to_string();
-    let uri = format!("/v0/namespaces/{missing}/commits");
-    let (first, second) = tokio::join!(
-        send(&router, Method::POST, &uri, body.clone()),
-        send(&router, Method::POST, &uri, body),
-    );
-    for (status, bytes) in [first, second] {
-        assert_eq!(status, StatusCode::NOT_FOUND, "{bytes:?}");
-    }
-    wait_until_held(&namespaces, &[created]).await;
-}
-
 /// Checks that a session that lost its writer position (here through the
-/// runtime's test hook) and kept its writer epoch stays held when a request that
-/// publishes nothing ends, so the next commit reloads the position under
-/// the epoch and puts no claim manifest and no fence.
+/// runtime's test hook) and kept its writer epoch reloads the position under
+/// the epoch at its next commit, and puts no claim manifest and no fence.
 #[tokio::test]
-async fn a_session_that_kept_its_epoch_without_a_position_stays_held() {
+async fn a_session_that_kept_its_epoch_without_a_position_commits_without_a_claim() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(loonfs_test_support::stores::RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
@@ -513,25 +440,15 @@ async fn a_session_that_kept_its_epoch_without_a_position_stays_held() {
     create_namespace(&state, &source).await;
     create_directory(&router, &source, "/first").await;
     loonfs::test_support::drop_namespace_view(&state.runtime, &source).await;
-    let session = |namespace_id: &NamespaceId| {
-        let entry = namespaces.entry(namespace_id).expect("held entry");
-        let held = entry.lock().expect("entry");
-        (
-            held.handle.has_current_writer_position(),
-            held.handle.has_writer_epoch(),
-        )
-    };
-    assert_eq!(
-        session(&source),
-        (false, true),
-        "the fork drops the position"
+    let entry = namespaces.entry(&source).expect("held entry");
+    assert!(
+        !entry
+            .lock()
+            .expect("entry")
+            .handle
+            .has_current_writer_position(),
+        "the session has no position"
     );
-
-    let uri = format!("/v0/namespaces/{source}/uploads");
-    let body = serde_json::json!({"mode": "service_proxied"}).to_string();
-    let (status, bytes) = send(&router, Method::POST, &uri, body).await;
-    assert_eq!(status, StatusCode::OK, "{bytes:?}");
-    assert_eq!(session(&source), (false, true), "the upload leaves it held");
 
     store.reset();
     create_directory(&router, &source, "/second").await;
@@ -777,10 +694,10 @@ impl loonfs_objectstore::presign::DirectMultipartIssuer for UnusedPartIssuer {
 
 /// Checks the error of every route that opens a writer session through the
 /// host's table, for a namespace that doesn't exist, a deleted namespace,
-/// and a namespace whose creation stopped after its first manifest. The
-/// open reads nothing, so each error comes from the request's own first
-/// read or from its claim, and no request leaves a session in the table,
-/// because none of them claims. A deletion removes an initializing
+/// and a namespace whose creation stopped after its first manifest. Each
+/// error comes from a read that the route makes before it opens a session,
+/// or from the claim of the session's open, and no request leaves a session
+/// in the table. A deletion removes an initializing
 /// namespace, and an abort and a snapshot deletion still run after the
 /// namespace is deleted.
 #[tokio::test]
@@ -1261,9 +1178,7 @@ async fn a_close_refuses_held_handles_drains_admitted_commits_and_makes_a_waitin
     .expect("host");
     create_namespace(&state, &namespace_id).await;
     let held = state.namespaces.open(&namespace_id).await.expect("open");
-    held.create_directory("/first")
-        .await
-        .expect("claim and commit");
+    held.create_directory("/first").await.expect("commit");
     let epoch = writer_epoch(&state, &namespace_id).await;
     blocking.block_next();
     let admitted = tokio::spawn({
@@ -1301,7 +1216,11 @@ async fn a_close_refuses_held_handles_drains_admitted_commits_and_makes_a_waitin
     let fresh = opening.await.expect("the waiting open");
     assert_eq!(fresh.session_status(), NamespaceSessionStatus::Open);
     assert_eq!(fresh.last_published_seq(), None, "a new session");
-    assert_eq!(writer_epoch(&state, &namespace_id).await, epoch);
+    assert_eq!(
+        writer_epoch(&state, &namespace_id).await,
+        epoch + 1,
+        "the new session's open claims the namespace back"
+    );
     fresh
         .create_directory("/after")
         .await
@@ -1309,7 +1228,65 @@ async fn a_close_refuses_held_handles_drains_admitted_commits_and_makes_a_waitin
     assert_eq!(
         writer_epoch(&state, &namespace_id).await,
         epoch + 1,
-        "the new session's first commit claims the namespace back"
+        "the commit claims nothing"
+    );
+}
+
+/// Checks that a close waits for an open of the namespace that is under
+/// way, and closes its session. The open's claim is parked at its manifest
+/// put when the close arrives. The close answers only after the claim, with
+/// the report of a closed session, and the host keeps no session, so it
+/// claims nothing after its answer.
+#[tokio::test]
+async fn a_close_waits_for_an_open_under_way_and_closes_its_session() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("closed-while-opening");
+    let blocking = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(loonfs_objectstore::keys::metadata_manifest_prefix(
+            &namespace_id,
+        )),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let (_, state, namespaces) = test_app_with_sessions(
+        test_options(directory.path(), "leaving-host"),
+        options_with_store(blocking.clone()),
+    )
+    .await
+    .expect("host");
+    create_namespace(&state, &namespace_id).await;
+    let created = writer_epoch(&state, &namespace_id).await;
+
+    blocking.block_next();
+    let opening = tokio::spawn({
+        let (state, namespace_id) = (state.clone(), namespace_id.clone());
+        async move { state.namespaces.open(&namespace_id).await }
+    });
+    blocking.wait_until_blocked().await;
+    let mut closing = Box::pin(namespaces.close(&namespace_id));
+    assert!(
+        futures::poll!(closing.as_mut()).is_pending(),
+        "the close waits for the open"
+    );
+    blocking.release();
+
+    assert_eq!(
+        closing.await.expect("close"),
+        Some(CloseNamespaceReport {
+            closed: Some(ClosedSession {
+                drained_commits: 0,
+                tail_folded: true,
+            }),
+            fenced: false,
+        })
+    );
+    let opened = opening.await.expect("join the open").expect("the open");
+    assert_eq!(opened.session_status(), NamespaceSessionStatus::Closed);
+    assert!(namespaces.held_ids().is_empty());
+    assert_eq!(
+        writer_epoch(&state, &namespace_id).await,
+        created + 1,
+        "the open claimed before the close answered"
     );
 }
 
@@ -1468,13 +1445,12 @@ async fn a_second_close_during_a_close_of_the_session_shares_that_close() {
     }
 }
 
-/// Checks that a close of a session that never claimed the namespace,
-/// and of one whose tail has no commit, sends no store request: no put, and
-/// no claim. The first has no position, so the close can't show that the
+/// Checks that a close of a session that has committed nothing, and of one
+/// whose commit a fold covers, sends no store request, and reports that the
 /// tail is folded.
 #[tokio::test]
 async fn a_close_of_a_session_without_a_commit_to_fold_sends_no_store_request() {
-    for claimed in [false, true] {
+    for committed in [false, true] {
         let directory = tempdir().expect("tempdir");
         let store = Arc::new(loonfs_test_support::stores::RecordingStore::new(
             LocalFsStore::new(directory.path()).expect("store"),
@@ -1489,11 +1465,8 @@ async fn a_close_of_a_session_without_a_commit_to_fold_sends_no_store_request() 
         let namespace_id = namespace_id("quiet-close");
         create_namespace(&state, &namespace_id).await;
         let handle = state.namespaces.open(&namespace_id).await.expect("open");
-        if claimed {
-            handle
-                .create_directory("/first")
-                .await
-                .expect("claim and commit");
+        if committed {
+            handle.create_directory("/first").await.expect("commit");
             handle.fold_wal().await.expect("fold the commit");
         }
         drop(handle);
@@ -1503,15 +1476,15 @@ async fn a_close_of_a_session_without_a_commit_to_fold_sends_no_store_request() 
             Some(CloseNamespaceReport {
                 closed: Some(ClosedSession {
                     drained_commits: 0,
-                    tail_folded: claimed,
+                    tail_folded: true,
                 }),
                 fenced: false,
             }),
-            "claimed: {claimed}"
+            "committed: {committed}"
         );
         assert!(
             store.take().is_empty(),
-            "claimed: {claimed}, a close sends no request"
+            "committed: {committed}, a close sends no request"
         );
         state.runtime.shutdown().await.expect("shutdown");
     }

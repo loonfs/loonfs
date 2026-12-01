@@ -42,7 +42,7 @@ pub use merges::MergeReport;
 /// A `Namespace<Writable>` comes from [`LoonFs::open_namespace`] and is the
 /// namespace's writer session: one publication queue, one WAL-tail fold, one
 /// metadata compaction that each published fold starts, and the writer epoch
-/// that the session's first publish acquires. It shares the runtime's store
+/// that the session's open acquires. It shares the runtime's store
 /// client, caches, admission limits, execution budget, and shutdown.
 ///
 /// The host that keeps a writable handle owns the session. Clones share it,
@@ -50,12 +50,14 @@ pub use merges::MergeReport;
 /// it and waits for the work it admitted. Dropping the last clone also ends
 /// it: work already admitted still publishes, and opening the namespace
 /// again before that work finishes returns the same session. Once a session
-/// has ended, the next [`LoonFs::open_namespace`] starts a new one, and its
-/// first publish acquires a new writer epoch. The runtime never opens a
+/// has ended, the next [`LoonFs::open_namespace`] starts a new one, which
+/// acquires a new writer epoch. The runtime never opens a
 /// session by itself and never closes one to make room for another.
 /// A fenced session stays dead through every clone. Opening again returns
 /// the session's `writer_fenced` while its work ends, then starts a new
-/// session even if clones of the dead session still exist.
+/// session even if clones of the dead session still exist. A put of the
+/// session whose outcome is unknown ends the session in the same way, and
+/// its clones return `writer_session_closed`.
 ///
 /// A mutation records the handle's actor, which [`Self::with_actor`] sets,
 /// and fails with `invalid_request` on a handle without one.
@@ -206,7 +208,7 @@ impl Namespace<Writable> {
 
     /// Returns whether this session has a writer position.
     ///
-    /// A session has no position before its first publish, and loses it
+    /// A session has a position from its open, and loses it
     /// after a change that it can't follow, or a check that finds its
     /// manifest at or below the manifest boundary. A fold or a compaction that the
     /// session's position shows to be not due costs no store requests. Reads
@@ -214,19 +216,6 @@ impl Namespace<Writable> {
     /// steps.
     pub fn has_current_writer_position(&self) -> bool {
         self.session().has_current_writer_position()
-    }
-
-    /// Returns whether this session has its writer epoch, which the session's
-    /// first publication claims.
-    ///
-    /// A session without its epoch never claimed the namespace, or lost the
-    /// epoch to another writer's claim, to a put whose outcome is unknown, or
-    /// to the namespace's deletion, so its next publication claims. A session
-    /// can keep its epoch after it loses its position. Reads memory only.
-    /// This is a hook for a host that keeps sessions open, such as the
-    /// `loonfs-http` table, which closes an unused session without its epoch.
-    pub fn has_writer_epoch(&self) -> bool {
-        self.session().has_writer_epoch()
     }
 
     /// Returns whether this is the only handle on its writer session.

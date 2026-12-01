@@ -235,6 +235,8 @@ fn assert_content_not_prepared(error: impl Into<Error>, content_ref: &loonfs::Co
     );
 }
 
+/// Checks that preparing content on a writer session that the open claimed
+/// sends one content put and no other request.
 #[tokio::test]
 async fn prepare_content_performs_one_content_put_and_no_reads() {
     let harness = TestHarness::new("prepare-file-bytes").await;
@@ -259,13 +261,14 @@ async fn prepare_content_performs_one_content_put_and_no_reads() {
     );
     let counts = harness.recording.snapshot();
     assert_content_counts(counts, 0, 0, 1, 0);
-    // The one other request is the read of the next WAL number that confirms
-    // the namespace's head. Preparation writes no record.
+    // The session's position, which the open's claim loaded, is the
+    // namespace's head, so preparation reads no WAL object to confirm it.
+    // Preparation writes no record.
     assert_eq!(
         counts.operations(KeyClass::Other),
         OperationCounts {
             head: 0,
-            get: 1,
+            get: 0,
             put: 0
         },
         "{:?}",
@@ -900,7 +903,8 @@ async fn in_flight_duplicate_performs_no_additional_content_operations() {
 }
 
 /// Checks that a candidate sent again after its WAL put failed without an
-/// answer publishes on its prepared content, with no content request.
+/// answer, through a new session because the unknown outcome ended the
+/// first one, publishes on its prepared content, with no content request.
 #[tokio::test]
 async fn a_candidate_sent_again_after_a_lost_wal_put_makes_no_content_request() {
     let temp_dir = tempdir().expect("tempdir");
@@ -935,7 +939,18 @@ async fn a_candidate_sent_again_after_a_lost_wal_put_makes_no_content_request() 
         .await
         .expect_err("the WAL put fails without an answer");
     assert_eq!(error.code(), loonfs::ErrorCode::OutcomeUnknown);
-    namespace
+    assert_eq!(
+        namespace
+            .commit_candidate(candidate.clone())
+            .await
+            .expect_err("the unknown outcome ended the session")
+            .code(),
+        loonfs::ErrorCode::WriterSessionClosed
+    );
+    writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open a new session")
         .commit_candidate(candidate)
         .await
         .expect("publish when the candidate is sent again");

@@ -396,6 +396,7 @@ fn path_mutations_return_the_commit_id_they_committed_under() {
     });
 }
 
+/// Checks that four puts sent together publish in one WAL object.
 #[test]
 fn concurrent_puts_coalesce_into_one_wal_object() {
     let temp_dir = tempdir().expect("tempdir");
@@ -474,10 +475,6 @@ fn concurrent_puts_coalesce_into_one_wal_object() {
         let put_b = admitted_put("batch-b", "/docs/b.txt", content_b);
         let put_c = admitted_put("batch-c", "/docs/c.txt", content_c);
         let put_d = admitted_put("batch-d", "/docs/d.txt", content_d);
-        let namespace_writer = fs
-            .namespace_writer(&namespace_id)
-            .await
-            .expect("open namespace");
 
         let puts = tokio::join!(
             namespace_writer.commit_candidate(CommitCandidate::prepared(put_a.0, put_a.1)),
@@ -490,8 +487,10 @@ fn concurrent_puts_coalesce_into_one_wal_object() {
         puts.2.expect("put c");
         puts.3.expect("put d");
 
+        // The open's claim wrote its fence before the count, so the four
+        // puts add one WAL object.
         let wal_objects_after = wal_object_count(&object_store, &namespace_id).await;
-        assert_eq!(wal_objects_after - wal_objects_before, 2);
+        assert_eq!(wal_objects_after - wal_objects_before, 1);
 
         for (path, bytes) in [
             ("/docs/a.txt", b"alpha" as &[u8]),

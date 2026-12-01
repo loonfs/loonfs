@@ -449,8 +449,8 @@ impl Namespace<Writable> {
     /// and reads the fork through the snapshot, so the merge's range ends at
     /// the fork's folded head.
     ///
-    /// The fold runs as a writer session of the fork in this runtime, which
-    /// claims the fork when the session has no writer epoch. It's the
+    /// The fold runs as a writer session of the fork in this runtime, whose
+    /// open claims the fork. It's the
     /// namespace's one fold path, so when the fork's writer session is
     /// already folding, the fold waits for that fold instead of folding the
     /// same tail. The read of the fork starts
@@ -463,7 +463,7 @@ impl Namespace<Writable> {
         fork_id: &NamespaceId,
         expires_at_ms: Option<u64>,
     ) -> Result<PinnedRead> {
-        let fork = self.mode.publisher.open_session_for_fold(fork_id)?;
+        let fork = self.mode.publisher.open_session_for_fold(fork_id).await?;
         let (created, verified) = fork
             .admit()?
             .snapshot_after_fold(|manifest| {

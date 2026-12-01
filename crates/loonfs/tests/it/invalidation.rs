@@ -223,11 +223,10 @@ async fn a_session_behind_another_writer(
 /// Checks that a session's delete of a namespace that another writer claimed
 /// and then deleted returns `writer_fenced`, because a writer session checks
 /// the writer epoch of the manifest it loads before the namespace's status,
-/// and that the delete marks the session fenced. A delete through a new
-/// handle of the same runtime opens a new session, which finds the
-/// tombstone when it claims the namespace and returns `namespace_deleted`.
+/// and that the delete marks the session fenced. An open of a new session
+/// in the same runtime finds the tombstone and returns `namespace_deleted`.
 #[tokio::test]
-async fn a_delete_after_another_writers_delete_is_fenced_and_a_new_session_finds_the_tombstone() {
+async fn a_delete_after_another_writers_delete_is_fenced_and_a_new_open_finds_the_tombstone() {
     let temp_dir = tempdir().expect("tempdir");
     let store: SharedObjectStore =
         Arc::new(LocalFsStore::new(temp_dir.path()).expect("create store"));
@@ -246,9 +245,6 @@ async fn a_delete_after_another_writers_delete_is_fenced_and_a_new_session_finds
     );
     let retried = writer_a
         .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace")
-        .delete()
         .await
         .expect_err("the namespace is deleted");
     assert_eq!(

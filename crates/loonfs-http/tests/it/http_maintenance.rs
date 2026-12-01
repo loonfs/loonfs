@@ -654,13 +654,14 @@ async fn http_metadata_run_folds_a_tail_once_its_oldest_commit_reaches_the_serve
         loonfs_types::WallClock::now_ms(&loonfs_types::SystemWallClock) - 10 * MINUTE_MS;
     for (fold_age_ms, outcome, expected) in [
         // The commit is younger than the default fold age, so the run leaves
-        // both WAL objects in the tail, and the fold comes due later.
+        // the departed writer's two WAL objects in the tail, with the fence
+        // of the run's own session, and the fold comes due later.
         (
             loonfs::DEFAULT_FOLD_AGE_MS.get(),
             loonfs_types::MetadataMaintenanceOutcome::DueAt {
                 due_at_ms: committed_at_ms + loonfs::DEFAULT_FOLD_AGE_MS.get(),
             },
-            2,
+            3,
         ),
         // The commit is older than a five-minute fold age, so the run folds it.
         (

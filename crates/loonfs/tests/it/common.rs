@@ -334,6 +334,20 @@ impl TestRuntime {
             .clone())
     }
 
+    /// Opens `namespace_id` again and holds the new handle in place of the
+    /// one this fixture held, as a host does after the session ended. The
+    /// open starts a new session when no live handle keeps one.
+    pub(crate) async fn reopen_namespace_writer(
+        &self,
+        namespace_id: &NamespaceId,
+    ) -> loonfs::Result<Namespace<Writable>> {
+        self.namespaces
+            .lock()
+            .expect("namespace writer map lock")
+            .remove(namespace_id);
+        self.namespace_writer(namespace_id).await
+    }
+
     pub(crate) async fn create_namespace(
         &self,
         namespace_id: &NamespaceId,
