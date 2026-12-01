@@ -111,6 +111,40 @@ async fn two_commits_to_one_namespace_use_one_writer_epoch() {
     assert_eq!(writer_epoch(&state, &namespace_id).await, created + 1);
 }
 
+/// Checks that the requests for a namespace that the table has no entry for
+/// share one open, which runs in its own task: a second open joins the
+/// first, the open still puts its session in the table when the caller that
+/// began it is dropped, and a later open returns that session.
+#[tokio::test]
+async fn opens_of_one_namespace_share_one_open_that_runs_to_its_end() {
+    let (_directory, _router, state, namespaces) = host("shared-open-host").await;
+    let namespace_id = namespace_id("shared-open");
+    create_namespace(&state, &namespace_id).await;
+
+    let mut began = Box::pin(state.namespaces.open(&namespace_id));
+    assert!(
+        futures::poll!(began.as_mut()).is_pending(),
+        "the open runs in its own task"
+    );
+    let mut joined = Box::pin(state.namespaces.open(&namespace_id));
+    assert!(futures::poll!(joined.as_mut()).is_pending());
+    assert!(namespaces.held_ids().is_empty());
+    drop(began);
+
+    let first = joined
+        .await
+        .expect("the open that the dropped caller began");
+    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
+    let second = state.namespaces.open(&namespace_id).await.expect("open");
+    first.create_directory("/first").await.expect("commit");
+    assert!(first.last_published_seq().is_some());
+    assert_eq!(
+        second.last_published_seq(),
+        first.last_published_seq(),
+        "both handles are of one session"
+    );
+}
+
 #[tokio::test]
 async fn all_optional_post_routes_accept_an_empty_body() {
     let (_directory, router, _state, _) = host("empty-body-host").await;
