@@ -3,8 +3,8 @@
 
 use super::records::UploadSessionState;
 use super::session::{ensure_session_actor, ensure_session_open, session_response, upload_mode};
+use crate::engine::NamespaceEngine;
 use crate::engine::RuntimeReadContext;
-use crate::engine::{NamespaceEngine, Writable};
 use crate::error::{CoreError, Result};
 use crate::namespace::state::NamespaceReadState;
 use crate::namespace::store::NamespaceStore;
@@ -17,7 +17,7 @@ use loonfs_objectstore::{ByteStream, ObjectStore};
 use loonfs_types::format::control::{UploadSessionMode, UploadSessionPayload};
 use loonfs_types::{ActorId, ContentRef, ContentRefKind, PoolId, UploadId, UploadSession};
 
-impl<S: ObjectStore> NamespaceEngine<S, Writable> {
+impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Uploads whole-file content into an upload session.
     ///
     /// Retries to the same session use the same object identity. Matching bytes

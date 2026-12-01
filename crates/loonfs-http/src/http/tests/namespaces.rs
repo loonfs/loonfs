@@ -720,9 +720,8 @@ async fn every_writer_route_returns_the_error_of_an_inactive_namespace() {
     );
 }
 
-/// Checks that a request that never claims its namespace, here an upload
-/// that the deployment refuses, leaves no session in the table, because a
-/// session without a writer position is closed when the request ends.
+/// Checks that an upload, here one that the deployment refuses, opens no
+/// writer session, so it leaves none in the table.
 #[tokio::test]
 async fn a_rejected_upload_for_an_existing_namespace_leaves_no_writer_session() {
     let (_directory, router, state, namespaces) = host("existing-upload-host").await;

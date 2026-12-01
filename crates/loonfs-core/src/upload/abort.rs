@@ -3,7 +3,7 @@
 
 use super::records::create_upload_outcome;
 use super::session::{ensure_session_actor, upload_mode};
-use crate::engine::{NamespaceEngine, Writable};
+use crate::engine::NamespaceEngine;
 use crate::error::{CoreError, Result};
 use crate::namespace::basis::ReadBasis;
 use loonfs_objectstore::keys::content_blob;
@@ -13,7 +13,7 @@ use loonfs_types::format::control::{
 };
 use loonfs_types::{ActorId, ContentId, PoolId, UploadId, UploadSession, UploadSessionStatus};
 
-impl<S: ObjectStore> NamespaceEngine<S, Writable> {
+impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Aborts an upload session, then deletes the content object it owned
     /// and cleans up its provider state.
     ///
