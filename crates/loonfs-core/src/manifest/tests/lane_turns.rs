@@ -205,6 +205,7 @@ async fn a_compaction_build_without_inputs_or_with_a_run_twice_is_an_invalid_req
         let error = CompactionBuild::from_parts(
             built.planned_from().clone(),
             built.group,
+            built.planned_tier,
             input_runs,
             input_segments,
             Vec::new(),
@@ -230,6 +231,7 @@ async fn a_unit_whose_input_segments_differ_from_the_basis_is_refused() {
         let build = CompactionBuild::from_parts(
             built.planned_from().clone(),
             built.group,
+            built.planned_tier,
             built.input_runs.clone(),
             input_segments,
             built.output_segments.clone(),
@@ -241,6 +243,46 @@ async fn a_unit_whose_input_segments_differ_from_the_basis_is_refused() {
             crate::InstallTurnOutcome::Refused(crate::InstallRefusal::InputsGone)
         );
     }
+}
+
+/// Checks that a result that planned its output as the group's base is
+/// refused when the manifest that the install publishes over has an older
+/// run of the group below the result's inputs, so no output that dropped a
+/// base's rows is placed as a delta. The result's inputs are the built
+/// unit's window without the group's oldest run, which the manifest still
+/// lists.
+#[tokio::test]
+async fn a_unit_planned_as_a_base_above_an_older_run_is_refused() {
+    let mut writer = Writer::open_namespace("base-above-older-run").await;
+    let position = writer.fold_until_compaction_due().await;
+    let built = writer.write_unit(&position).await;
+    let current = writer
+        .namespace()
+        .load_current_manifest()
+        .await
+        .expect("the manifest that the unit planned from");
+    let runs = crate::segment::runs::runs_newest_first(current.payload());
+    let above_oldest = match built.planned_tier {
+        RunTier::Base => built.input_runs[1..].to_vec(),
+        RunTier::Delta => built.input_runs.clone(),
+    };
+    let input_segments =
+        crate::compaction::publication::input_segments(&runs, built.group, &above_oldest)
+            .expect("the manifest lists the window's runs");
+    let build = CompactionBuild::from_parts(
+        built.planned_from().clone(),
+        built.group,
+        RunTier::Base,
+        above_oldest,
+        input_segments,
+        built.output_segments.clone(),
+    )
+    .expect("a result with inputs");
+    let verified = writer.verify_unit(build).await;
+    assert_matches!(
+        writer.install_unit(verified).await,
+        crate::InstallTurnOutcome::Refused(crate::InstallRefusal::OlderRunBelowBase)
+    );
 }
 
 /// Checks that a compaction unit whose input runs a publication of its
