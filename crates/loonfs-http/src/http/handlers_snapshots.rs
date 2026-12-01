@@ -168,19 +168,12 @@ pub(super) async fn extend_snapshot(
     AppQuery(_): AppQuery<NoQuery>,
     AppJson(request): AppJson<ExtendSnapshotRequest>,
 ) -> Result<Json<Snapshot>, ApiResponseError> {
-    let (snapshot_id, ttl_ms) = (&snapshot_id, request.ttl_ms);
-    let response = run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move {
-            namespace
-                .extend_snapshot(snapshot_id, ttl_ms)
-                .await
-                .map_err(ApiResponseError::runtime)
-        },
-    )
-    .await?;
+    let response = state
+        .runtime_for(context)
+        .namespace(&namespace_id)
+        .extend_snapshot(&snapshot_id, request.ttl_ms)
+        .await
+        .map_err(ApiResponseError::runtime)?;
     Ok(Json(response))
 }
 
@@ -271,19 +264,12 @@ pub(super) async fn delete_snapshot(
     AppPath(SnapshotPathParams { snapshot_id }): AppPath<SnapshotPathParams>,
     AppQuery(_): AppQuery<NoQuery>,
 ) -> Result<Json<DeleteSnapshotResponse>, ApiResponseError> {
-    let snapshot_id = &snapshot_id;
-    let response = run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move {
-            namespace
-                .delete_snapshot(snapshot_id)
-                .await
-                .map_err(ApiResponseError::runtime)
-        },
-    )
-    .await?;
+    let response = state
+        .runtime_for(context)
+        .namespace(&namespace_id)
+        .delete_snapshot(&snapshot_id)
+        .await
+        .map_err(ApiResponseError::runtime)?;
     Ok(Json(response))
 }
 

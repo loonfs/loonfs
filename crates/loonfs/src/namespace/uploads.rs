@@ -7,16 +7,16 @@ use crate::uploads::{
     DirectMultipartUploadTarget, DirectPutUploadTarget, MultipartPartTargets, UploadSessionView,
 };
 use crate::ByteStream;
+use crate::Namespace;
 use crate::Result;
 use crate::{CompleteUploadBody, UploadSession};
-use crate::{Namespace, Writable};
 use loonfs_core::RuntimeReadContext;
 use loonfs_types::options::DirectMultipartUploadOptions;
 use loonfs_types::u64_from_usize;
 use loonfs_types::UploadId;
 use loonfs_types::UploadPartChecksumClaim;
 
-impl Namespace<Writable> {
+impl<M: crate::Mode> Namespace<M> {
     /// Returns the read context of this runtime's head of the namespace, as
     /// [`HeadConfirmation::View`] confirms it, and returns
     /// `namespace_not_found` or `namespace_deleted` when the head isn't
@@ -36,7 +36,11 @@ impl Namespace<Writable> {
             async {
                 let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
-                Ok(self.engine().begin_upload(&context, actor).await?)
+                Ok(self
+                    .core
+                    .reader_engine(&self.namespace_id)
+                    .begin_upload(&context, actor)
+                    .await?)
             },
         )
         .await
@@ -55,7 +59,8 @@ impl Namespace<Writable> {
                 let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
-                    .engine()
+                    .core
+                    .reader_engine(&self.namespace_id)
                     .begin_direct_put_upload_target(&context, actor)
                     .await?)
             },
@@ -91,7 +96,8 @@ impl Namespace<Writable> {
                 let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
-                    .engine()
+                    .core
+                    .reader_engine(&self.namespace_id)
                     .begin_direct_multipart_upload_target(&context, actor, *options)
                     .await?)
             },
@@ -111,7 +117,8 @@ impl Namespace<Writable> {
                 let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
-                    .engine()
+                    .core
+                    .reader_engine(&self.namespace_id)
                     .direct_multipart_part_targets(&context, upload_id, requested, actor)
                     .await?)
             },
@@ -136,7 +143,8 @@ impl Namespace<Writable> {
                 let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
-                    .engine()
+                    .core
+                    .reader_engine(&self.namespace_id)
                     .upload_content(&context, upload_id, bytes, actor)
                     .await?)
             },
@@ -168,7 +176,8 @@ impl Namespace<Writable> {
                 let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
-                    .engine()
+                    .core
+                    .reader_engine(&self.namespace_id)
                     .upload_content_stream(&context, upload_id, body, actor)
                     .await?)
             },
@@ -188,7 +197,8 @@ impl Namespace<Writable> {
                 let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
-                    .engine()
+                    .core
+                    .reader_engine(&self.namespace_id)
                     .complete_upload(&context, upload_id, completion, actor)
                     .await?)
             },
@@ -206,7 +216,11 @@ impl Namespace<Writable> {
                     .core
                     .current_head_of_created_namespace(&self.namespace_id)
                     .await?;
-                Ok(self.engine().abort_upload(&head, upload_id, actor).await?)
+                Ok(self
+                    .core
+                    .reader_engine(&self.namespace_id)
+                    .abort_upload(&head, upload_id, actor)
+                    .await?)
             },
         )
         .await
@@ -220,7 +234,11 @@ impl Namespace<Writable> {
                 let actor = self.core.mutation_actor()?;
                 let _permit = self.core.read_permit().await;
                 let context = self.live_context().await?;
-                Ok(self.engine().get_upload(&context, upload_id, actor).await?)
+                Ok(self
+                    .core
+                    .reader_engine(&self.namespace_id)
+                    .get_upload(&context, upload_id, actor)
+                    .await?)
             },
         )
         .await

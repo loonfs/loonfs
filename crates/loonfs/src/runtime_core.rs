@@ -5,7 +5,8 @@
 use crate::metadata_cache::MetadataCacheBinding;
 use crate::metrics::RuntimeInstruments;
 use crate::{
-    ExecutionBudget, MetadataCache, NamespaceId, ObjectStore, RuntimeConfig, SharedObjectStore,
+    CoreError, Error, ExecutionBudget, MetadataCache, NamespaceId, ObjectStore, Result,
+    RuntimeConfig, SharedObjectStore,
 };
 use loonfs_core::cache::{
     CompletedUploadSessionCache, HeadAndWalTailCache, MetadataSegmentCache, ObjectCache,
@@ -396,8 +397,28 @@ impl RuntimeCore {
         )
     }
 
-    /// A read-only engine: no actor identity, so a reader cannot mutate
-    /// even by mistake.
+    /// Returns `result`, the result of a mutation outside the namespace's
+    /// writer session, such as a create, a fork or a change to a snapshot,
+    /// after it drops the namespace's cached head when the result shows that
+    /// the cached head may be out of date: a stale basis (see
+    /// [`CoreError::is_stale_basis`]) or a fence that another writer's change
+    /// caused. The position of the namespace's writer session stays, because
+    /// only the session's own queues change it.
+    pub(crate) fn finish_namespace_mutation<T>(
+        &self,
+        namespace_id: &NamespaceId,
+        result: Result<T>,
+    ) -> Result<T> {
+        if let Err(Error::Core(error)) = &result {
+            if error.is_stale_basis() || matches!(error.failure(), CoreError::WriterFenced(_)) {
+                self.invalidate_namespace_read_cache(namespace_id);
+            }
+        }
+        result
+    }
+
+    /// An engine with no writer identity, with this core's subject. It
+    /// reads, and it makes the changes that need no writer session.
     pub(crate) fn reader_engine(
         &self,
         namespace_id: &NamespaceId,

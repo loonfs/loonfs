@@ -742,3 +742,57 @@ async fn a_fork_point_snapshot_reads_a_revision_that_the_sources_tail_replaced()
         ErrorCode::SnapshotNotFound,
     );
 }
+
+/// Checks that a handle without a writer session runs an upload's steps and
+/// extends and deletes a snapshot, and that none of them claims the
+/// namespace.
+#[tokio::test]
+async fn a_handle_without_a_session_uploads_and_edits_snapshots() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("changes-without-a-session");
+    let store: SharedObjectStore =
+        Arc::new(LocalFsStore::new(temp_dir.path()).expect("create local-fs store"));
+    let fs = open_runtime_async(store.clone(), "changes-without-a-session").await;
+    fs.create_namespace(&namespace_id)
+        .await
+        .expect("create namespace");
+    let snapshot = fs
+        .writer
+        .open_namespace(&namespace_id)
+        .expect("open namespace")
+        .create_snapshot_with_options(&CreateSnapshotOptions {
+            name: None,
+            ttl_ms: std::num::NonZeroU64::new(60_000),
+        })
+        .await
+        .expect("create snapshot");
+
+    let namespace = fs.writer.namespace(&namespace_id);
+    let upload = namespace.create_upload().await.expect("begin upload");
+    let staged = namespace
+        .put_upload_content(&upload.upload_id, b"bytes")
+        .await
+        .expect("put the upload's content");
+    assert!(staged.content_ref().is_some());
+    let extended = namespace
+        .extend_snapshot(
+            &snapshot.snapshot_id,
+            std::num::NonZeroU64::new(3_600_000).expect("a nonzero ttl"),
+        )
+        .await
+        .expect("extend the snapshot");
+    assert!(extended.expires_at_ms > snapshot.expires_at_ms);
+    namespace
+        .delete_snapshot(&snapshot.snapshot_id)
+        .await
+        .expect("delete the snapshot");
+
+    let manifest = loonfs_core::test_support::namespace_store(&store, &namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("load the current manifest");
+    assert!(
+        manifest.payload().writer.is_none(),
+        "no writer claimed the namespace"
+    );
+}

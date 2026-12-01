@@ -3,8 +3,8 @@
 
 use super::abort::abort_unpublished_multipart_upload;
 use super::session::{create_upload_session, NewUploadSession};
+use crate::engine::NamespaceEngine;
 use crate::engine::RuntimeReadContext;
-use crate::engine::{NamespaceEngine, Writable};
 use crate::error::{CoreError, Result};
 use crate::limits::{MAX_MULTIPART_PART_BYTES, MIN_MULTIPART_PART_BYTES};
 use loonfs_objectstore::keys::content_blob;
@@ -33,7 +33,7 @@ pub struct DirectMultipartUploadTarget {
     pub checksum_algorithm: ChecksumAlgorithm,
 }
 
-impl<S: ObjectStore> NamespaceEngine<S, Writable> {
+impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Starts a service-proxied upload session. Direct transports use
     /// [`Self::begin_direct_put_upload_target`] or [`Self::begin_direct_multipart_upload_target`].
     pub async fn begin_upload(

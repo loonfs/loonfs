@@ -4,10 +4,12 @@
 //! client, the caches, and the read budgets. A [`Namespace`] acts on one
 //! namespace, and its methods take no namespace id.
 //!
-//! Both have one of two modes. [`ReadOnly`] reads. [`Writable`] reads and
-//! writes. A `LoonFs<ReadOnly>` returns only `Namespace<ReadOnly>` handles,
-//! from [`LoonFs::namespace`]; they own no writer session and cost nothing
-//! to create. A `LoonFs<Writable>` also owns the writer identity, the
+//! Both have one of two modes. [`ReadOnly`] has no writer session: it
+//! reads, and it makes the changes that need no session, which are an
+//! upload's steps and a snapshot's extension and deletion. [`Writable`] also
+//! publishes. A `LoonFs<ReadOnly>` returns only `Namespace<ReadOnly>`
+//! handles, from [`LoonFs::namespace`]; they own no writer session and cost
+//! nothing to create. A `LoonFs<Writable>` also owns the writer identity, the
 //! publication service, the per-namespace admission limits, and shutdown,
 //! and runs its work under an execution budget it may share. It creates and
 //! forks namespaces, and [`LoonFs::open_namespace`] returns a
@@ -48,7 +50,7 @@ mod namespace_list;
 
 pub use builder::LoonFsBuilder;
 
-/// The LoonFS runtime. Every mode reads, and only [`Writable`] writes.
+/// The LoonFS runtime. Every mode reads, and only [`Writable`] publishes.
 ///
 /// Every mode owns the store client and the read budgets, reads through a
 /// [`MetadataCache`] it may share with other runtimes, and returns read-only
@@ -465,9 +467,7 @@ impl LoonFs<Writable> {
                 // A create that publishes manifest 2 installs it as the
                 // namespace's cached head, and a create that finds the
                 // namespace active changes nothing.
-                self.mode
-                    .publisher
-                    .finish_namespace_mutation(namespace_id, result)
+                self.core.finish_namespace_mutation(namespace_id, result)
             },
         )
         .await
@@ -629,8 +629,7 @@ impl LoonFs<Writable> {
         // stay, as they do after a user snapshot. The runtime's view of the
         // new namespace is the active manifest that the fork published or
         // found, which the fork installed as the new namespace's cached head.
-        self.mode
-            .publisher
+        self.core
             .finish_namespace_mutation(source_namespace_id, result)
     }
 }

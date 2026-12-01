@@ -7,7 +7,7 @@
 use super::read_basis::load_snapshot_read_basis_from_record;
 use super::record::{encode_snapshot_record, LoadedSnapshotRecord};
 use crate::control_update::{retry_while_contended, CasOutcome};
-use crate::engine::{Administrator, NamespaceEngine, RuntimeReadContext, Writable};
+use crate::engine::{Administrator, NamespaceEngine, RuntimeReadContext};
 use crate::error::{CoreError, Result};
 use crate::namespace::basis::SnapshotReadBasis;
 use crate::namespace::state::NamespaceReadState;
@@ -195,9 +195,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         )?;
         Ok(super::snapshot_summary(loaded.state))
     }
-}
 
-impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     /// Moves the expiry of an unexpired snapshot that isn't deleted to
     /// `requested_expires_at_ms`, never earlier. A snapshot without an expiry is returned unchanged.
     /// `live`, a read context of the namespace, proves that the namespace is

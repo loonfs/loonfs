@@ -3331,8 +3331,7 @@ async fn a_mutation_that_finds_a_stale_basis_or_a_fence_drops_the_cached_head() 
         assert!(cached(), "{name}: the read caches the head");
         let code = error.code();
         let finished: crate::Result<()> = writer
-            .mode
-            .publisher
+            .core
             .finish_namespace_mutation(&namespace_id, Err(error.into()));
         assert_eq!(finished.expect_err("the mutation's error").code(), code);
         assert_eq!(cached(), !dropped, "{name}");

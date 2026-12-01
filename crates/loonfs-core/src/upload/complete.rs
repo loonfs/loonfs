@@ -5,8 +5,8 @@ use super::direct::validate_upload_checksum;
 use super::proxied::find_proxied_content_ref;
 use super::records::create_upload_outcome;
 use super::session::{ensure_session_actor, ensure_session_open, upload_mode};
+use crate::engine::NamespaceEngine;
 use crate::engine::RuntimeReadContext;
-use crate::engine::{NamespaceEngine, Writable};
 use crate::error::{CoreError, Result};
 use crate::limits::{COMPLETED_UPLOAD_ADMISSION_WINDOW_MS, COMPLETED_UPLOAD_RECEIPT_WINDOW_MS};
 use crate::namespace::state::NamespaceReadState;
@@ -23,7 +23,7 @@ use loonfs_types::{
     UploadSessionStatus,
 };
 
-impl<S: ObjectStore> NamespaceEngine<S, Writable> {
+impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Completes an upload session and returns time-bounded proof for later
     /// publication.
     ///

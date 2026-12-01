@@ -447,29 +447,6 @@ impl PublisherRegistry {
         }
     }
 
-    /// Returns `result`, the result of a mutation outside the namespace's
-    /// writer session, such as a create, a fork or a change to a snapshot,
-    /// after it drops the namespace's cached head when the result shows that
-    /// the cached head may be out of date: a stale basis (see
-    /// [`CoreError::is_stale_basis`]) or a fence that another writer's change
-    /// caused. The position of the namespace's writer session stays, because
-    /// only the session's own queues change it.
-    pub(crate) fn finish_namespace_mutation<T>(
-        &self,
-        namespace_id: &NamespaceId,
-        result: Result<T>,
-    ) -> Result<T> {
-        if let Err(Error::Core(error)) = &result {
-            if error.is_stale_basis() || matches!(error.failure(), CoreError::WriterFenced(_)) {
-                self.shared
-                    .context
-                    .runtime_core
-                    .invalidate_namespace_read_cache(namespace_id);
-            }
-        }
-        result
-    }
-
     /// Drops the position of the namespace's writer session and the
     /// namespace's cached head, so the session's next unit and the runtime's
     /// next read load the namespace from the store, for a test of what a

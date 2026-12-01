@@ -77,6 +77,67 @@ impl<M: crate::Mode> Namespace<M> {
         )
         .await
     }
+
+    /// Moves an unexpired snapshot's expiry to `ttl_ms` from now. The expiry
+    /// never moves earlier, so a snapshot without an expiry is returned
+    /// unchanged. An expired or missing snapshot returns
+    /// `snapshot_not_found`, and a deleted namespace returns
+    /// `namespace_deleted`.
+    pub async fn extend_snapshot(
+        &self,
+        snapshot_id: &SnapshotId,
+        ttl_ms: NonZeroU64,
+    ) -> Result<Snapshot> {
+        trace::in_operation(operation_span!(self.core, "extend_snapshot", self.namespace_id, snapshot_id = %snapshot_id), async {
+        let requested_expires_at_ms = expires_at_ms(self.core.now_ms(), ttl_ms);
+        let AdministratorRead {
+            pinned,
+            administrator,
+        } = self.administrator_read().await?;
+        let result = self.core.reader_engine(&self.namespace_id)
+            .extend_snapshot(&administrator, &pinned.context, snapshot_id, requested_expires_at_ms)
+            .await
+            .map_err(Error::from);
+        self.core.finish_namespace_mutation(&self.namespace_id, result)
+    }).await
+    }
+
+    /// Deletes a snapshot. Deleting a missing snapshot succeeds, so a retry
+    /// returns the same response. The id of a fork snapshot returns
+    /// `snapshot_not_found`.
+    ///
+    /// In the service context, deletion works after the namespace is deleted,
+    /// so a snapshot without an expiry can still be released. A handle with
+    /// a subject gets `namespace_deleted` on a deleted namespace. A namespace
+    /// that is missing or initializing returns `namespace_not_found`.
+    pub async fn delete_snapshot(
+        &self,
+        snapshot_id: &SnapshotId,
+    ) -> Result<DeleteSnapshotResponse> {
+        trace::in_operation(operation_span!(self.core, "delete_snapshot", self.namespace_id, snapshot_id = %snapshot_id), async {
+        // A subject's check reads the head and returns `namespace_not_found`
+        // or `namespace_deleted` for a namespace that isn't active. The
+        // service context's check reads nothing, so the call reads the head
+        // to return `namespace_not_found` for a namespace that was never
+        // created.
+        if self
+            .core
+            .reader_engine(&self.namespace_id)
+            .find_administrator_without_read()
+            .is_some()
+        {
+            self.core
+                .current_head_of_created_namespace(&self.namespace_id)
+                .await?;
+        }
+        let administrator = self.administrator().await?;
+        let result = self.core.reader_engine(&self.namespace_id)
+            .delete_snapshot(&administrator, snapshot_id)
+            .await
+            .map_err(Error::from);
+        self.core.finish_namespace_mutation(&self.namespace_id, result)
+    }).await
+    }
 }
 
 impl Namespace<Writable> {
@@ -144,70 +205,5 @@ impl Namespace<Writable> {
             },
         )
         .await
-    }
-
-    /// Moves an unexpired snapshot's expiry to `ttl_ms` from now. The expiry
-    /// never moves earlier, so a snapshot without an expiry is returned
-    /// unchanged. An expired or missing snapshot returns
-    /// `snapshot_not_found`, and a deleted namespace returns
-    /// `namespace_deleted`.
-    pub async fn extend_snapshot(
-        &self,
-        snapshot_id: &SnapshotId,
-        ttl_ms: NonZeroU64,
-    ) -> Result<Snapshot> {
-        trace::in_operation(operation_span!(self.core, "extend_snapshot", self.namespace_id, snapshot_id = %snapshot_id), async {
-        let requested_expires_at_ms = expires_at_ms(self.core.now_ms(), ttl_ms);
-        let AdministratorRead {
-            pinned,
-            administrator,
-        } = self.administrator_read().await?;
-        let result = self.engine()
-            .extend_snapshot(&administrator, &pinned.context, snapshot_id, requested_expires_at_ms)
-            .await
-            .map_err(Error::from);
-        self.mode
-            .publisher
-            .finish_namespace_mutation(&self.namespace_id, result)
-    }).await
-    }
-
-    /// Deletes a snapshot. Deleting a missing snapshot succeeds, so a retry
-    /// returns the same response. The id of a fork snapshot returns
-    /// `snapshot_not_found`.
-    ///
-    /// In the service context, deletion works after the namespace is deleted,
-    /// so a snapshot without an expiry can still be released. A handle with
-    /// a subject gets `namespace_deleted` on a deleted namespace. A namespace
-    /// that is missing or initializing returns `namespace_not_found`.
-    pub async fn delete_snapshot(
-        &self,
-        snapshot_id: &SnapshotId,
-    ) -> Result<DeleteSnapshotResponse> {
-        trace::in_operation(operation_span!(self.core, "delete_snapshot", self.namespace_id, snapshot_id = %snapshot_id), async {
-        // A subject's check reads the head and returns `namespace_not_found`
-        // or `namespace_deleted` for a namespace that isn't active. The
-        // service context's check reads nothing, so the call reads the head
-        // to return `namespace_not_found` for a namespace that was never
-        // created.
-        if self
-            .core
-            .reader_engine(&self.namespace_id)
-            .find_administrator_without_read()
-            .is_some()
-        {
-            self.core
-                .current_head_of_created_namespace(&self.namespace_id)
-                .await?;
-        }
-        let administrator = self.administrator().await?;
-        let result = self.engine()
-            .delete_snapshot(&administrator, snapshot_id)
-            .await
-            .map_err(Error::from);
-        self.mode
-            .publisher
-            .finish_namespace_mutation(&self.namespace_id, result)
-    }).await
     }
 }

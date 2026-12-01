@@ -229,20 +229,23 @@ impl Administrator {
     }
 }
 
-/// Marks an engine that exposes read operations only.
+/// Marks an engine that has no writer identity. It reads, and it makes the
+/// changes that need no writer session: an upload's steps, and a snapshot's
+/// extension and deletion.
 #[derive(Debug)]
 pub struct ReadOnly;
 
-/// Marks an engine that exposes mutations under one writer identity.
+/// Marks an engine that also makes a writer session's changes, under one
+/// writer identity.
 #[derive(Debug)]
 pub struct Writable {
     writer_id: WriterId,
 }
 
-/// A namespace engine that exposes read operations only.
+/// A namespace engine with no writer identity (see [`ReadOnly`]).
 pub type NamespaceReaderEngine<S> = NamespaceEngine<S, ReadOnly>;
 
-/// A namespace engine that exposes both read and mutation operations.
+/// A namespace engine with a writer identity (see [`Writable`]).
 pub type NamespaceWriterEngine<S> = NamespaceEngine<S, Writable>;
 
 /// Who reads through an engine, and whose rights the engine's per-subject

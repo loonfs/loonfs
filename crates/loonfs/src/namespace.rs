@@ -28,7 +28,8 @@ pub use merges::MergeReport;
 
 /// One namespace.
 ///
-/// Every mode reads it, and only [`Writable`] writes it.
+/// Every mode reads it, runs its uploads, and extends and deletes its
+/// snapshots. Only [`Writable`] publishes to it.
 ///
 /// Methods on this handle take no namespace id. The mode `M` is the only
 /// difference between the two kinds of handle.

@@ -7,14 +7,13 @@ use super::{
     AppJson, AppPath, AppQuery, HttpState, NamespaceIdPath, NoBody, NoQuery, UploadBodyStream,
     MAX_COMPLETION_BODY_BYTES, MAX_UPLOAD_CONTROL_BODY_BYTES,
 };
-use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::Json;
 use loonfs::content_tokens::{
     mint_content_token, CompletedUploadEvidence, ContentToken, ContentTokenError,
 };
 use loonfs::publish::PreparedContent;
-use loonfs::{Namespace, Writable};
+use loonfs::{Namespace, ReadOnly, Writable};
 use loonfs_objectstore::{
     presign::{DirectMultipartIssuer, DirectPutIssuer, PresignedPartRequest, PresignedPutRequest},
     ObjectStoreError,
@@ -89,39 +88,33 @@ pub(super) async fn create_upload(
     AppQuery(_): AppQuery<NoQuery>,
     AppJson(request): AppJson<CreateUploadBody, MAX_UPLOAD_CONTROL_BODY_BYTES>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
-    let (state_ref, request, actor_id) = (&*state, &request, &actor_id);
-    run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move {
-            // Decoding the body settled which transport this is and that it
-            // includes that transport's fields and no other's, so there is
-            // nothing left here to check before dispatching on it.
-            let namespace = namespace.with_actor(actor_id.clone());
-            match *request {
-                CreateUploadBody::DirectPut { size_bytes } => {
-                    begin_direct_put_upload(state_ref, &namespace, size_bytes).await
-                }
-                CreateUploadBody::DirectMultipart { part_size_bytes } => {
-                    begin_direct_multipart_upload(state_ref, &namespace, part_size_bytes).await
-                }
-                CreateUploadBody::ServiceProxied {} => {
-                    let response = namespace
-                        .create_upload()
-                        .await
-                        .map_err(ApiResponseError::runtime)?;
-                    Ok(Json(response))
-                }
-            }
-        },
-    )
-    .await
+    let namespace = state
+        .runtime_for(context)
+        .namespace(&namespace_id)
+        .with_actor(actor_id);
+    // Decoding the body settled which transport this is and that it includes
+    // that transport's fields and no other's, so there is nothing left here
+    // to check before dispatching on it.
+    match request {
+        CreateUploadBody::DirectPut { size_bytes } => {
+            begin_direct_put_upload(&state, &namespace, size_bytes).await
+        }
+        CreateUploadBody::DirectMultipart { part_size_bytes } => {
+            begin_direct_multipart_upload(&state, &namespace, part_size_bytes).await
+        }
+        CreateUploadBody::ServiceProxied {} => {
+            let response = namespace
+                .create_upload()
+                .await
+                .map_err(ApiResponseError::runtime)?;
+            Ok(Json(response))
+        }
+    }
 }
 
 async fn begin_direct_put_upload(
     state: &HttpState,
-    namespace: &Namespace<Writable>,
+    namespace: &Namespace<ReadOnly>,
     size_bytes: Option<u64>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
     let Some(issuer) = direct_put_issuer(state) else {
@@ -189,7 +182,7 @@ async fn fill_direct_put_access(
 
 async fn begin_direct_multipart_upload(
     state: &HttpState,
-    namespace: &Namespace<Writable>,
+    namespace: &Namespace<ReadOnly>,
     part_size_bytes: Option<u64>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
     if direct_multipart_issuer(state).is_none() {
@@ -263,20 +256,13 @@ pub(super) async fn sign_upload_parts(
         ));
     };
 
-    let (upload_id_ref, parts, actor_id) = (&upload_id, &request.parts, &actor_id);
-    let targets = run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move {
-            namespace
-                .with_actor(actor_id.clone())
-                .sign_upload_parts(upload_id_ref, parts)
-                .await
-                .map_err(ApiResponseError::runtime)
-        },
-    )
-    .await?;
+    let targets = state
+        .runtime_for(context)
+        .namespace(&namespace_id)
+        .with_actor(actor_id)
+        .sign_upload_parts(&upload_id, &request.parts)
+        .await
+        .map_err(ApiResponseError::runtime)?;
     let parts = sign_parts(issuer, &targets).await?;
 
     Ok(Json(SignUploadPartsResponse {
@@ -479,19 +465,10 @@ pub(super) async fn put_upload_content(
     AppQuery(_): AppQuery<NoQuery>,
     body: UploadBodyStream,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
-    // A streamed body can't be sent twice, so only the open goes through
-    // the retry, and the upload streams once in the session it returns.
-    let namespace = run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move { Ok(namespace) },
-    )
-    .await?;
     let (stream, outcome) = body.into_stream();
-    // Dropping `namespace` at the end of the request, or with the request
-    // future, closes the session if the request left it unused.
-    match namespace
+    match state
+        .runtime_for(context)
+        .namespace(&namespace_id)
         .with_actor(actor_id)
         .put_upload_content_stream(&upload_id, stream)
         .await
@@ -550,20 +527,13 @@ pub(super) async fn complete_upload(
     AppQuery(_): AppQuery<NoQuery>,
     AppJson(completion): AppJson<CompleteUploadBody, MAX_COMPLETION_BODY_BYTES>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
-    let (upload_id, completion, actor_id) = (&upload_id, &completion, &actor_id);
-    let completed = run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move {
-            namespace
-                .with_actor(actor_id.clone())
-                .complete_upload(upload_id, completion.clone())
-                .await
-                .map_err(ApiResponseError::runtime)
-        },
-    )
-    .await?;
+    let completed = state
+        .runtime_for(context)
+        .namespace(&namespace_id)
+        .with_actor(actor_id)
+        .complete_upload(&upload_id, completion)
+        .await
+        .map_err(ApiResponseError::runtime)?;
     Ok(Json(with_content_token(
         completed.response,
         state.options.content_token_secret.expose(),
@@ -613,20 +583,13 @@ pub(super) async fn get_upload(
     AppPath(UploadPathParams { upload_id }): AppPath<UploadPathParams>,
     AppQuery(_): AppQuery<NoQuery>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
-    let (upload_id, actor_id) = (&upload_id, &actor_id);
-    let mut view = run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move {
-            namespace
-                .with_actor(actor_id.clone())
-                .get_upload(upload_id)
-                .await
-                .map_err(ApiResponseError::runtime)
-        },
-    )
-    .await?;
+    let mut view = state
+        .runtime_for(context)
+        .namespace(&namespace_id)
+        .with_actor(actor_id)
+        .get_upload(&upload_id)
+        .await
+        .map_err(ApiResponseError::runtime)?;
     if let Some(object_key) = &view.direct_put_object_key {
         let issuer = direct_put_issuer(&state).ok_or_else(|| {
             ApiResponseError::not_supported(
@@ -686,20 +649,13 @@ pub(super) async fn abort_upload(
     AppQuery(_): AppQuery<NoQuery>,
     NoBody: NoBody,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
-    let (upload_id, actor_id) = (&upload_id, &actor_id);
-    let response = run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move {
-            namespace
-                .with_actor(actor_id.clone())
-                .abort_upload(upload_id)
-                .await
-                .map_err(ApiResponseError::runtime)
-        },
-    )
-    .await?;
+    let response = state
+        .runtime_for(context)
+        .namespace(&namespace_id)
+        .with_actor(actor_id)
+        .abort_upload(&upload_id)
+        .await
+        .map_err(ApiResponseError::runtime)?;
     Ok(Json(response))
 }
 
