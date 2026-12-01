@@ -170,12 +170,13 @@ pub(crate) async fn compact_until_done(namespace: &Namespace<Writable>) {
             .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("compact metadata");
-        // A tail below the fold thresholds leaves the outcome `Due` until the
-        // tail reaches its fold age. When no unit is due, the response sets
-        // `next_due_at_ms` to that time.
-        if report.outcome == loonfs::MetadataMaintenanceOutcome::CaughtUp
-            || report.next_due_at_ms.is_some()
-        {
+        // A tail below the fold thresholds leaves the outcome `due_at` the
+        // time at which the tail reaches its fold age, when no unit is due.
+        if matches!(
+            report.outcome,
+            loonfs::MetadataMaintenanceOutcome::CaughtUp
+                | loonfs::MetadataMaintenanceOutcome::DueAt { .. }
+        ) {
             return;
         }
     }

@@ -943,7 +943,7 @@ fn maintenance_and_changes_commands_report_the_same_shapes_in_both_modes() {
         assert_success(&fold);
         let fold_data = json_data(&fold);
         assert_eq!(fold_data["kind"], "metadata");
-        assert_eq!(fold_data["outcome"], "caught_up");
+        assert_eq!(fold_data["outcome"]["kind"], "caught_up");
         assert_eq!(fold_data["compaction_units"], 0);
 
         // A delete of a deleted snapshot succeeds with the same response.
@@ -1087,7 +1087,7 @@ fn maintenance_and_changes_commands_report_the_same_shapes_in_both_modes() {
         let metadata_data = json_data(&metadata);
         assert_eq!(metadata_data["kind"], "metadata");
         assert_eq!(metadata_data["namespace_id"], "demo");
-        assert_eq!(metadata_data["outcome"], "caught_up");
+        assert_eq!(metadata_data["outcome"]["kind"], "caught_up");
         assert_eq!(metadata_data["compaction_units"], 0);
 
         let metadata_human = harness.run(&["maintenance", "metadata", "--profile", profile]);

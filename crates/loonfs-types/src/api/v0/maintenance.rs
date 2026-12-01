@@ -509,14 +509,6 @@ pub struct MetadataMaintenanceResponse {
     /// The work that this job skipped at a limit, by reason. Empty when the job skipped nothing.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<MetadataSkippedWork>,
-    /// The time at which the WAL tail's oldest commit reaches the fold age, in Unix milliseconds
-    /// on the server's clock (the commit's `committed_at_ms` plus the fold age), when the outcome
-    /// is `due` only because the tail waits for that age. It's absent when the outcome is
-    /// `caught_up`, because nothing becomes due without a new commit, and when other work is due
-    /// now.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub next_due_at_ms: Option<u64>,
 }
 
 /// A part of a metadata maintenance job that the job skipped.
@@ -633,15 +625,24 @@ pub struct DueMaintenanceResponse {
 }
 
 /// Whether metadata maintenance left work due for a namespace.
+///
+/// A newer server can return an outcome that isn't listed here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MetadataMaintenanceOutcome {
     /// Nothing is due now, and nothing can become due without a new commit. On a server whose
     /// `writer_builds` setting is off, a compaction unit can still be due.
     CaughtUp,
-    /// Work is still due, or the job couldn't tell. Another job continues the work.
+    /// Work is still due now, or the job couldn't tell. Another job continues the work at once.
     Due,
+    /// The only work left is a fold of the WAL tail, which becomes due when the tail's oldest
+    /// commit reaches the fold age at `due_at_ms`.
+    DueAt {
+        /// A Unix time in milliseconds on the server's clock, which is the oldest commit's
+        /// `committed_at_ms` plus the fold age.
+        due_at_ms: u64,
+    },
     /// An outcome from a newer server.
     #[serde(other)]
     Unknown,
@@ -651,9 +652,9 @@ pub enum MetadataMaintenanceOutcome {
 mod tests {
     use super::*;
 
-    /// Checks that a `metadata` job reports its outcome, compaction units, skipped work, and next
-    /// due time as flat fields next to the job kind, and leaves out `skipped` and
-    /// `next_due_at_ms` when the job has neither.
+    /// Checks that a `metadata` job reports its outcome as an object tagged `kind` and its
+    /// compaction units and skipped work as flat fields next to the job kind, and leaves out
+    /// `skipped` when the job skipped nothing.
     #[test]
     fn a_metadata_job_reports_its_outcome_and_compaction_units() {
         let response = MetadataMaintenanceResponse {
@@ -661,7 +662,6 @@ mod tests {
             outcome: MetadataMaintenanceOutcome::Due,
             compaction_units: 16,
             skipped: Vec::new(),
-            next_due_at_ms: None,
         };
         assert_eq!(
             serde_json::to_value(RunMaintenanceJobResponse::Metadata(response.clone()))
@@ -669,13 +669,15 @@ mod tests {
             serde_json::json!({
                 "kind": "metadata",
                 "namespace_id": "demo",
-                "outcome": "due",
+                "outcome": {"kind": "due"},
                 "compaction_units": 16
             })
         );
         let skipped = MetadataMaintenanceResponse {
+            outcome: MetadataMaintenanceOutcome::DueAt {
+                due_at_ms: 1_752_624_900_000,
+            },
             skipped: vec![MetadataSkippedWork::ExpiredRowRemovalWalkLimit],
-            next_due_at_ms: Some(1_752_624_900_000),
             ..response
         };
         let json = serde_json::to_value(RunMaintenanceJobResponse::Metadata(skipped.clone()))
@@ -685,8 +687,8 @@ mod tests {
             serde_json::json!(["expired_row_removal_walk_limit"])
         );
         assert_eq!(
-            json["next_due_at_ms"],
-            serde_json::json!(1_752_624_900_000u64)
+            json["outcome"],
+            serde_json::json!({"kind": "due_at", "due_at_ms": 1_752_624_900_000u64})
         );
         assert_eq!(
             serde_json::from_value::<RunMaintenanceJobResponse>(json)
@@ -696,7 +698,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(MetadataMaintenanceOutcome::CaughtUp)
                 .expect("serialize metadata maintenance outcome"),
-            serde_json::json!("caught_up")
+            serde_json::json!({"kind": "caught_up"})
         );
     }
 
@@ -816,7 +818,7 @@ mod tests {
         let response: RunMaintenanceJobResponse = serde_json::from_value(serde_json::json!({
             "kind": "metadata",
             "namespace_id": "demo",
-            "outcome": "throttled",
+            "outcome": {"kind": "throttled", "until_ms": 1},
             "compaction_units": 2,
             "skipped": ["expired_row_removal_walk_limit", "a_newer_limit"]
         }))

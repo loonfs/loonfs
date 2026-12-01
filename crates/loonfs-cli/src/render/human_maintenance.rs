@@ -164,9 +164,12 @@ pub(super) fn human_maintenance_ran(ran: &MaintenanceRan) -> String {
                 "metadata maintenance for {}: {} ({} compaction units published)",
                 metadata.namespace_id,
                 match metadata.outcome {
-                    MetadataMaintenanceOutcome::CaughtUp => "caught up",
-                    MetadataMaintenanceOutcome::Due => "work still due, run again later",
-                    MetadataMaintenanceOutcome::Unknown => "outcome unknown to this CLI",
+                    MetadataMaintenanceOutcome::CaughtUp => "caught up".to_owned(),
+                    MetadataMaintenanceOutcome::Due => "work still due, run again later".to_owned(),
+                    MetadataMaintenanceOutcome::DueAt { due_at_ms } => {
+                        format!("the fold comes due at {}", format_utc_ms(due_at_ms))
+                    }
+                    MetadataMaintenanceOutcome::Unknown => "outcome unknown to this CLI".to_owned(),
                 },
                 metadata.compaction_units,
             )];
@@ -179,11 +182,6 @@ pub(super) fn human_maintenance_ran(ran: &MaintenanceRan) -> String {
                 }
                 .to_owned()
             }));
-            lines.extend(
-                metadata
-                    .next_due_at_ms
-                    .map(|due_at_ms| format!("the fold comes due at {}", format_utc_ms(due_at_ms))),
-            );
             lines.join("\n")
         }
         RunMaintenanceJobResponse::Gc(gc) => {

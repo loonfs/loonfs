@@ -15,6 +15,7 @@ use loonfs_types::{
     CommitSeq, DeleteSnapshotResponse, ErrorCode, ErrorResponse, ManifestNo, PoolId, Snapshot,
     SnapshotId, SnapshotRecord, SnapshotRecordOwner,
 };
+use std::assert_matches;
 use tempfile::tempdir;
 
 type ApiResult<T> = Result<T, Box<ErrorResponse>>;
@@ -608,9 +609,9 @@ async fn http_metadata_run_reports_outcomes_not_errors() {
     assert_eq!(empty.code, "invalid_request");
 
     let young = post_metadata_run(&server_url, namespace.as_str()).expect("young tail step");
-    assert_eq!(
+    assert_matches!(
         upkeep(&young).outcome,
-        loonfs_types::MetadataMaintenanceOutcome::Due,
+        loonfs_types::MetadataMaintenanceOutcome::DueAt { .. },
         "a tail below the threshold stays due until it reaches the fold age"
     );
 
@@ -665,7 +666,9 @@ async fn http_metadata_run_folds_a_tail_once_its_oldest_commit_reaches_the_serve
         // both WAL objects in the tail, and the fold comes due later.
         (
             loonfs::DEFAULT_FOLD_AGE_MS.get(),
-            loonfs_types::MetadataMaintenanceOutcome::Due,
+            loonfs_types::MetadataMaintenanceOutcome::DueAt {
+                due_at_ms: committed_at_ms + loonfs::DEFAULT_FOLD_AGE_MS.get(),
+            },
             2,
         ),
         // The commit is older than a five-minute fold age, so the run folds it.

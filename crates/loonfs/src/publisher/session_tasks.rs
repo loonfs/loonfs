@@ -146,7 +146,7 @@ impl NamespacePublisher {
         if self.context.writer.upgrade().is_none() {
             return;
         }
-        let result = Box::pin(self.compact_namespace(None, &self.stop)).await;
+        let result = Box::pin(self.compact_namespace(None, None, &self.stop)).await;
         if let Err(error) = result {
             phase_event!(
                 self.context.runtime_core,
