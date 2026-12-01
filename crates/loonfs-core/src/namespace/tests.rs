@@ -1207,15 +1207,16 @@ async fn a_delete_of_an_initializing_namespace_publishes_the_tombstone_without_a
         crate::test_support::half_done_fork(&store, &source, &target, &context()).await;
     let engine =
         crate::NamespaceEngine::reader(crate::test_support::namespace_store(&store, &target));
-    let stale = engine
-        .delete_if_initializing(loonfs_types::options::DeleteNamespaceOptions {
+    let stale = delete_if_initializing(
+        &engine,
+        loonfs_types::options::DeleteNamespaceOptions {
             expected_head_seq: Some(loonfs_types::CommitSeq(manifest_1.head_seq.0 + 1)),
-        })
-        .await;
+        },
+    )
+    .await;
     assert_matches!(stale, Err(CoreError::StaleHeadPrecondition { .. }));
     store.reset();
-    let deleted = engine
-        .delete_if_initializing(Default::default())
+    let deleted = delete_if_initializing(&engine, Default::default())
         .await
         .expect("delete the initializing namespace")
         .expect("the namespace is initializing");
@@ -1260,16 +1261,32 @@ async fn a_delete_of_an_initializing_namespace_publishes_the_tombstone_without_a
     );
 }
 
+/// Deletes the namespace of `engine` when its newest manifest is
+/// initializing, as a runtime does: it finds the manifest, checks the
+/// engine's reader against it, and publishes the tombstone.
+async fn delete_if_initializing<S: ObjectStore, M>(
+    engine: &crate::NamespaceEngine<S, M>,
+    options: loonfs_types::options::DeleteNamespaceOptions,
+) -> crate::error::Result<Option<loonfs_types::DeleteNamespaceResponse>> {
+    let namespace = &engine.namespace;
+    let observed = namespace.start_clock().origin();
+    let Some(initializing) = namespace.find_initializing_manifest(observed).await? else {
+        return Ok(None);
+    };
+    let administrator = engine.verify_deletion_administrator(&initializing).await?;
+    engine
+        .delete_initializing(&administrator, initializing, options)
+        .await
+}
+
 /// Deletes `namespace_id`, which is initializing, at the time of
 /// [`context`].
 async fn delete<S: ObjectStore + Clone>(
     store: S,
     namespace_id: &NamespaceId,
 ) -> crate::error::Result<loonfs_types::DeleteNamespaceResponse> {
-    let deleted = NamespaceFixture::new(store, namespace_id, &context())
-        .engine()
-        .delete_if_initializing(Default::default())
-        .await?;
+    let fixture = NamespaceFixture::new(store, namespace_id, &context());
+    let deleted = delete_if_initializing(&fixture.engine(), Default::default()).await?;
     Ok(deleted.expect("the namespace is initializing"))
 }
 

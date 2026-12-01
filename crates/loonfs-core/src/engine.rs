@@ -414,14 +414,17 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     }
 
     /// Checks, as [`Self::verify_administrator`] does, that this engine's
-    /// reader administers the namespace at the head of `basis`, whatever the
-    /// head's status. A deletion checks an initializing namespace this way,
-    /// because a read context can't be built from a head that isn't active.
+    /// reader administers the namespace at the head of `initializing`, an
+    /// initializing manifest. A deletion checks an initializing namespace
+    /// this way, because a read context can't be built from a head that
+    /// isn't active.
     pub async fn verify_deletion_administrator(
         &self,
-        basis: &Held<ReadBasis>,
+        initializing: &Held<LoadedManifest>,
     ) -> Result<Administrator> {
-        self.verify_administrator(&RuntimeReadContext::of_any_status(basis, None))
+        let basis =
+            initializing.with_head(NamespaceReadState::from(initializing.manifest().payload()));
+        self.verify_administrator(&RuntimeReadContext::of_any_status(&basis, None))
             .await
     }
 
@@ -923,7 +926,7 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
 
     /// Deletes the current namespace by publishing a tombstone manifest:
     /// an initializing namespace without a writer session (see
-    /// [`Self::delete_if_initializing`]), and any other in a new writer
+    /// [`Self::delete_initializing`]), and any other in a new writer
     /// session that keeps its own publication lane for the deletion (see
     /// [`NamespaceCommitEngine::delete_namespace_alone`]).
     /// Earlier committed changes remain durable. Later operations return
@@ -941,8 +944,14 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     where
         S: Clone,
     {
-        if let Some(deleted) = self.delete_if_initializing(options).await? {
-            return Ok(deleted);
+        let observed = self.namespace.start_clock().origin();
+        if let Some(initializing) = self.namespace.find_initializing_manifest(observed).await? {
+            let deleted = self
+                .delete_initializing(administrator, initializing, options)
+                .await?;
+            if let Some(deleted) = deleted {
+                return Ok(deleted);
+            }
         }
         self.commit_engine()
             .delete_namespace_alone(administrator, options)

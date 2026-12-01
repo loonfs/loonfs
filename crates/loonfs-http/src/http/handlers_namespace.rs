@@ -435,30 +435,23 @@ pub(super) async fn delete_namespace(
         expected_head_seq: query.expected_head_seq,
     };
     let options = &options;
-    // A namespace whose creation didn't finish has no writer, so its
-    // deletion opens no session.
-    let initializing = state
-        .runtime_for(context.clone())
-        .namespace(&namespace_id)
-        .delete_if_initializing(options)
-        .await
-        .map_err(ApiResponseError::runtime)?;
-    let response = match initializing {
-        Some(response) => response,
-        None => {
-            run_as_writer(
-                &state.namespaces,
-                &namespace_id,
-                context,
-                |namespace| async move {
-                    namespace
-                        .delete_with_options(options)
-                        .await
-                        .map_err(ApiResponseError::runtime)
-                },
-            )
-            .await?
-        }
+    let deleted: loonfs::Result<_> = run_as_writer(
+        &state.namespaces,
+        &namespace_id,
+        context.clone(),
+        |namespace| async move { namespace.delete_with_options(options).await },
+    )
+    .await;
+    let response = match deleted {
+        // A namespace whose creation didn't finish has no writer, so its
+        // session treats it as missing, and its deletion needs no session.
+        Err(not_found) if not_found.code() == loonfs::ErrorCode::NamespaceNotFound => state
+            .runtime_for(context)
+            .delete_initializing_namespace(&namespace_id, options)
+            .await
+            .map_err(ApiResponseError::runtime)?
+            .ok_or_else(|| ApiResponseError::runtime(not_found))?,
+        deleted => deleted.map_err(ApiResponseError::runtime)?,
     };
     state.namespaces.forget(&namespace_id);
     Ok(Json(response))

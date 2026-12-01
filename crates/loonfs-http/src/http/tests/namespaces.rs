@@ -190,6 +190,42 @@ async fn a_deleted_namespace_leaves_no_writer_handle_in_the_host() {
     );
 }
 
+/// Checks that a deletion of an active namespace lists no manifests. The
+/// search for an initializing manifest runs only when the namespace's
+/// session reports the namespace missing.
+#[tokio::test]
+async fn a_deletion_of_an_active_namespace_lists_no_manifests() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(loonfs_test_support::stores::RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    let (router, state, _) = test_app_with_sessions(
+        test_options(directory.path(), "active-delete-host"),
+        options_with_store(store.clone()),
+    )
+    .await
+    .expect("app");
+    let deleted = namespace_id("deleted");
+    create_namespace(&state, &deleted).await;
+    create_directory(&router, &deleted, "/written").await;
+
+    store.reset();
+    let uri = format!("/v0/namespaces/{deleted}");
+    assert_eq!(
+        send(&router, Method::DELETE, &uri, String::new()).await.0,
+        StatusCode::OK
+    );
+    let requests = store.snapshot();
+    assert!(
+        !requests.iter().any(|request| matches!(
+            request,
+            loonfs_test_support::stores::RecordedOperation::List { .. }
+        )),
+        "{requests:#?}"
+    );
+}
+
 /// Checks that a request whose claim finds another writer's tombstone
 /// returns `namespace_deleted` and ends the held session, that the session
 /// stays in the table while another caller has its handle, and that once

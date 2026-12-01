@@ -659,9 +659,8 @@ async fn an_initializing_namespace_is_deleted_without_a_session() {
         .await
         .status
         .is_deleted());
-    let handle = writer.namespace(&namespace_id);
-    let deleted = handle
-        .delete_if_initializing(&DeleteNamespaceOptions::default())
+    let deleted = writer
+        .delete_initializing_namespace(&namespace_id, &DeleteNamespaceOptions::default())
         .await
         .expect("the deletion")
         .expect("the namespace is initializing");
@@ -670,8 +669,8 @@ async fn an_initializing_namespace_is_deleted_without_a_session() {
         .await
         .status
         .is_deleted());
-    let again = handle
-        .delete_if_initializing(&DeleteNamespaceOptions::default())
+    let again = writer
+        .delete_initializing_namespace(&namespace_id, &DeleteNamespaceOptions::default())
         .await
         .expect("a deleted namespace isn't initializing");
     assert!(again.is_none());

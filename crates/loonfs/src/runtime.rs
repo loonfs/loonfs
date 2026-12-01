@@ -30,9 +30,9 @@ use crate::publisher::{FoldWhen, NamespaceSession, PublisherRegistry};
 use crate::runtime_core::RuntimeCore;
 use crate::trace::{self, operation_span, phase_span};
 use crate::{
-    ActorId, CapabilityDocument, CreateNamespaceOptions, Error, ExecutionBudget,
-    ForkNamespaceOptions, InlineContentPolicy, Maintenance, MetadataCache, Namespace, NamespaceId,
-    Result, SharedObjectStore, StoreConfig,
+    ActorId, CapabilityDocument, CreateNamespaceOptions, DeleteNamespaceOptions,
+    DeleteNamespaceResponse, Error, ExecutionBudget, ForkNamespaceOptions, InlineContentPolicy,
+    Maintenance, MetadataCache, Namespace, NamespaceId, Result, SharedObjectStore, StoreConfig,
 };
 use loonfs_core::control::{ForkOutcome, ForkTarget};
 use loonfs_core::publish::WriterPosition;
@@ -468,6 +468,60 @@ impl LoonFs<Writable> {
                 // namespace's cached head, and a create that finds the
                 // namespace active changes nothing.
                 self.core.finish_namespace_mutation(namespace_id, result)
+            },
+        )
+        .await
+    }
+
+    /// Deletes a namespace whose creation didn't finish, and returns `None`
+    /// when the namespace isn't initializing, so that the caller deletes it
+    /// through its writer session (see
+    /// [`Namespace::delete_with_options`]).
+    ///
+    /// An initializing namespace has no writer, and a writer session's calls
+    /// treat it as missing, so this call needs no writer session. It checks
+    /// that this runtime's subject administers the namespace, reading the
+    /// access and the segments of the initializing manifest, and publishes
+    /// the namespace's tombstone as the next manifest. When the call that
+    /// creates the namespace activates it first, this call returns `None`.
+    /// `options` are those of [`Namespace::delete_with_options`].
+    pub async fn delete_initializing_namespace(
+        &self,
+        namespace_id: &NamespaceId,
+        options: &DeleteNamespaceOptions,
+    ) -> Result<Option<DeleteNamespaceResponse>> {
+        trace::in_operation(
+            operation_span!(self.core, "delete_initializing_namespace", namespace_id),
+            async {
+                let store = self.core.namespace_store(namespace_id);
+                let engine = self.core.reader_engine(namespace_id);
+                // One read permit covers the search for the manifest and the
+                // check of the subject's rights, which reads metadata at that
+                // manifest. The permit goes before the tombstone is written.
+                let found = {
+                    let _permit = self.core.read_permit().await;
+                    match store
+                        .find_initializing_manifest(self.core.observation())
+                        .await?
+                    {
+                        Some(initializing) => {
+                            let administrator =
+                                engine.verify_deletion_administrator(&initializing).await?;
+                            Some((initializing, administrator))
+                        }
+                        None => None,
+                    }
+                };
+                let Some((initializing, administrator)) = found else {
+                    return Ok(None);
+                };
+                let deleted = engine
+                    .delete_initializing(&administrator, initializing, *options)
+                    .await?;
+                if deleted.is_some() {
+                    self.core.invalidate_namespace_read_cache(namespace_id);
+                }
+                Ok(deleted)
             },
         )
         .await

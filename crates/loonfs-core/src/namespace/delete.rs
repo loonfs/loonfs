@@ -2,14 +2,13 @@
 
 use crate::commit::publication_lane::LaneGuard;
 use crate::commit::publish_view::WriterPosition;
-use crate::engine::NamespaceEngine;
+use crate::engine::{Administrator, NamespaceEngine};
 use crate::error::{CoreError, Result};
 use crate::manifest::publish::{AddedSegments, ManifestPublicationOutcome};
 use crate::namespace::control::{LoadedManifest, NewestManifest};
 use crate::namespace::held::Held;
-use crate::namespace::state::NamespaceReadState;
 use crate::namespace::store::NamespaceStore;
-use crate::time::OperationClock;
+use crate::time::{Observation, OperationClock};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::NamespaceStatus;
 use loonfs_types::options::DeleteNamespaceOptions;
@@ -72,50 +71,66 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 }
 
+impl<S: ObjectStore> NamespaceStore<S> {
+    /// Returns the namespace's newest manifest when it is initializing, and
+    /// `None` when the namespace has no manifest or its newest manifest
+    /// isn't initializing, for the deletion of a namespace whose creation
+    /// didn't finish (see [`NamespaceEngine::delete_initializing`]).
+    ///
+    /// `observed` is an observation that the caller read before the call, and
+    /// the returned manifest is checked at that observation.
+    pub async fn find_initializing_manifest(
+        &self,
+        observed: Observation,
+    ) -> Result<Option<Held<LoadedManifest>>> {
+        let NewestManifest::Manifest(current) = self.find_newest_manifest(observed).await? else {
+            return Ok(None);
+        };
+        Ok(matches!(
+            current.manifest().payload().status,
+            NamespaceStatus::Initializing {}
+        )
+        .then_some(current))
+    }
+}
+
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
-    /// Deletes the namespace when its newest manifest is initializing, and
-    /// returns `None` when it isn't, so that the caller deletes the
-    /// namespace through its writer session (see
-    /// [`NamespaceCommitEngine::delete_namespace`](crate::publish::NamespaceCommitEngine::delete_namespace)),
-    /// which returns `namespace_not_found` for a namespace that has no
-    /// manifest and `namespace_deleted` for a deleted one.
+    /// Deletes the namespace whose newest manifest is `initializing` (from
+    /// [`NamespaceStore::find_initializing_manifest`]), and returns `None`
+    /// when the manifest that activates the namespace wins the tombstone's
+    /// number, so that the caller deletes the namespace through its writer
+    /// session (see
+    /// [`NamespaceCommitEngine::delete_namespace`](crate::publish::NamespaceCommitEngine::delete_namespace)).
     ///
     /// An initializing namespace has no writer and no WAL objects, so its
     /// deletion needs no writer session: it publishes the tombstone as the
     /// next manifest (see
-    /// [`NamespaceStore::tombstone_initializing_namespace`]). Deletion is only
-    /// for the administrator, so the call first checks this engine's reader
-    /// against the access of the initializing manifest, and then the
-    /// request's expected head against that manifest's head. When the
-    /// manifest that activates the namespace wins the tombstone's number,
-    /// the call returns `None`, because the namespace then has a writer.
-    pub async fn delete_if_initializing(
+    /// [`NamespaceStore::tombstone_initializing_namespace`]), after it
+    /// checks the request's expected head against the initializing
+    /// manifest's head. `administrator` proves the caller administers the
+    /// namespace at that manifest (see
+    /// [`Self::verify_deletion_administrator`]), because deletion is only
+    /// for the administrator.
+    pub async fn delete_initializing(
         &self,
+        administrator: &Administrator,
+        initializing: Held<LoadedManifest>,
         options: DeleteNamespaceOptions,
     ) -> Result<Option<DeleteNamespaceResponse>> {
         let namespace = &self.namespace;
+        administrator.assert_for(&namespace.namespace_id);
         let clock = namespace.start_clock();
-        let NewestManifest::Manifest(current) =
-            namespace.find_newest_manifest(clock.origin()).await?
-        else {
-            return Ok(None);
-        };
-        let payload = current.manifest().payload();
-        if !matches!(payload.status, NamespaceStatus::Initializing {}) {
-            return Ok(None);
-        }
-        self.verify_deletion_administrator(&current.with_head(NamespaceReadState::from(payload)))
-            .await?;
+        let head_seq = initializing.manifest().payload().head_seq;
         if let Some(expected) = options.expected_head_seq {
-            if payload.head_seq != expected {
+            if head_seq != expected {
                 return Err(CoreError::StaleHeadPrecondition {
                     expected,
-                    actual: payload.head_seq,
+                    actual: head_seq,
                 });
             }
         }
         let winner = match namespace
-            .tombstone_initializing_namespace(current, &clock)
+            .tombstone_initializing_namespace(initializing, &clock)
             .await?
         {
             ManifestPublicationOutcome::Published(tombstone) => {
