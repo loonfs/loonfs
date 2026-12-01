@@ -52,7 +52,7 @@ async fn create_namespace(
     administrator: Option<&str>,
 ) {
     writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("namespace");
     if let Some(administrator) = administrator {
@@ -74,12 +74,7 @@ async fn publish_inline(writer: &LoonFs<Writable>, namespace_id: &NamespaceId) -
     let options = PutFileOptions::default();
     namespace_writer
         .with_context(subject("administrator").into())
-        .put_file_with_options(
-            "/source",
-            b"private inline bytes",
-            &loonfs_test_support::test_actor(),
-            &options,
-        )
+        .put_file_with_options("/source", b"private inline bytes", &options)
         .await
         .expect("publish source");
     namespace

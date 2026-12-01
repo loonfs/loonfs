@@ -82,11 +82,12 @@ impl AclPages {
             })
             .build()
             .await
-            .expect("writer");
+            .expect("writer")
+            .with_actor(loonfs_test_support::test_actor());
         crate::common::share_writer(&store, &writer);
         let namespace_id = NamespaceId::parse(name).expect("namespace");
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("namespace");
         loonfs::test_support::set_root_access(
@@ -114,7 +115,7 @@ impl AclPages {
     /// reads with the `history` right.
     async fn directory(&self, path: &str) {
         self.admin
-            .create_directory(path, &loonfs_test_support::test_actor())
+            .create_directory(path)
             .await
             .expect("create the directory");
         self.admin
@@ -145,7 +146,6 @@ impl AclPages {
             .put_file_with_options(
                 path,
                 bytes,
-                &loonfs_test_support::test_actor(),
                 &PutFileOptions {
                     behavior: loonfs::DestinationBehavior::Replace,
                     ..Default::default()
@@ -227,7 +227,7 @@ async fn an_inode_scope_renamed_between_pages_keeps_its_cut() {
 
     pages
         .admin
-        .move_path("/team", "/crew", &loonfs_test_support::test_actor())
+        .move_path("/team", "/crew")
         .await
         .expect("rename the scope");
     pages
@@ -275,11 +275,7 @@ async fn a_file_moved_out_of_scope_between_pages_stays_in_the_cut() {
     let moved = &order[1];
     pages
         .admin
-        .move_path(
-            moved,
-            &moved.replace("/team", "/elsewhere"),
-            &loonfs_test_support::test_actor(),
-        )
+        .move_path(moved, &moved.replace("/team", "/elsewhere"))
         .await
         .expect("move the file out of the scope");
 

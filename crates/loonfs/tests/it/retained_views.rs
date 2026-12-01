@@ -11,7 +11,6 @@ use loonfs_core::test_support::WriterAt;
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ByteRange;
 use loonfs_test_support::ids::{attribute_key, attribute_text, namespace_id, page_limit};
-use loonfs_test_support::test_actor;
 use loonfs_types::format::manifest::{MetadataRow, MetadataRowFamily, RunTier};
 use loonfs_types::format::segment_blocks::{decode_data_block, decode_index_block};
 use loonfs_types::{
@@ -46,7 +45,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
     };
     runtime
         .writer
-        .create_namespace(&source, &test_actor())
+        .create_namespace(&source)
         .await
         .expect("create the namespace");
     loonfs::test_support::set_root_access(
@@ -62,7 +61,6 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
     namespace_writer
         .create_directory_with_options(
             "/docs/nested",
-            &test_actor(),
             &CreateDirectoryOptions {
                 parents: true,
                 ..Default::default()
@@ -81,7 +79,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
             .expect("prepare inline content");
         assert!(prepared.inline_content().is_some());
         namespace_writer
-            .put_file_prepared(path, prepared, &test_actor())
+            .put_file_prepared(path, prepared)
             .await
             .expect("commit inline content");
     }
@@ -92,14 +90,13 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
         .expect("stage upload");
     assert!(prepared.inline_content().is_none());
     namespace_writer
-        .put_file_prepared("/docs/nested/uploaded.txt", prepared, &test_actor())
+        .put_file_prepared("/docs/nested/uploaded.txt", prepared)
         .await
         .expect("commit uploaded content");
     namespace_writer
         .put_file_with_options(
             "/docs/inline.txt",
             b"second revision",
-            &test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()
@@ -108,7 +105,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
         .await
         .expect("replace inline file");
     namespace_writer
-        .move_path("/docs/inline.txt", "/docs/renamed.txt", &test_actor())
+        .move_path("/docs/inline.txt", "/docs/renamed.txt")
         .await
         .expect("rename inline file");
     for (set, remove) in [
@@ -119,11 +116,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
         (BTreeMap::new(), vec![attribute_key("owner")]),
     ] {
         namespace_writer
-            .update_attributes(
-                "/docs/renamed.txt",
-                &test_actor(),
-                AttributeChanges { set, remove },
-            )
+            .update_attributes("/docs/renamed.txt", AttributeChanges { set, remove })
             .await
             .expect("update attributes");
     }
@@ -139,11 +132,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
         (false, AccessGrants::default()),
     ] {
         namespace_writer
-            .update_access(
-                "/docs/nested",
-                &test_actor(),
-                AccessState { boundary, grants },
-            )
+            .update_access("/docs/nested", AccessState { boundary, grants })
             .await
             .expect("update directory access");
     }
@@ -153,7 +142,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
         .expect("file to delete")
         .inode_id;
     let deleted = namespace_writer
-        .delete_path("/docs/deleted.txt", &test_actor())
+        .delete_path("/docs/deleted.txt")
         .await
         .expect("delete file");
     let restored_inode = source_namespace
@@ -162,14 +151,13 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
         .expect("file to recover")
         .inode_id;
     let recover = namespace_writer
-        .delete_path("/docs/recover.txt", &test_actor())
+        .delete_path("/docs/recover.txt")
         .await
         .expect("delete file before recovery");
     let restored = namespace_writer
         .restore_deleted_with_options(
             restored_inode,
             recover.committed_seq,
-            &test_actor(),
             &restore_deleted_at("/docs/restored.txt"),
         )
         .await
@@ -207,7 +195,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
                 let captured = runtime.create_snapshot(&source).await.expect("snapshot");
                 assert_eq!(captured.captured_seq, head_seq);
                 let target = writer
-                    .fork_namespace(&source, &fork, &test_actor())
+                    .fork_namespace(&source, &fork)
                     .await
                     .expect("fork the head the snapshot captured");
                 assert_eq!(target.head_seq, captured.captured_seq);
@@ -215,7 +203,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
             }
             "floor_advanced" => {
                 head_seq = namespace_writer
-                    .put_file("/later.txt", b"source only", &test_actor())
+                    .put_file("/later.txt", b"source only")
                     .await
                     .expect("commit after fork")
                     .committed_seq;

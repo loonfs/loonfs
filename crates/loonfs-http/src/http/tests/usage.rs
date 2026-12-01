@@ -81,10 +81,9 @@ async fn fixture(name: &str) -> Fixture {
     .await
     .expect("app");
     let namespace_id = namespace_id("demo");
-    let actor = loonfs_test_support::test_actor();
     state
         .runtime
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = state
@@ -93,7 +92,7 @@ async fn fixture(name: &str) -> Fixture {
         .await
         .expect("open namespace");
     namespace
-        .put_file("/file.txt", &vec![b'x'; CONTENT_BYTES], &actor)
+        .put_file("/file.txt", &vec![b'x'; CONTENT_BYTES])
         .await
         .expect("put file");
     let file_inode = namespace.stat("/file.txt").await.expect("stat").inode_id;

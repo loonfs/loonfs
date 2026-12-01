@@ -249,15 +249,16 @@ async fn seed_with_a_departed_writer(
         ))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(namespace, &loonfs_test_support::test_actor())
+        .create_namespace(namespace)
         .await
         .expect("create namespace");
     writer
         .open_namespace(namespace)
         .expect("open namespace")
-        .put_file(path, bytes, &loonfs_test_support::test_actor())
+        .put_file(path, bytes)
         .await
         .expect("write file");
     // The writer departs without closing its session, as a process that

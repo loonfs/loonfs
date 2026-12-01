@@ -125,11 +125,12 @@ async fn planless_boundary_fixture(namespace: &str) -> PlanlessBoundaryFixture {
         })
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     let maintenance = writer.clone();
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let host = GrepHost::new(&store).await;
@@ -165,11 +166,7 @@ async fn planless_scan_returns_exact_materialized_and_wal_boundary_revisions_onc
         .open_namespace(&fixture.namespace_id)
         .expect("open namespace");
     namespace
-        .put_file(
-            "/materialized.txt",
-            b"x materialized\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/materialized.txt", b"x materialized\n")
         .await
         .expect("write materialized file");
     let materialized_head = control::head(&fixture.store, &fixture.namespace_id).await;
@@ -193,11 +190,7 @@ async fn planless_scan_returns_exact_materialized_and_wal_boundary_revisions_onc
     );
 
     namespace
-        .put_file(
-            "/wal-only.txt",
-            b"x wal\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/wal-only.txt", b"x wal\n")
         .await
         .expect("write WAL-only file");
     let head = control::head(&fixture.store, &fixture.namespace_id).await;
@@ -247,11 +240,7 @@ async fn planless_scan_deduplicates_an_inode_revised_across_materialization() {
         .open_namespace(&fixture.namespace_id)
         .expect("open namespace");
     namespace
-        .put_file(
-            "/overlap.txt",
-            b"x materialized revision\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/overlap.txt", b"x materialized revision\n")
         .await
         .expect("write materialized revision");
     fixture
@@ -270,7 +259,6 @@ async fn planless_scan_deduplicates_an_inode_revised_across_materialization() {
         .put_file_with_options(
             "/overlap.txt",
             b"x WAL revision\n",
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 expected_inode_id: None,
@@ -324,7 +312,7 @@ async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
     ];
     for (path, content) in reorganized_corpus {
         namespace
-            .put_file(path, content, &loonfs_test_support::test_actor())
+            .put_file(path, content)
             .await
             .expect("write reorganized corpus file");
         drive_worker_step(&host, &namespace_id, policy).await;
@@ -338,7 +326,6 @@ async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
             .put_file(
                 &format!("/reorganize/filler-{round:02}.txt"),
                 format!("reorganize filler {round}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write mid-run filler");
@@ -363,27 +350,19 @@ async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
     );
 
     namespace
-        .put_file(
-            "/tail/tail-hit.txt",
-            b"ab tail-only-token\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/tail/tail-hit.txt", b"ab tail-only-token\n")
         .await
         .expect("write unindexed tail hit");
     namespace
-        .delete_path("/docs/deleted.txt", &loonfs_test_support::test_actor())
+        .delete_path("/docs/deleted.txt")
         .await
         .expect("delete indexed file");
     namespace
-        .create_directory("/archive", &loonfs_test_support::test_actor())
+        .create_directory("/archive")
         .await
         .expect("create move destination");
     namespace
-        .move_path(
-            "/docs/moved-source.txt",
-            "/archive/moved.txt",
-            &loonfs_test_support::test_actor(),
-        )
+        .move_path("/docs/moved-source.txt", "/archive/moved.txt")
         .await
         .expect("move indexed file");
 

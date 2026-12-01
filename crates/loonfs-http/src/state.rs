@@ -11,7 +11,7 @@ use loonfs::{
 };
 use loonfs_grep::GrepService;
 use loonfs_objectstore::presign::DirectTransferIssuers;
-use loonfs_types::{Context, MonotonicTimer, NamespaceId, SecretString};
+use loonfs_types::{ActorId, Context, MonotonicTimer, NamespaceId, SecretString};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
@@ -390,6 +390,18 @@ pub(crate) struct WriterRequestHandle {
     /// handle.
     namespace: Option<Namespace<Writable>>,
     sessions: Arc<dyn WriterSessions>,
+}
+
+impl WriterRequestHandle {
+    /// Sets the actor that the attempt's mutations record, keeping one
+    /// handle on the session.
+    pub(crate) fn with_actor(mut self, actor: ActorId) -> Self {
+        self.namespace = self
+            .namespace
+            .take()
+            .map(|namespace| namespace.with_actor(actor));
+        self
+    }
 }
 
 impl std::ops::Deref for WriterRequestHandle {

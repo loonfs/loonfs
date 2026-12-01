@@ -9,7 +9,7 @@ use crate::{
     StreamRange, Writable,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
-use loonfs_test_support::ids::{namespace_id, test_actor};
+use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector, RecordingStore};
 use loonfs_types::EffectiveLimit;
 use std::future::Future;
@@ -139,16 +139,17 @@ impl Fixture {
             .run_policy(loonfs_core::test_support::one_delta_run_policy())
             .build()
             .await
-            .expect("runtime");
+            .expect("runtime")
+            .with_actor(loonfs_test_support::test_actor());
         let namespace_id = namespace_id("reads");
         runtime
-            .create_namespace(&namespace_id, &test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("namespace");
         let namespace = runtime.open_namespace(&namespace_id).expect("session");
         for name in ["a", "b", "c"] {
             namespace
-                .put_file(&format!("/{name}"), b"body", &test_actor())
+                .put_file(&format!("/{name}"), b"body")
                 .await
                 .expect("file");
         }
@@ -254,13 +255,9 @@ async fn commits_folds_and_snapshot_folds_complete_while_a_read_holds_the_only_s
     finish(fixture.store.wait_until_blocked()).await;
     fixture.assert_counts(1, 0);
     let maintenance = fixture.runtime.clone();
-    finish(
-        fixture
-            .namespace
-            .create_directory("/committed", &test_actor()),
-    )
-    .await
-    .expect("commit");
+    finish(fixture.namespace.create_directory("/committed"))
+        .await
+        .expect("commit");
     finish(
         maintenance
             .open_namespace(fixture.namespace.id())
@@ -269,13 +266,9 @@ async fn commits_folds_and_snapshot_folds_complete_while_a_read_holds_the_only_s
     )
     .await
     .expect("fold");
-    finish(
-        fixture
-            .namespace
-            .create_directory("/snapshot", &test_actor()),
-    )
-    .await
-    .expect("commit before snapshot");
+    finish(fixture.namespace.create_directory("/snapshot"))
+        .await
+        .expect("commit before snapshot");
     finish(
         fixture
             .namespace

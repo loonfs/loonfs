@@ -27,14 +27,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )
     .writer_id(WriterId::parse("embedded-example")?)
     .build()
-    .await?;
+    .await?
+    .with_actor(ActorId::parse("embedded-example")?);
 
     let namespace_id = NamespaceId::parse("demo")?;
-    let actor = ActorId::parse("embedded-example")?;
     runtime
         .create_namespace_with_options(
             &namespace_id,
-            &actor,
             &CreateNamespaceOptions {
                 allow_existing: true,
                 ..Default::default()
@@ -46,7 +45,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .put_file_with_options(
             "/hello.txt",
             b"hello from embedded LoonFS\n",
-            &actor,
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()

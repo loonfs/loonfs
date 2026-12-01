@@ -77,7 +77,8 @@ impl ContentFixture {
             })
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
         crate::common::share_writer(&store, &writer);
         let host = GrepHost::with_reader(&store, |builder| {
             builder.metadata_cache(MetadataCache::builder().max_content_object_bytes(0).build())
@@ -85,7 +86,7 @@ impl ContentFixture {
         .await;
         let namespace_id = NamespaceId::parse(name).expect("namespace id");
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
@@ -110,7 +111,6 @@ impl ContentFixture {
             .put_file_with_options(
                 path,
                 bytes,
-                &loonfs_test_support::test_actor(),
                 &PutFileOptions {
                     behavior: loonfs::DestinationBehavior::Replace,
                     ..Default::default()
@@ -126,14 +126,13 @@ impl ContentFixture {
     /// session's proof stays valid after the grace window, which the proof
     /// of an embedded write doesn't.
     pub(crate) async fn put_prepared(&self, path: &str, bytes: &[u8]) -> (PreparedContent, Commit) {
-        let actor = loonfs_test_support::test_actor();
         let upload = self
             .namespace
-            .create_upload(&actor)
+            .create_upload()
             .await
             .expect("create an upload");
         self.namespace
-            .put_upload_content(&upload.upload_id, bytes, &actor)
+            .put_upload_content(&upload.upload_id, bytes)
             .await
             .expect("upload the content");
         let prepared = self
@@ -141,7 +140,6 @@ impl ContentFixture {
             .complete_upload(
                 &upload.upload_id,
                 loonfs_types::CompleteUploadBody::ServiceProxied {},
-                &actor,
             )
             .await
             .expect("complete the upload")
@@ -189,7 +187,7 @@ impl ContentFixture {
     /// to one content value.
     pub(crate) async fn copy(&self, source_path: &str, path: &str) -> Commit {
         self.namespace
-            .copy_path(source_path, path, &loonfs_test_support::test_actor())
+            .copy_path(source_path, path)
             .await
             .expect("copy the file")
     }
@@ -476,7 +474,7 @@ async fn a_restore_and_a_copy_by_reference_are_found_without_reindexing() {
         .expect("enable");
     fixture
         .namespace
-        .copy_path("/a.txt", "/b.txt", &loonfs_test_support::test_actor())
+        .copy_path("/a.txt", "/b.txt")
         .await
         .expect("copy a");
     fixture.put("/a.txt", b"other content\n").await;
@@ -486,7 +484,7 @@ async fn a_restore_and_a_copy_by_reference_are_found_without_reindexing() {
 
     fixture
         .namespace
-        .restore_revision("/a.txt", RevisionNo(1), &loonfs_test_support::test_actor())
+        .restore_revision("/a.txt", RevisionNo(1))
         .await
         .expect("restore a");
     assert_matches!(
@@ -526,7 +524,7 @@ async fn the_backfill_writes_a_content_revisions_row_for_every_file() {
     let twice = fixture.put("/twice.txt", b"a second needle\n").await;
     fixture
         .namespace
-        .delete_path("/deleted.txt", &loonfs_test_support::test_actor())
+        .delete_path("/deleted.txt")
         .await
         .expect("delete");
 
@@ -652,7 +650,7 @@ async fn start_a_pruning_base_reorganization(
         .expect("enable");
     fixture
         .namespace
-        .append_file("/a.txt", b"and more\n", &loonfs_test_support::test_actor())
+        .append_file("/a.txt", b"and more\n")
         .await
         .expect("append to a");
     fixture.build_step().await;

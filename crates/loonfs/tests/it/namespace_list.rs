@@ -37,9 +37,7 @@ async fn create(fs: &TestRuntime, names: &[&str]) -> Vec<NamespaceId> {
     let mut created = Vec::new();
     for name in names {
         let id = namespace_id(name);
-        fs.create_namespace(&id, &loonfs_test_support::test_actor())
-            .await
-            .expect("create namespace");
+        fs.create_namespace(&id).await.expect("create namespace");
         created.push(id);
     }
     created
@@ -131,7 +129,7 @@ async fn an_initializing_namespace_is_left_out() {
     let fs = open_runtime_async(object_store, "namespace-list-initializing").await;
     let half = namespace_id("half");
     store.fail_all();
-    fs.create_namespace(&half, &loonfs_test_support::test_actor())
+    fs.create_namespace(&half)
         .await
         .expect_err("the member entry write fails");
     store.clear();

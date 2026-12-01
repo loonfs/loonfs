@@ -58,6 +58,7 @@ async fn content_object_writer(store: &SharedObjectStore) -> LoonFs<Writable> {
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 async fn put_files(writer: &LoonFs<Writable>, namespace_id: &NamespaceId, prefix: &str) {
@@ -67,7 +68,6 @@ async fn put_files(writer: &LoonFs<Writable>, namespace_id: &NamespaceId, prefix
             .put_file(
                 &format!("/{prefix}-{index}.txt"),
                 format!("needle {prefix} {index}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("put file");
@@ -77,7 +77,7 @@ async fn put_files(writer: &LoonFs<Writable>, namespace_id: &NamespaceId, prefix
 async fn namespace_with_files(writer: &LoonFs<Writable>, name: &str) -> NamespaceId {
     let namespace_id = NamespaceId::parse(name).expect("namespace id");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     put_files(writer, &namespace_id, "first").await;

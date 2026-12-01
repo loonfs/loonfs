@@ -289,7 +289,11 @@ impl TestCore {
             Some(recorder) => builder.metrics_recorder(recorder),
             None => builder,
         };
-        builder.build().await.expect("build writer")
+        builder
+            .build()
+            .await
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor())
     }
 }
 
@@ -310,7 +314,7 @@ async fn session_publisher(
 ) -> (TestSession, NamespacePublisher) {
     let writer = core.writer(store).await;
     writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");
@@ -347,6 +351,7 @@ async fn test_writer_with_interval(
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 async fn test_writer_with_cache(
@@ -367,6 +372,7 @@ async fn test_writer_with_cache(
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 fn counter(recorder: &DefaultMetricsRecorder, name: &str) -> u64 {
@@ -383,7 +389,7 @@ async fn publish_once_into_each(
     let mut namespace_writers = Vec::new();
     for namespace_id in namespaces {
         writer
-            .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("bootstrap");
         let namespace = writer.open_namespace(namespace_id).expect("open namespace");
@@ -783,7 +789,7 @@ async fn rejected_duplicate_joins_ready_in_flight_primary() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let writer = test_writer(store).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -826,7 +832,7 @@ async fn ready_duplicate_joins_rejected_in_flight_primary() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let writer = test_writer(store).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -1223,9 +1229,10 @@ async fn a_sequential_follow_up_publishes_at_once() {
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -1472,7 +1479,7 @@ async fn publisher_batches_concurrent_distinct_commits_into_one_wal_object() {
     let writer = test_writer(shared.clone()).await;
     let namespace = writer.namespace(&namespace_id);
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace_writer = writer
@@ -1496,23 +1503,23 @@ async fn publisher_batches_concurrent_distinct_commits_into_one_wal_object() {
 
     let actor_a = ActorId::parse("user-a").expect("actor id");
     let actor_b = ActorId::parse("service-b").expect("actor id");
-    let mut request_a = create_directory_request("req-a", "alpha");
-    request_a.actor_id = actor_a.clone();
-    let mut request_b = create_directory_request("req-b", "beta");
-    request_b.actor_id = actor_b.clone();
     let response_a = {
-        let namespace_writer = namespace_writer.clone();
+        let namespace_writer = namespace_writer.with_actor(actor_a.clone());
         tokio::spawn(async move {
             namespace_writer
-                .commit_candidate(CommitCandidate::new(request_a))
+                .commit_candidate(CommitCandidate::new(create_directory_request(
+                    "req-a", "alpha",
+                )))
                 .await
         })
     };
     let response_b = {
-        let namespace_writer = namespace_writer.clone();
+        let namespace_writer = namespace_writer.with_actor(actor_b.clone());
         tokio::spawn(async move {
             namespace_writer
-                .commit_candidate(CommitCandidate::new(request_b))
+                .commit_candidate(CommitCandidate::new(create_directory_request(
+                    "req-b", "beta",
+                )))
                 .await
         })
     };
@@ -1589,22 +1596,15 @@ async fn publisher_batches_plain_and_prepared_mutations_together() {
     let shared = store.clone() as SharedStore;
     let writer = test_writer(shared.clone()).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    let upload = namespace
-        .create_upload(&loonfs_test_support::test_actor())
-        .await
-        .expect("begin upload");
+    let upload = namespace.create_upload().await.expect("begin upload");
     let staged = namespace
-        .put_upload_content(
-            &upload.upload_id,
-            b"hello",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_upload_content(&upload.upload_id, b"hello")
         .await
         .expect("stage content");
     let live_context = loonfs_core::test_support::namespace_store(&shared, &namespace_id)
@@ -1719,7 +1719,7 @@ async fn registry_close_admission_refuses_new_work_while_admitted_work_drains() 
     let shared = store.clone() as SharedStore;
     let writer = test_writer(shared.clone()).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let registry = writer.mode.publisher.clone();
@@ -1788,7 +1788,7 @@ async fn worker_survives_panic_and_processes_later_queue_items() {
     let writer =
         test_writer_with_cache(shared.clone(), MetadataCache::default(), recorder.clone()).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let registry = writer.mode.publisher.clone();
@@ -1878,7 +1878,7 @@ async fn a_contained_panic_drops_the_view_and_the_next_read_loads_the_namespace(
     )
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -1951,7 +1951,7 @@ async fn a_first_commit_that_panics_after_its_put_drops_the_cached_head() {
     )
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     assert!(
@@ -2030,7 +2030,7 @@ async fn a_first_commit_with_an_unknown_outcome_drops_the_cached_head() {
     )
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -2073,7 +2073,7 @@ async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_co
     let paused_fold = first_fold.inner();
     let writer = test_writer(first_fold.clone() as SharedStore).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -2166,7 +2166,7 @@ async fn the_queue_depth_gauge_sums_the_queues_of_every_namespace() {
     for name in ["first", "second"] {
         let namespace_id = NamespaceId::parse(name).expect("valid namespace id");
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("bootstrap");
         namespaces.push(
@@ -2313,10 +2313,11 @@ async fn a_recorder_may_read_the_session_status_while_the_queue_depth_is_reporte
         .store_kind(ConfiguredObjectStoreKind::LocalFs)
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = NamespaceId::parse("status-read").expect("valid namespace id");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -2362,9 +2363,10 @@ async fn a_fold_with_no_read_cache_moves_the_position_to_its_manifest() {
         )
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -2429,9 +2431,10 @@ async fn a_runtime_fold_materializes_inline_content_and_reanchors_to_an_empty_ta
         .writer_id(loonfs_test_support::ids::writer_id("writer"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace_writer = writer
@@ -2545,9 +2548,10 @@ async fn a_failed_fold_keeps_the_position_until_the_next_fold() {
         .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -2631,7 +2635,7 @@ async fn a_panicked_fold_drops_the_position_and_the_session_keeps_publishing() {
     )
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -2732,10 +2736,11 @@ async fn wal_folds_share_the_writer_concurrency_bound() {
         .execution_budget(one_fold_at_a_time())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     for namespace_id in &namespaces {
         writer
-            .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("bootstrap");
         loonfs_core::test_support::NamespaceFixture::new(
@@ -2823,10 +2828,11 @@ async fn a_late_fold_does_not_republish_an_already_folded_tail() {
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     for namespace_id in [&namespace_a, &namespace_b] {
         writer
-            .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("bootstrap");
         loonfs_core::test_support::NamespaceFixture::new(
@@ -2911,14 +2917,15 @@ async fn a_metadata_call_with_nothing_to_fold_takes_no_fold_permit() {
         .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let namespace = writer.open_namespace(&namespace_id).expect("open");
     namespace
-        .put_file("/note", b"body", &loonfs_test_support::test_actor())
+        .put_file("/note", b"body")
         .await
         .expect("put a file");
     let permits = hold_every_fold_permit(&writer).await;
@@ -2962,7 +2969,7 @@ async fn successful_delete_waits_for_fold_before_evicting_the_namespace_publishe
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let writer = test_writer(store.clone()).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let registry = writer.mode.publisher.clone();
@@ -3081,10 +3088,11 @@ async fn a_deletion_waiting_for_a_fold_permit_leaves_other_namespaces_committing
         )
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     for namespace_id in [&folding, &a, &b] {
         writer
-            .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("bootstrap");
     }
@@ -3167,7 +3175,7 @@ async fn a_deletion_that_runs_when_admission_closes_publishes_and_is_terminal() 
     let shared = store.clone() as SharedStore;
     let writer = test_writer(shared.clone()).await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -3308,7 +3316,7 @@ async fn a_mutation_that_finds_a_stale_basis_or_a_fence_drops_the_cached_head() 
     for (name, error, dropped) in cases {
         let namespace_id = NamespaceId::parse(name).expect("valid namespace id");
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let reader = writer.read_only().namespace(&namespace_id);
@@ -3360,7 +3368,8 @@ async fn wal_recording_writer(
             .store_kind(ConfiguredObjectStoreKind::LocalFs)
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
     (store, writer)
 }
 
@@ -3469,10 +3478,11 @@ async fn a_quiet_writer_commits_without_replaying_its_tail() {
         .monotonic_timer(timer.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("bootstrap");
     let namespace = writer
@@ -3588,12 +3598,10 @@ async fn registry_shares_admission_and_publication_slots_after_caller_cancellati
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     for namespace in [&a, &b] {
-        writer
-            .create_namespace(namespace, &loonfs_test_support::test_actor())
-            .await
-            .expect("bootstrap");
+        writer.create_namespace(namespace).await.expect("bootstrap");
     }
     let registry = writer.mode.publisher.clone();
     let writer_a = writer.open_namespace(&a).expect("open namespace");

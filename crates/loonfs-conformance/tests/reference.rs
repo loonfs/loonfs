@@ -136,7 +136,7 @@ fn configured_client(server_url: &str, auth_token: Option<&str>) -> Client {
         ClientConfig {
             server_url: server_url.to_owned(),
             auth_token: auth_token.map(Into::into),
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: None,
             disable_transient_retry: false,
             ca_cert_path: None,

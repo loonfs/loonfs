@@ -8,7 +8,6 @@ use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::bounded;
 use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector, RecordingStore};
-use loonfs_test_support::test_actor;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
@@ -45,7 +44,7 @@ async fn a_job_runs_through_a_session_beside_its_running_step() {
     let server = SchedulerServer::start(store.clone(), &config, START_MS).await;
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -56,15 +55,13 @@ async fn a_job_runs_through_a_session_beside_its_running_step() {
         .await
         .expect("open");
     let seq = held
-        .put_file("/old.txt", b"history", &test_actor())
+        .put_file("/old.txt", b"history")
         .await
         .expect("publish")
         .committed_seq;
     held.fold_wal().await.expect("fold the history");
     server.clock.advance_ms(2 * WINDOW_MS);
-    held.put_file("/new.txt", b"recent", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/new.txt", b"recent").await.expect("publish");
     server
         .clock
         .advance_ms(config.scheduler.maintenance_interval_ms.get());
@@ -154,7 +151,7 @@ async fn a_publish_during_a_metadata_step_is_folded_by_the_next_run() {
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -164,9 +161,7 @@ async fn a_publish_during_a_metadata_step_is_folded_by_the_next_run() {
         .open(&namespace_id)
         .await
         .expect("open");
-    held.put_file("/first", b"first", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/first", b"first").await.expect("publish");
     server
         .clock
         .advance_ms(config.scheduler.maintenance_interval_ms.get());
@@ -176,7 +171,7 @@ async fn a_publish_during_a_metadata_step_is_folded_by_the_next_run() {
         async move { scheduler.run_due_steps().await }
     });
     store.wait_until_blocked().await;
-    held.put_file("/second", b"second", &test_actor())
+    held.put_file("/second", b"second")
         .await
         .expect("publish during the step");
     store.release();
@@ -221,7 +216,7 @@ async fn session_steps_share_slots_with_a_parked_round_and_continue_when_a_slot_
         let server = SchedulerServer::start(store.clone(), &config, 0).await;
         server
             .runtime
-            .create_namespace(&parked, &test_actor())
+            .create_namespace(&parked)
             .await
             .expect("create");
         store.block_next();
@@ -232,7 +227,7 @@ async fn session_steps_share_slots_with_a_parked_round_and_continue_when_a_slot_
         store.wait_until_blocked().await;
         server
             .runtime
-            .create_namespace(&later, &test_actor())
+            .create_namespace(&later)
             .await
             .expect("create after listing");
         let held = server
@@ -242,9 +237,7 @@ async fn session_steps_share_slots_with_a_parked_round_and_continue_when_a_slot_
             .open(&later)
             .await
             .expect("open");
-        held.put_file("/note", b"data", &test_actor())
-            .await
-            .expect("publish");
+        held.put_file("/note", b"data").await.expect("publish");
         server
             .clock
             .advance_ms(config.scheduler.maintenance_interval_ms.get());
@@ -294,7 +287,7 @@ async fn cancelled_index_work_and_a_lifecycle_change_during_a_build_stay_dirty()
         let server = SchedulerServer::start(store.clone(), &config, 0).await;
         server
             .runtime
-            .create_namespace(&namespace_id, &test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create");
         server.enable_index(&namespace_id).await;
@@ -356,7 +349,7 @@ async fn a_step_parked_in_one_session_does_not_stop_another_sessions_fold_on_the
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
     server
         .runtime
-        .create_namespace(&parked, &test_actor())
+        .create_namespace(&parked)
         .await
         .expect("create");
     let namespaces = &server.scheduler.inner.namespaces;
@@ -372,7 +365,7 @@ async fn a_step_parked_in_one_session_does_not_stop_another_sessions_fold_on_the
     .await
     .expect("the first round finishes");
     parked_handle
-        .put_file("/note", b"data", &test_actor())
+        .put_file("/note", b"data")
         .await
         .expect("publish");
     store.block_next();
@@ -385,12 +378,12 @@ async fn a_step_parked_in_one_session_does_not_stop_another_sessions_fold_on_the
 
     server
         .runtime
-        .create_namespace(&folded, &test_actor())
+        .create_namespace(&folded)
         .await
         .expect("create");
     let folded_handle = namespaces.open(&folded).await.expect("open");
     folded_handle
-        .put_file("/note", b"data", &test_actor())
+        .put_file("/note", b"data")
         .await
         .expect("publish");
     server

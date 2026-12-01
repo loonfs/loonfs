@@ -28,21 +28,22 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         .wall_clock(clock.clone())
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace
-        .put_file("/file.txt", b"body", &loonfs_test_support::test_actor())
+        .put_file("/file.txt", b"body")
         .await
         .expect("write file");
     clock.set_ms(COMMITTED_AT_MS + NEWER_COMMIT_AFTER_MS);
     namespace
-        .put_file("/newer.txt", b"newer", &loonfs_test_support::test_actor())
+        .put_file("/newer.txt", b"newer")
         .await
         .expect("write a newer file");
     // The writer stops without closing its session, as a process that dies
@@ -61,13 +62,15 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         })
         .build()
         .await
-        .expect("maintenance with a longer fold age");
+        .expect("maintenance with a longer fold age")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = LoonFs::builder_with_store(store, loonfs::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("fresh-worker"))
         .wall_clock(clock.clone())
         .build()
         .await
-        .expect("maintenance");
+        .expect("maintenance")
+        .with_actor(loonfs_test_support::test_actor());
 
     let diagnostics = || async {
         maintenance
@@ -139,9 +142,10 @@ async fn injected_wall_time_collects_objects_the_system_clock_keeps() {
         .wall_clock(clock.clone())
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
@@ -149,7 +153,7 @@ async fn injected_wall_time_collects_objects_the_system_clock_keeps() {
         .expect("open namespace");
     assert_eq!(
         namespace
-            .create_directory("/directory", &loonfs_test_support::test_actor())
+            .create_directory("/directory")
             .await
             .expect("directory")
             .committed_at_ms,
@@ -159,13 +163,15 @@ async fn injected_wall_time_collects_objects_the_system_clock_keeps() {
         .writer_id(loonfs_test_support::ids::writer_id("system"))
         .build()
         .await
-        .expect("system maintenance");
+        .expect("system maintenance")
+        .with_actor(loonfs_test_support::test_actor());
     let future_runtime = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("future"))
         .wall_clock(clock.clone())
         .build()
         .await
-        .expect("future maintenance");
+        .expect("future maintenance")
+        .with_actor(loonfs_test_support::test_actor());
     let future = future_runtime.clone();
     let snapshot = future_runtime
         .open_namespace(&namespace_id)

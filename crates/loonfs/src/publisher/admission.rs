@@ -745,7 +745,8 @@ mod tests {
             .writer_id(loonfs_test_support::ids::writer_id("default-budget"))
             .build()
             .await
-            .expect("writer");
+            .expect("writer")
+            .with_actor(loonfs_test_support::test_actor());
         let admission = &writer.mode.publisher.shared.context.admission;
         let budget = writer.execution_budget();
         let namespaces = (0..9)

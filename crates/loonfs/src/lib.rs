@@ -33,15 +33,12 @@
 //! let runtime = LoonFs::builder(store_config, Context::Service)
 //!     .writer_id(WriterId::parse("server-a").expect("valid writer id"))
 //!     .build()
-//!     .await?;
-//! runtime
-//!     .create_namespace(&namespace_id, &actor_id)
-//!     .await?;
+//!     .await?
+//!     .with_actor(actor_id);
+//! runtime.create_namespace(&namespace_id).await?;
 //!
 //! let namespace = runtime.open_namespace(&namespace_id)?;
-//! namespace
-//!     .put_file("/hello.txt", b"hello", &actor_id)
-//!     .await?;
+//! namespace.put_file("/hello.txt", b"hello").await?;
 //! let file = namespace.read_file("/hello.txt").await?;
 //! assert_eq!(file.bytes, b"hello");
 //!

@@ -64,16 +64,15 @@ async fn fixture_with_staleness(name: &str, max_staleness_ms: u64) -> Fixture {
     ));
     let store: SharedObjectStore = recording.clone();
     let writer = writer(store.clone(), name).await;
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace
-        .put_file("/file.txt", b"file", &actor)
+        .put_file("/file.txt", b"file")
         .await
         .expect("commit file");
     writer.drain().await.expect("drain");
@@ -223,7 +222,8 @@ async fn a_fold_that_finds_its_manifest_current_confirms_the_cached_head() {
         })
         .build()
         .await
-        .expect("other runtime");
+        .expect("other runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let reader = other_runtime.read_only().namespace(&fixture.namespace_id);
     reader
         .strong()
@@ -277,10 +277,9 @@ async fn a_zero_maximum_staleness_confirms_reads_that_set_no_consistency() {
         .expect("reader")
         .namespace(&fixture.namespace_id);
     reader.stat("/file.txt").await.expect("warm read");
-    let actor = loonfs_test_support::test_actor();
     fixture
         .namespace
-        .put_file("/next.txt", b"next", &actor)
+        .put_file("/next.txt", b"next")
         .await
         .expect("commit");
     fixture.recording.reset();
@@ -311,7 +310,7 @@ async fn an_eventual_read_after_a_strong_read_never_reads_an_older_head() {
         .expect("first eventual read");
     let commit = fixture
         .namespace
-        .put_file("/next.txt", b"next", &loonfs_test_support::test_actor())
+        .put_file("/next.txt", b"next")
         .await
         .expect("commit");
     let stale = reader
@@ -351,7 +350,7 @@ async fn a_read_view_captures_the_head_at_its_handles_consistency() {
     let before = reader.stat("/file.txt").await.expect("eventual read");
     let commit = fixture
         .namespace
-        .put_file("/next.txt", b"next", &loonfs_test_support::test_actor())
+        .put_file("/next.txt", b"next")
         .await
         .expect("commit");
     let eventual = reader.read_view().await.expect("eventual view");
@@ -439,16 +438,15 @@ async fn keeps_the_head(
 async fn an_eventual_read_after_a_strong_read_of_a_head_too_large_to_cache_loads_it() {
     let namespace_id = namespace_id("eventual-oversized");
     let store: SharedObjectStore = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
-    let actor = loonfs_test_support::test_actor();
     let writer = writer(store.clone(), "a").await;
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     writer
         .open_namespace(&namespace_id)
         .expect("open namespace")
-        .put_file("/file.txt", b"file", &actor)
+        .put_file("/file.txt", b"file")
         .await
         .expect("commit file");
     writer.shutdown().await.expect("writer shutdown");
@@ -494,7 +492,7 @@ async fn an_eventual_read_after_a_strong_read_of_a_head_too_large_to_cache_loads
     let commit = peer
         .open_namespace(&namespace_id)
         .expect("open namespace")
-        .put_file("/peer.txt", &[b'p'; 8 * 1024], &actor)
+        .put_file("/peer.txt", &[b'p'; 8 * 1024])
         .await
         .expect("the peer takes over");
     assert!(commit.committed_seq > before.head_seq);
@@ -566,7 +564,7 @@ async fn an_eventual_read_after_a_dropped_position_reads_the_current_head() {
     let peer_commit = peer
         .open_namespace(&fixture.namespace_id)
         .expect("open namespace")
-        .put_file("/peer.txt", b"peer", &loonfs_test_support::test_actor())
+        .put_file("/peer.txt", b"peer")
         .await
         .expect("the peer takes over");
     fixture
@@ -747,11 +745,7 @@ async fn a_closed_sessions_position_becomes_the_cached_head() {
 async fn commit(fixture: &Fixture, name: &str) -> CommitSeq {
     fixture
         .namespace
-        .put_file(
-            &format!("/{name}"),
-            name.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file(&format!("/{name}"), name.as_bytes())
         .await
         .expect("commit")
         .committed_seq
@@ -853,16 +847,15 @@ async fn an_eventual_read_confirms_the_head_for_a_position_ahead_of_its_cached_h
 async fn an_eventual_page_resumes_a_cursor_minted_at_a_newer_head() {
     let fixture = fixture("cursor-ahead").await;
     let (namespace, reader) = (&fixture.namespace, &fixture.reader);
-    let actor = loonfs_test_support::test_actor();
     for name in ["a.txt", "b.txt"] {
         commit(&fixture, name).await;
     }
     namespace
-        .append_file("/file.txt", b"more", &actor)
+        .append_file("/file.txt", b"more")
         .await
         .expect("a second revision");
     for path in ["/a.txt", "/b.txt"] {
-        namespace.delete_path(path, &actor).await.expect("delete");
+        namespace.delete_path(path).await.expect("delete");
     }
     reader
         .strong()

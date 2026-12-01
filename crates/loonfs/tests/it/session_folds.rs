@@ -6,7 +6,7 @@
 //! operation folds the tail itself, once.
 
 use loonfs::{
-    ActorId, LoonFs, MaintainMetadataOptions, MaintenanceCancellation, Namespace, NamespaceId,
+    LoonFs, MaintainMetadataOptions, MaintenanceCancellation, Namespace, NamespaceId,
     RuntimeConfig, Writable,
 };
 use loonfs_test_support::ids::{namespace_id, writer_id};
@@ -54,10 +54,6 @@ enum Operation {
     Metadata,
 }
 
-fn actor() -> ActorId {
-    loonfs_test_support::test_actor()
-}
-
 async fn family() -> Family {
     let blocking = Arc::new(BlockingStore::new(
         MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
@@ -73,18 +69,16 @@ async fn family() -> Family {
         })
         .build()
         .await
-        .expect("runtime");
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let [main_id, fork_id] = ["main", "main-fork"].map(namespace_id);
-    runtime
-        .create_namespace(&main_id, &actor())
-        .await
-        .expect("main");
+    runtime.create_namespace(&main_id).await.expect("main");
     let main = runtime.open_namespace(&main_id).expect("open main");
-    main.put_file("/seed.txt", b"seed", &actor())
+    main.put_file("/seed.txt", b"seed")
         .await
         .expect("seed main");
     runtime
-        .fork_namespace(&main_id, &fork_id, &actor())
+        .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
     let fork = runtime.open_namespace(&fork_id).expect("open the fork");
@@ -103,7 +97,7 @@ impl Family {
         for index in 0..files {
             let fill = b'a' + u8::try_from(index).expect("a small index");
             self.fork
-                .put_file(&format!("/fork-{index}.txt"), &[fill; FILE_BYTES], &actor())
+                .put_file(&format!("/fork-{index}.txt"), &[fill; FILE_BYTES])
                 .await
                 .expect("write in the fork");
         }
@@ -301,10 +295,11 @@ async fn a_session_folds_at_the_publication_that_finds_its_oldest_commit_past_th
     .wall_clock(clock.clone())
     .build()
     .await
-    .expect("runtime");
+    .expect("runtime")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("fold-age-session");
     runtime
-        .create_namespace(&namespace_id, &actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let namespace = runtime.open_namespace(&namespace_id).expect("open");
@@ -319,7 +314,7 @@ async fn a_session_folds_at_the_publication_that_finds_its_oldest_commit_past_th
     {
         clock.set_ms(STARTED_AT_MS + after_ms);
         namespace
-            .put_file(&format!("/note-{index}"), b"data", &actor())
+            .put_file(&format!("/note-{index}"), b"data")
             .await
             .expect("publish");
         runtime.drain().await.expect("drain");
@@ -338,7 +333,7 @@ async fn a_session_folds_at_the_publication_that_finds_its_oldest_commit_past_th
     }
     clock.set_ms(STARTED_AT_MS + fold_age_ms);
     namespace
-        .put_file("/at-the-fold-age", b"data", &actor())
+        .put_file("/at-the-fold-age", b"data")
         .await
         .expect("publish");
     runtime.drain().await.expect("drain");

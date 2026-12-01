@@ -18,7 +18,6 @@ use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_test_support::stores::{
     FailStore, InjectedError, KeyPredicate, OperationSelector, RecordedOperation, RecordingStore,
 };
-use loonfs_test_support::test_actor;
 use std::assert_matches;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -63,7 +62,6 @@ impl SchedulerServer {
         self.runtime
             .create_namespace_with_options(
                 namespace_id,
-                &test_actor(),
                 &CreateNamespaceOptions {
                     retention_window_ms: window_ms.map(window),
                     ..CreateNamespaceOptions::default()
@@ -83,7 +81,7 @@ impl SchedulerServer {
         self.runtime
             .open_namespace(namespace_id)
             .expect("open the namespace")
-            .put_file(path, b"history", &test_actor())
+            .put_file(path, b"history")
             .await
             .expect("write a file")
             .committed_seq
@@ -109,7 +107,7 @@ async fn seed_history(server: &SchedulerServer) -> History {
     for namespace_id in [&aged, &deleted] {
         server
             .runtime
-            .create_namespace(namespace_id, &test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("create the namespace");
     }
@@ -126,7 +124,7 @@ async fn seed_history(server: &SchedulerServer) -> History {
     server.commit(&aged, "/new.txt").await;
     server
         .runtime
-        .create_namespace(&recent, &test_actor())
+        .create_namespace(&recent)
         .await
         .expect("create the namespace");
     server.commit(&recent, "/recent.txt").await;
@@ -300,7 +298,7 @@ async fn session_steps_never_advance_the_floor_and_the_next_round_does() {
     let namespace_id = namespace_id("held");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let held = server
@@ -311,7 +309,7 @@ async fn session_steps_never_advance_the_floor_and_the_next_round_does() {
         .await
         .expect("hold the session");
     let seq = held
-        .put_file("/old.txt", b"history", &test_actor())
+        .put_file("/old.txt", b"history")
         .await
         .expect("write a file")
         .committed_seq;
@@ -361,13 +359,13 @@ async fn a_fenced_job_fails_and_the_host_claims_nothing() {
         let namespace_id = namespace_id("claimed-elsewhere");
         server
             .runtime
-            .create_namespace(&namespace_id, &test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create the namespace");
         let namespaces = &server.scheduler.inner.namespaces;
         let held = namespaces.open(&namespace_id).await.expect("hold");
         let seq = held
-            .put_file("/old.txt", b"history", &test_actor())
+            .put_file("/old.txt", b"history")
             .await
             .expect("write a file")
             .committed_seq;
@@ -383,18 +381,19 @@ async fn a_fenced_job_fails_and_the_host_claims_nothing() {
             .monotonic_timer(other_clock)
             .build()
             .await
-            .expect("other runtime");
+            .expect("other runtime")
+            .with_actor(loonfs_test_support::test_actor());
         other
             .open_namespace(&namespace_id)
             .expect("open")
-            .put_file("/theirs.txt", b"theirs", &test_actor())
+            .put_file("/theirs.txt", b"theirs")
             .await
             .expect("the other runtime claims and commits");
         other.shutdown().await.expect("shutdown other");
         let other_epoch = writer_epoch(store.as_ref(), &namespace_id).await;
         if fence_found {
             let error = held
-                .put_file("/refused.txt", b"refused", &test_actor())
+                .put_file("/refused.txt", b"refused")
                 .await
                 .expect_err("the held session finds the claim");
             assert_eq!(error.code(), loonfs::ErrorCode::WriterFenced, "{error:?}");
@@ -444,7 +443,7 @@ async fn a_round_folds_an_expired_commit_in_the_tail_and_advances_the_floor_to_i
     let namespace_id = namespace_id("expired-in-the-tail");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let seq = server.commit(&namespace_id, "/old.txt").await;
@@ -494,7 +493,7 @@ async fn a_round_without_jobs_moves_no_floor_and_opens_no_session() {
     let namespace_id = namespace_id("left-alone");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     server.commit(&namespace_id, "/old.txt").await;
@@ -546,7 +545,7 @@ async fn a_failing_advance_fails_once_per_round_until_it_succeeds() {
     let namespace_id = namespace_id("failing");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let seq = server.commit(&namespace_id, "/old.txt").await;
@@ -609,7 +608,6 @@ async fn an_idle_round_costs_the_same_requests_whichever_window_applies() {
         writer
             .create_namespace_with_options(
                 &namespace_id,
-                &test_actor(),
                 &CreateNamespaceOptions {
                     retention_window_ms: namespace_window_ms.map(window),
                     ..CreateNamespaceOptions::default()
@@ -620,7 +618,7 @@ async fn an_idle_round_costs_the_same_requests_whichever_window_applies() {
         writer
             .open_namespace(&namespace_id)
             .expect("open the namespace")
-            .put_file("/old.txt", b"history", &test_actor())
+            .put_file("/old.txt", b"history")
             .await
             .expect("write a file");
         writer.drain().await.expect("drain");
@@ -737,7 +735,7 @@ async fn a_rounds_advance_publishes_its_floor_as_the_namespaces_writer() {
     for namespace_id in [&held_id, &idle_id, &recent_id] {
         server
             .runtime
-            .create_namespace(namespace_id, &test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("create the namespace");
     }
@@ -749,7 +747,7 @@ async fn a_rounds_advance_publishes_its_floor_as_the_namespaces_writer() {
         .await
         .expect("hold the session");
     let held_seq = held
-        .put_file("/old.txt", b"history", &test_actor())
+        .put_file("/old.txt", b"history")
         .await
         .expect("write a file")
         .committed_seq;
@@ -837,7 +835,7 @@ async fn folded_history(name: &str) -> FoldedHistory {
     let seeding = SchedulerServer::start(local_store(directory.path()), &config, START_MS).await;
     seeding
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     seeding.commit(&namespace_id, "/old.txt").await;

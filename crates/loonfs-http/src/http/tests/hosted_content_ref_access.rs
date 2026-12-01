@@ -64,7 +64,7 @@ async fn hosted_subject_cannot_commit_a_foreign_bare_content_reference() {
     let destination_namespace = state.runtime.namespace(&destination);
     state
         .runtime
-        .create_namespace(&source, &loonfs_test_support::test_actor())
+        .create_namespace(&source)
         .await
         .expect("source namespace");
     loonfs::test_support::set_root_access(
@@ -79,7 +79,7 @@ async fn hosted_subject_cannot_commit_a_foreign_bare_content_reference() {
         .expect("open namespace");
     state
         .runtime
-        .create_namespace(&destination, &loonfs_test_support::test_actor())
+        .create_namespace(&destination)
         .await
         .expect("destination namespace");
     loonfs::test_support::set_root_access(
@@ -91,12 +91,7 @@ async fn hosted_subject_cannot_commit_a_foreign_bare_content_reference() {
     let options = PutFileOptions::default();
     namespace
         .with_context(subject("administrator").into())
-        .put_file_with_options(
-            "/private",
-            b"private bytes",
-            &loonfs_test_support::test_actor(),
-            &options,
-        )
+        .put_file_with_options("/private", b"private bytes", &options)
         .await
         .expect("publish source");
     let content_ref = source_namespace
