@@ -221,7 +221,7 @@ impl AdmittedMaintenance<'_> {
     /// session's newest published manifest already has is confirmed first
     /// (see [`NamespacePublisher::run_confirmed`]). A session without a
     /// position first reads the newest manifest, with a read permit, and
-    /// returns the unchanged window without a claim when that manifest
+    /// returns the unchanged window without an acquisition when that manifest
     /// already has it.
     pub(crate) async fn set_retention_window(
         &self,
@@ -261,7 +261,7 @@ impl AdmittedMaintenance<'_> {
     /// [`NamespacePublisher::confirms`]). Otherwise, and for a session
     /// without a position, it returns `newest`, a fresh read of the newest
     /// manifest, which needs no check. A session that is fenced by then
-    /// returns `writer_fenced`. The load claims nothing, and it publishes
+    /// returns `writer_fenced`. The load acquires nothing, and it publishes
     /// nothing, so it takes no turn in the session's publication lane.
     pub(crate) async fn load_confirmed<T, Fut>(
         &self,

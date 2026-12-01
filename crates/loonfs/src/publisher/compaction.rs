@@ -119,7 +119,7 @@ impl NamespacePublisher {
     /// when it's given, and otherwise on the manifest of the session's
     /// position, or on the current manifest when the session has no
     /// position. Checking that reads the store only without a position, and
-    /// claims nothing, so a namespace with nothing due is left alone. A
+    /// acquires nothing, so a namespace with nothing due is left alone. A
     /// position whose manifest is gone is behind, and the session loads it
     /// again (see [`Self::run_from_position`]). The
     /// caller has the namespace's compaction lock, so no other unit of the
@@ -166,7 +166,7 @@ impl NamespacePublisher {
     /// `cancellation` ends either wait or stops the build at its next block.
     /// The build plans from the manifest of the session's position (see
     /// [`Self::writer_position`]), so a session without its writer epoch
-    /// claims it first, and writes its output outside the session's
+    /// acquires it first, and writes its output outside the session's
     /// publication lane. A position whose manifest is missing from the store
     /// and at or below the manifest boundary returns `head_moved`, and the
     /// session loads its position again (see [`Self::run_from_position`]).

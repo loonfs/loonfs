@@ -8,7 +8,7 @@ use loonfs_types::WriterEpoch;
 /// a deletion, or a publication of the session's lane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitBasis {
-    /// The store. The unit loaded its view from the store (a claim's
+    /// The store. The unit loaded its view from the store (an acquisition's
     /// discovery or the writer's load), or it sent its put, which fails when
     /// another writer's fence or claim is at the put's number.
     Store,

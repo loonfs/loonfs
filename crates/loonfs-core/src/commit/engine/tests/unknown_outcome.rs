@@ -415,7 +415,7 @@ async fn a_lost_fence_acknowledgment_never_fences_a_lone_writer() {
 /// claims the epoch after the takeover's, writes a fence and commits, and
 /// the other writer is fenced (format spec, "Writer ownership").
 #[tokio::test]
-async fn a_session_whose_put_was_unknown_claims_past_a_takeover() {
+async fn a_session_whose_put_was_unknown_acquires_past_a_takeover() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let local = LocalFsStore::new(directory.path()).expect("store");
@@ -442,7 +442,7 @@ async fn a_session_whose_put_was_unknown_claims_past_a_takeover() {
         )))]
     );
     let writer_b = context("writer-b");
-    // Writer b's session claims the namespace.
+    // Writer b's session acquires its writer epoch.
     let mut engine_b = NamespaceCommitEngine::new(
         crate::test_support::namespace_store(&local, &namespace_id),
         writer_b.writer_id.clone(),
@@ -457,14 +457,14 @@ async fn a_session_whose_put_was_unknown_claims_past_a_takeover() {
     };
 
     publish_one(&mut engine, &writer, "gamma").await;
-    let reclaimed = match &*engine.position.lock_session() {
+    let reacquired = match &*engine.position.lock_session() {
         WriterSessionStatus::Acquired { writer, .. } => writer.writer_epoch,
-        other => panic!("the session claims the namespace back: {other:?}"),
+        other => panic!("the session acquires the writer epoch back: {other:?}"),
     };
-    assert!(reclaimed > takeover_epoch, "{reclaimed:?}");
+    assert!(reacquired > takeover_epoch, "{reacquired:?}");
     assert_readable(&local, &namespace_id, &["alpha", "gamma"]).await;
 
-    // Writer b's session keeps the position of its claim, so its next put
+    // Writer b's session keeps the position of its acquisition, so its next put
     // collides with writer a's fence, and the session returns
     // `writer_fenced`.
     let fenced = engine_b
@@ -483,7 +483,7 @@ async fn a_session_whose_put_was_unknown_claims_past_a_takeover() {
 /// after its own is recorded as fenced. The session's fence put is held
 /// while writer b claims and writes its fence, so the session's acquisition
 /// returns `writer_fenced`, and its next publication returns
-/// `writer_fenced` without claiming again (format spec, "Writer ownership").
+/// `writer_fenced` without acquiring again (format spec, "Writer ownership").
 #[tokio::test]
 async fn an_acquisition_that_finds_a_later_claim_fences_the_session() {
     let directory = tempdir().expect("tempdir");
@@ -567,7 +567,7 @@ async fn newest_epoch(local: &LocalFsStore, namespace_id: &NamespaceId) -> Write
         .writer_epoch
 }
 
-/// Returns a session whose first commit, `alpha`, has claimed the namespace
+/// Returns a session whose first commit, `alpha`, has acquired the writer epoch
 /// through `store`, a store over `local`.
 async fn session_after_alpha<'s, S: ObjectStore>(
     store: &'s S,
@@ -588,9 +588,9 @@ async fn session_after_alpha<'s, S: ObjectStore>(
 }
 
 /// Checks that the session's next publication after a lane item's put whose
-/// outcome is unknown claims a new epoch and commits: the session has no
+/// outcome is unknown acquires a new epoch and commits: the session has no
 /// epoch and no position, and `beta` is readable with `alpha`.
-async fn assert_the_next_publication_claims(
+async fn assert_the_next_publication_acquires(
     engine: &mut NamespaceCommitEngine<impl ObjectStore>,
     local: &LocalFsStore,
     namespace_id: &NamespaceId,
@@ -609,19 +609,19 @@ async fn assert_the_next_publication_claims(
     publish_one(engine, writer, "beta").await;
     assert!(
         newest_epoch(local, namespace_id).await > before,
-        "the session's next commit claims"
+        "the session's next commit acquires"
     );
     assert_readable(local, namespace_id, &["alpha", "beta"]).await;
 }
 
 /// Checks that a fold whose manifest put has an unknown outcome ends the
 /// session's epoch and drops its position, and that the session's next
-/// publication claims (`writer_lane` `MC_TwoQueuesNoReleaseAroundManifestPut`,
+/// publication acquires (`writer_lane` `MC_TwoQueuesNoReleaseAroundManifestPut`,
 /// `lane_two_folds` `MC_KeepPositionOnUnknown`). A position kept at the
 /// fold's starting manifest could be one manifest behind the late put, so a
 /// deletion from it would fold WAL objects again.
 #[tokio::test]
-async fn an_unknown_manifest_outcome_drops_the_epoch_and_the_position_and_the_next_publication_claims(
+async fn an_unknown_manifest_outcome_drops_the_epoch_and_the_position_and_the_next_publication_acquires(
 ) {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
@@ -640,7 +640,7 @@ async fn an_unknown_manifest_outcome_drops_the_epoch_and_the_position_and_the_ne
         engine.fold().await.map(|folded| folded.response),
         Err(CoreError::OutcomeUnknown { .. })
     );
-    assert_the_next_publication_claims(&mut engine, &local, &namespace_id, &writer).await;
+    assert_the_next_publication_acquires(&mut engine, &local, &namespace_id, &writer).await;
 }
 
 /// Checks that a fold whose manifest put succeeds but whose boundary read
@@ -675,7 +675,7 @@ async fn a_failed_boundary_read_after_a_written_put_is_an_unknown_outcome() {
         folded_no,
         "the fold's manifest put was written"
     );
-    assert_the_next_publication_claims(&mut engine, &local, &namespace_id, &writer).await;
+    assert_the_next_publication_acquires(&mut engine, &local, &namespace_id, &writer).await;
 }
 
 /// Returns the number of the namespace's newest manifest.
@@ -694,7 +694,7 @@ async fn newest_manifest_no(
 /// Checks that a caller that drops a fold's future while the fold's
 /// manifest put is in flight leaves the session without its epoch and
 /// without a position, because the put can still be written at its number,
-/// and that the session's next publication claims (`commit_outcome`
+/// and that the session's next publication acquires (`commit_outcome`
 /// `MC_ReleaseOnOutcome`).
 #[tokio::test]
 async fn a_dropped_manifest_put_future_leaves_the_session_without_its_epoch() {
@@ -718,11 +718,11 @@ async fn a_dropped_manifest_put_future_leaves_the_session_without_its_epoch() {
         }
     }
     store.release();
-    assert_the_next_publication_claims(&mut engine, &local, &namespace_id, &writer).await;
+    assert_the_next_publication_acquires(&mut engine, &local, &namespace_id, &writer).await;
 }
 
 /// Who folds the tail in
-/// [`a_fold_whose_session_claims_before_its_turn_builds_on_the_claim`]
+/// [`a_fold_whose_session_acquires_before_its_turn_builds_on_the_claim`]
 /// between the fold's writes and its turn.
 #[derive(Debug, Clone, Copy)]
 enum FoldBeforeTurn {
@@ -733,7 +733,7 @@ enum FoldBeforeTurn {
 }
 
 /// Checks a fold whose session loses its writer epoch between the fold's
-/// writes and its turn, so the turn claims first. With no other writer, the
+/// writes and its turn, so the turn acquires first. With no other writer, the
 /// claim keeps the folded WAL number that the fold started from, the fold
 /// publishes over its own claim manifest, and a reader sees every commit
 /// that was written.
@@ -741,7 +741,7 @@ enum FoldBeforeTurn {
 /// claim builds on that fold, and the fold publishes nothing and returns the
 /// claim manifest, which covers its tail.
 #[tokio::test]
-async fn a_fold_whose_session_claims_before_its_turn_builds_on_the_claim() {
+async fn a_fold_whose_session_acquires_before_its_turn_builds_on_the_claim() {
     for before in [FoldBeforeTurn::Nobody, FoldBeforeTurn::AnotherWriter] {
         let directory = tempdir().expect("tempdir");
         let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
@@ -785,7 +785,10 @@ async fn a_fold_whose_session_claims_before_its_turn_builds_on_the_claim() {
         }
         let lane = engine.publication_lane();
         let mut guard = lane.lock().await;
-        let turn = engine.lane_turn(&mut guard).await.expect("the turn claims");
+        let turn = engine
+            .lane_turn(&mut guard)
+            .await
+            .expect("the turn acquires");
         let claim = turn.basis().manifest_no();
         let folded = engine
             .namespace
