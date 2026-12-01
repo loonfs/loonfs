@@ -123,7 +123,7 @@ async fn a_collection_reads_only_the_sessions_that_the_cache_dropped() {
         dropped.len()
     );
 
-    let past_early_grace = early.now_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS;
+    let past_early_grace = early.now_ms + COMPLETED_CONTENT_GRACE_MS;
     let (second, second_reads) = collect(&store, &cache, &pool_id, past_early_grace).await;
     assert_eq!(
         second_reads, dropped,

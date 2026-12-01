@@ -1,7 +1,7 @@
 //! Publication deadlines for completed content.
 
 use super::*;
-use crate::limits::{COMPLETED_UPLOAD_ADMISSION_WINDOW_MS, CONTENT_RECLAMATION_GRACE_WINDOW_MS};
+use crate::limits::{COMPLETED_CONTENT_GRACE_MS, COMPLETED_UPLOAD_ADMISSION_WINDOW_MS};
 use crate::test_support::WriterAt;
 use crate::upload::complete::CompletedUpload;
 use loonfs_objectstore::keys::{boundary, content_blob, wal_prefix};
@@ -167,7 +167,7 @@ async fn content_reclaimed_during_view_load_cannot_be_published() {
     let pool_id = crate::test_support::load_pool_id(&store, &namespace_id).await;
     let content_key = content_blob(&pool_id, &completed.prepared.content_ref().content_id);
     let publication = context(setup.now_ms + COMPLETED_UPLOAD_ADMISSION_WINDOW_MS - 1);
-    let reclaimed = context(setup.now_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS + 1);
+    let reclaimed = context(setup.now_ms + COMPLETED_CONTENT_GRACE_MS + 1);
     let timer = Arc::new(PublicationTimer::default());
     let mut engine = NamespaceCommitEngine::new(
         crate::NamespaceStore {
@@ -581,7 +581,7 @@ async fn swap_accepts_any_valid_matching_proof_and_expired_receipt_replays_witho
         );
         break;
     }
-    let expired = context(setup.now_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS + 1);
+    let expired = context(setup.now_ms + COMPLETED_CONTENT_GRACE_MS + 1);
     let later = CommitCandidate::new(create_directory_request("later", "later"));
     store.reset();
     let replay = engine
@@ -644,10 +644,7 @@ async fn retained_evidence_minting_stops_at_the_upload_issuance_deadline() {
         assert_eq!(expires_at_ms, now_ms + CONTENT_RECEIPT_TTL_MS);
         assert!(expires_at_ms <= setup.now_ms + COMPLETED_UPLOAD_ADMISSION_WINDOW_MS);
     }
-    for now_ms in [
-        deadline_ms,
-        setup.now_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS * 2,
-    ] {
+    for now_ms in [deadline_ms, setup.now_ms + COMPLETED_CONTENT_GRACE_MS * 2] {
         assert_eq!(
             mint_content_token("secret", &evidence, now_ms),
             Err(ContentTokenError::Expired)

@@ -828,7 +828,7 @@ async fn a_pool_sweeps_a_live_members_sessions_by_the_members_status() {
     assert!(exists(&store, &upload_outcome(&pool_id, &first_open.upload_id)).await);
     assert!(session_exists(&store, &pool_id, &fork_completed).await);
     assert!(!session_exists(&store, &pool_id, &first_completed).await);
-    let later_ms = base_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS;
+    let later_ms = base_ms + COMPLETED_CONTENT_GRACE_MS;
     let report = collect_pool_at(&store, &pool_id, later_ms).await;
     assert_eq!(report.deleted.upload_sessions, 3);
     assert!(!session_exists(&store, &pool_id, &fork_open).await);
@@ -913,7 +913,7 @@ async fn a_deleted_forks_sessions_stay_until_the_fork_is_retired() {
     let fork = &members[1];
     // The fork is deleted after the sessions' completed-content grace and
     // abort grace have passed, so only the fork's tombstone keeps them.
-    let deleted_at_ms = 1_000 + CONTENT_RECLAMATION_GRACE_WINDOW_MS;
+    let deleted_at_ms = 1_000 + COMPLETED_CONTENT_GRACE_MS;
     let aborted = UploadOutcome::Aborted {
         aborted_at_ms: 1_000,
     };
@@ -1041,7 +1041,7 @@ async fn a_completed_session_of_an_initializing_member_keeps_its_grace() {
         Some(completed(1_000)),
     )
     .await;
-    let grace_ends_at_ms = 1_000 + CONTENT_RECLAMATION_GRACE_WINDOW_MS;
+    let grace_ends_at_ms = 1_000 + COMPLETED_CONTENT_GRACE_MS;
     let report = collect_pool_at(&store, &pool_id, grace_ends_at_ms - 1).await;
     assert_eq!(report.deleted.upload_sessions, 0);
     assert_eq!(report.retained.upload_session_window, 1);
@@ -1079,7 +1079,7 @@ async fn a_cached_completed_session_follows_its_members_status() {
             now_ms
         } else {
             delete_namespace(&store, first, 1_000).await;
-            now_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS
+            now_ms + COMPLETED_CONTENT_GRACE_MS
         };
         store.reset();
         let report = crate::test_support::pool_store(&store, &pool_id)

@@ -205,7 +205,7 @@ pub(crate) fn completed_status(
 ///
 /// The window is what makes content reclamation decidable: past it no new
 /// evidence exists, so no new metadata reference to this content can appear
-/// (`limits::CONTENT_RECLAMATION_GRACE_WINDOW_MS`).
+/// (`limits::COMPLETED_CONTENT_GRACE_MS`).
 pub(crate) fn evidence_within_window(
     namespace_id: &NamespaceId,
     content: &ContentRef,
