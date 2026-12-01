@@ -1,4 +1,4 @@
-//! The operations that a round sends to each namespace that it lists, from
+//! The jobs that a round sends to each namespace that it lists, from
 //! the items of the namespace's due report.
 
 use super::contain;
@@ -14,34 +14,34 @@ use std::sync::Arc;
 
 impl Scheduler {
     /// Reads the items of the namespace's due report and sends the namespace
-    /// one operation for each item that is due now, each through the table
+    /// one job for each item that is due now, each through the table
     /// of sessions as the HTTP API sends a request.
     ///
     /// The round reads the report's two parts on their own, because it acts
     /// on each item on its own. The fold, compaction and retention items come
     /// from [`Maintenance::due_maintenance`](loonfs::Maintenance::due_maintenance),
-    /// whose failure is a failed `metadata` call that ends those operations,
+    /// whose failure is a failed `metadata` call that ends those jobs,
     /// and the index item comes from [`GrepIndexing::index_due`](super::GrepIndexing::index_due),
     /// whose failure is a failed `grep_index` call that ends only the index
-    /// work. Neither failure stops the other part's operations. A namespace
-    /// that the first read finds deleted or missing gets no operation and no
+    /// work. Neither failure stops the other part's jobs. A namespace
+    /// that the first read finds deleted or missing gets no job and no
     /// index read, and that isn't a failure.
     ///
-    /// A fold or a compaction unit gets a `metadata` operation. When the
+    /// A fold or a compaction unit gets a `metadata` job. When the
     /// runtime's writer sessions don't build (see
     /// [`LoonFs::writer_builds`](loonfs::LoonFs::writer_builds)), only a fold
     /// that is due now gets one, and the round reads no index item, so it
     /// opens no session for work that the session wouldn't do. A retention
     /// advance under the namespace's window that is due now, or whose time
-    /// has passed, gets an advance after the metadata operation. A time that
+    /// has passed, gets an advance after the metadata job. A time that
     /// has passed means that a commit old enough for the window is still in
     /// the WAL tail, where the fold is due too, and an advance reads only
     /// folded commits, so the advance moves the floor once the metadata
-    /// operation has folded that commit. Index work opens the namespace's
+    /// job has folded that commit. Index work opens the namespace's
     /// session and marks its index, so the session stays open after the
-    /// operation's handle is dropped and the session's next index step
+    /// job's handle is dropped and the session's next index step
     /// builds.
-    pub(super) async fn send_operations(&self, namespace_id: &NamespaceId) {
+    pub(super) async fn send_jobs(&self, namespace_id: &NamespaceId) {
         let inner = &self.inner;
         let Some(due) = self.read_due_maintenance(namespace_id).await else {
             return;
@@ -129,16 +129,16 @@ impl Scheduler {
         self.record_call(namespace_id, MaintenanceCall::GrepIndex, due)
     }
 
-    /// Sends one operation to the namespace through the table of sessions,
+    /// Sends one job to the namespace through the table of sessions,
     /// in the context of the runtime that the table opens sessions with, and
-    /// records its failure as a failed `call`. An operation whose session
+    /// records its failure as a failed `call`. A job whose session
     /// another writer fenced fails with `writer_fenced`, as a request does.
     /// After the [`Scheduler`] is stopped, sends nothing.
     async fn send<F>(
         &self,
         namespace_id: &NamespaceId,
         call: MaintenanceCall,
-        operation: impl FnOnce(WriterRequestHandle) -> F + Send,
+        job: impl FnOnce(WriterRequestHandle) -> F + Send,
     ) where
         F: Future<Output = loonfs::Result<()>> + Send,
     {
@@ -149,9 +149,9 @@ impl Scheduler {
         let sessions: Arc<dyn WriterSessions> = inner.namespaces.clone();
         let context = inner.namespaces.runtime().context();
         // Boxed so the spawned scheduler's `Send` check does not recurse
-        // through every engine future that the operation awaits.
+        // through every engine future that the job awaits.
         let result = contain(
-            run_as_writer(&sessions, namespace_id, context, operation)
+            run_as_writer(&sessions, namespace_id, context, job)
                 .boxed()
                 .map(|result| {
                     result.map_err(|error: loonfs::Error| CallFailure::error(error.code(), error))

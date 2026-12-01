@@ -44,8 +44,8 @@ async fn config_with_ssd_tier(store_root: &Path, ssd_root: &Path, writer_id: &st
     .await
     .expect("open the ssd tier");
     let mut config = test_config(store_root.to_path_buf(), writer_id, "ssd-tier");
-    config.scheduler.collection_pass = false;
-    config.scheduler.send_operations = false;
+    config.scheduler.makes_collection_pass = false;
+    config.scheduler.sends_jobs = false;
     config.metadata_cache = Some(MetadataCache::builder().ssd_segment_blocks(ssd).build());
     config
 }
@@ -146,8 +146,8 @@ async fn a_restarted_host_reads_its_metadata_blocks_from_the_ssd_tier() {
     second.shut_down().await;
 
     let mut without_tier = test_config(store_root.clone(), "ssd-tier-without", "ssd-tier");
-    without_tier.scheduler.collection_pass = false;
-    without_tier.scheduler.send_operations = false;
+    without_tier.scheduler.makes_collection_pass = false;
+    without_tier.scheduler.sends_jobs = false;
     let without_tier = start_graceful_server(without_tier).await;
     let cold = collect_path_entries(&without_tier.client, &listing, &Default::default())
         .await

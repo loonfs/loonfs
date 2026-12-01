@@ -141,7 +141,7 @@ fn the_config_defaults_are_the_crate_constants() {
         scheduler.idle_session_close_after_ms,
         DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS
     );
-    assert!(scheduler.collection_pass && scheduler.send_operations);
+    assert!(scheduler.makes_collection_pass && scheduler.sends_jobs);
 
     let http = HttpConfig::new("secret".into(), AuthPolicy::Open);
     assert!(http.serves_maintenance);
@@ -260,8 +260,8 @@ async fn shutdown_closes_admission_before_the_listener_and_folds_each_open_tail(
     let temp_dir = tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
     let config = SchedulerConfig {
-        collection_pass: false,
-        send_operations: false,
+        makes_collection_pass: false,
+        sends_jobs: false,
         ..SchedulerConfig::default()
     };
     let host = test_host(store.clone(), "folding-host", config).await;
@@ -454,8 +454,8 @@ async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
     // can't reach the deadline before the test moves it there.
     let shutdown_deadline_ms = 60_000;
     let config = SchedulerConfig {
-        collection_pass: false,
-        send_operations: false,
+        makes_collection_pass: false,
+        sends_jobs: false,
         ..SchedulerConfig::default()
     };
     let host = test_host(store.clone(), "parked-close-server", config).await;

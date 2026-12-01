@@ -692,8 +692,8 @@ async fn http_metadata_run_folds_a_tail_once_its_oldest_commit_reaches_the_serve
         let mut config = test_config(store_root, "loonfs-server-fold-age", key_prefix);
         config.runtime.fold_age_ms =
             std::num::NonZeroU64::new(fold_age_ms).expect("a nonzero fold age");
-        config.scheduler.collection_pass = false;
-        config.scheduler.send_operations = false;
+        config.scheduler.makes_collection_pass = false;
+        config.scheduler.sends_jobs = false;
         let harness = start_server(config).await;
         let response = harness
             .client
@@ -754,8 +754,8 @@ async fn http_snapshot_manifest_consumption_is_strict_when_manifest_is_corrupted
         "loonfs-server-maintenance-corrupt",
         "http-maintenance-corrupt",
     );
-    warm_config.scheduler.collection_pass = false;
-    warm_config.scheduler.send_operations = false;
+    warm_config.scheduler.makes_collection_pass = false;
+    warm_config.scheduler.sends_jobs = false;
     let harness = start_server(warm_config).await;
     // A new server must read the corrupted manifest; the first server has a valid cached snapshot.
     let mut cold_config = test_config(
@@ -763,8 +763,8 @@ async fn http_snapshot_manifest_consumption_is_strict_when_manifest_is_corrupted
         "loonfs-server-cold-reader",
         "http-maintenance-corrupt",
     );
-    cold_config.scheduler.collection_pass = false;
-    cold_config.scheduler.send_operations = false;
+    cold_config.scheduler.makes_collection_pass = false;
+    cold_config.scheduler.sends_jobs = false;
     let cold = start_server(cold_config).await;
     let client = harness.client.clone();
     let cold_client = cold.client.clone();

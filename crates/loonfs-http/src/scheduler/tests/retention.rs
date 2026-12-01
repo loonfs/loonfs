@@ -1,4 +1,4 @@
-//! The retention advance that a round's operations make under each
+//! The retention advance that a round's jobs make under each
 //! namespace's retention window.
 
 use super::{
@@ -339,20 +339,20 @@ async fn session_steps_never_advance_the_floor_and_the_next_round_does() {
     assert_eq!(
         server.diagnostics(&namespace_id).await.retention_floor_seq,
         seq,
-        "the round's operation advances it"
+        "the round's job advances it"
     );
     drop(held);
 }
 
-/// Checks that an operation whose session another writer fenced fails with
+/// Checks that a job whose session another writer fenced fails with
 /// `writer_fenced`, as a request does, and that the host doesn't claim the
 /// namespace back. Another runtime claims a namespace whose open session has
 /// a folded commit older than the window. Whether or not the open session has
-/// seen the claim, the round's operations are refused: the floor stays, the
+/// seen the claim, the round's jobs are refused: the floor stays, the
 /// writer epoch stays the other runtime's, the round records a failed call,
 /// and the fenced session stays in the table.
 #[tokio::test]
-async fn a_fenced_operation_fails_and_the_host_claims_nothing() {
+async fn a_fenced_job_fails_and_the_host_claims_nothing() {
     for fence_found in [false, true] {
         let directory = tempdir().expect("tempdir");
         let store: SharedObjectStore = local_store(directory.path());
@@ -432,7 +432,7 @@ async fn a_fenced_operation_fails_and_the_host_claims_nothing() {
 }
 
 /// Checks that a round sends a namespace whose only commit older than the
-/// window is still in the WAL tail its `metadata` operation and then its
+/// window is still in the WAL tail its `metadata` job and then its
 /// advance, so the fold publishes the commit and the advance moves the floor
 /// to it in one round. The due report shows the advance due at a time that
 /// has passed, because the advance reads only folded commits.
@@ -470,26 +470,26 @@ async fn a_round_folds_an_expired_commit_in_the_tail_and_advances_the_floor_to_i
     assert_eq!(
         server.retention_floor(&namespace_id).await,
         seq,
-        "the metadata operation folds the commit, and the advance moves the floor to it"
+        "the metadata job folds the commit, and the advance moves the floor to it"
     );
     for call in MaintenanceCall::ALL {
         assert_eq!(server.call_failures(call), 0, "{call:?}");
     }
 }
 
-/// Checks that a round without operations moves no floor, opens no session
+/// Checks that a round without jobs moves no floor, opens no session
 /// and puts no manifest or WAL object, though a namespace has a folded commit
 /// older than the window and a tail past the fold age, and that it still
 /// collects the namespace.
 #[tokio::test]
-async fn a_round_without_operations_moves_no_floor_and_opens_no_session() {
+async fn a_round_without_jobs_moves_no_floor_and_opens_no_session() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("local store"),
         KeyPredicate::any(),
     ));
     let mut config = retention_config(Some(WINDOW_MS));
-    config.scheduler.send_operations = false;
+    config.scheduler.sends_jobs = false;
     let server = SchedulerServer::start(store.clone(), &config, START_MS).await;
     let namespace_id = namespace_id("left-alone");
     server

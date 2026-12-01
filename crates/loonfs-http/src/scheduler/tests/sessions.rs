@@ -381,12 +381,12 @@ async fn a_metadata_step_waits_for_the_sessions_fold_instead_of_folding_the_tail
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a round's operations fold every tail past the fold age: the
+/// Checks that a round's jobs fold every tail past the fold age: the
 /// tail of a held session with a writer position, the tail of a held session
 /// without a position, and the tail of a namespace without a session. The
 /// session without a position never published, so the session steps run no
 /// metadata step for it, and its tail, which an earlier writer left, waits
-/// for the round's `metadata` operation.
+/// for the round's `metadata` job.
 #[tokio::test]
 async fn a_round_folds_every_tail_past_the_fold_age() {
     let directory = tempdir().expect("tempdir");
@@ -1102,11 +1102,10 @@ async fn session_steps_see_a_session_as_idle_exactly_when_the_runtime_timer_does
 }
 
 /// Checks that the scheduler of a host whose rounds neither collect nor send
-/// operations, such as the reference server with `collection_pass = false`
-/// and `send_operations = false`, closes a session that
-/// ends early without a store request, folds an open session's tail as its
-/// writer before the session passes `idle_session_close_after_ms`, and that
-/// its round lists nothing.
+/// jobs, with `makes_collection_pass = false` and `sends_jobs = false`,
+/// closes a session that ends early without a store request, folds an open
+/// session's tail as its writer before the session passes
+/// `idle_session_close_after_ms`, and that its round lists nothing.
 #[tokio::test]
 async fn a_scheduler_without_rounds_closes_idle_and_ended_sessions_without_store_requests() {
     let directory = tempdir().expect("tempdir");
@@ -1115,8 +1114,8 @@ async fn a_scheduler_without_rounds_closes_idle_and_ended_sessions_without_store
         KeyPredicate::any(),
     ));
     let mut config = scheduler_config(None);
-    config.scheduler.collection_pass = false;
-    config.scheduler.send_operations = false;
+    config.scheduler.makes_collection_pass = false;
+    config.scheduler.sends_jobs = false;
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
     let namespaces = &server.scheduler.inner.namespaces;
 

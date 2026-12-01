@@ -142,7 +142,7 @@ The reference server runs `GrepWorker` from its maintenance scheduler, alongside
 
 The index step is one of the steps that the scheduler runs for each open writer session every maintenance interval, as [Maintenance hosting](maintenance-hosting.md) describes. The scheduler runs the step when the session's entry is marked dirty or the index is behind the session's last published sequence, so a commit through that server is indexed within seconds. Enabling the index marks the entry dirty, so the scheduler starts the backfill within one maintenance interval. Queries don't schedule any work.
 
-A query-only server doesn't build indexes, and it rejects index mutations. No grep operation lists namespaces. The scheduler's round lists them from the store, and on a server that builds the index and sends operations, it opens the session of each namespace whose due report shows index work, so the session's index step builds it.
+A query-only server doesn't build indexes, and it rejects index mutations. No grep operation lists namespaces. The scheduler's round lists them from the store, and on a server that builds the index and sends jobs, it opens the session of each namespace whose due report shows index work, so the session's index step builds it.
 
 Embedded CLI profiles don't run any index work after a write. `loonfs maintenance index enable` captures a target sequence and runs bounded steps, chosen the same way as the scheduler's, until the index reaches it. Later writes to the namespace don't extend that target. The command has these options:
 

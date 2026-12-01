@@ -13,14 +13,14 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 
-/// Checks that a round's operations on a namespace whose session steps are
+/// Checks that a round's jobs on a namespace whose session steps are
 /// running go through the same session beside the steps. The round reads the
 /// namespace's due report while the step's fold is parked, its `metadata`
-/// operation waits for that fold in the session instead of skipping the
+/// job waits for that fold in the session instead of skipping the
 /// namespace, and its advance then moves the floor in the same session,
 /// without a claim, in the same round.
 #[tokio::test]
-async fn an_operation_runs_through_a_session_beside_its_running_step() {
+async fn a_job_runs_through_a_session_beside_its_running_step() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = namespace_id("beside-a-step");
     let namespace_prefix = loonfs_objectstore::keys::namespace_prefix(&namespace_id);
@@ -126,7 +126,7 @@ async fn an_operation_runs_through_a_session_beside_its_running_step() {
             .expect("the head")
             .writer_epoch,
         epoch,
-        "the operations run in the session that the steps use, so nothing claims"
+        "the jobs run in the session that the steps use, so nothing claims"
     );
     for call in MaintenanceCall::ALL {
         assert_eq!(server.call_failures(call), 0, "{call:?}");

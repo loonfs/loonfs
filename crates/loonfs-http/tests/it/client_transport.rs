@@ -16,8 +16,8 @@ async fn client_streams_uploads_and_downloads_through_the_server_router() {
         "client-router",
         "client-router",
     );
-    config.scheduler.collection_pass = false;
-    config.scheduler.send_operations = false;
+    config.scheduler.makes_collection_pass = false;
+    config.scheduler.sends_jobs = false;
     config.grep = GrepMode::Disabled;
     let (router, state) = app(config).await;
     let service = tower::service_fn(move |request: http::Request<Body>| {
