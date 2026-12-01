@@ -28,7 +28,7 @@ enum Close {
     /// writer position, so its metadata waits for a `metadata` operation.
     Idle { metadata_settled: bool },
     /// The session can't maintain its namespace any more, because it was
-    /// closed or fenced, or its namespace is gone.
+    /// closed, or its namespace is gone.
     Ended,
 }
 
@@ -95,9 +95,11 @@ impl Scheduler {
     /// fold age that its last step reported, whatever the position (see
     /// [`metadata_due`]). A session without a position isn't writing,
     /// so otherwise its namespace's metadata waits for a `metadata`
-    /// operation, as a namespace without a session does. A session that was closed or
-    /// fenced, or whose namespace is gone, closes as soon as no caller has its
-    /// handle. The metadata step runs on the session's writable handle, which
+    /// operation, as a namespace without a session does. A session that was
+    /// closed, or whose namespace is gone, closes as soon as no caller has its
+    /// handle. A session that another writer fenced gets no step and no
+    /// close, so it stays in the table and the host doesn't claim the
+    /// namespace back (see [`Namespaces`](crate::Namespaces)). The metadata step runs on the session's writable handle, which
     /// the step clones only while the session is open and drops before the
     /// close step.
     ///
@@ -114,7 +116,8 @@ impl Scheduler {
             (
                 match held.session() {
                     HeldSession::Open(writer) => Some(writer),
-                    HeldSession::Fenced | HeldSession::Ending => None,
+                    HeldSession::Fenced => return,
+                    HeldSession::Ending => None,
                 },
                 held.handle.last_published_seq(),
                 positioned,

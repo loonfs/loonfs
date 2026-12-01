@@ -702,11 +702,12 @@ async fn idle_sessions_close_only_after_the_idle_threshold_and_all_callers_relea
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that the session steps close a session that another writer fenced
-/// once no caller has its handle, without a store request, and that they
-/// close the session of a namespace that the session deleted.
+/// Checks that the session steps leave a session that another writer fenced
+/// in the table, without a store request, whether or not a caller has its
+/// handle, and that they close the session of a namespace that the session
+/// deleted.
 #[tokio::test]
-async fn session_steps_close_a_fenced_session_and_the_session_of_a_deleted_namespace() {
+async fn session_steps_keep_a_fenced_session_and_close_the_session_of_a_deleted_namespace() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
@@ -747,20 +748,19 @@ async fn session_steps_close_a_fenced_session_and_the_session_of_a_deleted_names
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert_eq!(
-        held_ids(namespaces),
-        std::slice::from_ref(&fenced),
-        "the caller's handle keeps the fenced session open"
-    );
-    assert!(
-        store.take().is_empty(),
-        "the session steps run no metadata step for a fenced session"
-    );
     drop(held);
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert!(held_ids(namespaces).is_empty(), "the fenced session closes");
+    assert_eq!(
+        held_ids(namespaces),
+        std::slice::from_ref(&fenced),
+        "the fenced session stays"
+    );
+    assert!(
+        store.take().is_empty(),
+        "the session steps run no step for a fenced session"
+    );
 
     let held = namespaces.open(&deleted).await.expect("open");
     held.delete().await.expect("delete the namespace");
@@ -768,8 +768,9 @@ async fn session_steps_close_a_fenced_session_and_the_session_of_a_deleted_names
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert!(
-        held_ids(namespaces).is_empty(),
+    assert_eq!(
+        held_ids(namespaces),
+        std::slice::from_ref(&fenced),
         "the session of a deleted namespace closes"
     );
     assert_eq!(server.call_failures(MaintenanceCall::Metadata), 0);
@@ -849,14 +850,15 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_for_the_steps() {
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a session whose namespace another runtime deleted closes
-/// after its index step finds the deleting runtime's claim, though its
+/// Checks that a session whose namespace another runtime deleted is fenced
+/// when its index step finds the deleting runtime's claim, though its
 /// position shows no metadata work, so the metadata step doesn't see the
 /// deletion. The index step returns `writer_fenced`, as a commit of the
 /// session would, and not `namespace_deleted`, because the deletion claimed
-/// a higher writer epoch before it published the tombstone.
+/// a higher writer epoch before it published the tombstone. The fenced
+/// session then gets no step and stays in the table.
 #[tokio::test]
-async fn a_session_closes_after_its_index_step_finds_another_runtimes_deletion() {
+async fn a_session_stays_fenced_after_its_index_step_finds_another_runtimes_deletion() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let config = scheduler_config(Some(GrepWorkerConfig::default()));
@@ -896,10 +898,12 @@ async fn a_session_closes_after_its_index_step_finds_another_runtimes_deletion()
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert!(
-        held_ids(namespaces).is_empty(),
-        "the fenced session of a deleted namespace closes"
+    assert_eq!(
+        held_ids(namespaces),
+        std::slice::from_ref(&namespace_id),
+        "the fenced session stays"
     );
+    assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), 1);
     other.shutdown().await.expect("shutdown other");
     server.runtime.shutdown().await.expect("shutdown");
 }
@@ -1220,7 +1224,7 @@ async fn a_steps_handle_on_a_session_that_the_table_closed_publishes_nothing() {
             .clone();
     assert_matches!(
         namespaces
-            .release(&namespace_id)
+            .close(&namespace_id)
             .await
             .expect("the table closes the session"),
         Some(_)
@@ -1263,11 +1267,11 @@ async fn writer_epoch(store: &SharedObjectStore, namespace_id: &loonfs::Namespac
         .0
 }
 
-/// Checks that a release whose caller is dropped after its close began
+/// Checks that a close whose caller is dropped after its close began
 /// still ends the session and removes the table's entry, so the session
 /// steps that follow find nothing to close and record no failed call.
 #[tokio::test]
-async fn a_release_whose_caller_is_dropped_still_removes_the_entry() {
+async fn a_close_whose_caller_is_dropped_still_removes_the_entry() {
     let blocking = Arc::new(BlockingStore::new(
         MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
         KeyPredicate::family(loonfs_objectstore::layout::DurableObjectFamily::WalObject),
@@ -1276,7 +1280,7 @@ async fn a_release_whose_caller_is_dropped_still_removes_the_entry() {
     let config = scheduler_config(None);
     let server = SchedulerServer::start(blocking.clone(), &config, 0).await;
     let namespaces = &server.scheduler.inner.namespaces;
-    let namespace_id = namespace_id("dropped-release");
+    let namespace_id = namespace_id("dropped-close");
     server
         .runtime
         .create_namespace(&namespace_id, &test_actor())
@@ -1292,9 +1296,9 @@ async fn a_release_whose_caller_is_dropped_still_removes_the_entry() {
         async move { held.put_file("/b", b"b", &test_actor()).await }
     });
     blocking.wait_until_blocked().await;
-    let mut releasing = Box::pin(namespaces.release(&namespace_id));
-    assert!(futures::poll!(releasing.as_mut()).is_pending());
-    drop(releasing);
+    let mut closing = Box::pin(namespaces.close(&namespace_id));
+    assert!(futures::poll!(closing.as_mut()).is_pending());
+    drop(closing);
     drop(held);
 
     blocking.release();
@@ -1322,17 +1326,17 @@ async fn a_release_whose_caller_is_dropped_still_removes_the_entry() {
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Pins what a server's round does after the server released a namespace:
-/// the release folded the tail, so a round finds no fold due, even after
+/// Pins what a server's round does after the server closed a namespace:
+/// the close folded the tail, so a round finds no fold due, even after
 /// the fold age has passed since the last commit, and claims nothing. A
 /// round still claims a namespace that has work due.
 #[tokio::test]
-async fn a_round_after_a_release_finds_no_fold_due_and_claims_nothing() {
+async fn a_round_after_a_close_finds_no_fold_due_and_claims_nothing() {
     let store: SharedObjectStore = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
     let config = scheduler_config(None);
     let server = SchedulerServer::start(store.clone(), &config, DAY_MS).await;
     let namespaces = &server.scheduler.inner.namespaces;
-    let namespace_id = namespace_id("swept-after-release");
+    let namespace_id = namespace_id("swept-after-close");
     server
         .runtime
         .create_namespace(&namespace_id, &test_actor())
@@ -1346,22 +1350,22 @@ async fn a_round_after_a_release_finds_no_fold_due_and_claims_nothing() {
         .await
         .expect("claim and commit");
     let report = namespaces
-        .release(&namespace_id)
+        .close(&namespace_id)
         .await
-        .expect("release")
+        .expect("close")
         .expect("an open session");
     assert!(
         report.closed.is_some_and(|closed| closed.tail_folded),
         "{report:?}"
     );
     assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
-    let released_epoch = writer_epoch(&store, &namespace_id).await;
+    let epoch_at_close = writer_epoch(&store, &namespace_id).await;
 
     server.clock.advance_ms(fold_age_ms(&config));
     assert!(server.scheduler.run_round().await.complete);
     assert_eq!(
         writer_epoch(&store, &namespace_id).await,
-        released_epoch,
+        epoch_at_close,
         "a round after the fold age claims nothing"
     );
     assert!(

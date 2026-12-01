@@ -1374,7 +1374,7 @@ completion
 In milliseconds:
 
 ```text
-CONTENT_RECLAMATION_GRACE_WINDOW_MS
+COMPLETED_CONTENT_GRACE_MS
     >= COMPLETED_UPLOAD_RECEIPT_WINDOW_MS
        + CONTENT_RECEIPT_TTL_MS
        + PUBLICATION_COMPLETION_BOUND_MS
@@ -2267,7 +2267,7 @@ Completed-content grace uses its own constant below, not `T`. Changing any publi
 | `COMPLETED_UPLOAD_RECEIPT_WINDOW_MS` | 604,800,000 | 7-day window during which completed uploads can issue new receipts. |
 | `CONTENT_RECEIPT_TTL_MS` | 3,600,000 | 1-hour receipt token lifetime. |
 | `COMPLETED_UPLOAD_ADMISSION_WINDOW_MS` | 608,400,000 | Receipt issuance window plus final token lifetime. |
-| `CONTENT_RECLAMATION_GRACE_WINDOW_MS` | 691,200,000 | 8-day completed-content grace, at least the admission window plus `PUBLICATION_COMPLETION_BOUND_MS`. |
+| `COMPLETED_CONTENT_GRACE_MS` | 691,200,000 | 8-day completed-content grace, at least the admission window plus `PUBLICATION_COMPLETION_BOUND_MS`. |
 | `OWNED_STAGING_ADMISSION_WINDOW_MS` | 84,900,000 | 23 hours 35 minutes (`GC_GRACE_WINDOW_MS` minus `PUBLICATION_COMPLETION_BOUND_MS`), during which a commit admits content that an embedded runtime wrote itself. |
 
 [Upload-session cleanup](#116-upload-session-cleanup) details how the 8-day completed-content grace covers every receipt and in-flight publication. Reaching that age never deletes referenced content.

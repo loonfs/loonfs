@@ -189,12 +189,8 @@ async fn a_collection_that_stops_between_the_two_deletes_leaves_an_outcome_the_n
         .expect("complete");
     commit_upload(&store, &namespace_id, "/committed.txt", completed.prepared).await;
     let content_key = content_blob(&pool_id, &content_ref.content_id);
-    let past_grace = now_after_newest_object(
-        &store,
-        &namespace_id,
-        CONTENT_RECLAMATION_GRACE_WINDOW_MS + 1,
-    )
-    .await;
+    let past_grace =
+        now_after_newest_object(&store, &namespace_id, COMPLETED_CONTENT_GRACE_MS + 1).await;
 
     upload_deletes.store(0, Ordering::SeqCst);
     store.fail_next(1);
@@ -389,12 +385,9 @@ async fn an_abort_stalled_across_a_collection_that_deleted_a_completed_session_k
             completed.prepared,
         )
         .await;
-        let past_grace = now_after_newest_object(
-            store.inner(),
-            &namespace_id,
-            CONTENT_RECLAMATION_GRACE_WINDOW_MS + 1,
-        )
-        .await;
+        let past_grace =
+            now_after_newest_object(store.inner(), &namespace_id, COMPLETED_CONTENT_GRACE_MS + 1)
+                .await;
         let report = collect_at(store.inner(), &pool_id, past_grace)
             .await
             .expect("a collection deletes the completed session");
@@ -455,7 +448,7 @@ async fn upload_completion_wins_before_gc_abort_and_the_session_is_retained() {
     assert_eq!(report.retained.upload_session_window, 1);
     assert_eq!(
         report.next_reclamation_at_ms,
-        Some(inside.now_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS),
+        Some(inside.now_ms + COMPLETED_CONTENT_GRACE_MS),
         "the losing abort keeps the session for the completed-content grace"
     );
     let session = read_upload_session(&store, &pool_id, &upload_id)

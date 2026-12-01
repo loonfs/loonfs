@@ -1,14 +1,14 @@
-//! The snapshot inventory, maintenance jobs, the release of a writer
+//! The snapshot inventory, maintenance jobs, the close of a writer
 //! session, store probes, and grep maintenance.
 
 use crate::operations;
 use crate::transport::QueryBuilder;
 use crate::{Client, ClientError, Result};
 use loonfs_types::{
-    AdvanceRetentionRequest, AdvanceRetentionResponse, DueMaintenanceResponse, GcRequest,
-    GcResponse, InstallBuild, InstallRequest, InstallResponse, ListSnapshotRecordsResponse,
-    MetadataMaintenanceRequest, MetadataMaintenanceResponse, NamespaceDiagnostics, NamespaceId,
-    PageRequest, Pager, PoolGcResponse, PoolId, ReleaseWriterSessionResponse, RetentionWindow,
+    AdvanceRetentionRequest, AdvanceRetentionResponse, CloseWriterSessionResponse,
+    DueMaintenanceResponse, GcRequest, GcResponse, InstallBuild, InstallRequest, InstallResponse,
+    ListSnapshotRecordsResponse, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
+    NamespaceDiagnostics, NamespaceId, PageRequest, Pager, PoolGcResponse, PoolId, RetentionWindow,
     RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
     RunPoolMaintenanceJobResponse, SetRetentionWindowRequest, SetRetentionWindowResponse,
     SnapshotId, SnapshotRecord,
@@ -134,25 +134,25 @@ impl Client {
     /// first.
     /// Idempotent.
     ///
-    /// The server runs the release's drain without its request deadline, so
-    /// the client sends the release without the operation deadline. An
+    /// The server runs the close's drain without its request deadline, so
+    /// the client sends the request without the operation deadline. An
     /// attempt ends after 60 seconds in which the server sends nothing, or at
-    /// the configured request timeout, and the client then sends the release
+    /// the configured request timeout, and the client then sends the request
     /// again, up to 4 attempts in all, with backoffs of at most 250, 500 and
-    /// 1,000 ms. A release sent again joins the close that's running, or
-    /// returns `not_writer` once that close has ended, which for a caller
-    /// that moves the namespace means the same as `released` (this server has
+    /// 1,000 ms. A request sent again joins the close that's running, or
+    /// returns `not_open` once that close has ended, which for a caller
+    /// that moves the namespace means the same as `closed` (this server has
     /// no open session for it). So without a request timeout, the client
     /// waits at most about 242 seconds before it returns the timeout.
-    pub async fn release_writer_session(
+    pub async fn close_writer_session(
         &self,
         namespace_id: &NamespaceId,
-    ) -> Result<ReleaseWriterSessionResponse> {
+    ) -> Result<CloseWriterSessionResponse> {
         let url = format!(
-            "{}/v0/maintenance/namespaces/{namespace_id}/release",
+            "{}/v0/maintenance/namespaces/{namespace_id}/writer_session/close",
             self.base_url
         );
-        self.send_json(self.request(operations::RELEASE_WRITER_SESSION, &url))
+        self.send_json(self.request(operations::CLOSE_WRITER_SESSION, &url))
             .await
     }
 

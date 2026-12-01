@@ -15,7 +15,7 @@ use super::handlers_inodes::{
     list_file_revisions_by_inode, list_inode_children,
 };
 use super::handlers_maintenance::{
-    get_due_maintenance, release_writer_session, run_maintenance_job, run_pool_maintenance_job,
+    close_writer_session, get_due_maintenance, run_maintenance_job, run_pool_maintenance_job,
 };
 use super::handlers_metrics::get_metrics;
 use super::handlers_namespace::{
@@ -198,8 +198,8 @@ routes! {
         GET get_snapshot_record,
     },
     "/v0/maintenance/namespaces/{namespace_id}/jobs" => { POST run_maintenance_job [deadline_exempt] },
-    "/v0/maintenance/namespaces/{namespace_id}/release" => {
-        POST release_writer_session [deadline_exempt],
+    "/v0/maintenance/namespaces/{namespace_id}/writer_session/close" => {
+        POST close_writer_session [deadline_exempt],
     },
     "/v0/maintenance/pools/{pool_id}/jobs" => { POST run_pool_maintenance_job [deadline_exempt] },
     // The one maintenance route whose subject is the store rather than a

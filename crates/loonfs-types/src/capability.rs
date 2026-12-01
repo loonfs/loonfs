@@ -120,7 +120,7 @@ limit_keys! {
     LIMIT_PAGINATION_DEFAULT_LIMIT = "pagination.default_limit";
     /// Advisory capability key for the default page size of namespace listing
     /// when callers omit `limit`.
-    LIMIT_PAGINATION_NAMESPACES_DEFAULT_LIMIT = "pagination.namespaces_default_limit";
+    LIMIT_PAGINATION_NAMESPACES_DEFAULT_LIMIT = "pagination.namespaces.default_limit";
     /// Advisory capability key for the largest page size accepted by a deployment.
     LIMIT_PAGINATION_MAX_LIMIT = "pagination.max_limit";
     /// Advisory limit: files a plan-less `allow_scan` grep will scan before
@@ -269,7 +269,7 @@ mod tests {
             Some(&u64::from(DEFAULT_PAGE_LIMIT))
         );
         assert_eq!(
-            limits.get("pagination.namespaces_default_limit"),
+            limits.get("pagination.namespaces.default_limit"),
             Some(&u64::from(crate::DEFAULT_NAMESPACE_PAGE_LIMIT))
         );
         assert_eq!(

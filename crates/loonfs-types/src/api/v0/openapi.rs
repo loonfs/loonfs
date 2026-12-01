@@ -43,7 +43,7 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     named.composite::<GrepIndex, GrepIndexStatus>("status", Some("unknown"));
     named.composite::<StoreProbeCheck, StoreProbeCheckOutcome>("outcome", Some("unknown"));
     named.composite::<NextMergeRangeResponse, NextMergeRangeOutcome>("outcome", Some("unknown"));
-    named.composite::<ReleaseWriterSessionResponse, ReleaseWriterSessionOutcome>(
+    named.composite::<CloseWriterSessionResponse, CloseWriterSessionOutcome>(
         "outcome",
         Some("unknown"),
     );

@@ -87,7 +87,6 @@ async fn assert_old_handle_refuses_submission(delete: bool) {
     let first_error = discover_fence(&old).await;
     writer.drain().await.expect("fenced work ends");
     let publisher = &old.session().publisher;
-    assert!(writer.mode.publisher.live_publisher(old.id()).is_none());
     let replacement = writer.open_namespace(old.id()).expect("replacement");
     assert!(!Arc::ptr_eq(
         &publisher.state,
@@ -191,7 +190,7 @@ async fn a_fenced_session_cancels_its_compaction_unit_and_records_one_displaceme
     let (writer, old, recorder) = superseded_session(store).await;
     let publisher = &old.session().publisher;
     assert!(!publisher.stop.is_cancelled());
-    assert_eq!(counter(&recorder, "loonfs.publisher.displacements"), 0);
+    assert_eq!(counter(&recorder, "loonfs.publisher.sessions_fenced"), 0);
     discover_fence(&old).await;
     assert!(
         publisher.stop.is_cancelled(),
@@ -200,7 +199,7 @@ async fn a_fenced_session_cancels_its_compaction_unit_and_records_one_displaceme
     // A later unit of the fenced session finds the same fence, and the
     // session's displacement stays recorded once.
     discover_fence(&old).await;
-    assert_eq!(counter(&recorder, "loonfs.publisher.displacements"), 1);
+    assert_eq!(counter(&recorder, "loonfs.publisher.sessions_fenced"), 1);
     writer.shutdown().await.expect("shutdown");
 }
 
@@ -244,15 +243,19 @@ async fn a_candidate_charged_before_fencing_is_refused_at_queue_insertion() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that a commit queued behind the unit that finds the fence is
+/// refused with the fence, that an open is refused while that work runs, and
+/// that the fenced session leaves the table with its last handle.
 #[tokio::test]
-async fn queued_work_keeps_a_fenced_session_registered_until_it_settles() {
+async fn a_fenced_session_refuses_its_queued_work_and_leaves_with_its_last_handle() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
     let (writer, old, _) = superseded_session(store.clone()).await;
-    let publisher = &old.session().publisher;
+    let namespace_id = old.id().clone();
+    let publisher = &old.session().publisher.clone();
     let engine = publisher.engine.lock().await;
     let mut discovery = Box::pin(discover_fence(&old));
     assert!(futures::poll!(discovery.as_mut()).is_pending());
@@ -304,10 +307,20 @@ async fn queued_work_keeps_a_fenced_session_registered_until_it_settles() {
         .expect("shutdown drains queued work")
         .expect("shutdown");
     assert_no_work(publisher);
-    assert!(writer.mode.publisher.live_publisher(old.id()).is_none());
+    assert!(writer
+        .mode
+        .publisher
+        .live_publisher(&namespace_id)
+        .is_some());
+    drop(old);
+    assert!(writer
+        .mode
+        .publisher
+        .live_publisher(&namespace_id)
+        .is_none());
     assert_eq!(store.counts(), requests);
     assert_eq!(
-        publisher.context.admission.namespace_usage(old.id()),
+        publisher.context.admission.namespace_usage(&namespace_id),
         (0, 0)
     );
     assert_eq!(
@@ -329,7 +342,7 @@ async fn a_fold_that_loses_its_put_to_a_claim_is_fenced_and_records_one_displace
     let error = old.fold_wal().await.expect_err("the fold loses its put");
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
     assert!(publisher.stop.is_cancelled());
-    assert_eq!(counter(&recorder, "loonfs.publisher.displacements"), 1);
+    assert_eq!(counter(&recorder, "loonfs.publisher.sessions_fenced"), 1);
     writer.shutdown().await.expect("shutdown");
 }
 
@@ -390,6 +403,6 @@ async fn a_compaction_unit_that_loses_its_put_to_a_claim_is_fenced_and_records_o
         "the compaction unit failed, not a fold"
     );
     assert!(publisher.stop.is_cancelled());
-    assert_eq!(counter(&recorder, "loonfs.publisher.displacements"), 1);
+    assert_eq!(counter(&recorder, "loonfs.publisher.sessions_fenced"), 1);
     writer.shutdown().await.expect("shutdown");
 }

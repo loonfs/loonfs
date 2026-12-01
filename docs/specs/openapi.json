@@ -251,6 +251,76 @@
         ],
         "type": "string"
       },
+      "CloseWriterSessionOutcomeClosed": {
+        "description": "The server had an open writer session for the namespace and closed it.",
+        "properties": {
+          "drained_commits": {
+            "description": "The number of commits that the session had admitted and that the close waited for.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "The namespace whose writer session the request closed."
+          },
+          "outcome": {
+            "enum": [
+              "closed"
+            ],
+            "type": "string"
+          },
+          "tail_folded": {
+            "description": "Whether the close left the namespace's WAL tail folded, so the next writer replays\nno commit of this server. `false` when the close's fold failed, and when the\nsession had no position or lost its writer epoch, so the close didn't fold. A\nsession has no position when it hasn't published since it opened, or when it dropped\nits position after a put whose outcome is unknown or a failed load. The move is safe\neither way, because the next writer's claim fences this server, and that writer\nreplays the tail that the close left.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "drained_commits",
+          "tail_folded",
+          "outcome",
+          "namespace_id"
+        ],
+        "type": "object"
+      },
+      "CloseWriterSessionOutcomeNotOpen": {
+        "description": "The server had no open writer session for the namespace, or another writer fenced the\nsession before the close or during it. A close that finds no session changes\nnothing, and a close that finds a fenced session drops it, so the server's next write\nopens a new session, which claims the namespace.",
+        "properties": {
+          "namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "The namespace whose writer session the request closed."
+          },
+          "outcome": {
+            "enum": [
+              "not_open"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "namespace_id"
+        ],
+        "type": "object"
+      },
+      "CloseWriterSessionResponse": {
+        "description": "The result of closing the server's writer session of a namespace.",
+        "discriminator": {
+          "mapping": {
+            "closed": "#/components/schemas/CloseWriterSessionOutcomeClosed",
+            "not_open": "#/components/schemas/CloseWriterSessionOutcomeNotOpen"
+          },
+          "propertyName": "outcome"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/CloseWriterSessionOutcomeClosed"
+          },
+          {
+            "$ref": "#/components/schemas/CloseWriterSessionOutcomeNotOpen"
+          }
+        ]
+      },
       "Commit": {
         "description": "One commit, including its identity and the events it applied.",
         "properties": {
@@ -1462,6 +1532,10 @@
           "source_namespace_id": {
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The fork of a refused merge: the fork whose range conflicts, or whose range starts below\nits own retention floor."
+          },
+          "source_retention_floor_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The fork's own retention floor, when a merge's range starts below it."
           },
           "split_at_seq": {
             "$ref": "#/components/schemas/CommitSeq",
@@ -4063,7 +4137,7 @@
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The fork whose commits the merge applies. It has to be a fork of the namespace that the\nrequest merges into."
           },
-          "through_seq": {
+          "source_through_seq": {
             "$ref": "#/components/schemas/CommitSeq",
             "description": "The fork sequence that the merge applies the fork's commits through. Without it, the merge\napplies them through the fork's head."
           }
@@ -4524,10 +4598,6 @@
             ],
             "type": "string"
           },
-          "retention_floor_seq": {
-            "$ref": "#/components/schemas/CommitSeq",
-            "description": "The fork's retention floor, which is above `next_after_seq`."
-          },
           "source_head_seq": {
             "$ref": "#/components/schemas/CommitSeq",
             "description": "The fork's head sequence when the server read it."
@@ -4535,11 +4605,15 @@
           "source_namespace_id": {
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The fork whose next merge range was queried."
+          },
+          "source_retention_floor_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The fork's retention floor, which is above `next_after_seq`."
           }
         },
         "required": [
           "next_after_seq",
-          "retention_floor_seq",
+          "source_retention_floor_seq",
           "outcome",
           "namespace_id",
           "source_namespace_id",
@@ -4947,76 +5021,6 @@
         ],
         "type": "object"
       },
-      "ReleaseWriterSessionOutcomeNotWriter": {
-        "description": "The server had no open writer session for the namespace, or another writer fenced the\nsession during the release. A release that finds no open session changes nothing.",
-        "properties": {
-          "namespace_id": {
-            "$ref": "#/components/schemas/NamespaceId",
-            "description": "The namespace whose writer session the request released."
-          },
-          "outcome": {
-            "enum": [
-              "not_writer"
-            ],
-            "type": "string"
-          }
-        },
-        "required": [
-          "outcome",
-          "namespace_id"
-        ],
-        "type": "object"
-      },
-      "ReleaseWriterSessionOutcomeReleased": {
-        "description": "The server had an open writer session for the namespace and closed it.",
-        "properties": {
-          "drained_commits": {
-            "description": "The number of commits that the session had admitted and that the release waited for.",
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "namespace_id": {
-            "$ref": "#/components/schemas/NamespaceId",
-            "description": "The namespace whose writer session the request released."
-          },
-          "outcome": {
-            "enum": [
-              "released"
-            ],
-            "type": "string"
-          },
-          "tail_folded": {
-            "description": "Whether the release left the namespace's WAL tail folded, so the next writer replays\nno commit of this server. `false` when the release's fold failed, and when the\nsession had no position or lost its writer epoch, so the release didn't fold. A\nsession has no position when it hasn't published since it opened, or when it dropped\nits position after a put whose outcome is unknown or a failed load. The move is safe\neither way, because the next writer's claim fences this server, and that writer\nreplays the tail that the release left.",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "drained_commits",
-          "tail_folded",
-          "outcome",
-          "namespace_id"
-        ],
-        "type": "object"
-      },
-      "ReleaseWriterSessionResponse": {
-        "description": "The result of releasing the server's writer session of a namespace.",
-        "discriminator": {
-          "mapping": {
-            "not_writer": "#/components/schemas/ReleaseWriterSessionOutcomeNotWriter",
-            "released": "#/components/schemas/ReleaseWriterSessionOutcomeReleased"
-          },
-          "propertyName": "outcome"
-        },
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/ReleaseWriterSessionOutcomeReleased"
-          },
-          {
-            "$ref": "#/components/schemas/ReleaseWriterSessionOutcomeNotWriter"
-          }
-        ]
-      },
       "ReplayForkRequest": {
         "additionalProperties": false,
         "description": "A request to replay a fork's unmerged commits into a rebase's new fork as one replay commit.",
@@ -5033,7 +5037,7 @@
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The fork whose unmerged commits the replay commit replays. The namespace that the request\nidentifies in its path has to be a rebase's new fork for this fork."
           },
-          "through_seq": {
+          "source_through_seq": {
             "$ref": "#/components/schemas/CommitSeq",
             "description": "The fork sequence that the replay commit replays the fork's commits through. Without it,\nthe replay commit replays them through the fork's head."
           }
@@ -7318,85 +7322,6 @@
         "x-loonfs-scope": "admin"
       }
     },
-    "/v0/maintenance/namespaces/{namespace_id}/release": {
-      "post": {
-        "description": "Closes this server's writer session of the namespace, for a planned move of the namespace to another server. The server refuses new work through the session, waits for the commits that the session admitted and for a running fold, cancels the session's metadata compaction, and then folds the commits left in the session's WAL tail, so the next writer doesn't replay them. The release never claims the namespace. It folds only from the position that the session keeps, under the session's writer epoch, so a session whose tail has no commit, or that has no position (it hasn't published since it opened, or it dropped its position after a put whose outcome is unknown or a failed load), closes without a store request, and reports `tail_folded` as `false` when it had no position. A request that already had the session's handle fails with 503 `writer_session_closed`. A request that arrives during the release waits for it and then opens a new session, and that session's first publication claims the namespace back, as does any later request to this server that claims (a write, a maintenance job, a grep index enable or disable, a deletion, a snapshot that folds, or an operation of this server's maintenance round when the server sends operations), so stop every such request to this server before you release it. The response's `outcome` is `released`, with the commits that the release waited for and whether it left the tail folded (`tail_folded`), when the server had an open writer session for the namespace and closed it, and `not_writer` when it had none (including a session that another writer fenced, and a namespace that doesn't exist). A release that arrives while another runs joins it and returns its outcome, and a release sent after it ended returns `not_writer`. A release that reaches the server during its shutdown returns 503 `shutting_down` and closes nothing, because the shutdown closes every session. If the connection ends while the release runs, the close goes on to its end.",
-        "operationId": "release_writer_session",
-        "parameters": [
-          {
-            "description": "The namespace ID.",
-            "in": "path",
-            "name": "namespace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/NamespaceId"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ReleaseWriterSessionResponse"
-                }
-              }
-            },
-            "description": "Writer session released, or none to release",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Invalid namespace ID, or a request body",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Unauthorized",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "503": {
-            "$ref": "#/components/responses/UnavailableResponse"
-          }
-        },
-        "summary": "Release the namespace's writer session",
-        "tags": [
-          "maintenance"
-        ],
-        "x-fern-request-name": "ReleaseWriterSessionRequest",
-        "x-fern-sdk-group-name": [
-          "maintenance",
-          "writerSession"
-        ],
-        "x-fern-sdk-method-name": "release",
-        "x-loonfs-retry": "idempotent",
-        "x-loonfs-scope": "admin"
-      }
-    },
     "/v0/maintenance/namespaces/{namespace_id}/snapshots": {
       "get": {
         "description": "Lists every snapshot, user snapshots and fork snapshots, in snapshot ID order. This is the inventory of what keeps manifests from garbage collection. An expired snapshot stays in the list until garbage collection deletes it, after its expiry plus the grace window, and a deleted snapshot stays, with its `deleted_at_ms`, until its delete time plus the grace window. A cursor continues the listing against the current set of snapshots.",
@@ -7617,6 +7542,85 @@
           "snapshots"
         ],
         "x-fern-sdk-method-name": "retrieve",
+        "x-loonfs-retry": "idempotent",
+        "x-loonfs-scope": "admin"
+      }
+    },
+    "/v0/maintenance/namespaces/{namespace_id}/writer_session/close": {
+      "post": {
+        "description": "Closes this server's writer session of the namespace, for a planned move of the namespace to another server. The server refuses new work through the session, waits for the commits that the session admitted and for a running fold, cancels the session's metadata compaction, and then folds the commits left in the session's WAL tail, so the next writer doesn't replay them. The close never claims the namespace. It folds only from the position that the session keeps, under the session's writer epoch, so a session whose tail has no commit, or that has no position (it hasn't published since it opened, or it dropped its position after a put whose outcome is unknown or a failed load), closes without a store request, and reports `tail_folded` as `false` when it had no position. A request that already had the session's handle fails with 503 `writer_session_closed`. A request that arrives during the close waits for it and then opens a new session, and that session's first publication claims the namespace back, as does any later request to this server that claims (a write, a maintenance job, a grep index enable or disable, a deletion, a snapshot that folds, or an operation of this server's maintenance round when the server sends operations), so stop every such request to this server before you close the session. The response's `outcome` is `closed`, with the commits that the close waited for and whether it left the tail folded (`tail_folded`), when the server had an open writer session for the namespace and closed it, and `not_open` when it had none (including a namespace that doesn't exist), or when another writer had fenced the session. Closing a fenced session drops it, so this server's next write opens a new session, which claims the namespace. A request that arrives while another's close runs joins it and returns its outcome, and a request sent after it ended returns `not_open`. A request that reaches the server during its shutdown returns 503 `shutting_down` and closes nothing, because the shutdown closes every session. If the connection ends while the close runs, the close goes on to its end.",
+        "operationId": "close_writer_session",
+        "parameters": [
+          {
+            "description": "The namespace ID.",
+            "in": "path",
+            "name": "namespace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NamespaceId"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CloseWriterSessionResponse"
+                }
+              }
+            },
+            "description": "Writer session closed, or none to close",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid namespace ID, or a request body",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/UnavailableResponse"
+          }
+        },
+        "summary": "Close the namespace's writer session",
+        "tags": [
+          "maintenance"
+        ],
+        "x-fern-request-name": "CloseWriterSessionRequest",
+        "x-fern-sdk-group-name": [
+          "maintenance",
+          "writerSession"
+        ],
+        "x-fern-sdk-method-name": "close",
         "x-loonfs-retry": "idempotent",
         "x-loonfs-scope": "admin"
       }
@@ -12108,7 +12112,7 @@
         "x-loonfs-scope": "read"
       },
       "post": {
-        "description": "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
+        "description": "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `source_through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
         "operationId": "merge_fork",
         "parameters": [
           {

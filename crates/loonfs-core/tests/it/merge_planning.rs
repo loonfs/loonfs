@@ -2072,7 +2072,7 @@ async fn a_temporary_name_search_gives_up_after_eight_suffixes() {
     assert_matches!(
         error,
         CoreError::InvalidMerge {
-            param: "through_seq",
+            param: "source_through_seq",
             ..
         }
     );
@@ -2297,10 +2297,10 @@ async fn a_merge_through_a_sequence_below_the_head_leaves_the_rest() {
     assert_eq!(error.code(), ErrorCode::InvalidRequest);
 }
 
-/// Checks the `invalid_request` errors for `through_seq`. A sequence ahead of
+/// Checks the `invalid_request` errors for `source_through_seq`. A sequence ahead of
 /// the fork's head, one at or below the range's start, and no sequence when
 /// the fork has no commits after the range's start all return it with
-/// `param` set to `/through_seq`.
+/// `param` set to `/source_through_seq`.
 #[tokio::test]
 async fn a_through_seq_outside_the_forks_range_is_an_invalid_request() {
     let family = Family::new().await;
@@ -2326,7 +2326,7 @@ async fn a_through_seq_outside_the_forks_range_is_an_invalid_request() {
         assert_matches!(
             error,
             CoreError::InvalidMerge {
-                param: "through_seq",
+                param: "source_through_seq",
                 ..
             }
         );
@@ -2335,7 +2335,7 @@ async fn a_through_seq_outside_the_forks_range_is_an_invalid_request() {
 
 /// Checks that a retry with the commit ID of a merge returns the merge, and
 /// that a request under that ID with another message or another
-/// `through_seq` is `commit_id_reuse_conflict`.
+/// `source_through_seq` is `commit_id_reuse_conflict`.
 #[tokio::test]
 async fn a_reused_commit_id_with_another_request_conflicts() {
     let family = Family::new().await;
@@ -2434,14 +2434,14 @@ async fn a_merge_below_either_floor_returns_below_retention_floor() {
     assert_eq!(details.source_namespace_id, Some(family.fork.clone()));
     assert_eq!(details.source_after_seq, Some(fork_point));
     assert_eq!(details.actual_after_seq, None);
-    assert_eq!(details.retention_floor_seq, Some(floor));
+    assert_eq!(details.source_retention_floor_seq, Some(floor));
     assert_eq!(details.fork_point_seq, None);
     assert_eq!(
         family.next_range().await.outcome,
         NextMergeRangeOutcome::RangeStartBelowFloor {
             merge: None,
             next_after_seq: fork_point,
-            retention_floor_seq: floor,
+            source_retention_floor_seq: floor,
         }
     );
 }

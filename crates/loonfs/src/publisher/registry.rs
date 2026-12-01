@@ -62,9 +62,9 @@ pub enum NamespaceSessionStatus {
 ///
 /// Clones share the same sessions and worker tasks. The table keeps a
 /// session while a writable [`Namespace`](crate::Namespace) refers to it or
-/// while work it admitted is still running. A fenced session leaves once
-/// its work ends, even while handles still refer to it. Nothing here sets how many
-/// sessions exist or how long they live.
+/// while work it admitted is still running. A fenced session stays under
+/// the same rule until a caller's open starts a new session over it.
+/// Nothing here sets how many sessions exist or how long they live.
 #[derive(Clone)]
 pub(crate) struct PublisherRegistry {
     pub(super) shared: Arc<RegistryShared>,
@@ -348,14 +348,44 @@ impl PublisherRegistry {
         &self,
         namespace_id: &NamespaceId,
     ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
+        self.open(namespace_id, true)
+    }
+
+    /// Opens the namespace's session as [`Self::open_session`] does, for a
+    /// fold that the runtime starts for another namespace than the caller's:
+    /// a fork's fold of its source, and a merge's fold of its fork. The
+    /// runtime doesn't take a namespace back by itself, so while its session
+    /// of the namespace is fenced and a caller still has a handle to it, the
+    /// open fails with the session's `writer_fenced`. Only a caller's own
+    /// open starts a new session over that one.
+    pub(crate) fn open_session_for_fold(
+        &self,
+        namespace_id: &NamespaceId,
+    ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
+        self.open(namespace_id, false)
+    }
+
+    /// Returns the namespace's session, starting one when the table has
+    /// none. `over_fenced` is whether the open starts a new session over a
+    /// fenced one that a caller still has a handle to.
+    fn open(
+        &self,
+        namespace_id: &NamespaceId,
+        over_fenced: bool,
+    ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
         let mut state = self.shared.lock_state();
         if state.closed {
             return Err(CoreError::ShuttingDown);
         }
         if let Some(live) = state.sessions.get(namespace_id) {
-            if let Some(fenced) = live.publisher.live_session().err() {
-                if !live.publisher.lock_state().has_ended(false) {
-                    return Err(fenced);
+            if let Some(refusal) = live.publisher.live_session().err() {
+                let handles = if over_fenced {
+                    0
+                } else {
+                    live.session.strong_count()
+                };
+                if !live.publisher.has_ended_with(handles) {
+                    return Err(refusal);
                 }
                 live.publisher.read_position.clear();
                 state.sessions.remove(namespace_id);
@@ -400,9 +430,9 @@ impl PublisherRegistry {
 
     /// Waits until the namespace's session in this runtime, if it admits no
     /// more work because it's fenced, closed or its namespace is gone, has
-    /// finished its work and left the table, so that the next
-    /// [`Self::open_session`] starts a new session instead of returning the
-    /// session's refusal. A session that admits work is left alone.
+    /// finished its work, so that the next [`Self::open_session`] starts a
+    /// new session instead of returning the session's refusal. A session
+    /// that admits work is left alone.
     ///
     /// Each of these cancels the session's compaction (see
     /// [`NamespacePublisher::release_engine`]), and such a session admits and
@@ -414,26 +444,6 @@ impl PublisherRegistry {
         };
         if publisher.live_session().is_err() || publisher.session_closed() {
             publisher.end_session_work().await;
-        }
-    }
-
-    /// Opens the namespace's session as [`Self::open_session`] does, for an
-    /// operation on another namespace than the caller's, such as a fork's
-    /// fold of its source. When this runtime's session for the namespace is
-    /// fenced or closed and still ending, the call waits for it to end (see
-    /// [`Self::wait_for_ended_session`]) and opens a new session, as the
-    /// server's retry does for a request's own namespace. An open that still
-    /// fails returns its error, which identifies the namespace.
-    pub(crate) async fn open_session_once_ended(
-        &self,
-        namespace_id: &NamespaceId,
-    ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
-        match self.open_session(namespace_id) {
-            Err(CoreError::WriterFenced(_) | CoreError::WriterSessionClosed { .. }) => {
-                self.wait_for_ended_session(namespace_id).await;
-                self.open_session(namespace_id)
-            }
-            opened => opened,
         }
     }
 

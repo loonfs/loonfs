@@ -54,7 +54,7 @@ async fn content_gc_retains_completed_content_inside_its_grace() {
         complete_upload_for_gc(&store, &namespace_id, b"unpublished\n", &setup).await;
     let content_key = loonfs_objectstore::keys::content_blob(&pool_id, &content_ref.content_id);
 
-    let inside = context(setup.now_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS - 1);
+    let inside = context(setup.now_ms + COMPLETED_CONTENT_GRACE_MS - 1);
     let report = collect_pool(&store, &pool_id, &inside).await;
 
     assert_eq!(report.deleted.upload_sessions, 0);
@@ -79,12 +79,7 @@ async fn an_unpublished_completed_upload_loses_its_record_then_its_object() {
     let content_key = loonfs_objectstore::keys::content_blob(&pool_id, &content_ref.content_id);
 
     let past = context(
-        now_after_newest_object(
-            &store,
-            &namespace_id,
-            CONTENT_RECLAMATION_GRACE_WINDOW_MS + 1,
-        )
-        .await,
+        now_after_newest_object(&store, &namespace_id, COMPLETED_CONTENT_GRACE_MS + 1).await,
     );
     let report = collect_pool(&store, &pool_id, &past).await;
     assert_eq!(report.deleted.upload_sessions, 1);

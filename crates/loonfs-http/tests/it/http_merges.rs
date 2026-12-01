@@ -122,12 +122,21 @@ impl Family {
     }
 
     /// Folds `namespace` and advances its retention floor to the folded
-    /// head, and returns the floor.
+    /// head, and returns the floor. The advance runs as another writer,
+    /// which fences the server's session, so this releases that session, as
+    /// a deployment does.
     async fn advance_floor(&self, namespace: &NamespaceId) -> CommitSeq {
-        advance_retention_floor_past_the_grace_window(self.harness.store.clone(), namespace)
+        let floor =
+            advance_retention_floor_past_the_grace_window(self.harness.store.clone(), namespace)
+                .await
+                .expect("advance the floor")
+                .retention_floor_seq;
+        self.harness
+            .client
+            .close_writer_session(namespace)
             .await
-            .expect("advance the floor")
-            .retention_floor_seq
+            .expect("close the server's session");
+        floor
     }
 }
 
@@ -296,7 +305,7 @@ async fn a_merge_below_either_floor_returns_below_retention_floor() {
     assert_eq!(details.source_namespace_id, Some(family.fork.clone()));
     assert_eq!(details.source_after_seq, Some(fork_point));
     assert_eq!(details.actual_after_seq, None);
-    assert_eq!(details.retention_floor_seq, Some(floor));
+    assert_eq!(details.source_retention_floor_seq, Some(floor));
     assert_eq!(details.fork_point_seq, None);
     family.harness.server.abort();
 }
@@ -375,9 +384,9 @@ async fn the_next_range_query_reports_where_the_next_merge_starts() {
 }
 
 /// Checks that a merge through a sequence past the fork's head returns
-/// `invalid_request` with `param` set to the JSON Pointer of `through_seq`.
+/// `invalid_request` with `param` set to the JSON Pointer of `source_through_seq`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_merge_past_the_fork_head_names_the_through_seq_field() {
+async fn a_merge_past_the_fork_head_names_the_source_through_seq_field() {
     let family = Family::new("http-merge-past-the-head").await;
     let error = family
         .harness
@@ -395,7 +404,7 @@ async fn a_merge_past_the_fork_head_names_the_through_seq_field() {
     match error {
         ClientError::Api { response, .. } => {
             assert_eq!(response.code, "invalid_request");
-            assert_eq!(response.param.as_deref(), Some("/through_seq"));
+            assert_eq!(response.param.as_deref(), Some("/source_through_seq"));
         }
         other => panic!("expected an API error, got {other:?}"),
     }

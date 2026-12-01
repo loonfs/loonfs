@@ -394,6 +394,13 @@ async fn a_replay_from_retained_commit_metadata_keeps_its_events() {
     let advanced = advance_retention_floor_past_the_grace_window(harness.store.clone(), &namespace)
         .await
         .expect("advance the retention floor");
+    // The advance ran as another writer, which fenced the server's session,
+    // so the test releases that session, as a deployment does.
+    harness
+        .client
+        .close_writer_session(&namespace)
+        .await
+        .expect("close the server's session");
     assert!(
         advanced.retention_floor_seq >= committed.committed_seq,
         "the floor must cover the commit for this to test anything: floor {:?}, commit {:?}",

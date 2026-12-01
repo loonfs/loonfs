@@ -131,15 +131,14 @@ impl Scheduler {
 
     /// Sends one operation to the namespace through the table of sessions,
     /// in the context of the runtime that the table opens sessions with, and
-    /// records its failure as a failed `call`. The operation runs once more
-    /// in a new session when the first attempt returns `writer_fenced`, as a
-    /// request does, and the new session claims the namespace back. After
-    /// the [`Scheduler`] is stopped, sends nothing.
+    /// records its failure as a failed `call`. An operation whose session
+    /// another writer fenced fails with `writer_fenced`, as a request does.
+    /// After the [`Scheduler`] is stopped, sends nothing.
     async fn send<F>(
         &self,
         namespace_id: &NamespaceId,
         call: MaintenanceCall,
-        operation: impl FnMut(WriterRequestHandle) -> F + Send,
+        operation: impl FnOnce(WriterRequestHandle) -> F + Send,
     ) where
         F: Future<Output = loonfs::Result<()>> + Send,
     {

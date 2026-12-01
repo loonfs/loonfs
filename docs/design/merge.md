@@ -164,7 +164,7 @@ Why a new fork and not the fork itself? The conflict rule checks which commit wr
 | `outcome` | Fields | Meaning |
 | --- | --- | --- |
 | `open` | `merge`, `next_after_seq` | The floors allow the merge. `merge` is the fork's newest row in `ns`'s merge index, in the shape of a commit's merge record, and `next_after_seq` is the fork sequence that the fork's next merge starts after: the newest merge's `source_through_seq`, or the fork point if the fork has never merged. |
-| `range_start_below_floor` | `merge`, `next_after_seq`, `retention_floor_seq` | The range's start is below the fork's own retention floor. |
+| `range_start_below_floor` | `merge`, `next_after_seq`, `source_retention_floor_seq` | The range's start is below the fork's own retention floor. |
 | `fork_point_below_floor` | `retention_floor_seq` | The fork point is below `ns`'s retention floor. |
 | `covered` | `merge`, `covered_by_namespace_id` | A rebase's new fork (`covered_by_namespace_id`) merged the fork's range `merge`, so the fork can't merge or rebase again. |
 
@@ -216,7 +216,7 @@ A "merge session" is the loop's record of one fork's merge, from the first reque
 | `failed` | A merge, a rebase, or the resolver returned an error that the loop can't act on, and the session record says which. | The caller chooses the next step. The new forks stay until the caller abandons the session. |
 | `abandoned` | The caller abandoned the failed session. | Delete the new forks that the session's rebases created, one in each step. |
 
-A "transient error" is an error that the client has already retried with a backoff (`commit_queue_full`, `server_busy`, or `shutting_down`), `store_contention`, which the server returns after it used every attempt it allows and published nothing, or `writer_fenced`, which the server returns after another writer took the namespace from both of its attempts. (A fenced attempt writes nothing, as [The reply and one retry](one-writer-per-namespace.md#the-reply-and-one-retry) describes.) When a merge or a rebase fails with a transient error, the step returns the error and the session doesn't change, so the next step sends the request again with the same commit ID. A session is `failed` only after an error that sending the request again can't fix.
+A "transient error" is an error that the client has already retried with a backoff (`commit_queue_full`, `server_busy`, or `shutting_down`), `store_contention`, which the server returns after it used every attempt it allows and published nothing, or `writer_fenced`, which the server returns after another writer took the namespace from it. (A fenced request writes nothing, as [The reply](one-writer-per-namespace.md#the-reply) describes.) When a merge or a rebase fails with a transient error, the step returns the error and the session doesn't change, so the next step sends the request again with the same commit ID. A session is `failed` only after an error that sending the request again can't fix.
 
 When a commit fails because its destination (main, or a rebase's new fork) changed after the plan, the route plans the merge again, up to four plans in all, and then returns `store_contention`. The loop treats that error as transient, so the step fails, the session stays as it was, and the next run of the command sends the same request again.
 

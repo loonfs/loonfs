@@ -167,11 +167,11 @@ impl Fixture {
             .await
     }
 
-    /// Returns how many displacements the writer's runtime recorded.
-    fn displacements(&self) -> u64 {
+    /// Returns how many fenced sessions the writer's runtime recorded.
+    fn sessions_fenced(&self) -> u64 {
         counter(
             &self.recorder.snapshot(),
-            "loonfs.publisher.displacements",
+            "loonfs.publisher.sessions_fenced",
             &[],
         )
     }
@@ -364,7 +364,7 @@ async fn a_read_during_a_publish_starts_from_the_head_before_it() {
 /// after the staleness, waits for the session's check of the position's
 /// manifest. The check finds the new writer's claim after it, so the session
 /// settles its position: its writer's load finds the claim and fences the
-/// session, which records one displacement and drops its position. The read
+/// session, which records one fenced session and drops its position. The read
 /// then loads the namespace from the store, as a read in a runtime without
 /// the session does, and later reads send no HEAD of the old position's
 /// successor.
@@ -421,7 +421,7 @@ async fn a_read_that_finds_another_writers_claim_fences_the_idle_session() {
             NamespaceSessionStatus::Fenced,
             "{name}"
         );
-        assert_eq!(fixture.displacements(), 1, "{name}");
+        assert_eq!(fixture.sessions_fenced(), 1, "{name}");
         assert_eq!(
             writer_position_manifest_no(&fixture.writer, &fixture.namespace_id),
             None,
@@ -444,7 +444,7 @@ async fn a_read_that_finds_another_writers_claim_fences_the_idle_session() {
             ErrorCode::WriterFenced,
             "{name}"
         );
-        assert_eq!(fixture.displacements(), 1, "{name}");
+        assert_eq!(fixture.sessions_fenced(), 1, "{name}");
     }
 }
 

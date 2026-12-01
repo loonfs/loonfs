@@ -33,7 +33,6 @@ use crate::{
     Result, SharedObjectStore, StoreConfig,
 };
 use loonfs_core::control::{ForkOutcome, ForkTarget};
-use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
 use loonfs_core::publish::WriterPosition;
 use loonfs_core::{CoreError, NamespaceWriterEngine, Phase};
 use loonfs_types::{
@@ -300,7 +299,7 @@ impl LoonFs<Writable> {
     /// session for the namespace.
     ///
     /// The host's table of writer sessions in `loonfs-http` waits here when
-    /// its open finds no held session, such as after it dropped a fenced
+    /// its open finds no held session, such as after it released a fenced
     /// one, before it opens a new session. The session's stop is already
     /// set, so the wait ends once the commits and the maintenance that the
     /// session admitted and a running fold end.
@@ -557,10 +556,10 @@ impl LoonFs<Writable> {
     /// `fork` writes nothing, and the call releases its permit, folds the
     /// source as a writer session of the source in this runtime, which
     /// claims the source when the session has no writer epoch, and runs
-    /// `fork` again,
-    /// up to `MAX_CONTENTION_ATTEMPTS` times in all, and then returns
-    /// `store_contention`. The fold runs without the fork's permit, so
-    /// the two folds never hold permits at the same time.
+    /// `fork` once more. The fold covers every commit of that tail, so a
+    /// second tail with such a commit returns `store_contention`. The fold
+    /// runs without the fork's permit, so the two folds never hold permits
+    /// at the same time.
     pub(crate) async fn install_fork<Fork>(
         &self,
         source_namespace_id: &NamespaceId,
@@ -569,37 +568,35 @@ impl LoonFs<Writable> {
     where
         Fork: std::future::Future<Output = loonfs_core::Result<ForkOutcome>>,
     {
+        let fork_once = || async {
+            let _permit = self
+                .core
+                .fold_permit()
+                .instrument(phase_span!(
+                    self.core,
+                    Phase::WaitForFoldPermit,
+                    source_namespace_id
+                ))
+                .await;
+            let held = self.mode.publisher.current_position(source_namespace_id);
+            fork(self.engine(source_namespace_id), held).await
+        };
         let result = async {
-            for _ in 0..MAX_CONTENTION_ATTEMPTS {
-                let outcome = {
-                    let _permit = self
-                        .core
-                        .fold_permit()
-                        .instrument(phase_span!(
-                            self.core,
-                            Phase::WaitForFoldPermit,
-                            source_namespace_id
-                        ))
-                        .await;
-                    let held = self.mode.publisher.current_position(source_namespace_id);
-                    fork(self.engine(source_namespace_id), held).await?
-                };
-                match outcome {
-                    ForkOutcome::Created(created) => return Ok(created),
-                    ForkOutcome::SourceTailTooOld => {
-                        let source = self
-                            .mode
-                            .publisher
-                            .open_session_once_ended(source_namespace_id)
-                            .await?;
-                        source.admit()?.fold(FoldWhen::Always).await?;
-                    }
-                }
+            if let ForkOutcome::Created(created) = fork_once().await? {
+                return Ok(created);
             }
-            Err(Error::from(CoreError::HeadMoved(format!(
-                "the WAL tail of namespace `{source_namespace_id}` still had a commit older \
-                 than the max age after each of {MAX_CONTENTION_ATTEMPTS} folds"
-            ))))
+            let source = self
+                .mode
+                .publisher
+                .open_session_for_fold(source_namespace_id)?;
+            source.admit()?.fold(FoldWhen::Always).await?;
+            match fork_once().await? {
+                ForkOutcome::Created(created) => Ok(created),
+                ForkOutcome::SourceTailTooOld => Err(Error::from(CoreError::HeadMoved(format!(
+                    "the WAL tail of namespace `{source_namespace_id}` still had a commit older \
+                     than the max age after a fold"
+                )))),
+            }
         }
         .await;
         self.finish_fork(source_namespace_id, result).await

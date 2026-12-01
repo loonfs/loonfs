@@ -135,7 +135,7 @@ async fn a_collection_reports_the_soonest_deadline_it_retained() {
     let report = collect_pool(&store, &pool_id, &completed_at).await;
     assert_eq!(
         report.next_reclamation_at_ms,
-        Some(completed_at.now_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS),
+        Some(completed_at.now_ms + COMPLETED_CONTENT_GRACE_MS),
         "a completed session's content is protected by the derived grace, not the configured one"
     );
 }
@@ -277,7 +277,7 @@ async fn a_collection_reads_each_completed_session_record_once() {
     let report = collect_pool(
         &store,
         &pool_id,
-        &context(early.now_ms + CONTENT_RECLAMATION_GRACE_WINDOW_MS),
+        &context(early.now_ms + COMPLETED_CONTENT_GRACE_MS),
     )
     .await;
 

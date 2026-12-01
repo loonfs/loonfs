@@ -29,10 +29,10 @@ use loonfs_types::{
     LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS,
     LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The JSON Pointers of the merge and replay request fields that a rejection can name.
-const MERGE_BODY_FIELDS: &[&str] = &["/source_namespace_id", "/through_seq"];
+const MERGE_BODY_FIELDS: &[&str] = &["/source_namespace_id", "/source_through_seq"];
 
 /// The JSON Pointers of the rebase request fields that a rejection can name.
 const REBASE_BODY_FIELDS: &[&str] = &["/source_namespace_id", "/new_namespace_id"];
@@ -527,7 +527,7 @@ pub(super) async fn fork_namespace(
         path = "/v0/namespaces/{namespace_id}/merges",
         tag = "namespaces",
         summary = "Merge a fork",
-        description = "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
+        description = "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `source_through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
         params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace that the merge commits into.")),
         request_body = MergeForkRequest,
         responses(
@@ -553,13 +553,13 @@ pub(super) async fn merge_fork(
 ) -> Result<Json<Commit>, ApiResponseError> {
     let MergeForkRequest {
         source_namespace_id,
-        through_seq,
+        source_through_seq,
         commit_id,
         message,
     } = request;
     let request = MergeRequest {
         source_namespace_id,
-        through_seq,
+        through_seq: source_through_seq,
         after_seq: None,
         commit_id,
         actor_id,
@@ -736,13 +736,13 @@ pub(super) async fn replay_fork(
 ) -> Result<Json<ReplayForkResponse>, ApiResponseError> {
     let ReplayForkRequest {
         source_namespace_id,
-        through_seq,
+        source_through_seq,
         commit_id,
         message,
     } = request;
     let request = MergeRequest {
         source_namespace_id,
-        through_seq,
+        through_seq: source_through_seq,
         after_seq: None,
         commit_id,
         actor_id,
@@ -760,46 +760,28 @@ pub(super) async fn replay_fork(
 }
 
 /// Runs a merge or a replay commit of `request` through
-/// [`run_as_writer`], and runs a second attempt with the request
-/// that the first attempt's [`MergeReport`] returned, so that the second plan
-/// applies the range that the first plan resolved.
+/// [`run_as_writer`].
 async fn run_merge_as_writer<T, F>(
     state: &HttpState,
     namespace_id: &NamespaceId,
     context: Context,
     request: MergeRequest,
-    merge: impl Fn(WriterRequestHandle, MergeRequest) -> F,
+    merge: impl FnOnce(WriterRequestHandle, MergeRequest) -> F,
 ) -> Result<T, ApiResponseError>
 where
     F: std::future::Future<Output = MergeReport<T>> + Send,
 {
     let commit_id = request.commit_id.clone();
-    let request = Mutex::new(request);
-    let (request, merge) = (&request, &merge);
     run_as_writer(&state.namespaces, namespace_id, context, |namespace| {
         // Boxed so the router's `Send` check doesn't recurse through
         // every engine future that the merge awaits.
-        let attempt = merge(namespace, lock_request(request).clone()).boxed();
+        let merge = merge(namespace, request).boxed();
         async move {
-            let report = attempt.await;
-            // `run_as_writer` runs a second attempt only after
-            // `writer_fenced`, and that attempt sends the request as the
-            // first plan resolved it.
-            *lock_request(request) = report.request;
-            report.result.map_err(|error| {
+            merge.await.result.map_err(|error| {
                 ApiResponseError::runtime(error).with_body_field_params(MERGE_BODY_FIELDS)
             })
         }
     })
     .await
     .map_err(|error| error.with_commit_id(&commit_id))
-}
-
-/// Locks the request that a merge's attempts share.
-fn lock_request(request: &Mutex<MergeRequest>) -> std::sync::MutexGuard<'_, MergeRequest> {
-    // A critical section under this lock only clones or replaces the request,
-    // so it can't panic and poison the lock.
-    request
-        .lock()
-        .expect("the merge request lock should not be poisoned")
 }

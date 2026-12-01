@@ -457,11 +457,11 @@ fn merge_failure(failure: &MergeFailure) -> String {
              session creates"
         ),
         MergeFailure::RangeStartBelowFloor {
-            retention_floor_seq,
+            source_retention_floor_seq,
         } => format!(
             "the fork's next merge starts below the fork's retention floor, seq {}, so the fork \
              can't be merged (`range_start_below_floor`)",
-            retention_floor_seq.0
+            source_retention_floor_seq.0
         ),
         MergeFailure::ForkPointBelowFloor {
             retention_floor_seq,

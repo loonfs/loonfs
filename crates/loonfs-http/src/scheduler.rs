@@ -124,8 +124,9 @@ pub(crate) struct StepRetry {
 /// metadata caught up or it has no position, and no caller has its
 /// handle. An open during close waits for its drain. A failing step keeps an
 /// idle session held, so the scheduler retries the step, until its backoff
-/// reaches one hour. A session that was closed or fenced, or whose namespace
-/// is gone, closes once no caller has its handle.
+/// reaches one hour. A session that was closed, or whose namespace is gone,
+/// closes once no caller has its handle. A session that another writer
+/// fenced gets no step and stays in the table.
 ///
 /// A round runs at start and then every `round_interval_ms`, beside the
 /// session steps. It lists every namespace in the store, including deleted
@@ -156,9 +157,9 @@ pub(crate) struct StepRetry {
 /// operation of its own. The round opens the namespace's session and marks
 /// its index, so the session stays open and its next index step builds. An
 /// operation for a namespace without an open session opens one, which claims
-/// the namespace at its first publication, and an operation that another
-/// writer fenced is sent once more in a new session, which claims the
-/// namespace back. So a host with more than one server on a store turns
+/// the namespace at its first publication, and an operation whose session
+/// another writer fenced fails with `writer_fenced`. So a host with more
+/// than one server on a store turns
 /// `send_operations` off on every server. A read that finds the namespace
 /// deleted or missing ends the namespace's operations without a failure. An
 /// operation keeps no retry state and changes no step's state, so the next

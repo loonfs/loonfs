@@ -59,9 +59,9 @@ use loonfs_core::publish::{
 };
 use loonfs_core::time::Observation;
 use loonfs_core::MaintenanceCancellation;
-use loonfs_types::{CommitId, CommitSeq, NamespaceId, WriterId};
+use loonfs_types::{CommitSeq, NamespaceId, WriterId};
 pub(crate) use maintenance::AdmittedMaintenance;
-use queue::{InFlightRequest, OpenBatch};
+use queue::{OpenBatch, QueuedRequest, RequestWaiters};
 use registry::RegistryShared;
 pub use registry::{CloseNamespaceReport, ClosedSession, NamespaceSessionStatus};
 pub(crate) use registry::{MergeReservation, NamespaceSession, PublisherRegistry};
@@ -252,7 +252,8 @@ struct NamespacePublisherState {
     /// Admitted commits in admission order, which coalesce into the tail
     /// batch.
     queue: VecDeque<OpenBatch>,
-    in_flight: HashMap<CommitId, InFlightRequest>,
+    /// The waiters of each request that is queued or being published.
+    in_flight: HashMap<QueuedRequest, RequestWaiters>,
     admission: PublisherAdmissionStatus,
     /// The worker draining `queue`, while one is running. A live entry is
     /// what makes the loop single-flight: a worker installs itself under
@@ -374,9 +375,8 @@ impl NamespacePublisher {
     /// Removes this session from the table once it has ended and nothing it
     /// admitted is still running. Dropping the last handle, the worker's
     /// exit, the fold's exit, a close, and the end of a maintenance call each
-    /// call this, so whichever of them comes last removes the session. A
-    /// session whose writer status ended it (a fence, or a deleted
-    /// namespace) ends even while handles still exist.
+    /// call this, so whichever of them comes last removes the session (see
+    /// [`Self::has_ended_with`]).
     /// A session the registry has removed never starts a task and never
     /// has queued work. Admission and task starts keep the writer-session
     /// lock through their decision, so fencing prevents both before removal.
@@ -385,14 +385,13 @@ impl NamespacePublisher {
             return;
         };
         let mut registry = shared.lock_state();
-        let held = match registry.sessions.get(&self.namespace_id) {
+        let handles = match registry.sessions.get(&self.namespace_id) {
             Some(live) if Arc::ptr_eq(&live.publisher.state, &self.state) => {
-                live.session.strong_count() > 0
+                live.session.strong_count()
             }
             _ => return,
         };
-        let held = held && self.live_session().is_ok();
-        if !self.lock_state().has_ended(held) {
+        if !self.has_ended_with(handles) {
             return;
         }
         // Reads stop finding the session once it's removed, so its position
@@ -406,6 +405,21 @@ impl NamespacePublisher {
             .instruments()
             .publisher
             .sessions(sessions);
+    }
+
+    /// Whether the session, which `handles` handles refer to, is over and
+    /// nothing it admitted can still publish (see
+    /// [`NamespacePublisherState::has_ended`]). A session whose namespace is
+    /// gone is over even while handles exist. A fenced session is over as an
+    /// open one is, once its last handle is dropped or it was closed, so the
+    /// table still has it for a fold that the runtime starts by itself (see
+    /// [`PublisherRegistry::open_session_for_fold`]).
+    pub(super) fn has_ended_with(&self, handles: usize) -> bool {
+        let gone = matches!(
+            *self.lane.session_status().lock(),
+            WriterSessionStatus::NamespaceGone
+        );
+        self.lock_state().has_ended(handles > 0 && !gone)
     }
 
     pub(super) fn admitted_session(
@@ -615,7 +629,7 @@ impl NamespacePublisher {
 
     /// Ends the session the first time this finds that its status ended it,
     /// whichever unit found out: cancels the session's stop, and so its
-    /// compaction, and records a fence in the `loonfs.publisher.displacements`
+    /// compaction, and records a fence in the `loonfs.publisher.sessions_fenced`
     /// metric, or drops the namespace's cached reads for a deleted
     /// namespace.
     ///
@@ -639,7 +653,7 @@ impl NamespacePublisher {
                 .runtime_core
                 .instruments()
                 .publisher
-                .displacement();
+                .session_fenced();
         } else {
             self.context
                 .runtime_core
