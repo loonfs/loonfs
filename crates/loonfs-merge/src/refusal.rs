@@ -19,8 +19,8 @@ pub(crate) enum Refusal {
 /// the case when the request's outcome isn't known (an `outcome_unknown`
 /// error), when the server published nothing because it lost its race or
 /// ran out of its publication budget on every attempt (a `store_contention`
-/// error), when another writer took the namespace from both of the server's
-/// attempts (a `writer_fenced` error, whose fenced attempts wrote nothing),
+/// error), when another writer took the namespace from the server (a
+/// `writer_fenced` error, whose fenced request wrote nothing),
 /// or when the client would retry the error for a request that's safe to
 /// send twice (see [`ClientError::retryable_without_operator_action`]).
 pub(crate) fn sends_again(error: &ClientError) -> bool {

@@ -137,8 +137,10 @@ fn run_command<T>(command: impl std::future::Future<Output = T>) -> T {
         .block_on(crate::backend::run_then_drain(command))
 }
 
+/// Checks that an embedded host whose session another host fenced returns
+/// `writer_fenced` for that write and the next one, and claims nothing.
 #[tokio::test]
-async fn an_embedded_fence_is_retried_once_in_a_new_session() {
+async fn an_embedded_host_stays_fenced_after_another_host_takes_the_namespace() {
     let directory = tempfile::tempdir().expect("store directory");
     let config = StoreConfig::LocalFs(LocalFsStoreConfig {
         root: directory.path().display().to_string(),
@@ -169,9 +171,7 @@ async fn an_embedded_fence_is_retried_once_in_a_new_session() {
         .create_directory(&path)
         .await
         .expect("take over");
-    // Each host's session finds the other host's claim, and the host sends
-    // the request once more in a new session, whose claim raises the writer
-    // epoch.
+    // The first host's session finds the second host's claim.
     let store =
         loonfs_objectstore::local_fs_store::LocalFsStore::new(directory.path()).expect("store");
     let writer_epoch = || async {
@@ -182,12 +182,20 @@ async fn an_embedded_fence_is_retried_once_in_a_new_session() {
             .writer_epoch
             .0
     };
-    for (host, path) in [(&first, "/after"), (&second, "/after-second")] {
-        let before = writer_epoch().await;
-        host.client
+    let claimed = writer_epoch().await;
+    for path in ["/after", "/after-again"] {
+        let error = first
+            .client
             .create_directory(&NamespacePath::parse("demo", path).expect("path"))
             .await
-            .expect("the fenced request takes the namespace back");
-        assert_eq!(writer_epoch().await, before + 1);
+            .expect_err("the first host's session is fenced");
+        assert_eq!(error.code(), Some(loonfs_types::ErrorCode::WriterFenced));
     }
+    assert_eq!(writer_epoch().await, claimed);
+    second
+        .client
+        .create_directory(&NamespacePath::parse("demo", "/after-second").expect("path"))
+        .await
+        .expect("the second host still writes the namespace");
+    assert_eq!(writer_epoch().await, claimed);
 }

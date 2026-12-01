@@ -702,11 +702,12 @@ async fn idle_sessions_close_only_after_the_idle_threshold_and_all_callers_relea
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that the session steps close a session that another writer fenced
-/// once no caller has its handle, without a store request, and that they
-/// close the session of a namespace that the session deleted.
+/// Checks that the session steps leave a session that another writer fenced
+/// in the table, without a store request, whether or not a caller has its
+/// handle, and that they close the session of a namespace that the session
+/// deleted.
 #[tokio::test]
-async fn session_steps_close_a_fenced_session_and_the_session_of_a_deleted_namespace() {
+async fn session_steps_keep_a_fenced_session_and_close_the_session_of_a_deleted_namespace() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
@@ -747,20 +748,19 @@ async fn session_steps_close_a_fenced_session_and_the_session_of_a_deleted_names
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert_eq!(
-        held_ids(namespaces),
-        std::slice::from_ref(&fenced),
-        "the caller's handle keeps the fenced session open"
-    );
-    assert!(
-        store.take().is_empty(),
-        "the session steps run no metadata step for a fenced session"
-    );
     drop(held);
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert!(held_ids(namespaces).is_empty(), "the fenced session closes");
+    assert_eq!(
+        held_ids(namespaces),
+        std::slice::from_ref(&fenced),
+        "the fenced session stays"
+    );
+    assert!(
+        store.take().is_empty(),
+        "the session steps run no step for a fenced session"
+    );
 
     let held = namespaces.open(&deleted).await.expect("open");
     held.delete().await.expect("delete the namespace");
@@ -768,8 +768,9 @@ async fn session_steps_close_a_fenced_session_and_the_session_of_a_deleted_names
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert!(
-        held_ids(namespaces).is_empty(),
+    assert_eq!(
+        held_ids(namespaces),
+        std::slice::from_ref(&fenced),
         "the session of a deleted namespace closes"
     );
     assert_eq!(server.call_failures(MaintenanceCall::Metadata), 0);
@@ -849,14 +850,15 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_for_the_steps() {
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a session whose namespace another runtime deleted closes
-/// after its index step finds the deleting runtime's claim, though its
+/// Checks that a session whose namespace another runtime deleted is fenced
+/// when its index step finds the deleting runtime's claim, though its
 /// position shows no metadata work, so the metadata step doesn't see the
 /// deletion. The index step returns `writer_fenced`, as a commit of the
 /// session would, and not `namespace_deleted`, because the deletion claimed
-/// a higher writer epoch before it published the tombstone.
+/// a higher writer epoch before it published the tombstone. The fenced
+/// session then gets no step and stays in the table.
 #[tokio::test]
-async fn a_session_closes_after_its_index_step_finds_another_runtimes_deletion() {
+async fn a_session_stays_fenced_after_its_index_step_finds_another_runtimes_deletion() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let config = scheduler_config(Some(GrepWorkerConfig::default()));
@@ -896,10 +898,12 @@ async fn a_session_closes_after_its_index_step_finds_another_runtimes_deletion()
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert!(
-        held_ids(namespaces).is_empty(),
-        "the fenced session of a deleted namespace closes"
+    assert_eq!(
+        held_ids(namespaces),
+        std::slice::from_ref(&namespace_id),
+        "the fenced session stays"
     );
+    assert_eq!(server.call_failures(MaintenanceCall::GrepIndex), 1);
     other.shutdown().await.expect("shutdown other");
     server.runtime.shutdown().await.expect("shutdown");
 }

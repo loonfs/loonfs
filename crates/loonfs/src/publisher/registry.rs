@@ -421,8 +421,8 @@ impl PublisherRegistry {
     /// operation on another namespace than the caller's, such as a fork's
     /// fold of its source. When this runtime's session for the namespace is
     /// fenced or closed and still ending, the call waits for it to end (see
-    /// [`Self::wait_for_ended_session`]) and opens a new session, as the
-    /// server's retry does for a request's own namespace. An open that still
+    /// [`Self::wait_for_ended_session`]) and opens a new session, whose
+    /// first publication claims the namespace. An open that still
     /// fails returns its error, which identifies the namespace.
     pub(crate) async fn open_session_once_ended(
         &self,
