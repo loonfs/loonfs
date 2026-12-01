@@ -912,16 +912,16 @@ async fn in_flight_duplicate_performs_no_additional_content_operations() {
 }
 
 #[tokio::test]
-async fn a_lost_wal_number_retry_preserves_content_admission() {
+async fn a_lost_wal_put_retry_preserves_content_admission() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("stale-head-retry").expect("valid namespace id");
     let recording = RequestLog::new(temp_dir.path());
-    let conflicting = Arc::new(FailStore::matching(
+    let lost = Arc::new(FailStore::matching(
         recording.store(),
         crate::common::data_wal_put_for(&namespace_id),
-        InjectedError::PreconditionFailed,
+        InjectedError::Transport("lost WAL put".to_owned()),
     ));
-    let store: SharedObjectStore = conflicting.clone();
+    let store: SharedObjectStore = lost.clone();
     let writer = build_initialized_writer(store.clone(), &namespace_id, "retry-writer").await;
     let namespace = writer
         .open_namespace(&namespace_id)
@@ -936,14 +936,14 @@ async fn a_lost_wal_number_retry_preserves_content_admission() {
     // before the reset so this phase isolates publication retries.
     let prepared = prepare_content(&store, &namespace_id, &content_ref).await;
     recording.reset();
-    conflicting.fail_next(1);
+    lost.fail_next(1);
 
     namespace
         .commit_candidate(CommitCandidate::prepared(intent, vec![prepared]))
         .await
-        .expect("publish after the lost WAL number's retry");
+        .expect("publish after the lost WAL put's retry");
 
-    assert_eq!(conflicting.attempts(), 2);
+    assert_eq!(lost.attempts(), 2);
     assert_content_counts(recording.snapshot(), 0, 0, 0, 0);
 }
 

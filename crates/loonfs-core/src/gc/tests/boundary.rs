@@ -3,7 +3,6 @@
 //! raises it to retired to retire a deleted namespace.
 
 use super::*;
-use crate::wal::WalPublishError;
 use loonfs_objectstore::keys::{boundary, namespace_prefix};
 use loonfs_types::format::control::ManifestBoundary;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -546,20 +545,15 @@ async fn every_request_to_a_retired_namespace_returns_namespace_deleted() {
             .await,
         Err(CoreError::NamespaceDeleted { .. })
     );
-    for expected_deleted in [false, true] {
-        let published = session
-            .publish_batch_alone(commit("after"), &eligible.clock())
-            .await
-            .results
-            .remove(0);
-        if expected_deleted {
-            assert_matches!(published, Err(CoreError::NamespaceDeleted { .. }));
-        } else {
-            assert_matches!(
-                published,
-                Err(CoreError::WalPublish(WalPublishError::NumberTaken))
-            );
-        }
+    for _ in 0..2 {
+        assert_matches!(
+            session
+                .publish_batch_alone(commit("after"), &eligible.clock())
+                .await
+                .results
+                .remove(0),
+            Err(CoreError::NamespaceDeleted { .. })
+        );
     }
     assert_matches!(
         crate::test_support::NamespaceFixture::new(&store, &target, &setup)

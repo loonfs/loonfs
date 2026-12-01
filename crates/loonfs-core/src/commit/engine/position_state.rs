@@ -9,10 +9,13 @@ use crate::commit::session_epoch::SessionEpoch;
 use crate::commit::session_status::{KeptPosition, LockedWriterSessionStatus};
 use crate::commit::unit_report::UnitBasis;
 use crate::error::{CoreError, Result};
+use crate::namespace::read_anchor::ensure_stored_writer_epoch;
 use crate::namespace::store::NamespaceStore;
+use crate::namespace::writer_epoch::AcquiredWriter;
 use crate::time::{Observation, OperationClock};
+use crate::wal::WalPublishError;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::NamespaceId;
+use loonfs_types::{Commit, NamespaceId};
 use std::sync::Arc;
 
 /// The position that each publication unit moves, with the writer session
@@ -95,7 +98,8 @@ impl PositionState {
             attempt,
         } = loaded;
         let wal_tail_discovered = publish_view.tail_discovered;
-        let writer_epoch = publish_view.acquired_writer.writer_epoch;
+        let writer = publish_view.acquired_writer.clone();
+        let writer_epoch = writer.writer_epoch;
         let epoch = SessionEpoch::new(self.current.session_status(), namespace);
         let published = crate::commit::batch::publish_namespace_commits_batch_against_publish_view(
             candidates,
@@ -108,7 +112,19 @@ impl PositionState {
         )
         .await;
         let position = publish_view.into_position();
-        let published = drop_replaced_basis(published);
+        let mut published = drop_replaced_basis(published);
+        if published.results.iter().any(is_number_taken) {
+            let error = self
+                .taken_number_error(namespace, &writer, &position, clock)
+                .await;
+            for result in published
+                .results
+                .iter_mut()
+                .filter(|result| is_number_taken(result))
+            {
+                *result = Err(error.clone());
+            }
+        }
         let basis = match published.effect {
             PublishViewEffect::Unchanged if !wal_tail_discovered => {
                 UnitBasis::Session { writer_epoch }
@@ -135,6 +151,39 @@ impl PositionState {
             }),
             basis,
         }
+    }
+
+    /// Returns the error of the commits of a batch whose WAL put found its
+    /// number taken. Only another writer's fence can be at the number after
+    /// the position's tip (format spec, "Publication and group commit"), and
+    /// that writer published its claim before its fence, so the namespace's
+    /// newest manifest has a higher writer epoch than `writer`'s. The session
+    /// reads that manifest once and returns `writer_fenced` with the other
+    /// writer's block, and records that it's fenced. A newest manifest that
+    /// still has the session's epoch returns `namespace_corrupt`.
+    async fn taken_number_error<S: ObjectStore>(
+        &self,
+        namespace: &NamespaceStore<S>,
+        writer: &AcquiredWriter,
+        position: &WriterPosition,
+        clock: &OperationClock,
+    ) -> CoreError {
+        let fenced = async {
+            let newest = namespace.load_current_basis(clock.observe()).await?;
+            ensure_stored_writer_epoch(newest.manifest().payload(), writer)
+        }
+        .await;
+        let error = match fenced {
+            Err(error) => error,
+            Ok(()) => CoreError::NamespaceCorrupt(format!(
+                "the WAL number after {} was taken while writer epoch {} is the newest writer \
+                 epoch of the namespace",
+                position.read_basis().head.wal_no,
+                writer.writer_epoch
+            )),
+        };
+        self.record_session_error(&error);
+        error
     }
 
     /// Folds one batch's effect into the unit's position and its tail, keeps
@@ -211,6 +260,15 @@ impl TailProjectionUpdate {
             wal_tail_oldest_commit_at_ms: position.wal_tail_oldest_commit_at_ms(),
         }
     }
+}
+
+/// Returns whether `result` is the result of a commit whose WAL put found its
+/// number taken.
+fn is_number_taken(result: &Result<Commit>) -> bool {
+    matches!(
+        result,
+        Err(CoreError::WalPublish(WalPublishError::NumberTaken))
+    )
 }
 
 /// Returns `report` with the batch's effect set to drop the position when a

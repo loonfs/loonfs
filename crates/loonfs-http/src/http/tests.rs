@@ -1370,13 +1370,13 @@ async fn http_move_with_preconditions_rejects_a_bumped_destination_revision() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http_path_mutation_retries_a_wal_put_collision() {
+async fn http_path_mutation_retries_a_lost_wal_put() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = namespace_id("demo");
     let failures = Arc::new(FailStore::matching(
         LocalFsStore::new(temp_dir.path()).expect("store"),
         data_wal_put_for(&namespace_id),
-        InjectedError::PreconditionFailed,
+        InjectedError::Transport("lost WAL put".to_owned()),
     ));
     let store = failures.clone() as SharedObjectStore;
     bootstrap_namespace(&store, "server-writer", &namespace_id).await;
@@ -1388,7 +1388,7 @@ async fn http_path_mutation_retries_a_wal_put_collision() {
         .client
         .put_file_with_options(&target, b"race", &replace_file_options())
         .await
-        .expect("path write retries the WAL collision");
+        .expect("path write retries the lost WAL put");
     assert_eq!(result.committed_seq, CommitSeq(1));
     assert_eq!(failures.attempts(), 2);
 

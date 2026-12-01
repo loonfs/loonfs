@@ -465,24 +465,18 @@ async fn a_session_whose_put_was_unknown_claims_past_a_takeover() {
     assert_readable(&local, &namespace_id, &["alpha", "gamma"]).await;
 
     // Writer b's session keeps the position of its claim, so its next put
-    // collides with writer a's fence. The engine alone returns
-    // `store_contention` for that collision and `writer_fenced` at the next
-    // publication. A runtime returns `writer_fenced` at once, because the
-    // worker's `publish_attempts` runs a batch whose WAL put found its number
-    // taken again, up to `MAX_CONTENTION_ATTEMPTS` times, and the second
-    // attempt's load returns `writer_fenced`.
-    for expected in [ErrorCode::StoreContention, ErrorCode::WriterFenced] {
-        let fenced = engine_b
-            .publish_batch_alone(vec![create_dir("delta", "delta")], &writer_b.clock())
-            .await;
-        assert_eq!(
-            fenced.results[0]
-                .as_ref()
-                .expect_err("writer a has the namespace again")
-                .code(),
-            expected
-        );
-    }
+    // collides with writer a's fence, and the session returns
+    // `writer_fenced`.
+    let fenced = engine_b
+        .publish_batch_alone(vec![create_dir("delta", "delta")], &writer_b.clock())
+        .await;
+    assert_eq!(
+        fenced.results[0]
+            .as_ref()
+            .expect_err("writer a has the namespace again")
+            .code(),
+        ErrorCode::WriterFenced
+    );
 }
 
 /// Checks that a session whose acquisition finds another writer's claim

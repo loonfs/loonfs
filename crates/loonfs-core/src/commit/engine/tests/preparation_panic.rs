@@ -4,7 +4,7 @@ use super::*;
 use crate::authorize::{Authorizer, ReadAccess};
 use crate::wal::is_retryable_wal_publish;
 use bytes::Bytes;
-use loonfs_test_support::stores::{OperationKind, PanicStore};
+use loonfs_test_support::stores::{OperationContext, OperationKind, PanicStore};
 use loonfs_types::options::AttributeInclusion;
 use loonfs_types::{AbsolutePath, Checksum, DestinationBehavior, PathEntryKind, WriterId};
 
@@ -54,10 +54,23 @@ async fn setup() -> (
     NamespaceCommitEngine<Store>,
     WriterAt,
 ) {
+    setup_on(|operation| matches!(operation.kind(), OperationKind::Assemble { .. })).await
+}
+
+/// Creates the namespace of [`setup`] over a store that panics, while it's
+/// armed, on the operations that `selected` selects.
+async fn setup_on(
+    selected: impl for<'a> Fn(&OperationContext<'a>) -> bool + Send + Sync + 'static,
+) -> (
+    tempfile::TempDir,
+    Store,
+    NamespaceCommitEngine<Store>,
+    WriterAt,
+) {
     let directory = tempfile::tempdir().expect("directory");
     let store = Arc::new(PanicStore::panicking_on(
         LocalFsStore::new(directory.path()).expect("store"),
-        |operation| matches!(operation.kind(), OperationKind::Assemble { .. }),
+        selected,
     ));
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let context = WriterAt {
@@ -131,6 +144,71 @@ fn assert_preparation_panicked(result: &Result<Commit>) {
     assert_matches!(
         error,
         CoreError::CommitPreparationPanicked(panic) if panic.starts_with("injected panic")
+    );
+}
+
+/// Checks that a batch that plans again, because a neighbor's content
+/// evidence expired before the put, keeps the result of a commit whose
+/// preparation panicked and doesn't prepare that commit again, so the
+/// batch's results have the panic once.
+///
+/// The store's panic moves the clock past the neighbor's evidence, so the
+/// neighbor passes admission, which reads the time before the panic, and
+/// fails the check before the put.
+#[tokio::test]
+async fn a_batch_that_plans_again_keeps_a_preparation_panic() {
+    use crate::storage::content_admission::PreparedContent;
+    use loonfs_test_support::clock::ManualClock;
+
+    let timer = Arc::new(ManualClock::new(0));
+    let (_directory, store, mut engine, context) = setup_on({
+        let timer = Arc::clone(&timer);
+        move |operation| {
+            let assembly = matches!(operation.kind(), OperationKind::Assemble { .. });
+            if assembly {
+                timer.advance_ms(10);
+            }
+            assembly
+        }
+    })
+    .await;
+    engine.namespace.timer = timer.clone();
+    engine.invalidate_projection();
+    let content_ref = PreparedContent::inline(
+        Bytes::from_static(b"content"),
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    )
+    .content_ref()
+    .clone();
+    let expiring = CommitCandidate::prepared(
+        request(
+            "expires",
+            vec![FilesystemOperation::PutFile {
+                path: path("/expires"),
+                content: loonfs_types::FileContent::Ref(content_ref.clone()),
+                behavior: DestinationBehavior::NoReplace,
+                expected_inode_id: None,
+                expected_revision_no: None,
+            }],
+        ),
+        vec![PreparedContent::for_staged_content(
+            engine.namespace.namespace_id.clone(),
+            content_ref,
+            context.now_ms + 5,
+        )],
+    );
+
+    store.arm();
+    let clock = OperationClock::start(context.now_ms, timer.clone());
+    let results = engine
+        .publish_batch_alone([panicking(), expiring], &clock)
+        .await
+        .results;
+    assert_eq!(store.attempts(), 1, "the panicking commit is prepared once");
+    assert_preparation_panicked(&results[0]);
+    assert_eq!(
+        results[1].as_ref().expect_err("expired evidence").code(),
+        ErrorCode::ContentNotPrepared
     );
 }
 

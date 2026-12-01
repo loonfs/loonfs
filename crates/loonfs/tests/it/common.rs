@@ -723,7 +723,7 @@ impl RuntimeStoreProbe {
             manifest_gets.clone() as SharedObjectStore,
             KeyPredicate::prefix(loonfs_objectstore::keys::wal_prefix(namespace_id)),
             OperationSelector::PutCreateIfAbsent,
-            InjectedError::PreconditionFailed,
+            InjectedError::Transport("lost WAL put".to_owned()),
         ));
         Self {
             store: fail_wal_publish.clone(),
