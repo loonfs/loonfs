@@ -4137,7 +4137,7 @@
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The fork whose commits the merge applies. It has to be a fork of the namespace that the\nrequest merges into."
           },
-          "through_seq": {
+          "source_through_seq": {
             "$ref": "#/components/schemas/CommitSeq",
             "description": "The fork sequence that the merge applies the fork's commits through. Without it, the merge\napplies them through the fork's head."
           }
@@ -5037,7 +5037,7 @@
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The fork whose unmerged commits the replay commit replays. The namespace that the request\nidentifies in its path has to be a rebase's new fork for this fork."
           },
-          "through_seq": {
+          "source_through_seq": {
             "$ref": "#/components/schemas/CommitSeq",
             "description": "The fork sequence that the replay commit replays the fork's commits through. Without it,\nthe replay commit replays them through the fork's head."
           }
@@ -12024,7 +12024,7 @@
         "x-loonfs-scope": "read"
       },
       "post": {
-        "description": "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
+        "description": "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `source_through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
         "operationId": "merge_fork",
         "parameters": [
           {

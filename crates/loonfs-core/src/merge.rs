@@ -695,7 +695,7 @@ fn through_seq(
 ) -> Result<CommitSeq> {
     let through_seq = requested.unwrap_or(head_seq);
     let refused = |message: String| CoreError::InvalidMerge {
-        param: "through_seq",
+        param: "source_through_seq",
         message,
     };
     if through_seq > head_seq {

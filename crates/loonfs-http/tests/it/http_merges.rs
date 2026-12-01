@@ -384,9 +384,9 @@ async fn the_next_range_query_reports_where_the_next_merge_starts() {
 }
 
 /// Checks that a merge through a sequence past the fork's head returns
-/// `invalid_request` with `param` set to the JSON Pointer of `through_seq`.
+/// `invalid_request` with `param` set to the JSON Pointer of `source_through_seq`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_merge_past_the_fork_head_names_the_through_seq_field() {
+async fn a_merge_past_the_fork_head_names_the_source_through_seq_field() {
     let family = Family::new("http-merge-past-the-head").await;
     let error = family
         .harness
@@ -404,7 +404,7 @@ async fn a_merge_past_the_fork_head_names_the_through_seq_field() {
     match error {
         ClientError::Api { response, .. } => {
             assert_eq!(response.code, "invalid_request");
-            assert_eq!(response.param.as_deref(), Some("/through_seq"));
+            assert_eq!(response.param.as_deref(), Some("/source_through_seq"));
         }
         other => panic!("expected an API error, got {other:?}"),
     }

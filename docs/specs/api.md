@@ -2583,7 +2583,7 @@ Error conditions:
 
 ### 6.14 `POST /merges`
 
-Merges a fork's net change over a commit range into its parent namespace as one commit. For each inode touched by the fork's commits in the range, the "net change" is the difference between its state at the range end (`through_seq`, or the fork's head) and its state at the range start (after the fork's previous merge into this namespace, or after `fork_point_seq` for the first merge). The server determines the range start automatically from the merge index (callers can inspect it with [`GET /merges`](#615-get-merges)).
+Merges a fork's net change over a commit range into its parent namespace as one commit. For each inode touched by the fork's commits in the range, the "net change" is the difference between its state at the range end (`source_through_seq`, or the fork's head) and its state at the range start (after the fork's previous merge into this namespace, or after `fork_point_seq` for the first merge). The server determines the range start automatically from the merge index (callers can inspect it with [`GET /merges`](#615-get-merges)).
 
 Representative request and response:
 
@@ -2632,7 +2632,7 @@ Loonfs-Context: service
 | Request field | Meaning |
 | --- | --- |
 | `source_namespace_id` | The fork (must be forked directly from this namespace, so a fork of a fork merges into its immediate parent). |
-| `through_seq` | Optional inclusive end sequence in the fork (must be above range start and at or below fork head, defaulting to fork head). |
+| `source_through_seq` | Optional inclusive end sequence in the fork (must be above range start and at or below fork head, defaulting to fork head). |
 | `commit_id` | Idempotency key for the merge. |
 | `message` | Optional annotation included in the merge's identity. |
 
@@ -2653,7 +2653,7 @@ To merge a fork, the server executes nine steps (reading one view of each namesp
 When `merge_too_large` occurs, `details.split_at_seq` provides a "split hint" if any shorter range fits:
 
 - For `touched_inodes`, `split_at_seq` is the last fork commit before the cap was crossed.
-- For `wal_object` or `merge_allowance`, the server measures up to 4 shorter ranges from the fork alone: 3 bisections across the commit sequence range, then (if none fit) the first unmerged commit alone. Because the fork-only estimate omits rows matching the target (as well as temporary moves and previously skipped replay inodes), merging through `split_at_seq` can occasionally return `merge_too_large` again with a smaller hint. If even the first unmerged commit doesn't fit, `split_at_seq` is omitted. Callers pass `split_at_seq` as `through_seq` and then merge the remaining commits in follow-up calls.
+- For `wal_object` or `merge_allowance`, the server measures up to 4 shorter ranges from the fork alone: 3 bisections across the commit sequence range, then (if none fit) the first unmerged commit alone. Because the fork-only estimate omits rows matching the target (as well as temporary moves and previously skipped replay inodes), merging through `split_at_seq` can occasionally return `merge_too_large` again with a smaller hint. If even the first unmerged commit doesn't fit, `split_at_seq` is omitted. Callers pass `split_at_seq` as `source_through_seq` and then merge the remaining commits in follow-up calls.
 
 Planning, ordering, and concurrency details:
 
@@ -2702,7 +2702,7 @@ Merge-specific errors beyond ordinary commit errors:
 | `store_contention` | 503 | Target namespace changed between plan and commit four times in a row (`details.cause` is `lost_race`). Send the same request again. |
 | `server_busy` | 503 | Concurrent merges exhausted the server's merge memory allowance (step 2). Retry later. |
 | `namespace_not_found`, `namespace_deleted` | 404, 410 | Target or fork is missing or deleted (`details.namespace_id` identifies which). |
-| `invalid_request` | 400 | Fork wasn't created from this namespace, or a rebase's new fork already merged the fork's work (`param`: `/source_namespace_id`), `through_seq` is out of range, or operations couldn't be ordered (`param`: `/through_seq`). |
+| `invalid_request` | 400 | Fork wasn't created from this namespace, or a rebase's new fork already merged the fork's work (`param`: `/source_namespace_id`), `source_through_seq` is out of range, or operations couldn't be ordered (`param`: `/source_through_seq`). |
 
 ### 6.15 `GET /merges`
 
@@ -2738,7 +2738,7 @@ Representative request and response:
 | `namespace_id` | Namespace that the fork merges into (or the rebase fork being queried). |
 | `source_namespace_id` | Fork whose next merge range was queried. |
 | `fork_point_seq` | Fork point sequence in the parent namespace. |
-| `source_head_seq` | Fork's head sequence when read (default end of a merge without `through_seq`). |
+| `source_head_seq` | Fork's head sequence when read (default end of a merge without `source_through_seq`). |
 | `outcome` | Whether the fork can merge: `open`, `range_start_below_floor`, `fork_point_below_floor`, or `covered` (clients MUST tolerate other values). |
 
 Rather than returning `below_retention_floor` or `invalid_request` when steps 3 to 5 of [`POST /merges`](#614-post-merges) fail a floor check or find a covered fork, `GET /merges` reports the status in `outcome` with outcome-specific sibling fields:
@@ -2900,7 +2900,7 @@ Loonfs-Context: service
 | Request field | Meaning |
 | --- | --- |
 | `source_namespace_id` | Source fork matching this rebase fork's `fork_basis.rebased_from.source_namespace_id`. |
-| `through_seq` | Optional inclusive end sequence in the source fork (same bounds and default as a merge's `through_seq`). |
+| `source_through_seq` | Optional inclusive end sequence in the source fork (same bounds and default as a merge's `source_through_seq`). |
 | `commit_id` | Idempotency key for the replay commit. |
 | `message` | Optional annotation included in the replay commit's identity. |
 
@@ -2915,7 +2915,7 @@ To execute a replay commit, the server (reading one view of each namespace acros
 5. Classifies conflicts against the rebase fork's head (reading parent history up to the rebase fork's fork point through `fork_point_snapshot_id`) and materializes any needed source WAL tail pieces.
 6. Commits non-conflicting operations into the rebase fork (storing the conflict report in the merge record, see [WAL records](format.md#a5-wal-records)) and returns `namespace`, `commit`, and `conflicts`. On concurrent-change precondition failures, keeps the reservation and restarts from step 1 up to 3 times (reporting intervening foreign changes in `conflicts`). A later plan replays the range that the first plan resolved, as a merge's does.
 
-A failed replay leaves the rebase fork intact for follow-up calls. Because the conflict report is persisted in the merge record, retrying with the same `commit_id` always replays the exact same conflict report. Large ranges split across multiple replay calls using `split_at_seq` and `through_seq`, just like merges. Authorization checks the net change against the rebase fork's access rows (inherited from the parent namespace) and requires `read` on touched source-fork inodes.
+A failed replay leaves the rebase fork intact for follow-up calls. Because the conflict report is persisted in the merge record, retrying with the same `commit_id` always replays the exact same conflict report. Large ranges split across multiple replay calls using `split_at_seq` and `source_through_seq`, just like merges. Authorization checks the net change against the rebase fork's access rows (inherited from the parent namespace) and requires `read` on touched source-fork inodes.
 
 This route never returns `merge_conflict` because conflicts are returned in `conflicts` rather than failing the request. Other replay-specific errors:
 
@@ -2927,7 +2927,7 @@ This route never returns `merge_conflict` because conflicts are returned in `con
 | `store_contention` | 503 | Rebase fork changed between plan and commit four times in a row (`details.cause` is `lost_race`). Send the same request again. |
 | `server_busy` | 503 | Concurrent merges exhausted the merge memory allowance. Retry later. |
 | `namespace_not_found`, `namespace_deleted` | 404, 410 | Rebase fork or source fork is missing or deleted (`details.namespace_id` identifies which). |
-| `invalid_request` | 400 | `rebased_from` doesn't match `source_namespace_id` (`param`: `/source_namespace_id`), `through_seq` is invalid, or operations couldn't be ordered (`param`: `/through_seq`). |
+| `invalid_request` | 400 | `rebased_from` doesn't match `source_namespace_id` (`param`: `/source_namespace_id`), `source_through_seq` is invalid, or operations couldn't be ordered (`param`: `/source_through_seq`). |
 
 ### 6.18 `GET /grep`
 
