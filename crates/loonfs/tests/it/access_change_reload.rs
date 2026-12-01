@@ -15,7 +15,7 @@ use loonfs_test_support::stores::{
     BlockingStore, KeyPredicate, MemoryStore, OperationSelector, RecordedOperation, RecordingStore,
 };
 use loonfs_types::{
-    AccessGrants, AccessRight, AccessRights, ActorId, ChecksumAlgorithm, NamespaceId, PrincipalId,
+    AccessGrants, AccessRight, AccessRights, ChecksumAlgorithm, NamespaceId, PrincipalId,
     PrincipalSet, Subject,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -68,7 +68,6 @@ struct Fixture {
     /// The runtime's wall clock, which stamps its commits.
     wall_clock: Arc<ManualClock>,
     namespace_id: NamespaceId,
-    actor: ActorId,
     admin: Namespace<Writable>,
     /// The writer session with no subject, which acts as the token holder.
     service: Namespace<Writable>,
@@ -105,10 +104,10 @@ async fn fixture(name: &str) -> Fixture {
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("writer");
-    let actor = loonfs_test_support::test_actor();
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     loonfs::test_support::set_root_access(
@@ -136,28 +135,24 @@ async fn fixture(name: &str) -> Fixture {
         maintenance: writer.maintenance(),
         writer,
         namespace_id,
-        actor,
     };
-    let (admin, actor) = (&fixture.admin, &fixture.actor);
-    admin.create_directory("/m", actor).await.expect("matter");
+    let admin = &fixture.admin;
+    admin.create_directory("/m").await.expect("matter");
     admin
-        .update_access("/m", actor, matter(true))
+        .update_access("/m", matter(true))
         .await
         .expect("grant");
-    admin.put_file("/m/doc", b"doc", actor).await.expect("doc");
+    admin.put_file("/m/doc", b"doc").await.expect("doc");
     for index in 0..9 {
         admin
-            .put_file(&format!("/fill-{index}"), b"fill", actor)
+            .put_file(&format!("/fill-{index}"), b"fill")
             .await
             .expect("fill");
         fixture.service.fold_wal().await.expect("fold");
     }
     // Each fold moves the publisher's cached position to the fold's
     // manifest, so the next commit starts from that position.
-    admin
-        .put_file("/settle", b"x", actor)
-        .await
-        .expect("settle");
+    admin.put_file("/settle", b"x").await.expect("settle");
     fixture
         .user
         .strong()
@@ -179,7 +174,7 @@ impl Fixture {
 
     /// Commits one kind of change, and returns whether the user may read.
     async fn commit(&self, kind: &str, round: usize) -> bool {
-        let (admin, actor) = (&self.admin, &self.actor);
+        let admin = &self.admin;
         match kind {
             "update_attributes" => {
                 let changes = AttributeChanges {
@@ -189,23 +184,14 @@ impl Fixture {
                     )]),
                     ..Default::default()
                 };
-                admin
-                    .update_attributes("/m/doc", actor, changes)
-                    .await
-                    .map(drop)
+                admin.update_attributes("/m/doc", changes).await.map(drop)
             }
             "put_file" => admin
-                .put_file(&format!("/put-{round}"), b"put", actor)
+                .put_file(&format!("/put-{round}"), b"put")
                 .await
                 .map(drop),
-            "revoke" => admin
-                .update_access("/m", actor, matter(false))
-                .await
-                .map(drop),
-            _ => admin
-                .update_access("/m", actor, matter(true))
-                .await
-                .map(drop),
+            "revoke" => admin.update_access("/m", matter(false)).await.map(drop),
+            _ => admin.update_access("/m", matter(true)).await.map(drop),
         }
         .expect(kind);
         kind != "revoke"

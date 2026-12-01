@@ -55,10 +55,7 @@ async fn seed(
 ) -> LoonFs<Writable> {
     let (writer, namespace) = writable_namespace(store, namespace_id).await;
     for path in paths {
-        namespace
-            .put_file(path, b"needle\n", &loonfs_test_support::test_actor())
-            .await
-            .expect("file");
+        namespace.put_file(path, b"needle\n").await.expect("file");
     }
     writer
 }
@@ -219,10 +216,7 @@ async fn a_publication_sends_one_head_for_each_segment_that_it_adds() {
         assert_eq!(published.len() - listed.len(), heads());
         assert_eq!(heads(), expected_heads);
         listed = published;
-        session
-            .put_file(path, b"needle\n", &loonfs_test_support::test_actor())
-            .await
-            .expect("file");
+        session.put_file(path, b"needle\n").await.expect("file");
     }
 
     let reorganize = GramIndexBuildPolicy {
@@ -326,7 +320,7 @@ async fn a_restart_and_its_finished_backfill_publish_together() {
     writer
         .open_namespace(&namespace_id)
         .expect("open namespace")
-        .put_file("/b", b"needle\n", &loonfs_test_support::test_actor())
+        .put_file("/b", b"needle\n")
         .await
         .expect("file");
     fold_wal_and_advance_retention(&store, &namespace_id).await;
@@ -384,7 +378,7 @@ async fn an_enable_that_loses_to_another_writers_enable_is_fenced() {
     let host = GrepHost::new(&gated).await;
     let rival = GrepHost::new(&base).await;
     let held = writer_session(&gated, &namespace_id);
-    held.put_file("/claim", b"claim", &loonfs_test_support::test_actor())
+    held.put_file("/claim", b"claim")
         .await
         .expect("the session claims the namespace with a commit");
 
@@ -511,7 +505,7 @@ async fn an_enable_whose_put_has_an_unknown_outcome_fails() {
     // The session claims the namespace first, so the put that fails is the
     // enable's own.
     let held = writer_session(&shared, &namespace_id);
-    held.put_file("/claim", b"claim", &loonfs_test_support::test_actor())
+    held.put_file("/claim", b"claim")
         .await
         .expect("the session claims the namespace with a commit");
     failing.fail_next(1);
@@ -728,7 +722,7 @@ async fn an_enable_or_disable_whose_put_loses_its_response_reads_back_whose_mani
         // The host's session claims the namespace first, so the injected
         // failures hit the grep publications' puts.
         let held = writer_session(&gated, &namespace_id);
-        held.put_file("/claim", b"claim", &loonfs_test_support::test_actor())
+        held.put_file("/claim", b"claim")
             .await
             .expect("the session claims the namespace with a commit");
         let arm = || {
@@ -832,7 +826,7 @@ async fn a_builder_builds_a_grep_step_through_a_reader_and_the_writer_installs_i
     // Once the index is active, a builder's step indexes a later commit from
     // the change feed, and the writer installs that step too.
     session
-        .put_file("/c", b"needle\n", &loonfs_test_support::test_actor())
+        .put_file("/c", b"needle\n")
         .await
         .expect("a file after the backfill");
     let build = builder

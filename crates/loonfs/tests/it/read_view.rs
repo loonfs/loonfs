@@ -46,7 +46,7 @@ async fn read_during_compaction_and_collection(
             .await;
     let runtime_namespace = runtime.reader.namespace(&namespace);
     runtime
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     let namespace_writer = runtime
@@ -55,12 +55,7 @@ async fn read_during_compaction_and_collection(
         .expect("open namespace");
     for name in ["a", "b"] {
         runtime
-            .put_file(
-                &namespace,
-                &format!("/{name}"),
-                name.as_bytes(),
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file(&namespace, &format!("/{name}"), name.as_bytes())
             .await
             .expect("file");
         runtime
@@ -145,7 +140,6 @@ async fn read_during_compaction_and_collection(
                 &namespace,
                 "/a",
                 b"current",
-                &loonfs_test_support::test_actor(),
                 &PutFileOptions {
                     behavior: DestinationBehavior::Replace,
                     ..Default::default()
@@ -256,7 +250,7 @@ async fn snapshot_views_with_and_without_an_expiry_keep_missing_segments_corrupt
     let namespace_id = NamespaceId::parse("missing-pinned-segment").expect("namespace");
     let runtime = open_runtime_async(store.clone(), "missing-pinned-segment").await;
     runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace_writer = runtime
@@ -264,12 +258,7 @@ async fn snapshot_views_with_and_without_an_expiry_keep_missing_segments_corrupt
         .open_namespace(&namespace_id)
         .expect("open namespace");
     runtime
-        .put_file(
-            &namespace_id,
-            "/file",
-            b"content",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file(&namespace_id, "/file", b"content")
         .await
         .expect("file");
     let snapshot = namespace_writer
@@ -344,7 +333,7 @@ async fn snapshot_views_with_and_without_an_expiry_report_their_deleted_snapshot
     let namespace_id = NamespaceId::parse("deleted-snapshot-segment").expect("namespace");
     let runtime = open_runtime_async(store.clone(), "deleted-snapshot-segment").await;
     runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace_writer = runtime
@@ -352,12 +341,7 @@ async fn snapshot_views_with_and_without_an_expiry_report_their_deleted_snapshot
         .open_namespace(&namespace_id)
         .expect("open namespace");
     runtime
-        .put_file(
-            &namespace_id,
-            "/file",
-            b"content",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file(&namespace_id, "/file", b"content")
         .await
         .expect("file");
     let snapshot = namespace_writer
@@ -441,7 +425,7 @@ async fn a_namespace_listing_at_a_snapshot_resumes_only_a_cursor_of_that_snapsho
     let namespace_id = NamespaceId::parse("snapshot-listing-cursor").expect("namespace id");
     let namespace = runtime.reader.namespace(&namespace_id);
     runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = runtime
@@ -450,12 +434,7 @@ async fn a_namespace_listing_at_a_snapshot_resumes_only_a_cursor_of_that_snapsho
         .expect("open namespace");
     for name in ["a", "c", "e", "g"] {
         runtime
-            .put_file(
-                &namespace_id,
-                &format!("/{name}.txt"),
-                name.as_bytes(),
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file(&namespace_id, &format!("/{name}.txt"), name.as_bytes())
             .await
             .expect("seed file");
     }
@@ -474,12 +453,7 @@ async fn a_namespace_listing_at_a_snapshot_resumes_only_a_cursor_of_that_snapsho
         .await
         .expect("create a snapshot of the same head");
     runtime
-        .put_file(
-            &namespace_id,
-            "/d.txt",
-            b"d",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file(&namespace_id, "/d.txt", b"d")
         .await
         .expect("change the directory");
     let later = namespace_writer
@@ -569,7 +543,7 @@ async fn snapshot_directory_cursor_resumes_only_at_its_snapshot() {
     let namespace_id = NamespaceId::parse("snapshot-cursor").expect("namespace id");
     let namespace = runtime.reader.namespace(&namespace_id);
     runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = runtime
@@ -578,12 +552,7 @@ async fn snapshot_directory_cursor_resumes_only_at_its_snapshot() {
         .expect("open namespace");
     for name in ["a", "c", "e", "g"] {
         runtime
-            .put_file(
-                &namespace_id,
-                &format!("/{name}.txt"),
-                name.as_bytes(),
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file(&namespace_id, &format!("/{name}.txt"), name.as_bytes())
             .await
             .expect("seed file");
     }
@@ -620,12 +589,7 @@ async fn snapshot_directory_cursor_resumes_only_at_its_snapshot() {
     let cursor = first_page.next_cursor.clone().expect("next cursor");
 
     runtime
-        .put_file(
-            &namespace_id,
-            "/d.txt",
-            b"d",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file(&namespace_id, "/d.txt", b"d")
         .await
         .expect("change current directory");
     let second_snapshot = namespace_writer
@@ -714,16 +678,11 @@ async fn a_read_view_keeps_one_head_across_later_commits() {
     let namespace_id = NamespaceId::parse("snapshot-reads").expect("namespace id");
     let namespace = runtime.reader.namespace(&namespace_id);
     runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let created = runtime
-        .put_file(
-            &namespace_id,
-            "/before.txt",
-            b"before",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file(&namespace_id, "/before.txt", b"before")
         .await
         .expect("create initial file");
 
@@ -739,7 +698,6 @@ async fn a_read_view_keeps_one_head_across_later_commits() {
             &namespace_id,
             "/before.txt",
             b"after",
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()
@@ -748,12 +706,7 @@ async fn a_read_view_keeps_one_head_across_later_commits() {
         .await
         .expect("replace file after the view");
     runtime
-        .put_file(
-            &namespace_id,
-            "/later.txt",
-            b"later",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file(&namespace_id, "/later.txt", b"later")
         .await
         .expect("create file after the view");
 
@@ -822,13 +775,12 @@ async fn a_view_at_an_earlier_sequence_reads_that_sequence_until_the_floor_passe
     let store = store(temp_dir.path());
     let runtime = open_runtime_async(store.clone(), "earlier-view-test").await;
     let namespace_id = NamespaceId::parse("earlier-views").expect("namespace id");
-    let actor = loonfs_test_support::test_actor();
     runtime
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let first = runtime
-        .put_file(&namespace_id, "/a.txt", b"one", &actor)
+        .put_file(&namespace_id, "/a.txt", b"one")
         .await
         .expect("create a");
     let replace = PutFileOptions {
@@ -836,11 +788,11 @@ async fn a_view_at_an_earlier_sequence_reads_that_sequence_until_the_floor_passe
         ..Default::default()
     };
     runtime
-        .put_file_with_options(&namespace_id, "/a.txt", b"two", &actor, &replace)
+        .put_file_with_options(&namespace_id, "/a.txt", b"two", &replace)
         .await
         .expect("replace a");
     runtime
-        .put_file(&namespace_id, "/b.txt", b"b", &actor)
+        .put_file(&namespace_id, "/b.txt", b"b")
         .await
         .expect("create b");
 
@@ -920,13 +872,12 @@ async fn a_view_lists_every_retained_revision_with_its_wal_tail() {
     let temp_dir = tempdir().expect("tempdir");
     let runtime = open_runtime_async(store(temp_dir.path()), "retained-revisions-test").await;
     let namespace_id = NamespaceId::parse("retained-revisions").expect("namespace id");
-    let actor = loonfs_test_support::test_actor();
     runtime
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     runtime
-        .put_file(&namespace_id, "/a.txt", b"one", &actor)
+        .put_file(&namespace_id, "/a.txt", b"one")
         .await
         .expect("create a");
     runtime
@@ -943,17 +894,17 @@ async fn a_view_lists_every_retained_revision_with_its_wal_tail() {
         ..Default::default()
     };
     runtime
-        .put_file_with_options(&namespace_id, "/a.txt", b"two", &actor, &replace)
+        .put_file_with_options(&namespace_id, "/a.txt", b"two", &replace)
         .await
         .expect("replace a");
     runtime
-        .put_file(&namespace_id, "/b.txt", b"b", &actor)
+        .put_file(&namespace_id, "/b.txt", b"b")
         .await
         .expect("create b");
     runtime
         .namespace_writer(&namespace_id)
         .expect("open namespace")
-        .delete_path("/b.txt", &actor)
+        .delete_path("/b.txt")
         .await
         .expect("delete b");
 
@@ -1003,17 +954,16 @@ async fn a_view_below_the_manifest_head_lists_full_pages_of_retained_revisions()
     let temp_dir = tempdir().expect("tempdir");
     let runtime = open_runtime_async(store(temp_dir.path()), "earlier-revisions-test").await;
     let namespace_id = NamespaceId::parse("earlier-revisions").expect("namespace id");
-    let actor = loonfs_test_support::test_actor();
     runtime
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     runtime
-        .put_file(&namespace_id, "/a.txt", b"one", &actor)
+        .put_file(&namespace_id, "/a.txt", b"one")
         .await
         .expect("create a");
     let b = runtime
-        .put_file(&namespace_id, "/b.txt", b"b", &actor)
+        .put_file(&namespace_id, "/b.txt", b"b")
         .await
         .expect("create b");
     let replace = PutFileOptions {
@@ -1022,7 +972,7 @@ async fn a_view_below_the_manifest_head_lists_full_pages_of_retained_revisions()
     };
     for content in [b"two", b"six"] {
         runtime
-            .put_file_with_options(&namespace_id, "/a.txt", content, &actor, &replace)
+            .put_file_with_options(&namespace_id, "/a.txt", content, &replace)
             .await
             .expect("replace a");
     }
@@ -1071,7 +1021,7 @@ async fn snapshot_read_views_serve_captured_state_and_enforce_release() {
     let namespace_id = NamespaceId::parse("snapshot-lease-reads").expect("namespace id");
     let namespace = runtime.reader.namespace(&namespace_id);
     runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = runtime
@@ -1079,12 +1029,7 @@ async fn snapshot_read_views_serve_captured_state_and_enforce_release() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     runtime
-        .put_file(
-            &namespace_id,
-            "/pinned.txt",
-            b"captured",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file(&namespace_id, "/pinned.txt", b"captured")
         .await
         .expect("create captured file");
     let captured = namespace
@@ -1104,7 +1049,6 @@ async fn snapshot_read_views_serve_captured_state_and_enforce_release() {
             &namespace_id,
             "/pinned.txt",
             b"current",
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()
@@ -1188,7 +1132,8 @@ async fn a_reader_judges_snapshot_expiry_on_its_own_wall_clock() {
         .wall_clock(clock.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     let reader = LoonFs::builder_with_store(store(temp_dir.path()), loonfs::Context::Service)
         .read_only()
         .wall_clock(clock.clone())
@@ -1197,7 +1142,7 @@ async fn a_reader_judges_snapshot_expiry_on_its_own_wall_clock() {
         .expect("build reader");
     let namespace_id = NamespaceId::parse("snapshot-clock").expect("namespace id");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace_writer = writer
@@ -1255,16 +1200,11 @@ async fn a_missing_current_segment_stays_corrupt_and_manifest_read_failures_prop
     })
     .await;
     runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     runtime
-        .put_file(
-            &namespace_id,
-            "/file",
-            b"content",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file(&namespace_id, "/file", b"content")
         .await
         .expect("file");
     runtime

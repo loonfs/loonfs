@@ -11,7 +11,6 @@ use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::stores::{
     BlockingStore, KeyPredicate, OperationSelector, RecordedOperation, RecordingStore,
 };
-use loonfs_test_support::test_actor;
 use std::sync::Arc;
 
 #[tokio::test]
@@ -26,9 +25,10 @@ async fn acquisition_shares_discovery_and_an_own_fold_needs_none() {
         .writer_id(loonfs_test_support::ids::writer_id("discovery-test"))
         .build()
         .await
-        .expect("creator");
+        .expect("creator")
+        .with_actor(loonfs_test_support::test_actor());
     creator
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     creator.shutdown().await.expect("shutdown creator");
@@ -45,13 +45,14 @@ async fn acquisition_shares_discovery_and_an_own_fold_needs_none() {
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("fresh writer");
+        .expect("fresh writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     store.reset();
     namespace
-        .create_directory("/first", &test_actor())
+        .create_directory("/first")
         .await
         .expect("first publish");
     writer.drain().await.expect("drain");
@@ -92,7 +93,7 @@ async fn acquisition_shares_discovery_and_an_own_fold_needs_none() {
 
     for number in 1..31 {
         namespace
-            .create_directory(&format!("/entry-{number}"), &test_actor())
+            .create_directory(&format!("/entry-{number}"))
             .await
             .expect("reach fold threshold");
     }
@@ -100,7 +101,7 @@ async fn acquisition_shares_discovery_and_an_own_fold_needs_none() {
     writer.drain().await.expect("the fold's compaction settles");
     store.reset();
     namespace
-        .create_directory("/after-fold", &test_actor())
+        .create_directory("/after-fold")
         .await
         .expect("publish after fold");
     let requests = store.take();
@@ -147,9 +148,10 @@ async fn the_first_commit_after_a_create_claims_on_the_created_manifest() {
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
@@ -157,7 +159,7 @@ async fn the_first_commit_after_a_create_claims_on_the_created_manifest() {
         .expect("open namespace");
     store.reset();
     namespace
-        .create_directory("/first", &test_actor())
+        .create_directory("/first")
         .await
         .expect("first publish");
     writer.drain().await.expect("drain");
@@ -188,9 +190,10 @@ async fn the_first_read_after_a_create_sends_no_request() {
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
@@ -229,7 +232,8 @@ async fn a_create_that_finds_the_namespace_claimed_leaves_the_first_read_to_disc
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("creator");
+        .expect("creator")
+        .with_actor(loonfs_test_support::test_actor());
     let other = LoonFs::builder_with_store(
         Arc::new(LocalFsStore::new(directory.path()).expect("store")),
         loonfs::Context::Service,
@@ -237,20 +241,20 @@ async fn a_create_that_finds_the_namespace_claimed_leaves_the_first_read_to_disc
     .writer_id(loonfs_test_support::ids::writer_id("other"))
     .build()
     .await
-    .expect("other runtime");
-    let actor = test_actor();
+    .expect("other runtime")
+    .with_actor(loonfs_test_support::test_actor());
     store.inner().block_next();
-    let (created, ()) = tokio::join!(creator.create_namespace(&namespace_id, &actor), async {
+    let (created, ()) = tokio::join!(creator.create_namespace(&namespace_id), async {
         // The create published manifest 1 and waits on its member entry.
         store.inner().wait_until_blocked().await;
         other
-            .create_namespace(&namespace_id, &test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("the other runtime finishes the create");
         other
             .open_namespace(&namespace_id)
             .expect("open namespace")
-            .create_directory("/acknowledged", &test_actor())
+            .create_directory("/acknowledged")
             .await
             .expect("the other runtime's claim and commit");
         other.drain().await.expect("drain");
@@ -313,24 +317,22 @@ async fn the_first_commit_after_a_fork_claims_on_the_forked_manifest() {
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("writer");
-    writer
-        .create_namespace(&source_id, &test_actor())
-        .await
-        .expect("source");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
+    writer.create_namespace(&source_id).await.expect("source");
     writer
         .open_namespace(&source_id)
         .expect("open source")
-        .create_directory("/inherited", &test_actor())
+        .create_directory("/inherited")
         .await
         .expect("source commit");
     writer
-        .fork_namespace(&source_id, &fork_id, &test_actor())
+        .fork_namespace(&source_id, &fork_id)
         .await
         .expect("fork");
     let fork = writer.open_namespace(&fork_id).expect("open fork");
     store.reset();
-    fork.create_directory("/inherited/child", &test_actor())
+    fork.create_directory("/inherited/child")
         .await
         .expect("first publish");
     writer.drain().await.expect("drain");
@@ -364,16 +366,17 @@ async fn a_directory_created_during_a_fold_is_seen_after_the_projection_is_dropp
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace_writer
-        .create_directory("/first", &test_actor())
+        .create_directory("/first")
         .await
         .expect("first publish");
     store.inner().block_next();
@@ -381,14 +384,14 @@ async fn a_directory_created_during_a_fold_is_seen_after_the_projection_is_dropp
     // objects, so the last of these directories reaches the fold trigger.
     for number in 1..FOLD_AT_WAL_OBJECTS.get() - 1 {
         namespace_writer
-            .create_directory(&format!("/entry-{number}"), &test_actor())
+            .create_directory(&format!("/entry-{number}"))
             .await
             .expect("reach fold threshold");
     }
     store.inner().wait_until_blocked().await;
     store.reset();
     namespace_writer
-        .create_directory("/during", &test_actor())
+        .create_directory("/during")
         .await
         .expect("publish during fold");
     let during_wal = store
@@ -410,7 +413,7 @@ async fn a_directory_created_during_a_fold_is_seen_after_the_projection_is_dropp
     store.reset();
 
     namespace_writer
-        .create_directory("/during/child", &test_actor())
+        .create_directory("/during/child")
         .await
         .expect("publish depends on the commit made during the fold");
     let requests = store.take();

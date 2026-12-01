@@ -46,13 +46,13 @@ async fn fixture(name: &str, max_staleness_ms: u64) -> Fixture {
     let namespace = namespace_id("demo");
     let writer = super::test_runtime(store.clone(), &format!("{name}-writer")).await;
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     writer
         .open_namespace(&namespace)
         .expect("open namespace")
-        .put_file("/file.txt", b"file", &loonfs_test_support::test_actor())
+        .put_file("/file.txt", b"file")
         .await
         .expect("commit file");
     let file_inode = writer
@@ -353,17 +353,16 @@ async fn a_strong_read_sees_a_write_through_another_runtime_and_an_eventual_read
     let namespace = writer
         .open_namespace(&namespace_id("demo"))
         .expect("open namespace");
-    let actor = loonfs_test_support::test_actor();
     namespace
-        .append_file("/file.txt", b" and more", &actor)
+        .append_file("/file.txt", b" and more")
         .await
         .expect("append the second revision");
     namespace
-        .put_file("/gone.txt", b"gone", &actor)
+        .put_file("/gone.txt", b"gone")
         .await
         .expect("put a file to delete");
     namespace
-        .delete_path("/gone.txt", &actor)
+        .delete_path("/gone.txt")
         .await
         .expect("delete the file");
     writer.shutdown().await.expect("writer shutdown");

@@ -90,7 +90,7 @@ pub async fn advance_retention_floor_past_the_grace_window(
     advanced
 }
 
-/// Builds a writer on `store` as `writer_id`, with no minimum interval
+/// Builds a writer on `store` as `writer_id` with the test actor, and with no minimum interval
 /// between its publications, whose wall clock is the returned clock.
 pub async fn writer_with_offset_clock(
     store: SharedObjectStore,
@@ -106,11 +106,12 @@ pub async fn writer_with_offset_clock(
         })
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(test_actor());
     (writer, clock)
 }
 
-/// Builds a writer on `store` as `writer_id`, with no minimum interval
+/// Builds a writer on `store` as `writer_id` with the test actor, and with no minimum interval
 /// between its publications.
 pub async fn writer(store: SharedObjectStore, writer_id: &str) -> LoonFs<Writable> {
     LoonFs::builder_with_store(store, crate::Context::Service)
@@ -122,6 +123,7 @@ pub async fn writer(store: SharedObjectStore, writer_id: &str) -> LoonFs<Writabl
         .build()
         .await
         .expect("build writer")
+        .with_actor(test_actor())
 }
 
 /// Sets the root access row of `namespace_id` to `grants` with an
@@ -141,9 +143,9 @@ pub async fn set_root_access(
     writer
         .open_namespace(namespace_id)
         .expect("open the namespace")
+        .with_actor(test_actor())
         .update_access(
             "/",
-            &loonfs_types::ActorId::parse("test-actor").expect("the test actor id should parse"),
             loonfs_types::options::AccessState {
                 boundary: false,
                 grants,
@@ -151,6 +153,11 @@ pub async fn set_root_access(
         )
         .await
         .expect("set the root access row");
+}
+
+/// Returns the actor that the writers this module builds record.
+fn test_actor() -> loonfs_types::ActorId {
+    loonfs_types::ActorId::parse("test-actor").expect("the test actor id should parse")
 }
 
 /// Drops `writer`'s views of the namespace (its writer session's position and

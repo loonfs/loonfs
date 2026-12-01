@@ -46,7 +46,7 @@ async fn a_close_request_returns_closed_for_an_open_session_and_not_open_otherwi
     let epoch = writer_epoch(&state, &closed).await;
     create_directory(&other, &fenced, "/winner").await;
     let old = state.namespaces.open(&fenced).await.expect("old session");
-    old.create_directory("/refused", &loonfs_test_support::test_actor())
+    old.create_directory("/refused")
         .await
         .expect_err("the old session is fenced");
 

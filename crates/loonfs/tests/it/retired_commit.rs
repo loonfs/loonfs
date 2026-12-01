@@ -84,15 +84,15 @@ async fn commit_through_the_stale_session(
             .metadata_cache(cache)
             .build()
             .await
-            .expect("runtime A");
-    let actor = loonfs_test_support::test_actor();
+            .expect("runtime A")
+            .with_actor(loonfs_test_support::test_actor());
     runtime_a
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let session = runtime_a.open_namespace(&namespace_id).expect("open in A");
     session
-        .put_file("/before.txt", b"before", &actor)
+        .put_file("/before.txt", b"before")
         .await
         .expect("commit before the deletion");
 
@@ -119,7 +119,7 @@ async fn commit_through_the_stale_session(
     }
     let before = prefix_objects(&store, &namespace_id).await;
     recording.reset();
-    let committed = session.put_file("/after.txt", b"after", &actor).await;
+    let committed = session.put_file("/after.txt", b"after").await;
     let lines = request_lines(&recording.take());
     let after = prefix_objects(&store, &namespace_id).await;
     (committed, lines, before, after)

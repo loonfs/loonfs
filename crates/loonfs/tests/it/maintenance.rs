@@ -36,7 +36,7 @@ fn namespace_diagnostics_reports_wal_tail_objects() {
     });
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let status = fs
         .namespace_diagnostics_blocking(&namespace_id)
@@ -49,12 +49,7 @@ fn namespace_diagnostics_reports_wal_tail_objects() {
     assert_eq!(status.retention_floor_seq, CommitSeq(0));
 
     let first = fs
-        .put_file_blocking(
-            &namespace_id,
-            "/docs/hello.txt",
-            b"hello",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file_blocking(&namespace_id, "/docs/hello.txt", b"hello")
         .expect("put file");
 
     store.reset();
@@ -90,12 +85,7 @@ fn namespace_diagnostics_reports_wal_tail_objects() {
 
     clock.advance_ms(MINUTE_MS);
     let second = fs
-        .put_file_blocking(
-            &namespace_id,
-            "/docs/later.txt",
-            b"later",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file_blocking(&namespace_id, "/docs/later.txt", b"later")
         .expect("put a later file");
     assert_eq!(second.committed_at_ms, first.committed_at_ms + MINUTE_MS);
     let status = fs
@@ -111,9 +101,9 @@ fn namespace_diagnostics_reports_wal_tail_objects() {
     // A delete of a missing path claims the namespace, so it writes a fence,
     // and commits nothing.
     let fenced = loonfs_test_support::ids::namespace_id("fences-alone");
-    fs.create_namespace_blocking(&fenced, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&fenced)
         .expect("create namespace");
-    fs.delete_path_blocking(&fenced, "/missing", &loonfs_test_support::test_actor())
+    fs.delete_path_blocking(&fenced, "/missing")
         .expect_err("a delete of a missing path");
     let status = fs
         .namespace_diagnostics_blocking(&fenced)
@@ -139,10 +129,11 @@ async fn namespace_diagnostics_count_unexpired_snapshots_only() {
             .wall_clock(clock.clone())
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
     let source = namespace_id("source");
     writer
-        .create_namespace(&source, &loonfs_test_support::test_actor())
+        .create_namespace(&source)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(&source).expect("open namespace");
@@ -160,11 +151,7 @@ async fn namespace_diagnostics_count_unexpired_snapshots_only() {
             .expect("create snapshot");
     }
     writer
-        .fork_namespace(
-            &source,
-            &namespace_id("target"),
-            &loonfs_test_support::test_actor(),
-        )
+        .fork_namespace(&source, &namespace_id("target"))
         .await
         .expect("fork namespace");
     clock.advance_ms(1_000);
@@ -208,7 +195,7 @@ fn namespace_diagnostics_and_step_reject_a_namespace_whose_manifests_are_gone() 
     let fs = open_runtime(object_store, "partial-status-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for key in block_on(raw_store.list_prefix(&metadata_manifest_prefix(&namespace_id)))
         .expect("list manifests")
@@ -230,7 +217,7 @@ fn namespace_diagnostics_and_step_reject_a_namespace_whose_manifests_are_gone() 
     );
 
     let deleted_namespace = NamespaceId::parse("deleted").expect("namespace id");
-    fs.create_namespace_blocking(&deleted_namespace, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&deleted_namespace)
         .expect("create namespace for deletion");
     let namespace = fs
         .writer
@@ -246,15 +233,10 @@ fn maintenance_step_at_wal_object_threshold_folds_the_wal() {
     let fs = runtime(temp_dir.path(), "step-publish-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/hello.txt",
-        b"hello",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/hello.txt", b"hello")
+        .expect("put file");
 
     fs.maintain_metadata_blocking(&namespace_id, metadata_options(2))
         .expect("maintenance pass");
@@ -286,15 +268,10 @@ fn metadata_run_does_not_advance_retention() {
     let fs = runtime(temp_dir.path(), "step-retention-opt-in-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/hello.txt",
-        b"hello",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/hello.txt", b"hello")
+        .expect("put file");
 
     fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
         .expect("step without retention");
@@ -313,13 +290,8 @@ fn metadata_run_does_not_advance_retention() {
     assert_eq!(retention.retention_floor_seq, CommitSeq(1));
 
     // A plan naming retention alone is the same opt-in.
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/second.txt",
-        b"second",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put second file");
+    fs.put_file_blocking(&namespace_id, "/docs/second.txt", b"second")
+        .expect("put second file");
     fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
         .expect("fold second WAL object");
     let retention = fs
@@ -338,7 +310,7 @@ fn the_typed_wrappers_are_single_action_steps() {
     let fs = open_runtime(store.clone(), "typed-wrapper-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     store.reset();
     let folded = fs
@@ -351,13 +323,8 @@ fn the_typed_wrappers_are_single_action_steps() {
     );
     assert_eq!(store.count(OperationSelector::Put), 0);
 
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/first.txt",
-        b"first",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put first file");
+    fs.put_file_blocking(&namespace_id, "/docs/first.txt", b"first")
+        .expect("put first file");
     let folded = fs.fold_wal_blocking(&namespace_id).expect("fold the tail");
     assert_eq!(
         (folded.outcome, folded.manifest_head_seq),
@@ -372,13 +339,8 @@ fn the_typed_wrappers_are_single_action_steps() {
         "the upkeep pass reports that no compaction unit was due"
     );
 
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/second.txt",
-        b"second",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put second file");
+    fs.put_file_blocking(&namespace_id, "/docs/second.txt", b"second")
+        .expect("put second file");
     fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
         .expect("upkeep-only step");
     let status = fs
@@ -425,25 +387,15 @@ fn maintenance_step_after_existing_manifest_writes_delta_manifest() {
     let fs = runtime(temp_dir.path(), "step-delta-run-publish-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/hello.txt",
-        b"hello",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put first file");
+    fs.put_file_blocking(&namespace_id, "/docs/hello.txt", b"hello")
+        .expect("put first file");
     fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
         .expect("first maintenance pass");
 
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/second.txt",
-        b"second",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put second file");
+    fs.put_file_blocking(&namespace_id, "/docs/second.txt", b"second")
+        .expect("put second file");
     fs.maintain_metadata_blocking(&namespace_id, metadata_options(1))
         .expect("second maintenance pass");
 
@@ -486,7 +438,7 @@ fn a_standalone_maintenance_drives_metadata_compaction_itself() {
     let fs = runtime(temp_dir.path(), "manual-compaction-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace = fs.namespace_writer(&namespace_id).expect("open namespace");
     let compaction =
@@ -504,7 +456,6 @@ fn a_standalone_maintenance_drives_metadata_compaction_itself() {
             &namespace_id,
             &format!("/docs/file-{index}.txt"),
             format!("file {index}").as_bytes(),
-            &loonfs_test_support::test_actor(),
         )
         .expect("put a file");
         fs.fold_wal_blocking(&namespace_id).expect("fold the tail");
@@ -548,7 +499,7 @@ fn maintenance_step_counts_wal_objects_not_commits() {
     let fs = runtime(temp_dir.path(), "step-wal-object-count-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let first_batch = fs.mutate_batch_blocking(
         &namespace_id,
@@ -610,26 +561,21 @@ async fn a_second_collection_reads_no_completed_session_record() {
     })
     .await;
     let pool_id = fs
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace")
         .pool_id;
     let namespace = fs.namespace_writer(&namespace_id).expect("open namespace");
-    let actor = loonfs_test_support::test_actor();
     for body in [&b"one"[..], b"two", b"three"] {
-        let upload = namespace
-            .create_upload(&actor)
-            .await
-            .expect("create upload");
+        let upload = namespace.create_upload().await.expect("create upload");
         namespace
-            .put_upload_content(&upload.upload_id, body, &actor)
+            .put_upload_content(&upload.upload_id, body)
             .await
             .expect("upload content");
         namespace
             .complete_upload(
                 &upload.upload_id,
                 loonfs_types::CompleteUploadBody::ServiceProxied {},
-                &actor,
             )
             .await
             .expect("complete upload");
@@ -652,7 +598,6 @@ async fn a_second_collection_reads_no_completed_session_record() {
 /// a fork's prefix, so a fork snapshot costs no read of its target.
 #[tokio::test]
 async fn a_source_collection_reads_no_fork_target() {
-    let actor = loonfs_test_support::test_actor();
     let mut requests_beyond_the_records = Vec::new();
     for forks in [1, 4] {
         let temp_dir = tempdir().expect("tempdir");
@@ -666,7 +611,7 @@ async fn a_source_collection_reads_no_fork_target() {
         for index in 0..forks {
             let fork = namespace_id(&format!("fork-{index}"));
             fs.writer
-                .fork_namespace(&source, &fork, &actor)
+                .fork_namespace(&source, &fork)
                 .await
                 .expect("fork");
             fork_prefixes.push(loonfs_objectstore::keys::namespace_prefix(&fork));

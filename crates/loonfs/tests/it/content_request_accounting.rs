@@ -162,14 +162,15 @@ async fn build_initialized_writer(
         })
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");
     namespace
-        .create_directory("/catalog-warmup", &loonfs_test_support::test_actor())
+        .create_directory("/catalog-warmup")
         .await
         .expect("warm the namespace's head");
     writer
@@ -278,13 +279,13 @@ async fn independent_namespaces_sharing_a_store_reject_each_others_prepared_cont
     let writer = build_initialized_writer(store.clone(), &source, "shared-store-writer").await;
     let source_writer = writer.open_namespace(&source).expect("open namespace");
     writer
-        .create_namespace(&target, &loonfs_test_support::test_actor())
+        .create_namespace(&target)
         .await
         .expect("create independent target namespace");
     let target_writer = writer.open_namespace(&target).expect("open namespace");
 
     target_writer
-        .create_directory("/catalog-warmup", &loonfs_test_support::test_actor())
+        .create_directory("/catalog-warmup")
         .await
         .expect("warm the shared target's head");
     let prepared = source_writer
@@ -295,7 +296,7 @@ async fn independent_namespaces_sharing_a_store_reject_each_others_prepared_cont
 
     let content_ref = prepared.content_ref().clone();
     let error = target_writer
-        .put_file_prepared("/shared.txt", prepared, &loonfs_test_support::test_actor())
+        .put_file_prepared("/shared.txt", prepared)
         .await
         .expect_err("shared-store target must reject source proof");
 
@@ -317,23 +318,19 @@ async fn fork_and_source_reject_each_others_prepared_content() {
         .await
         .expect("prepare through source namespace");
     writer
-        .fork_namespace(&source, &fork, &loonfs_test_support::test_actor())
+        .fork_namespace(&source, &fork)
         .await
         .expect("fork namespace");
     let fork_writer = writer.open_namespace(&fork).expect("open namespace");
     fork_writer
-        .create_directory("/fork-catalog-warmup", &loonfs_test_support::test_actor())
+        .create_directory("/fork-catalog-warmup")
         .await
         .expect("warm the fork's head");
     recording.reset();
 
     let source_content_ref = prepared_for_fork.content_ref().clone();
     let error = fork_writer
-        .put_file_prepared(
-            "/from-source.txt",
-            prepared_for_fork,
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file_prepared("/from-source.txt", prepared_for_fork)
         .await
         .expect_err("fork must reject source proof");
     assert_content_not_prepared(error, &source_content_ref);
@@ -346,11 +343,7 @@ async fn fork_and_source_reject_each_others_prepared_content() {
     recording.reset();
     let fork_content_ref = prepared_for_source.content_ref().clone();
     let error = source_writer
-        .put_file_prepared(
-            "/from-fork.txt",
-            prepared_for_source,
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file_prepared("/from-fork.txt", prepared_for_source)
         .await
         .expect_err("source must reject fork proof");
     assert_content_not_prepared(error, &fork_content_ref);
@@ -365,14 +358,11 @@ async fn proxied_upload_completion_proof_publishes_without_additional_content_io
         .open_namespace(&harness.namespace_id)
         .expect("open namespace");
     let bytes = b"service proxied upload";
-    let begin = namespace
-        .create_upload(&loonfs_test_support::test_actor())
-        .await
-        .expect("begin upload");
+    let begin = namespace.create_upload().await.expect("begin upload");
     harness.recording.reset();
 
     namespace
-        .put_upload_content(&begin.upload_id, bytes, &loonfs_test_support::test_actor())
+        .put_upload_content(&begin.upload_id, bytes)
         .await
         .expect("upload content");
     let upload_counts = harness.recording.snapshot();
@@ -387,11 +377,7 @@ async fn proxied_upload_completion_proof_publishes_without_additional_content_io
     harness.recording.reset();
 
     let completed = namespace
-        .complete_upload(
-            &begin.upload_id,
-            CompleteUploadBody::ServiceProxied {},
-            &loonfs_test_support::test_actor(),
-        )
+        .complete_upload(&begin.upload_id, CompleteUploadBody::ServiceProxied {})
         .await
         .expect("complete upload with proof");
     let prepared = completed.prepared;
@@ -408,11 +394,7 @@ async fn proxied_upload_completion_proof_publishes_without_additional_content_io
     harness.recording.reset();
 
     namespace
-        .put_file_prepared(
-            "/uploaded.txt",
-            prepared,
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file_prepared("/uploaded.txt", prepared)
         .await
         .expect("publish uploaded content");
 
@@ -450,16 +432,13 @@ async fn proxied_upload_calls_take_the_read_context_from_the_writer_position() {
     // session has a position for reads to start from after its first
     // commit, so the test commits once before it counts.
     namespace
-        .create_directory("/position", &loonfs_test_support::test_actor())
+        .create_directory("/position")
         .await
         .expect("commit through the session");
     harness.recording.reset();
 
     // The session record's create.
-    let begin = namespace
-        .create_upload(&loonfs_test_support::test_actor())
-        .await
-        .expect("begin upload");
+    let begin = namespace.create_upload().await.expect("begin upload");
     assert_call(
         OperationCounts::default(),
         OperationCounts {
@@ -471,11 +450,7 @@ async fn proxied_upload_calls_take_the_read_context_from_the_writer_position() {
 
     // The two records' reads before and after the content put.
     namespace
-        .put_upload_content(
-            &begin.upload_id,
-            b"service proxied upload",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_upload_content(&begin.upload_id, b"service proxied upload")
         .await
         .expect("upload content");
     assert_call(
@@ -494,11 +469,7 @@ async fn proxied_upload_calls_take_the_read_context_from_the_writer_position() {
     // The two records' reads, the content HEAD, the outcome's create, and the
     // session record's HEAD after it.
     namespace
-        .complete_upload(
-            &begin.upload_id,
-            CompleteUploadBody::ServiceProxied {},
-            &loonfs_test_support::test_actor(),
-        )
+        .complete_upload(&begin.upload_id, CompleteUploadBody::ServiceProxied {})
         .await
         .expect("complete upload");
     assert_call(
@@ -524,7 +495,7 @@ async fn direct_put_completion_avoids_blob_get_and_prepared_publish_uses_no_cont
         .expect("open namespace");
     let bytes = b"direct provider upload";
     let begin = namespace
-        .create_direct_put_upload_target(&loonfs_test_support::test_actor())
+        .create_direct_put_upload_target()
         .await
         .expect("begin direct put");
     harness.recording.reset();
@@ -546,7 +517,6 @@ async fn direct_put_completion_avoids_blob_get_and_prepared_publish_uses_no_cont
                     checksum: loonfs_types::Checksum::crc64nvme(bytes),
                 },
             },
-            &loonfs_test_support::test_actor(),
         )
         .await
         .expect("complete direct put with proof");
@@ -570,7 +540,7 @@ async fn direct_put_completion_avoids_blob_get_and_prepared_publish_uses_no_cont
     harness.recording.reset();
 
     namespace
-        .put_file_prepared("/direct.txt", prepared, &loonfs_test_support::test_actor())
+        .put_file_prepared("/direct.txt", prepared)
         .await
         .expect("publish direct uploaded content");
 
@@ -597,11 +567,7 @@ async fn an_unprepared_external_ref_fails_typed_without_content_io() {
                 .expect("open namespace");
             if behavior == DestinationBehavior::Replace {
                 namespace
-                    .put_file(
-                        "/file.txt",
-                        b"first revision",
-                        &loonfs_test_support::test_actor(),
-                    )
+                    .put_file("/file.txt", b"first revision")
                     .await
                     .expect("seed file");
             }
@@ -709,14 +675,13 @@ async fn restore_revision_uses_retained_metadata_without_content_io() {
         .expect("open namespace");
     let first = b"first revision";
     namespace
-        .put_file("/file.txt", first, &loonfs_test_support::test_actor())
+        .put_file("/file.txt", first)
         .await
         .expect("put first revision");
     namespace
         .put_file_with_options(
             "/file.txt",
             b"second revision",
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 commit: loonfs_types::options::CommitOptions {

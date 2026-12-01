@@ -17,18 +17,13 @@ fn delete_options_select_recursive_behavior() {
     let fs = runtime(temp_dir.path(), "delete-test");
     let namespace_id = namespace_id("demo");
 
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/hello.txt",
-        b"hello",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/hello.txt", b"hello")
+        .expect("put file");
 
     let error = fs
-        .delete_path_blocking(&namespace_id, "/docs", &loonfs_test_support::test_actor())
+        .delete_path_blocking(&namespace_id, "/docs")
         .expect_err("non-recursive delete should reject non-empty directory");
     assert_matches!(
         error,
@@ -38,7 +33,6 @@ fn delete_options_select_recursive_behavior() {
     fs.delete_path_with_options_blocking(
         &namespace_id,
         "/docs",
-        &loonfs_test_support::test_actor(),
         &DeleteOptions {
             behavior: loonfs::DeleteDirectoryBehavior::Recursive,
             commit: loonfs_types::options::CommitOptions {
@@ -65,24 +59,18 @@ fn a_restore_recovers_a_deleted_file_and_positions_stay_scoped() {
     let fs = runtime(temp_dir.path(), "restore-test");
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/report.txt",
-        b"draft one",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put revision one");
+    fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"draft one")
+        .expect("put revision one");
     fs.put_file_with_options_blocking(
         &namespace_id,
         "/docs/report.txt",
         b"draft two",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             commit: loonfs_types::options::CommitOptions {
@@ -101,11 +89,7 @@ fn a_restore_recovers_a_deleted_file_and_positions_stay_scoped() {
         .inode_id;
 
     let first_deletion = fs
-        .delete_path_blocking(
-            &namespace_id,
-            "/docs/report.txt",
-            &loonfs_test_support::test_actor(),
-        )
+        .delete_path_blocking(&namespace_id, "/docs/report.txt")
         .expect("delete file")
         .committed_seq;
 
@@ -114,7 +98,6 @@ fn a_restore_recovers_a_deleted_file_and_positions_stay_scoped() {
     block_on(namespace_writer.restore_deleted_with_options(
         inode_id,
         first_deletion,
-        &loonfs_test_support::test_actor(),
         &restore_deleted_at("/docs/recovered.txt"),
     ))
     .expect("restore_deleted");
@@ -140,7 +123,6 @@ fn a_restore_recovers_a_deleted_file_and_positions_stay_scoped() {
     let error = block_on(namespace_writer.restore_deleted_with_options(
         inode_id,
         first_deletion,
-        &loonfs_test_support::test_actor(),
         &restore_deleted_at("/docs/again.txt"),
     ))
     .expect_err("double restore should conflict");
@@ -152,17 +134,12 @@ fn a_restore_recovers_a_deleted_file_and_positions_stay_scoped() {
     // Delete again: the old position handle must not cancel the new
     // deletion, and the failure names both positions.
     let second_deletion = fs
-        .delete_path_blocking(
-            &namespace_id,
-            "/docs/recovered.txt",
-            &loonfs_test_support::test_actor(),
-        )
+        .delete_path_blocking(&namespace_id, "/docs/recovered.txt")
         .expect("delete recovered file again")
         .committed_seq;
     let error = block_on(namespace_writer.restore_deleted_with_options(
         inode_id,
         first_deletion,
-        &loonfs_test_support::test_actor(),
         &restore_deleted_at("/docs/stale.txt"),
     ))
     .expect_err("stale position handle must not clear the newer deletion");
@@ -187,7 +164,6 @@ fn a_restore_recovers_a_deleted_file_and_positions_stay_scoped() {
     block_on(namespace_writer.restore_deleted_with_options(
         inode_id,
         second_deletion,
-        &loonfs_test_support::test_actor(),
         &restore_deleted_at("/docs/report.txt"),
     ))
     .expect("restore the active position");
@@ -204,19 +180,14 @@ fn a_restore_recovers_a_deleted_subtree_and_rejects_covered_children() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "restore-subtree-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/notes/a.txt",
-        b"alpha",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put nested file");
+    fs.put_file_blocking(&namespace_id, "/docs/notes/a.txt", b"alpha")
+        .expect("put nested file");
     let directory_inode = fs
         .stat_path_blocking(&namespace_id, "/docs/notes")
         .expect("stat directory")
@@ -230,7 +201,6 @@ fn a_restore_recovers_a_deleted_subtree_and_rejects_covered_children() {
         .delete_path_with_options_blocking(
             &namespace_id,
             "/docs/notes",
-            &loonfs_test_support::test_actor(),
             &DeleteOptions {
                 behavior: loonfs::DeleteDirectoryBehavior::Recursive,
                 commit: loonfs_types::options::CommitOptions {
@@ -249,7 +219,6 @@ fn a_restore_recovers_a_deleted_subtree_and_rejects_covered_children() {
     let error = block_on(namespace.restore_deleted_with_options(
         child_inode,
         deletion,
-        &loonfs_test_support::test_actor(),
         &restore_deleted_at("/docs/a-alone.txt"),
     ))
     .expect_err("child of a deleted directory is not the deletion root");
@@ -261,7 +230,6 @@ fn a_restore_recovers_a_deleted_subtree_and_rejects_covered_children() {
     block_on(namespace.restore_deleted_with_options(
         directory_inode,
         deletion,
-        &loonfs_test_support::test_actor(),
         &restore_deleted_at("/docs/notes"),
     ))
     .expect("restore the subtree root");
@@ -278,7 +246,7 @@ fn a_restore_of_an_ancestor_keeps_independently_deleted_children_hidden() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "restore-nested-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace = fs
         .writer
@@ -288,33 +256,22 @@ fn a_restore_of_an_ancestor_keeps_independently_deleted_children_hidden() {
         &namespace_id,
         "/docs/notes/secret.txt",
         b"independently deleted",
-        &loonfs_test_support::test_actor(),
     )
     .expect("put nested file");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/notes/kept.txt",
-        b"kept",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put sibling file");
+    fs.put_file_blocking(&namespace_id, "/docs/notes/kept.txt", b"kept")
+        .expect("put sibling file");
     let directory_inode = fs
         .stat_path_blocking(&namespace_id, "/docs/notes")
         .expect("stat directory")
         .inode_id;
 
     // Delete the child on its own, then the whole ancestor directory.
-    fs.delete_path_blocking(
-        &namespace_id,
-        "/docs/notes/secret.txt",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("delete child independently");
+    fs.delete_path_blocking(&namespace_id, "/docs/notes/secret.txt")
+        .expect("delete child independently");
     let ancestor_deletion = fs
         .delete_path_with_options_blocking(
             &namespace_id,
             "/docs/notes",
-            &loonfs_test_support::test_actor(),
             &DeleteOptions {
                 behavior: loonfs::DeleteDirectoryBehavior::Recursive,
                 commit: loonfs_types::options::CommitOptions {
@@ -333,7 +290,6 @@ fn a_restore_of_an_ancestor_keeps_independently_deleted_children_hidden() {
     block_on(namespace.restore_deleted_with_options(
         directory_inode,
         ancestor_deletion,
-        &loonfs_test_support::test_actor(),
         &restore_deleted_at("/docs/notes"),
     ))
     .expect("restore the ancestor");
@@ -360,35 +316,25 @@ fn a_restore_survives_snapshots_and_reopen_in_both_orders() {
     // then reopen cold from object storage.
     let deletion = {
         let fs = open_runtime(object_store.clone(), "restore-persist-a");
-        fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+        fs.create_namespace_blocking(&namespace_id)
             .expect("create namespace");
         let namespace = fs
             .writer
             .open_namespace(&namespace_id)
             .expect("open namespace");
-        fs.put_file_blocking(
-            &namespace_id,
-            "/docs/report.txt",
-            b"persisted",
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"persisted")
+            .expect("put file");
         let inode_id = fs
             .stat_path_blocking(&namespace_id, "/docs/report.txt")
             .expect("stat")
             .inode_id;
         let deletion = fs
-            .delete_path_blocking(
-                &namespace_id,
-                "/docs/report.txt",
-                &loonfs_test_support::test_actor(),
-            )
+            .delete_path_blocking(&namespace_id, "/docs/report.txt")
             .expect("delete")
             .committed_seq;
         block_on(namespace.restore_deleted_with_options(
             inode_id,
             deletion,
-            &loonfs_test_support::test_actor(),
             &restore_deleted_at("/docs/report.txt"),
         ))
         .expect("restore before snapshot");
@@ -424,11 +370,7 @@ fn a_restore_survives_snapshots_and_reopen_in_both_orders() {
             .expect("stat")
             .inode_id;
         let second_deletion = fs
-            .delete_path_blocking(
-                &namespace_id,
-                "/docs/report.txt",
-                &loonfs_test_support::test_actor(),
-            )
+            .delete_path_blocking(&namespace_id, "/docs/report.txt")
             .expect("delete again")
             .committed_seq;
         assert!(second_deletion > deletion);
@@ -449,7 +391,6 @@ fn a_restore_survives_snapshots_and_reopen_in_both_orders() {
         block_on(namespace.restore_deleted_with_options(
             inode_id,
             second_deletion,
-            &loonfs_test_support::test_actor(),
             &restore_deleted_at("/docs/report.txt"),
         ))
         .expect("restore a deletion the snapshot captured after reopen");
@@ -478,35 +419,25 @@ fn change_feed_reports_the_deletion_position_a_restore_takes() {
     let fs = runtime(temp_dir.path(), "restore-feed-test");
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/report.txt",
-        b"feed",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"feed")
+        .expect("put file");
     let inode_id = fs
         .stat_path_blocking(&namespace_id, "/docs/report.txt")
         .expect("stat")
         .inode_id;
     let deletion = fs
-        .delete_path_blocking(
-            &namespace_id,
-            "/docs/report.txt",
-            &loonfs_test_support::test_actor(),
-        )
+        .delete_path_blocking(&namespace_id, "/docs/report.txt")
         .expect("delete")
         .committed_seq;
     block_on(namespace_writer.restore_deleted_with_options(
         inode_id,
         deletion,
-        &loonfs_test_support::test_actor(),
         &restore_deleted_at("/docs/report.txt"),
     ))
     .expect("restore_deleted");
@@ -545,21 +476,12 @@ fn the_feed_names_deleted_entries_and_their_writer() {
     let fs = runtime(temp_dir.path(), "feed-identity-test");
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/Quarterly Report.PDF",
-        b"body",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put");
-    fs.delete_path_blocking(
-        &namespace_id,
-        "/docs/Quarterly Report.PDF",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("delete");
+    fs.put_file_blocking(&namespace_id, "/docs/Quarterly Report.PDF", b"body")
+        .expect("put");
+    fs.delete_path_blocking(&namespace_id, "/docs/Quarterly Report.PDF")
+        .expect("delete");
 
     let changes = block_on(namespace.list_changes(CommitSeq(0)).page()).expect("list changes");
 
@@ -584,20 +506,20 @@ fn a_restore_that_misses_the_trash_entry_reports_both_sequences() {
     let fs = runtime(temp_dir.path(), "restore-details-test");
     let namespace_id = namespace_id("demo");
     let actor = loonfs_test_support::test_actor();
-    fs.create_namespace_blocking(&namespace_id, &actor)
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"draft", &actor)
+    fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"draft")
         .expect("put file");
     let report = fs
         .stat_path_blocking(&namespace_id, "/docs/report.txt")
         .expect("stat report")
         .inode_id;
     let deletion = fs
-        .delete_path_blocking(&namespace_id, "/docs/report.txt", &actor)
+        .delete_path_blocking(&namespace_id, "/docs/report.txt")
         .expect("delete report")
         .committed_seq;
 
@@ -605,7 +527,6 @@ fn a_restore_that_misses_the_trash_entry_reports_both_sequences() {
     let error = block_on(namespace_writer.restore_deleted_with_options(
         report,
         later,
-        &actor,
         &restore_deleted_at("/docs/again.txt"),
     ))
     .expect_err("no deletion of the report is at a later sequence");
@@ -623,7 +544,7 @@ fn a_restore_that_misses_the_trash_entry_reports_both_sequences() {
         (Some(report), Some(later), Some(deletion))
     );
 
-    fs.put_file_blocking(&namespace_id, "/docs/fresh.txt", b"fresh", &actor)
+    fs.put_file_blocking(&namespace_id, "/docs/fresh.txt", b"fresh")
         .expect("put fresh file");
     let fresh = fs
         .stat_path_blocking(&namespace_id, "/docs/fresh.txt")
@@ -675,15 +596,10 @@ fn delete_with_expected_inode_refuses_a_raced_rebinding() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "delete-expectation-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/report.txt",
-        b"original",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"original")
+        .expect("put file");
     let inode_id = fs
         .stat_path_blocking(&namespace_id, "/docs/report.txt")
         .expect("stat")
@@ -695,7 +611,6 @@ fn delete_with_expected_inode_refuses_a_raced_rebinding() {
         .delete_path_with_options_blocking(
             &namespace_id,
             "/docs/report.txt",
-            &loonfs_test_support::test_actor(),
             &DeleteOptions {
                 behavior: loonfs::DeleteDirectoryBehavior::NonRecursive,
                 commit: loonfs_types::options::CommitOptions {
@@ -722,7 +637,6 @@ fn delete_with_expected_inode_refuses_a_raced_rebinding() {
     fs.delete_path_with_options_blocking(
         &namespace_id,
         "/docs/report.txt",
-        &loonfs_test_support::test_actor(),
         &DeleteOptions {
             behavior: loonfs::DeleteDirectoryBehavior::NonRecursive,
             commit: loonfs_types::options::CommitOptions {
@@ -746,8 +660,7 @@ async fn a_deleted_file_keeps_its_newest_revision_at_the_floor_and_a_restore_bri
     )
     .await;
     let namespace_id = namespace_id("demo");
-    let actor = loonfs_test_support::test_actor();
-    fs.create_namespace(&namespace_id, &actor)
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let replace = PutFileOptions {
@@ -759,16 +672,10 @@ async fn a_deleted_file_keeps_its_newest_revision_at_the_floor_and_a_restore_bri
     let mut newest_seq = None;
     for body in ["draft one", "draft two"] {
         newest_seq = Some(
-            fs.put_file_with_options(
-                &namespace_id,
-                "/docs/report.txt",
-                body.as_bytes(),
-                &actor,
-                &replace,
-            )
-            .await
-            .expect("put revision")
-            .committed_seq,
+            fs.put_file_with_options(&namespace_id, "/docs/report.txt", body.as_bytes(), &replace)
+                .await
+                .expect("put revision")
+                .committed_seq,
         );
         fs.create_snapshot(&namespace_id)
             .await
@@ -782,7 +689,7 @@ async fn a_deleted_file_keeps_its_newest_revision_at_the_floor_and_a_restore_bri
         .inode_id;
     let namespace_writer = fs.namespace_writer(&namespace_id).expect("open namespace");
     let deletion = namespace_writer
-        .delete_path("/docs/report.txt", &actor)
+        .delete_path("/docs/report.txt")
         .await
         .expect("delete file");
     fs.create_snapshot(&namespace_id)
@@ -804,7 +711,7 @@ async fn a_deleted_file_keeps_its_newest_revision_at_the_floor_and_a_restore_bri
     assert_eq!(advanced.retention_floor_seq, newest_seq);
     fs.namespace_writer(&namespace_id)
         .expect("open a new session")
-        .restore_deleted(inode_id, deletion.committed_seq, &actor)
+        .restore_deleted(inode_id, deletion.committed_seq)
         .await
         .expect("restore the file");
     fs.create_snapshot(&namespace_id)

@@ -10,7 +10,7 @@ use loonfs::{DeleteDirectoryBehavior, DeleteOptions, SharedObjectStore};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::presign::DirectTransferIssuers;
 use loonfs_test_support::clock::ManualClock;
-use loonfs_test_support::ids::{namespace_id, test_actor, writer_id};
+use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_types::{ErrorCode, ErrorResponse};
 use std::sync::Arc;
 use tower::ServiceExt as _;
@@ -32,17 +32,16 @@ const INODE_ROUTES: [(&str, &str, bool); 7] = [
 /// starts. Returns the public inode IDs of the two files.
 async fn expire_old(store: &SharedObjectStore) -> (String, String) {
     let namespace_id = namespace_id("demo");
-    let actor = test_actor();
     let writer = super::test_runtime(store.clone(), "expired-reads-writer").await;
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     for path in ["/kept.txt", "/old/notes.txt"] {
-        namespace.put_file(path, b"one", &actor).await.expect("put");
+        namespace.put_file(path, b"one").await.expect("put");
     }
     let mut inodes = Vec::new();
     for path in ["/kept.txt", "/old/notes.txt"] {
@@ -51,7 +50,6 @@ async fn expire_old(store: &SharedObjectStore) -> (String, String) {
     let deletion = namespace
         .delete_path_with_options(
             "/old",
-            &actor,
             &DeleteOptions {
                 behavior: DeleteDirectoryBehavior::Recursive,
                 ..DeleteOptions::default()
@@ -60,7 +58,7 @@ async fn expire_old(store: &SharedObjectStore) -> (String, String) {
         .await
         .expect("delete directory");
     namespace
-        .delete_path("/kept.txt", &actor)
+        .delete_path("/kept.txt")
         .await
         .expect("delete file");
     writer.shutdown().await.expect("writer shutdown");

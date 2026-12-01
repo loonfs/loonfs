@@ -238,9 +238,9 @@ pub(super) async fn create_namespace(
     let request = request.unwrap_or_default();
     let namespace = state
         .runtime
+        .with_actor(actor_id)
         .create_namespace_with_options(
             &request.namespace_id.unwrap_or_else(NamespaceId::generate),
-            &actor_id,
             &CreateNamespaceOptions {
                 retention_window_ms: request.retention_window_ms,
                 ..Default::default()
@@ -492,14 +492,13 @@ pub(super) async fn fork_namespace(
     OptionalAppJson(request): OptionalAppJson<ForkNamespaceRequest>,
 ) -> Result<Json<loonfs_types::NamespaceMetadata>, ApiResponseError> {
     let request = request.unwrap_or_default();
-    let runtime = state.runtime_for(context);
+    let runtime = state.runtime_for(context).with_actor(actor_id);
     let namespace = runtime
         .fork_namespace_with_options(
             &source_namespace_id,
             &request
                 .new_namespace_id
                 .unwrap_or_else(NamespaceId::generate),
-            &actor_id,
             &loonfs::ForkNamespaceOptions {
                 snapshot_id: request.snapshot_id,
             },
@@ -676,13 +675,13 @@ pub(super) async fn fork_namespace_for_rebase(
 ) -> Result<Json<loonfs_types::NamespaceMetadata>, ApiResponseError> {
     let namespace = state
         .runtime_for(context)
+        .with_actor(actor_id)
         .fork_namespace_for_rebase(
             &namespace_id,
             &request.source_namespace_id,
             &request
                 .new_namespace_id
                 .unwrap_or_else(NamespaceId::generate),
-            &actor_id,
         )
         .await
         .map_err(|error| {
@@ -775,6 +774,7 @@ where
     run_as_writer(&state.namespaces, namespace_id, context, |namespace| {
         // Boxed so the router's `Send` check doesn't recurse through
         // every engine future that the merge awaits.
+        let namespace = namespace.with_actor(request.actor_id.clone());
         let merge = merge(namespace, request).boxed();
         async move {
             merge.await.result.map_err(|error| {

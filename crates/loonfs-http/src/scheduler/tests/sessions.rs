@@ -14,7 +14,6 @@ use loonfs_test_support::stores::{
     write_keys, BlockingStore, KeyPredicate, MemoryStore, OperationSelector, RecordedOperation,
     RecordingStore,
 };
-use loonfs_test_support::test_actor;
 use loonfs_types::ChecksumAlgorithm;
 use std::assert_matches;
 use std::collections::BTreeSet;
@@ -39,7 +38,7 @@ async fn session_steps_fold_tails_at_the_fold_age_from_the_position_and_then_cos
     let namespace_id = namespace_id("held-tail");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -62,7 +61,7 @@ async fn session_steps_fold_tails_at_the_fold_age_from_the_position_and_then_cos
     assert_eq!(held.last_published_seq(), None);
     for index in 0..2 {
         let commit = held
-            .put_file(&format!("/note-{index}"), b"data", &test_actor())
+            .put_file(&format!("/note-{index}"), b"data")
             .await
             .expect("publish");
         assert_eq!(held.last_published_seq(), Some(commit.committed_seq));
@@ -136,7 +135,7 @@ async fn session_steps_leave_a_tail_below_the_fold_triggers_until_its_fold_age()
     let namespace_id = namespace_id("large-fold-trigger");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -148,13 +147,9 @@ async fn session_steps_leave_a_tail_below_the_fold_triggers_until_its_fold_age()
         .expect("open");
     store.reset();
     for index in 0..3 * MIB / VALUE_BYTES {
-        held.put_file(
-            &format!("/value-{index}"),
-            &vec![b'x'; VALUE_BYTES],
-            &test_actor(),
-        )
-        .await
-        .expect("publish");
+        held.put_file(&format!("/value-{index}"), &vec![b'x'; VALUE_BYTES])
+            .await
+            .expect("publish");
     }
     let content_objects = KeyPredicate::content_blob();
     assert!(
@@ -193,7 +188,7 @@ async fn a_tail_whose_oldest_commit_reaches_the_fold_age_folds_without_another_c
     let namespace_id = namespace_id("oldest-commit");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -205,7 +200,7 @@ async fn a_tail_whose_oldest_commit_reaches_the_fold_age_folds_without_another_c
         .expect("open");
     // The delete claims the namespace, so it writes a fence, and then
     // commits nothing, because the path doesn't exist.
-    held.delete_path("/missing", &test_actor())
+    held.delete_path("/missing")
         .await
         .expect_err("a delete of a missing path");
     assert_eq!(server.wal_tail_objects(&namespace_id).await, 1);
@@ -216,14 +211,10 @@ async fn a_tail_whose_oldest_commit_reaches_the_fold_age_folds_without_another_c
     );
     assert_eq!(server.wal_tail_objects(&namespace_id).await, 1);
 
-    held.put_file("/first", b"data", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/first", b"data").await.expect("publish");
     let due_at_ms = server.runtime.now_ms() + fold_age_ms(&config);
     server.run_steps_after(10 * MINUTE_MS).await;
-    held.put_file("/second", b"data", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/second", b"data").await.expect("publish");
     let interval_ms = config.scheduler.maintenance_interval_ms.get();
     while server.runtime.now_ms() + interval_ms < due_at_ms {
         server.run_steps_after(interval_ms).await;
@@ -259,7 +250,7 @@ async fn a_writer_that_commits_every_ten_minutes_still_folds_at_the_fold_age() {
     let namespace_id = namespace_id("ten-minute-writer");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -271,7 +262,7 @@ async fn a_writer_that_commits_every_ten_minutes_still_folds_at_the_fold_age() {
         .expect("open");
     let mut folds = 0;
     for index in 0..COMMITS {
-        held.put_file(&format!("/note-{index}"), b"data", &test_actor())
+        held.put_file(&format!("/note-{index}"), b"data")
             .await
             .expect("publish");
         for _ in 0..10 {
@@ -326,7 +317,7 @@ async fn a_metadata_step_waits_for_the_sessions_fold_instead_of_folding_the_tail
     let namespace_id = namespace_id("held-folding");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -343,7 +334,6 @@ async fn a_metadata_step_waits_for_the_sessions_fold_instead_of_folding_the_tail
         held.put_file(
             &format!("/file-{index}"),
             &loonfs_test_support::bytes::incompressible_bytes(seed, FILE_BYTES),
-            &test_actor(),
         )
         .await
         .expect("publish");
@@ -407,13 +397,11 @@ async fn a_round_folds_every_tail_past_the_fold_age() {
     let namespaces = &server.scheduler.inner.namespaces;
     server
         .runtime
-        .create_namespace(&positioned, &test_actor())
+        .create_namespace(&positioned)
         .await
         .expect("create");
     let held = namespaces.open(&positioned).await.expect("open");
-    held.put_file("/note", b"data", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/note", b"data").await.expect("publish");
     drop(namespaces.open(&unpositioned).await.expect("open"));
     for _ in 0..3 {
         server
@@ -475,7 +463,7 @@ async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_p
     let namespace_id = namespace_id("held-backlog");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -486,7 +474,7 @@ async fn session_steps_finish_more_than_sixteen_metadata_units_without_another_p
         .await
         .expect("open");
     for index in 0..4 * loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS.get() {
-        held.put_file(&format!("/file-{index}"), b"data", &test_actor())
+        held.put_file(&format!("/file-{index}"), b"data")
             .await
             .expect("publish");
         server
@@ -554,7 +542,7 @@ async fn session_steps_never_collect_and_the_next_round_collects_an_open_session
     let namespace_id = namespace_id("moved");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -564,9 +552,7 @@ async fn session_steps_never_collect_and_the_next_round_collects_an_open_session
         .open(&namespace_id)
         .await
         .expect("open");
-    held.put_file("/note", b"data", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/note", b"data").await.expect("publish");
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
@@ -616,13 +602,11 @@ async fn idle_sessions_close_only_after_the_idle_threshold_and_all_callers_relea
     let namespace_id = namespace_id("idle-close");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = namespaces.open(&namespace_id).await.expect("open");
-    held.put_file("/first", b"data", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/first", b"data").await.expect("publish");
     server.enable_index(&namespace_id).await;
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
@@ -684,7 +668,7 @@ async fn idle_sessions_close_only_after_the_idle_threshold_and_all_callers_relea
     let reopened = namespaces.open(&namespace_id).await.expect("reopen");
     assert_eq!(reopened.last_published_seq(), None);
     reopened
-        .put_file("/after-close", b"data", &test_actor())
+        .put_file("/after-close", b"data")
         .await
         .expect("publish");
     assert_eq!(
@@ -718,29 +702,24 @@ async fn session_steps_keep_a_fenced_session_and_close_the_session_of_a_deleted_
     let namespaces = &server.scheduler.inner.namespaces;
     let [fenced, deleted] = ["fenced", "deleted"].map(namespace_id);
     for id in [&fenced, &deleted] {
-        server
-            .runtime
-            .create_namespace(id, &test_actor())
-            .await
-            .expect("create");
+        server.runtime.create_namespace(id).await.expect("create");
     }
     let other = loonfs::LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .writer_id(writer_id("other"))
         .build()
         .await
-        .expect("other runtime");
+        .expect("other runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let held = namespaces.open(&fenced).await.expect("open");
-    held.put_file("/mine", b"data", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/mine", b"data").await.expect("publish");
     other
         .open_namespace(&fenced)
         .expect("open the other writer's session")
-        .put_file("/theirs", b"data", &test_actor())
+        .put_file("/theirs", b"data")
         .await
         .expect("the other writer takes the namespace");
     let error = held
-        .put_file("/refused", b"data", &test_actor())
+        .put_file("/refused", b"data")
         .await
         .expect_err("the session is fenced");
     assert_eq!(error.code(), loonfs::ErrorCode::WriterFenced, "{error:?}");
@@ -867,21 +846,22 @@ async fn a_session_stays_fenced_after_its_index_step_finds_another_runtimes_dele
     let namespace_id = namespace_id("deleted-elsewhere");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     namespaces
         .open(&namespace_id)
         .await
         .expect("open")
-        .put_file("/note", b"data", &test_actor())
+        .put_file("/note", b"data")
         .await
         .expect("publish");
     let other = loonfs::LoonFs::builder_with_store(store, loonfs::Context::Service)
         .writer_id(writer_id("other"))
         .build()
         .await
-        .expect("other runtime");
+        .expect("other runtime")
+        .with_actor(loonfs_test_support::test_actor());
     other
         .open_namespace(&namespace_id)
         .expect("open the other runtime's session")
@@ -923,21 +903,11 @@ async fn aborted_uploads_close_without_a_publish_but_an_unfolded_tail_prevents_c
     let aborted = namespace_id("aborted-upload");
     let unfolded = namespace_id("idle-unfolded");
     for id in [&aborted, &unfolded] {
-        server
-            .runtime
-            .create_namespace(id, &test_actor())
-            .await
-            .expect("create");
+        server.runtime.create_namespace(id).await.expect("create");
     }
     let handle = namespaces.open(&aborted).await.expect("open");
-    let upload = handle
-        .create_upload(&loonfs_test_support::test_actor())
-        .await
-        .expect("upload");
-    handle
-        .abort_upload(&upload.upload_id, &loonfs_test_support::test_actor())
-        .await
-        .expect("abort");
+    let upload = handle.create_upload().await.expect("upload");
+    handle.abort_upload(&upload.upload_id).await.expect("abort");
     assert_eq!(handle.last_published_seq(), None);
     drop(handle);
     store.reset();
@@ -951,10 +921,7 @@ async fn aborted_uploads_close_without_a_publish_but_an_unfolded_tail_prevents_c
         "an aborted upload closes without requests"
     );
     let handle = namespaces.open(&unfolded).await.expect("open");
-    handle
-        .put_file("/note", b"data", &test_actor())
-        .await
-        .expect("publish");
+    handle.put_file("/note", b"data").await.expect("publish");
     drop(handle);
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
@@ -1000,16 +967,15 @@ async fn a_session_that_maintained_itself_leaves_the_session_steps_nothing_to_do
         .session_fold_at_wal_objects(NonZeroU64::MIN)
         .build()
         .await
-        .expect("runtime");
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("self-maintained");
     runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = runtime.open_namespace(&namespace_id).expect("open");
-    held.put_file("/note", b"data", &test_actor())
-        .await
-        .expect("publish");
+    held.put_file("/note", b"data").await.expect("publish");
     runtime.drain().await.expect("self-maintenance finishes");
     let recorder = loonfs::metrics::DefaultMetricsRecorder::new();
     let namespaces = Arc::new(crate::Namespaces::new(runtime.clone()));
@@ -1051,14 +1017,11 @@ async fn session_steps_see_a_session_as_idle_exactly_when_the_runtime_timer_does
     let namespace_id = namespace_id("one-host-clock");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let handle = namespaces.open(&namespace_id).await.expect("open");
-    handle
-        .put_file("/note", b"data", &test_actor())
-        .await
-        .expect("publish");
+    handle.put_file("/note", b"data").await.expect("publish");
     drop(handle);
 
     server
@@ -1124,12 +1087,12 @@ async fn a_scheduler_without_rounds_closes_idle_and_ended_sessions_without_store
     for ns in [&idle_ns, &ended_ns] {
         server
             .runtime
-            .create_namespace(ns, &test_actor())
+            .create_namespace(ns)
             .await
             .expect("create namespace");
         let handle = namespaces.open(ns).await.expect("open session");
         handle
-            .put_file("/a.txt", b"hello", &test_actor())
+            .put_file("/a.txt", b"hello")
             .await
             .expect("write file");
         if ns == &ended_ns {
@@ -1206,14 +1169,14 @@ async fn a_steps_handle_on_a_session_that_the_table_closed_publishes_nothing() {
     let namespace_id = namespace_id("closed-mid-step");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     namespaces
         .open(&namespace_id)
         .await
         .expect("open")
-        .put_file("/a", b"a", &test_actor())
+        .put_file("/a", b"a")
         .await
         .expect("publish");
     // The handle that the session steps take for a held namespace's steps.
@@ -1236,7 +1199,7 @@ async fn a_steps_handle_on_a_session_that_the_table_closed_publishes_nothing() {
 
     let reopened = namespaces.open(&namespace_id).await.expect("a new session");
     reopened
-        .put_file("/b", b"b", &test_actor())
+        .put_file("/b", b"b")
         .await
         .expect("the new session commits");
     let error = steps_handle
@@ -1245,7 +1208,7 @@ async fn a_steps_handle_on_a_session_that_the_table_closed_publishes_nothing() {
         .expect_err("the old handle stays closed");
     assert_eq!(error.code(), loonfs::ErrorCode::WriterSessionClosed);
     reopened
-        .put_file("/c", b"c", &test_actor())
+        .put_file("/c", b"c")
         .await
         .expect("nothing fenced the new session");
     drop(reopened);
@@ -1282,17 +1245,15 @@ async fn a_close_whose_caller_is_dropped_still_removes_the_entry() {
     let namespace_id = namespace_id("dropped-close");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = namespaces.open(&namespace_id).await.expect("open");
-    held.put_file("/a", b"a", &test_actor())
-        .await
-        .expect("claim and commit");
+    held.put_file("/a", b"a").await.expect("claim and commit");
     blocking.block_next();
     let admitted = tokio::spawn({
         let held = held.clone();
-        async move { held.put_file("/b", b"b", &test_actor()).await }
+        async move { held.put_file("/b", b"b").await }
     });
     blocking.wait_until_blocked().await;
     let mut closing = Box::pin(namespaces.close(&namespace_id));
@@ -1338,14 +1299,14 @@ async fn a_round_after_a_close_finds_no_fold_due_and_claims_nothing() {
     let namespace_id = namespace_id("swept-after-close");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     namespaces
         .open(&namespace_id)
         .await
         .expect("open")
-        .put_file("/a", b"a", &test_actor())
+        .put_file("/a", b"a")
         .await
         .expect("claim and commit");
     let report = namespaces
@@ -1395,14 +1356,14 @@ async fn an_idle_close_at_the_metadata_backoff_cap_makes_one_fold_attempt() {
     let namespaces = &server.scheduler.inner.namespaces;
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     namespaces
         .open(&namespace_id)
         .await
         .expect("open")
-        .put_file("/tail.txt", b"unfolded", &test_actor())
+        .put_file("/tail.txt", b"unfolded")
         .await
         .expect("claim and commit");
     store.fail_all();

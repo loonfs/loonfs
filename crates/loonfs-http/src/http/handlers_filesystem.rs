@@ -673,6 +673,7 @@ pub(super) async fn create_commit(
         &namespace_id,
         context,
         |namespace| async move {
+            let namespace = namespace.with_actor(request_ref.actor_id.clone());
             let committed = if put_content_refs.is_empty() {
                 namespace.commit(request_ref.clone()).await
             } else {

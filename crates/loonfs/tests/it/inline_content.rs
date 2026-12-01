@@ -71,7 +71,8 @@ async fn reader_downloads_write_tail_content_by_path_and_inode() {
         )
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let reader = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .read_only()
         .build()
@@ -82,7 +83,7 @@ async fn reader_downloads_write_tail_content_by_path_and_inode() {
             NamespaceId::parse(if by_inode { "inode" } else { "path" }).expect("namespace");
         let namespace = reader.namespace(&namespace_id);
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("namespace");
         let content_ref = publish_inline(&store, &namespace_id).await;
@@ -140,32 +141,23 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
         .writer_id(loonfs_test_support::ids::writer_id("runtime-writer"))
         .build()
         .await
-        .expect("writer");
-    let actor = loonfs_test_support::test_actor();
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let source = NamespaceId::parse("source").expect("source");
     let fork = NamespaceId::parse("fork").expect("fork");
-    writer
-        .create_namespace(&source, &actor)
-        .await
-        .expect("namespace");
+    writer.create_namespace(&source).await.expect("namespace");
     let source_writer = writer.open_namespace(&source).expect("open source");
-    source_writer
-        .put_file("/log", b"first", &actor)
-        .await
-        .expect("put");
+    source_writer.put_file("/log", b"first").await.expect("put");
     let guard = AppendFileOptions {
         expected_inode_id: Some(source_writer.stat("/log").await.expect("stat").inode_id),
         expected_revision_no: Some(RevisionNo(1)),
         ..AppendFileOptions::default()
     };
     source_writer
-        .append_file_with_options("/log", b" second", &actor, &guard)
+        .append_file_with_options("/log", b" second", &guard)
         .await
         .expect("append in the source");
-    writer
-        .fork_namespace(&source, &fork, &actor)
-        .await
-        .expect("fork");
+    writer.fork_namespace(&source, &fork).await.expect("fork");
     let fork_writer = writer.open_namespace(&fork).expect("open fork");
     let inherited = fork_writer
         .stat("/log")
@@ -176,7 +168,7 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
         .clone();
 
     fork_writer
-        .append_file("/log", b" third", &actor)
+        .append_file("/log", b" third")
         .await
         .expect("append in the fork");
     let mut fork_chain = None;
@@ -210,7 +202,7 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
         .iter()
         .any(|key| key.contains(fork_chain.content_id.as_str())));
     fork_writer
-        .append_file("/log", b" fourth", &actor)
+        .append_file("/log", b" fourth")
         .await
         .expect("second append in the fork");
     let extended = fork_writer
@@ -233,7 +225,7 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
     // A merge applies the fork's chain to the source without a copy, and the
     // source's append starts a chain that the source creates.
     source_writer
-        .merge_fork(&fork, &actor)
+        .merge_fork(&fork)
         .await
         .expect("merge the fork's chain");
     assert_eq!(
@@ -245,7 +237,7 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
         Some(&extended)
     );
     source_writer
-        .append_file("/log", b" fifth", &actor)
+        .append_file("/log", b" fifth")
         .await
         .expect("append in the source");
     let file = source_writer

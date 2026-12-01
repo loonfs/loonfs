@@ -34,7 +34,7 @@ async fn client_streams_uploads_and_downloads_through_the_server_router() {
         ClientConfig {
             server_url: "http://127.0.0.1".to_owned(),
             auth_token: Some("test-token".into()),
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: None,
             disable_transient_retry: false,
             ca_cert_path: None,

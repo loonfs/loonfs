@@ -20,7 +20,6 @@ use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{
     BlockingStore, KeyPredicate, OperationSelector, RecordedOperation, RecordingStore,
 };
-use loonfs_test_support::test_actor;
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,7 +45,8 @@ async fn test_host(store: SharedObjectStore, writer_id: &str, config: SchedulerC
         .metrics_recorder(metrics.recorder())
         .build()
         .await
-        .expect("build the host runtime");
+        .expect("build the host runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
     let scheduler = Scheduler::new(
         config,
@@ -107,6 +107,7 @@ async fn test_runtime(store: SharedObjectStore, writer_id: &str) -> LoonFs<Writa
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Writes one file and folds it, so each call leaves one more delta run.
@@ -115,7 +116,7 @@ async fn write_and_fold(writer: &LoonFs<Writable>, namespace_id: &NamespaceId, p
         .open_namespace(namespace_id)
         .expect("open the namespace");
     namespace
-        .put_file(path, b"body", &test_actor())
+        .put_file(path, b"body")
         .await
         .expect("write a file");
     namespace.fold_wal().await.expect("fold the file");
@@ -270,7 +271,7 @@ async fn shutdown_closes_admission_before_the_listener_and_folds_each_open_tail(
     for namespace_id in &namespace_ids {
         host.state
             .runtime
-            .create_namespace(namespace_id, &test_actor())
+            .create_namespace(namespace_id)
             .await
             .expect("create the namespace");
         let commit = host
@@ -279,7 +280,7 @@ async fn shutdown_closes_admission_before_the_listener_and_folds_each_open_tail(
             .open(namespace_id)
             .await
             .expect("open the session")
-            .create_directory("/unfolded", &test_actor())
+            .create_directory("/unfolded")
             .await
             .expect("claim and commit");
         commits.push(commit);
@@ -333,7 +334,7 @@ async fn a_round_stops_between_namespaces_and_cancels_streaming_on_shutdown() {
     )
     .await;
     let compacts = namespace_id("a-compacts");
-    seed.create_namespace(&compacts, &test_actor())
+    seed.create_namespace(&compacts)
         .await
         .expect("create the namespace");
     for index in 0..=DEFAULT_MAX_DELTA_RUNS.get() {
@@ -341,7 +342,7 @@ async fn a_round_stops_between_namespaces_and_cancels_streaming_on_shutdown() {
     }
     let later = ["b-later", "c-later"].map(namespace_id);
     for namespace_id in &later {
-        seed.create_namespace(namespace_id, &test_actor())
+        seed.create_namespace(namespace_id)
             .await
             .expect("create the namespace");
     }
@@ -414,7 +415,7 @@ async fn shutdown_abandons_a_parked_round_at_its_deadline_and_settles_the_runtim
     .await;
     host.state
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     store.block_next();
@@ -461,7 +462,7 @@ async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
     let host = test_host(store.clone(), "parked-close-server", config).await;
     host.state
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let commit = host
@@ -470,7 +471,7 @@ async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
         .open(&namespace_id)
         .await
         .expect("open the session")
-        .create_directory("/unfolded", &test_actor())
+        .create_directory("/unfolded")
         .await
         .expect("claim and commit");
     store.block_next();

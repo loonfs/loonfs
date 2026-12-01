@@ -6,8 +6,8 @@ use super::merges::{MergeOutcome, MergeReport, PlannedMerge};
 use crate::publisher::MergeReservation;
 use crate::trace::{self, operation_span};
 use crate::{
-    ActorId, CommitId, Consistency, Error, LoonFs, MergeConflict, MergeForkOptions, Namespace,
-    NamespaceId, NamespaceMetadata, ReplayForkResponse, Result, Writable,
+    CommitId, Consistency, Error, LoonFs, MergeConflict, MergeForkOptions, Namespace, NamespaceId,
+    NamespaceMetadata, ReplayForkResponse, Result, Writable,
 };
 use loonfs_core::MergeRequest;
 
@@ -28,11 +28,11 @@ impl LoonFs<Writable> {
         namespace_id: &NamespaceId,
         source_namespace_id: &NamespaceId,
         new_namespace_id: &NamespaceId,
-        actor: &ActorId,
     ) -> Result<NamespaceMetadata> {
         trace::in_operation(
             operation_span!(self.core, "fork_namespace_for_rebase", namespace_id),
             async {
+                let actor = self.core.mutation_actor()?;
                 let administrator = self.namespace(namespace_id).administrator().await?;
                 let administrator = &administrator;
                 let target = self
@@ -81,9 +81,8 @@ impl Namespace<Writable> {
     pub async fn replay_fork(
         &self,
         source_namespace_id: &NamespaceId,
-        actor: &ActorId,
     ) -> Result<ReplayForkResponse> {
-        self.replay_fork_with_options(source_namespace_id, actor, &MergeForkOptions::default())
+        self.replay_fork_with_options(source_namespace_id, &MergeForkOptions::default())
             .await
     }
 
@@ -111,7 +110,6 @@ impl Namespace<Writable> {
     pub async fn replay_fork_with_options(
         &self,
         source_namespace_id: &NamespaceId,
-        actor: &ActorId,
         options: &MergeForkOptions,
     ) -> Result<ReplayForkResponse> {
         self.replay(MergeRequest {
@@ -119,7 +117,7 @@ impl Namespace<Writable> {
             through_seq: options.through_seq,
             after_seq: None,
             commit_id: options.commit_id.clone().unwrap_or_else(CommitId::generate),
-            actor_id: actor.clone(),
+            actor_id: self.core.mutation_actor()?.clone(),
             message: options.message.clone(),
         })
         .await
@@ -134,11 +132,13 @@ impl Namespace<Writable> {
     ///
     /// A host that sends a fenced replay commit again in a new session uses
     /// this form, because the report's request has the range that the first
-    /// plan resolved, as for [`Self::merge`].
+    /// plan resolved, as for [`Self::merge`]. The replay commit records this
+    /// handle's actor, which replaces `request.actor_id`.
     pub async fn replay(&self, mut request: MergeRequest) -> MergeReport<ReplayForkResponse> {
         let result = trace::in_operation(
             operation_span!(self.core, "replay_fork", self.namespace_id),
             async {
+                request.actor_id = self.core.mutation_actor()?.clone();
                 let planned = self.plan_replay(&request, None).await?;
                 let (commit, conflicts) = match self
                     .commit_merge(&mut request, planned, |request, reservation| {

@@ -109,7 +109,7 @@ pub(crate) fn client(
         ClientConfig {
             server_url: "http://embedded.invalid".to_owned(),
             auth_token: None,
-            actor: None,
+            actor_id: None,
             request_timeout_ms: None,
             disable_transient_retry: transient_retry == TransientRetry::NoRetry,
             ca_cert_path: None,

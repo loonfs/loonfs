@@ -53,16 +53,19 @@ async fn fixture(fold: Fold) -> Fixture {
         Fold::Session => builder.session_fold_at_wal_objects(NonZeroU64::MIN),
         Fold::Explicit => builder,
     };
-    let writer = builder.build().await.expect("writer");
-    let actor = loonfs_test_support::test_actor();
+    let writer = builder
+        .build()
+        .await
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer.open_namespace(&namespace_id).expect("open");
     for index in 0..4 {
         let path = format!("/doc-{index}");
-        let put = namespace.put_file(&path, b"doc", &actor);
+        let put = namespace.put_file(&path, b"doc");
         put.await.expect("put");
     }
     if let Fold::Explicit = fold {
@@ -208,12 +211,11 @@ async fn snapshot_lookups_on_the_writers_runtime_read_snapshot_records_and_no_ma
 async fn a_snapshot_of_a_namespace_with_32_fork_snapshots_costs_3_requests() {
     for fold in [Fold::Session, Fold::Explicit] {
         let fixture = fixture(fold).await;
-        let actor = loonfs_test_support::test_actor();
         for index in 0..32 {
             let target = namespace_id(&format!("fork-{fold:?}-{index}").to_lowercase());
             let forked = fixture
                 .writer
-                .fork_namespace(&fixture.namespace_id, &target, &actor);
+                .fork_namespace(&fixture.namespace_id, &target);
             forked.await.expect("fork");
         }
         fixture.namespace.wait_for_fold().await.expect("settle");
@@ -250,16 +252,12 @@ async fn quiet_writer(
     ));
     let store: SharedObjectStore = recording.clone();
     let writer = loonfs::test_support::writer(store, &format!("{name}-writer")).await;
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer.open_namespace(&namespace_id).expect("open");
-    namespace
-        .put_file("/doc", b"doc", &actor)
-        .await
-        .expect("put");
+    namespace.put_file("/doc", b"doc").await.expect("put");
     if fold {
         namespace.fold_wal().await.expect("fold");
     }
@@ -343,7 +341,7 @@ async fn a_snapshot_with_a_commit_in_its_tail_claims_and_folds() {
     );
     assert_eq!(snapshot.captured_seq, loonfs_types::CommitSeq(1));
     let fenced = held
-        .put_file("/later", b"later", &loonfs_test_support::test_actor())
+        .put_file("/later", b"later")
         .await
         .expect_err("the displaced session's next commit");
     assert_eq!(fenced.code(), loonfs::ErrorCode::WriterFenced);
@@ -565,14 +563,13 @@ async fn a_snapshot_whose_retry_finds_a_commit_in_its_tail_claims_and_folds() {
         "snapshot-retry-tail-other",
         Box::new(move || {
             Box::pin(async move {
-                let actor = loonfs_test_support::test_actor();
                 writer_session
-                    .put_file("/refusing", b"refusing", &actor)
+                    .put_file("/refusing", b"refusing")
                     .await
                     .expect("the writer commits");
                 writer_session.fold_wal().await.expect("the writer folds");
                 writer_session
-                    .put_file("/tail", b"tail", &actor)
+                    .put_file("/tail", b"tail")
                     .await
                     .expect("the writer commits into the tail");
             })
@@ -626,7 +623,7 @@ async fn a_snapshot_whose_verification_finds_another_writers_claim_takes_it_agai
         Box::new(move || {
             Box::pin(async move {
                 rival_session
-                    .put_file("/rival", b"rival", &loonfs_test_support::test_actor())
+                    .put_file("/rival", b"rival")
                     .await
                     .expect("the rival claims and commits");
             })

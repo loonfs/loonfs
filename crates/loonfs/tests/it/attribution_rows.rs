@@ -1,10 +1,11 @@
 //! Embedded integration tests for actor and timestamp fields.
 
 use crate::common::*;
+use loonfs::publish::{parse_mutation_path, CommitIntent, FilesystemOperation};
 use loonfs::AttributeChanges;
 use loonfs::{
-    ActorId, DeleteDirectoryBehavior, DeleteOptions, DestinationBehavior, PutFileOptions,
-    RevisionNo,
+    ActorId, CommitId, DeleteDirectoryBehavior, DeleteOptions, DestinationBehavior, ErrorCode,
+    LoonFs, PutFileOptions, RevisionNo,
 };
 use loonfs_test_support::ids::{attribute_key, attribute_text, namespace_id, page_limit};
 use std::collections::BTreeMap;
@@ -14,13 +15,89 @@ fn actor(id: &str) -> ActorId {
     ActorId::parse(id).expect("actor id")
 }
 
+/// A commit request that creates the directory `path` and names
+/// `request_actor` as its actor.
+fn create_directory_request(path: &str, request_actor: &str) -> CommitIntent {
+    CommitIntent::single(
+        CommitId::generate(),
+        actor(request_actor),
+        None,
+        FilesystemOperation::CreateDirectory {
+            path: parse_mutation_path(path).expect("path"),
+            parents: false,
+        },
+    )
+}
+
+/// Checks that a commit request records the actor of the handle that commits
+/// it, as a path mutation does, when the request names another actor.
+#[test]
+fn a_commit_request_records_the_actor_of_its_handle() {
+    let temp_dir = tempdir().expect("tempdir");
+    let fs = runtime(temp_dir.path(), "attribution-commit");
+    let namespace_id = namespace_id("demo");
+    fs.create_namespace_blocking(&namespace_id)
+        .expect("create namespace");
+    let namespace_writer = fs
+        .writer
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+
+    let handle_actor = actor("handle-actor");
+    block_on(
+        namespace_writer
+            .with_actor(handle_actor.clone())
+            .commit(create_directory_request("/direct", "request-actor")),
+    )
+    .expect("commit the request");
+    let created = fs
+        .stat_path_blocking(&namespace_id, "/direct")
+        .expect("stat the directory");
+    assert_eq!(created.created_by, handle_actor);
+}
+
+/// Checks that a handle without an actor reads, and refuses a path mutation
+/// and a commit request that names an actor.
+#[tokio::test]
+async fn a_handle_without_an_actor_reads_and_refuses_a_mutation() {
+    let temp_dir = tempdir().expect("tempdir");
+    let runtime = LoonFs::builder_with_store(store(temp_dir.path()), loonfs::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("attribution-no-actor"))
+        .build()
+        .await
+        .expect("build writer");
+    let namespace_id = namespace_id("demo");
+    runtime
+        .with_actor(actor("creator"))
+        .create_namespace(&namespace_id)
+        .await
+        .expect("create namespace");
+    let namespace = runtime
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+    assert_eq!(namespace.actor(), None);
+
+    namespace.stat("/").await.expect("a read needs no actor");
+    expect_code(
+        namespace.put_file("/a.txt", b"a").await,
+        ErrorCode::InvalidRequest,
+    );
+    expect_code(
+        namespace
+            .commit(create_directory_request("/direct", "request-actor"))
+            .await,
+        ErrorCode::InvalidRequest,
+    );
+    expect_code(namespace.stat("/direct").await, ErrorCode::PathNotFound);
+}
+
 #[test]
 fn embedded_reads_project_commit_attribution_without_rewriting_inode_creation() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "attribution-rows");
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace_writer = fs
         .writer
@@ -28,14 +105,12 @@ fn embedded_reads_project_commit_attribution_without_rewriting_inode_creation() 
         .expect("open namespace");
 
     let creator = actor("creator");
-    let create = fs
-        .put_file_blocking(
-            &namespace_id,
-            "/implicit/parent/report.txt",
-            b"v1",
-            &creator,
-        )
-        .expect("create file and parents");
+    let create = block_on(
+        namespace_writer
+            .with_actor(creator.clone())
+            .put_file("/implicit/parent/report.txt", b"v1"),
+    )
+    .expect("create file and parents");
     let created = fs
         .stat_path_blocking(&namespace_id, "/implicit/parent/report.txt")
         .expect("stat created file");
@@ -51,15 +126,17 @@ fn embedded_reads_project_commit_attribution_without_rewriting_inode_creation() 
     assert_eq!(created.head_seq, create.committed_seq);
 
     let replacer = actor("replacer");
-    fs.put_file_with_options_blocking(
-        &namespace_id,
-        "/implicit/parent/report.txt",
-        b"v2",
-        &replacer,
-        &PutFileOptions {
-            behavior: DestinationBehavior::Replace,
-            ..Default::default()
-        },
+    block_on(
+        namespace_writer
+            .with_actor(replacer.clone())
+            .put_file_with_options(
+                "/implicit/parent/report.txt",
+                b"v2",
+                &PutFileOptions {
+                    behavior: DestinationBehavior::Replace,
+                    ..Default::default()
+                },
+            ),
     )
     .expect("replace file");
     let replaced = fs
@@ -70,11 +147,11 @@ fn embedded_reads_project_commit_attribution_without_rewriting_inode_creation() 
     assert_eq!(replaced.kind.revision_committed_by(), Some(&replacer));
 
     let restorer = actor("restorer");
-    block_on(namespace_writer.restore_revision(
-        "/implicit/parent/report.txt",
-        RevisionNo(1),
-        &restorer,
-    ))
+    block_on(
+        namespace_writer
+            .with_actor(restorer.clone())
+            .restore_revision("/implicit/parent/report.txt", RevisionNo(1)),
+    )
     .expect("restore first revision");
     let revisions = block_on(
         namespace
@@ -87,22 +164,24 @@ fn embedded_reads_project_commit_attribution_without_rewriting_inode_creation() 
     assert_eq!(revisions.revisions[2].committed_by, creator);
 
     let source_attribute_editor = actor("source-attribute-editor");
-    block_on(namespace_writer.update_attributes(
-        "/implicit/parent/report.txt",
-        &source_attribute_editor,
-        AttributeChanges {
-            set: BTreeMap::from([(attribute_key("owner"), attribute_text("source"))]),
-            ..Default::default()
-        },
-    ))
+    block_on(
+        namespace_writer
+            .with_actor(source_attribute_editor.clone())
+            .update_attributes(
+                "/implicit/parent/report.txt",
+                AttributeChanges {
+                    set: BTreeMap::from([(attribute_key("owner"), attribute_text("source"))]),
+                    ..Default::default()
+                },
+            ),
+    )
     .expect("annotate source before copy");
 
     let copier = actor("copier");
-    fs.copy_path_blocking(
-        &namespace_id,
-        "/implicit/parent/report.txt",
-        "/copy.txt",
-        &copier,
+    block_on(
+        namespace_writer
+            .with_actor(copier.clone())
+            .copy_path("/implicit/parent/report.txt", "/copy.txt"),
     )
     .expect("copy file");
     let copied = fs
@@ -132,8 +211,12 @@ fn embedded_reads_project_commit_attribution_without_rewriting_inode_creation() 
     let before_move = fs
         .stat_path_blocking(&namespace_id, "/copy.txt")
         .expect("stat before move");
-    fs.move_path_blocking(&namespace_id, "/copy.txt", "/moved.txt", &actor("mover"))
-        .expect("move copy");
+    block_on(
+        namespace_writer
+            .with_actor(actor("mover"))
+            .move_path("/copy.txt", "/moved.txt"),
+    )
+    .expect("move copy");
     let after_move = fs
         .stat_path_blocking(&namespace_id, "/moved.txt")
         .expect("stat after move");
@@ -149,7 +232,7 @@ fn attributes_root_forks_and_trash_report_their_row_attribution() {
     let fs = open_runtime(object_store.clone(), "attribution-projections");
     let source_id = namespace_id("source");
     let source_namespace = fs.reader.namespace(&source_id);
-    fs.create_namespace_blocking(&source_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&source_id)
         .expect("create namespace");
     let namespace = fs
         .writer
@@ -162,12 +245,15 @@ fn attributes_root_forks_and_trash_report_their_row_attribution() {
     assert_eq!(root_attributes.attributes_updated_at_ms, None);
 
     let creator = actor("file-owner");
-    fs.put_file_blocking(&source_id, "/report.txt", b"report", &creator)
-        .expect("create report");
+    block_on(
+        namespace
+            .with_actor(creator.clone())
+            .put_file("/report.txt", b"report"),
+    )
+    .expect("create report");
     let updater = actor("metadata-editor");
-    block_on(namespace.update_attributes(
+    block_on(namespace.with_actor(updater.clone()).update_attributes(
         "/report.txt",
-        &updater,
         AttributeChanges {
             set: BTreeMap::from([(attribute_key("owner"), attribute_text("platform"))]),
             ..Default::default()
@@ -183,14 +269,17 @@ fn attributes_root_forks_and_trash_report_their_row_attribution() {
     assert!(projected.attributes_updated_at_ms.is_some());
 
     let later_updater = actor("metadata-reviewer");
-    block_on(namespace.update_attributes(
-        "/report.txt",
-        &later_updater,
-        AttributeChanges {
-            set: BTreeMap::from([(attribute_key("stage"), attribute_text("reviewed"))]),
-            ..Default::default()
-        },
-    ))
+    block_on(
+        namespace
+            .with_actor(later_updater.clone())
+            .update_attributes(
+                "/report.txt",
+                AttributeChanges {
+                    set: BTreeMap::from([(attribute_key("stage"), attribute_text("reviewed"))]),
+                    ..Default::default()
+                },
+            ),
+    )
     .expect("update attributes again");
     let later_projection = fs
         .stat_path_blocking(&source_id, "/report.txt")
@@ -223,25 +312,26 @@ fn attributes_root_forks_and_trash_report_their_row_attribution() {
     fs.advance_retention_floor_blocking(&source_id)
         .expect("advance retention");
     let trash_creator = actor("trash-creator");
-    fs.put_file_blocking(
-        &source_id,
-        "/trash/subtree/file.txt",
-        b"trash",
-        &trash_creator,
+    let namespace = fs.namespace_writer(&source_id).expect("open namespace");
+    block_on(
+        namespace
+            .with_actor(trash_creator.clone())
+            .put_file("/trash/subtree/file.txt", b"trash"),
     )
     .expect("create subtree to delete");
     let deleter = actor("deleter");
-    let deletion = fs
-        .delete_path_with_options_blocking(
-            &source_id,
-            "/trash",
-            &deleter,
-            &DeleteOptions {
-                behavior: DeleteDirectoryBehavior::Recursive,
-                ..Default::default()
-            },
-        )
-        .expect("delete subtree");
+    let deletion = block_on(
+        namespace
+            .with_actor(deleter.clone())
+            .delete_path_with_options(
+                "/trash",
+                &DeleteOptions {
+                    behavior: DeleteDirectoryBehavior::Recursive,
+                    ..Default::default()
+                },
+            ),
+    )
+    .expect("delete subtree");
     let trash = block_on(
         source_namespace
             .list_trash()
@@ -255,6 +345,7 @@ fn attributes_root_forks_and_trash_report_their_row_attribution() {
 
     fs.create_snapshot_blocking(&source_id)
         .expect("snapshot deletion rows");
+    drop(namespace);
     drop(fs);
 
     let reopened = open_runtime(object_store, "attribution-projections-reopened");

@@ -47,20 +47,14 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
     let actor = loonfs_test_support::test_actor();
     let writer = writer(store.clone(), "cold-merge-writer").await;
     let maintenance = writer.clone();
-    writer
-        .create_namespace(&source, &actor)
-        .await
-        .expect("source");
+    writer.create_namespace(&source).await.expect("source");
     writer
         .open_namespace(&source)
         .expect("open the source")
-        .create_directory("/dirs", &actor)
+        .create_directory("/dirs")
         .await
         .expect("directory");
-    writer
-        .fork_namespace(&source, &fork, &actor)
-        .await
-        .expect("fork");
+    writer.fork_namespace(&source, &fork).await.expect("fork");
     let fork_writer = writer.open_namespace(&fork).expect("open the fork");
     let paths: Vec<_> = (0..DIRECTORIES)
         .map(|index| AbsolutePath::parse(format!("/dirs/d-{index:05}")).expect("directory path"))
@@ -105,7 +99,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
         }
     }
     fork_writer
-        .create_directory("/later", &actor)
+        .create_directory("/later")
         .await
         .expect("a later directory");
     maintenance
@@ -163,7 +157,6 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
         .expect("open the source")
         .merge_fork_with_options(
             &fork,
-            &actor,
             &MergeForkOptions {
                 through_seq,
                 ..Default::default()

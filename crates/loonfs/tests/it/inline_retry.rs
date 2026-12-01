@@ -58,6 +58,11 @@ fn request(id: &str, who: &str, operation: FilesystemOperation) -> CommitIntent 
     .with_subject(subject(who))
 }
 
+/// Returns the handle of `namespace_writer` whose commits record `who`.
+fn acting_as(namespace_writer: &Namespace<Writable>, who: &str) -> Namespace<Writable> {
+    namespace_writer.with_actor(loonfs_types::ActorId::parse(who).expect("actor id"))
+}
+
 fn inline(id: &str, who: &str, bytes: &'static [u8]) -> CommitCandidate {
     let value = InlineContent::new(
         ContentId::generate(),
@@ -96,11 +101,12 @@ async fn open(store: SharedObjectStore, wal_object_budget: usize) -> LoonFs<Writ
         .build()
         .await
         .expect("writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 async fn seed(writer: &LoonFs<Writable>) -> Namespace<Writable> {
     writer
-        .create_namespace(&namespace(), &loonfs_test_support::test_actor())
+        .create_namespace(&namespace())
         .await
         .expect("namespace");
     loonfs::test_support::set_root_access(
@@ -144,7 +150,7 @@ async fn retained_receipt_replays(state: ReceiptState) {
     let recording = Arc::new(RecordingStore::new(failing.clone(), KeyPredicate::any()));
     let mut writer = open(recording.clone(), 1).await;
     let mut namespace_writer = seed(&writer).await;
-    let original = namespace_writer
+    let original = acting_as(&namespace_writer, "alice")
         .commit_candidate(inline("retained", "alice", b"recorded"))
         .await
         .expect("original commit");
@@ -180,13 +186,13 @@ async fn retained_receipt_replays(state: ReceiptState) {
     }
     failing.fail_all();
     recording.reset();
-    let replay = namespace_writer
+    let replay = acting_as(&namespace_writer, "alice")
         .commit_candidate(inline("retained", "alice", b"recorded"))
         .await
         .expect("receipt replays after access revocation");
     assert_eq!(replay.committed_seq, original.committed_seq);
     assert_eq!(
-        namespace_writer
+        acting_as(&namespace_writer, "alice")
             .commit_candidate(inline("retained", "alice", b"modified"))
             .await
             .expect_err("changed bytes conflict")
@@ -194,7 +200,7 @@ async fn retained_receipt_replays(state: ReceiptState) {
         ErrorCode::CommitIdReuseConflict
     );
     assert_eq!(
-        namespace_writer
+        acting_as(&namespace_writer, "bob")
             .commit_candidate(inline("retained", "bob", b"recorded"))
             .await
             .expect_err("another actor conflicts")

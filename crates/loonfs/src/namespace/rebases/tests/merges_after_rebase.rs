@@ -45,26 +45,24 @@ async fn diverged_on(directory: TempDir, store: crate::SharedObjectStore) -> Div
         .writer_id(writer_id("rebase-writer"))
         .build()
         .await
-        .expect("runtime");
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let [main_id, fork_id] = ["main", "main-fork"].map(namespace_id);
-    runtime
-        .create_namespace(&main_id, &actor())
-        .await
-        .expect("main");
+    runtime.create_namespace(&main_id).await.expect("main");
     let main = runtime.open_namespace(&main_id).expect("open main");
     for path in ["/a.txt", "/keep.txt"] {
-        main.put_file(path, b"base", &actor()).await.expect("seed");
+        main.put_file(path, b"base").await.expect("seed");
     }
     let keep = main.stat("/keep.txt").await.expect("stat").inode_id;
     runtime
-        .fork_namespace(&main_id, &fork_id, &actor())
+        .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
     let fork = runtime.open_namespace(&fork_id).expect("open the fork");
-    fork.put_file("/b.txt", b"b", &actor())
+    fork.put_file("/b.txt", b"b")
         .await
         .expect("create a file in the fork");
-    fork.delete_path("/keep.txt", &actor())
+    fork.delete_path("/keep.txt")
         .await
         .expect("delete a file in the fork");
     Diverged {
@@ -86,17 +84,14 @@ impl Diverged {
     ) -> (Namespace<Writable>, ReplayForkResponse) {
         let new_fork_id = namespace_id(new_fork_name);
         self.runtime
-            .fork_namespace_for_rebase(self.main.id(), fork_id, &new_fork_id, &actor())
+            .fork_namespace_for_rebase(self.main.id(), fork_id, &new_fork_id)
             .await
             .expect("the rebase's new fork");
         let new_fork = self
             .runtime
             .open_namespace(&new_fork_id)
             .expect("open the new fork");
-        let replayed = new_fork
-            .replay_fork(fork_id, &actor())
-            .await
-            .expect("the replay");
+        let replayed = new_fork.replay_fork(fork_id).await.expect("the replay");
         assert_eq!(replayed.conflicts, Vec::new());
         (new_fork, replayed)
     }
@@ -105,14 +100,14 @@ impl Diverged {
     /// fork's delete would, after `replayed` deleted it.
     async fn restore_keep(&self, new_fork: &Namespace<Writable>, replayed: &ReplayForkResponse) {
         new_fork
-            .restore_deleted(self.keep, replayed.commit.committed_seq, &actor())
+            .restore_deleted(self.keep, replayed.commit.committed_seq)
             .await
             .expect("restore the deleted file");
     }
 
     /// Merges `source` into `main`.
     async fn merge(&self, source: &NamespaceId) -> crate::Result<Commit> {
-        self.main.merge_fork(source, &actor()).await
+        self.main.merge_fork(source).await
     }
 
     /// Returns the outcome of the next-range query of the fork into `main`.
@@ -164,7 +159,7 @@ async fn a_fork_whose_new_fork_merged_can_neither_merge_nor_rebase_again() {
         .expect("merge the new fork");
     family
         .fork
-        .put_file("/later.txt", b"later", &actor())
+        .put_file("/later.txt", b"later")
         .await
         .expect("a later commit in the fork");
     assert_eq!(family.outcome().await, covered(new_fork.id(), &replayed));
@@ -176,7 +171,7 @@ async fn a_fork_whose_new_fork_merged_can_neither_merge_nor_rebase_again() {
         .expect_err("a merge of the fork");
     let rebase_error = family
         .runtime
-        .fork_namespace_for_rebase(family.main.id(), family.fork.id(), &refused, &actor())
+        .fork_namespace_for_rebase(family.main.id(), family.fork.id(), &refused)
         .await
         .expect_err("a rebase of the fork");
     for error in [merge_error, rebase_error] {
@@ -325,17 +320,17 @@ async fn a_retry_of_the_new_forks_merge_returns_the_first_attempts_commit() {
     };
     let first = family
         .main
-        .merge_fork_with_options(new_fork.id(), &actor(), &options)
+        .merge_fork_with_options(new_fork.id(), &options)
         .await
         .expect("the first attempt");
     new_fork
-        .put_file("/more.txt", b"more", &actor())
+        .put_file("/more.txt", b"more")
         .await
         .expect("a later commit in the new fork");
 
     let retried = family
         .main
-        .merge_fork_with_options(new_fork.id(), &actor(), &options)
+        .merge_fork_with_options(new_fork.id(), &options)
         .await
         .expect("the retry");
 

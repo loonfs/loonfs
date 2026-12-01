@@ -19,7 +19,6 @@ use loonfs_test_support::stores::{
     BlockingStore, FailStore, InjectedError, KeyPredicate, OperationKind, OperationSelector,
     RecordedOperation, RecordingStore,
 };
-use loonfs_test_support::test_actor;
 use loonfs_types::EffectiveLimit;
 use std::assert_matches;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -85,7 +84,8 @@ impl SchedulerServer {
             .metrics_recorder(recorder.clone() as Arc<dyn MetricsRecorder>)
             .build()
             .await
-            .expect("build the server runtime");
+            .expect("build the server runtime")
+            .with_actor(loonfs_test_support::test_actor());
         let maintenance = runtime.clone();
         let grep_worker = config.grep.map(|_| {
             GrepWorker::new(
@@ -268,7 +268,8 @@ async fn seed_writer(store: &SharedObjectStore) -> (LoonFs<Writable>, u64) {
         })
         .build()
         .await
-        .expect("build the seed writer");
+        .expect("build the seed writer")
+        .with_actor(loonfs_test_support::test_actor());
     let now_ms = writer.now_ms();
     (writer, now_ms)
 }
@@ -276,13 +277,13 @@ async fn seed_writer(store: &SharedObjectStore) -> (LoonFs<Writable>, u64) {
 /// Creates a namespace whose WAL tail holds one unfolded commit.
 async fn seed_unfolded_tail(writer: &LoonFs<Writable>, namespace_id: &NamespaceId) {
     writer
-        .create_namespace(namespace_id, &test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("create the namespace");
     writer
         .open_namespace(namespace_id)
         .expect("open the namespace")
-        .put_file("/tail.txt", b"unfolded", &test_actor())
+        .put_file("/tail.txt", b"unfolded")
         .await
         .expect("write the tail");
     writer.drain().await.expect("drain");
@@ -316,7 +317,7 @@ async fn a_restart_then_one_round_folds_a_tail_past_the_fold_age_and_collects_ga
     writer
         .open_namespace(&namespace_id)
         .expect("open the namespace")
-        .put_file("/second.txt", b"left unfolded", &test_actor())
+        .put_file("/second.txt", b"left unfolded")
         .await
         .expect("write a second commit");
     writer.shutdown().await.expect("stop the writer");
@@ -446,7 +447,7 @@ async fn a_round_that_doesnt_build_opens_sessions_only_for_folds() {
     for index in 0..delta_runs + 2 {
         let namespace = writer.open_namespace(&compaction).expect("open");
         namespace
-            .put_file(&format!("/file-{index}"), b"body", &test_actor())
+            .put_file(&format!("/file-{index}"), b"body")
             .await
             .expect("put a file");
         namespace.fold_wal().await.expect("fold the file as a run");
@@ -522,7 +523,7 @@ async fn an_idle_session_that_doesnt_build_closes_with_a_unit_due() {
     let namespace_id = namespace_id("unit-left-due");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = server
@@ -534,7 +535,7 @@ async fn an_idle_session_that_doesnt_build_closes_with_a_unit_due() {
         .expect("open");
     let delta_runs = loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS.get();
     for index in 0..delta_runs + 2 {
-        held.put_file(&format!("/file-{index}"), b"body", &test_actor())
+        held.put_file(&format!("/file-{index}"), b"body")
             .await
             .expect("put a file");
         held.fold_wal().await.expect("fold the file as a run");
@@ -604,7 +605,7 @@ async fn a_round_claims_a_live_writers_namespace_only_with_jobs_and_work_due() {
         "nothing is due, so the round claims nothing"
     );
     session
-        .put_file("/next.txt", b"next", &test_actor())
+        .put_file("/next.txt", b"next")
         .await
         .expect("the writer keeps committing");
 
@@ -618,7 +619,7 @@ async fn a_round_claims_a_live_writers_namespace_only_with_jobs_and_work_due() {
     assert!(held_ids(&server.scheduler.inner.namespaces).is_empty());
     assert!(server.wal_tail_objects(&namespace_id).await > 0);
     session
-        .put_file("/still.txt", b"still", &test_actor())
+        .put_file("/still.txt", b"still")
         .await
         .expect("the writer keeps committing");
 
@@ -631,7 +632,7 @@ async fn a_round_claims_a_live_writers_namespace_only_with_jobs_and_work_due() {
     );
     assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
     let fenced = session
-        .put_file("/after.txt", b"after", &test_actor())
+        .put_file("/after.txt", b"after")
         .await
         .expect_err("the job's claim fences the writer");
     assert_eq!(fenced.code(), loonfs::ErrorCode::WriterFenced);
@@ -778,7 +779,7 @@ async fn a_round_opens_a_session_whose_index_steps_drive_a_grep_backfill_to_acti
     let namespace_id = namespace_id("backfilled");
     let (writer, now_ms) = seed_writer(&store).await;
     writer
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let session = writer
@@ -790,7 +791,6 @@ async fn a_round_opens_a_session_whose_index_steps_drive_a_grep_backfill_to_acti
             .put_file(
                 &format!("/file-{index}.txt"),
                 format!("needle {index}\n").as_bytes(),
-                &test_actor(),
             )
             .await
             .expect("write a file");
@@ -885,7 +885,7 @@ async fn a_failing_index_check_leaves_the_round_to_send_the_fold() {
     // fold, and a writer that stops without its shutdown's close leaves the
     // tail as a process that dies does.
     namespace
-        .put_file("/after.txt", b"unfolded", &test_actor())
+        .put_file("/after.txt", b"unfolded")
         .await
         .expect("write the tail");
     writer.drain().await.expect("drain");
@@ -966,7 +966,7 @@ async fn a_round_reports_what_its_collections_listed_and_whether_it_covered_the_
         writer
             .open_namespace(namespace_id)
             .expect("open the namespace")
-            .create_upload(&test_actor())
+            .create_upload()
             .await
             .expect("create an upload");
     }
@@ -1182,7 +1182,7 @@ async fn held_failing_server(
     let namespace_id = namespace_id("held-failing");
     server
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let held = server
@@ -1192,7 +1192,7 @@ async fn held_failing_server(
         .open(&namespace_id)
         .await
         .expect("hold the session");
-    held.put_file("/tail.txt", b"unfolded", &test_actor())
+    held.put_file("/tail.txt", b"unfolded")
         .await
         .expect("write the tail");
     (store, server, namespace_id, held)
@@ -1319,7 +1319,7 @@ async fn a_failing_metadata_step_waits_its_interval() {
         0,
         "a permission failure is retried, not skipped for good"
     );
-    held.put_file("/again.txt", b"unfolded", &test_actor())
+    held.put_file("/again.txt", b"unfolded")
         .await
         .expect("write another tail");
     store.fail_all();
@@ -1922,7 +1922,7 @@ async fn a_round_over_an_open_idle_session_costs_the_due_report_and_the_collecti
     let (writer, now_ms) = seed_writer(&(store.clone() as SharedObjectStore)).await;
     let namespace_id = namespace_id("open-idle");
     writer
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     writer.shutdown().await.expect("stop the writer");
@@ -1935,7 +1935,7 @@ async fn a_round_over_an_open_idle_session_costs_the_due_report_and_the_collecti
         .open(&namespace_id)
         .await
         .expect("open the session");
-    held.put_file("/note.txt", b"note", &test_actor())
+    held.put_file("/note.txt", b"note")
         .await
         .expect("claim and commit");
     held.fold_wal().await.expect("the session folds its tail");

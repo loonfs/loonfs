@@ -704,7 +704,7 @@ async fn maintenance_namespace_diagnostics_route_answers_storage_fields() {
     let namespace_id = namespace_id("diagnostics");
     state
         .runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = state
@@ -712,11 +712,7 @@ async fn maintenance_namespace_diagnostics_route_answers_storage_fields() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace
-        .put_file(
-            "/note.txt",
-            b"diagnostic tail",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/note.txt", b"diagnostic tail")
         .await
         .expect("publish one WAL object");
 
@@ -1449,7 +1445,7 @@ async fn http_answers_401_in_envelope_for_missing_and_wrong_tokens() {
             ClientConfig {
                 server_url: format!("http://{addr}"),
                 auth_token: auth_token.map(Into::into),
-                actor: Some(loonfs_test_support::test_actor()),
+                actor_id: Some(loonfs_test_support::test_actor()),
                 request_timeout_ms: None,
                 disable_transient_retry: false,
                 ca_cert_path: None,
@@ -1862,7 +1858,7 @@ async fn http_upload_body_over_the_limit_answers_content_too_large() {
         ClientConfig {
             server_url: format!("http://{addr}"),
             auth_token: Some("test-token".into()),
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: None,
             disable_transient_retry: false,
             ca_cert_path: None,
@@ -2103,7 +2099,7 @@ async fn http_uploads_answer_server_busy_at_the_concurrency_cap() {
     let client_config = ClientConfig {
         server_url: format!("http://{addr}"),
         auth_token: Some("test-token".into()),
-        actor: Some(loonfs_test_support::test_actor()),
+        actor_id: Some(loonfs_test_support::test_actor()),
         request_timeout_ms: None,
         // These tests assert the raw concurrency-cap answer; the client's
         // transient retry would otherwise sleep through it.
@@ -2182,7 +2178,7 @@ async fn http_content_reads_answer_server_busy_at_the_concurrency_cap() {
     let client_config = ClientConfig {
         server_url: format!("http://{addr}"),
         auth_token: Some("test-token".into()),
-        actor: Some(loonfs_test_support::test_actor()),
+        actor_id: Some(loonfs_test_support::test_actor()),
         request_timeout_ms: None,
         // These tests assert the raw concurrency-cap answer; the client's
         // transient retry would otherwise sleep through it.
@@ -2371,7 +2367,7 @@ async fn http_content_read_over_the_download_limit_answers_content_too_large() {
         ClientConfig {
             server_url: format!("http://{addr}"),
             auth_token: Some("test-token".into()),
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: None,
             disable_transient_retry: false,
             ca_cert_path: None,
@@ -2432,16 +2428,12 @@ async fn seed_grep_error_namespace(
 
 async fn seed_grep_error_namespace_on(writer: &LoonFs<Writable>, namespace_id: &NamespaceId) {
     writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("create grep-error namespace");
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");
     namespace
-        .put_file(
-            "/core.txt",
-            b"core remains readable",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/core.txt", b"core remains readable")
         .await
         .expect("write core isolation sentinel");
 }
@@ -2500,7 +2492,8 @@ async fn grep_worker(store: &SharedObjectStore, actor: &str) -> TestGrepWorker {
         .writer_id(loonfs_test_support::ids::writer_id(actor))
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     TestGrepWorker {
         worker: GrepWorker::new(
             store.clone(),
@@ -2532,11 +2525,7 @@ async fn build_active_grep_index(
     writer
         .open_namespace(namespace_id)
         .expect("open namespace")
-        .put_file(
-            "/needle.txt",
-            b"a needle in the index",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/needle.txt", b"a needle in the index")
         .await
         .expect("write an indexed file");
     let worker = grep_error_worker(store).await;
@@ -2694,6 +2683,7 @@ async fn test_runtime(store: SharedObjectStore, writer_id: &str) -> LoonFs<Writa
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Bootstraps a namespace through a second embedded runtime (seeding
@@ -2706,7 +2696,7 @@ async fn bootstrap_namespace(
 ) -> LoonFs<Writable> {
     let writer = test_runtime(store.clone(), writer_id).await;
     writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("bootstrap namespace");
     writer
@@ -2724,7 +2714,6 @@ async fn write_file_bytes(
         .put_file_with_options(
             absolute_path,
             bytes,
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 commit: loonfs_types::options::CommitOptions {
@@ -2810,7 +2799,7 @@ mod direct_download {
         let namespace = namespace_id("inline-download");
         let writer = test_runtime(store.clone(), "inline-writer").await;
         writer
-            .create_namespace(&namespace, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace)
             .await
             .expect("namespace");
         let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
@@ -2820,7 +2809,7 @@ mod direct_download {
         ];
         for (path, bytes) in &values {
             namespace_writer
-                .put_file(path, bytes, &loonfs_test_support::test_actor())
+                .put_file(path, bytes)
                 .await
                 .expect("publish inline content");
         }
@@ -3096,18 +3085,17 @@ mod direct_download {
         )
         .await
         .expect("app");
-        let actor = loonfs_test_support::test_actor();
         let namespace = namespace_id("demo");
         state
             .runtime
-            .create_namespace(&namespace, &actor)
+            .create_namespace(&namespace)
             .await
             .expect("namespace");
         state
             .runtime
             .open_namespace(&namespace)
             .expect("open namespace")
-            .put_file("/report.txt", b"report", &actor)
+            .put_file("/report.txt", b"report")
             .await
             .expect("put file");
         let inode_id = state
@@ -3599,7 +3587,7 @@ mod direct_download {
             ClientConfig {
                 server_url: "http://127.0.0.1".to_owned(),
                 auth_token: Some("test-token".into()),
-                actor: Some(loonfs_test_support::test_actor()),
+                actor_id: Some(loonfs_test_support::test_actor()),
                 request_timeout_ms: None,
                 disable_transient_retry: false,
                 ca_cert_path: None,
@@ -4166,10 +4154,7 @@ async fn stale_commit_precondition_returns_409_with_its_index() {
     .expect("app");
     state
         .runtime
-        .create_namespace(
-            &NamespaceId::parse("demo").expect("namespace"),
-            &loonfs_test_support::test_actor(),
-        )
+        .create_namespace(&NamespaceId::parse("demo").expect("namespace"))
         .await
         .expect("namespace");
     let commit = serde_json::json!({
@@ -4205,10 +4190,7 @@ async fn scoped_commit_precondition_returns_409_with_its_index() {
     .expect("app");
     state
         .runtime
-        .create_namespace(
-            &NamespaceId::parse("demo").expect("namespace"),
-            &loonfs_test_support::test_actor(),
-        )
+        .create_namespace(&NamespaceId::parse("demo").expect("namespace"))
         .await
         .expect("namespace");
     let commit = serde_json::json!({

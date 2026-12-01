@@ -12,7 +12,7 @@ let client = Client::new(
     ClientConfig {
         server_url: "http://127.0.0.1:9400".to_owned(),
         auth_token: Some("dev-token".into()),
-        actor: Some(ActorId::parse("usr_8f3c").expect("valid actor id")),
+        actor_id: Some(ActorId::parse("usr_8f3c").expect("valid actor id")),
         request_timeout_ms: None,
         disable_transient_retry: false,
         ca_cert_path: None,
@@ -23,7 +23,7 @@ let target = NamespacePath::parse("demo", "/hello.txt")?;
 let bytes = client.read_file(&target).await?;
 ```
 
-`ClientConfig.actor` is the actor that the client sends as `Loonfs-Actor` on commits, uploads, namespace creation, and forks, and LoonFS records that actor on what those operations create. A client without an actor can read, but an operation that records an actor fails before anything is sent. `Client::with_actor` clones a client with another actor. `ClientConfig::load` reads the same config from a TOML file, and both paths run the same validation (for example, a bearer token needs an `https` URL unless the server is on a loopback address).
+`ClientConfig.actor_id` is the actor that the client sends as `Loonfs-Actor` on commits, uploads, namespace creation, and forks, and LoonFS records that actor on what those operations create. A client without an actor can read, but an operation that records an actor fails before anything is sent. `Client::with_actor` clones a client with another actor. `ClientConfig::load` reads the same config from a TOML file, and both paths run the same validation (for example, a bearer token needs an `https` URL unless the server is on a loopback address).
 
 A `NamespacePath` is a namespace ID and an absolute path, both validated when the value is built. The per-operation options types, such as `PutFileOptions` and `ListOptions`, are defined in [`loonfs-types`](../loonfs-types) and shared with the embedded runtime, so code that sets options works the same way with either crate. A read through a new client is `eventual`, `Client::strong` returns a copy whose reads are `strong`, and `Client::snapshot_reader` returns a reader of one snapshot.
 

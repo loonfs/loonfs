@@ -319,7 +319,7 @@ async fn a_call_through_the_table_of_sessions_returns_writer_fenced() {
             loonfs_types::Context::Service,
             |namespace| async move {
                 namespace
-                    .create_directory("/through-the-table", &loonfs_test_support::test_actor())
+                    .create_directory("/through-the-table")
                     .await
                     .map(|_| ())
             },
@@ -402,7 +402,7 @@ async fn a_request_whose_unknown_outcome_is_followed_by_a_fence_returns_outcome_
         .open(&namespace_id)
         .await
         .expect("winner")
-        .create_directory("/winner", &loonfs_test_support::test_actor())
+        .create_directory("/winner")
         .await
         .expect("claim while the fence waits");
     failing.inner().release();
