@@ -11,7 +11,7 @@ use loonfs_types::{Merge, NextMergeRangeOutcome, NextMergeRangeResponse};
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Returns where the next merge of `fork`, read at `fork_context`, into
     /// this namespace, read at `context`, starts, without planning the merge
-    /// ([API section 6.15](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#615-get-merges)).
+    /// ([API section 6.15](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#615-get-mergesnext)).
     ///
     /// The range starts where [`Self::plan_merge`] would start it, or where
     /// [`Self::plan_replay`] would when this namespace is a rebase's new fork

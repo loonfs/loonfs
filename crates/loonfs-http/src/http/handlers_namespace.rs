@@ -592,7 +592,7 @@ pub(super) async fn merge_fork(
             ("x-fern-sdk-method-name" = json!("nextMergeRange")),
             ("x-fern-request-name" = json!("GetNextMergeRangeRequest")),
         ),
-        path = "/v0/namespaces/{namespace_id}/merges",
+        path = "/v0/namespaces/{namespace_id}/merges/next",
         tag = "namespaces",
         summary = "Get a fork's next merge range",
         description = "Returns where the fork's next merge into the namespace starts, without planning the merge: the fork's newest merge into the namespace, the fork sequence that the next merge starts after, the fork point, and the fork's head. When the namespace is a rebase's new fork for the fork, the range continues the new fork's replay commits. When a retention floor would refuse the merge with `below_retention_floor`, the response's `outcome` says which floor instead of failing.",

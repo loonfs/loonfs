@@ -11883,146 +11883,6 @@
       }
     },
     "/v0/namespaces/{namespace_id}/merges": {
-      "get": {
-        "description": "Returns where the fork's next merge into the namespace starts, without planning the merge: the fork's newest merge into the namespace, the fork sequence that the next merge starts after, the fork point, and the fork's head. When the namespace is a rebase's new fork for the fork, the range continues the new fork's replay commits. When a retention floor would refuse the merge with `below_retention_floor`, the response's `outcome` says which floor instead of failing.",
-        "operationId": "get_next_merge_range",
-        "parameters": [
-          {
-            "description": "The namespace that the fork merges into.",
-            "in": "path",
-            "name": "namespace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/NamespaceId"
-            }
-          },
-          {
-            "description": "The fork whose next merge into the namespace the query reads. It has to be a fork of the\nnamespace, or the fork that a rebase replays into the namespace.",
-            "in": "query",
-            "name": "source_namespace_id",
-            "required": true,
-            "schema": {
-              "$ref": "#/components/schemas/NamespaceId"
-            }
-          },
-          {
-            "description": "How recently the read confirms the heads of the namespace and the fork. `eventual` (the\ndefault) reads at the heads that the server confirmed last while those confirmations are\nyounger than the server's `max_staleness_ms`, and `strong` confirms both heads before the\nread.",
-            "in": "query",
-            "name": "consistency",
-            "required": false,
-            "schema": {
-              "$ref": "#/components/schemas/Consistency"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/NextMergeRangeResponse"
-                }
-              }
-            },
-            "description": "The fork's next merge range",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "400": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Invalid request or consistency, or the source isn't a fork of this namespace",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Unauthorized",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Forbidden",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "The namespace or the fork doesn't exist, and `details.namespace_id` identifies which",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "410": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "The namespace or the fork was deleted, and `details.namespace_id` identifies which",
-            "headers": {
-              "x-request-id": {
-                "$ref": "#/components/headers/RequestId"
-              }
-            }
-          },
-          "503": {
-            "$ref": "#/components/responses/UnavailableResponse"
-          }
-        },
-        "summary": "Get a fork's next merge range",
-        "tags": [
-          "namespaces"
-        ],
-        "x-fern-request-name": "GetNextMergeRangeRequest",
-        "x-fern-sdk-group-name": [
-          "namespaces"
-        ],
-        "x-fern-sdk-method-name": "nextMergeRange",
-        "x-loonfs-authority": "required",
-        "x-loonfs-retry": "idempotent",
-        "x-loonfs-scope": "read"
-      },
       "post": {
         "description": "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `source_through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
         "operationId": "merge_fork",
@@ -12184,6 +12044,148 @@
         "x-loonfs-authority": "required",
         "x-loonfs-retry": "replayable",
         "x-loonfs-scope": "write"
+      }
+    },
+    "/v0/namespaces/{namespace_id}/merges/next": {
+      "get": {
+        "description": "Returns where the fork's next merge into the namespace starts, without planning the merge: the fork's newest merge into the namespace, the fork sequence that the next merge starts after, the fork point, and the fork's head. When the namespace is a rebase's new fork for the fork, the range continues the new fork's replay commits. When a retention floor would refuse the merge with `below_retention_floor`, the response's `outcome` says which floor instead of failing.",
+        "operationId": "get_next_merge_range",
+        "parameters": [
+          {
+            "description": "The namespace that the fork merges into.",
+            "in": "path",
+            "name": "namespace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NamespaceId"
+            }
+          },
+          {
+            "description": "The fork whose next merge into the namespace the query reads. It has to be a fork of the\nnamespace, or the fork that a rebase replays into the namespace.",
+            "in": "query",
+            "name": "source_namespace_id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/NamespaceId"
+            }
+          },
+          {
+            "description": "How recently the read confirms the heads of the namespace and the fork. `eventual` (the\ndefault) reads at the heads that the server confirmed last while those confirmations are\nyounger than the server's `max_staleness_ms`, and `strong` confirms both heads before the\nread.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NextMergeRangeResponse"
+                }
+              }
+            },
+            "description": "The fork's next merge range",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Invalid request or consistency, or the source isn't a fork of this namespace",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The namespace or the fork doesn't exist, and `details.namespace_id` identifies which",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "410": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "The namespace or the fork was deleted, and `details.namespace_id` identifies which",
+            "headers": {
+              "x-request-id": {
+                "$ref": "#/components/headers/RequestId"
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/UnavailableResponse"
+          }
+        },
+        "summary": "Get a fork's next merge range",
+        "tags": [
+          "namespaces"
+        ],
+        "x-fern-request-name": "GetNextMergeRangeRequest",
+        "x-fern-sdk-group-name": [
+          "namespaces"
+        ],
+        "x-fern-sdk-method-name": "nextMergeRange",
+        "x-loonfs-authority": "required",
+        "x-loonfs-retry": "idempotent",
+        "x-loonfs-scope": "read"
       }
     },
     "/v0/namespaces/{namespace_id}/rebases": {

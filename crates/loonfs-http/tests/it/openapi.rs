@@ -981,7 +981,7 @@ fn openapi_query_parameters_publish_the_runtime_grammar() {
         "/v0/namespaces/{namespace_id}/inodes/{inode_id}/revisions",
         "/v0/namespaces/{namespace_id}/inodes/{inode_id}/revisions/{revision_no}/content",
         "/v0/namespaces/{namespace_id}",
-        "/v0/namespaces/{namespace_id}/merges",
+        "/v0/namespaces/{namespace_id}/merges/next",
         "/v0/namespaces/{namespace_id}/grep",
     ] {
         let consistency = query_parameter(paths, path, "get", "consistency");
