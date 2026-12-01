@@ -412,7 +412,7 @@ async fn a_publication_that_readers_would_refuse_returns_an_error_before_any_req
         let requests = store.take();
         assert!(requests.is_empty(), "{refused:?}: {requests:?}");
         assert!(
-            lane.lock().await.turn().is_ok(),
+            lane.lock().await.turn().is_some(),
             "{refused:?}: the session keeps its writer epoch"
         );
     }

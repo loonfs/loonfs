@@ -22,7 +22,7 @@
 //! };
 //! use loonfs_core::limits::DEFAULT_INLINE_TAIL_LIMIT_BYTES;
 //! use loonfs_core::publish::{
-//!     CommitCandidate, CommitIntent, FilesystemOperation, NamespaceCommitEngine, UnitStart,
+//!     CommitCandidate, CommitIntent, FilesystemOperation, NamespaceCommitEngine,
 //! };
 //! use loonfs_core::time::SystemWallClock;
 //! use loonfs_core::{
@@ -67,11 +67,10 @@
 //! let mut publisher = NamespaceCommitEngine::new(namespace, writer_id);
 //! let lane = publisher.publication_lane();
 //! let _ = async move {
-//!     // A new session acquires its writer epoch first, in its publication lane.
-//!     let acquisition = publisher.acquire(&lane.lock().await).await?;
+//!     // A new session claims its namespace first, in its publication lane.
+//!     publisher.claim(&lane.lock().await).await?;
 //!     let published = publisher
 //!         .publish_batch(
-//!             UnitStart::Acquired(acquisition),
 //!             vec![CommitCandidate::new(CommitIntent::single(
 //!                 CommitId::generate(),
 //!                 ActorId::parse("example-service").expect("a static actor ID should parse"),
@@ -201,8 +200,7 @@ pub mod control {
 pub mod publish {
     pub use crate::commit::engine::{
         CommitCandidate, ContentPreparationError, NamespaceCommitEngine,
-        NamespaceCommitEnginePublishOutcome, TailSource, UnitStart, WalTailReport,
-        WriterSessionStatus,
+        NamespaceCommitEnginePublishOutcome, TailSource, WalTailReport, WriterSessionStatus,
     };
     pub use crate::commit::publication_lane::{LaneGuard, LaneTurn, PublicationLane};
     pub use crate::commit::publish_view::{PositionCheck, WriterPosition};

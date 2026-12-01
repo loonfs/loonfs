@@ -54,7 +54,7 @@ use folds::NamespaceTurns;
 pub(crate) use folds::{fold_due, FoldWhen, NamespaceFold, WalTailState, WhenStopped};
 use loonfs_core::control::{Held, LoadedManifest};
 use loonfs_core::publish::{
-    LaneGuard, LockedWriterSessionStatus, NamespaceCommitEngine, PublicationLane, UnitStart,
+    LaneGuard, LockedWriterSessionStatus, NamespaceCommitEngine, PublicationLane,
     WriterSessionStatus,
 };
 use loonfs_core::time::Observation;
@@ -376,17 +376,40 @@ impl NamespacePublisher {
 
     /// Claims the namespace for this session and loads its position, which
     /// a session does once, when it opens (format spec, "Writer ownership").
+    /// Nothing else in the session acquires an epoch. A claim puts a
+    /// manifest and a fence, so it takes one of the runtime's publication
+    /// slots, as a commit batch does, and it keeps the publication lane and
+    /// the engine, in the order of the session's locks.
+    ///
     /// A session that has its epoch claims nothing. An open of a session
-    /// that another open is claiming waits for that claim at the engine,
-    /// and finds the session's position. A claim puts a manifest and a
-    /// fence, so it takes one of the runtime's publication slots, as a
-    /// commit batch does.
+    /// that another open is claiming waits for that claim at the publication
+    /// lane, and finds the session's epoch. The claim that acquired the
+    /// epoch can have failed to load the position, so an open that finds the
+    /// epoch makes sure of the position too (see [`Self::writer_position`]),
+    /// and returns that load's error. So an open returns a session that has
+    /// had its epoch and its position, whichever open claimed.
     pub(super) async fn claim(&self) -> crate::Result<()> {
-        if self.has_writer_epoch() {
+        if !self.has_writer_epoch() && self.claim_when_new().await? {
             return Ok(());
         }
-        let _publication = self.context.admission.publication_permit().await;
         self.writer_position().await.map(drop)
+    }
+
+    /// Claims the namespace when the session has no epoch, and returns
+    /// whether this call claimed. A call that waited for another open's
+    /// claim returns `false`.
+    async fn claim_when_new(&self) -> crate::Result<bool> {
+        let _publication = self.context.admission.publication_permit().await;
+        let lane = self.lock_lane().await;
+        let mut engine = self.lock_engine().await;
+        if self.has_writer_epoch() {
+            return Ok(false);
+        }
+        // A claim that another open made can have found the session fenced
+        // or its namespace deleted.
+        drop(self.live_session()?);
+        engine.claim(&lane).await?;
+        Ok(true)
     }
 
     /// Removes this session from the table once it has ended and nothing it
@@ -489,36 +512,6 @@ impl NamespacePublisher {
             *self.lane.session_status().lock(),
             WriterSessionStatus::Fenced(_)
         )
-    }
-
-    /// Locks the engine for one unit of the commit queue, a commit batch, or
-    /// for a load of the session's position outside
-    /// the publication lane (see [`Self::writer_position`]), and returns
-    /// where the unit or the load starts.
-    ///
-    /// A session that has its writer epoch starts from its position, or from
-    /// the writer's load, with the engine alone. A new session, whose open
-    /// claims through this call (see [`Self::claim`]), acquires its epoch
-    /// first, and an acquisition keeps the publication lane and the engine,
-    /// so the call releases the engine, takes the lane, and takes the engine
-    /// again, in the order of the session's locks. A fenced session returns
-    /// `writer_fenced`, and a session whose epoch ended returns
-    /// `writer_session_closed`.
-    pub(super) async fn lock_engine_for_unit(
-        &self,
-    ) -> std::result::Result<(LockedEngine<'_>, UnitStart), CoreError> {
-        let engine = self.lock_engine().await;
-        if let Some(start) = engine.kept_start()? {
-            return Ok((engine, start));
-        }
-        drop(engine);
-        let lane = self.lock_lane().await;
-        let mut engine = self.lock_engine().await;
-        if let Some(start) = engine.kept_start()? {
-            return Ok((engine, start));
-        }
-        let acquisition = engine.acquire(&lane).await?;
-        Ok((engine, UnitStart::Acquired(acquisition)))
     }
 
     pub(super) async fn lock_engine(&self) -> LockedEngine<'_> {

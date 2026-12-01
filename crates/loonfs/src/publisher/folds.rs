@@ -94,10 +94,10 @@ pub(crate) enum FoldWhen {
     /// session folds. A tail of only fences counts as empty. The fold starts
     /// only from the position that the session keeps and publishes only in a
     /// turn of the lane under the session's writer epoch, and when either is
-    /// missing (the session never had a position, or a put whose outcome is
-    /// unknown dropped the position and the epoch) it returns the session's
+    /// missing (the session dropped its position, or a put whose outcome is
+    /// unknown ended the session) it returns the session's
     /// refusal of new work without a store request, so this fold never loads
-    /// a position or acquires a writer epoch.
+    /// a position.
     PositionHasCommit,
 }
 
@@ -246,9 +246,9 @@ impl NamespacePublisher {
     /// and acquires nothing. A fold that is due is an item of the session's
     /// publication lane, which starts from the session's position (see
     /// [`Self::run_from_position`] and [`Self::lane_turn`]). Under
-    /// [`FoldWhen::PositionHasCommit`], a session without a position or
-    /// without its epoch returns its refusal of new work instead of loading
-    /// the tail or acquiring (see [`Self::fold_under_turn`]). A check that loads the
+    /// [`FoldWhen::PositionHasCommit`], a session without a position
+    /// returns its refusal of new work instead of loading
+    /// the tail (see [`Self::fold_under_turn`]). A check that loads the
     /// tail takes a read permit, which it releases before the fold waits for
     /// its fold permit.
     ///
@@ -370,10 +370,9 @@ impl NamespacePublisher {
     /// doesn't end its wait for the lane.
     ///
     /// Under [`FoldWhen::PositionHasCommit`], the fold starts only from the
-    /// position that the session keeps and takes only a turn of the lane
-    /// under the session's epoch, and returns the session's refusal of new
-    /// work (see [`Self::stopped_refusal`]) when either is missing, so it
-    /// loads no position and never acquires.
+    /// position that the session keeps, and returns the session's refusal of
+    /// new work (see [`Self::stopped_refusal`]) when the session keeps none,
+    /// so it loads no position.
     pub(super) async fn fold_under_turn(&self, when: FoldWhen) -> Result<FoldedWalTail> {
         let core = &self.context.runtime_core;
         let namespace_id = &self.namespace_id;
@@ -410,16 +409,7 @@ impl NamespacePublisher {
                 FoldWriteOutcome::Written(writes) => writes,
             };
             let mut lane = self.lock_lane().await;
-            let turn = match when {
-                FoldWhen::PositionHasCommit => {
-                    drop(self.live_session()?);
-                    match lane.turn() {
-                        Ok(turn) => turn,
-                        Err(_) => return Err(self.stopped_refusal()),
-                    }
-                }
-                FoldWhen::Always | FoldWhen::Due { .. } => self.lane_turn(&mut lane).await?,
-            };
+            let turn = self.lane_turn(&mut lane)?;
             Ok(namespace.publish_fold_in_turn(turn, writes, &clock).await?)
         }
         .instrument(fold_span.clone())
@@ -589,17 +579,15 @@ impl NamespacePublisher {
     /// ended returns `writer_session_closed`. Every publication of the lane
     /// starts its turn here, so each checks the session's epoch in this one
     /// place.
-    ///
-    /// The caller keeps the lane and then locks the engine, which is the
-    /// order of the session's locks, so an acquisition keeps both queues.
-    pub(super) async fn lane_turn<'g>(&self, lane: &'g mut LaneGuard<'_>) -> Result<LaneTurn<'g>> {
+    pub(super) fn lane_turn<'g>(&self, lane: &'g mut LaneGuard<'_>) -> Result<LaneTurn<'g>> {
         drop(self.live_session()?);
-        let lane = match lane.turn() {
-            Ok(turn) => return Ok(turn),
-            Err(lane) => lane,
-        };
-        let mut engine = self.lock_engine().await;
-        engine.lane_turn(lane).await.map_err(Error::from)
+        lane.turn().ok_or_else(|| {
+            // The session's status ended it since the check above.
+            let refusal = self.live_session().err();
+            Error::from(refusal.unwrap_or_else(|| CoreError::WriterSessionClosed {
+                namespace_id: self.namespace_id.clone(),
+            }))
+        })
     }
 
     /// Returns the position that the writes of a publication of the session
@@ -608,17 +596,19 @@ impl NamespacePublisher {
     /// its put: the position that the session keeps, or,
     /// when it keeps none, the position that the engine loads as a commit
     /// loads its view. The load publishes nothing, so it takes the engine
-    /// alone, after the acquisition of a new session's claim, which
-    /// keeps the publication lane and the engine (see
-    /// [`Self::lock_engine_for_unit`]). A fenced session returns
+    /// alone. A call that waited for the engine while another task loaded
+    /// the position returns that position. A fenced session returns
     /// `writer_fenced`.
     pub(super) async fn writer_position(&self) -> Result<WriterPosition> {
         drop(self.live_session()?);
         if let Some(position) = self.current_position() {
             return Ok(position);
         }
-        let (mut engine, start) = self.lock_engine_for_unit().await?;
-        engine.load_position(start).await.map_err(Error::from)
+        let mut engine = self.lock_engine().await;
+        if let Some(position) = engine.writer_position() {
+            return Ok(position);
+        }
+        engine.load_position().await.map_err(Error::from)
     }
 
     /// Returns the position that reads in this runtime start from.

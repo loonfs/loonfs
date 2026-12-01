@@ -249,7 +249,7 @@ impl AdmittedMaintenance<'_> {
         publisher
             .run_confirmed(move || async move {
                 let mut lane = publisher.lock_lane().await;
-                let turn = publisher.lane_turn(&mut lane).await?;
+                let turn = publisher.lane_turn(&mut lane)?;
                 Ok(namespace
                     .set_retention_window_from(turn, retention_window_ms)
                     .await?)

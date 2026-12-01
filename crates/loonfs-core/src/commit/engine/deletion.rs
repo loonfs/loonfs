@@ -17,9 +17,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// Deletion publishes a new manifest with the same writer-session checks as
     /// [`Self::publish_batch`]. Fenced sessions fail before accessing the store,
     /// and a put that another writer's claim won fences the session. A
-    /// session without its writer epoch acquires it first, and the deletion
-    /// then starts from the acquisition's discovery, so it checks the expected
-    /// head after the acquisition. A deletion first checks the request's expected head
+    /// deletion first checks the request's expected head
     /// against the position's head, then folds what arrived in the WAL tail
     /// since the deletion's ordinary fold, and then publishes the tombstone
     /// over the fold's manifest (see [`NamespaceStore::delete_namespace`](crate::namespace::store::NamespaceStore::delete_namespace)).
@@ -30,8 +28,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// position's writer epoch ([`UnitBasis::Session`]), and the session
     /// confirms its position before it returns the refusal.
     ///
-    /// An initializing namespace has no writer session, so this call returns
-    /// `namespace_not_found` for it, as every call of a session does. Its
+    /// An initializing namespace has no writer session, because a session's
+    /// claim returns `namespace_not_found` for it. Its
     /// deletion is
     /// [`NamespaceEngine::delete_initializing`](crate::engine::NamespaceEngine::delete_initializing).
     ///
@@ -52,7 +50,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         administrator.assert_for(&self.namespace.namespace_id);
         let clock = self.namespace.start_clock();
         let kept = self.writer_position().is_some();
-        let position = match self.load_position_in_lane(lane).await {
+        let position = match self.load_position().await {
             Ok(position) => position,
             Err(error) => {
                 self.position.record_session_error(&error);

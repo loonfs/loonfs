@@ -176,7 +176,7 @@ async fn content_reclaimed_during_view_load_cannot_be_published() {
         },
         publication.writer_id.clone(),
     );
-    engine.start_alone().await.expect("acquire writer");
+    engine.claim_alone().await.expect("acquire writer");
     engine.invalidate_projection();
     let head_before = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_state()
@@ -697,7 +697,7 @@ async fn a_commit_after_an_embedded_writes_admission_window_is_refused_and_write
         },
         setup.writer_id.clone(),
     );
-    engine.start_alone().await.expect("acquire writer");
+    engine.claim_alone().await.expect("acquire writer");
     engine.invalidate_projection();
     store.reset();
 

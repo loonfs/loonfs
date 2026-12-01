@@ -102,13 +102,8 @@ impl LaneGuard<'_> {
     }
 
     /// Returns the turn of a publication, which builds on the session's
-    /// newest published manifest, or returns this guard when the session
-    /// doesn't have its writer epoch, so the publication acquires an epoch
-    /// with the guard first (see
-    /// [`NamespaceCommitEngine::lane_turn`](crate::publish::NamespaceCommitEngine::lane_turn)).
-    /// The error returns the guard so that the caller can acquire with it,
-    /// because a caller that tried the turn and then borrowed the guard
-    /// again wouldn't compile.
+    /// newest published manifest, or `None` when the session doesn't have
+    /// its writer epoch, so it publishes nothing.
     ///
     /// The turn borrows the guard mutably until the turn ends, so one guard
     /// can't issue a second turn for the same manifest number:
@@ -122,7 +117,7 @@ impl LaneGuard<'_> {
     ///     drop((first, second));
     /// }
     /// ```
-    pub fn turn(&mut self) -> Result<LaneTurn<'_>, &mut Self> {
+    pub fn turn(&mut self) -> Option<LaneTurn<'_>> {
         let acquired = self
             .lane
             .0
@@ -130,14 +125,11 @@ impl LaneGuard<'_> {
             .lock()
             .acquired()
             .map(|(writer, basis)| (writer.clone(), basis.clone()));
-        match acquired {
-            Some((writer, basis)) => Ok(LaneTurn {
-                guard: self,
-                writer,
-                basis,
-            }),
-            None => Err(self),
-        }
+        acquired.map(|(writer, basis)| LaneTurn {
+            guard: self,
+            writer,
+            basis,
+        })
     }
 
     /// Returns the turn of a publication whose caller keeps the lane and

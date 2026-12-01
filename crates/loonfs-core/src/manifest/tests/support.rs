@@ -371,9 +371,7 @@ pub(super) async fn publish_compaction_over_current<S: ObjectStore + Clone>(
     cancellation: &MaintenanceCancellation,
 ) -> crate::error::Result<CompactionUnitOutcome> {
     let mut session = fixture.session().await;
-    if session.kept_start()?.is_none() {
-        session.load_position_alone().await?;
-    }
+    session.claim_alone().await?;
     let verified = match fixture
         .namespace()
         .verify_build(crate::Build::Compaction(build.clone()))
