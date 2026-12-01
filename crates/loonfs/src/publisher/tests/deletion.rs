@@ -630,11 +630,10 @@ async fn a_deletion_dropped_during_its_tombstone_put_ends_the_session_once_a_uni
     assert_eq!(second.code(), ErrorCode::NamespaceDeleted);
 }
 
-/// Checks that a deletion of an initializing namespace through the runtime
-/// passes over the ordinary fold, which finds no namespace, publishes the
-/// tombstone, and ends the session.
+/// Checks that a session's deletion treats an initializing namespace as
+/// missing, and that the runtime deletes the namespace without a session.
 #[tokio::test]
-async fn a_deletion_of_an_initializing_namespace_publishes_its_tombstone() {
+async fn an_initializing_namespace_is_deleted_without_a_session() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("half").expect("namespace");
     let store = Arc::new(FailStore::new(
@@ -651,12 +650,31 @@ async fn a_deletion_of_an_initializing_namespace_publishes_its_tombstone() {
         .expect_err("the member entry write fails");
     store.clear();
     let namespace = writer.open_namespace(&namespace_id).await.expect("open");
-    namespace.delete().await.expect("the deletion");
+    let refused = namespace
+        .delete()
+        .await
+        .expect_err("the namespace has no writer");
+    assert_eq!(refused.code(), ErrorCode::NamespaceNotFound);
+    assert!(!newest_manifest(store.as_ref(), &namespace_id)
+        .await
+        .status
+        .is_deleted());
+    let handle = writer.namespace(&namespace_id);
+    let deleted = handle
+        .delete_if_initializing(&DeleteNamespaceOptions::default())
+        .await
+        .expect("the deletion")
+        .expect("the namespace is initializing");
+    assert_eq!(deleted.namespace_id, namespace_id);
     assert!(newest_manifest(store.as_ref(), &namespace_id)
         .await
         .status
         .is_deleted());
-    assert!(has_ended_as_deleted(&namespace.session().publisher));
+    let again = handle
+        .delete_if_initializing(&DeleteNamespaceOptions::default())
+        .await
+        .expect("a deleted namespace isn't initializing");
+    assert!(again.is_none());
     writer.shutdown().await.expect("shutdown");
 }
 

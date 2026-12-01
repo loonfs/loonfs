@@ -2,13 +2,17 @@
 
 use crate::commit::publication_lane::LaneGuard;
 use crate::commit::publish_view::WriterPosition;
-use crate::error::Result;
+use crate::engine::NamespaceEngine;
+use crate::error::{CoreError, Result};
 use crate::manifest::publish::{AddedSegments, ManifestPublicationOutcome};
-use crate::namespace::control::LoadedManifest;
+use crate::namespace::control::{LoadedManifest, NewestManifest};
 use crate::namespace::held::Held;
+use crate::namespace::state::NamespaceReadState;
 use crate::namespace::store::NamespaceStore;
 use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
+use loonfs_types::format::control::NamespaceStatus;
+use loonfs_types::options::DeleteNamespaceOptions;
 use loonfs_types::DeleteNamespaceResponse;
 
 impl<S: ObjectStore> NamespaceStore<S> {
@@ -65,5 +69,73 @@ impl<S: ObjectStore> NamespaceStore<S> {
         let deleted_at_ms = clock.request_at_ms();
         self.publish_over_initializing(current, clock, |payload| payload.tombstone(deleted_at_ms))
             .await
+    }
+}
+
+impl<S: ObjectStore, M> NamespaceEngine<S, M> {
+    /// Deletes the namespace when its newest manifest is initializing, and
+    /// returns `None` when it isn't, so that the caller deletes the
+    /// namespace through its writer session (see
+    /// [`NamespaceCommitEngine::delete_namespace`](crate::publish::NamespaceCommitEngine::delete_namespace)),
+    /// which returns `namespace_not_found` for a namespace that has no
+    /// manifest and `namespace_deleted` for a deleted one.
+    ///
+    /// An initializing namespace has no writer and no WAL objects, so its
+    /// deletion needs no writer session: it publishes the tombstone as the
+    /// next manifest (see
+    /// [`NamespaceStore::tombstone_initializing_namespace`]). Deletion is only
+    /// for the administrator, so the call first checks this engine's reader
+    /// against the access of the initializing manifest, and then the
+    /// request's expected head against that manifest's head. When the
+    /// manifest that activates the namespace wins the tombstone's number,
+    /// the call returns `None`, because the namespace then has a writer.
+    pub async fn delete_if_initializing(
+        &self,
+        options: DeleteNamespaceOptions,
+    ) -> Result<Option<DeleteNamespaceResponse>> {
+        let namespace = &self.namespace;
+        let clock = namespace.start_clock();
+        let NewestManifest::Manifest(current) =
+            namespace.find_newest_manifest(clock.origin()).await?
+        else {
+            return Ok(None);
+        };
+        let payload = current.manifest().payload();
+        if !matches!(payload.status, NamespaceStatus::Initializing {}) {
+            return Ok(None);
+        }
+        self.verify_deletion_administrator(&current.with_head(NamespaceReadState::from(payload)))
+            .await?;
+        if let Some(expected) = options.expected_head_seq {
+            if payload.head_seq != expected {
+                return Err(CoreError::StaleHeadPrecondition {
+                    expected,
+                    actual: payload.head_seq,
+                });
+            }
+        }
+        let winner = match namespace
+            .tombstone_initializing_namespace(current, &clock)
+            .await?
+        {
+            ManifestPublicationOutcome::Published(tombstone) => {
+                return Ok(Some(DeleteNamespaceResponse {
+                    namespace_id: namespace.namespace_id.clone(),
+                    head_seq: tombstone.manifest().payload().head_seq,
+                }));
+            }
+            ManifestPublicationOutcome::Lost(winner) => winner,
+        };
+        match winner.manifest().payload().status {
+            NamespaceStatus::Active {} => Ok(None),
+            NamespaceStatus::Deleted { .. } => Err(CoreError::NamespaceDeleted {
+                namespace_id: namespace.namespace_id.clone(),
+            }),
+            NamespaceStatus::Initializing {} => Err(CoreError::NamespaceCorrupt(format!(
+                "manifest {} of namespace `{}` is initializing after a fork's manifest 2",
+                winner.manifest_no(),
+                namespace.namespace_id
+            ))),
+        }
     }
 }

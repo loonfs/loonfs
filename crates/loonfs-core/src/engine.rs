@@ -921,9 +921,11 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
         self
     }
 
-    /// Deletes the current namespace by publishing a tombstone manifest, in
-    /// a new writer session that keeps its own publication lane for the
-    /// deletion (see [`NamespaceCommitEngine::delete_namespace_alone`]).
+    /// Deletes the current namespace by publishing a tombstone manifest:
+    /// an initializing namespace without a writer session (see
+    /// [`Self::delete_if_initializing`]), and any other in a new writer
+    /// session that keeps its own publication lane for the deletion (see
+    /// [`NamespaceCommitEngine::delete_namespace_alone`]).
     /// Earlier committed changes remain durable. Later operations return
     /// `namespace_deleted`. `administrator` proves the caller administers the
     /// namespace.
@@ -939,6 +941,9 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     where
         S: Clone,
     {
+        if let Some(deleted) = self.delete_if_initializing(options).await? {
+            return Ok(deleted);
+        }
         self.commit_engine()
             .delete_namespace_alone(administrator, options)
             .await

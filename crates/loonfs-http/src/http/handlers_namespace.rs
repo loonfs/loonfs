@@ -435,18 +435,31 @@ pub(super) async fn delete_namespace(
         expected_head_seq: query.expected_head_seq,
     };
     let options = &options;
-    let response = run_as_writer(
-        &state.namespaces,
-        &namespace_id,
-        context,
-        |namespace| async move {
-            namespace
-                .delete_with_options(options)
-                .await
-                .map_err(ApiResponseError::runtime)
-        },
-    )
-    .await?;
+    // A namespace whose creation didn't finish has no writer, so its
+    // deletion opens no session.
+    let initializing = state
+        .runtime_for(context.clone())
+        .namespace(&namespace_id)
+        .delete_if_initializing(options)
+        .await
+        .map_err(ApiResponseError::runtime)?;
+    let response = match initializing {
+        Some(response) => response,
+        None => {
+            run_as_writer(
+                &state.namespaces,
+                &namespace_id,
+                context,
+                |namespace| async move {
+                    namespace
+                        .delete_with_options(options)
+                        .await
+                        .map_err(ApiResponseError::runtime)
+                },
+            )
+            .await?
+        }
+    };
     state.namespaces.forget(&namespace_id);
     Ok(Json(response))
 }

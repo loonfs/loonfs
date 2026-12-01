@@ -1,29 +1,14 @@
 //! The deletion of a namespace through a writer session of
 //! [`NamespaceCommitEngine`].
 
-use super::{NamespaceCommitEngine, WriterSessionStatus};
+use super::NamespaceCommitEngine;
 use crate::commit::publication_lane::LaneGuard;
-use crate::commit::publish_view::WriterPosition;
 use crate::commit::unit_report::{UnitBasis, UnitReport};
 use crate::engine::Administrator;
 use crate::error::{CoreError, Result};
-use crate::manifest::publish::ManifestPublicationOutcome;
-use crate::namespace::control::NewestManifest;
-use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::format::control::NamespaceStatus;
 use loonfs_types::options::DeleteNamespaceOptions;
 use loonfs_types::DeleteNamespaceResponse;
-
-/// Where a deletion of a writer session starts (see
-/// `NamespaceCommitEngine::load_position_for_deletion`).
-enum DeletionStart {
-    /// The session's position, which the deletion folds and tombstones.
-    Position(Box<WriterPosition>),
-    /// The namespace was initializing, and the deletion published its
-    /// tombstone without a writer session.
-    Initializing(DeleteNamespaceResponse),
-}
 
 impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// Deletes the namespace using this writer session (format spec,
@@ -45,11 +30,10 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// position's writer epoch ([`UnitBasis::Session`]), and the session
     /// confirms its position before it returns the refusal.
     ///
-    /// An initializing namespace has no writer session, so its deletion is a
-    /// plain manifest publication of its tombstone (see
-    /// [`NamespaceStore::tombstone_initializing_namespace`](crate::namespace::store::NamespaceStore::tombstone_initializing_namespace)). When manifest 2
-    /// with the status `active` wins that publication, the call deletes the
-    /// namespace with a writer session.
+    /// An initializing namespace has no writer session, so this call returns
+    /// `namespace_not_found` for it, as every call of a session does. Its
+    /// deletion is
+    /// [`NamespaceEngine::delete_if_initializing`](crate::engine::NamespaceEngine::delete_if_initializing).
     ///
     /// The caller keeps `lane`, the session's publication lane, and the
     /// engine for this whole step, after the deletion's ordinary fold (see
@@ -68,17 +52,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         administrator.assert_for(&self.namespace.namespace_id);
         let clock = self.namespace.start_clock();
         let kept = self.writer_position().is_some();
-        let position = match self
-            .load_position_for_deletion(lane, &options, &clock)
-            .await
-        {
-            Ok(DeletionStart::Position(position)) => *position,
-            Ok(DeletionStart::Initializing(deleted)) => {
-                self.position
-                    .lock_session()
-                    .set(WriterSessionStatus::NamespaceGone);
-                return UnitReport::from_store(Ok(deleted));
-            }
+        let position = match self.load_position_in_lane(lane).await {
+            Ok(position) => position,
             Err(error) => {
                 self.position.record_session_error(&error);
                 return UnitReport::from_store(Err(error));
@@ -109,65 +84,5 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         UnitReport::from_store(
             deleted.inspect_err(|error| self.position.record_session_error(error)),
         )
-    }
-
-    /// Returns where a deletion starts: the session's position (see
-    /// [`Self::load_position_in_lane`]), or the response of the deletion of
-    /// an initializing namespace, which has no writer session and publishes
-    /// its tombstone without one.
-    async fn load_position_for_deletion(
-        &mut self,
-        lane: &LaneGuard<'_>,
-        options: &DeleteNamespaceOptions,
-        clock: &OperationClock,
-    ) -> Result<DeletionStart> {
-        let error = match self.load_position_in_lane(lane).await {
-            Ok(position) => return Ok(DeletionStart::Position(Box::new(position))),
-            Err(error @ CoreError::NamespaceNotFound { .. }) => error,
-            Err(error) => return Err(error),
-        };
-        let NewestManifest::Manifest(current) =
-            self.namespace.find_newest_manifest(clock.origin()).await?
-        else {
-            return Err(error);
-        };
-        let payload = current.manifest().payload();
-        if !matches!(payload.status, NamespaceStatus::Initializing {}) {
-            return Err(error);
-        }
-        if let Some(expected) = options.expected_head_seq {
-            if payload.head_seq != expected {
-                return Err(CoreError::StaleHeadPrecondition {
-                    expected,
-                    actual: payload.head_seq,
-                });
-            }
-        }
-        let winner = match self
-            .namespace
-            .tombstone_initializing_namespace(current, clock)
-            .await?
-        {
-            ManifestPublicationOutcome::Published(tombstone) => {
-                return Ok(DeletionStart::Initializing(DeleteNamespaceResponse {
-                    namespace_id: self.namespace.namespace_id.clone(),
-                    head_seq: tombstone.manifest().payload().head_seq,
-                }));
-            }
-            ManifestPublicationOutcome::Lost(winner) => winner,
-        };
-        match winner.manifest().payload().status {
-            NamespaceStatus::Active {} => Ok(DeletionStart::Position(Box::new(
-                self.load_position_in_lane(lane).await?,
-            ))),
-            NamespaceStatus::Deleted { .. } => Err(CoreError::NamespaceDeleted {
-                namespace_id: self.namespace.namespace_id.clone(),
-            }),
-            NamespaceStatus::Initializing {} => Err(CoreError::NamespaceCorrupt(format!(
-                "manifest {} of namespace `{}` is initializing after a fork's manifest 2",
-                winner.manifest_no(),
-                self.namespace.namespace_id
-            ))),
-        }
     }
 }

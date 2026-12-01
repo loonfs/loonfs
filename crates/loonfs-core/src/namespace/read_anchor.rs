@@ -4,17 +4,15 @@ use crate::control_object::ControlObjectLoadError;
 use crate::error::{CoreError, Result as CoreResult, WriterFence};
 use crate::manifest::{manifest_base_state, project_manifest_tail};
 use crate::namespace::basis::{MetadataBasis, ReadBasis};
-use crate::namespace::control::{LoadedManifest, NewestManifest};
+use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::{Checked, Held};
 use crate::namespace::state::NamespaceReadState;
 use crate::namespace::store::NamespaceStore;
 use crate::namespace::writer_epoch::AcquiredWriter;
-use crate::time::Observation;
 use crate::wal::{
     discover_tail, find_kept_tail, DiscoveredTail, ProjectedWalTail, ValidatedWalTail,
 };
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::format::control::NamespaceStatus;
 use loonfs_types::format::manifest::NamespaceManifestPayload;
 use loonfs_types::ManifestNo;
 use std::cmp::Ordering;
@@ -145,28 +143,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
             anchor.read_state.status,
         )?;
         Ok(anchor)
-    }
-
-    /// Returns the read basis of the namespace's newest manifest when that
-    /// manifest is initializing, or `None` otherwise, for the administrator
-    /// check of a deletion of a namespace that LoonFS otherwise treats as
-    /// missing.
-    ///
-    /// An initializing namespace has no WAL objects, so the basis's head is
-    /// the manifest's own.
-    ///
-    /// `observed` is an observation that the caller read before the call, and
-    /// the returned basis is checked at that observation.
-    pub async fn find_initializing_read_basis(
-        &self,
-        observed: Observation,
-    ) -> CoreResult<Option<Held<ReadBasis>>> {
-        let NewestManifest::Manifest(current) = self.find_newest_manifest(observed).await? else {
-            return Ok(None);
-        };
-        let payload = current.manifest().payload();
-        Ok(matches!(payload.status, NamespaceStatus::Initializing {})
-            .then(|| current.with_head(NamespaceReadState::from(payload))))
     }
 
     /// Loads the read anchor at `held`'s manifest, a manifest that the caller

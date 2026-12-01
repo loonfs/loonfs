@@ -45,8 +45,10 @@ const CREATE_STORE_OPERATIONS: usize = 8;
 const FORK_STORE_OPERATIONS: usize = 23;
 
 /// The store operations of the deletion in
-/// `a_delete_of_an_initializing_namespace_publishes_the_tombstone_without_a_writer_session`.
-const INITIALIZING_DELETE_STORE_OPERATIONS: usize = 10;
+/// `a_delete_of_an_initializing_namespace_publishes_the_tombstone_without_a_writer_session`:
+/// 4 for the search for the newest manifest, 1 for the tombstone's put, and
+/// 1 for the boundary read after the put.
+const INITIALIZING_DELETE_STORE_OPERATIONS: usize = 6;
 
 impl<S: ObjectStore> crate::namespace::store::NamespaceStore<S> {
     /// Acquires the namespace's writer epoch for `writer_id`, as a test that
@@ -1203,27 +1205,20 @@ async fn a_delete_of_an_initializing_namespace_publishes_the_tombstone_without_a
     let (source, target) = source_and_target();
     let (_, manifest_1) =
         crate::test_support::half_done_fork(&store, &source, &target, &context()).await;
-    let mut engine = NamespaceCommitEngine::new(
-        crate::test_support::namespace_store(&store, &target),
-        context().writer_id,
-    );
+    let engine =
+        crate::NamespaceEngine::reader(crate::test_support::namespace_store(&store, &target));
     let stale = engine
-        .delete_namespace_alone(
-            &crate::test_support::administrator_of(&store, &target),
-            loonfs_types::options::DeleteNamespaceOptions {
-                expected_head_seq: Some(loonfs_types::CommitSeq(manifest_1.head_seq.0 + 1)),
-            },
-        )
+        .delete_if_initializing(loonfs_types::options::DeleteNamespaceOptions {
+            expected_head_seq: Some(loonfs_types::CommitSeq(manifest_1.head_seq.0 + 1)),
+        })
         .await;
     assert_matches!(stale, Err(CoreError::StaleHeadPrecondition { .. }));
     store.reset();
     let deleted = engine
-        .delete_namespace_alone(
-            &crate::test_support::administrator_of(&store, &target),
-            Default::default(),
-        )
+        .delete_if_initializing(Default::default())
         .await
-        .expect("delete the initializing namespace");
+        .expect("delete the initializing namespace")
+        .expect("the namespace is initializing");
     let operations = store.take();
     assert_eq!(
         operations.len(),
@@ -1265,21 +1260,17 @@ async fn a_delete_of_an_initializing_namespace_publishes_the_tombstone_without_a
     );
 }
 
-/// Deletes `namespace_id` through a new writer session at the time of
+/// Deletes `namespace_id`, which is initializing, at the time of
 /// [`context`].
 async fn delete<S: ObjectStore + Clone>(
     store: S,
     namespace_id: &NamespaceId,
 ) -> crate::error::Result<loonfs_types::DeleteNamespaceResponse> {
-    let administrator = crate::test_support::administrator_of(store.clone(), namespace_id);
-    NamespaceCommitEngine::new(
-        NamespaceFixture::new(store, namespace_id, &context())
-            .namespace()
-            .clone(),
-        context().writer_id,
-    )
-    .delete_namespace_alone(&administrator, Default::default())
-    .await
+    let deleted = NamespaceFixture::new(store, namespace_id, &context())
+        .engine()
+        .delete_if_initializing(Default::default())
+        .await?;
+    Ok(deleted.expect("the namespace is initializing"))
 }
 
 /// Checks that a delete of an initializing namespace whose tombstone put

@@ -5,8 +5,8 @@ use crate::pinned_read::PinnedRead;
 use crate::runtime_core::HeadConfirmation;
 use crate::trace::{self, operation_span};
 use crate::{
-    CloseNamespaceReport, DeleteNamespaceOptions, DeleteNamespaceResponse, ErrorCode, Namespace,
-    Result, Writable,
+    CloseNamespaceReport, DeleteNamespaceOptions, DeleteNamespaceResponse, Namespace, Result,
+    Writable,
 };
 use loonfs_core::Administrator;
 
@@ -72,29 +72,39 @@ impl<M: crate::Mode> Namespace<M> {
             .await
     }
 
-    /// Returns the proof for a deletion as [`Self::administrator`] does, and
-    /// also for an initializing namespace, which every other route treats as
-    /// missing. The check of an initializing namespace reads the access and
-    /// the segments of the namespace's manifest 1.
-    async fn deletion_administrator(&self) -> Result<Administrator> {
-        match self.administrator().await {
-            Err(error) if error.code() == ErrorCode::NamespaceNotFound => {
-                let Some(basis) = self
-                    .core
-                    .namespace_store(&self.namespace_id)
-                    .find_initializing_read_basis(self.core.observation())
-                    .await?
-                else {
-                    return Err(error);
-                };
-                Ok(self
+    /// Deletes the namespace when its creation didn't finish, and returns
+    /// `None` when the namespace isn't initializing, so that the caller
+    /// deletes it through its writer session (see
+    /// [`Namespace::<Writable>::delete_with_options`](Namespace::delete_with_options)).
+    ///
+    /// An initializing namespace has no writer, and a writer session's calls
+    /// treat it as missing, so this call needs no writer session. It checks
+    /// that the handle's subject administers the namespace, reading the
+    /// access and the segments of the initializing manifest, and publishes
+    /// the namespace's tombstone as the next manifest. When the call that
+    /// creates the namespace activates it first, this call returns `None`.
+    /// `options` are those of
+    /// [`Namespace::<Writable>::delete_with_options`](Namespace::delete_with_options).
+    pub async fn delete_if_initializing(
+        &self,
+        options: &DeleteNamespaceOptions,
+    ) -> Result<Option<DeleteNamespaceResponse>> {
+        trace::in_operation(
+            operation_span!(self.core, "delete_if_initializing", self.namespace_id),
+            async {
+                let deleted = self
                     .core
                     .reader_engine(&self.namespace_id)
-                    .verify_deletion_administrator(&basis)
-                    .await?)
-            }
-            result => result,
-        }
+                    .delete_if_initializing(*options)
+                    .await?;
+                if deleted.is_some() {
+                    self.core
+                        .invalidate_namespace_read_cache(&self.namespace_id);
+                }
+                Ok(deleted)
+            },
+        )
+        .await
     }
 }
 
@@ -108,6 +118,9 @@ impl Namespace<Writable> {
 
     /// Ends the namespace after folding its final WAL tail.
     /// See [namespace deletion](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#94-deleting-a-namespace).
+    /// A namespace whose creation didn't finish returns
+    /// `namespace_not_found`, and [`Self::delete_if_initializing`] deletes
+    /// it.
     ///
     /// The deletion folds the tail while commits continue, and then pauses
     /// the session's commits (the pause) for the fold of what arrived and the
@@ -125,7 +138,7 @@ impl Namespace<Writable> {
         trace::in_operation(
             operation_span!(self.core, "delete", self.namespace_id),
             async {
-                let administrator = self.deletion_administrator().await?;
+                let administrator = self.administrator().await?;
                 self.session()
                     .admit()?
                     .delete_namespace(&administrator, *options)
