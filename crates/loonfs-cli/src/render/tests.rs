@@ -366,7 +366,7 @@ fn profile_updates_show_store_locations_without_credentials() {
         ),
         (
             serde_json::json!({
-                "kind": "cloudflare_r2", "bucket": "files", "account_id": "account",
+                "kind": "cloudflare_r2", "bucket": "files",
                 "endpoint_url": "https://account.r2.cloudflarestorage.com",
                 "credentials": { "kind": "static", "access_key_id": "secret-id", "secret_access_key": "secret-key" }
             }),

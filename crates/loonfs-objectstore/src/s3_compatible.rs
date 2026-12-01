@@ -77,8 +77,6 @@ pub struct AwsS3StoreConfig {
 pub struct CloudflareR2StoreConfig {
     /// R2 bucket that acts as the LoonFS object-store root.
     pub bucket: String,
-    /// Cloudflare account identity, required even though requests use the explicit endpoint.
-    pub account_id: String,
     /// Account-level R2 S3 endpoint. This adapter always uses path-style bucket addressing.
     pub endpoint_url: String,
     /// Credential source, resolved when the store is built.
