@@ -129,6 +129,14 @@ pub(crate) struct WalTailState {
     oldest_commit_at_ms: Option<u64>,
 }
 
+impl WalTailState {
+    /// Returns whether the tail has a commit. A tail of only fences has
+    /// none, so the manifest below it covers the namespace's head.
+    pub(crate) fn has_commit(&self) -> bool {
+        self.oldest_commit_at_ms.is_some()
+    }
+}
+
 impl From<&WriterPosition> for WalTailState {
     fn from(position: &WriterPosition) -> Self {
         Self {
@@ -507,7 +515,7 @@ impl NamespacePublisher {
         drop(self.live_session()?);
         if self.current_position().is_none() {
             let anchor = self.load_tail_anchor().await?;
-            if WalTailState::from(&anchor).oldest_commit_at_ms.is_none() {
+            if !WalTailState::from(&anchor).has_commit() {
                 return Ok(anchor.held().clone());
             }
         }

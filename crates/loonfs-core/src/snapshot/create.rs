@@ -2,7 +2,7 @@
 //! found current, or that a caller's read of the namespace's head found.
 
 use super::record::{write_snapshot_record, SnapshotBasisVerification};
-use crate::engine::{Administrator, NamespaceEngine, RuntimeReadContext, Writable};
+use crate::engine::{Administrator, NamespaceEngine, RuntimeReadContext};
 use crate::error::CoreError;
 use crate::error::Result;
 use crate::namespace::boundary::KeptBoundary;
@@ -18,7 +18,7 @@ use loonfs_types::{Snapshot, SnapshotId};
 /// limit.
 const MAX_SNAPSHOT_NAME_CHARS: usize = 128;
 
-impl<S: ObjectStore> NamespaceEngine<S, Writable> {
+impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Creates a snapshot of `basis`, the manifest that the caller's fold of
     /// the WAL tail published or found current, with the manifest boundary
     /// that the fold read.

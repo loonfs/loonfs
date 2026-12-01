@@ -231,7 +231,7 @@ impl Administrator {
 
 /// Marks an engine that has no writer identity. It reads, and it makes the
 /// changes that need no writer session: an upload's steps, and a snapshot's
-/// extension and deletion.
+/// record, extension and deletion.
 #[derive(Debug)]
 pub struct ReadOnly;
 

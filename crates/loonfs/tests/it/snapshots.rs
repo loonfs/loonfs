@@ -796,3 +796,57 @@ async fn a_handle_without_a_session_uploads_and_edits_snapshots() {
         "no writer claimed the namespace"
     );
 }
+
+/// Checks that a handle without a writer session creates a snapshot of a
+/// namespace whose manifest covers its head and claims nothing, and that it
+/// returns `None` while the WAL tail has a commit, which only the writer
+/// session's snapshot folds.
+#[tokio::test]
+async fn a_handle_without_a_session_snapshots_a_folded_head_only() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("snapshot-without-a-session");
+    let store: SharedObjectStore =
+        Arc::new(LocalFsStore::new(temp_dir.path()).expect("create local-fs store"));
+    let fs = open_runtime_async(store.clone(), "snapshot-without-a-session").await;
+    fs.create_namespace(&namespace_id)
+        .await
+        .expect("create namespace");
+    let namespace = fs.writer.namespace(&namespace_id);
+
+    let idle = namespace
+        .create_snapshot_if_folded()
+        .await
+        .expect("snapshot the idle namespace")
+        .expect("the manifest covers the head");
+    assert_eq!(idle.captured_seq, CommitSeq(0));
+    let manifest = loonfs_core::test_support::namespace_store(&store, &namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("load the current manifest");
+    assert!(
+        manifest.payload().writer.is_none(),
+        "no writer claimed the namespace"
+    );
+
+    let writer = fs
+        .writer
+        .open_namespace(&namespace_id)
+        .expect("open namespace");
+    writer.create_directory("/docs").await.expect("commit");
+    assert!(
+        namespace
+            .create_snapshot_if_folded()
+            .await
+            .expect("check the tail")
+            .is_none(),
+        "the tail has a commit"
+    );
+    let folded = writer.create_snapshot().await.expect("fold and snapshot");
+    assert_eq!(folded.captured_seq, CommitSeq(1));
+    let after = namespace
+        .create_snapshot_if_folded()
+        .await
+        .expect("snapshot the folded head")
+        .expect("the fold's manifest covers the head");
+    assert_eq!(after.captured_seq, CommitSeq(1));
+}

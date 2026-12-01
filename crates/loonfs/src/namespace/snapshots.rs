@@ -2,11 +2,14 @@
 
 use super::lifecycle::AdministratorRead;
 use crate::pagers::SnapshotsPager;
+use crate::publisher::WalTailState;
 use crate::trace::{self, operation_span};
 use crate::{
-    CreateSnapshotOptions, DeleteSnapshotResponse, Error, ListSnapshotsResponse, Namespace, Result,
-    Snapshot, Writable,
+    CoreError, CreateSnapshotOptions, DeleteSnapshotResponse, Error, ListSnapshotsResponse,
+    Namespace, Result, Snapshot, Writable,
 };
+use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
+use loonfs_core::RuntimeReadContext;
 use loonfs_core::SnapshotPageCursor;
 use loonfs_types::PageRequest;
 use loonfs_types::SnapshotId;
@@ -73,6 +76,88 @@ impl<M: crate::Mode> Namespace<M> {
                     snapshots: page.items,
                     next_cursor: crate::pagers::encode_next_cursor(page.next_cursor.as_ref())?,
                 })
+            },
+        )
+        .await
+    }
+
+    /// Runs [`Self::create_snapshot_if_folded_with_options`] for a snapshot
+    /// that has no label and doesn't expire.
+    pub async fn create_snapshot_if_folded(&self) -> Result<Option<Snapshot>> {
+        self.create_snapshot_if_folded_with_options(&CreateSnapshotOptions::default())
+            .await
+    }
+
+    /// Creates a snapshot of the namespace's current manifest without a
+    /// writer session, when that manifest covers the namespace's head.
+    ///
+    /// Returns `None` when the WAL tail above the current manifest has a
+    /// commit. A snapshot of the head then needs a fold of the tail, which
+    /// only the namespace's writer session publishes (see
+    /// [`Namespace::<Writable>::create_snapshot_with_options`](Namespace::create_snapshot_with_options)).
+    /// A tail of only fences counts as empty.
+    ///
+    /// The call reads the manifest and the tail as a read does, under a
+    /// read permit that also covers the check of the subject's rights,
+    /// writes the snapshot's record on that manifest and verifies it, and
+    /// claims nothing. A verification that finds the manifest replaced reads the
+    /// manifest and the tail again, up to `MAX_CONTENTION_ATTEMPTS` attempts
+    /// in all, and then returns `store_contention` (format spec, "Creating
+    /// and verifying a snapshot"). Each attempt checks that the handle's
+    /// subject administers the namespace at the head that the attempt read,
+    /// which is the head that the snapshot captures, so a subject that a
+    /// commit before that head replaced as administrator is refused with
+    /// `forbidden`. `options` are those of
+    /// [`Namespace::<Writable>::create_snapshot_with_options`](Namespace::create_snapshot_with_options).
+    pub async fn create_snapshot_if_folded_with_options(
+        &self,
+        options: &CreateSnapshotOptions,
+    ) -> Result<Option<Snapshot>> {
+        trace::in_operation(
+            operation_span!(self.core, "create_snapshot_if_folded", self.namespace_id),
+            async {
+                let expires_at_ms = options
+                    .ttl_ms
+                    .map(|ttl_ms| expires_at_ms(self.core.now_ms(), ttl_ms));
+                let store = self.core.namespace_store(&self.namespace_id);
+                let engine = self.core.reader_engine(&self.namespace_id);
+                let mut attempts = 1;
+                loop {
+                    // One read permit covers the load and the check of the
+                    // subject's rights, which reads metadata at the same
+                    // head. The permit goes before the record is written.
+                    let (anchor, administrator) = {
+                        let _permit = self.core.read_permit().await;
+                        let anchor = store.load_live_read_anchor(self.core.observation()).await?;
+                        let administrator = match engine.find_administrator_without_read() {
+                            Some(administrator) => administrator,
+                            None => {
+                                let head = RuntimeReadContext::new(&anchor.held_basis(), None)?;
+                                engine.verify_administrator(&head).await?
+                            }
+                        };
+                        (anchor, administrator)
+                    };
+                    if WalTailState::from(&anchor).has_commit() {
+                        return Ok(None);
+                    }
+                    let created = engine
+                        .create_snapshot(
+                            &administrator,
+                            options.name.clone(),
+                            expires_at_ms,
+                            anchor.held().clone(),
+                        )
+                        .await;
+                    match created {
+                        Err(CoreError::HeadMoved(_)) if attempts < MAX_CONTENTION_ATTEMPTS => {
+                            attempts += 1;
+                            self.core
+                                .invalidate_namespace_read_cache(&self.namespace_id);
+                        }
+                        created => return Ok(Some(created?)),
+                    }
+                }
             },
         )
         .await
