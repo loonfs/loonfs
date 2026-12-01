@@ -239,18 +239,11 @@ impl NamespacePublisher {
     ) -> Vec<std::result::Result<Commit, CoreError>> {
         let confirmed: std::result::Result<_, CoreError> = self
             .run_confirmed(move || async move {
-                let (mut engine, start) = match self.lock_engine_for_unit().await {
-                    Ok(unit) => unit,
-                    Err(error) => {
-                        return Ok(UnitReport::from_store(
-                            candidates.iter().map(|_| Err(error.clone())).collect(),
-                        ))
-                    }
-                };
+                let mut engine = self.lock_engine().await;
                 // Boxing erases the engine's deeply nested publish future.
                 // Without it, callers awaiting a put or commit (CLI, server,
                 // embedding crates) exceed rustc's type-recursion depth.
-                let publish = Box::pin(engine.publish_batch(start, candidates, clock)).await;
+                let publish = Box::pin(engine.publish_batch(candidates, clock)).await;
                 let fold_start = self.record_publication(&publish);
                 drop(engine);
                 if let Some(start) = fold_start {

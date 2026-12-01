@@ -1,8 +1,12 @@
 //! The test-only forms of [`NamespaceCommitEngine`], for a test whose engine
 //! no other task uses.
 
-use super::{failed_publication, NamespaceCommitEngine, NamespaceCommitEnginePublishOutcome};
-use super::{CommitCandidate, UnitStart};
+use super::CommitCandidate;
+use super::{
+    failed_publication, NamespaceCommitEngine, NamespaceCommitEnginePublishOutcome,
+    WriterSessionStatus,
+};
+use crate::commit::publication_lane::{LaneGuard, LaneTurn};
 use crate::commit::publish_view::WriterPosition;
 use crate::commit::session_status::SharedWriterSessionStatus;
 use crate::commit::unit_report::UnitReport;
@@ -14,9 +18,9 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::options::DeleteNamespaceOptions;
 use loonfs_types::{CommitSeq, DeleteNamespaceResponse};
 
-/// The forms that a test uses whose engine no other task uses, so the engine
-/// takes its own publication lane whenever it acquires, as the session's
-/// runtime does with the engine released first.
+/// The forms that a test uses whose engine no other task uses. Each claims
+/// the namespace first when the session hasn't claimed, in the session's own
+/// publication lane, as the runtime's open of a session does.
 impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// Returns the session's status, for a test that reads the status or
     /// records a manifest in it (see [`SharedWriterSessionStatus`]).
@@ -24,39 +28,71 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         self.lane.session_status().clone()
     }
 
-    /// Returns where the next unit starts, after an acquisition in the session's
-    /// own publication lane when the session has no writer epoch.
-    pub async fn start_alone(&mut self) -> Result<UnitStart> {
-        if let Some(start) = self.kept_start()? {
-            return Ok(start);
+    /// Claims the namespace in `lane`, the session's publication lane, when
+    /// the session hasn't claimed yet (see [`Self::claim`]).
+    async fn claim_when_new(&mut self, lane: &LaneGuard<'_>) -> Result<()> {
+        let new = matches!(
+            *self.position.lock_session(),
+            WriterSessionStatus::Unacquired
+        );
+        if new {
+            self.claim(lane).await?;
         }
+        Ok(())
+    }
+
+    /// Claims the namespace in the session's own publication lane when the
+    /// session hasn't claimed yet.
+    pub async fn claim_alone(&mut self) -> Result<()> {
         let lane = self.publication_lane();
         let guard = lane.lock().await;
-        Ok(UnitStart::Acquired(self.acquire(&guard).await?))
+        self.claim_when_new(&guard).await
     }
 
-    /// Loads the session's position, after an acquisition when the session needs
-    /// one (see [`Self::load_position`]).
+    /// Returns the session's position: the position that the claim of a new
+    /// session loads (see [`Self::claim`]), or a load under the session's
+    /// epoch (see [`Self::load_position`]).
     pub async fn load_position_alone(&mut self) -> Result<WriterPosition> {
-        let start = self.start_alone().await?;
-        self.load_position(start).await
+        let new = matches!(
+            *self.position.lock_session(),
+            WriterSessionStatus::Unacquired
+        );
+        if new {
+            let lane = self.publication_lane();
+            let guard = lane.lock().await;
+            return self.claim(&guard).await;
+        }
+        self.load_position().await
     }
 
-    /// Publishes `candidates` as one batch, after an acquisition when the session
-    /// needs one (see [`Self::publish_batch`]).
+    /// Publishes `candidates` as one batch, after the session's claim when
+    /// the session is new (see [`Self::publish_batch`]).
     pub async fn publish_batch_alone(
         &mut self,
         candidates: impl AsRef<[CommitCandidate]>,
         clock: &OperationClock,
     ) -> NamespaceCommitEnginePublishOutcome {
         let candidates = candidates.as_ref();
-        match self.start_alone().await {
+        match self.claim_alone().await {
             // Boxing keeps the futures of the tests that call this from
             // exceeding rustc's type-recursion depth, as the runtime's worker
             // boxes its publish.
-            Ok(start) => Box::pin(self.publish_batch(start, candidates, clock)).await,
+            Ok(()) => Box::pin(self.publish_batch(candidates, clock)).await,
             Err(error) => failed_publication(candidates.len(), error),
         }
+    }
+
+    /// Returns the turn of a publication of the session's lane, which `lane`
+    /// keeps (see [`LaneGuard::turn`]), after the session's claim when the
+    /// session is new. A session that can't publish returns its refusal.
+    pub async fn lane_turn<'g>(&mut self, lane: &'g mut LaneGuard<'_>) -> Result<LaneTurn<'g>> {
+        assert!(
+            lane.is_guard_of(&self.lane),
+            "a publication takes its turn in its own session's lane"
+        );
+        self.claim_when_new(lane).await?;
+        self.writer()?;
+        Ok(lane.acquired_turn())
     }
 
     /// Advances the retention floor to `target`, planned from `planned`, in
@@ -73,6 +109,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         self.fold().await?;
         let lane = self.publication_lane();
         let mut guard = lane.lock().await;
+        self.claim_when_new(&guard).await?;
         let raised = self.raise_retention_floor(&mut guard, target).await;
         let retention_floor_seq = raised.value?;
         drop(guard);
@@ -92,6 +129,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     ) -> Result<DeleteNamespaceResponse> {
         let lane = self.publication_lane();
         let mut guard = lane.lock().await;
+        self.claim_when_new(&guard).await?;
         self.delete_namespace(&mut guard, administrator, options)
             .await
             .value
@@ -113,7 +151,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// next manifest as one publication of its lane (format spec,
     /// "Publishing a manifest").
     ///
-    /// A session without its writer epoch acquires it first. The fold writes
+    /// A new session claims first. The fold writes
     /// its segments from the session's position (see
     /// [`NamespaceStore::write_fold_segments`](crate::namespace::store::NamespaceStore::write_fold_segments)), and then publishes in its
     /// turn (see [`NamespaceStore::publish_fold_in_turn`](crate::namespace::store::NamespaceStore::publish_fold_in_turn)), which records the

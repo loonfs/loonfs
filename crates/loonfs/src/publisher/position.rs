@@ -15,7 +15,7 @@
 use super::NamespacePublisher;
 use crate::runtime_core::CheckedPosition;
 use crate::{CoreError, Error, Result};
-use loonfs_core::publish::{UnitBasis, UnitReport, UnitStart, WriterPosition};
+use loonfs_core::publish::{UnitBasis, UnitReport, WriterPosition};
 use loonfs_types::ManifestNo;
 use std::future::Future;
 
@@ -40,8 +40,7 @@ impl NamespacePublisher {
     /// and runs the writer's load, which returns `writer_fenced`, and marks
     /// the session fenced, when another writer claimed the namespace.
     ///
-    /// The call never acquires: a session without its epoch has no position
-    /// to settle, and a read must never cause an acquisition. When it returns, the
+    /// A session without its epoch has no position to settle. When it returns, the
     /// session's position isn't on `replaced`: it follows a newer manifest of
     /// the session, or it was loaded again, or the session has none.
     pub(crate) async fn settle_replaced_position(
@@ -63,11 +62,8 @@ impl NamespacePublisher {
             Some(position) if position.basis().manifest_no() <= replaced => {}
             _ => return Ok(()),
         }
-        let Some(start @ UnitStart::Kept(_)) = engine.kept_start()? else {
-            return Ok(());
-        };
         engine.invalidate_projection();
-        engine.load_position(start).await.map(drop)
+        engine.load_position().await.map(drop)
     }
 
     /// Runs `run`, one unit of the session's commit queue or of its

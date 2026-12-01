@@ -1,68 +1,17 @@
-//! Writer fencing and deletion budgets.
+//! Writer fencing and deletion.
 
 use super::*;
 use crate::test_support::WriterAt;
 use loonfs_objectstore::keys::metadata_manifest_object;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::ManualClock;
-use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector, RecordingStore};
+use loonfs_test_support::stores::{KeyPredicate, OperationSelector, RecordingStore};
 use loonfs_types::AbsolutePath;
 use std::assert_matches;
 use tempfile::tempdir;
 
 fn context() -> WriterAt {
     crate::test_support::writer_at("writer", 1_000)
-}
-
-#[tokio::test]
-async fn deletion_budget_includes_writer_acquisition() {
-    let directory = tempdir().expect("directory");
-    let namespace_id = NamespaceId::parse("deletion-budget").expect("namespace");
-    // The acquisition's check for a successor of its claim (manifest 3) is
-    // held while the clock passes the budget.
-    let store = BlockingStore::new(
-        RecordingStore::new(
-            LocalFsStore::new(directory.path()).expect("store"),
-            KeyPredicate::any(),
-        ),
-        KeyPredicate::exact(metadata_manifest_object(
-            &namespace_id,
-            &loonfs_types::ManifestNo(4),
-        )),
-        OperationSelector::Head,
-    );
-    let context = context();
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
-        .create()
-        .await
-        .expect("bootstrap");
-    let clock = Arc::new(ManualClock::new(0));
-    let mut publisher = NamespaceCommitEngine::new(
-        crate::NamespaceStore {
-            timer: clock.clone(),
-            ..crate::test_support::namespace_store(&store, &namespace_id)
-        },
-        context.writer_id.clone(),
-    );
-    store.block_next();
-    let administrator = crate::test_support::administrator_of(&store, &namespace_id);
-    let delete = publisher.delete_namespace_alone(&administrator, Default::default());
-    let delay = async {
-        store.wait_until_blocked().await;
-        clock.advance_ms(crate::limits::METADATA_PUBLICATION_BUDGET_MS + 1);
-        store.release();
-    };
-    let (result, ()) = tokio::join!(delete, delay);
-    assert_matches!(
-        result,
-        Err(CoreError::MetadataPublicationBudgetExceeded { .. })
-    );
-    let manifest = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_current_manifest()
-        .await
-        .expect("manifest");
-    assert!(!manifest.payload().status.is_deleted());
-    assert_eq!(manifest.payload().manifest_no, loonfs_types::ManifestNo(3));
 }
 
 #[tokio::test]

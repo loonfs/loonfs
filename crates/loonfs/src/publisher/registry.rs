@@ -189,7 +189,7 @@ impl NamespaceSession {
     /// [`AdmittedMaintenance::fold_after_close`](super::AdmittedMaintenance::fold_after_close)),
     /// so the close of a session without a position, of a fenced session, of
     /// a deleted namespace, and of a session whose tail has no commit sends
-    /// no store request, and no close acquires a writer epoch (see
+    /// no store request (see
     /// [`FoldWhen::PositionHasCommit`](super::FoldWhen::PositionHasCommit)). A close of a session that an earlier close
     /// closed waits for that close's fold and folds nothing. During the
     /// runtime's shutdown, every close folds what an earlier close left (see

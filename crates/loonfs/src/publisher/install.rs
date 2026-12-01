@@ -132,7 +132,7 @@ impl NamespacePublisher {
             () = cancellation.cancelled() => return Ok(UnitReport::from_store(TurnInstall::Cancelled)),
             lane = self.lock_lane() => lane,
         };
-        let turn = self.lane_turn(&mut lane).await?;
+        let turn = self.lane_turn(&mut lane)?;
         if cancellation.is_cancelled() {
             return Ok(UnitReport::from_store(TurnInstall::Cancelled));
         }

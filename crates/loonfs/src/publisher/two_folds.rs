@@ -5,7 +5,7 @@
 
 use super::{FoldWhen, KeptLane, LockedEngine, NamespacePublisher};
 use crate::trace::phase_span;
-use crate::{CoreError, Error, Result};
+use crate::Result;
 use loonfs_core::{BudgetPermit, Phase};
 use tracing::Instrument;
 
@@ -64,22 +64,14 @@ impl FoldTurn<'_> {
     /// operation's last manifest.
     ///
     /// An ordinary fold that fails returns its error, and `paused` doesn't
-    /// run. A namespace that the ordinary fold doesn't find
-    /// (`namespace_not_found`, such as an initializing namespace) has no
-    /// tail to fold, so `paused` runs and loads the namespace again with the
-    /// lane and the commit queue kept. A session that loses its writer epoch
-    /// after the ordinary fold's publication acquires at the start of
-    /// `paused`, which keeps the lane and the commit queue as an acquisition
-    /// requires.
+    /// run. A session whose epoch ends after the ordinary fold's publication
+    /// returns `writer_session_closed` from `paused`.
     pub(super) async fn fold_then_pause<T>(
         self,
         paused: impl AsyncFnOnce(&mut KeptLane<'_>, &mut LockedEngine<'_>) -> T,
     ) -> Result<T> {
         let publisher = self.publisher;
-        match publisher.fold_under_turn(FoldWhen::Always).await {
-            Ok(_) | Err(Error::Core(CoreError::NamespaceNotFound { .. })) => {}
-            Err(error) => return Err(error),
-        }
+        publisher.fold_under_turn(FoldWhen::Always).await?;
         let mut lane = publisher.lock_lane().await;
         let mut engine = publisher.lock_engine().await;
         let ended = paused(&mut lane, &mut engine).await;
