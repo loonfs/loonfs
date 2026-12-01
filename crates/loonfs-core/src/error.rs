@@ -914,10 +914,7 @@ impl CoreError {
             CoreError::BelowRetentionFloor {
                 below,
                 retention_floor_seq,
-            } => Some(ErrorDetails {
-                retention_floor_seq: Some(*retention_floor_seq),
-                ..below.details()
-            }),
+            } => Some(below.details(*retention_floor_seq)),
             CoreError::MergeTooLarge {
                 bound,
                 split_at_seq,
@@ -1012,21 +1009,29 @@ pub enum HistoryPosition {
 }
 
 impl HistoryPosition {
-    /// Returns the error details that identify the position. A read view's
-    /// sequence is not reported.
-    fn details(&self) -> ErrorDetails {
+    /// Returns the error details that identify the position and report the
+    /// floor that the position is below, which is the fork's floor for a
+    /// merge's range start. A read view's sequence is not reported.
+    fn details(&self, floor_seq: CommitSeq) -> ErrorDetails {
+        let retention_floor_seq = Some(floor_seq);
         match self {
             Self::FeedCursor { after_seq } => ErrorDetails {
                 after_seq: Some(*after_seq),
+                retention_floor_seq,
                 ..ErrorDetails::default()
             },
             Self::DiffStart { from_seq } => ErrorDetails {
                 from_seq: Some(*from_seq),
+                retention_floor_seq,
                 ..ErrorDetails::default()
             },
-            Self::ReadSeq { .. } => ErrorDetails::default(),
+            Self::ReadSeq { .. } => ErrorDetails {
+                retention_floor_seq,
+                ..ErrorDetails::default()
+            },
             Self::ForkPoint { fork_point_seq } => ErrorDetails {
                 fork_point_seq: Some(*fork_point_seq),
+                retention_floor_seq,
                 ..ErrorDetails::default()
             },
             Self::RangeStart {
@@ -1035,6 +1040,7 @@ impl HistoryPosition {
             } => ErrorDetails {
                 source_namespace_id: Some(source_namespace_id.clone()),
                 source_after_seq: Some(*source_after_seq),
+                source_retention_floor_seq: Some(floor_seq),
                 ..ErrorDetails::default()
             },
         }

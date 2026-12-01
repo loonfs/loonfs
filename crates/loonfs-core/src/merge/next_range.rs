@@ -66,7 +66,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                         Err(refusal) => NextMergeRangeOutcome::RangeStartBelowFloor {
                             merge,
                             next_after_seq,
-                            retention_floor_seq: refusal.retention_floor_seq,
+                            source_retention_floor_seq: refusal.retention_floor_seq,
                         },
                     }
                 }

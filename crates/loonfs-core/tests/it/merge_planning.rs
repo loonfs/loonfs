@@ -2435,14 +2435,14 @@ async fn a_merge_below_either_floor_returns_below_retention_floor() {
     assert_eq!(details.source_namespace_id, Some(family.fork.clone()));
     assert_eq!(details.source_after_seq, Some(fork_point));
     assert_eq!(details.actual_after_seq, None);
-    assert_eq!(details.retention_floor_seq, Some(floor));
+    assert_eq!(details.source_retention_floor_seq, Some(floor));
     assert_eq!(details.fork_point_seq, None);
     assert_eq!(
         family.next_range().await.outcome,
         NextMergeRangeOutcome::RangeStartBelowFloor {
             merge: None,
             next_after_seq: fork_point,
-            retention_floor_seq: floor,
+            source_retention_floor_seq: floor,
         }
     );
 }

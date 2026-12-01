@@ -134,7 +134,7 @@ pub enum NextMergeRangeOutcome {
         /// The fork sequence that the next merge would start after, as for `open`.
         next_after_seq: CommitSeq,
         /// The fork's retention floor, which is above `next_after_seq`.
-        retention_floor_seq: CommitSeq,
+        source_retention_floor_seq: CommitSeq,
     },
     /// The fork point is below the namespace's retention floor, so a merge of the fork returns
     /// `below_retention_floor`. The outcome doesn't say where the next merge would start, because
@@ -316,13 +316,13 @@ mod tests {
                 NextMergeRangeOutcome::RangeStartBelowFloor {
                     merge: Some(merge.clone()),
                     next_after_seq: CommitSeq(425),
-                    retention_floor_seq: CommitSeq(430),
+                    source_retention_floor_seq: CommitSeq(430),
                 },
                 serde_json::json!({
                     "outcome": "range_start_below_floor",
                     "merge": merge_json,
                     "next_after_seq": 425,
-                    "retention_floor_seq": 430
+                    "source_retention_floor_seq": 430
                 }),
             ),
             (

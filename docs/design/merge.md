@@ -164,7 +164,7 @@ Why a new fork and not the fork itself? The conflict rule checks which commit wr
 | `outcome` | Fields | Meaning |
 | --- | --- | --- |
 | `open` | `merge`, `next_after_seq` | The floors allow the merge. `merge` is the fork's newest row in `ns`'s merge index, in the shape of a commit's merge record, and `next_after_seq` is the fork sequence that the fork's next merge starts after: the newest merge's `source_through_seq`, or the fork point if the fork has never merged. |
-| `range_start_below_floor` | `merge`, `next_after_seq`, `retention_floor_seq` | The range's start is below the fork's own retention floor. |
+| `range_start_below_floor` | `merge`, `next_after_seq`, `source_retention_floor_seq` | The range's start is below the fork's own retention floor. |
 | `fork_point_below_floor` | `retention_floor_seq` | The fork point is below `ns`'s retention floor. |
 | `covered` | `merge`, `covered_by_namespace_id` | A rebase's new fork (`covered_by_namespace_id`) merged the fork's range `merge`, so the fork can't merge or rebase again. |
 

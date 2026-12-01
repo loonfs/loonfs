@@ -219,7 +219,7 @@ pub enum MergeFailure {
     /// the fork would return `below_retention_floor`.
     RangeStartBelowFloor {
         /// The fork's retention floor.
-        retention_floor_seq: CommitSeq,
+        source_retention_floor_seq: CommitSeq,
     },
     /// The next-range query returned `fork_point_below_floor`: the fork point
     /// is below the retention floor of the namespace that the session merges
