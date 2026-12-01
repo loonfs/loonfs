@@ -4,7 +4,7 @@
 use super::admission::AdmissionPermit;
 use super::folds::{fold_due, WalTailState};
 use super::metrics::PublishOutcome;
-use super::queue::{queued_candidates, BatchCandidate, OpenBatch};
+use super::queue::{queued_candidates, BatchCandidate, OpenBatch, QueuedRequest};
 use super::session_tasks::WorkerHandle;
 use super::{NamespacePublisher, NamespacePublisherState};
 use crate::metrics::RESULT_OK;
@@ -16,8 +16,8 @@ use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
 use loonfs_core::publish::{settle_publish_attempt, TailSource, UnitReport, WalPublishError};
 use loonfs_core::time::OperationClock;
 use loonfs_core::Phase;
+use loonfs_types::u64_from_usize;
 use loonfs_types::Commit;
-use loonfs_types::{u64_from_usize, CommitId};
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tracing::Instrument;
@@ -84,9 +84,9 @@ impl NamespacePublisher {
                 wal_record_bytes_upper_bound,
                 inline_content_bytes,
             } = batch;
-            let commit_ids = candidates
+            let requests = candidates
                 .iter()
-                .map(|candidate| candidate.commit_id.clone())
+                .map(|candidate| candidate.request.clone())
                 .collect::<Vec<_>>();
             let waiting = match self
                 .contain_panic("publish", self.publish_taken_batch(candidates))
@@ -94,7 +94,7 @@ impl NamespacePublisher {
             {
                 Some(waiting) => waiting,
                 None => {
-                    self.fail_panicked_commits(commit_ids);
+                    self.fail_panicked_commits(requests);
                     Vec::new()
                 }
             };
@@ -146,19 +146,19 @@ impl NamespacePublisher {
     }
 
     /// Returns `outcome_unknown` to every caller that still waits for one of
-    /// `commit_ids`, the commits of a batch whose publication panicked.
+    /// `requests`, the commits of a batch whose publication panicked.
     ///
     /// A caller can retry with the same commit ID, and LoonFS returns the
     /// original result from the durable receipt. (A panic in one commit's preparation doesn't
     /// reach the worker, because the core fails only that commit, before the
     /// WAL put.)
-    fn fail_panicked_commits(&self, commit_ids: Vec<CommitId>) {
+    fn fail_panicked_commits(&self, requests: Vec<QueuedRequest>) {
         let waiters = {
             let mut state = self.lock_state();
-            commit_ids
+            requests
                 .into_iter()
-                .filter_map(|commit_id| state.in_flight.remove(&commit_id))
-                .flat_map(|request| request.waiters)
+                .filter_map(|request| state.in_flight.remove(&request))
+                .flatten()
                 .collect::<Vec<_>>()
         };
         for waiter in waiters {
@@ -197,9 +197,9 @@ impl NamespacePublisher {
         // A copy of each candidate that the engine refused at the write stop,
         // so the commit can wait in the queue.
         let mut stopped = vec![None; candidates.len()];
-        let (commit_ids, candidates): (Vec<_>, Vec<_>) = candidates
+        let (requests, candidates): (Vec<_>, Vec<_>) = candidates
             .into_iter()
-            .map(|candidate| (candidate.commit_id, candidate.candidate))
+            .map(|candidate| (candidate.request, candidate.candidate))
             .unzip();
 
         let publish_span = phase_span!(
@@ -218,9 +218,9 @@ impl NamespacePublisher {
         publish_span.record("retry_count", retry_count);
         drop(publish_span);
 
-        let (waiting, delivered_ids, delivered) =
-            split_write_stop_waiters(commit_ids, results, stopped, &queued, &permits);
-        self.deliver_batch_results(delivered_ids, delivered, selected_at);
+        let (waiting, delivered_requests, delivered) =
+            split_write_stop_waiters(requests, results, stopped, &queued, &permits);
+        self.deliver_batch_results(delivered_requests, delivered, selected_at);
         waiting
     }
 
@@ -323,7 +323,7 @@ impl NamespacePublisher {
 
     pub(super) fn deliver_batch_results(
         &self,
-        commit_ids: Vec<CommitId>,
+        requests: Vec<QueuedRequest>,
         results: Vec<Result<Commit>>,
         selected_at: u64,
     ) {
@@ -338,15 +338,13 @@ impl NamespacePublisher {
             }
             assert_eq!(
                 results.len(),
-                commit_ids.len(),
+                requests.len(),
                 "a publisher batch should return one result per candidate"
             );
-            for (commit_id, result) in commit_ids.into_iter().zip(results) {
+            for (request, result) in requests.into_iter().zip(results) {
                 wait_traces.push((result_label(&result), self.elapsed_ms_since(selected_at)));
-                if let Some(in_flight) = state.in_flight.remove(&commit_id) {
-                    for waiter in in_flight.waiters {
-                        deliveries.push((waiter, result.clone()));
-                    }
+                for waiter in state.in_flight.remove(&request).into_iter().flatten() {
+                    deliveries.push((waiter, result.clone()));
                 }
             }
         }
@@ -465,20 +463,20 @@ impl NamespacePublisher {
 
 /// Splits the results of a published batch into the commits that the engine
 /// refused at the write stop, which wait in the queue for a fold, and the
-/// commit IDs and results of the others, which go to their callers.
+/// requests and results of the others, which go to their callers.
 fn split_write_stop_waiters(
-    commit_ids: Vec<CommitId>,
+    requests: Vec<QueuedRequest>,
     results: Vec<Result<Commit>>,
     mut stopped: Vec<Option<CommitCandidate>>,
     queued: &[(u64, bool)],
     permits: &[Arc<AdmissionPermit>],
-) -> (Vec<BatchCandidate>, Vec<CommitId>, Vec<Result<Commit>>) {
+) -> (Vec<BatchCandidate>, Vec<QueuedRequest>, Vec<Result<Commit>>) {
     // A commit whose earlier put had an unknown outcome keeps
     // `outcome_unknown` under the settling rule, so only a commit
     // whose result is the refusal waits.
     let mut waiting = Vec::new();
-    let (mut delivered_ids, mut delivered) = (Vec::new(), Vec::new());
-    for (index, (commit_id, result)) in commit_ids.into_iter().zip(results).enumerate() {
+    let (mut delivered_requests, mut delivered) = (Vec::new(), Vec::new());
+    for (index, (request, result)) in requests.into_iter().zip(results).enumerate() {
         let refused = match &result {
             Err(Error::Core(CoreError::MaintenanceRequired { reason, .. })) => Some(reason.clone()),
             _ => None,
@@ -488,7 +486,7 @@ fn split_write_stop_waiters(
                 let (enqueued_at, write_stop_wait_recorded) = queued[index];
                 waiting.push(BatchCandidate {
                     permit: Arc::clone(&permits[index]),
-                    commit_id,
+                    request,
                     candidate,
                     enqueued_at,
                     write_stop_wait_recorded,
@@ -496,12 +494,12 @@ fn split_write_stop_waiters(
                 });
             }
             _ => {
-                delivered_ids.push(commit_id);
+                delivered_requests.push(request);
                 delivered.push(result);
             }
         }
     }
-    (waiting, delivered_ids, delivered)
+    (waiting, delivered_requests, delivered)
 }
 
 /// Returns the result that every caller of a unit of work receives when the

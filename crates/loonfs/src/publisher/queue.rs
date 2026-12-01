@@ -52,7 +52,7 @@ impl PreparedCandidate {
 #[derive(Clone)]
 pub(super) struct BatchCandidate {
     pub(super) permit: Arc<AdmissionPermit>,
-    pub(super) commit_id: CommitId,
+    pub(super) request: QueuedRequest,
     pub(super) candidate: CommitCandidate,
     pub(super) enqueued_at: u64,
     /// Whether this commit was queued when a wait at the write stop ended, so
@@ -68,10 +68,21 @@ pub(super) struct BatchCandidate {
     pub(super) write_stop_reason: Option<String>,
 }
 
-pub(super) struct InFlightRequest {
+/// One request in flight: its commit ID and its semantic fingerprint.
+///
+/// Callers that send the same request share one queued candidate and its
+/// result. A request with another request's commit ID and another
+/// fingerprint is a request of its own, so it gets a candidate of its own,
+/// and the engine decides what each of the two gets, from the commit's
+/// receipt first.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct QueuedRequest {
+    pub(super) commit_id: CommitId,
     pub(super) semantic_identity: CommitFingerprint,
-    pub(super) waiters: Vec<AdmittedWaiter<Result<Commit>>>,
 }
+
+/// The callers that wait for one request's result.
+pub(super) type RequestWaiters = Vec<AdmittedWaiter<Result<Commit>>>;
 
 /// The queue depth and the reason that an admitted submission traces once
 /// the state lock is released.
@@ -169,10 +180,7 @@ impl NamespacePublisher {
     }
 
     /// Queues `candidate`, or adds `waiter` to the request in flight that has
-    /// the candidate's commit ID and fingerprint. A request in flight with
-    /// the commit ID and another fingerprint hasn't committed, so the
-    /// candidate is refused with a `commit_id_reuse_conflict` that has no
-    /// receipt.
+    /// the candidate's commit ID and fingerprint (see [`QueuedRequest`]).
     pub(super) fn admit(
         &self,
         commit_id: CommitId,
@@ -181,16 +189,14 @@ impl NamespacePublisher {
         waiter: AdmittedWaiter<Result<Commit>>,
         enqueued_at: u64,
     ) -> std::result::Result<AdmittedSubmission, CoreError> {
+        let request = QueuedRequest {
+            commit_id,
+            semantic_identity,
+        };
         let mut state = self.lock_state();
         let session = self.admitted_session(&state)?;
-        if let Some(existing) = state.in_flight.get_mut(&commit_id) {
-            if existing.semantic_identity != semantic_identity {
-                return Err(CoreError::CommitIdReuseConflict {
-                    commit_id: commit_id.to_string(),
-                    committed: None,
-                });
-            }
-            existing.waiters.push(waiter);
+        if let Some(waiters) = state.in_flight.get_mut(&request) {
+            waiters.push(waiter);
             return Ok(AdmittedSubmission {
                 queue_depth: queued_candidates(&state),
                 reason: "duplicate",
@@ -203,7 +209,7 @@ impl NamespacePublisher {
         let inline_content_bytes = candidate.inline_content_bytes;
         let candidate = BatchCandidate {
             permit: Arc::clone(&waiter.permit),
-            commit_id: commit_id.clone(),
+            request: request.clone(),
             candidate: candidate.candidate,
             enqueued_at,
             write_stop_wait_recorded: false,
@@ -241,13 +247,7 @@ impl NamespacePublisher {
                 inline_content_bytes,
             }),
         }
-        state.in_flight.insert(
-            commit_id,
-            InFlightRequest {
-                semantic_identity,
-                waiters: vec![waiter],
-            },
-        );
+        state.in_flight.insert(request, vec![waiter]);
         self.spawn_worker_if_idle(&mut state);
         self.count_queued(&mut state);
         // The report runs host code, which may read this session's status,

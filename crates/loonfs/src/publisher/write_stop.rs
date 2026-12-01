@@ -72,7 +72,7 @@ impl NamespacePublisher {
                     let past = elapsed_ms_from(candidate.enqueued_at, now_ms) >= budget_ms;
                     match &candidate.write_stop_reason {
                         Some(reason) if past => {
-                            refused.push(candidate.commit_id.clone());
+                            refused.push(candidate.request.clone());
                             reasons.push(reason.clone());
                             false
                         }

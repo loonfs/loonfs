@@ -28,6 +28,7 @@ use loonfs_test_support::stores::{
 use loonfs_types::format::wal::decode_wal_object_envelope_zstd;
 use loonfs_types::format::wal::{MAX_WAL_OBJECT_BYTES, WAL_OBJECT_OVERHEAD_BYTES};
 use loonfs_types::Commit;
+use loonfs_types::CommitId;
 use loonfs_types::{AbsolutePath, ActorId, CommitSeq, DestinationBehavior};
 use std::assert_matches;
 use std::num::NonZeroUsize;
@@ -474,17 +475,21 @@ fn one_fold_at_a_time() -> ExecutionBudget {
         .build()
 }
 
-/// Yields until all expected callers are waiting on one in-flight commit ID.
+/// Yields until all expected callers are waiting on the requests in flight
+/// that have `commit_id`.
 async fn wait_for_commit_waiters(
     publisher: &NamespacePublisher,
     commit_id: &CommitId,
     expected: usize,
 ) {
     loop {
-        let ready = publisher_state(publisher)
+        let waiters: usize = publisher_state(publisher)
             .in_flight
-            .get(commit_id)
-            .is_some_and(|request| request.waiters.len() >= expected);
+            .iter()
+            .filter(|(request, _)| request.commit_id == *commit_id)
+            .map(|(_, waiters)| waiters.len())
+            .sum();
+        let ready = waiters >= expected;
         if ready {
             return;
         }
@@ -897,11 +902,75 @@ async fn publisher_admits_pending_batch_while_active_publish_blocks() {
     assert_eq!(wal_keys.len(), 3);
 }
 
-/// Checks that a request whose commit ID is in flight with another
-/// fingerprint is refused at once, without a receipt, and that the request
-/// in flight and its duplicate still commit.
+/// Checks that a retry of a request that committed replays its commit while
+/// another request with the same commit ID waits in the queue, and that the
+/// other request gets the conflict with the first request's receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publisher_refuses_another_request_under_a_commit_id_in_flight() {
+async fn a_retry_of_a_committed_request_replays_beside_another_request_under_its_commit_id() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let store = Arc::new(blocking_publication_store(temp_dir.path(), &namespace_id));
+    let shared = store.clone() as SharedStore;
+    let (_session, publisher) =
+        session_publisher(shared.clone(), &namespace_id, TestCore::default()).await;
+    let original = create_directory_request("reused", "original");
+    let original_identity = CommitCandidate::new(original.clone()).semantic_identity(&namespace_id);
+    let committed = recv_commit(
+        admit_commit(&publisher, &namespace_id, original.clone()),
+        "original",
+    )
+    .await;
+    assert_eq!(committed.committed_seq, CommitSeq(1));
+
+    // Another commit's publication waits in the store, so the requests that
+    // follow wait in the queue together.
+    store.block_next();
+    let blocked = admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("blocked", "blocked"),
+    );
+    store.wait_until_blocked().await;
+    let other = {
+        let publisher = publisher.clone();
+        let request = create_directory_request("reused", "other");
+        tokio::spawn(async move { publisher.submit(CommitCandidate::new(request)).await })
+    };
+    let reused = CommitId::parse("reused").expect("valid commit id");
+    wait_for_commit_waiters(&publisher, &reused, 1).await;
+    let retry = admit_commit(&publisher, &namespace_id, original);
+    wait_for_commit_waiters(&publisher, &reused, 2).await;
+
+    store.release();
+    assert_eq!(
+        recv_commit(blocked, "blocked").await.committed_seq,
+        CommitSeq(2)
+    );
+    assert_eq!(
+        recv_commit(retry, "retry").await.committed_seq,
+        CommitSeq(1)
+    );
+    let conflict = other
+        .await
+        .expect("the other request's task")
+        .expect_err("the commit ID belongs to the request that committed");
+    assert_matches!(
+        conflict,
+        Error::Core(CoreError::CommitIdReuseConflict {
+            commit_id,
+            committed: Some(loonfs_types::CommittedReceipt {
+                committed_seq: CommitSeq(1),
+                committed_fingerprint: fingerprint,
+            }),
+        }) if commit_id == "reused" && fingerprint == original_identity
+    );
+}
+
+/// Checks that a request whose commit ID is in flight with another
+/// fingerprint is queued as a request of its own, and that the engine
+/// refuses it with the receipt of the request that committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_request_under_a_commit_id_in_flight_gets_the_conflict_with_the_receipt() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(blocking_publication_store(temp_dir.path(), &namespace_id));
@@ -910,11 +979,10 @@ async fn publisher_refuses_another_request_under_a_commit_id_in_flight() {
         session_publisher(shared.clone(), &namespace_id, TestCore::default()).await;
 
     store.block_next();
-    let active = admit_commit(
-        &publisher,
-        &namespace_id,
-        create_directory_request("active", "active"),
-    );
+    let active_request = create_directory_request("active", "active");
+    let active_identity =
+        CommitCandidate::new(active_request.clone()).semantic_identity(&namespace_id);
+    let active = admit_commit(&publisher, &namespace_id, active_request);
     store.wait_until_blocked().await;
 
     let duplicate = admit_commit(
@@ -922,37 +990,41 @@ async fn publisher_refuses_another_request_under_a_commit_id_in_flight() {
         &namespace_id,
         create_directory_request("active", "active"),
     );
-    let conflict = publisher
-        .submit(CommitCandidate::new(create_directory_request(
-            "active",
-            "different-active",
-        )))
+    let conflict = {
+        let publisher = publisher.clone();
+        let request = create_directory_request("active", "different-active");
+        tokio::spawn(async move { publisher.submit(CommitCandidate::new(request)).await })
+    };
+    let active_commit_id = CommitId::parse("active").expect("valid commit id");
+    wait_for_commit_waiters(&publisher, &active_commit_id, 3).await;
+
+    store.release();
+    let active_response = recv_commit(active, "active").await;
+    let duplicate_response = recv_commit(duplicate, "duplicate").await;
+    let conflict = conflict
         .await
-        .expect_err("another request under the commit ID is refused");
+        .expect("conflict task")
+        .expect_err("different request conflicts after the primary is committed");
+    assert_eq!(active_response.committed_seq, CommitSeq(1));
+    assert_eq!(duplicate_response.committed_seq, CommitSeq(1));
     assert_matches!(
         conflict,
         Error::Core(CoreError::CommitIdReuseConflict {
             commit_id,
-            committed: None,
-        }) if commit_id == "active"
-    );
-    let active_commit_id = CommitId::parse("active").expect("valid commit id");
-    wait_for_commit_waiters(&publisher, &active_commit_id, 2).await;
-    assert_eq!(publisher.context.admission.used_requests(), 2);
-
-    store.release();
-    assert_eq!(
-        recv_commit(active, "active").await.committed_seq,
-        CommitSeq(1)
-    );
-    assert_eq!(
-        recv_commit(duplicate, "duplicate").await.committed_seq,
-        CommitSeq(1)
+            committed: Some(loonfs_types::CommittedReceipt {
+                committed_seq: CommitSeq(1),
+                committed_fingerprint: fingerprint,
+            }),
+        }) if commit_id == "active" && fingerprint == active_identity
     );
 }
 
+/// Checks that the queue limit counts a request in flight, its duplicate
+/// and another request under its commit ID. The other request is in the
+/// batch of the request whose ID it reuses, which hasn't committed, so its
+/// conflict has no receipt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publisher_limit_counts_active_and_duplicate_requests() {
+async fn publisher_limit_counts_a_request_its_duplicate_and_another_request_under_its_id() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(blocking_publication_store(temp_dir.path(), &namespace_id));
@@ -972,7 +1044,7 @@ async fn publisher_limit_counts_active_and_duplicate_requests() {
     for index in 0..crate::PublicationPolicy::default()
         .max_requests_per_namespace
         .get()
-        - 2
+        - 3
     {
         pending.push(admit_commit(
             &publisher,
@@ -986,8 +1058,13 @@ async fn publisher_limit_counts_active_and_duplicate_requests() {
         &namespace_id,
         create_directory_request("pending-0", "pending-0"),
     );
+    let conflict = {
+        let publisher = publisher.clone();
+        let request = create_directory_request("pending-0", "different-pending");
+        tokio::spawn(async move { publisher.submit(CommitCandidate::new(request)).await })
+    };
     let pending_commit_id = CommitId::parse("pending-0").expect("valid commit id");
-    wait_for_commit_waiters(&publisher, &pending_commit_id, 2).await;
+    wait_for_commit_waiters(&publisher, &pending_commit_id, 3).await;
 
     let overflow = try_admit_commit(
         &publisher,
@@ -1019,6 +1096,17 @@ async fn publisher_limit_counts_active_and_duplicate_requests() {
     assert_eq!(
         recv_commit(duplicate, "duplicate").await.committed_seq,
         CommitSeq(2)
+    );
+    let conflict = conflict
+        .await
+        .expect("conflict task")
+        .expect_err("another request in the batch of the request whose ID it reuses");
+    assert_matches!(
+        conflict,
+        Error::Core(CoreError::CommitIdReuseConflict {
+            commit_id,
+            committed: None,
+        }) if commit_id == "pending-0"
     );
 }
 
