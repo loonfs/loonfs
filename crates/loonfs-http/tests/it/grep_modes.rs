@@ -553,8 +553,8 @@ async fn a_server_that_serves_no_queries_keeps_the_index_built() {
         .expect("settle the server writer");
 }
 
-/// Checks that a server that composes grep, with `collection_pass` and
-/// `send_operations` off, lists nothing, serves the index routes, and
+/// Checks that a server that composes grep, with `makes_collection_pass` and
+/// `sends_jobs` off, lists nothing, serves the index routes, and
 /// builds the index of a
 /// namespace whose session it keeps: the enable claims the namespace as its
 /// writer, and the session steps build the index up to the head.
@@ -573,8 +573,8 @@ async fn a_server_without_rounds_builds_the_index_of_its_own_sessions() {
         .await
         .expect("write file");
     let mut config = test_config(temp_dir.path(), Some(true));
-    config.scheduler.collection_pass = false;
-    config.scheduler.send_operations = false;
+    config.scheduler.makes_collection_pass = false;
+    config.scheduler.sends_jobs = false;
     let (router, server) = app(config).await;
     assert!(maintains_grep_index(&server));
     let report = server.scheduler.run_round().await;
@@ -653,7 +653,7 @@ fn test_config(store_root: &Path, serve_queries: Option<bool>) -> HostConfig {
 }
 
 /// Runs one maintenance round and then the session steps, whose index steps
-/// build for the sessions that the round's operations opened or marked, so
+/// build for the sessions that the round's jobs opened or marked, so
 /// the durable state read next is the state that the round and the steps
 /// left.
 async fn round(server: &Host) {
