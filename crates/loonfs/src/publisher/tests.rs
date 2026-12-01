@@ -2854,7 +2854,7 @@ async fn wal_folds_share_the_writer_concurrency_bound() {
     }
     assert_eq!(writer.execution_budget().stats().folds_running, 1);
     let closing = tokio::spawn(namespace_writers[2].clone().close());
-    while namespace_writers[2].session_status() != NamespaceSessionStatus::Closed {
+    while namespace_writers[2].session_status() == NamespaceSessionStatus::Open {
         tokio::task::yield_now().await;
     }
 

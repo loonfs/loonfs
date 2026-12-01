@@ -3,8 +3,8 @@
 use crate::common::{collect_path_entries, expect_code};
 use loonfs::test_support::{fresh_reader, writer};
 use loonfs::{
-    ErrorCode, LoonFs, MaintainMetadataOptions, Namespace, NamespaceId, NamespaceSessionStatus,
-    ReadOnly, SharedObjectStore, Writable,
+    ErrorCode, LoonFs, MaintainMetadataOptions, Namespace, NamespaceId, ReadOnly, SessionEnd,
+    SharedObjectStore, Writable,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::stores::{
@@ -99,10 +99,10 @@ async fn a_takeover_during_a_paused_publish_fences_the_old_node() {
         ErrorCode::WriterFenced,
     );
     assert_eq!(failing.attempts(), 0);
-    assert_eq!(
-        namespace_writer_a.session_status(),
-        NamespaceSessionStatus::Fenced
-    );
+    assert!(matches!(
+        namespace_writer_a.session_status().end(),
+        Some(SessionEnd::Fenced(_))
+    ));
     failing.clear();
 
     let expected = BTreeSet::from(["/from-a-first".to_owned(), "/from-b".to_owned()]);

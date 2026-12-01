@@ -65,7 +65,10 @@ async fn discover_fence(namespace: &Namespace<Writable>) -> Error {
         .await
         .expect_err("discover the fence");
     assert_eq!(error.code(), ErrorCode::WriterFenced);
-    assert_eq!(namespace.session_status(), NamespaceSessionStatus::Fenced);
+    assert!(matches!(
+        namespace.session_status().end(),
+        Some(SessionEnd::Fenced(_))
+    ));
     error
 }
 
@@ -130,6 +133,43 @@ async fn assert_old_handle_refuses_submission(delete: bool) {
         writer.execution_budget().stats(),
         ExecutionBudgetStats::default()
     );
+}
+
+/// Checks that a fenced session keeps its fence through a close and through
+/// the runtime's shutdown. Its status names the fence, and a commit through
+/// its handle returns the `writer_fenced` that found the fence.
+#[tokio::test]
+async fn a_fenced_session_keeps_its_fence_through_a_close_and_a_shutdown() {
+    for shut_down in [false, true] {
+        let directory = tempdir().expect("tempdir");
+        let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+        let (writer, old, _) = superseded_session(store).await;
+        let fence = discover_fence(&old).await;
+        if shut_down {
+            writer.shutdown().await.expect("shutdown");
+        } else {
+            assert!(old.clone().close().await.fenced);
+        }
+        assert!(
+            matches!(
+                old.session_status(),
+                NamespaceSessionStatus::Ended(SessionEnd::Fenced(_))
+            ),
+            "shut down {shut_down}"
+        );
+        let error = old
+            .commit_candidate(CommitCandidate::new(create_directory_request(
+                "late", "late",
+            )))
+            .await
+            .expect_err("the fenced session refuses the commit");
+        assert_eq!(
+            error.to_error_response(),
+            fence.to_error_response(),
+            "shut down {shut_down}"
+        );
+        writer.shutdown().await.expect("shutdown");
+    }
 }
 
 #[tokio::test]

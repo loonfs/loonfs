@@ -5,8 +5,8 @@ use crate::common::is_manifest_head;
 use loonfs::metrics::DefaultMetricsRecorder;
 use loonfs::test_support::{counter, writer, writer_position_manifest_no};
 use loonfs::{
-    Commit, Consistency, ErrorCode, FoldWalOutcome, LoonFs, MetadataCache, Namespace,
-    NamespaceSessionStatus, ReadOnly, SharedObjectStore, Writable,
+    Commit, Consistency, ErrorCode, FoldWalOutcome, LoonFs, MetadataCache, Namespace, ReadOnly,
+    SessionEnd, SharedObjectStore, Writable,
 };
 use loonfs_objectstore::keys::{boundary, metadata_manifest_object, metadata_manifest_prefix};
 use loonfs_test_support::clock::{bounded, ManualClock};
@@ -417,9 +417,11 @@ async fn a_read_that_finds_another_writers_claim_fences_the_idle_session() {
             .await
             .expect("the check finds the claim");
         assert_eq!(entry.head_seq, peer_commit.committed_seq, "{name}");
-        assert_eq!(
-            fixture.namespace.session_status(),
-            NamespaceSessionStatus::Fenced,
+        assert!(
+            matches!(
+                fixture.namespace.session_status().end(),
+                Some(SessionEnd::Fenced(_))
+            ),
             "{name}"
         );
         assert_eq!(fixture.sessions_fenced(), 1, "{name}");

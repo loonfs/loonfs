@@ -6,8 +6,8 @@ use crate::http::error::ApiResponseError;
 use crate::{Namespaces, WriterSessions};
 use axum::http::Method;
 use axum::response::IntoResponse;
-use loonfs::NamespaceSessionStatus;
 use loonfs::{CloseNamespaceReport, ClosedSession};
+use loonfs::{NamespaceSessionStatus, SessionEnd};
 use loonfs_test_support::stores::BlockingStore;
 use std::assert_matches;
 use std::num::NonZeroU64;
@@ -837,12 +837,18 @@ async fn opens_return_a_fenced_session_and_keep_other_sessions() {
         assert_eq!(response.status(), StatusCode::CONFLICT);
     }
     assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch);
-    assert_eq!(old.session_status(), NamespaceSessionStatus::Fenced);
+    assert!(matches!(
+        old.session_status().end(),
+        Some(SessionEnd::Fenced(_))
+    ));
 
     let opened = futures::future::join_all((0..4).map(|_| state.namespaces.open(&fenced))).await;
     for handle in &opened {
         let handle = handle.as_ref().expect("the fenced session");
-        assert_eq!(handle.session_status(), NamespaceSessionStatus::Fenced);
+        assert!(matches!(
+            handle.session_status().end(),
+            Some(SessionEnd::Fenced(_))
+        ));
     }
     assert_eq!(namespaces.held_ids(), [fenced.clone(), kept.clone()]);
     assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch);
@@ -926,7 +932,10 @@ async fn requests_that_find_their_session_fenced_during_a_fold_return_writer_fen
         let error: loonfs_types::ErrorResponse = serde_json::from_slice(&bytes).expect("error");
         assert_eq!(error.code, ErrorCode::WriterFenced.as_str());
     }
-    assert_eq!(old.session_status(), NamespaceSessionStatus::Fenced);
+    assert!(matches!(
+        old.session_status().end(),
+        Some(SessionEnd::Fenced(_))
+    ));
 
     blocking.release();
     assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
@@ -1143,7 +1152,7 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
         assert_eq!(fresh.last_published_seq(), None);
         assert_eq!(
             old_entry.lock().expect("entry").handle.session_status(),
-            NamespaceSessionStatus::Closed
+            NamespaceSessionStatus::Ended(SessionEnd::Closed)
         );
         fresh
             .create_directory("/fresh")
@@ -1277,7 +1286,10 @@ async fn a_close_waits_for_an_open_under_way_and_closes_its_session() {
         })
     );
     let opened = opening.await.expect("join the open").expect("the open");
-    assert_eq!(opened.session_status(), NamespaceSessionStatus::Closed);
+    assert_eq!(
+        opened.session_status(),
+        NamespaceSessionStatus::Ended(SessionEnd::Closed)
+    );
     assert!(namespaces.held_ids().is_empty());
     assert_eq!(
         writer_epoch(&state, &namespace_id).await,
@@ -1316,7 +1328,10 @@ async fn a_close_without_an_open_session_claims_nothing_and_drops_a_fenced_sessi
     old.create_directory("/refused")
         .await
         .expect_err("the old session is fenced");
-    assert_eq!(old.session_status(), NamespaceSessionStatus::Fenced);
+    assert!(matches!(
+        old.session_status().end(),
+        Some(SessionEnd::Fenced(_))
+    ));
     let winning_epoch = writer_epoch(&state, &fenced).await;
 
     for namespace_id in [&never_opened, &fenced, &fenced] {
@@ -1333,7 +1348,7 @@ async fn a_close_without_an_open_session_claims_nothing_and_drops_a_fenced_sessi
 /// that began it returns.
 pub(super) async fn wait_until_closed(handle: &loonfs::Namespace<Writable>) {
     loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
-        while handle.session_status() != NamespaceSessionStatus::Closed {
+        while handle.session_status() == NamespaceSessionStatus::Open {
             tokio::task::yield_now().await;
         }
     })

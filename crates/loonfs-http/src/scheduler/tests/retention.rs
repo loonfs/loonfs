@@ -6,7 +6,6 @@ use super::{
 };
 use crate::scheduler::lock;
 use crate::scheduler::retries::MaintenanceCall;
-use crate::state::HeldSession;
 use crate::WriterSessions as _;
 use loonfs::{
     CommitSeq, CreateNamespaceOptions, NamespaceDiagnostics, NamespaceId, RetentionWindow,
@@ -426,9 +425,12 @@ async fn a_fenced_job_fails_and_the_host_claims_nothing() {
             failures > 0,
             "fence found {fence_found}: the round records the refused operation"
         );
-        let fenced = namespaces
-            .entry(&namespace_id)
-            .is_some_and(|entry| matches!(lock(&entry).session(), HeldSession::Fenced));
+        let fenced = namespaces.entry(&namespace_id).is_some_and(|entry| {
+            matches!(
+                lock(&entry).session_end(),
+                Some(loonfs::SessionEnd::Fenced(_))
+            )
+        });
         assert!(
             fenced,
             "fence found {fence_found}: the fenced session stays in the table"

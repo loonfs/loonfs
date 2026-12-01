@@ -78,10 +78,10 @@ impl NamespaceSession {
         let mut state = self.publisher.lock_state();
         match state.admission {
             PublisherAdmissionStatus::Open => {
-                state.admission = PublisherAdmissionStatus::SessionClosed;
+                state.admission = PublisherAdmissionStatus::Closed;
             }
-            PublisherAdmissionStatus::Closed => {}
-            PublisherAdmissionStatus::SessionClosed => return None,
+            PublisherAdmissionStatus::ShutDown => {}
+            PublisherAdmissionStatus::Closed => return None,
         }
         state.maintenance.send_modify(|running| *running += 1);
         Some(AdmittedClose {

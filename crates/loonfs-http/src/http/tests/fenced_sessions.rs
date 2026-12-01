@@ -117,6 +117,51 @@ async fn a_fenced_commit_returns_writer_fenced_and_the_host_stays_fenced() {
     assert_eq!(replayed.committed_seq, committed.committed_seq);
 }
 
+/// Checks that a fenced host still names the namespace's writer once its
+/// shutdown has begun. The table reads the session's fence, so a write
+/// returns `writer_fenced` with the other host's writer block, where a
+/// write through a session that isn't fenced returns `shutting_down`.
+#[tokio::test]
+async fn a_fenced_host_returns_writer_fenced_while_it_shuts_down() {
+    let (directory, router, state, _namespaces) = host("leaving-host").await;
+    let (other_router, _, _) = test_app_with_sessions(
+        test_options(directory.path(), "winning-host"),
+        TestAppOptions::default(),
+    )
+    .await
+    .expect("other host");
+    let namespace_id = namespace_id("fenced-at-shutdown");
+    create_namespace(&state, &namespace_id).await;
+    create_directory(&router, &namespace_id, "/first").await;
+    create_directory(&other_router, &namespace_id, "/winner").await;
+
+    let uri = format!("/v0/namespaces/{namespace_id}/commits");
+    for shutting_down in [false, true] {
+        if shutting_down {
+            state.runtime.close_admission();
+        }
+        let body = serde_json::json!({
+            "commit_id": format!("refused-{shutting_down}"),
+            "operations": [{"kind": "create_directory", "path": "/refused"}],
+        })
+        .to_string();
+        let (status, bytes) = send(&router, Method::POST, &uri, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+        let error = error_body(&bytes);
+        assert_eq!(
+            error.code,
+            ErrorCode::WriterFenced.as_str(),
+            "shutting down {shutting_down}"
+        );
+        let active_writer = error
+            .details
+            .expect("fence details")
+            .active_writer
+            .expect("the newer writer");
+        assert_eq!(active_writer.active_writer_id.as_str(), "winning-host");
+    }
+}
+
 /// Checks that a close drops a fenced session and reports that the host
 /// wasn't the writer, and that the host's next write opens a new session,
 /// which claims the namespace.
@@ -316,9 +361,9 @@ async fn a_call_through_the_table_of_sessions_returns_writer_fenced() {
         refused.expect_err("the held session is fenced").code(),
         ErrorCode::WriterFenced
     );
-    assert_eq!(
-        held.session_status(),
-        loonfs::NamespaceSessionStatus::Fenced
-    );
+    assert!(matches!(
+        held.session_status().end(),
+        Some(loonfs::SessionEnd::Fenced(_))
+    ));
     assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
 }

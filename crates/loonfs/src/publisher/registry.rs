@@ -7,9 +7,9 @@ use super::{lock_state, NamespacePublisher, PublisherContext};
 use crate::publish::CommitCandidate;
 use crate::runtime_core::{HeadPositions, ReadPositionSlot, RuntimeCore};
 use crate::trace::phase_event;
-use crate::{CoreError, Error, Result, WriterState};
+use crate::{CoreError, Error, Result, WriterFence, WriterState};
 use futures::future::BoxFuture;
-use loonfs_core::publish::WriterPosition;
+use loonfs_core::publish::{WriterPosition, WriterSessionStatus};
 use loonfs_core::Phase;
 use loonfs_types::Commit;
 use loonfs_types::{CommitSeq, ManifestNo, NamespaceId};
@@ -42,19 +42,79 @@ pub struct ClosedSession {
     pub tail_folded: bool,
 }
 
-/// Current state of one namespace writer session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where one namespace writer session is in its lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NamespaceSessionStatus {
-    /// The session admits work.
+    /// The session has its writer epoch, and it admits work.
     Open,
-    /// Another writer acquired a later epoch. Mutations fail with
-    /// `writer_fenced` for the rest of the session.
-    Fenced,
-    /// The session is finished. It was closed, its namespace was deleted
-    /// through it, its last publish found its namespace deleted, or the
-    /// runtime is shutting down. A publish that finds no namespace leaves the
-    /// session open, because the namespace can still be created.
+    /// The session admits nothing more, and work that it admitted is
+    /// running.
+    Closing(SessionEnd),
+    /// The session admits nothing more, and none of its work is running.
+    Ended(SessionEnd),
+}
+
+impl NamespaceSessionStatus {
+    /// Returns why the session admits no more work, or `None` while the
+    /// session is open.
+    pub fn end(&self) -> Option<&SessionEnd> {
+        match self {
+            Self::Open => None,
+            Self::Closing(end) | Self::Ended(end) => Some(end),
+        }
+    }
+}
+
+/// Why a writer session admits no more work. Work that a caller sends
+/// through the session after its end fails with the error of that end.
+///
+/// A fence, a deleted namespace and an unknown outcome come from the store,
+/// and a session that has one of them reports it whether or not the session
+/// was closed or the runtime is shutting down.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionEnd {
+    /// Another writer acquired a later epoch. Calls fail with
+    /// `writer_fenced`, which names that writer.
+    Fenced(WriterFence),
+    /// The session deleted its namespace or found it deleted. Calls fail
+    /// with `namespace_deleted`.
+    NamespaceGone,
+    /// A put of the session had an unknown outcome, which ended the
+    /// session's writer epoch. Calls fail with `writer_session_closed`.
+    OutcomeUnknown,
+    /// A caller closed the session. Calls fail with `writer_session_closed`.
     Closed,
+    /// The runtime is shutting down. Calls fail with `shutting_down`, and a
+    /// close of the session folds what is left of its tail.
+    ShutDown,
+}
+
+impl SessionEnd {
+    /// Returns the end that the session's writer status records, or `None`
+    /// for a session that can still publish.
+    pub(super) fn of_writer(session: &WriterSessionStatus) -> Option<Self> {
+        match session {
+            WriterSessionStatus::Fenced(fence) => Some(Self::Fenced(fence.clone())),
+            WriterSessionStatus::NamespaceGone => Some(Self::NamespaceGone),
+            WriterSessionStatus::EpochEnded => Some(Self::OutcomeUnknown),
+            WriterSessionStatus::Unacquired | WriterSessionStatus::Acquired { .. } => None,
+        }
+    }
+
+    /// Returns the error of a call that the session of `namespace_id`
+    /// refuses because of this end.
+    pub(super) fn refusal(self, namespace_id: &NamespaceId) -> CoreError {
+        match self {
+            Self::Fenced(fence) => CoreError::WriterFenced(fence),
+            Self::NamespaceGone => CoreError::NamespaceDeleted {
+                namespace_id: namespace_id.clone(),
+            },
+            Self::OutcomeUnknown | Self::Closed => CoreError::WriterSessionClosed {
+                namespace_id: namespace_id.clone(),
+            },
+            Self::ShutDown => CoreError::ShuttingDown,
+        }
+    }
 }
 
 /// The live writer sessions of one writer, and the publication admission
@@ -97,6 +157,13 @@ pub(super) struct LiveSession {
     /// Weak: the handles own the session, so the table must not keep it
     /// alive.
     pub(super) session: Weak<NamespaceSession>,
+}
+
+impl LiveSession {
+    /// Whether a handle refers to the session.
+    pub(super) fn is_held(&self) -> bool {
+        self.session.strong_count() > 0
+    }
 }
 
 /// One namespace's writer session, shared by every clone of its writable
@@ -159,8 +226,8 @@ impl NamespaceSession {
         self.publisher.submit_merge(candidate, reservation).await
     }
 
-    pub(crate) fn state(&self) -> NamespaceSessionStatus {
-        self.publisher.session_status()
+    pub(crate) fn status(&self) -> NamespaceSessionStatus {
+        self.publisher.status()
     }
 
     pub(crate) fn last_published_seq(&self) -> Option<CommitSeq> {
@@ -213,7 +280,7 @@ impl NamespaceSession {
         publisher.end_session_work().await;
         CloseNamespaceReport {
             closed,
-            fenced: publisher.session_is_fenced(),
+            fenced: matches!(publisher.status().end(), Some(SessionEnd::Fenced(_))),
         }
     }
 }
@@ -330,10 +397,10 @@ impl PublisherRegistry {
     /// A session whose last handle dropped stays in the table until its
     /// admitted work finishes, and an open before then continues it: a
     /// second session would acquire a new epoch and fence that work. A
-    /// session that is fenced, or whose namespace is gone, can't continue, so
-    /// an open fails with the session's `writer_fenced` or
-    /// `namespace_deleted` while its work ends, then starts a new session
-    /// even while old handles still exist.
+    /// session that admits no more work can't continue, so an open fails
+    /// with the error of the session's end while the session's work runs
+    /// (see [`SessionEnd`]), and starts a new session once that work has
+    /// ended, even while old handles still exist.
     pub(crate) async fn open_session(
         &self,
         namespace_id: &NamespaceId,
@@ -385,34 +452,29 @@ impl PublisherRegistry {
         if state.closed {
             return Err(CoreError::ShuttingDown);
         }
-        if let Some(live) = state.sessions.get(namespace_id) {
-            if let Some(refusal) = live.publisher.live_session().err() {
-                let handles = if over_fenced {
-                    0
-                } else {
-                    live.session.strong_count()
-                };
-                if !live.publisher.has_ended_with(handles) {
-                    return Err(refusal);
-                }
-                live.publisher.read_position.clear();
-                state.sessions.remove(namespace_id);
-            }
-        }
         if let Some(live) = state.sessions.get_mut(namespace_id) {
-            if live.publisher.session_closed() {
-                return Err(CoreError::WriterSessionClosed {
-                    namespace_id: namespace_id.clone(),
-                });
+            match live.publisher.status() {
+                NamespaceSessionStatus::Open => {
+                    if let Some(session) = live.session.upgrade() {
+                        return Ok(session);
+                    }
+                    let session = Arc::new(NamespaceSession {
+                        publisher: live.publisher.clone(),
+                    });
+                    live.session = Arc::downgrade(&session);
+                    return Ok(session);
+                }
+                NamespaceSessionStatus::Closing(end) => return Err(end.refusal(namespace_id)),
+                NamespaceSessionStatus::Ended(end @ SessionEnd::Fenced(_))
+                    if live.is_held() && !over_fenced =>
+                {
+                    return Err(end.refusal(namespace_id));
+                }
+                NamespaceSessionStatus::Ended(_) => {
+                    live.publisher.read_position.clear();
+                    state.sessions.remove(namespace_id);
+                }
             }
-            if let Some(session) = live.session.upgrade() {
-                return Ok(session);
-            }
-            let session = Arc::new(NamespaceSession {
-                publisher: live.publisher.clone(),
-            });
-            live.session = Arc::downgrade(&session);
-            return Ok(session);
         }
         let publisher = NamespacePublisher::new(namespace_id.clone(), &self.shared);
         let session = Arc::new(NamespaceSession {
@@ -437,10 +499,9 @@ impl PublisherRegistry {
     }
 
     /// Waits until the namespace's session in this runtime, if it admits no
-    /// more work because it's fenced, closed or its namespace is gone, has
-    /// finished its work, so that the next [`Self::open_session`] starts a
-    /// new session instead of returning the session's refusal. A session
-    /// that admits work is left alone.
+    /// more work, has finished its work, so that the next
+    /// [`Self::open_session`] starts a new session instead of returning the
+    /// session's refusal. A session that admits work is left alone.
     ///
     /// Each of these cancels the session's compaction (see
     /// [`NamespacePublisher::release_engine`]), and such a session admits and
@@ -450,7 +511,7 @@ impl PublisherRegistry {
         let Some(publisher) = self.live_publisher(namespace_id) else {
             return;
         };
-        if publisher.live_session().is_err() || publisher.session_closed() {
+        if let NamespaceSessionStatus::Closing(_) = publisher.status() {
             publisher.end_session_work().await;
         }
     }

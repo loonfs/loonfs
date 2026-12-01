@@ -416,14 +416,18 @@ async fn another_namespace_publishes_while_a_commit_waits_at_the_write_stop() {
 
 /// Checks that a session close waits for a commit at the write stop until
 /// the commit is committed, and that a shutdown drain waits for one until it
-/// reaches the write-stop wait.
+/// reaches the write-stop wait. The closed session is closing while the
+/// commit runs, and it has ended when the close returns.
 #[tokio::test]
 async fn closing_and_draining_wait_for_commits_at_the_write_stop() {
     let closing = fixture_at_the_write_stop(|builder| builder).await;
     let commit = start_commit_at_the_write_stop(&closing).await;
     let close = tokio::spawn(closing.namespace.clone().close());
     wait_until(
-        || closing.namespace.session().state() == NamespaceSessionStatus::Closed,
+        || {
+            closing.namespace.session_status()
+                == NamespaceSessionStatus::Closing(SessionEnd::Closed)
+        },
         "the close stops admitting work",
     )
     .await;
@@ -437,6 +441,10 @@ async fn closing_and_draining_wait_for_commits_at_the_write_stop() {
         .expect("the close finishes")
         .expect("join the close");
     assert_eq!(report.closed.map(|closed| closed.drained_commits), Some(1));
+    assert_eq!(
+        closing.namespace.session_status(),
+        NamespaceSessionStatus::Ended(SessionEnd::Closed)
+    );
 
     let draining = fixture_at_the_write_stop(|builder| {
         builder.config(crate::RuntimeConfig {

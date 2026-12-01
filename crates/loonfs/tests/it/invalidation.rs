@@ -239,10 +239,10 @@ async fn a_delete_after_another_writers_delete_is_fenced_and_a_new_open_finds_th
         "the session finds another writer's tombstone",
     );
     assert_eq!(fence.active_writer.writer_id.as_str(), "writer-b");
-    assert_eq!(
-        namespace_writer_a.session_status(),
-        loonfs::NamespaceSessionStatus::Fenced
-    );
+    assert!(matches!(
+        namespace_writer_a.session_status().end(),
+        Some(loonfs::SessionEnd::Fenced(_))
+    ));
     let retried = writer_a
         .open_namespace(&namespace_id)
         .await

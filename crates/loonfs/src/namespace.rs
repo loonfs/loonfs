@@ -192,9 +192,9 @@ impl Namespace<Writable> {
         &self.session
     }
 
-    /// Returns the state of this handle's writer session.
+    /// Returns where this handle's writer session is in its lifecycle.
     pub fn session_status(&self) -> NamespaceSessionStatus {
-        self.session().state()
+        self.session().status()
     }
 
     /// Returns the highest seq this session has committed, or `None` before its

@@ -3,11 +3,10 @@
 
 use super::retries::{CallFailure, MaintenanceCall};
 use super::{contain, lock, RunningScheduler, Scheduler, SchedulerInner, SchedulerState};
-use crate::state::HeldSession;
 use crate::HeldNamespace;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
-use loonfs::{CommitSeq, ErrorCode, MetadataMaintenanceOutcome, NamespaceId};
+use loonfs::{CommitSeq, ErrorCode, MetadataMaintenanceOutcome, NamespaceId, SessionEnd};
 use std::collections::HashSet;
 use std::time::Duration;
 use tokio::sync::SemaphorePermit;
@@ -109,10 +108,10 @@ impl Scheduler {
         let (writer, seq, metadata_due) = {
             let held = lock(&entry);
             (
-                match held.session() {
-                    HeldSession::Open(writer) => Some(writer),
-                    HeldSession::Fenced => return,
-                    HeldSession::Ending => None,
+                match held.session_end() {
+                    None => Some(held.handle.clone()),
+                    Some(SessionEnd::Fenced(_)) => return,
+                    Some(_) => None,
                 },
                 held.handle.last_published_seq(),
                 metadata_due(&held, inner.timer.monotonic_now_ms()),
@@ -149,9 +148,12 @@ impl Scheduler {
         // the metadata step does.
         let close = match due {
             Due::Index => {
-                let session = lock(&entry).session();
-                match (&inner.grep, session) {
-                    (Some(grep), HeldSession::Open(writer)) => self
+                let writer = {
+                    let held = lock(&entry);
+                    held.session_end().is_none().then(|| held.handle.clone())
+                };
+                match (&inner.grep, writer) {
+                    (Some(grep), Some(writer)) => self
                         .maintain_index(grep, &writer, namespace_id, &entry, seq)
                         .await
                         .is_err_and(ErrorCode::is_namespace_gone)
