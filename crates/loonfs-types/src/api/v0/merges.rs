@@ -179,14 +179,19 @@ pub struct MergeConflict {
     /// deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub ours: Option<MergeConflictVersion>,
+    pub source: Option<MergeConflictVersion>,
     /// The merged-into namespace's current version. It's absent when that namespace deleted or
-    /// hides the inode. For a `name` conflict, it's the inode that has the name there. For a
-    /// `dependency` conflict, it's the fork's version of the inode whose change was skipped (the
-    /// directory, or the moved inode), so its path is the `ours` path of that inode's own entry.
+    /// hides the inode, and for a `dependency` conflict. For a `name` conflict, it's the inode
+    /// that has the name there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub theirs: Option<MergeConflictVersion>,
+    pub target: Option<MergeConflictVersion>,
+    /// The fork's version of the inode whose change was skipped (the directory, or the moved
+    /// inode), so its path is the `source` path of that inode's own entry. It's present exactly
+    /// when `kind` is `dependency`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub dependency: Option<MergeConflictVersion>,
 }
 
 /// Which check of the conflict rule a merge's change failed.

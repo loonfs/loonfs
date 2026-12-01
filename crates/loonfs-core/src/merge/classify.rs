@@ -37,8 +37,8 @@ pub(super) struct SubtreeCheck {
     pub(super) directory: InodeId,
     /// The directory's path at the merged-into namespace's head.
     pub(super) path: AbsolutePath,
-    ours: InodeState,
-    theirs: Option<MergeConflictVersion>,
+    source: InodeState,
+    target: Option<MergeConflictVersion>,
     /// What a `subtree` conflict skips: the whole delete, or the move.
     skip: Skip,
 }
@@ -48,12 +48,12 @@ pub(super) struct Classifier<'v, S: ObjectStore + ?Sized> {
     /// The merged-into namespace's view, whose diff the subtree check reads.
     pub(super) main: &'v LoadedMetadataView<'v, S>,
     /// The merged-into namespace's state at its head.
-    pub(super) theirs: StateReader<'v, 'v, S>,
+    pub(super) target: StateReader<'v, 'v, S>,
     /// The merged-into namespace's state at the fork point, which a
     /// conflict reports as its base.
     pub(super) base: StateReader<'v, 'v, S>,
     /// The fork's state at the end of the range.
-    pub(super) ours: StateReader<'v, 'v, S>,
+    pub(super) source: StateReader<'v, 'v, S>,
     /// The fork's WAL tail, whose pieces the merge writes for its content
     /// references.
     pub(super) fork_tail: &'v ProjectedWalTail,
@@ -110,8 +110,10 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     }
 
     async fn classify_inode(&mut self, inode_id: InodeId) -> Result<()> {
-        let Some(InodeChange { ours, changed, .. }) = inode_change(
-            &mut self.ours,
+        let Some(InodeChange {
+            source, changed, ..
+        }) = inode_change(
+            &mut self.source,
             &mut self.before,
             &self.record.source_namespace_id,
             inode_id,
@@ -120,26 +122,26 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         else {
             return Ok(());
         };
-        if ours.is_visible() {
+        if source.is_visible() {
             require(
                 &self.fork_authorizer,
-                self.ours.session(),
+                self.source.session(),
                 inode_id,
                 AccessRight::Read.into(),
                 Absence::Inode,
             )
             .await?;
         }
-        match self.theirs.state(inode_id).await? {
-            None => self.plan_create(inode_id, &ours).await,
-            Some(theirs) => self.plan_change(inode_id, &ours, &theirs, &changed).await,
+        match self.target.state(inode_id).await? {
+            None => self.plan_create(inode_id, &source).await,
+            Some(target) => self.plan_change(inode_id, &source, &target, &changed).await,
         }
     }
 
     /// Plans the create of an inode that the merged-into namespace doesn't
     /// have, with its attributes and access.
-    async fn plan_create(&mut self, inode_id: InodeId, ours: &InodeState) -> Result<()> {
-        match create_plan(inode_id, ours)? {
+    async fn plan_create(&mut self, inode_id: InodeId, source: &InodeState) -> Result<()> {
+        match create_plan(inode_id, source)? {
             Some(plan) => self.add_plan(plan).await,
             None => Ok(()),
         }
@@ -157,67 +159,68 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     async fn plan_change(
         &mut self,
         inode_id: InodeId,
-        ours: &InodeState,
-        theirs: &InodeState,
+        source: &InodeState,
+        target: &InodeState,
         changed: &Changed,
     ) -> Result<()> {
         let main = self.main;
         let namespace_id = &main.head().namespace_id;
         let mut plan = InodePlan {
             inode_id,
-            kind: ours.kind,
+            kind: source.kind,
             binding: None,
             updates: Vec::new(),
-            hidden: !theirs.is_visible(),
+            hidden: !target.is_visible(),
         };
         let mut conflict = None;
-        if !ours.is_visible() {
+        if !source.is_visible() {
             // The fork shows nothing of the inode at the range's end, so the
             // merge deletes it where the merged-into namespace has it bound.
             // The target check drops the delete when a deletion that the
             // merge doesn't undo hides the inode there (see
             // [`Self::check_targets`]), and the commit's order leaves out a
             // delete that a directory's recursive delete covers there.
-            plan.binding = theirs
+            plan.binding = target
                 .edge()
-                .map(|from| delete_change(namespace_id, theirs, from));
+                .map(|from| delete_change(namespace_id, target, from));
             // A delete of an inode that a deletion hides in the merged-into
             // namespace runs only when the merge restores a directory above
             // the inode, so the target check checks the rows that the delete
             // replaces once it knows that the delete runs, and drops the
             // delete otherwise (see [`Self::check_targets`]).
-            if let (Some(binding), true) = (&plan.binding, theirs.is_visible()) {
+            if let (Some(binding), true) = (&plan.binding, target.is_visible()) {
                 conflict = self
-                    .binding_conflict(inode_id, ours, theirs, binding)
+                    .binding_conflict(inode_id, source, target, binding)
                     .await?;
             }
-        } else if ours.edge().is_some() && theirs.edge().is_none() {
+        } else if source.edge().is_some() && target.edge().is_none() {
             // The merged-into namespace deleted the inode itself. A deletion
             // that an earlier merge of this fork made, and that the fork has
             // since undone, is undone by this merge too, while the deletion
             // is in the trash here. Any other deletion conflicts.
             let Some(deletion_seq) = self.restored_deletion(inode_id).await? else {
                 self.skip(inode_id, Skip::Whole);
-                self.conflict(inode_id, MergeConflictKind::Visibility, ours, None)
+                self.conflict(inode_id, MergeConflictKind::Visibility, source, None)
                     .await?;
                 return Ok(());
             };
-            plan.binding = restore_change(deletion_seq, ours)?;
+            plan.binding = restore_change(deletion_seq, source)?;
         } else if changed.binding {
-            plan.binding = move_change(namespace_id, ours, theirs)?;
+            plan.binding = move_change(namespace_id, source, target)?;
             if let Some(binding) = &plan.binding {
                 conflict = self
-                    .binding_conflict(inode_id, ours, theirs, binding)
+                    .binding_conflict(inode_id, source, target, binding)
                     .await?;
             }
         }
         if let Some(kind) = conflict {
             self.skip(inode_id, plan.skip());
-            self.conflict(inode_id, kind, ours, theirs.conflict_version())
+            self.conflict(inode_id, kind, source, target.conflict_version())
                 .await?;
         }
-        if ours.is_visible() {
-            self.plan_updates(&mut plan, ours, theirs, changed).await?;
+        if source.is_visible() {
+            self.plan_updates(&mut plan, source, target, changed)
+                .await?;
         }
         self.add_plan(plan).await
     }
@@ -227,7 +230,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// the fork's own (see [`Self::is_own`]), which an earlier merge of the
     /// fork made, and it's still in the trash there.
     async fn restored_deletion(&mut self, inode_id: InodeId) -> Result<Option<CommitSeq>> {
-        let Some(deletion) = self.theirs.view().tombstone_in_trash(inode_id).await? else {
+        let Some(deletion) = self.target.view().tombstone_in_trash(inode_id).await? else {
             return Ok(None);
         };
         Ok(self
@@ -244,21 +247,21 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     async fn binding_conflict(
         &mut self,
         inode_id: InodeId,
-        ours: &InodeState,
-        theirs: &InodeState,
+        source: &InodeState,
+        target: &InodeState,
         binding: &BindingChange,
     ) -> Result<Option<MergeConflictKind>> {
         let deletes = matches!(binding, BindingChange::Delete { .. });
-        let conflict = self.replaced_rows_conflict(theirs, deletes).await?;
+        let conflict = self.replaced_rows_conflict(target, deletes).await?;
         // The subtree check reads the directory's path at the head. A
         // directory that a deletion hides there has none, and nothing below
         // it can change while it's hidden, so it needs no check.
-        if let (None, InodeKind::Directory, Some(path)) = (conflict, theirs.kind, &theirs.path) {
+        if let (None, InodeKind::Directory, Some(path)) = (conflict, target.kind, &target.path) {
             self.subtree_checks.push(SubtreeCheck {
                 directory: inode_id,
                 path: path.clone(),
-                ours: ours.clone(),
-                theirs: theirs.conflict_version(),
+                source: source.clone(),
+                target: target.conflict_version(),
                 skip: if deletes { Skip::Whole } else { Skip::Binding },
             });
         }
@@ -266,22 +269,22 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     }
 
     /// Returns the kind of conflict of the move or the delete of an inode
-    /// whose state in the merged-into namespace is `theirs`, when the binding
+    /// whose state in the merged-into namespace is `target`, when the binding
     /// row that the change replaces isn't the fork's own (see
     /// [`Self::is_own`]), or, for a delete, when the revision that it
     /// replaces isn't.
     pub(super) async fn replaced_rows_conflict(
         &mut self,
-        theirs: &InodeState,
+        target: &InodeState,
         deletes: bool,
     ) -> Result<Option<MergeConflictKind>> {
-        let their_edge = theirs
+        let target_edge = target
             .edge()
             .expect("a move or a delete replaces a bound row");
-        if !self.is_own(their_edge.binding.seq).await? {
+        if !self.is_own(target_edge.binding.seq).await? {
             return Ok(Some(MergeConflictKind::Binding));
         }
-        if let (true, Some(revision)) = (deletes, &theirs.revision) {
+        if let (true, Some(revision)) = (deletes, &target.revision) {
             if !self.is_own(revision.committed_seq).await? {
                 return Ok(Some(MergeConflictKind::Content));
             }
@@ -297,33 +300,33 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     async fn plan_updates(
         &mut self,
         plan: &mut InodePlan,
-        ours: &InodeState,
-        theirs: &InodeState,
+        source: &InodeState,
+        target: &InodeState,
         changed: &Changed,
     ) -> Result<()> {
         let inode_id = plan.inode_id;
         let mut updates = Vec::new();
-        if changed.content && !ours.same_content(theirs) {
-            if let (Some(row), Some(their_row)) = (&ours.revision, &theirs.revision) {
+        if changed.content && !source.same_content(target) {
+            if let (Some(row), Some(target_row)) = (&source.revision, &target.revision) {
                 updates.push((
                     MergeConflictKind::Content,
-                    Some(their_row.committed_seq),
-                    revision_update(inode_id, row, their_row),
+                    Some(target_row.committed_seq),
+                    revision_update(inode_id, row, target_row),
                 ));
             }
         }
-        if changed.attributes && !ours.same_attributes(theirs) {
+        if changed.attributes && !source.same_attributes(target) {
             updates.push((
                 MergeConflictKind::Attributes,
-                theirs.attributes.as_ref().map(|row| row.committed_seq),
-                attributes_update(inode_id, ours, Some(theirs)),
+                target.attributes.as_ref().map(|row| row.committed_seq),
+                attributes_update(inode_id, source, Some(target)),
             ));
         }
-        if changed.access && !ours.same_access(theirs) {
+        if changed.access && !source.same_access(target) {
             updates.push((
                 MergeConflictKind::Access,
-                theirs.access.as_ref().map(|row| row.committed_seq),
-                access_update(inode_id, ours, Some(theirs)),
+                target.access.as_ref().map(|row| row.committed_seq),
+                access_update(inode_id, source, Some(target)),
             ));
         }
         for (kind, replaced_seq, update) in updates {
@@ -332,7 +335,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                     if plan.skip() == Skip::Whole {
                         self.skip(inode_id, Skip::Whole);
                     }
-                    self.conflict(inode_id, kind, ours, theirs.conflict_version())
+                    self.conflict(inode_id, kind, source, target.conflict_version())
                         .await?;
                 }
                 _ => plan.updates.push(update),
@@ -375,7 +378,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// of `content_ref` records (see [`fork_layout_extents`]).
     async fn layout_extents(&self, content_ref: &ContentRef) -> Result<usize> {
         fork_layout_extents(
-            self.ours.view(),
+            self.source.view(),
             self.fork_tail,
             &self.main.head().pool_id,
             content_ref,
@@ -396,7 +399,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         }
         let history = match &self.replay {
             Some(replay) if seq <= replay.snapshot.head().seq => replay.snapshot.metadata_view(),
-            _ => self.theirs.view(),
+            _ => self.target.view(),
         };
         let commit = history.commit_at_seq(seq).await?.ok_or_else(|| {
             CoreError::NamespaceCorrupt(format!(
@@ -474,8 +477,8 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 self.conflict(
                     check.directory,
                     MergeConflictKind::Subtree,
-                    &check.ours,
-                    check.theirs,
+                    &check.source,
+                    check.target,
                 )
                 .await?;
             }
@@ -493,14 +496,14 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// reading the rows would return a different answer depending on which
     /// rows had been compacted.
     async fn has_foreign_row(&mut self, inode_id: InodeId) -> Result<bool> {
-        if !ancestry_allows_read(self.theirs.session(), inode_id).await? {
+        if !ancestry_allows_read(self.target.session(), inode_id).await? {
             return Ok(false);
         }
-        let Some(state) = self.theirs.state(inode_id).await? else {
+        let Some(state) = self.target.state(inode_id).await? else {
             return Ok(false);
         };
         let deletion = self
-            .theirs
+            .target
             .view()
             .newest_subtree_tombstone(inode_id)
             .await?;
@@ -535,14 +538,15 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// merge's first when the inode has the smallest ID so far, and adds
     /// every conflict to a replay commit's report, with its bytes checked
     /// against the allowance as a plan's are, because the replay commit's
-    /// merge record stores the report. `theirs` is the merged-into
-    /// namespace's version that the conflict reports.
+    /// merge record stores the report. `version` is the merged-into
+    /// namespace's version that the conflict reports, or the fork's version
+    /// of the skipped inode that a `dependency` conflict reports.
     pub(super) async fn conflict(
         &mut self,
         inode_id: InodeId,
         kind: MergeConflictKind,
-        ours: &InodeState,
-        theirs: Option<MergeConflictVersion>,
+        source: &InodeState,
+        version: Option<MergeConflictVersion>,
     ) -> Result<()> {
         let first = self.conflicted.insert(inode_id)
             && self
@@ -557,12 +561,18 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             .state(inode_id)
             .await?
             .and_then(|state| state.conflict_version());
+        let (target, dependency) = if kind == MergeConflictKind::Dependency {
+            (None, version)
+        } else {
+            (version, None)
+        };
         let conflict = MergeConflict {
             inode_id,
             kind,
             base,
-            ours: ours.conflict_version(),
-            theirs,
+            source: source.conflict_version(),
+            target,
+            dependency,
         };
         if let Some(replay) = &mut self.replay {
             self.planned_bytes = self

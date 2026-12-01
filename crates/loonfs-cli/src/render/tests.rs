@@ -620,7 +620,7 @@ fn human_merge_failure_lists_the_conflicts_and_the_fork_to_inspect() {
                 "conflicts": [{
                     "inode_id": "ino_000000r0000013kje0d47gc8kw",
                     "kind": "content",
-                    "ours": {"path": "/a.txt"},
+                    "source": {"path": "/a.txt"},
                 }],
             }],
         },

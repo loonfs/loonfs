@@ -74,9 +74,9 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 Ok(Some(holder)) => {
                     targets.holders.insert(inode_id, holder);
                 }
-                Err((kind, theirs)) => {
+                Err((kind, target)) => {
                     let skip = self.plans[index].skip();
-                    self.target_conflict(inode_id, skip, kind, theirs).await?;
+                    self.target_conflict(inode_id, skip, kind, target).await?;
                 }
             }
             if !directories.is_empty() {
@@ -115,14 +115,14 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         );
         let hidden = bound_at_head
             && self
-                .theirs
+                .target
                 .session()
                 .visible_inode(inode_id)
                 .await?
                 .is_none();
         if hidden {
             let parent = self
-                .theirs
+                .target
                 .session()
                 .current_parent_binding_for_child(inode_id)
                 .await?
@@ -146,14 +146,14 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 // The delete runs after the restore that shows the inode
                 // again, so the rows that it replaces are checked now (see
                 // [`Classifier::plan_change`]).
-                let theirs = self.theirs.state(inode_id).await?.ok_or_else(|| {
+                let target = self.target.state(inode_id).await?.ok_or_else(|| {
                     CoreError::NamespaceCorrupt(format!(
                         "the merged-into namespace doesn't have inode `{inode_id}`, whose delete \
                          the merge planned"
                     ))
                 })?;
-                if let Some(kind) = self.replaced_rows_conflict(&theirs, true).await? {
-                    return Ok(Err((kind, theirs.conflict_version())));
+                if let Some(kind) = self.replaced_rows_conflict(&target, true).await? {
+                    return Ok(Err((kind, target.conflict_version())));
                 }
             }
         }
@@ -183,11 +183,11 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         let mut walk = AncestorWalk::new(directory);
         // The walk reports a binding cycle as corrupt metadata, so it ends
         // within the namespace's inode count.
-        while let Some(ancestor) = walk.next(self.theirs.session()).await? {
+        while let Some(ancestor) = walk.next(self.target.session()).await? {
             if rebound.created_directories.contains(&ancestor) {
                 return Ok(Reach::Through(ancestor));
             }
-            if let Some(inode) = self.theirs.session().visible_inode(ancestor).await? {
+            if let Some(inode) = self.target.session().visible_inode(ancestor).await? {
                 return Ok(match inode.inode_kind {
                     InodeKind::Directory => Reach::Visible,
                     InodeKind::File => Reach::Hidden,
@@ -200,12 +200,12 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     /// Returns the `visibility` conflict of `inode_id`, with the inode's
     /// version at the head, which a hidden inode doesn't have.
     async fn visibility_conflict(&mut self, inode_id: InodeId) -> Result<Target> {
-        let theirs = self
-            .theirs
+        let target = self
+            .target
             .state(inode_id)
             .await?
             .and_then(|state| state.conflict_version());
-        Ok(Err((MergeConflictKind::Visibility, theirs)))
+        Ok(Err((MergeConflictKind::Visibility, target)))
     }
 
     /// Checks that `display_name` is free in `parent_inode_id` for
@@ -222,7 +222,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
     ) -> Result<Target> {
         let name_key = NameKey::for_display_name(display_name);
         let Some(holder) = self
-            .theirs
+            .target
             .session()
             .bound_child(parent_inode_id, &name_key)
             .await?
@@ -237,12 +237,12 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         if rebound.leaving.contains(&holder) {
             return Ok(Ok(Some(holder)));
         }
-        let theirs = self
-            .theirs
+        let target = self
+            .target
             .state(holder)
             .await?
             .and_then(|state| state.conflict_version());
-        Ok(Err((MergeConflictKind::Name, theirs)))
+        Ok(Err((MergeConflictKind::Name, target)))
     }
 
     /// Records a `name` conflict for each inode in `holders` that takes the
@@ -272,8 +272,8 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 return Ok(recorded);
             }
             for (taker, holder) in blocked {
-                let theirs = self
-                    .theirs
+                let target = self
+                    .target
                     .state(holder)
                     .await?
                     .and_then(|state| state.conflict_version());
@@ -281,7 +281,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                     .plans
                     .binary_search_by_key(&taker, |plan| plan.inode_id)
                     .map_or(Skip::Whole, |index| self.plans[index].skip());
-                self.target_conflict(taker, skip, MergeConflictKind::Name, theirs)
+                self.target_conflict(taker, skip, MergeConflictKind::Name, target)
                     .await?;
                 recorded += 1;
             }
@@ -296,18 +296,18 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         inode_id: InodeId,
         skip: Skip,
         kind: MergeConflictKind,
-        theirs: Option<MergeConflictVersion>,
+        version: Option<MergeConflictVersion>,
     ) -> Result<()> {
         if !self.skip(inode_id, skip) {
             return Ok(());
         }
-        let ours = self.ours.state(inode_id).await?.ok_or_else(|| {
+        let source = self.source.state(inode_id).await?.ok_or_else(|| {
             CoreError::NamespaceCorrupt(format!(
                 "fork `{}` doesn't have inode `{inode_id}`, which it touched",
                 self.record.source_namespace_id
             ))
         })?;
-        self.conflict(inode_id, kind, &ours, theirs).await
+        self.conflict(inode_id, kind, &source, version).await
     }
 
     fn rebound(&self) -> Rebound {

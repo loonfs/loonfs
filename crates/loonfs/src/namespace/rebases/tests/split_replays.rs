@@ -266,7 +266,7 @@ fn summary(replayed: &ReplayForkResponse) -> Report {
             (
                 conflict.kind,
                 conflict
-                    .ours
+                    .source
                     .as_ref()
                     .map(|version| version.path.to_string()),
             )
@@ -1048,7 +1048,7 @@ async fn refused_merge(history: &History) -> (u64, (MergeConflictKind, Option<St
         "the merge applies nothing"
     );
     let path = conflict
-        .ours
+        .source
         .as_ref()
         .map(|version| version.path.to_string());
     (conflict_count, (conflict.kind, path))

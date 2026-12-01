@@ -146,11 +146,12 @@ fn a_merge_fingerprint_leaves_out_the_conflict_report_and_the_covered_ranges() {
             inode_id: crate::ROOT_INODE_ID,
             kind: crate::MergeConflictKind::Content,
             base: None,
-            ours: Some(crate::MergeConflictVersion {
+            source: Some(crate::MergeConflictVersion {
                 path: AbsolutePath::parse("/a.txt").expect("path"),
                 revision: None,
             }),
-            theirs: None,
+            target: None,
+            dependency: None,
         }],
         ..merge.clone()
     };

@@ -411,11 +411,11 @@ async fn a_merge_applies_the_forks_net_change_as_one_commit() {
         .entry(&family.main, "/docs/a.txt")
         .await
         .expect("a.txt");
-    let ours = family
+    let source = family
         .entry(&family.fork, "/docs/a.txt")
         .await
         .expect("a.txt");
-    assert_eq!(content(&edited), content(&ours));
+    assert_eq!(content(&edited), content(&source));
     assert!(family.entry(&family.main, "/docs/b.txt").await.is_none());
     assert!(family.entry(&family.main, "/new/b.txt").await.is_some());
     assert!(family.entry(&family.main, "/old").await.is_none());
@@ -513,34 +513,34 @@ async fn each_check_of_the_conflict_rule_refuses_the_merge() {
         let existing = family.entry(&family.main, case.path).await;
         match case.name {
             "content" => {
-                main.write_file_bytes(case.path, b"theirs", None)
+                main.write_file_bytes(case.path, b"target", None)
                     .await
                     .expect("main");
-                fork.write_file_bytes(case.path, b"ours", None)
+                fork.write_file_bytes(case.path, b"source", None)
                     .await
                     .expect("fork");
             }
             "binding" => {
-                main.move_path(case.path, "/docs/theirs.txt", None)
+                main.move_path(case.path, "/docs/target.txt", None)
                     .await
                     .expect("main");
-                fork.move_path(case.path, "/docs/ours.txt", None)
+                fork.move_path(case.path, "/docs/source.txt", None)
                     .await
                     .expect("fork");
             }
             "attributes" => {
-                family.set_attribute(main, case.path, "theirs").await;
-                family.set_attribute(fork, case.path, "ours").await;
+                family.set_attribute(main, case.path, "target").await;
+                family.set_attribute(fork, case.path, "source").await;
             }
             "visibility" => {
                 main.delete_path(case.path, None).await.expect("main");
-                fork.write_file_bytes(case.path, b"ours", None)
+                fork.write_file_bytes(case.path, b"source", None)
                     .await
                     .expect("fork");
             }
             "visibility of a create's parent" => {
                 main.delete_path("/docs", None).await.expect("main");
-                fork.write_file_bytes(case.path, b"ours", None)
+                fork.write_file_bytes(case.path, b"source", None)
                     .await
                     .expect("fork");
             }
@@ -551,15 +551,15 @@ async fn each_check_of_the_conflict_rule_refuses_the_merge() {
                     .expect("fork");
             }
             "name" => {
-                main.write_file_bytes(case.path, b"theirs", None)
+                main.write_file_bytes(case.path, b"target", None)
                     .await
                     .expect("main");
-                fork.write_file_bytes(case.path, b"ours", None)
+                fork.write_file_bytes(case.path, b"source", None)
                     .await
                     .expect("fork");
             }
             "name of a move" => {
-                main.write_file_bytes("/docs/n.txt", b"theirs", None)
+                main.write_file_bytes("/docs/n.txt", b"target", None)
                     .await
                     .expect("main");
                 fork.move_path(case.path, "/docs/n.txt", None)
@@ -567,13 +567,13 @@ async fn each_check_of_the_conflict_rule_refuses_the_merge() {
                     .expect("fork");
             }
             "subtree" => {
-                main.write_file_bytes("/old/y.txt", b"theirs", None)
+                main.write_file_bytes("/old/y.txt", b"target", None)
                     .await
                     .expect("main");
                 fork.delete_path(case.path, None).await.expect("fork");
             }
             "subtree of a move" => {
-                main.write_file_bytes("/old/y.txt", b"theirs", None)
+                main.write_file_bytes("/old/y.txt", b"target", None)
                     .await
                     .expect("main");
                 fork.move_path(case.path, "/older", None)
@@ -621,7 +621,7 @@ async fn a_create_that_needs_a_conflicting_inodes_name_conflicts_too() {
     let old = family.inode(&family.main, "/docs/a.txt").await;
     family
         .main()
-        .write_file_bytes("/docs/a.txt", b"theirs", None)
+        .write_file_bytes("/docs/a.txt", b"target", None)
         .await
         .expect("main");
     let fork = family.fork();
@@ -790,7 +790,7 @@ async fn a_change_below_a_directory_that_the_fork_restored_merges_with_the_resto
         &family,
         (directory, &deleted),
         Vec::new(),
-        ("/docs/a.txt", b"ours"),
+        ("/docs/a.txt", b"source"),
     )
     .await;
 
@@ -800,7 +800,7 @@ async fn a_change_below_a_directory_that_the_fork_restored_merges_with_the_resto
         .expect("merge the restore and the write");
     assert_eq!(
         family.main_bytes("/docs/a.txt").await.as_deref(),
-        Some(&b"ours"[..])
+        Some(&b"source"[..])
     );
     assert_eq!(family.inode(&family.main, "/docs/a.txt").await, file);
 }
@@ -819,7 +819,7 @@ async fn a_change_two_levels_below_a_restored_directory_merges() {
     restore_deleted_in_the_fork(&family, directory, &deleted).await;
     family
         .fork()
-        .write_file_bytes("/p/q/f.txt", b"ours", None)
+        .write_file_bytes("/p/q/f.txt", b"source", None)
         .await
         .expect("write below the restored directory");
 
@@ -829,7 +829,7 @@ async fn a_change_two_levels_below_a_restored_directory_merges() {
         .expect("merge the restore and the write");
     assert_eq!(
         family.main_bytes("/p/q/f.txt").await.as_deref(),
-        Some(&b"ours"[..])
+        Some(&b"source"[..])
     );
 }
 
@@ -847,7 +847,7 @@ async fn a_change_below_a_directory_that_main_deleted_conflicts() {
         .expect("main");
     family
         .fork()
-        .write_file_bytes("/docs/a.txt", b"ours", None)
+        .write_file_bytes("/docs/a.txt", b"source", None)
         .await
         .expect("fork");
 
@@ -897,7 +897,7 @@ async fn a_change_below_a_directory_that_both_deleted_has_nothing_to_do() {
     let family = Family::new().await;
     family
         .main()
-        .write_file_bytes("/docs/a.txt", b"theirs", None)
+        .write_file_bytes("/docs/a.txt", b"target", None)
         .await
         .expect("write in main");
     family
@@ -912,7 +912,7 @@ async fn a_change_below_a_directory_that_both_deleted_has_nothing_to_do() {
         .expect("main");
     family
         .fork()
-        .write_file_bytes("/docs/a.txt", b"ours", None)
+        .write_file_bytes("/docs/a.txt", b"source", None)
         .await
         .expect("write in the fork");
     family
@@ -985,13 +985,13 @@ async fn a_delete_below_a_directory_that_the_fork_restored_merges() {
         &family,
         (directory, &deleted),
         vec![delete_path("/docs/b.txt")],
-        ("/docs/a.txt", b"ours"),
+        ("/docs/a.txt", b"source"),
     )
     .await;
 
     let commit = merges_to(
         &family,
-        &[("/docs/a.txt", Some(b"ours")), ("/docs/b.txt", None)],
+        &[("/docs/a.txt", Some(b"source")), ("/docs/b.txt", None)],
     )
     .await;
     assert_eq!(
@@ -1120,7 +1120,7 @@ async fn a_deletion_that_isnt_the_forks_own_conflicts() {
         .await
         .expect("main");
     family
-        .set_attribute(family.fork(), "/docs/a.txt", "ours")
+        .set_attribute(family.fork(), "/docs/a.txt", "source")
         .await;
 
     let error = family.merge("foreign", None).await.expect_err("conflict");
@@ -1229,7 +1229,7 @@ async fn the_plan_returns_the_writers_error_for_the_subjects_missing_rights() {
         .await
         .expect("close /docs in main");
     family
-        .commit(&family.fork, set_attribute("/docs", "ours"))
+        .commit(&family.fork, set_attribute("/docs", "source"))
         .await
         .expect("fork");
 
@@ -1277,7 +1277,7 @@ async fn a_merge_over_one_wal_object_is_too_large_before_its_conflicts() {
                 directories
                     .iter()
                     .map(|path| create_directory(path))
-                    .chain(directories.iter().map(|path| set_attribute(path, "ours")))
+                    .chain(directories.iter().map(|path| set_attribute(path, "source")))
                     .collect(),
             )
             .await
@@ -1286,7 +1286,7 @@ async fn a_merge_over_one_wal_object_is_too_large_before_its_conflicts() {
     }
     family
         .main()
-        .write_file_bytes("/c0-0", b"theirs", None)
+        .write_file_bytes("/c0-0", b"target", None)
         .await
         .expect("a name that conflicts");
 
@@ -1399,13 +1399,13 @@ async fn a_merge_over_the_allowance_is_too_large_before_its_conflicts() {
     for index in 0..16 {
         family
             .fork()
-            .write_file_bytes(&format!("/f{index}.txt"), b"ours", None)
+            .write_file_bytes(&format!("/f{index}.txt"), b"source", None)
             .await
             .expect("fork");
     }
     family
         .main()
-        .write_file_bytes("/f0.txt", b"theirs", None)
+        .write_file_bytes("/f0.txt", b"target", None)
         .await
         .expect("a name that conflicts");
 
@@ -1446,7 +1446,7 @@ async fn a_first_commit_over_the_allowance_has_no_split_hint() {
     family
         .commit_all(
             &family.fork,
-            vec![create_directory("/big"), set_attribute("/big", "ours")],
+            vec![create_directory("/big"), set_attribute("/big", "source")],
         )
         .await
         .expect("a large first commit");
@@ -1552,7 +1552,7 @@ async fn the_split_hint_measures_a_range_as_the_planner_plans_it() {
             behavior: loonfs_types::DeleteDirectoryBehavior::NonRecursive,
             expected_inode_id: None,
         },
-        set_attribute("/p/q", "ours"),
+        set_attribute("/p/q", "source"),
         create_directory("/n"),
     ];
     family
@@ -2168,9 +2168,9 @@ async fn rows_that_an_earlier_merge_wrote_are_the_forks_own() {
         second.events
     );
     for path in ["/docs/a.txt", "/docs/n.txt"] {
-        let theirs = family.entry(&family.main, path).await.expect("main");
-        let ours = family.entry(&family.fork, path).await.expect("fork");
-        assert_eq!(content(&theirs), content(&ours), "{path}");
+        let target = family.entry(&family.main, path).await.expect("main");
+        let source = family.entry(&family.fork, path).await.expect("fork");
+        assert_eq!(content(&target), content(&source), "{path}");
     }
 }
 

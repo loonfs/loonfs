@@ -210,7 +210,10 @@ async fn a_conflict_returns_the_first_conflict_and_commits_nothing() {
     let family = Family::new("http-merge-conflict").await;
     let client = &family.harness.client;
     let replace = crate::common::http_split_support::replace_file_options();
-    for (namespace, bytes) in [(&family.main, &b"theirs"[..]), (&family.fork, &b"ours"[..])] {
+    for (namespace, bytes) in [
+        (&family.main, &b"target"[..]),
+        (&family.fork, &b"source"[..]),
+    ] {
         for file in ["/docs/a.txt", "/docs/b.txt"] {
             client
                 .put_file_with_options(&path(namespace, file), bytes, &replace)
@@ -231,18 +234,21 @@ async fn a_conflict_returns_the_first_conflict_and_commits_nothing() {
     assert_eq!(conflict.kind, MergeConflictKind::Content);
     let paths = [
         conflict.base.as_ref().map(|version| version.path.as_str()),
-        conflict.ours.as_ref().map(|version| version.path.as_str()),
         conflict
-            .theirs
+            .source
+            .as_ref()
+            .map(|version| version.path.as_str()),
+        conflict
+            .target
             .as_ref()
             .map(|version| version.path.as_str()),
     ];
     let path = paths[0].expect("a base");
     assert_eq!(paths, [Some(path); 3]);
     assert!(conflict
-        .ours
+        .source
         .as_ref()
-        .and_then(|ours| ours.revision.as_ref())
+        .and_then(|source| source.revision.as_ref())
         .is_some());
     assert_eq!(
         client
@@ -505,12 +511,12 @@ async fn a_rebase_replays_into_a_new_fork_and_a_retry_returns_the_report() {
     let replace = crate::common::http_split_support::replace_file_options();
     let fork_point = family.fork_point().await;
     client
-        .put_file_with_options(&path(&family.main, "/docs/a.txt"), b"theirs", &replace)
+        .put_file_with_options(&path(&family.main, "/docs/a.txt"), b"target", &replace)
         .await
         .expect("main's edit");
     for file in ["/docs/a.txt", "/docs/b.txt"] {
         client
-            .put_file_with_options(&path(&family.fork, file), b"ours", &replace)
+            .put_file_with_options(&path(&family.fork, file), b"source", &replace)
             .await
             .expect("the fork's edit");
     }
@@ -536,7 +542,7 @@ async fn a_rebase_replays_into_a_new_fork_and_a_retry_returns_the_report() {
             .map(|conflict| (
                 conflict.kind,
                 conflict
-                    .theirs
+                    .target
                     .as_ref()
                     .map(|version| version.path.as_str())
             ))
@@ -545,11 +551,11 @@ async fn a_rebase_replays_into_a_new_fork_and_a_retry_returns_the_report() {
     );
     assert_eq!(
         family.read(&new_fork, "/docs/a.txt").await.as_deref(),
-        Some(&b"theirs"[..])
+        Some(&b"target"[..])
     );
     assert_eq!(
         family.read(&new_fork, "/docs/b.txt").await.as_deref(),
-        Some(&b"ours"[..])
+        Some(&b"source"[..])
     );
 
     let retried = family.replay(&new_fork, "rebase").await.expect("a retry");
@@ -584,7 +590,7 @@ async fn a_rebase_replays_into_a_new_fork_and_a_retry_returns_the_report() {
     );
     assert_eq!(
         family.read(&family.main, "/docs/b.txt").await.as_deref(),
-        Some(&b"ours"[..])
+        Some(&b"source"[..])
     );
     family.harness.server.abort();
 }
