@@ -341,8 +341,11 @@ async fn change_feed_does_not_read_folded_wal_before_current_manifest() {
     assert_eq!(changes.changes[0].committed_seq, CommitSeq(1));
 }
 
+/// Checks that a commit whose WAL put is written and loses its answer
+/// returns `outcome_unknown`, and that the same request sent again replays
+/// the commit from its receipt without a second WAL object.
 #[tokio::test]
-async fn an_ack_lost_wal_put_commits_once_and_the_one_shot_publish_returns_the_commit() {
+async fn an_ack_lost_wal_put_commits_once_and_the_request_sent_again_returns_the_commit() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let context = default_writer();
@@ -371,19 +374,30 @@ async fn an_ack_lost_wal_put_commits_once_and_the_one_shot_publish_returns_the_c
     )
     .await;
 
-    let committed = NamespaceFixture::new(&store, &namespace_id, &context)
+    let fixture = NamespaceFixture::new(&store, &namespace_id, &context);
+    let unknown = fixture
+        .publish_candidates(vec![put.clone()])
+        .await
+        .pop()
+        .expect("one result")
+        .expect_err("the put's answer is lost");
+    assert_eq!(unknown.code(), ErrorCode::OutcomeUnknown);
+    let committed = fixture
         .publish_candidates(vec![put])
         .await
         .pop()
         .expect("one result")
-        .expect("the retry replays the original commit from its receipt");
+        .expect("the request sent again replays the original commit from its receipt");
     assert_eq!(committed.committed_seq, CommitSeq(1));
     assert!(store.injected_ack_loss());
     assert_eq!(data_wal_keys(&store).await.len(), 1);
 }
 
+/// Checks that a replay of a committed request keeps the result of its
+/// receipt when the WAL put of its batch is written and loses its answer,
+/// and that the batch's new commit returns `outcome_unknown`.
 #[tokio::test]
-async fn a_failed_retry_keeps_the_result_a_batch_already_settled() {
+async fn a_replay_keeps_its_result_when_its_batchs_put_has_an_unknown_outcome() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let context = default_writer();
@@ -408,22 +422,7 @@ async fn a_failed_retry_keeps_the_result_a_batch_already_settled() {
         .expect("one result")
         .expect("the first commit succeeds");
 
-    // After the data put loses its answer, the retry cannot load its view.
-    let answer_lost = std::sync::atomic::AtomicBool::new(false);
-    let boundary = loonfs_objectstore::keys::boundary(&namespace_id);
-    let wal_prefix = loonfs_objectstore::keys::wal_prefix(&namespace_id);
-    let store = FailStore::matching(
-        ack_lost_wal_put_store(temp_dir.path(), &namespace_id),
-        move |operation: &OperationContext<'_>| {
-            if is_data_wal_put(operation, &wal_prefix) {
-                answer_lost.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            operation.key() == boundary && answer_lost.load(std::sync::atomic::Ordering::SeqCst)
-        },
-        InjectedError::PermissionDenied("boundary read refused".to_owned()),
-    );
-    store.fail_all();
-
+    let store = ack_lost_wal_put_store(temp_dir.path(), &namespace_id);
     let unresolved = CommitCandidate::new(commit_request(
         "unresolved",
         FilesystemOperation::CreateDirectory {
@@ -445,7 +444,7 @@ async fn a_failed_retry_keeps_the_result_a_batch_already_settled() {
     let replayed = results
         .pop()
         .expect("first result")
-        .expect("a settled replay is not replaced by the failed retry");
+        .expect("the replay's result doesn't depend on the batch's put");
     assert_eq!(replayed.committed_seq, first.committed_seq);
 }
 

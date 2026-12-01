@@ -471,9 +471,6 @@ fn split_write_stop_waiters(
     queued: &[(u64, bool)],
     permits: &[Arc<AdmissionPermit>],
 ) -> (Vec<BatchCandidate>, Vec<QueuedRequest>, Vec<Result<Commit>>) {
-    // A commit whose earlier put had an unknown outcome keeps
-    // `outcome_unknown` under the settling rule, so only a commit
-    // whose result is the refusal waits.
     let mut waiting = Vec::new();
     let (mut delivered_requests, mut delivered) = (Vec::new(), Vec::new());
     for (index, (request, result)) in requests.into_iter().zip(results).enumerate() {

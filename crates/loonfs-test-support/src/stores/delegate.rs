@@ -20,6 +20,7 @@ macro_rules! delegate_object_store {
             put,
             put_streamed,
             put_immutable_verified,
+            put_if_absent_retried,
             assemble,
             delete,
             list_entries_from_stream,
@@ -339,6 +340,28 @@ macro_rules! __delegate_object_store_method {
             Self: 'future,
         {
             ::std::boxed::Box::pin(async move { $inner.put_immutable_verified(key, bytes).await })
+        }
+    };
+    (put_if_absent_retried, $receiver:ident, $inner:expr) => {
+        fn put_if_absent_retried<'store, 'key, 'future>(
+            &'store $receiver,
+            key: &'key str,
+            bytes: ::bytes::Bytes,
+        ) -> ::core::pin::Pin<::std::boxed::Box<
+            dyn ::core::future::Future<
+                    Output = ::core::result::Result<
+                        ::loonfs_objectstore::ObjectMetadata,
+                        ::loonfs_objectstore::ObjectStoreError,
+                    >,
+                > + Send
+                + 'future,
+        >>
+        where
+            'store: 'future,
+            'key: 'future,
+            Self: 'future,
+        {
+            ::std::boxed::Box::pin(async move { $inner.put_if_absent_retried(key, bytes).await })
         }
     };
     (assemble, $receiver:ident, $inner:expr) => {

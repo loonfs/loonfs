@@ -1023,10 +1023,10 @@ async fn a_fold_writes_its_segments_once_whatever_publishes_before_its_turn() {
 
 /// Checks that a window change that the session's newest published manifest
 /// already has, whose confirmation runs while a commit's unknown outcome ends
-/// the session's writer epoch and the commit's retry claims it again, finds
-/// the claim's manifest after its own and loads the session's position
-/// again without another claim: the session claims once, and the call
-/// returns the unchanged window.
+/// the session's writer epoch and the same commit, sent again, claims it
+/// again, finds the claim's manifest after its own and loads the session's
+/// position again without another claim: the session claims once, and the
+/// call returns the unchanged window.
 ///
 /// The confirmation keeps no lock of the session, so the commit's claim
 /// doesn't wait for it.
@@ -1096,13 +1096,10 @@ async fn a_confirmation_that_finds_the_sessions_own_claim_loads_the_position_wit
     failing.fail_next(1);
     bounded(
         Duration::from_secs(10),
-        namespace.commit_candidate(CommitCandidate::new(create_directory_request(
-            "unknown", "unknown",
-        ))),
+        commit_again_after_an_unknown_outcome(&namespace.session().publisher, "unknown"),
     )
     .await
-    .expect("the commit claims while the confirmation waits")
-    .expect("the commit's retry replays its receipt");
+    .expect("the commit claims while the confirmation waits");
     gate.release();
     let changed = bounded(Duration::from_secs(10), change)
         .await
@@ -1129,7 +1126,8 @@ async fn a_confirmation_that_finds_the_sessions_own_claim_loads_the_position_wit
 ///
 /// Each run of the unit computes its value under the session's epoch, and
 /// then a commit's WAL put ends with an unknown outcome, which ends the
-/// epoch, and the commit's retry claims a new epoch and loads a new position.
+/// epoch, and the same commit, sent again, claims a new epoch and loads a
+/// new position.
 /// The check then confirms that new position, so the session runs the unit
 /// once more. A second value that rests on the store is returned, and a
 /// second value from the session's own state, which the check doesn't
@@ -1191,7 +1189,7 @@ async fn computed_twice_under_new_epochs(second_from_store: bool) -> crate::Resu
         .expect("the session's first commit");
     let publisher = namespace.session().publisher.clone();
     let runs = std::sync::atomic::AtomicUsize::new(0);
-    let (runs, namespace, failing, publisher_ref) = (&runs, &namespace, &failing, &publisher);
+    let (runs, failing, publisher_ref) = (&runs, &failing, &publisher);
     let value: crate::Result<&str> = publisher
         .run_confirmed(move || async move {
             let writer_epoch = publisher_ref
@@ -1208,10 +1206,7 @@ async fn computed_twice_under_new_epochs(second_from_store: bool) -> crate::Resu
                 _ => ("unknown-again", "second", session),
             };
             failing.fail_next(1);
-            namespace
-                .commit_candidate(CommitCandidate::new(create_directory_request(name, name)))
-                .await
-                .expect("the commit's retry claims and replays its receipt");
+            commit_again_after_an_unknown_outcome(publisher_ref, name).await;
             Ok(UnitReport { value, basis })
         })
         .await;

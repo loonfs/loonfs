@@ -1364,8 +1364,11 @@ async fn http_move_with_preconditions_rejects_a_bumped_destination_revision() {
     harness.server.abort();
 }
 
+/// Checks that a path write whose WAL put fails without an answer returns
+/// `outcome_unknown`, and that the same write sent again with its commit ID
+/// commits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn http_path_mutation_retries_a_lost_wal_put() {
+async fn http_path_mutation_sent_again_after_a_lost_wal_put_commits() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = namespace_id("demo");
     let failures = Arc::new(FailStore::matching(
@@ -1379,11 +1382,19 @@ async fn http_path_mutation_retries_a_lost_wal_put() {
 
     let harness = start_server(store, temp_dir.path(), "server-writer").await;
     let target = NamespacePath::parse("demo", "/notes/race.txt").expect("target");
+    let mut options = replace_file_options();
+    options.commit.commit_id = Some(CommitId::parse("lost-wal-put").expect("commit id"));
+    let error = harness
+        .client
+        .put_file_with_options(&target, b"race", &options)
+        .await
+        .expect_err("the WAL put fails without an answer");
+    assert_eq!(error.code(), Some(ErrorCode::OutcomeUnknown));
     let result = harness
         .client
-        .put_file_with_options(&target, b"race", &replace_file_options())
+        .put_file_with_options(&target, b"race", &options)
         .await
-        .expect("path write retries the lost WAL put");
+        .expect("the path write sent again commits");
     assert_eq!(result.committed_seq, CommitSeq(1));
     assert_eq!(failures.attempts(), 2);
 
