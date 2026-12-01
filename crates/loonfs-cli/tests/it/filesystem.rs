@@ -1128,7 +1128,7 @@ fn embedded_profile_namespace_fork_reads_shared_content_and_diverges() {
             "created_at_ms": json_data(&fork)["created_at_ms"],
             "created_by": "loonfs-cli",
             "fork_basis": {
-                "source_namespace_id": "demo",
+                "parent_namespace_id": "demo",
                 "fork_point_seq": 1,
                 "fork_point_snapshot_id": json_data(&fork)["fork_basis"]["fork_point_snapshot_id"]
             },
