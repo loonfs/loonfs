@@ -784,7 +784,7 @@ Because these routes read the current manifest, they reflect the index's last pu
 
 `GET /v0/maintenance/namespaces/{ns}/due` returns the maintenance that the namespace's writer has due, so a scheduler sends a job only to a namespace that has work due, and reads from the report when to read it again for one that doesn't. The report is a read. It claims nothing, opens no writer session, and writes nothing to the store. It reads the namespace's current manifest and WAL tail from the store whether or not the server has a writer session for the namespace, so it costs the same either way. For a namespace with a retention window, the report also reads the first commit above the floor, which settles the retention advance's state, and no other commit, so its cost doesn't grow with the commits that an advance would pass. For an idle namespace without a window whose current manifest is in the server's manifest cache, the report costs 6 requests (4 GETs, a HEAD and a LIST). On a server whose configuration includes the grep index, the check of index work loads the namespace's newest manifest again, which adds 3 requests (2 GETs and a LIST, so 9 in all), and for an active index it also reads the change feed above the index's sequence. A missing or `initializing` namespace returns `404 namespace_not_found`, and a deleted or retired namespace returns `410 namespace_deleted`.
 
-The report has one field for each kind of work. An item with a time reports when it becomes due as a Unix time in milliseconds on the server's clock (`due_at_ms`), like a job's `next_due_at_ms`, and an item tagged `due` can have these states (clients MUST tolerate unknown values):
+The report has one field for each kind of work. An item with a time reports when it becomes due as a Unix time in milliseconds on the server's clock (`due_at_ms`), like a `retention` job's `next_due_at_ms`, and an item tagged `due` can have these states (clients MUST tolerate unknown values):
 
 | Field | States | Job that does the work |
 | --- | --- | --- |
@@ -805,7 +805,7 @@ A `retention_advance` time that isn't in the future means that a commit in the W
 
 | `kind` | Fields | Result |
 | --- | --- | --- |
-| `metadata` | Optional `max_wal_tail_objects` | `outcome`, `compaction_units`, and optional `skipped` and `next_due_at_ms` |
+| `metadata` | Optional `max_wal_tail_objects` | `outcome` (`caught_up`, `due`, or `due_at` with `due_at_ms`), `compaction_units`, and optional `skipped` |
 | `gc` | None | Collection summary |
 | `retention` | Optional `target` | `retention_floor_seq`, and optional `next_due_at_ms` |
 | `retention_window` | Optional `retention_window_ms` | `retention_window_ms` when set (omitting it in the request clears the window) |
@@ -828,19 +828,22 @@ A `metadata` job [folds](glossary.md#fold) the WAL tail when due and then [compa
 - The job stops early after publishing 16 units, or after 3 consecutive refused units.
 - The server runs at most one fold and at most one compaction unit per namespace at a time. If one is already running (for example, started by the writer session), the job waits for it instead of duplicating work.
 
-The `metadata` response reports `compaction_units` (units published by this call) and `outcome`:
+The `metadata` response reports `compaction_units` (units published by this call) and `outcome`, an object tagged `kind` (clients MUST tolerate unknown kinds):
 
 - `caught_up`: nothing is due, and nothing can become due without a new commit. On a server whose `writer_builds` setting is off, a compaction unit can still be due, and the [due report](#due-maintenance) shows it.
-- `due`: more work remains or couldn't be confirmed (for example, the job stopped early, or the WAL tail is below the fold threshold and its oldest commit hasn't reached the [fold age](glossary.md#fold-age) yet). Callers run another `metadata` job later.
-
-When the outcome is `due` only because the tail waits for the fold age, the response includes `next_due_at_ms`, the Unix time in milliseconds at which the tail's oldest commit reaches that age (its `committed_at_ms` plus the fold age, on the server's clock), so a caller can send the next job then. The time is on the wall clock, because the process that reads it is usually another process. The field is omitted after `caught_up`, and after a `due` outcome with other work left, which a caller can run again at once.
+- `due`: more work remains or couldn't be confirmed (for example, the job stopped early). A caller can run another `metadata` job at once.
+- `due_at`: the only work left is a fold of a WAL tail that is below the fold threshold and whose oldest commit hasn't reached the [fold age](glossary.md#fold-age) yet. The outcome includes `due_at_ms`, the Unix time in milliseconds at which the tail's oldest commit reaches that age (its `committed_at_ms` plus the fold age, on the server's clock), so a caller can send the next job then. The time is on the wall clock, because the process that reads it is usually another process.
 
 ```json
-{"kind":"metadata","namespace_id":"demo","outcome":"caught_up","compaction_units":2}
+{"kind":"metadata","namespace_id":"demo","outcome":{"kind":"caught_up"},"compaction_units":2}
 ```
 
 ```json
-{"kind":"metadata","namespace_id":"demo","outcome":"due","compaction_units":0,"next_due_at_ms":1752624900000}
+{"kind":"metadata","namespace_id":"demo","outcome":{"kind":"due"},"compaction_units":16}
+```
+
+```json
+{"kind":"metadata","namespace_id":"demo","outcome":{"kind":"due_at","due_at_ms":1752624900000},"compaction_units":0}
 ```
 
 If any published unit hit a limit and skipped part of its work, the response includes `skipped` (each reason listed once in order of first encounter, omitted when empty, and clients MUST tolerate unknown values):
@@ -849,7 +852,7 @@ If any published unit hit a limit and skipped part of its work, the response inc
 | --- | --- | --- |
 | `expired_row_removal_walk_limit` | A base compaction skipped removing rows hidden by an expired deletion because walking kept inodes would have required more than 4,096 concurrent directory cursors ([Row retention during a base compaction](format.md#103-row-retention-during-a-base-compaction)). | Move part of the deeply nested tree closer to the root. The next base compaction of each family group removes the hidden rows once the walk fits. |
 
-Because compaction units can take minutes, the reference server exempts maintenance jobs from its request deadline. Clients send `run_maintenance_job` once (it's `not_idempotent`) and schedule another call after a `due` outcome.
+Because compaction units can take minutes, the reference server exempts maintenance jobs from its request deadline. Clients send `run_maintenance_job` once (it's `not_idempotent`) and schedule another call after a `due` or `due_at` outcome.
 
 In a `metadata` job, `max_wal_tail_objects` overrides the WAL-object fold threshold while the WAL-byte threshold and the [fold age](glossary.md#fold-age) still apply (0 or values above the write-rejection threshold return `invalid_request`). A tail below the count threshold still folds once its oldest commit is at least as old as the server's fold age (15 minutes by default, measured on the server's clock, see [Recovery material and maintenance policy](format.md#73-recovery-material-and-maintenance-policy)). Metadata jobs never prune replay history, which requires `kind: "retention"`.
 
@@ -1355,7 +1358,7 @@ Returns the metadata of one namespace without listing all namespaces. A missing 
 | `namespace_id` | Durable namespace ID. |
 | `created_at_ms` | Creation time in Unix milliseconds. |
 | `created_by` | Actor that created or forked the namespace. |
-| `fork_basis` | Present only on forks. Records `source_namespace_id`, `fork_point_seq` (the source sequence captured), `fork_point_snapshot_id` (keeps the fork's state at the fork point readable), and `rebased_from` on rebase forks ([`POST /forks`](#613-post-forks)). |
+| `fork_basis` | Present only on forks. Records `parent_namespace_id`, `fork_point_seq` (the source sequence captured), `fork_point_snapshot_id` (keeps the fork's state at the fork point readable), and `rebased_from` on rebase forks ([`POST /forks`](#613-post-forks)). |
 | `pool_id` | The namespace's [pool](glossary.md#pool), under whose prefix content objects and upload records are stored ([File contents and ownership](format.md#15-file-contents-and-ownership)). Generated on create, inherited on fork. |
 | `head_seq` | Current visible commit sequence. |
 | `retention_floor_seq` | Current retention floor. Change-feed requests with `after_seq >= retention_floor_seq` succeed. |
@@ -1378,7 +1381,7 @@ The maintenance endpoint `GET /v0/maintenance/namespaces/{ns}/diagnostics` retur
 | `namespace_id` | Durable namespace ID. |
 | `created_at_ms` | Creation time in Unix milliseconds. |
 | `created_by` | Actor that created or forked the namespace. |
-| `fork_basis` | Present only on forks (`source_namespace_id`, `fork_point_seq`, `fork_point_snapshot_id`, and optional `rebased_from`). |
+| `fork_basis` | Present only on forks (`parent_namespace_id`, `fork_point_seq`, `fork_point_snapshot_id`, and optional `rebased_from`). |
 | `head_seq` | Current visible commit sequence. |
 | `retention_floor_seq` | Current retention floor. |
 | `current_manifest_no` | Current manifest number, present from namespace creation. |
@@ -2547,7 +2550,7 @@ Loonfs-Context: service
   "created_at_ms": 1752625000000,
   "created_by": "usr_8f3c",
   "fork_basis": {
-    "source_namespace_id": "demo",
+    "parent_namespace_id": "demo",
     "fork_point_seq": 418,
     "fork_point_snapshot_id": "snp_0000000000001bk81xx02a36fb"
   },
@@ -2561,7 +2564,7 @@ Loonfs-Context: service
 
 | Field | Meaning |
 | --- | --- |
-| `source_namespace_id` | Source namespace captured by the fork. |
+| `parent_namespace_id` | Parent namespace captured by the fork. |
 | `fork_point_seq` | Source sequence captured as the fork point. |
 | `fork_point_snapshot_id` | Fork snapshot on this namespace pinning its state at `fork_point_seq` (readable via `snapshot_id`, see [Snapshots](#snapshots)). |
 | `rebased_from` | Present only on rebase forks created by [`POST /rebases`](#616-post-rebases) (never by this route), recording the rebased fork (`source_namespace_id`) and starting sequence (`resume_after_seq`). |
@@ -2797,7 +2800,7 @@ Loonfs-Context: service
   "created_at_ms": 1752625200000,
   "created_by": "usr_8f3c",
   "fork_basis": {
-    "source_namespace_id": "demo",
+    "parent_namespace_id": "demo",
     "fork_point_seq": 431,
     "fork_point_snapshot_id": "snp_0000000000001b82r3jhza68dy",
     "rebased_from": {"source_namespace_id": "demo-branch", "resume_after_seq": 418}
@@ -2866,7 +2869,7 @@ Loonfs-Context: service
     "created_at_ms": 1752625200000,
     "created_by": "usr_8f3c",
     "fork_basis": {
-      "source_namespace_id": "demo",
+      "parent_namespace_id": "demo",
       "fork_point_seq": 431,
       "fork_point_snapshot_id": "snp_0000000000001b82r3jhza68dy",
       "rebased_from": {"source_namespace_id": "demo-branch", "resume_after_seq": 418}

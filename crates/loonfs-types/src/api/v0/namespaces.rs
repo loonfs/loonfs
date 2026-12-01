@@ -93,13 +93,13 @@ pub struct ListNamespacesResponse {
     pub next_cursor: Option<String>,
 }
 
-/// The source namespace and sequence that a forked namespace started from.
+/// The parent namespace and sequence that a forked namespace started from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct NamespaceForkBasis {
     /// The namespace that the fork was taken from.
-    pub source_namespace_id: NamespaceId,
-    /// The source namespace's sequence that the fork captured.
+    pub parent_namespace_id: NamespaceId,
+    /// The parent namespace's sequence that the fork captured.
     pub fork_point_seq: CommitSeq,
     /// The fork point snapshot, which keeps this namespace's state at `fork_point_seq` readable.
     /// That state is the source's state at the fork point. A read of this namespace accepts the

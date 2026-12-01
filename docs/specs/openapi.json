@@ -4168,12 +4168,78 @@
         "type": "string"
       },
       "MetadataMaintenanceOutcome": {
-        "description": "Whether metadata maintenance left work due for a namespace.",
-        "enum": [
-          "caught_up",
-          "due"
+        "description": "Whether metadata maintenance left work due for a namespace.\n\nA newer server can return an outcome that isn't listed here.",
+        "discriminator": {
+          "mapping": {
+            "caught_up": "#/components/schemas/MetadataMaintenanceOutcomeCaughtUp",
+            "due": "#/components/schemas/MetadataMaintenanceOutcomeDue",
+            "due_at": "#/components/schemas/MetadataMaintenanceOutcomeDueAt"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/MetadataMaintenanceOutcomeCaughtUp"
+          },
+          {
+            "$ref": "#/components/schemas/MetadataMaintenanceOutcomeDue"
+          },
+          {
+            "$ref": "#/components/schemas/MetadataMaintenanceOutcomeDueAt"
+          }
+        ]
+      },
+      "MetadataMaintenanceOutcomeCaughtUp": {
+        "description": "Nothing is due now, and nothing can become due without a new commit. On a server whose\n`writer_builds` setting is off, a compaction unit can still be due.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "caught_up"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
         ],
-        "type": "string"
+        "type": "object"
+      },
+      "MetadataMaintenanceOutcomeDue": {
+        "description": "Work is still due now, or the job couldn't tell. Another job continues the work at once.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "due"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "MetadataMaintenanceOutcomeDueAt": {
+        "description": "The only work left is a fold of the WAL tail, which becomes due when the tail's oldest\ncommit reaches the fold age at `due_at_ms`.",
+        "properties": {
+          "due_at_ms": {
+            "description": "A Unix time in milliseconds on the server's clock, which is the oldest commit's\n`committed_at_ms` plus the fold age.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "kind": {
+            "enum": [
+              "due_at"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "due_at_ms",
+          "kind"
+        ],
+        "type": "object"
       },
       "MetadataRowFamily": {
         "description": "Selects a metadata row family and its durable lookup ordering.\n\nSee [metadata rows and row keys](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a6-metadata-rows-and-row-keys).",
@@ -4344,27 +4410,27 @@
         "type": "object"
       },
       "NamespaceForkBasis": {
-        "description": "The source namespace and sequence that a forked namespace started from.",
+        "description": "The parent namespace and sequence that a forked namespace started from.",
         "properties": {
           "fork_point_seq": {
             "$ref": "#/components/schemas/CommitSeq",
-            "description": "The source namespace's sequence that the fork captured."
+            "description": "The parent namespace's sequence that the fork captured."
           },
           "fork_point_snapshot_id": {
             "$ref": "#/components/schemas/SnapshotId",
             "description": "The fork point snapshot, which keeps this namespace's state at `fork_point_seq` readable.\nThat state is the source's state at the fork point. A read of this namespace accepts the\nID as `snapshot_id`."
           },
+          "parent_namespace_id": {
+            "$ref": "#/components/schemas/NamespaceId",
+            "description": "The namespace that the fork was taken from."
+          },
           "rebased_from": {
             "$ref": "#/components/schemas/NamespaceRebasedFrom",
             "description": "The fork whose unmerged commits a rebase replays into this namespace. Only a namespace that\na rebase created has this field."
-          },
-          "source_namespace_id": {
-            "$ref": "#/components/schemas/NamespaceId",
-            "description": "The namespace that the fork was taken from."
           }
         },
         "required": [
-          "source_namespace_id",
+          "parent_namespace_id",
           "fork_point_seq",
           "fork_point_snapshot_id"
         ],
@@ -5579,12 +5645,6 @@
           "namespace_id": {
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The namespace that this job maintained."
-          },
-          "next_due_at_ms": {
-            "description": "The time at which the WAL tail's oldest commit reaches the fold age, in Unix milliseconds\non the server's clock (the commit's `committed_at_ms` plus the fold age), when the outcome\nis `due` only because the tail waits for that age. It's absent when the outcome is\n`caught_up`, because nothing becomes due without a new commit, and when other work is due\nnow.",
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
           },
           "outcome": {
             "$ref": "#/components/schemas/MetadataMaintenanceOutcome",

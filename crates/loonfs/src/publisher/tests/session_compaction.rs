@@ -577,12 +577,8 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
             .await
             .expect("the metadata call");
         assert_eq!(
-            (
-                response.outcome,
-                response.compaction_units,
-                response.next_due_at_ms
-            ),
-            (crate::MetadataMaintenanceOutcome::CaughtUp, 0, None),
+            (response.outcome, response.compaction_units),
+            (crate::MetadataMaintenanceOutcome::CaughtUp, 0),
             "write {write}"
         );
         let after = current_manifest(store.as_ref(), &namespace_id).await;
@@ -607,9 +603,11 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
         .maintain_metadata_while_due(&cancellation)
         .await
         .expect("the metadata call");
-    assert_eq!(response.outcome, crate::MetadataMaintenanceOutcome::Due);
     assert!(
-        response.next_due_at_ms.is_some(),
+        matches!(
+            response.outcome,
+            crate::MetadataMaintenanceOutcome::DueAt { .. }
+        ),
         "the tail waits for the fold age: {response:?}"
     );
     writer.shutdown().await.expect("shut down writer");

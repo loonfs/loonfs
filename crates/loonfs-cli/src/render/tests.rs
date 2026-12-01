@@ -664,10 +664,11 @@ fn maintenance_results_report_when_more_work_comes_due() {
         let metadata = human_maintenance_ran(&MaintenanceRan::new(
             RunMaintenanceJobResponse::Metadata(MetadataMaintenanceResponse {
                 namespace_id: namespace_id.clone(),
-                outcome: MetadataMaintenanceOutcome::Due,
+                outcome: next_due_at_ms.map_or(MetadataMaintenanceOutcome::Due, |due_at_ms| {
+                    MetadataMaintenanceOutcome::DueAt { due_at_ms }
+                }),
                 compaction_units: 0,
                 skipped: Vec::new(),
-                next_due_at_ms,
             }),
         ));
         let retention = human_maintenance_ran(&MaintenanceRan::after_retention(

@@ -96,11 +96,11 @@ impl Namespace<Writable> {
     /// and the server closes an idle session after
     /// `idle_session_close_after_ms`. It is
     /// [`MetadataMaintenanceOutcome::Due`] at a work limit, after refused units,
-    /// on cancellation, when a compaction unit does not finish,
-    /// or while a tail waits for the fold age. When the wait for the fold
-    /// age is the only work left, the response's `next_due_at_ms` is the time
-    /// on the runtime's wall clock at which the tail's oldest commit reaches
-    /// the fold age, its `committed_at_ms` plus
+    /// on cancellation, or when a compaction unit does not finish. When the
+    /// wait for the fold age is the only work left, it is
+    /// [`MetadataMaintenanceOutcome::DueAt`] at the time on the runtime's wall
+    /// clock at which the tail's oldest commit reaches the fold age, its
+    /// `committed_at_ms` plus
     /// [`RuntimeConfig::fold_age_ms`](crate::RuntimeConfig::fold_age_ms).
     pub async fn maintain_metadata_while_due_with_options(
         &self,
@@ -120,7 +120,6 @@ impl Namespace<Writable> {
                         outcome: MetadataMaintenanceOutcome::Due,
                         compaction_units: 0,
                         skipped: Vec::new(),
-                        next_due_at_ms: None,
                     });
                 }
                 fold = fold_when_due(&admitted, options) => fold?,
@@ -132,13 +131,9 @@ impl Namespace<Writable> {
                 } => (fold_due_at_ms, observed),
                 NamespaceFold::Folded(_) => (None, None),
             };
-            let mut response = admitted.compact_namespace(observed, cancellation).await?;
-            response.next_due_at_ms =
-                fold_due_at_ms.filter(|_| response.outcome == MetadataMaintenanceOutcome::CaughtUp);
-            if fold_due_at_ms.is_some() {
-                response.outcome = MetadataMaintenanceOutcome::Due;
-            }
-            Ok(response)
+            admitted
+                .compact_namespace(observed, fold_due_at_ms, cancellation)
+                .await
         };
         // Boxing erases the loop's nested unit futures. Without it, a host
         // that awaits this call inside its own scheduling futures exceeds

@@ -35,6 +35,7 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     named.tagged::<ExtensionSegmentChange>("kind", None);
     named.tagged::<InstallJobOutcome>("kind", Some("unknown"));
     named.tagged::<InstallRefusal>("kind", Some("unknown"));
+    named.tagged::<MetadataMaintenanceOutcome>("kind", Some("unknown"));
     named.tagged::<RunPoolMaintenanceJobRequest>("kind", None);
     named.tagged::<RunPoolMaintenanceJobResponse>("kind", Some("unknown"));
     named.tagged::<CompleteUploadBody>("mode", None);
@@ -51,7 +52,6 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     named.plain::<ErrorCause>("unknown");
     named.plain::<MergeBound>("unknown");
     named.plain::<GcSkippedWork>("unknown");
-    named.plain::<MetadataMaintenanceOutcome>("unknown");
     named.plain::<MetadataSkippedWork>("unknown");
     named.plain::<UploadMode>("unknown");
     named.object::<ErrorDetails>();

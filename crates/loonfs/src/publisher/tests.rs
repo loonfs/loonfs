@@ -2933,11 +2933,6 @@ async fn a_metadata_call_with_nothing_to_fold_takes_no_fold_permit() {
     .await
     .expect("the call doesn't wait for a fold permit")
     .expect("the metadata call");
-    assert_eq!(
-        maintained.outcome,
-        crate::MetadataMaintenanceOutcome::Due,
-        "the tail waits for its fold age"
-    );
     let oldest_commit_at_ms = writer
         .maintenance()
         .diagnostics(&namespace_id)
@@ -2946,8 +2941,10 @@ async fn a_metadata_call_with_nothing_to_fold_takes_no_fold_permit() {
         .wal_tail_oldest_commit_at_ms
         .expect("the tail has the commit");
     assert_eq!(
-        maintained.next_due_at_ms,
-        Some(oldest_commit_at_ms + crate::DEFAULT_FOLD_AGE_MS.get()),
+        maintained.outcome,
+        crate::MetadataMaintenanceOutcome::DueAt {
+            due_at_ms: oldest_commit_at_ms + crate::DEFAULT_FOLD_AGE_MS.get(),
+        },
         "the fold comes due on the wall clock when the oldest commit reaches the fold age"
     );
     drop(permits);
