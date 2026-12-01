@@ -800,23 +800,24 @@ fn openapi_publishes_the_due_report_as_an_idempotent_admin_read() {
     }
 }
 
-/// Checks that the release route is an idempotent `admin` operation in the
-/// maintenance API group that takes no body and returns the release's outcome.
+/// Checks that the close route is an idempotent `admin` operation in the
+/// maintenance API group that takes no body and returns the close's outcome.
 #[test]
-fn openapi_publishes_the_release_route_as_an_idempotent_admin_operation() {
+fn openapi_publishes_the_close_route_as_an_idempotent_admin_operation() {
     let spec: Value = serde_json::from_str(
         &std::fs::read_to_string(OPENAPI_JSON_PATH).expect("read static openapi json"),
     )
     .expect("parse openapi json");
-    let operation = &spec["paths"]["/v0/maintenance/namespaces/{namespace_id}/release"]["post"];
-    assert_eq!(operation["operationId"], "release_writer_session");
+    let operation =
+        &spec["paths"]["/v0/maintenance/namespaces/{namespace_id}/writer_session/close"]["post"];
+    assert_eq!(operation["operationId"], "close_writer_session");
     assert_eq!(operation["x-loonfs-scope"], "admin");
     assert_eq!(operation["x-loonfs-retry"], "idempotent");
     assert_eq!(operation["tags"], serde_json::json!(["maintenance"]));
     assert!(operation.get("requestBody").is_none());
     assert_eq!(
         operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/ReleaseWriterSessionResponse"
+        "#/components/schemas/CloseWriterSessionResponse"
     );
 }
 

@@ -82,7 +82,7 @@ pub struct HttpConfig {
     pub content_token_secret: SecretString,
     /// Milliseconds that a request runs before the HTTP API cancels it and
     /// returns 503 `outcome_unknown` with cause `deadline`. Content reads,
-    /// proxied uploads, maintenance jobs, the release of a writer
+    /// proxied uploads, maintenance jobs, the close of a writer
     /// session, and the store probe aren't cancelled.
     pub request_deadline_ms: u64,
     /// How the HTTP API authenticates requests.
@@ -243,7 +243,7 @@ impl HttpState {
 /// The handlers open a namespace's writable handle through these methods. An
 /// open returns the held handle while its session is open, and while it's
 /// fenced, so that every request for a namespace that another writer took
-/// returns `writer_fenced` until a release or the host's restart. When the
+/// returns `writer_fenced` until an explicit close or the host's restart. When the
 /// held session found its namespace deleted, the open drops the handle,
 /// waits for the old session's work to end, and opens the namespace again in
 /// a new session.
@@ -264,21 +264,21 @@ pub trait WriterSessions: Send + Sync {
     /// The close refuses new work through every clone of the session's
     /// handle with `writer_session_closed`, drains the admitted commits,
     /// cancels the compaction, waits for a running fold, and folds what is
-    /// left of the tail, which the report's `tail_folded` records. A release
+    /// left of the tail, which the report's `tail_folded` records. A call
     /// that arrives during a close of the session joins it and returns its
     /// report. An open that arrives during the close waits for it and then
     /// opens a new session, whose first publication claims the namespace
     /// back ([Writer topology and fencing](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#53-writer-topology-and-fencing)).
-    /// A session that another writer fenced isn't open, so the release
+    /// A session that another writer fenced isn't open, so the close
     /// drops it and returns `None`, and the next open starts a new session,
-    /// whose first publication claims the namespace. A release is the one
+    /// whose first publication claims the namespace. A close is the one
     /// call that lets a host write a namespace again after another writer
     /// took it. A session that its caller closed, or that
-    /// found its namespace deleted, is ending, so the release closes it as an
+    /// found its namespace deleted, is ending, so the close closes it as an
     /// open would, and the report shows that it wasn't open. Once the
-    /// runtime's shutdown has begun, a release returns `shutting_down` and
+    /// runtime's shutdown has begun, a call returns `shutting_down` and
     /// starts no close, because the shutdown closes every session.
-    fn release<'a>(
+    fn close<'a>(
         &'a self,
         namespace_id: &'a NamespaceId,
     ) -> BoxFuture<'a, loonfs::Result<Option<CloseNamespaceReport>>>;
@@ -465,8 +465,8 @@ impl HostState for () {
 /// another writer fenced the session, the table keeps it, and every open
 /// returns its handle, whose calls as the writer return `writer_fenced`
 /// without a request to the store. The host doesn't claim the namespace back.
-/// A fenced session keeps no position, and it stays until a release drops it
-/// (see [`WriterSessions::release`]) or the host stops. So when two hosts
+/// A fenced session keeps no position, and it stays until an explicit close drops it
+/// (see [`WriterSessions::close`]) or the host stops. So when two hosts
 /// receive one namespace's writes, the host that claimed last writes it, and
 /// the other returns `writer_fenced` with that host's writer block.
 /// A close, once it begins, runs in its own task to its end and then
@@ -592,8 +592,8 @@ impl<S: HostState> Namespaces<S> {
     /// running (see [`Self::begin_close`]), unless the runtime's shutdown has
     /// begun. Then it returns `shutting_down` and starts nothing, because the
     /// runtime's shutdown closes every session (see [`LoonFs::shutdown`]). An
-    /// open, a release and the scheduler's close of a session each close it
-    /// through this.
+    /// open, [`WriterSessions::close`] and the scheduler's close of a
+    /// session each close it through this.
     fn close_unless_shutting_down(
         &self,
         namespace_id: &NamespaceId,
@@ -673,7 +673,7 @@ impl<S: HostState> Namespaces<S> {
             let mut held = entry
                 .lock()
                 .expect("a held namespace lock should not be poisoned");
-            // A fenced session stays in the table until a release, and a
+            // A fenced session stays in the table until an explicit close, and a
             // step that ran since the caller looked may have found the fence.
             if held.handle.session_status() == NamespaceSessionStatus::Fenced
                 || !held.handle.is_exclusively_held()
@@ -694,7 +694,7 @@ impl<S: HostState> Namespaces<S> {
 
     /// Closes the held session without the idle close's checks, and joins a
     /// close that's running.
-    async fn release_held(
+    async fn close_held(
         &self,
         namespace_id: &NamespaceId,
     ) -> loonfs::Result<Option<CloseNamespaceReport>> {
@@ -707,11 +707,11 @@ impl<S: HostState> Namespaces<S> {
                 .lock()
                 .expect("a held namespace lock should not be poisoned");
             if let HeldSession::Fenced = held.session() {
-                // The session wrote nothing since its fence, so the release
+                // The session wrote nothing since its fence, so the close
                 // has nothing to close, and it drops the session.
                 drop(held);
                 handles.remove(namespace_id);
-                tracing::warn!(%namespace_id, "host released a fenced writer session");
+                tracing::warn!(%namespace_id, "host closed a fenced writer session");
                 return Ok(None);
             }
             self.close_unless_shutting_down(namespace_id, entry, &mut held)?
@@ -793,11 +793,11 @@ impl<S: HostState> WriterSessions for Namespaces<S> {
         self.open_held(namespace_id).boxed()
     }
 
-    fn release<'a>(
+    fn close<'a>(
         &'a self,
         namespace_id: &'a NamespaceId,
     ) -> BoxFuture<'a, loonfs::Result<Option<CloseNamespaceReport>>> {
-        self.release_held(namespace_id).boxed()
+        self.close_held(namespace_id).boxed()
     }
 
     fn close_if_unused(&self, namespace_id: &NamespaceId) {

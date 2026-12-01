@@ -1,5 +1,5 @@
 //! The due report of a namespace, the maintenance job handlers of a
-//! namespace and of a pool, and the release of a namespace's writer session.
+//! namespace and of a pool, and the close of a namespace's writer session.
 
 use super::error::ApiResponseError;
 use super::handlers_query::map_grep_error;
@@ -18,9 +18,9 @@ use loonfs::{
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
-    Context, DueMaintenanceResponse, ErrorCode, GcRequest, InstallBuild, InstallJobOutcome,
-    InstallRefusal, InstallRequest, InstallResponse, PoolId, ReleaseWriterSessionOutcome,
-    ReleaseWriterSessionResponse, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
+    CloseWriterSessionOutcome, CloseWriterSessionResponse, Context, DueMaintenanceResponse,
+    ErrorCode, GcRequest, InstallBuild, InstallJobOutcome, InstallRefusal, InstallRequest,
+    InstallResponse, PoolId, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
     RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
 };
 use std::sync::Arc;
@@ -284,36 +284,36 @@ async fn validate_extension_change(
     feature = "openapi",
     utoipa::path(
         post,
-        operation_id = "release_writer_session",
+        operation_id = "close_writer_session",
         extensions(
             ("x-loonfs-retry" = json!("idempotent")),
             ("x-loonfs-scope" = json!("admin")),
             ("x-fern-sdk-group-name" = json!(["maintenance", "writerSession"])),
-            ("x-fern-sdk-method-name" = json!("release")),
-            ("x-fern-request-name" = json!("ReleaseWriterSessionRequest")),
+            ("x-fern-sdk-method-name" = json!("close")),
+            ("x-fern-request-name" = json!("CloseWriterSessionRequest")),
         ),
-        path = "/v0/maintenance/namespaces/{namespace_id}/release",
+        path = "/v0/maintenance/namespaces/{namespace_id}/writer_session/close",
         tag = "maintenance",
-        summary = "Release the namespace's writer session",
-        description = "Closes this server's writer session of the namespace, for a planned move of the namespace to another server. The server refuses new work through the session, waits for the commits that the session admitted and for a running fold, cancels the session's metadata compaction, and then folds the commits left in the session's WAL tail, so the next writer doesn't replay them. The release never claims the namespace. It folds only from the position that the session keeps, under the session's writer epoch, so a session whose tail has no commit, or that has no position (it hasn't published since it opened, or it dropped its position after a put whose outcome is unknown or a failed load), closes without a store request, and reports `tail_folded` as `false` when it had no position. A request that already had the session's handle fails with 503 `writer_session_closed`. A request that arrives during the release waits for it and then opens a new session, and that session's first publication claims the namespace back, as does any later request to this server that claims (a write, a maintenance job, a grep index enable or disable, a deletion, a snapshot that folds, or an operation of this server's maintenance round when the server sends operations), so stop every such request to this server before you release it. The response's `outcome` is `released`, with the commits that the release waited for and whether it left the tail folded (`tail_folded`), when the server had an open writer session for the namespace and closed it, and `not_writer` when it had none (including a namespace that doesn't exist), or when another writer had fenced the session. The release drops a fenced session, so this server's next write opens a new session, which claims the namespace. A release that arrives while another runs joins it and returns its outcome, and a release sent after it ended returns `not_writer`. A release that reaches the server during its shutdown returns 503 `shutting_down` and closes nothing, because the shutdown closes every session. If the connection ends while the release runs, the close goes on to its end.",
+        summary = "Close the namespace's writer session",
+        description = "Closes this server's writer session of the namespace, for a planned move of the namespace to another server. The server refuses new work through the session, waits for the commits that the session admitted and for a running fold, cancels the session's metadata compaction, and then folds the commits left in the session's WAL tail, so the next writer doesn't replay them. The close never claims the namespace. It folds only from the position that the session keeps, under the session's writer epoch, so a session whose tail has no commit, or that has no position (it hasn't published since it opened, or it dropped its position after a put whose outcome is unknown or a failed load), closes without a store request, and reports `tail_folded` as `false` when it had no position. A request that already had the session's handle fails with 503 `writer_session_closed`. A request that arrives during the close waits for it and then opens a new session, and that session's first publication claims the namespace back, as does any later request to this server that claims (a write, a maintenance job, a grep index enable or disable, a deletion, a snapshot that folds, or an operation of this server's maintenance round when the server sends operations), so stop every such request to this server before you close the session. The response's `outcome` is `closed`, with the commits that the close waited for and whether it left the tail folded (`tail_folded`), when the server had an open writer session for the namespace and closed it, and `not_open` when it had none (including a namespace that doesn't exist), or when another writer had fenced the session. Closing a fenced session drops it, so this server's next write opens a new session, which claims the namespace. A request that arrives while another's close runs joins it and returns its outcome, and a request sent after it ended returns `not_open`. A request that reaches the server during its shutdown returns 503 `shutting_down` and closes nothing, because the shutdown closes every session. If the connection ends while the close runs, the close goes on to its end.",
         params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace ID.")),
         responses(
-            (status = 200, description = "Writer session released, or none to release", body = ReleaseWriterSessionResponse),
+            (status = 200, description = "Writer session closed, or none to close", body = CloseWriterSessionResponse),
             (status = 400, description = "Invalid namespace ID, or a request body", body = ErrorResponse),
             (status = 401, description = "Unauthorized", body = ErrorResponse),
             crate::http::openapi::UnavailableResponses
         )
     )
 )]
-pub(super) async fn release_writer_session(
+pub(super) async fn close_writer_session(
     State(state): State<Arc<HttpState>>,
     NamespaceIdPath(namespace_id): NamespaceIdPath,
     AppQuery(_): AppQuery<NoQuery>,
     NoBody: NoBody,
-) -> Result<Json<ReleaseWriterSessionResponse>, ApiResponseError> {
+) -> Result<Json<CloseWriterSessionResponse>, ApiResponseError> {
     let report = state
         .namespaces
-        .release(&namespace_id)
+        .close(&namespace_id)
         .await
         .map_err(ApiResponseError::runtime)?;
     // A session that another writer fenced, before the release or during its
@@ -327,14 +327,14 @@ pub(super) async fn release_writer_session(
                     tail_folded,
                 }),
             fenced: false,
-        }) => ReleaseWriterSessionOutcome::Released {
+        }) => CloseWriterSessionOutcome::Closed {
             drained_commits: u64::try_from(drained_commits)
                 .expect("a count of admitted commits should fit in a u64"),
             tail_folded,
         },
-        Some(CloseNamespaceReport { .. }) | None => ReleaseWriterSessionOutcome::NotWriter,
+        Some(CloseNamespaceReport { .. }) | None => CloseWriterSessionOutcome::NotOpen,
     };
-    Ok(Json(ReleaseWriterSessionResponse {
+    Ok(Json(CloseWriterSessionResponse {
         namespace_id,
         outcome,
     }))

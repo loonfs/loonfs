@@ -305,9 +305,9 @@ async fn http_put_conflict_stands_when_retention_trimmed_the_committed_seq() {
     // so the test releases that session, as a deployment does.
     harness
         .client
-        .release_writer_session(&namespace)
+        .close_writer_session(&namespace)
         .await
-        .expect("release the server's session");
+        .expect("close the server's session");
     assert!(
         advanced.retention_floor_seq >= first.committed_seq,
         "the floor must cover the commit for this to test anything: floor {:?}, commit {:?}",
@@ -603,9 +603,9 @@ async fn two_servers_share_one_store_and_the_displaced_server_stays_fenced() {
     // A release drops server A's fenced session, and server A's next write
     // claims the namespace in a new session.
     client_a
-        .release_writer_session(&namespace_id("demo"))
+        .close_writer_session(&namespace_id("demo"))
         .await
-        .expect("release server a's fenced session");
+        .expect("close server a's fenced session");
     client_a
         .put_file_with_options(
             &host_c_target,

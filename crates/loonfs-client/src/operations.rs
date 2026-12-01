@@ -3,8 +3,8 @@
 //! Each constant's name is an OpenAPI operation ID in upper case. The client sends an operation once when
 //! its `x-loonfs-retry` class is `not_idempotent`, and retries every other operation. A content
 //! transfer retries without the operation deadline, because a large body can take longer than
-//! the deadline to send. A release of a writer session retries without it too, because the
-//! server runs the release's drain without its request deadline, and a release sent again joins
+//! the deadline to send. A close of a writer session retries without it too, because the
+//! server runs the close's drain without its request deadline, and a request sent again joins
 //! the drain that's running. A body that the client streams is sent once whatever the policy, because
 //! a stream can't be replayed. A streamed response is retried until its head arrives, because no
 //! byte of its body has been read before then.
@@ -91,8 +91,7 @@ pub(crate) const LIST_SNAPSHOT_RECORDS: Operation = Operation::retry(Method::GET
 pub(crate) const GET_SNAPSHOT_RECORD: Operation = Operation::retry(Method::GET);
 pub(crate) const RUN_MAINTENANCE_JOB: Operation = Operation::once(Method::POST);
 pub(crate) const RUN_POOL_MAINTENANCE_JOB: Operation = Operation::once(Method::POST);
-pub(crate) const RELEASE_WRITER_SESSION: Operation =
-    Operation::retry_without_deadline(Method::POST);
+pub(crate) const CLOSE_WRITER_SESSION: Operation = Operation::retry_without_deadline(Method::POST);
 pub(crate) const PROBE_STORE: Operation = Operation::once(Method::POST);
 pub(crate) const GREP: Operation = Operation::retry(Method::GET);
 pub(crate) const GET_GREP_INDEX: Operation = Operation::retry(Method::GET);
@@ -157,7 +156,7 @@ mod tests {
         ("get_snapshot_record", GET_SNAPSHOT_RECORD),
         ("run_maintenance_job", RUN_MAINTENANCE_JOB),
         ("run_pool_maintenance_job", RUN_POOL_MAINTENANCE_JOB),
-        ("release_writer_session", RELEASE_WRITER_SESSION),
+        ("close_writer_session", CLOSE_WRITER_SESSION),
         ("probe_store", PROBE_STORE),
         ("grep", GREP),
         ("get_grep_index", GET_GREP_INDEX),

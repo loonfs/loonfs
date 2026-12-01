@@ -413,15 +413,15 @@ pub enum RunPoolMaintenanceJobResponse {
     Unknown,
 }
 
-/// The result of releasing the server's writer session of a namespace.
+/// The result of closing the server's writer session of a namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct ReleaseWriterSessionResponse {
-    /// The namespace whose writer session the request released.
+pub struct CloseWriterSessionResponse {
+    /// The namespace whose writer session the request closed.
     pub namespace_id: NamespaceId,
     /// Whether the server had an open writer session for the namespace and closed it.
     #[serde(flatten)]
-    pub outcome: ReleaseWriterSessionOutcome,
+    pub outcome: CloseWriterSessionOutcome,
 }
 
 /// Whether the server had an open writer session for the namespace and closed it.
@@ -430,25 +430,25 @@ pub struct ReleaseWriterSessionResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "outcome", rename_all = "snake_case")]
-pub enum ReleaseWriterSessionOutcome {
+pub enum CloseWriterSessionOutcome {
     /// The server had an open writer session for the namespace and closed it.
-    Released {
-        /// The number of commits that the session had admitted and that the release waited for.
+    Closed {
+        /// The number of commits that the session had admitted and that the close waited for.
         drained_commits: u64,
-        /// Whether the release left the namespace's WAL tail folded, so the next writer replays
-        /// no commit of this server. `false` when the release's fold failed, and when the
-        /// session had no position or lost its writer epoch, so the release didn't fold. A
+        /// Whether the close left the namespace's WAL tail folded, so the next writer replays
+        /// no commit of this server. `false` when the close's fold failed, and when the
+        /// session had no position or lost its writer epoch, so the close didn't fold. A
         /// session has no position when it hasn't published since it opened, or when it dropped
         /// its position after a put whose outcome is unknown or a failed load. The move is safe
         /// either way, because the next writer's claim fences this server, and that writer
-        /// replays the tail that the release left.
+        /// replays the tail that the close left.
         tail_folded: bool,
     },
     /// The server had no open writer session for the namespace, or another writer fenced the
-    /// session before the release or during it. A release that finds no session changes
-    /// nothing, and a release that finds a fenced session drops it, so the server's next write
+    /// session before the close or during it. A close that finds no session changes
+    /// nothing, and a close that finds a fenced session drops it, so the server's next write
     /// opens a new session, which claims the namespace.
-    NotWriter,
+    NotOpen,
     /// An outcome from a newer server.
     #[serde(other)]
     Unknown,
