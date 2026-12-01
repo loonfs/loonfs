@@ -190,7 +190,7 @@ async fn a_fenced_session_cancels_its_compaction_unit_and_records_one_displaceme
     let (writer, old, recorder) = superseded_session(store).await;
     let publisher = &old.session().publisher;
     assert!(!publisher.stop.is_cancelled());
-    assert_eq!(counter(&recorder, "loonfs.publisher.displacements"), 0);
+    assert_eq!(counter(&recorder, "loonfs.publisher.sessions_fenced"), 0);
     discover_fence(&old).await;
     assert!(
         publisher.stop.is_cancelled(),
@@ -199,7 +199,7 @@ async fn a_fenced_session_cancels_its_compaction_unit_and_records_one_displaceme
     // A later unit of the fenced session finds the same fence, and the
     // session's displacement stays recorded once.
     discover_fence(&old).await;
-    assert_eq!(counter(&recorder, "loonfs.publisher.displacements"), 1);
+    assert_eq!(counter(&recorder, "loonfs.publisher.sessions_fenced"), 1);
     writer.shutdown().await.expect("shutdown");
 }
 
@@ -342,7 +342,7 @@ async fn a_fold_that_loses_its_put_to_a_claim_is_fenced_and_records_one_displace
     let error = old.fold_wal().await.expect_err("the fold loses its put");
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
     assert!(publisher.stop.is_cancelled());
-    assert_eq!(counter(&recorder, "loonfs.publisher.displacements"), 1);
+    assert_eq!(counter(&recorder, "loonfs.publisher.sessions_fenced"), 1);
     writer.shutdown().await.expect("shutdown");
 }
 
@@ -403,6 +403,6 @@ async fn a_compaction_unit_that_loses_its_put_to_a_claim_is_fenced_and_records_o
         "the compaction unit failed, not a fold"
     );
     assert!(publisher.stop.is_cancelled());
-    assert_eq!(counter(&recorder, "loonfs.publisher.displacements"), 1);
+    assert_eq!(counter(&recorder, "loonfs.publisher.sessions_fenced"), 1);
     writer.shutdown().await.expect("shutdown");
 }

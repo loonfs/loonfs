@@ -68,7 +68,7 @@ pub(crate) struct PublisherInstruments {
     queued_candidates: CountGauge,
     sessions_open: Arc<dyn GaugeHandle>,
     panics: Arc<dyn CounterHandle>,
-    displacements: Arc<dyn CounterHandle>,
+    sessions_fenced: Arc<dyn CounterHandle>,
     publishes: LabeledCounters<PublishOutcome>,
 }
 
@@ -139,8 +139,8 @@ impl PublisherInstruments {
                 "Publisher tasks that panicked",
                 &[],
             ),
-            displacements: recorder.register_counter(
-                "loonfs.publisher.displacements",
+            sessions_fenced: recorder.register_counter(
+                "loonfs.publisher.sessions_fenced",
                 "Writer sessions that found another writer's newer epoch and were fenced",
                 &[],
             ),
@@ -182,8 +182,8 @@ impl PublisherInstruments {
     }
 
     /// Reports one writer session that another writer fenced.
-    pub(crate) fn displacement(&self) {
-        self.displacements.increment(1);
+    pub(crate) fn session_fenced(&self) {
+        self.sessions_fenced.increment(1);
     }
 
     /// Reports one batch taken for publication.
