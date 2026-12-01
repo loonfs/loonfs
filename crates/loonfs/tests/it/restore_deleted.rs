@@ -796,7 +796,7 @@ async fn a_deleted_file_keeps_its_newest_revision_at_the_floor_and_a_restore_bri
         .advance_retention_floor_with_options(
             &namespace_id,
             &AdvanceRetentionFloorOptions {
-                target: RetentionTarget::Seq(newest_seq),
+                target: RetentionTarget::Seq { to_seq: newest_seq },
             },
         )
         .await

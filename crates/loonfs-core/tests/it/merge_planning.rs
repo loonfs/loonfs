@@ -11,7 +11,6 @@ use loonfs_core::test_support::{
 };
 use loonfs_core::{
     CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, NamespaceWriterEngine,
-    RetentionTarget,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::{attribute_key, attribute_text, namespace_id};
@@ -19,7 +18,7 @@ use loonfs_types::options::StatOptions;
 use loonfs_types::{
     AbsolutePath, AccessGrants, AccessRight, AccessRights, Commit, CommitId, CommitSeq, ErrorCode,
     InodeId, Merge, MergeConflictKind, NamespaceId, NextMergeRangeOutcome, NextMergeRangeResponse,
-    PathEntry, PrincipalId, Subject,
+    PathEntry, PrincipalId, RetentionTarget, Subject,
 };
 use std::assert_matches;
 use tempfile::TempDir;
@@ -301,7 +300,7 @@ impl Family {
         let fixture = namespace_fixture(&self.store, namespace_id, &self.writer);
         fixture.folded_manifest().await.expect("fold");
         fixture
-            .advance_retention_floor(RetentionTarget::Head)
+            .advance_retention_floor(RetentionTarget::Head {})
             .await
             .expect("advance the floor")
             .retention_floor_seq

@@ -246,7 +246,7 @@ async fn a_base_rebuild_drops_what_the_floor_covers_and_keeps_what_it_does_not()
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance floor");
     let floor = advanced.retention_floor_seq;

@@ -341,7 +341,7 @@ async fn namespace_status_and_change_feed_report_the_floor_at_the_head_after_an_
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance retention");
 

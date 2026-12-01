@@ -165,7 +165,7 @@ async fn a_diff_below_the_floor_returns_its_from_seq_and_the_floor() {
         .await
         .expect("fold the writes");
     let floor = other_writer
-        .advance_retention_floor(loonfs_core::RetentionTarget::Head)
+        .advance_retention_floor(loonfs_types::RetentionTarget::Head {})
         .await
         .expect("advance the floor")
         .retention_floor_seq;

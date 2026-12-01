@@ -393,7 +393,7 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
     /// [`NamespaceCommitEngine::advance_retention_floor_alone`](crate::publish::NamespaceCommitEngine::advance_retention_floor_alone)).
     pub async fn advance_retention_floor(
         &self,
-        target: crate::manifest::RetentionTarget,
+        target: loonfs_types::RetentionTarget,
     ) -> Result<loonfs_types::AdvanceRetentionResponse> {
         let planned = &self
             .namespace

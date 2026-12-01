@@ -81,7 +81,9 @@ async fn expire_old(store: &SharedObjectStore) -> (String, String) {
         .await
         .expect("fold the deletion");
     let advanced = other_writer
-        .advance_retention_floor(loonfs_core::RetentionTarget::Seq(deletion.committed_seq))
+        .advance_retention_floor(loonfs_types::RetentionTarget::Seq {
+            to_seq: deletion.committed_seq,
+        })
         .await
         .expect("advance the floor to the deletion");
     assert_eq!(advanced.retention_floor_seq, deletion.committed_seq);

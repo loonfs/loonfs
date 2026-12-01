@@ -578,8 +578,18 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
         (
             CommitSeq(1),
             [
-                (RetentionTarget::Seq(CommitSeq(0)), false),
-                (RetentionTarget::Seq(CommitSeq(1)), false),
+                (
+                    RetentionTarget::Seq {
+                        to_seq: CommitSeq(0),
+                    },
+                    false,
+                ),
+                (
+                    RetentionTarget::Seq {
+                        to_seq: CommitSeq(1),
+                    },
+                    false,
+                ),
                 // The scan reads commit 2 from the commits segment, and
                 // commit 2 is later than the cutoff.
                 (RetentionTarget::Cutoff { cutoff_at_ms: 0 }, true),
@@ -588,8 +598,13 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
         (
             CommitSeq(2),
             [
-                (RetentionTarget::Head, false),
-                (RetentionTarget::Seq(CommitSeq(u64::MAX)), false),
+                (RetentionTarget::Head {}, false),
+                (
+                    RetentionTarget::Seq {
+                        to_seq: CommitSeq(u64::MAX),
+                    },
+                    false,
+                ),
                 // No folded commit is above the head, so the scan reads no
                 // segment.
                 (
@@ -608,7 +623,7 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
         clock
             .past_the_grace_window(advancing.advance_retention_floor_with_options(
                 &AdvanceRetentionFloorOptions {
-                    target: RetentionTarget::Seq(floor),
+                    target: RetentionTarget::Seq { to_seq: floor },
                 },
             ))
             .await
@@ -742,31 +757,37 @@ async fn a_window_advance_reports_when_the_next_one_moves_the_floor() {
     // At day 12.5, the window's cutoff is day 10.5, so the walk passes
     // commit 1 and stops at commit 2, which is a window old at day 13.
     clock.set_ms(25 * DAY_MS / 2);
-    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
     assert_eq!(advanced.next_due_at_ms, Some(13 * DAY_MS));
     // A sequence target at the floor reads no commit, so the next advance
     // may be due now.
-    let advanced = advance_toward(&session, RetentionTarget::Seq(CommitSeq(1))).await;
+    let advanced = advance_toward(
+        &session,
+        RetentionTarget::Seq {
+            to_seq: CommitSeq(1),
+        },
+    )
+    .await;
     assert_eq!(advanced.next_due_at_ms, Some(25 * DAY_MS / 2));
     // At day 13.5, the walk passes commit 2 and reaches the head, and the
     // session's tail has no commit, so nothing is due before a new commit.
     clock.set_ms(27 * DAY_MS / 2);
-    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
     assert_eq!(advanced.next_due_at_ms, None);
     // Commit 3 stays in the tail, and the advance dates it from the session's
     // position, so it is a window old at day 15.5.
     let actor = loonfs_test_support::test_actor();
     session.put_file("/c", b"body", &actor).await.expect("put");
-    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
     assert_eq!(advanced.next_due_at_ms, Some(31 * DAY_MS / 2));
     // A session of another runtime has no position, so it plans from the
     // newest manifest without the tail, and its floor stays at the head.
     let other = windowed_writer(store, &clock, "other").await;
     let unpositioned = other.open_namespace(&windowed).expect("open");
-    let advanced = advance_toward(&unpositioned, RetentionTarget::Window).await;
+    let advanced = advance_toward(&unpositioned, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
     assert_eq!(advanced.next_due_at_ms, None, "the advance read no tail");
     drop(unpositioned);
@@ -783,7 +804,7 @@ async fn a_window_advance_reports_when_the_next_one_moves_the_floor() {
         .expect("put");
     unwindowed.fold_wal().await.expect("fold");
     assert_eq!(
-        advance_toward(&unwindowed, RetentionTarget::Head)
+        advance_toward(&unwindowed, RetentionTarget::Head {})
             .await
             .next_due_at_ms,
         None,
@@ -822,7 +843,7 @@ async fn the_due_report_states_when_each_item_becomes_due() {
     assert_eq!(report.fold, FoldDue::OnWalGrowth, "the fold left no tail");
     assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
     assert!(report.any());
-    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
     // The report and the advance's response agree on when commit 2 is a
     // window old.
@@ -838,7 +859,7 @@ async fn the_due_report_states_when_each_item_becomes_due() {
     // At day 13.5, the advance reaches the head, and nothing above the floor
     // waits for the window until a commit.
     clock.set_ms(27 * DAY_MS / 2);
-    advance_toward(&session, RetentionTarget::Window).await;
+    advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(
         due(&windowed).await.retention_advance,
         RetentionAdvanceDue::OnCommit
@@ -963,7 +984,7 @@ async fn the_due_report_dates_the_retention_advance_by_the_first_commit_above_th
     clock.set_ms(25 * DAY_MS / 2);
     let report = maintenance.due_maintenance(&backlog).await.expect("report");
     assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
-    let advanced = advance_toward(&backlog_session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&backlog_session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(8));
 
     // Commit 1 is dated day 11 and commit 2 day 9, so the advance stops at
@@ -978,7 +999,7 @@ async fn the_due_report_dates_the_retention_advance_by_the_first_commit_above_th
             due_at_ms: 13 * DAY_MS
         }
     );
-    let advanced = advance_toward(&unordered_session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&unordered_session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(0));
     assert_eq!(advanced.next_due_at_ms, Some(13 * DAY_MS));
     drop((backlog_session, unordered_session));
@@ -1009,7 +1030,13 @@ async fn every_target_reports_the_next_advance_under_the_window() {
     let now_ms = 25 * DAY_MS / 2;
     clock.set_ms(now_ms);
     for (target, floor, next_due_at_ms) in [
-        (RetentionTarget::Seq(CommitSeq(1)), CommitSeq(1), now_ms),
+        (
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(1),
+            },
+            CommitSeq(1),
+            now_ms,
+        ),
         // Commit 2, at day 11, ends the walk after the cutoff at day 10.5.
         (
             RetentionTarget::Cutoff {
@@ -1019,7 +1046,7 @@ async fn every_target_reports_the_next_advance_under_the_window() {
             13 * DAY_MS,
         ),
         // Commit 3, at day 12, is younger than the grace window.
-        (RetentionTarget::Head, CommitSeq(2), 14 * DAY_MS),
+        (RetentionTarget::Head {}, CommitSeq(2), 14 * DAY_MS),
     ] {
         let advanced = advance_toward(&session, target).await;
         assert_eq!(advanced.retention_floor_seq, floor, "{target:?}");
@@ -1071,7 +1098,7 @@ async fn an_advance_that_folds_commits_that_arrived_after_its_plan_reports_its_c
     store.inner().block_next();
     let advancing = session.clone();
     let advance =
-        tokio::spawn(async move { advance_toward(&advancing, RetentionTarget::Window).await });
+        tokio::spawn(async move { advance_toward(&advancing, RetentionTarget::Window {}).await });
     bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
         .await
         .expect("the advance checks its planned segments");
@@ -1114,12 +1141,16 @@ async fn an_advance_whose_floor_another_advance_raised_reports_its_clock() {
     // lock, and the second parks at its check of the position, after it
     // loaded the manifest that it plans from.
     store.inner().block_next();
-    let first = spawn_advance(RetentionTarget::Seq(CommitSeq(2)));
+    let first = spawn_advance(RetentionTarget::Seq {
+        to_seq: CommitSeq(2),
+    });
     bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
         .await
         .expect("the first advance checks its planned segments");
     store.block_next();
-    let second = spawn_advance(RetentionTarget::Seq(CommitSeq(1)));
+    let second = spawn_advance(RetentionTarget::Seq {
+        to_seq: CommitSeq(1),
+    });
     bounded(Duration::from_secs(10), store.wait_until_blocked())
         .await
         .expect("the second advance checks its position");

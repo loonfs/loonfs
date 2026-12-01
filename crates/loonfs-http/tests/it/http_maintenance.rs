@@ -139,7 +139,11 @@ fn post_retention_advance(
     server_url: &str,
     namespace: &str,
 ) -> ApiResult<loonfs_types::RunMaintenanceJobResponse> {
-    post_retention_advance_with(server_url, namespace, serde_json::json!({}))
+    post_maintenance_json_body(
+        &format!("{server_url}/v0/maintenance/namespaces/{namespace}/jobs"),
+        "test-token",
+        serde_json::json!({ "kind": "retention" }),
+    )
 }
 
 fn post_retention_advance_with(
@@ -147,15 +151,10 @@ fn post_retention_advance_with(
     namespace: &str,
     target: serde_json::Value,
 ) -> ApiResult<loonfs_types::RunMaintenanceJobResponse> {
-    let mut request = target;
-    request
-        .as_object_mut()
-        .expect("retention targets are an object")
-        .insert("kind".to_owned(), serde_json::json!("retention"));
     post_maintenance_json_body(
         &format!("{server_url}/v0/maintenance/namespaces/{namespace}/jobs"),
         "test-token",
-        request,
+        serde_json::json!({ "kind": "retention", "target": target }),
     )
 }
 
@@ -357,26 +356,16 @@ async fn http_maintenance_snapshot_and_retention_are_idempotent_and_soft() {
     let both = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "to_seq": 1, "cutoff_at_ms": 0 }),
+        serde_json::json!({ "kind": "seq", "to_seq": 1, "cutoff_at_ms": 0 }),
     )
-    .expect_err("a request names at most one target");
+    .expect_err("a target has one kind");
     assert_eq!(both.code, "invalid_request");
-    assert_eq!(both.param.as_deref(), Some("/cutoff_at_ms"));
-    for other in [
-        serde_json::json!({ "to_seq": 1, "window": true }),
-        serde_json::json!({ "cutoff_at_ms": 0, "window": true }),
-    ] {
-        let both = post_retention_advance_with(&server_url, namespace.as_str(), other)
-            .expect_err("the window is a third target");
-        assert_eq!(both.code, "invalid_request");
-        assert_eq!(both.param.as_deref(), Some("/window"));
-    }
     // The namespace has no retention window, so an advance under its window
     // keeps the floor and reports no time for the next one.
     let windowless = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "window": true }),
+        serde_json::json!({ "kind": "window" }),
     )
     .expect("advance retention under the window");
     let loonfs_types::RunMaintenanceJobResponse::Retention(windowless) = windowless else {
@@ -388,7 +377,7 @@ async fn http_maintenance_snapshot_and_retention_are_idempotent_and_soft() {
     let unmoved = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "cutoff_at_ms": 0 }),
+        serde_json::json!({ "kind": "cutoff", "cutoff_at_ms": 0 }),
     )
     .expect("advance retention to a cutoff");
     assert_eq!(retention_floor(unmoved), CommitSeq(0));
@@ -405,7 +394,7 @@ async fn http_maintenance_snapshot_and_retention_are_idempotent_and_soft() {
     let below = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "to_seq": 0 }),
+        serde_json::json!({ "kind": "seq", "to_seq": 0 }),
     )
     .expect("advance retention to a sequence below the floor");
     assert_eq!(retention_floor(below), advanced);
@@ -483,7 +472,7 @@ async fn http_retention_under_the_window_moves_the_floor_and_reports_the_next_ad
     let advanced = post_retention_advance_with(
         &server_url,
         namespace.as_str(),
-        serde_json::json!({ "window": true }),
+        serde_json::json!({ "kind": "window" }),
     )
     .expect("advance under the window");
     let loonfs_types::RunMaintenanceJobResponse::Retention(advanced) = advanced else {
