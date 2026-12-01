@@ -124,15 +124,12 @@ impl Namespace<Writable> {
                 }
                 fold = fold_when_due(&admitted, options) => fold?,
             };
-            let (fold_due_at_ms, observed) = match fold {
-                NamespaceFold::NotDue {
-                    fold_due_at_ms,
-                    observed,
-                } => (fold_due_at_ms, observed),
-                NamespaceFold::Folded(_) => (None, None),
+            let fold_due_at_ms = match fold {
+                NamespaceFold::NotDue { fold_due_at_ms } => fold_due_at_ms,
+                NamespaceFold::Folded(_) => None,
             };
             admitted
-                .compact_namespace(observed, fold_due_at_ms, cancellation)
+                .compact_namespace(fold_due_at_ms, cancellation)
                 .await
         };
         // Boxing erases the loop's nested unit futures. Without it, a host
@@ -200,8 +197,6 @@ impl Namespace<Writable> {
     /// newer manifest, the session settles its position and plans once more,
     /// and when another writer has claimed the namespace, the settle returns
     /// `writer_fenced`.
-    /// Without a position, it plans from the current manifest's floor and
-    /// head, and claims nothing to plan.
     ///
     /// A floor that moves is recorded by this session. The call takes the
     /// namespace's fold lock and a fold permit, and then checks that every
@@ -231,8 +226,7 @@ impl Namespace<Writable> {
     ///
     /// The response's floor is the floor of the manifest that records the
     /// advance, or, when the plan leaves the floor where it is, the floor
-    /// that the call planned from (without a writer position, the current
-    /// manifest's floor).
+    /// that the call planned from.
     ///
     /// Whatever the target, the response's `next_due_at_ms` is the earliest
     /// time on the runtime's wall clock at which an advance toward
@@ -248,10 +242,7 @@ impl Namespace<Writable> {
     ///   above it is in the WAL tail, and the time comes from the earliest
     ///   commit of the session position's tail. It is early by as much as
     ///   the first commit is younger than the earliest one, and an advance at
-    ///   that time moves nothing until a fold publishes the commit. A session
-    ///   without a position reads no tail, so the time is `None` when the
-    ///   floor stays, because no advance moves it before a fold, and the
-    ///   runtime's clock when the advance folded the tail.
+    ///   that time moves nothing until a fold publishes the commit.
     /// - When the call didn't read the commit above the floor (a sequence
     ///   target below the head, a target at or below the floor, a floor that
     ///   another advance raised past the target, or commits that arrived
@@ -353,46 +344,32 @@ impl Namespace<Writable> {
     }
 
     /// Returns the manifest that a retention advance plans from, with the
-    /// earliest commit of the WAL tail above it when the advance has read
-    /// that tail: the manifest of the
+    /// earliest commit of the WAL tail above it: the manifest of the
     /// session's position after the check that confirms it (see
-    /// [`AdmittedMaintenance::load_confirmed`]), with the position's tail, or
-    /// the current manifest of a live namespace for a session without a
-    /// position, whose tail the advance doesn't read.
+    /// [`AdmittedMaintenance::load_confirmed`]), with the position's tail.
     async fn load_retention_manifest(
         &self,
         admitted: &AdmittedMaintenance<'_>,
     ) -> Result<(LoadedManifest, RetentionTail)> {
         let store = self.core.namespace_store(&self.namespace_id);
-        let newest = async {
-            let manifest = store
-                .load_live_basis(self.core.observation())
-                .await?
-                .into_manifest();
-            Ok((manifest, RetentionTail::Unread))
-        };
         admitted
-            .load_confirmed(
-                |position| {
-                    let store = &store;
-                    async move {
-                        let tail = RetentionTail::Read {
-                            oldest_commit_at_ms: position.wal_tail_oldest_commit_at_ms(),
-                        };
-                        let manifest = store
-                            .load_publication_basis(&position)
-                            .await?
-                            .into_manifest();
-                        Ok((manifest, tail))
-                    }
-                },
-                newest,
-            )
+            .load_confirmed(|position| {
+                let store = &store;
+                async move {
+                    let tail = RetentionTail::Read {
+                        oldest_commit_at_ms: position.wal_tail_oldest_commit_at_ms(),
+                    };
+                    let manifest = store
+                        .load_publication_basis(&position)
+                        .await?
+                        .into_manifest();
+                    Ok((manifest, tail))
+                }
+            })
             .await
     }
 
-    /// Sets the namespace's retention window as this session, which claims
-    /// the writer epoch first when it has none and the window changes.
+    /// Sets the namespace's retention window as this session.
     ///
     /// `None` clears the window, and a host doesn't advance the floor of a
     /// namespace without a window on a schedule.
@@ -401,10 +378,8 @@ impl Namespace<Writable> {
     /// changes nothing else. If the position's manifest already has the
     /// window, it publishes nothing, and the session's check, the check that
     /// a strong read makes, confirms its position before the call returns, so
-    /// a session that another writer displaced returns `writer_fenced`. A session without a
-    /// position first reads the newest manifest, and when that manifest
-    /// already has the window, it returns the window without a claim or a
-    /// put. A session that is fenced, closed or shutting down returns its
+    /// a session that another writer displaced returns `writer_fenced`. A
+    /// session that is fenced, closed or shutting down returns its
     /// error before it sends anything.
     /// See [Advancing the retention
     /// floor](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#101-advancing-the-retention-floor).
@@ -436,10 +411,8 @@ impl Namespace<Writable> {
     /// can return a result from the basis without a put, such as a refusal,
     /// so the session's check, the check that a strong read makes, confirms
     /// the position before the load returns, and a session that another
-    /// writer displaced returns `writer_fenced`. A
-    /// session without a position loads the newest manifest with a read, as
-    /// a read-only handle does, and claims nothing: the publication claims
-    /// the writer epoch first when there is something to publish. Returns
+    /// writer displaced returns `writer_fenced`. A session that keeps no
+    /// position loads it first. Returns
     /// `namespace_deleted` for a deleted namespace.
     pub async fn load_extension_basis(&self) -> Result<ExtensionBasis> {
         trace::in_operation(
@@ -448,13 +421,10 @@ impl Namespace<Writable> {
                 let store = self.core.namespace_store(&self.namespace_id);
                 self.session()
                     .admit()?
-                    .load_confirmed(
-                        |position| {
-                            let store = &store;
-                            async move { store.load_position_extension_basis(&position).await }
-                        },
-                        self.load_newest_extension_basis(),
-                    )
+                    .load_confirmed(|position| {
+                        let store = &store;
+                        async move { store.load_position_extension_basis(&position).await }
+                    })
                     .await
             },
         )

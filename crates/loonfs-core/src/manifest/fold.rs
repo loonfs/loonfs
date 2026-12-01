@@ -11,7 +11,6 @@ use crate::metadata::MetadataView;
 use crate::namespace::basis::ReadBasis;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
-use crate::namespace::read_anchor::NamespaceReadAnchor;
 use crate::namespace::state::NamespaceReadState;
 use crate::namespace::store::NamespaceStore;
 use crate::segment::runs::flatten_manifest_segments;
@@ -527,24 +526,6 @@ impl FoldedWalTail {
             },
             current,
         }
-    }
-
-    /// Returns the fold of `anchor`'s tail as already current, or `None`
-    /// when the anchor has a WAL object above its manifest's
-    /// `folded_wal_no`.
-    ///
-    /// A fold whose tail has no WAL object publishes nothing, so a process
-    /// that reads such a tail returns this without claiming the namespace.
-    pub fn current_when_no_wal_object(anchor: &NamespaceReadAnchor) -> Option<Self> {
-        let manifest = anchor.current_manifest();
-        (manifest.folded_wal_no() == anchor.read_state.wal_no).then(|| {
-            Self::new(
-                &manifest.payload().namespace_id,
-                anchor.read_state.seq,
-                anchor.held().clone(),
-                FoldWalOutcome::AlreadyCurrent,
-            )
-        })
     }
 
     /// The manifest this fold published, or `None` when it published none.

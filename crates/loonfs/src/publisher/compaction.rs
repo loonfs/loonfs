@@ -6,7 +6,6 @@ use super::NamespacePublisher;
 use crate::trace::phase_span;
 use crate::Result;
 use crate::{MetadataMaintenanceOutcome, MetadataMaintenanceResponse, SharedObjectStore};
-use loonfs_core::control::{Held, LoadedManifest};
 use loonfs_core::{
     Build, CompactionBuildOutcome, CompactionUnitOutcome, MaintenanceCancellation, Phase,
 };
@@ -65,9 +64,7 @@ impl NamespacePublisher {
     /// This is the namespace's one compaction loop, which the session runs
     /// after its folds and a host's metadata calls run after their folds.
     /// Each unit compacts the whole size-tiered window that the namespace's
-    /// run policy selects. The first unit checks whether it's due on
-    /// `observed`, the current manifest that the caller loaded from the
-    /// store, when it's given. `cancellation` is the session's stop, or a
+    /// run policy selects. `cancellation` is the session's stop, or a
     /// token that joins it (see [`AdmittedMaintenance`](super::AdmittedMaintenance)).
     /// The call stops when nothing is due, when `cancellation` is set, which
     /// a close, a fence or a delete of the session does, after
@@ -80,7 +77,6 @@ impl NamespacePublisher {
     /// given, only when the call stopped because no unit was due.
     pub(super) async fn compact_namespace(
         &self,
-        mut observed: Option<Held<LoadedManifest>>,
         fold_due_at_ms: Option<u64>,
         cancellation: &MaintenanceCancellation,
     ) -> Result<MetadataMaintenanceResponse> {
@@ -94,7 +90,7 @@ impl NamespacePublisher {
             {
                 break MetadataMaintenanceOutcome::Due;
             }
-            let compaction = self.compact_once(observed.take(), cancellation).await?;
+            let compaction = self.compact_once(cancellation).await?;
             match compaction {
                 CompactionUnitOutcome::Published {
                     skipped: unit_skipped,
@@ -127,34 +123,24 @@ impl NamespacePublisher {
     /// Returns how the unit ends before it runs, or `None` when a unit is
     /// due.
     ///
-    /// The unit is due when the run policy selects a unit on `observed`
-    /// when it's given, and otherwise on the manifest of the session's
-    /// position, or on the current manifest when the session has no
-    /// position. Checking that reads the store only without a position, and
-    /// acquires nothing, so a namespace with nothing due is left alone. A
-    /// position whose manifest is gone is behind, and the session loads it
-    /// again (see [`Self::run_from_position`]). The
+    /// The unit is due when the run policy selects a unit on the manifest
+    /// of the session's position, which a session that keeps none loads
+    /// first. A position whose manifest is gone is behind, and the session
+    /// loads it again (see [`Self::run_from_position`]). The
     /// caller has the namespace's compaction lock, so no other unit of the
     /// session publishes before this one plans, and the session's position
     /// follows every manifest that the session publishes.
-    async fn find_outcome_before_unit(
-        &self,
-        observed: Option<Held<LoadedManifest>>,
-    ) -> Result<Option<CompactionUnitOutcome>> {
-        let core = &self.context.runtime_core;
-        let namespace = core.namespace_store(&self.namespace_id);
-        let position = self.current_position();
-        let screened = match (observed, &position) {
-            (Some(observed), _) => observed,
-            (None, Some(_)) => {
-                self.run_from_position(|position| {
-                    let namespace = &namespace;
-                    async move { namespace.load_publication_basis(&position).await }
-                })
-                .await?
-            }
-            (None, None) => namespace.load_live_basis(core.observation()).await?,
-        };
+    async fn find_outcome_before_unit(&self) -> Result<Option<CompactionUnitOutcome>> {
+        let namespace = self
+            .context
+            .runtime_core
+            .namespace_store(&self.namespace_id);
+        let screened = self
+            .run_from_position(|position| {
+                let namespace = &namespace;
+                async move { namespace.load_publication_basis(&position).await }
+            })
+            .await?;
         if !self
             .compaction_engine()
             .metadata_compaction_due(screened.manifest())
@@ -172,8 +158,7 @@ impl NamespacePublisher {
     /// namespace in this runtime never plan from the same manifest, and no
     /// commit waits for a unit, and a fold waits for one only while the
     /// unit publishes. Under the lock, [`Self::find_outcome_before_unit`]
-    /// checks whether a unit is due, on `observed`, a manifest loaded after
-    /// anything this call published, when it's given. The unit waits for a
+    /// checks whether a unit is due. The unit waits for a
     /// compaction permit from the runtime's execution budget, and
     /// `cancellation` ends either wait or stops the build at its next block.
     /// The build plans from the manifest of the session's position (see
@@ -194,7 +179,6 @@ impl NamespacePublisher {
     /// a publication that has started runs to its end.
     pub(super) async fn compact_once(
         &self,
-        observed: Option<Held<LoadedManifest>>,
         cancellation: &MaintenanceCancellation,
     ) -> Result<CompactionUnitOutcome> {
         if cancellation.is_cancelled() {
@@ -211,7 +195,7 @@ impl NamespacePublisher {
                 namespace_id
             )) => turn,
         };
-        if let Some(outcome) = self.find_outcome_before_unit(observed).await? {
+        if let Some(outcome) = self.find_outcome_before_unit().await? {
             return Ok(outcome);
         }
         let _permit = tokio::select! {

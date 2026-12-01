@@ -199,66 +199,6 @@ async fn an_eventual_read_sends_no_request_within_its_maximum_staleness() {
     fixture.shutdown().await;
 }
 
-/// Checks that a fold of a session without a position that finds the tail
-/// already folded confirms the manifest of the runtime's cached head, so a
-/// strong read past the manifest check interval sends only its WAL probe.
-/// The session's own fold covers its claim's fence first, and the session
-/// then loses its position (here through the runtime's test hook), so its
-/// next fold loads the position from the store.
-#[tokio::test]
-async fn a_fold_that_finds_its_manifest_current_confirms_the_cached_head() {
-    let fixture = fixture("found-current").await;
-    let store: SharedObjectStore = fixture.recording.clone();
-    let other_runtime = LoonFs::builder_with_store(store, loonfs::Context::Service)
-        .writer_id(loonfs_test_support::ids::writer_id("other-writer"))
-        .monotonic_timer(fixture.clock.clone())
-        .config(loonfs::RuntimeConfig {
-            manifest_revalidation_interval_ms: INTERVAL_MS,
-            ..loonfs::RuntimeConfig::default()
-        })
-        .build()
-        .await
-        .expect("other runtime")
-        .with_actor(loonfs_test_support::test_actor());
-    let session = other_runtime
-        .open_namespace(&fixture.namespace_id)
-        .await
-        .expect("open namespace");
-    session
-        .fold_wal()
-        .await
-        .expect("the session folds the tail");
-    loonfs::test_support::drop_namespace_view(&other_runtime, &fixture.namespace_id).await;
-    let reader = other_runtime.read_only().namespace(&fixture.namespace_id);
-    reader
-        .strong()
-        .stat("/file.txt")
-        .await
-        .expect("a strong stat loads the cached head");
-
-    fixture.clock.advance_ms(INTERVAL_MS);
-    let folded = session.fold_wal().await.expect("the fold from the store");
-    assert_eq!(folded.outcome, loonfs::FoldWalOutcome::AlreadyCurrent);
-    fixture.recording.reset();
-    reader
-        .strong()
-        .stat("/file.txt")
-        .await
-        .expect("strong stat");
-    assert_matches!(
-        fixture.recording.take().as_slice(),
-        [RecordedOperation::Get { key, .. }]
-            if key.starts_with(&wal_prefix(&fixture.namespace_id)),
-        "the fold's check confirmed the manifest, so the read probes the WAL only"
-    );
-    drop(session);
-    other_runtime
-        .shutdown()
-        .await
-        .expect("other runtime shutdown");
-    fixture.shutdown().await;
-}
-
 /// Checks that a runtime whose maximum staleness is zero confirms the head
 /// on a read that sets no consistency, such as a revision listing without
 /// options.

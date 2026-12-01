@@ -206,18 +206,6 @@ impl Namespace<Writable> {
         self.session().last_published_seq()
     }
 
-    /// Returns whether this session has a writer position.
-    ///
-    /// A session has a position from its open, and loses it
-    /// after a change that it can't follow, or a check that finds its
-    /// manifest at or below the manifest boundary. A fold or a compaction that the
-    /// session's position shows to be not due costs no store requests. Reads
-    /// memory only. This is a hook for a host that runs its own maintenance
-    /// steps.
-    pub fn has_current_writer_position(&self) -> bool {
-        self.session().has_current_writer_position()
-    }
-
     /// Returns whether this is the only handle on its writer session.
     ///
     /// Hosts must prevent concurrent opens while using this check to close it.

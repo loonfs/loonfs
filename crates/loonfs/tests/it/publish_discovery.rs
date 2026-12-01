@@ -376,6 +376,10 @@ async fn the_open_after_a_fork_claims_on_the_forked_manifest() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that a commit that depends on a commit made during a fold
+/// succeeds after the session's position was dropped while the fold ran. The
+/// session loads its position again after the fold, from the WAL above the
+/// folded number, and the commit then sends only its WAL put.
 #[tokio::test]
 async fn a_directory_created_during_a_fold_is_seen_after_the_projection_is_dropped() {
     let directory = tempfile::tempdir().expect("directory");
@@ -437,37 +441,25 @@ async fn a_directory_created_during_a_fold_is_seen_after_the_projection_is_dropp
         })
         .expect("WAL above the folded number");
     // Dropping the writer's views drops the session's projection while the
-    // fold runs.
+    // fold runs. The compaction check that follows the fold loads the
+    // session's position again.
     loonfs::test_support::drop_namespace_view(&writer, &namespace_id).await;
+    store.reset();
     store.inner().release();
     namespace_writer.wait_for_fold().await.expect("fold");
     writer.drain().await.expect("the fold's compaction settles");
-    store.reset();
-
-    namespace_writer
-        .create_directory("/during/child")
-        .await
-        .expect("publish depends on the commit made during the fold");
-    let requests = store.take();
-    let put = requests
-        .iter()
-        .position(|request| {
-            matches!(request, RecordedOperation::Put { key, .. }
-                if key.starts_with(&wal_prefix(&namespace_id)))
-        })
-        .expect("child WAL put");
-    let before_put = &requests[..put];
+    let reload = store.take();
     assert_eq!(
-        before_put
+        reload
             .iter()
             .filter(|request| is_get(request, &boundary(&namespace_id)))
             .count(),
-        3,
-        "the search for the newest manifest reads the manifest boundary twice, and the \
-         check of the loaded manifest once more; {requests:?}"
+        4,
+        "the fold reads the manifest boundary after its put, the search for the newest \
+         manifest reads it twice, and the check of the loaded manifest once more; {reload:?}"
     );
     assert_eq!(
-        before_put
+        reload
             .iter()
             .filter(|request| is_get(request, request.key())
                 && request
@@ -475,30 +467,41 @@ async fn a_directory_created_during_a_fold_is_seen_after_the_projection_is_dropp
                     .starts_with(&metadata_manifest_prefix(&namespace_id)))
             .count(),
         0,
-        "the fold's publication cached the fold's manifest; {requests:?}"
+        "the fold's publication cached the fold's manifest; {reload:?}"
     );
     assert_eq!(
-        before_put
+        reload
             .iter()
             .filter(|request| matches!(request, RecordedOperation::Head { .. }))
             .count(),
         1,
-        "one successor check; {requests:?}"
+        "one successor check; {reload:?}"
     );
     assert!(
-        before_put
-            .iter()
-            .any(|request| is_get(request, &during_wal)),
-        "{requests:?}"
+        reload.iter().any(|request| is_get(request, &during_wal)),
+        "{reload:?}"
     );
     let during_wal_no = loonfs_objectstore::layout::wal_no_of(&during_wal).expect("WAL number");
     assert!(
-        before_put
+        reload
             .iter()
             .filter(|request| is_get(request, request.key()))
             .filter_map(|request| loonfs_objectstore::layout::wal_no_of(request.key()))
             .all(|number| number >= during_wal_no),
-        "{requests:?}"
+        "{reload:?}"
+    );
+
+    namespace_writer
+        .create_directory("/during/child")
+        .await
+        .expect("publish depends on the commit made during the fold");
+    let requests = store.take();
+    assert!(
+        matches!(
+            requests.as_slice(),
+            [RecordedOperation::Put { key, .. }] if key.starts_with(&wal_prefix(&namespace_id))
+        ),
+        "the commit starts from the position that the session loaded: {requests:?}"
     );
     let reader = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .read_only()

@@ -36,7 +36,8 @@ struct Fixture {
     namespace_id: NamespaceId,
     a: LoonFs<Writable>,
     /// A's handle on its writer session, which keeps the session open.
-    a_session: Namespace<Writable>,
+    /// Keeps A's session open.
+    _a_session: Namespace<Writable>,
     b: LoonFs<Writable>,
     /// The manifest that A's position is on.
     position: ManifestNo,
@@ -129,7 +130,7 @@ async fn fixture(name: &str, a_caches_manifests: bool, snapshot: bool) -> Fixtur
         clock,
         namespace_id,
         a,
-        a_session: namespace,
+        _a_session: namespace,
         b,
         position: position.manifest().manifest_no,
     }
@@ -174,7 +175,8 @@ impl Fixture {
     /// Asserts that a window-based advance through A leaves the floor at 0.
     async fn assert_advance_leaves_the_floor(&self) {
         assert!(
-            self.a_session.has_current_writer_position(),
+            loonfs::test_support::writer_position_manifest_no(&self.a, &self.namespace_id)
+                .is_some(),
             "A's session has a position when the advance starts"
         );
         let advanced = self.advance_by_window_in_a().await;
@@ -291,7 +293,10 @@ async fn an_advance_after_a_takeover_returns_writer_fenced() {
     let b_epoch = crate::common::writer_epoch(&fixture.store, &fixture.namespace_id).await;
     let floor = fixture.floor().await;
     fixture.clock.advance_ms(2 * DAY_MS + GC_GRACE_WINDOW_MS);
-    assert!(fixture.a_session.has_current_writer_position());
+    assert!(
+        loonfs::test_support::writer_position_manifest_no(&fixture.a, &fixture.namespace_id)
+            .is_some()
+    );
     let fenced = fixture
         .advance_by_window_in_a()
         .await

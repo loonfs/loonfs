@@ -41,21 +41,10 @@ const MAX_STEP_BACKOFF_MS: u64 = 60 * 60 * 1000;
 /// [`Namespaces`] table, so a host builds the table as
 /// `Namespaces<SchedulerState>`.
 ///
-/// It records the seq that the scheduler last indexed, what the last
-/// metadata step reported about the tail, and the retry state of each step
-/// that the scheduler retries.
+/// It records the seq that the scheduler last indexed, and the retry state
+/// of each step that the scheduler retries.
 pub struct SchedulerState {
     indexed_seq: Option<CommitSeq>,
-    /// When the tail's oldest commit reaches the fold age, on the
-    /// scheduler's monotonic timer, as the last metadata step that succeeded
-    /// reported it on the wall clock (see
-    /// [`MetadataMaintenanceOutcome::DueAt`](loonfs::MetadataMaintenanceOutcome::DueAt)).
-    fold_due_at_ms: Option<u64>,
-    /// The highest seq the session had committed when its last metadata
-    /// step started, whether or not that step succeeded, and `None` before
-    /// the first step. A commit since then can leave work in the tail that
-    /// no step has dated.
-    last_step_seq: Option<CommitSeq>,
     metadata_retry: StepRetry,
     index_retry: StepRetry,
 }
@@ -65,8 +54,6 @@ impl HostState for SchedulerState {
     fn new() -> Self {
         Self {
             indexed_seq: None,
-            fold_due_at_ms: None,
-            last_step_seq: None,
             metadata_retry: StepRetry::default(),
             index_retry: StepRetry::default(),
         }
@@ -93,21 +80,14 @@ pub(crate) struct StepRetry {
 /// (format spec, "Writer ownership"). So a step or a job on a
 /// namespace that another server writes displaces that server.
 ///
-/// Every maintenance interval, a session that has a writer position
+/// Every maintenance interval, a session
 /// gets a metadata step when the step's retry time has come: a fold of the
 /// WAL tail if one is due, then compaction units if one is due, through the
 /// namespace's one fold path and one compaction path, which the session's
 /// own fold and compaction also use. A step that the session's position
-/// shows to be not due costs no store requests. The scheduler then runs the
-/// first due step of index and close. A session without a position gets no
-/// metadata step, because it isn't writing, and its namespace's metadata
-/// gets a `metadata` job from a round or from the deployment, as a
-/// namespace without a session does. The one exception is a step
-/// that reads the store. It runs when the tail's oldest commit reaches the
-/// fold age, at the time that the session's last step reported, or once the
-/// session has committed since that step, so that the tail of a session
-/// whose position was dropped before the scheduler saw the position is dated
-/// too. A metadata step that leaves work unfinished runs again
+/// shows to be not due costs no store requests, and a session that dropped
+/// its position loads it for the step. The scheduler then runs the
+/// first due step of index and close. A metadata step that leaves work unfinished runs again
 /// `metadata_retry_interval_ms` later, or sooner when the tail's oldest
 /// commit reaches the fold age first.
 ///
@@ -121,7 +101,7 @@ pub(crate) struct StepRetry {
 ///
 /// A session closes after `idle_session_close_after_ms` without an open,
 /// when nothing else is due, its metadata step in the same run found its
-/// metadata caught up or it has no position, and no caller has its
+/// metadata caught up, and no caller has its
 /// handle. An open during close waits for its drain. A failing step keeps an
 /// idle session held, so the scheduler retries the step, until its backoff
 /// reaches one hour. A session that was closed, or whose namespace is gone,

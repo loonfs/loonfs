@@ -21,7 +21,8 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 use tempfile::tempdir;
 
-/// Checks that a session that never published gets no metadata step, that a
+/// Checks that the steps of a session that has committed nothing send no
+/// store request, that a
 /// run of the session steps right after a commit reads the waiting tail from
 /// the session's position without a store request, that the step waits for
 /// its retry time, and that the run at the fold age folds the tail,
@@ -56,7 +57,7 @@ async fn session_steps_fold_tails_at_the_fold_age_from_the_position_and_then_cos
     }
     assert!(
         store.take().is_empty(),
-        "a session without a writer position gets no metadata step"
+        "the position of a session that has committed nothing shows nothing due"
     );
     assert_eq!(held.last_published_seq(), None);
     for index in 0..2 {
@@ -65,7 +66,6 @@ async fn session_steps_fold_tails_at_the_fold_age_from_the_position_and_then_cos
             .await
             .expect("publish");
         assert_eq!(held.last_published_seq(), Some(commit.committed_seq));
-        assert!(held.has_current_writer_position());
         store.reset();
         server.scheduler.run_due_steps().await;
         assert!(
@@ -371,13 +371,8 @@ async fn a_metadata_step_waits_for_the_sessions_fold_instead_of_folding_the_tail
     server.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a round's jobs fold every tail past the fold age: the
-/// tail of a held session with a writer position, the tail of a held session
-/// without a position, and the tail of a namespace without a session. The
-/// session without a position lost it after its open (here through the
-/// runtime's test hook), so the session steps run no metadata step for it,
-/// and its tail, which an earlier writer left, waits for the round's
-/// `metadata` job.
+/// Checks that a round's jobs fold every tail past the fold age: the tail
+/// of a held session and the tail of a namespace without a session.
 #[tokio::test]
 async fn a_round_folds_every_tail_past_the_fold_age() {
     let directory = tempdir().expect("tempdir");
@@ -387,37 +382,28 @@ async fn a_round_folds_every_tail_past_the_fold_age() {
     ));
     let shared: SharedObjectStore = store.clone();
     let (writer, now_ms) = seed_writer(&shared).await;
-    let [positioned, unpositioned, unheld] =
-        ["positioned", "unpositioned", "without-a-session"].map(namespace_id);
-    for namespace_id in [&unpositioned, &unheld] {
-        seed_unfolded_tail(&writer, namespace_id).await;
-    }
+    let [held_id, unheld] = ["held", "without-a-session"].map(namespace_id);
+    seed_unfolded_tail(&writer, &unheld).await;
     writer.shutdown().await.expect("shutdown writer");
     let config = scheduler_config(None);
     let server = SchedulerServer::start(store.clone(), &config, now_ms + DAY_MS).await;
     let namespaces = &server.scheduler.inner.namespaces;
     server
         .runtime
-        .create_namespace(&positioned)
+        .create_namespace(&held_id)
         .await
         .expect("create");
-    let held = namespaces.open(&positioned).await.expect("open");
+    let held = namespaces.open(&held_id).await.expect("open");
     held.put_file("/note", b"data").await.expect("publish");
-    drop(namespaces.open(&unpositioned).await.expect("open"));
-    loonfs::test_support::drop_namespace_view(&server.runtime, &unpositioned).await;
     for _ in 0..3 {
         server
             .run_steps_after(config.scheduler.maintenance_interval_ms.get())
             .await;
     }
-    assert!(
-        server.wal_tail_objects(&unpositioned).await > 0,
-        "the session steps run no metadata step for a session without a position"
-    );
-    assert!(server.wal_tail_objects(&positioned).await > 0);
+    assert!(server.wal_tail_objects(&held_id).await > 0);
     server.clock.advance_ms(fold_age_ms(&config));
     assert!(server.scheduler.run_round().await.complete);
-    for namespace_id in [&positioned, &unpositioned, &unheld] {
+    for namespace_id in [&held_id, &unheld] {
         assert_eq!(
             server.wal_tail_objects(namespace_id).await,
             0,
@@ -1032,11 +1018,6 @@ async fn session_steps_see_a_session_as_idle_exactly_when_the_runtime_timer_does
     server
         .run_steps_after(config.scheduler.maintenance_interval_ms.get())
         .await;
-    assert_eq!(
-        server.fold_due_at_ms(&namespace_id),
-        Some(DAY_MS + fold_age_ms(&config)),
-        "the step reports the fold age on the runtime's timer"
-    );
     assert!(server.wal_tail_objects(&namespace_id).await > 0);
     store.reset();
     server

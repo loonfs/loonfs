@@ -10,7 +10,7 @@ use crate::{
     MetadataMaintenanceResponse, Result,
 };
 use loonfs_core::control::{Held, LoadedManifest};
-use loonfs_core::publish::{UnitBasis, WriterPosition};
+use loonfs_core::publish::{UnitBasis, UnitReport, WriterPosition};
 use loonfs_core::{Administrator, Phase};
 use loonfs_types::{CommitSeq, RetentionWindow, SetRetentionWindowResponse};
 use std::future::Future;
@@ -163,18 +163,13 @@ impl AdmittedMaintenance<'_> {
     /// refusal.
     pub(crate) async fn compact_namespace(
         &self,
-        observed: Option<Held<LoadedManifest>>,
         fold_due_at_ms: Option<u64>,
         cancellation: &MaintenanceCancellation,
     ) -> Result<MetadataMaintenanceResponse> {
         let publisher = self.publisher();
         let response = if publisher.context.runtime_core.config().writer_builds {
             publisher
-                .compact_namespace(
-                    observed,
-                    fold_due_at_ms,
-                    &cancellation.joined(&publisher.stop),
-                )
+                .compact_namespace(fold_due_at_ms, &cancellation.joined(&publisher.stop))
                 .await?
         } else {
             MetadataMaintenanceResponse {
@@ -224,28 +219,15 @@ impl AdmittedMaintenance<'_> {
     /// as a publication of the session's lane. The change puts its manifest
     /// without the engine, so no commit waits for it, and a change that the
     /// session's newest published manifest already has is confirmed first
-    /// (see [`NamespacePublisher::run_confirmed`]). A session without a
-    /// position first reads the newest manifest, with a read permit, and
-    /// returns the unchanged window without an acquisition when that manifest
-    /// already has it.
+    /// (see [`NamespacePublisher::run_confirmed`]). The check confirms the
+    /// session's position, so a session that keeps none loads it first.
     pub(crate) async fn set_retention_window(
         &self,
         retention_window_ms: Option<RetentionWindow>,
     ) -> Result<SetRetentionWindowResponse> {
         let publisher = self.publisher();
         let namespace = &publisher.namespace_store();
-        if publisher.current_position().is_none() {
-            let core = &publisher.context.runtime_core;
-            let _permit = core.read_permit().await;
-            let newest = namespace.load_live_basis(core.observation()).await?;
-            let window_ms = newest.manifest().payload().retention_window_ms;
-            if window_ms == retention_window_ms.map(std::num::NonZeroU64::from) {
-                return Ok(SetRetentionWindowResponse {
-                    namespace_id: publisher.namespace_id.clone(),
-                    retention_window_ms: window_ms.map(std::num::NonZeroU64::get),
-                });
-            }
-        }
+        publisher.writer_position().await?;
         publisher
             .run_confirmed(move || async move {
                 let mut lane = publisher.lock_lane().await;
@@ -260,41 +242,38 @@ impl AdmittedMaintenance<'_> {
     /// Loads what a result without a put starts from, such as an extension's
     /// basis or the view that a retention advance plans from.
     ///
-    /// Returns `from_position` of the session's position (see
-    /// [`NamespacePublisher::run_from_position`]) once the session's check
-    /// confirms the writer epoch that the value was computed under (see
-    /// [`NamespacePublisher::confirms`]). Otherwise, and for a session
-    /// without a position, it returns `newest`, a fresh read of the newest
-    /// manifest, which needs no check. A session that is fenced by then
-    /// returns `writer_fenced`. The load acquires nothing, and it publishes
-    /// nothing, so it takes no turn in the session's publication lane.
+    /// Returns `from_position` of the session's position, which a session
+    /// that keeps none loads first (see
+    /// [`NamespacePublisher::run_from_position`]), once the session's check
+    /// confirms the position (see [`NamespacePublisher::run_confirmed`]). A
+    /// session that is fenced by then returns `writer_fenced`. The load
+    /// publishes nothing, so it takes no turn in the session's publication
+    /// lane.
     pub(crate) async fn load_confirmed<T, Fut>(
         &self,
         from_position: impl Fn(WriterPosition) -> Fut,
-        newest: impl Future<Output = Result<T>>,
     ) -> Result<T>
     where
         Fut: Future<Output = loonfs_core::Result<T>>,
     {
         let publisher = self.publisher();
-        if publisher.current_position().is_none() {
-            return newest.await;
-        }
-        let (value, writer_epoch) = publisher
-            .run_from_position(|position| {
-                let writer_epoch = position.read_basis().head().writer_epoch;
-                let value = from_position(position);
-                async move { Ok((value.await?, writer_epoch)) }
+        let from_position = &from_position;
+        publisher
+            .run_confirmed(move || async move {
+                publisher
+                    .run_from_position(|position| {
+                        let writer_epoch = position.read_basis().head().writer_epoch;
+                        let value = from_position(position);
+                        async move {
+                            Ok(UnitReport {
+                                value: value.await?,
+                                basis: UnitBasis::Session { writer_epoch },
+                            })
+                        }
+                    })
+                    .await
             })
-            .await?;
-        if publisher
-            .confirms(UnitBasis::Session { writer_epoch })
-            .await?
-        {
-            return Ok(value);
-        }
-        drop(publisher.live_session()?);
-        newest.await
+            .await
     }
 }
 
