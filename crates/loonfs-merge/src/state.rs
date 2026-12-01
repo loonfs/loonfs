@@ -113,7 +113,10 @@ pub enum MergeSessionStatus {
     },
     /// The namespace's merge index has the original fork's commits through
     /// the state's `through_seq`. The next steps delete the new forks.
-    Merged,
+    ///
+    /// The braces make serde reject a stray field, which a unit variant would
+    /// accept and discard.
+    Merged {},
     /// A merge, a rebase, or the resolver failed in a way that the loop can't
     /// act on, or the next-range query said that the fork can't merge. The
     /// caller chooses the next step, and the new forks stay until the caller
@@ -130,7 +133,9 @@ pub enum MergeSessionStatus {
         reports: Vec<ConflictReport>,
     },
     /// The caller abandoned the session. The next steps delete the new forks.
-    Abandoned,
+    ///
+    /// The braces make serde reject a stray field, as for `Merged`.
+    Abandoned {},
 }
 
 impl MergeSessionStatus {
@@ -140,9 +145,9 @@ impl MergeSessionStatus {
             Self::Merging { .. } => "merging",
             Self::Rebasing { .. } => "rebasing",
             Self::Resolving { .. } => "resolving",
-            Self::Merged => "merged",
+            Self::Merged {} => "merged",
             Self::Failed { .. } => "failed",
-            Self::Abandoned => "abandoned",
+            Self::Abandoned {} => "abandoned",
         }
     }
 
@@ -213,7 +218,10 @@ pub enum MergeFailure {
     },
     /// The session needed another new fork after its rebases had created
     /// [`MAX_NEW_FORKS`](crate::MAX_NEW_FORKS) new forks.
-    NewForkLimit,
+    ///
+    /// The braces make serde reject a stray field, which a unit variant would
+    /// accept and discard.
+    NewForkLimit {},
     /// The next-range query returned `range_start_below_floor`: the fork's
     /// next merge starts below the fork's own retention floor, so a merge of
     /// the fork would return `below_retention_floor`.
@@ -241,5 +249,7 @@ pub enum MergeFailure {
     },
     /// The next-range query returned an outcome from a newer server, which
     /// this crate doesn't know.
-    UnknownRangeOutcome,
+    ///
+    /// The braces make serde reject a stray field, as for `NewForkLimit`.
+    UnknownRangeOutcome {},
 }

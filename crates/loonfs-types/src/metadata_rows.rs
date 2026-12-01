@@ -287,7 +287,7 @@ impl DirentryBindingRecord {
     pub fn display_name(&self) -> Option<&DisplayName> {
         match &self.state {
             DirentryBindingState::Bound { display_name, .. } => Some(display_name),
-            DirentryBindingState::Unbound => None,
+            DirentryBindingState::Unbound {} => None,
         }
     }
 
@@ -296,7 +296,7 @@ impl DirentryBindingRecord {
     pub fn revision(&self) -> Option<&RevisionSummary> {
         match &self.state {
             DirentryBindingState::Bound { revision, .. } => revision.as_ref(),
-            DirentryBindingState::Unbound => None,
+            DirentryBindingState::Unbound {} => None,
         }
     }
 
@@ -327,7 +327,10 @@ pub enum DirentryBindingState {
         revision: Option<RevisionSummary>,
     },
     /// The slot is available.
-    Unbound,
+    ///
+    /// The braces make serde reject a stray field, which a unit variant would
+    /// accept and discard.
+    Unbound {},
 }
 
 /// The fields of a file's current revision that a directory listing reports,

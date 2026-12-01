@@ -464,7 +464,7 @@ mod tests {
                 seq: CommitSeq(bind_seq + 1),
                 delta_index: 0,
             },
-            state: loonfs_types::format::manifest::DirentryBindingState::Unbound,
+            state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},
         })
     }
 

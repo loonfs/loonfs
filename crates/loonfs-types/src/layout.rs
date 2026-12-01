@@ -9,7 +9,10 @@ use thiserror::Error;
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ExtentObject {
     /// The object at the chain's own key.
-    Whole,
+    ///
+    /// The braces make serde reject a stray field, which a unit variant would
+    /// accept and discard.
+    Whole {},
     /// A span object, whose key is the chain's key followed by the object's
     /// own random ID.
     Span {
@@ -78,7 +81,7 @@ impl ContentLayout {
             && !matches!(
                 self.extents.as_slice(),
                 [ContentExtent {
-                    object: ExtentObject::Whole,
+                    object: ExtentObject::Whole {},
                     object_bytes: 0,
                     offset: 0,
                     length: 0,
@@ -127,7 +130,7 @@ mod tests {
     fn layouts_cover_the_chain_and_validate_empty_whole_and_span_extents() {
         let whole = ContentExtent {
             content_id: ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff").expect("content"),
-            object: ExtentObject::Whole,
+            object: ExtentObject::Whole {},
             object_bytes: 10,
             object_checksum: Checksum::crc64nvme(b"0123456789"),
             offset: 0,
@@ -182,8 +185,8 @@ mod tests {
         for (object, object_bytes, length, size_bytes) in [
             (span_object(), 0, 0, 0),
             (span_object(), 5, 6, 6),
-            (ExtentObject::Whole, 5, 6, 6),
-            (ExtentObject::Whole, 0, 0, 1),
+            (ExtentObject::Whole {}, 5, 6, 6),
+            (ExtentObject::Whole {}, 0, 0, 1),
         ] {
             ContentLayout {
                 creator_namespace_id: creator.clone(),

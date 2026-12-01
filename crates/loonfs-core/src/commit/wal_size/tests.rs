@@ -190,7 +190,7 @@ async fn maximum_requests_encode_within_the_admitted_estimate() {
                     creator_namespace_id: namespace_id.clone(),
                     extents: vec![loonfs_types::ContentExtent {
                         content_id: log_ref.content_id.clone(),
-                        object: loonfs_types::ExtentObject::Whole,
+                        object: loonfs_types::ExtentObject::Whole {},
                         object_bytes: log_ref.size_bytes,
                         object_checksum: log_ref.checksum.clone(),
                         offset: 0,
@@ -372,7 +372,7 @@ fn a_merges_bound_includes_the_layouts_of_its_proofs() {
         extents: (0..3)
             .map(|offset| loonfs_types::ContentExtent {
                 content_id: content_ref.content_id.clone(),
-                object: loonfs_types::ExtentObject::Whole,
+                object: loonfs_types::ExtentObject::Whole {},
                 object_bytes: 1,
                 object_checksum: content_ref.checksum.clone(),
                 offset,

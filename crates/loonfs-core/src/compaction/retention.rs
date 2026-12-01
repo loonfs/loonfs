@@ -491,7 +491,7 @@ mod tests {
                     creator_namespace_id: creator.clone(),
                     extents: vec![ContentExtent {
                         content_id,
-                        object: ExtentObject::Whole,
+                        object: ExtentObject::Whole {},
                         object_bytes: 1,
                         object_checksum: loonfs_types::Checksum::crc64nvme(b"x"),
                         offset: 0,
@@ -602,7 +602,7 @@ mod tests {
         let mut record = crate::test_support::binding_row(parent, name, child, seq);
         record.bind_position.seq = CommitSeq(bind_seq);
         if !bound {
-            record.state = loonfs_types::format::manifest::DirentryBindingState::Unbound;
+            record.state = loonfs_types::format::manifest::DirentryBindingState::Unbound {};
         }
         MetadataRow::DirentryBinding(record)
     }

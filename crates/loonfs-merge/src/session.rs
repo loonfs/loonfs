@@ -112,7 +112,7 @@ impl<M: Mechanics, R: Resolver> MergeSession<M, R> {
                 new_fork_id,
                 reports,
             } => self.resolve(new_fork_id, reports).await?,
-            MergeSessionStatus::Merged | MergeSessionStatus::Abandoned => {
+            MergeSessionStatus::Merged {} | MergeSessionStatus::Abandoned {} => {
                 return self.delete_new_fork().await
             }
             MergeSessionStatus::Failed { .. } => return Ok(None),
@@ -132,7 +132,7 @@ impl<M: Mechanics, R: Resolver> MergeSession<M, R> {
                 status: self.state.status.as_str(),
             });
         }
-        self.state.status = MergeSessionStatus::Abandoned;
+        self.state.status = MergeSessionStatus::Abandoned {};
         Ok(())
     }
 
@@ -203,7 +203,7 @@ impl<M: Mechanics, R: Resolver> MergeSession<M, R> {
                     created_fork_id: Some(new_fork_id.clone()),
                     outcome: MergeSessionOutcome::Conflicted { error, new_fork_id },
                 },
-                None => Transition::failed(fork_id, MergeFailure::NewForkLimit, &[]),
+                None => Transition::failed(fork_id, MergeFailure::NewForkLimit {}, &[]),
             },
             Refusal::Fail => Transition::failed(fork_id, MergeFailure::Refused { error }, &[]),
         })
@@ -294,7 +294,7 @@ impl<M: Mechanics, R: Resolver> MergeSession<M, R> {
             .await?;
         let through_seq = range.source_head_seq;
         let status = match status_after_range(new_fork_id, through_seq, &range.outcome, reports) {
-            MergeSessionStatus::Merged => {
+            MergeSessionStatus::Merged {} => {
                 status_with_nothing_left(
                     &self.mechanics,
                     &self.state.namespace_id,
@@ -378,7 +378,7 @@ pub(crate) async fn status_with_nothing_left(
     fork_id: &NamespaceId,
 ) -> Result<MergeSessionStatus> {
     if fork_id == original_fork_id {
-        return Ok(MergeSessionStatus::Merged);
+        return Ok(MergeSessionStatus::Merged {});
     }
     let range = mechanics
         .next_merge_range(namespace_id, original_fork_id)
@@ -407,7 +407,7 @@ pub(crate) fn status_after_range(
     let failure = match *outcome {
         NextMergeRangeOutcome::Open { next_after_seq, .. } => {
             if next_after_seq >= through_seq {
-                return MergeSessionStatus::Merged;
+                return MergeSessionStatus::Merged {};
             }
             return MergeSessionStatus::Merging {
                 fork_id: fork_id.clone(),
@@ -420,7 +420,7 @@ pub(crate) fn status_after_range(
             ref covered_by_namespace_id,
         } => {
             if merge.source_through_seq >= through_seq {
-                return MergeSessionStatus::Merged;
+                return MergeSessionStatus::Merged {};
             }
             MergeFailure::Covered {
                 covered_by_namespace_id: covered_by_namespace_id.clone(),
@@ -438,7 +438,7 @@ pub(crate) fn status_after_range(
         } => MergeFailure::ForkPointBelowFloor {
             retention_floor_seq,
         },
-        NextMergeRangeOutcome::Unknown => MergeFailure::UnknownRangeOutcome,
+        NextMergeRangeOutcome::Unknown => MergeFailure::UnknownRangeOutcome {},
     };
     MergeSessionStatus::Failed {
         fork_id: fork_id.clone(),

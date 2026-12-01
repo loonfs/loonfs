@@ -833,7 +833,7 @@ async fn paged_children<S: ObjectStore + ?Sized>(
                 loonfs_types::format::manifest::DirentryBindingState::Bound {
                     revision, ..
                 } => revision.as_ref(),
-                loonfs_types::format::manifest::DirentryBindingState::Unbound => None,
+                loonfs_types::format::manifest::DirentryBindingState::Unbound {} => None,
             };
             (
                 child.binding.name_key.as_str().to_owned(),

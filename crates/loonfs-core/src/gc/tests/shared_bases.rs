@@ -32,7 +32,7 @@ fn shared_layout(namespace_id: &NamespaceId, index: usize) -> ContentLayoutRecor
                 .into_iter()
                 .map(|content_id| ContentExtent {
                     content_id,
-                    object: ExtentObject::Whole,
+                    object: ExtentObject::Whole {},
                     object_bytes: 1,
                     object_checksum: loonfs_types::Checksum::crc64nvme(b"x"),
                     offset: 0,
@@ -254,7 +254,7 @@ async fn a_false_match_of_an_extent_filter_stays_until_no_root_lists_its_segment
                 .map(|object| ContentExtent {
                     content_id: ContentId::parse(format!("con_3{:025}", chain * 25 + object))
                         .expect("object id"),
-                    object: ExtentObject::Whole,
+                    object: ExtentObject::Whole {},
                     object_bytes: 1,
                     object_checksum: loonfs_types::Checksum::crc64nvme(b"x"),
                     offset: object,
@@ -347,8 +347,12 @@ async fn an_extent_of_a_superseded_layout_row_stays_until_no_root_lists_its_segm
     };
     // The longer layout, from a later run, supersedes the first one and lists
     // a combined object instead of the first object.
-    let (mut first, superseded) =
-        layout_manifest(&store, &namespace_id, [layout(ExtentObject::Whole, 1, 1)]).await;
+    let (mut first, superseded) = layout_manifest(
+        &store,
+        &namespace_id,
+        [layout(ExtentObject::Whole {}, 1, 1)],
+    )
+    .await;
     let (longer, kept) = layout_manifest(
         &store,
         &namespace_id,

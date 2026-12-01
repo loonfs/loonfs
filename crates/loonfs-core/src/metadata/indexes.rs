@@ -289,7 +289,7 @@ mod tests {
 
         let mut unbound = older.clone();
         unbound.committed_seq = CommitSeq(20);
-        unbound.state = loonfs_types::format::manifest::DirentryBindingState::Unbound;
+        unbound.state = loonfs_types::format::manifest::DirentryBindingState::Unbound {};
         indexes.record_binding(&unbound);
         indexes.record_binding(&newer);
         indexes.record_binding(&older);

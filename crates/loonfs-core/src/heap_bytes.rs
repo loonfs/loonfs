@@ -797,7 +797,7 @@ impl HeapBytes for SegmentIndexEntry {
 impl HeapBytes for loonfs_types::ExtentObject {
     fn heap_bytes(&self) -> usize {
         match self {
-            loonfs_types::ExtentObject::Whole => 0,
+            loonfs_types::ExtentObject::Whole {} => 0,
             loonfs_types::ExtentObject::Span { object_id, .. } => object_id.heap_bytes(),
         }
     }
@@ -844,7 +844,7 @@ mod tests {
                 length: 10,
             }],
         };
-        let whole = layout(ExtentObject::Whole);
+        let whole = layout(ExtentObject::Whole {});
         let span = layout(ExtentObject::Span {
             object_id: span_object_id.clone(),
         });
@@ -867,7 +867,7 @@ mod tests {
                 extents: vec![
                     ContentExtent {
                         content_id: content_id.clone(),
-                        object: ExtentObject::Whole,
+                        object: ExtentObject::Whole {},
                         object_bytes: 10,
                         object_checksum: checksum,
                         offset: 0,
