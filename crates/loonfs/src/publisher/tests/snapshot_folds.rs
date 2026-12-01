@@ -118,13 +118,30 @@ async fn creations_wait_for_a_fold_permit_when_they_fold() {
 
     let permits = hold_every_fold_permit(&writer).await;
     let mut creations = start_creations(&writer, &unfolded).await;
-    creations.extend(start_creations(&writer, &folded).await);
+    let unsessioned = writer.namespace(&folded);
+    creations.push(tokio::spawn(async move {
+        let snapshot = unsessioned.create_snapshot_if_folded().await?;
+        assert!(
+            snapshot.is_some(),
+            "the folded namespace's tail has no commit"
+        );
+        Ok(())
+    }));
+    let (fork_writer, source) = (writer.clone(), folded.clone());
+    creations.push(tokio::spawn(async move {
+        let target = NamespaceId::parse("folded-fork").expect("fork namespace id");
+        fork_writer
+            .fork_namespace(&source, &target)
+            .await
+            .map(|_| ())
+    }));
     // A snapshot of a tail with a commit folds under its namespace's fold
     // lock, and a fork folds the source's tail into itself without that
     // lock, so the snapshot and the fork of the unfolded namespace both wait
-    // for a permit. A snapshot of the folded namespace, whose tail has no
-    // commit, has nothing to fold, so it writes its record on the current
-    // manifest without a permit, and only the fork of that namespace waits.
+    // for a permit. The snapshot of the folded namespace, whose tail has no
+    // commit, is taken without a session. It has nothing to fold, so it
+    // writes its record on the current manifest without a permit, and only
+    // the fork of that namespace waits.
     wait_for_fold_waiters(&writer, 3).await;
     // The tail of the unfolded namespace holds the seeded objects and the
     // fence of the claim that the open in `start_creations` made.
