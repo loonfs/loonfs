@@ -66,7 +66,6 @@ fn cloudflare_r2_config() -> CloudflareR2StoreConfig {
         .expect("load Cloudflare R2 real-provider conformance environment");
     CloudflareR2StoreConfig {
         bucket: config.bucket,
-        account_id: config.account_id,
         endpoint_url: config.endpoint,
         credentials: CloudflareR2Credentials::Static {
             access_key_id: config.access_key_id,

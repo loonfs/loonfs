@@ -254,7 +254,6 @@ mod tests {
     fn create_profile_supports_cloudflare_r2() {
         let profile = build(&r2(R2StoreArgs {
             bucket: Some("documents".to_owned()),
-            account_id: Some("account".to_owned()),
             endpoint_url: Some("https://account.r2.cloudflarestorage.com".to_owned()),
             access_key_id: Some("access".to_owned()),
             secret_access_key: Some("secret".to_owned()),
@@ -266,7 +265,6 @@ mod tests {
             store(&profile),
             &StoreConfig::CloudflareR2(CloudflareR2StoreConfig {
                 bucket: "documents".to_owned(),
-                account_id: "account".to_owned(),
                 endpoint_url: "https://account.r2.cloudflarestorage.com".to_owned(),
                 credentials: CloudflareR2Credentials::Static {
                     access_key_id: "access".into(),
@@ -346,7 +344,6 @@ mod tests {
     fn update_r2_flags_round_trip_credentials_and_preserve_unspecified_fields() {
         let profile = build(&r2(R2StoreArgs {
             bucket: Some("documents".to_owned()),
-            account_id: Some("account".to_owned()),
             endpoint_url: Some("https://account.r2.cloudflarestorage.com".to_owned()),
             ..R2StoreArgs::default()
         }))
@@ -364,7 +361,6 @@ mod tests {
             store(&updated),
             &StoreConfig::CloudflareR2(CloudflareR2StoreConfig {
                 bucket: "archive".to_owned(),
-                account_id: "account".to_owned(),
                 endpoint_url: "https://account.r2.cloudflarestorage.com".to_owned(),
                 credentials: CloudflareR2Credentials::Static {
                     access_key_id: "access".into(),

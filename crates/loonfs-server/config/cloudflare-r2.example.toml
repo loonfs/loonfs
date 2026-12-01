@@ -8,7 +8,6 @@ token = "dev-token"
 [store]
 kind = "cloudflare_r2"
 bucket = "your-bucket"
-account_id = "YOUR_ACCOUNT_ID"
 endpoint_url = "https://YOUR_ACCOUNT_ID.r2.cloudflarestorage.com"
 key_prefix = "loonfs-demo"
 
