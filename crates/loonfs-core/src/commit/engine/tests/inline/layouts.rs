@@ -113,7 +113,7 @@ async fn upload_evidence_carries_a_layout_on_every_reference() {
     assert_eq!(tail.revisions().count(), 3);
     let rows: Vec<_> = tail.content_layouts().collect();
     assert_eq!(rows.len(), 3);
-    assert_eq!(rows[0].layout.extents[0].object, ExtentObject::Whole);
+    assert_eq!(rows[0].layout.extents[0].object, ExtentObject::Whole {});
     assert_eq!(rows[0].layout.extents[0].object_bytes, 8);
     assert_eq!(rows[0].size_bytes, 8);
     // The upload's whole extent records the checksum that the store keeps for
@@ -541,7 +541,7 @@ async fn an_empty_chain_folds_again_after_bytes_follow_it() {
     let (inode_id, empty) = folded_file(&store, &mut engine, &context, b"").await;
     assert_eq!(
         layout(&store, &empty).await.layout.extents[0].object,
-        ExtentObject::Whole
+        ExtentObject::Whole {}
     );
     commit_piece(
         &store,

@@ -23,7 +23,7 @@ async fn a_fork_without_conflicts_merges_in_one_commit() {
 
     let (outcomes, state) = run_to_end(&mechanics, &DefaultResolver, session).await;
 
-    assert_eq!(state.status, MergeSessionStatus::Merged);
+    assert_eq!(state.status, MergeSessionStatus::Merged {});
     assert!(state.new_fork_ids.is_empty());
     assert!(matches!(
         outcomes.as_slice(),
@@ -52,7 +52,7 @@ async fn a_merge_too_large_merges_through_the_split_hint_and_then_the_rest() {
 
     let (outcomes, state) = run_to_end(&mechanics, &DefaultResolver, session).await;
 
-    assert_eq!(state.status, MergeSessionStatus::Merged);
+    assert_eq!(state.status, MergeSessionStatus::Merged {});
     assert!(matches!(
         outcomes.as_slice(),
         [
@@ -117,7 +117,7 @@ async fn a_conflict_rebases_in_pieces_and_the_resolved_new_fork_merges() {
 
     let (_, state) = run_to_end(&mechanics, &resolver, session).await;
 
-    assert_eq!(state.status, MergeSessionStatus::Merged);
+    assert_eq!(state.status, MergeSessionStatus::Merged {});
     assert!(
         state.new_fork_ids.is_empty(),
         "the session deletes its new fork"
@@ -210,7 +210,7 @@ async fn the_default_resolver_merges_a_new_fork_whose_rebase_left_out_nothing() 
 
     let (outcomes, state) = run_to_end(&mechanics, &DefaultResolver, session).await;
 
-    assert_eq!(state.status, MergeSessionStatus::Merged, "{outcomes:?}");
+    assert_eq!(state.status, MergeSessionStatus::Merged {}, "{outcomes:?}");
     assert!(state.new_fork_ids.is_empty());
     let merges = merges(&mechanics.sent());
     let (new_fork_id, _) = merges.last().expect("the new fork merges");
@@ -286,7 +286,7 @@ async fn a_fork_point_below_the_floor_fails_the_session_before_it_merges() {
         ),
         (
             NextMergeRangeOutcome::Unknown,
-            MergeFailure::UnknownRangeOutcome,
+            MergeFailure::UnknownRangeOutcome {},
         ),
     ];
     for (outcome, failure) in cases {
@@ -343,7 +343,7 @@ async fn a_busy_server_a_lost_race_or_a_fence_leaves_the_state_as_it_was_and_the
         );
         assert_eq!(*session.state(), before, "{code}");
         let (outcomes, state) = run_to_end(&mechanics, &DefaultResolver, session).await;
-        assert_eq!(state.status, MergeSessionStatus::Merged, "{code}");
+        assert_eq!(state.status, MergeSessionStatus::Merged {}, "{code}");
         assert!(matches!(
             outcomes.as_slice(),
             [MergeSessionOutcome::MergeCommitted {
@@ -439,4 +439,45 @@ async fn a_rebase_whose_new_fork_cant_be_created_fails_without_a_replay() {
             .any(|sent| matches!(sent, Sent::Replay { .. })),
         "the session sends no replay commit into a new fork that it couldn't create"
     );
+}
+
+/// Checks that a saved state whose status or failure has no fields of its
+/// own decodes, and that the same state with another variant's field is
+/// refused.
+#[test]
+fn a_saved_state_rejects_an_unknown_field_in_a_status_or_failure_without_fields() {
+    use serde_json::json;
+    let state = |status: &serde_json::Value| {
+        serde_json::from_value::<loonfs_merge::MergeSessionState>(json!({
+            "namespace_id": "demo",
+            "original_fork_id": "sandbox",
+            "through_seq": 9,
+            "actor_id": "test-actor",
+            "new_fork_ids": [],
+            "status": status,
+        }))
+    };
+    let failed = |failure: serde_json::Value| json!({"status": "failed", "fork_id": "sandbox", "failure": failure, "reports": []});
+    for status in [
+        json!({"status": "merged"}),
+        json!({"status": "abandoned"}),
+        failed(json!({"kind": "new_fork_limit"})),
+        failed(json!({"kind": "unknown_range_outcome"})),
+    ] {
+        state(&status).unwrap_or_else(|error| panic!("{status}: {error}"));
+    }
+    for status in [
+        json!({"status": "merged", "fork_id": "sandbox"}),
+        json!({"status": "abandoned", "fork_id": "sandbox"}),
+        failed(json!({"kind": "new_fork_limit", "message": "stray"})),
+        failed(json!({"kind": "unknown_range_outcome", "retention_floor_seq": 3})),
+    ] {
+        match state(&status) {
+            Ok(decoded) => panic!("{status} decoded as {decoded:?}"),
+            Err(error) => assert!(
+                error.to_string().contains("unknown field"),
+                "{status}: {error}"
+            ),
+        }
+    }
 }

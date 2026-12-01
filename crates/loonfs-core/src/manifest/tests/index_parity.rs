@@ -415,7 +415,7 @@ fn drop_pass_keeps_the_floor_visible_binding_across_a_later_rename() {
                 seq: CommitSeq(unbind_seq),
                 delta_index: 0,
             },
-            state: loonfs_types::format::manifest::DirentryBindingState::Unbound,
+            state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},
         })
     };
     let mut rows = BTreeMap::new();
@@ -479,7 +479,7 @@ fn drop_pass_resolves_same_seq_rebinds_by_delta_index() {
             seq: CommitSeq(1),
             delta_index: 1,
         },
-        state: loonfs_types::format::manifest::DirentryBindingState::Unbound,
+        state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},
     });
     let mut rows = BTreeMap::new();
     rows.insert(

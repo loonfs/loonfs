@@ -41,7 +41,7 @@ pub(crate) fn chain_object_key(
     object: &ExtentObject,
 ) -> String {
     match object {
-        ExtentObject::Whole => content_blob(pool_id, content_id),
+        ExtentObject::Whole {} => content_blob(pool_id, content_id),
         ExtentObject::Span { object_id, .. } => content_span(pool_id, content_id, object_id),
     }
 }
@@ -50,7 +50,7 @@ pub(crate) fn chain_object_key(
 /// pool's content prefix removed, the same under every pool.
 pub(crate) fn extent_object_name(extent: &ContentExtent) -> String {
     match &extent.object {
-        ExtentObject::Whole => content_blob_name(&extent.content_id),
+        ExtentObject::Whole {} => content_blob_name(&extent.content_id),
         ExtentObject::Span { object_id, .. } => content_span_name(&extent.content_id, object_id),
     }
 }
@@ -153,7 +153,7 @@ impl ContentLocation {
                 object_key: object_key.clone(),
                 extent: ContentExtent {
                     content_id: content_ref.content_id.clone(),
-                    object: ExtentObject::Whole,
+                    object: ExtentObject::Whole {},
                     object_bytes: content_ref.size_bytes,
                     object_checksum: content_ref.checksum.clone(),
                     offset: 0,

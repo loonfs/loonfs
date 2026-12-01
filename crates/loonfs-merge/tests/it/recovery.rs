@@ -50,7 +50,7 @@ async fn a_lost_state_recovers_the_new_fork_that_was_merging_and_merges_the_rest
         MergeSessionStatus::Merging { fork_id, through_seq: CommitSeq(40), .. } if *fork_id == rebased
     ));
     let (_, state) = run_to_end(&mechanics, &DefaultResolver, session).await;
-    assert_eq!(state.status, MergeSessionStatus::Merged);
+    assert_eq!(state.status, MergeSessionStatus::Merged {});
     assert!(state.new_fork_ids.is_empty());
     let merges = merges(&mechanics.sent());
     assert_eq!(
@@ -130,7 +130,7 @@ async fn a_lost_state_fails_when_a_new_forks_next_range_is_unknown() {
         session.state().status,
         MergeSessionStatus::Failed {
             fork_id: rebased.clone(),
-            failure: MergeFailure::UnknownRangeOutcome,
+            failure: MergeFailure::UnknownRangeOutcome {},
             reports: Vec::new(),
         }
     );
@@ -154,10 +154,10 @@ async fn a_lost_state_after_the_new_forks_were_deleted_recovers_as_merged() {
     let session = recover(&mechanics, DefaultResolver).await;
 
     mechanics.assert_script_used();
-    assert_eq!(session.state().status, MergeSessionStatus::Merged);
+    assert_eq!(session.state().status, MergeSessionStatus::Merged {});
     assert!(session.state().new_fork_ids.is_empty());
     let (_, state) = run_to_end(&mechanics, &DefaultResolver, session).await;
-    assert_eq!(state.status, MergeSessionStatus::Merged);
+    assert_eq!(state.status, MergeSessionStatus::Merged {});
     assert!(merges(&mechanics.sent()).is_empty());
 }
 
@@ -216,11 +216,11 @@ async fn a_lost_state_recovers_as_merged_when_another_merge_covered_the_rebased_
 
     let session = recover(&mechanics, DefaultResolver).await;
 
-    assert_eq!(session.state().status, MergeSessionStatus::Merged);
+    assert_eq!(session.state().status, MergeSessionStatus::Merged {});
     assert_eq!(session.state().new_fork_ids, std::slice::from_ref(&rebased));
     let (_, state) = run_to_end(&mechanics, &DefaultResolver, session).await;
     mechanics.assert_script_used();
-    assert_eq!(state.status, MergeSessionStatus::Merged);
+    assert_eq!(state.status, MergeSessionStatus::Merged {});
     assert!(state.new_fork_ids.is_empty());
     assert!(merges(&mechanics.sent()).is_empty());
     assert_eq!(
@@ -287,7 +287,7 @@ async fn a_lost_state_whose_new_fork_merged_checks_the_original_forks_row() {
         mechanics.assert_script_used();
         assert!(merges(&mechanics.sent()).is_empty(), "{through_seq}");
         if merged {
-            assert_eq!(state.status, MergeSessionStatus::Merged);
+            assert_eq!(state.status, MergeSessionStatus::Merged {});
             assert!(state.new_fork_ids.is_empty());
         } else {
             assert_eq!(
@@ -378,7 +378,7 @@ async fn a_lost_state_whose_new_fork_has_a_piece_left_checks_the_original_forks_
         assert_eq!(merges.len(), 1, "{case}");
         assert_eq!(merges[0].0, rebased, "{case}");
         if merged {
-            assert_eq!(state.status, MergeSessionStatus::Merged, "{case}");
+            assert_eq!(state.status, MergeSessionStatus::Merged {}, "{case}");
             assert!(state.new_fork_ids.is_empty(), "{case}");
         } else {
             assert_eq!(

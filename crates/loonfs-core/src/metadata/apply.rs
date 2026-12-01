@@ -137,7 +137,7 @@ impl MetadataState {
                     committed_by: actor.clone(),
                     committed_at_ms,
                     bind_position: *target,
-                    state: DirentryBindingState::Unbound,
+                    state: DirentryBindingState::Unbound {},
                 });
             }
             WalDelta::AppendFileRevision {

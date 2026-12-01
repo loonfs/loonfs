@@ -126,7 +126,7 @@ async fn fixture_of<S: ObjectStore>(
         let (content_id, object) = match source {
             Source::Own => (content_id.clone(), span),
             Source::Shared | Source::SharedSlice { .. } => (base_id.clone(), span),
-            Source::SharedUpload => (ContentId::generate(), ExtentObject::Whole),
+            Source::SharedUpload => (ContentId::generate(), ExtentObject::Whole {}),
         };
         let extent = ContentExtent {
             content_id,
@@ -514,7 +514,7 @@ fn the_cap_copies_each_span_again_only_after_the_extents_behind_it_reach_its_len
     let fork = ContentId::generate();
     let own = |extent: &ContentExtent| extent.content_id == chain;
     let mut base = located(&ContentId::generate(), 1_000_000);
-    base.extent.object = ExtentObject::Whole;
+    base.extent.object = ExtentObject::Whole {};
     base.extent.object_bytes = 2_000_000;
     let mut layout = vec![base];
     let mut firings = Vec::new();

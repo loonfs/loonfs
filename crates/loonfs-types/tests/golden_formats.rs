@@ -325,7 +325,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                     creator_namespace_id: namespace_id(),
                     extents: vec![loonfs_types::ContentExtent {
                         content_id: sample_content_ref().content_id,
-                        object: loonfs_types::ExtentObject::Whole,
+                        object: loonfs_types::ExtentObject::Whole {},
                         object_bytes: sample_content_ref().size_bytes,
                         object_checksum: sample_content_ref().checksum,
                         offset: 0,
@@ -388,7 +388,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                     creator_namespace_id: namespace_id(),
                     extents: vec![loonfs_types::ContentExtent {
                         content_id: sample_content_ref().content_id,
-                        object: loonfs_types::ExtentObject::Whole,
+                        object: loonfs_types::ExtentObject::Whole {},
                         object_bytes: sample_content_ref().size_bytes,
                         object_checksum: sample_content_ref().checksum,
                         offset: 0,
@@ -519,7 +519,7 @@ fn sample_wal_inline_content_payload() -> WalObjectPayload {
                 creator_namespace_id: namespace_id(),
                 extents: vec![loonfs_types::ContentExtent {
                     content_id: sample_content_ref().content_id,
-                    object: loonfs_types::ExtentObject::Whole,
+                    object: loonfs_types::ExtentObject::Whole {},
                     object_bytes: 6,
                     object_checksum: sample_content_ref().checksum,
                     offset: 0,
@@ -2499,7 +2499,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
                 seq: CommitSeq(6),
                 delta_index: 0,
             },
-            state: loonfs_types::format::manifest::DirentryBindingState::Unbound,
+            state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},
         }),
     ];
     rows.extend(sample_inode_rows());
@@ -3035,6 +3035,35 @@ fn every_metadata_row_rejects_unknown_fields() {
     }
 }
 
+/// Checks the two row values that have a variant without fields, an
+/// `unbound` binding state and a `whole` extent object. Serde accepts and
+/// drops an unknown field on a unit variant of a tagged enum, so each of
+/// these variants has empty braces.
+#[test]
+fn row_variants_without_fields_reject_unknown_fields() {
+    let mut unbound = row_cbor(&sample_binding_rows().remove(2));
+    with_future_field(cbor_entry(&mut unbound, "state"));
+
+    let mut whole = row_cbor(&sample_content_layout_row());
+    let extent = cbor_entry(cbor_entry(&mut whole, "layout"), "extents")
+        .as_array_mut()
+        .expect("extents is an array")
+        .first_mut()
+        .expect("the sample's first extent is a whole object");
+    with_future_field(cbor_entry(extent, "object"));
+
+    for (row, why) in [
+        (unbound, "an unbound state is strict"),
+        (whole, "a whole extent object is strict"),
+    ] {
+        let refusal = assert_row_is_corrupt(&row, why);
+        assert!(
+            refusal.contains("field_from_the_future"),
+            "{why}: {refusal}"
+        );
+    }
+}
+
 fn sample_content_layout_row() -> MetadataRow {
     let reference = sample_content_ref();
     MetadataRow::ContentLayout(loonfs_types::format::manifest::ContentLayoutRecord {
@@ -3046,7 +3075,7 @@ fn sample_content_layout_row() -> MetadataRow {
             extents: vec![
                 loonfs_types::ContentExtent {
                     content_id: reference.content_id.clone(),
-                    object: loonfs_types::ExtentObject::Whole,
+                    object: loonfs_types::ExtentObject::Whole {},
                     object_bytes: 8,
                     object_checksum: Checksum::crc64nvme(b"golden b"),
                     offset: 0,
@@ -3371,7 +3400,7 @@ fn sample_binding_rows() -> Vec<MetadataRow> {
     vec![
         sample_binding_row(bound(1), 3, 1, (3, 1)),
         sample_binding_row(bound(2), 4, 0, (3, 1)),
-        sample_binding_row(DirentryBindingState::Unbound, 5, 0, (3, 1)),
+        sample_binding_row(DirentryBindingState::Unbound {}, 5, 0, (3, 1)),
     ]
 }
 
