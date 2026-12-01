@@ -301,6 +301,13 @@ async fn http_put_conflict_stands_when_retention_trimmed_the_committed_seq() {
     let advanced = advance_retention_floor_past_the_grace_window(harness.store.clone(), &namespace)
         .await
         .expect("advance the retention floor");
+    // The advance ran as another writer, which fenced the server's session,
+    // so the test releases that session, as a deployment does.
+    harness
+        .client
+        .release_writer_session(&namespace)
+        .await
+        .expect("release the server's session");
     assert!(
         advanced.retention_floor_seq >= first.committed_seq,
         "the floor must cover the commit for this to test anything: floor {:?}, commit {:?}",
@@ -486,7 +493,7 @@ async fn http_delete_move_and_copy_commit_ids_are_idempotent() {
 
 // Both listeners and their clients run while writer ownership changes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn two_servers_share_one_store_and_retry_a_fenced_request_in_a_new_session() {
+async fn two_servers_share_one_store_and_the_displaced_server_stays_fenced() {
     let temp_dir = tempdir().expect("tempdir");
     let store_root = temp_dir.path().join("store");
     let server_a = start_server(test_config(
@@ -553,42 +560,70 @@ async fn two_servers_share_one_store_and_retry_a_fenced_request_in_a_new_session
         moved.committed_seq.0
     );
 
-    // Each server's session finds the other server's claim, and the server
-    // sends the request once more in a new session, whose claim raises the
-    // writer epoch.
+    // Server A's session finds server B's claim. Server A returns
+    // `writer_fenced`, which identifies server B, for that write and for the
+    // next one, and it claims nothing.
     let host_c_target = NamespacePath::parse("demo", "/docs/host-c.txt").expect("host c target");
-    // A server's writer ID is its configured prefix and a suffix that it
-    // generated at start, and its later sessions write the same ID.
-    let mut writer_ids = std::collections::BTreeMap::new();
-    for (loser, writer_prefix) in [
-        (&server_a, "loonfs-server-a"),
-        (&server_b, "loonfs-server-b"),
-        (&server_a, "loonfs-server-a"),
-        (&server_b, "loonfs-server-b"),
-    ] {
-        let before = writer_state().await;
-        loser
-            .client
+    let claimed = writer_state().await;
+    let server_b_writer = claimed.writer.clone().expect("the claim's writer block");
+    assert!(
+        server_b_writer
+            .writer_id
+            .as_str()
+            .starts_with("loonfs-server-b-srv_"),
+        "{}",
+        server_b_writer.writer_id
+    );
+    for _ in 0..2 {
+        match client_a
             .put_file_with_options(&host_c_target, b"another write\n", &replace_file_options())
             .await
-            .expect("the fenced request takes the namespace back in a new session");
-        let after = writer_state().await;
-        assert_eq!(after.writer_epoch.0, before.writer_epoch.0 + 1);
-        let writer = after.writer.expect("the claim's writer block");
-        let writer_id = writer.writer_id.as_str();
-        assert!(
-            writer_id.starts_with(&format!("{writer_prefix}-srv_")),
-            "{writer_id}"
-        );
-        assert_eq!(
-            writer_ids
-                .entry(writer_prefix)
-                .or_insert_with(|| writer_id.to_owned()),
-            writer_id
-        );
+        {
+            Err(ClientError::Api { response, .. }) => {
+                assert_eq!(response.code, "writer_fenced");
+                let active_writer = response
+                    .details
+                    .expect("fence details")
+                    .active_writer
+                    .expect("the newer writer");
+                assert_eq!(active_writer.active_writer_id, server_b_writer.writer_id);
+            }
+            other => panic!("expected writer_fenced from the displaced server, got {other:?}"),
+        }
     }
+    assert_eq!(writer_state().await.writer_epoch, claimed.writer_epoch);
 
-    // Fencing gates writes only; server A still reads the moved file.
+    // Server B still writes the namespace, without a new claim.
+    client_b
+        .put_file_with_options(&host_c_target, b"another write\n", &replace_file_options())
+        .await
+        .expect("the writer's server commits");
+    assert_eq!(writer_state().await.writer_epoch, claimed.writer_epoch);
+
+    // A release drops server A's fenced session, and server A's next write
+    // claims the namespace in a new session.
+    client_a
+        .release_writer_session(&namespace_id("demo"))
+        .await
+        .expect("release server a's fenced session");
+    client_a
+        .put_file_with_options(
+            &host_c_target,
+            b"after a release\n",
+            &replace_file_options(),
+        )
+        .await
+        .expect("server a claims after its release");
+    let reclaimed = writer_state().await;
+    assert_eq!(reclaimed.writer_epoch.0, claimed.writer_epoch.0 + 1);
+    assert!(reclaimed
+        .writer
+        .expect("the claim's writer block")
+        .writer_id
+        .as_str()
+        .starts_with("loonfs-server-a-srv_"));
+
+    // Server A reads the file that server B moved.
     let host_b_entry = client_a
         .stat(&host_b_target)
         .await

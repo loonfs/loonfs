@@ -445,7 +445,9 @@ pub enum ReleaseWriterSessionOutcome {
         tail_folded: bool,
     },
     /// The server had no open writer session for the namespace, or another writer fenced the
-    /// session during the release. A release that finds no open session changes nothing.
+    /// session before the release or during it. A release that finds no session changes
+    /// nothing, and a release that finds a fenced session drops it, so the server's next write
+    /// opens a new session, which claims the namespace.
     NotWriter,
     /// An outcome from a newer server.
     #[serde(other)]

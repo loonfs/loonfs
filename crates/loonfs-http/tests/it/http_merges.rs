@@ -122,12 +122,21 @@ impl Family {
     }
 
     /// Folds `namespace` and advances its retention floor to the folded
-    /// head, and returns the floor.
+    /// head, and returns the floor. The advance runs as another writer,
+    /// which fences the server's session, so this releases that session, as
+    /// a deployment does.
     async fn advance_floor(&self, namespace: &NamespaceId) -> CommitSeq {
-        advance_retention_floor_past_the_grace_window(self.harness.store.clone(), namespace)
+        let floor =
+            advance_retention_floor_past_the_grace_window(self.harness.store.clone(), namespace)
+                .await
+                .expect("advance the floor")
+                .retention_floor_seq;
+        self.harness
+            .client
+            .release_writer_session(namespace)
             .await
-            .expect("advance the floor")
-            .retention_floor_seq
+            .expect("release the server's session");
+        floor
     }
 }
 

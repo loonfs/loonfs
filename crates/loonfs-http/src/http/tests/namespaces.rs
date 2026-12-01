@@ -741,10 +741,13 @@ async fn a_rejected_upload_for_an_existing_namespace_leaves_no_writer_session() 
     wait_until_held(&namespaces, &[]).await;
 }
 
+/// Checks that every open of a namespace whose session another host fenced
+/// returns the fenced session, that the table keeps that session and claims
+/// nothing, and that the sessions of other namespaces stay open.
 #[tokio::test]
-async fn concurrent_opens_drop_a_fenced_session_once_and_keep_other_sessions_and_replacements() {
+async fn opens_return_a_fenced_session_and_keep_other_sessions() {
     let (directory, router, state, namespaces) = host("fenced-host").await;
-    let (_, other, other_namespaces) = test_app_with_sessions(
+    let (_, other, _) = test_app_with_sessions(
         test_options(directory.path(), "winning-host"),
         TestAppOptions::default(),
     )
@@ -784,31 +787,13 @@ async fn concurrent_opens_drop_a_fenced_session_once_and_keep_other_sessions_and
     assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch);
     assert_eq!(old.session_status(), NamespaceSessionStatus::Fenced);
 
-    // Every open finds the fenced session or the one replacement that the
-    // first open put in its place.
-    let replacements =
-        futures::future::join_all((0..4).map(|_| state.namespaces.open(&fenced))).await;
-    for replacement in &replacements {
-        let replacement = replacement.as_ref().expect("replacement");
-        assert_eq!(replacement.session_status(), NamespaceSessionStatus::Open);
+    let opened = futures::future::join_all((0..4).map(|_| state.namespaces.open(&fenced))).await;
+    for handle in &opened {
+        let handle = handle.as_ref().expect("the fenced session");
+        assert_eq!(handle.session_status(), NamespaceSessionStatus::Fenced);
     }
     assert_eq!(namespaces.held_ids(), [fenced.clone(), kept.clone()]);
-
-    create_directory(&router, &fenced, "/replacement").await;
-    let replacement = state.namespaces.open(&fenced).await.expect("replacement");
-    old.create_directory("/late", &loonfs_test_support::test_actor())
-        .await
-        .expect_err("a late request through the old session is fenced");
-    assert_eq!(namespaces.held_ids().len(), 2, "the replacement stays held");
-    drop(old);
-    create_directory(&router, &fenced, "/still-replacement").await;
-    let held = state
-        .namespaces
-        .open(&fenced)
-        .await
-        .expect("held replacement");
-    assert_eq!(held.last_published_seq(), replacement.last_published_seq());
-    assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch + 1);
+    assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch);
 
     create_directory(&router, &kept, "/still-kept").await;
     let held = state
@@ -818,20 +803,18 @@ async fn concurrent_opens_drop_a_fenced_session_once_and_keep_other_sessions_and
         .expect("held other namespace");
     assert_eq!(held.last_published_seq(), kept_handle.last_published_seq());
 
-    let error = winner
-        .create_directory("/refused-winner", &loonfs_test_support::test_actor())
+    winner
+        .create_directory("/still-the-writer", &loonfs_test_support::test_actor())
         .await
-        .expect_err("winner was fenced back");
-    assert_eq!(error.code(), ErrorCode::WriterFenced);
-    assert_eq!(winner.session_status(), NamespaceSessionStatus::Fenced);
-    assert!(other_namespaces.held_ids().contains(&fenced));
-    let reopened = other.namespaces.open(&fenced).await.expect("reopen");
-    assert_eq!(reopened.session_status(), NamespaceSessionStatus::Open);
+        .expect("the winner still writes the namespace");
+    assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch);
 }
 
+/// Checks that requests that find their session fenced while the session's
+/// fold is still running return `writer_fenced` without waiting for the
+/// fold, and that the host keeps the fenced session and claims nothing.
 #[tokio::test]
-async fn requests_that_find_their_session_fenced_during_a_fold_wait_for_it_and_share_one_new_session(
-) {
+async fn requests_that_find_their_session_fenced_during_a_fold_return_writer_fenced() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = namespace_id("ending");
     let blocking = Arc::new(BlockingStore::new(
@@ -877,66 +860,30 @@ async fn requests_that_find_their_session_fenced_during_a_fold_wait_for_it_and_s
         .expect("take over");
     let winning_epoch = writer_epoch(&state, &namespace_id).await;
 
-    // The request finds the fence, and its second attempt waits for the
-    // fenced session's fold before it opens a new session.
-    let commit = |commit_id: &str| {
-        let router = router.clone();
-        let uri = format!("/v0/namespaces/{namespace_id}/commits");
+    // Each request finds the fence and returns while the store still holds
+    // the fold's manifest put.
+    let uri = format!("/v0/namespaces/{namespace_id}/commits");
+    for commit_id in ["during-the-fold", "after-the-fence"] {
         let body = serde_json::json!({
             "commit_id": commit_id,
             "operations": [{"kind": "create_directory", "path": format!("/{commit_id}")}],
         })
         .to_string();
-        tokio::spawn(async move { send(&router, Method::POST, &uri, body).await })
-    };
-    let request = commit("during-ending");
-    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
-        while old.session_status() != NamespaceSessionStatus::Fenced {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the request finds the fence");
-    // A second request finds the fenced session still draining, waits in
-    // the same way, and then shares the first request's new session.
-    let second = commit("while-draining");
-    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
-        while !namespaces.held_ids().is_empty() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the second request's open drops the fenced session");
-    assert!(!request.is_finished(), "the request waits for the fold");
-    assert!(
-        !second.is_finished(),
-        "the second request waits for the fold"
-    );
+        let (status, bytes) = loonfs_test_support::clock::bounded(
+            std::time::Duration::from_secs(10),
+            send(&router, Method::POST, &uri, body),
+        )
+        .await
+        .expect("the request doesn't wait for the fold");
+        assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+        let error: loonfs_types::ErrorResponse = serde_json::from_slice(&bytes).expect("error");
+        assert_eq!(error.code, ErrorCode::WriterFenced.as_str());
+    }
+    assert_eq!(old.session_status(), NamespaceSessionStatus::Fenced);
 
     blocking.release();
-    for request in [request, second] {
-        let (status, bytes) = request.await.expect("join the request");
-        assert_eq!(status, StatusCode::OK, "{bytes:?}");
-    }
-    assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch + 1);
-    let replacement = state
-        .namespaces
-        .open(&namespace_id)
-        .await
-        .expect("new handle");
-    assert_eq!(replacement.session_status(), NamespaceSessionStatus::Open);
-    assert_eq!(old.session_status(), NamespaceSessionStatus::Fenced);
-    old.close().await;
-    create_directory(&router, &namespace_id, "/replacement-still-held").await;
-    assert_eq!(
-        replacement.last_published_seq(),
-        state
-            .namespaces
-            .open(&namespace_id)
-            .await
-            .expect("held")
-            .last_published_seq()
-    );
+    assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
+    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
 }
 
 #[tokio::test]
@@ -1005,6 +952,67 @@ async fn an_idle_close_rechecks_the_seq_and_counts_subject_scoped_handles() {
         .expect("session closed");
     assert_eq!(closed.closed.map(|closed| closed.drained_commits), Some(0));
     assert!(namespaces.held_ids().is_empty());
+}
+
+/// Checks that an idle close keeps a session that another writer fenced
+/// since the caller looked, as the scheduler's metadata step can find a
+/// fence before its close step. The session stays in the table, so the
+/// host's next write returns `writer_fenced` and claims nothing.
+#[tokio::test]
+async fn an_idle_close_keeps_a_session_that_another_writer_fenced() {
+    let directory = tempdir().expect("tempdir");
+    let timer = Arc::new(loonfs_test_support::clock::ManualClock::new(0));
+    let (router, state, namespaces) = test_app_with_sessions(
+        test_options(directory.path(), "idle-close-host"),
+        TestAppOptions {
+            monotonic_timer: Some(timer.clone()),
+            ..TestAppOptions::default()
+        },
+    )
+    .await
+    .expect("app");
+    let (_, other) = test_app(
+        test_options(directory.path(), "winning-host"),
+        TestAppOptions::default(),
+    )
+    .await
+    .expect("other host");
+    let actor = loonfs_test_support::test_actor();
+    let namespace_id = namespace_id("fenced-before-the-close");
+    create_namespace(&state, &namespace_id).await;
+    let held = state.namespaces.open(&namespace_id).await.expect("open");
+    let seq = held
+        .create_directory("/first", &actor)
+        .await
+        .expect("publish")
+        .committed_seq;
+    other
+        .namespaces
+        .open(&namespace_id)
+        .await
+        .expect("winner")
+        .create_directory("/winner", &actor)
+        .await
+        .expect("take over");
+    let winning_epoch = writer_epoch(&state, &namespace_id).await;
+    // The caller saw an open session, and its own fold then finds the fence.
+    let error = held.fold_wal().await.expect_err("the fold is fenced");
+    assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
+    drop(held);
+    timer.advance_ms(2);
+    assert_eq!(
+        namespaces
+            .close_if_idle(&namespace_id, Some(seq), 1, |_| true)
+            .await
+            .expect("idle close"),
+        None
+    );
+    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
+    let uri = format!("/v0/namespaces/{namespace_id}/commits");
+    let commit = r#"{"commit_id":"c","operations":[{"kind":"create_directory","path":"/c"}]}"#;
+    let (status, bytes) = send(&router, Method::POST, &uri, commit.to_owned()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+    assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch);
 }
 
 #[tokio::test]
@@ -1181,8 +1189,11 @@ async fn a_release_refuses_held_handles_drains_admitted_commits_and_makes_a_wait
     );
 }
 
+/// Checks that a release of a namespace that the host never opened changes
+/// nothing, and that a release of a fenced session drops it without a claim,
+/// so that the next open starts a new session.
 #[tokio::test]
-async fn a_release_without_an_open_session_changes_nothing() {
+async fn a_release_without_an_open_session_claims_nothing_and_drops_a_fenced_session() {
     let (directory, router, state, namespaces) = host("fenced-release-host").await;
     let (_, other) = test_app(
         test_options(directory.path(), "winning-host"),
@@ -1218,11 +1229,7 @@ async fn a_release_without_an_open_session_changes_nothing() {
             None
         );
     }
-    assert_eq!(
-        namespaces.held_ids(),
-        std::slice::from_ref(&fenced),
-        "the fenced entry stays"
-    );
+    assert!(namespaces.held_ids().is_empty(), "the fenced entry is gone");
     assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch);
     let replacement = state.namespaces.open(&fenced).await.expect("replacement");
     assert_eq!(replacement.session_status(), NamespaceSessionStatus::Open);

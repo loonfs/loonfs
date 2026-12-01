@@ -478,13 +478,13 @@ async fn an_advance_whose_floor_manifest_put_follows_a_deletion_is_fenced() {
 }
 
 /// Checks that a fork of a namespace whose tail is too old to fork without
-/// a fold waits for this runtime's session of the source when that session
-/// is closed, or fenced, and still ending, because a host's fold is in its
-/// manifest put, and then folds the source in a new session and forks,
-/// instead of returning the old session's `writer_session_closed` or
-/// `writer_fenced`, an error about another namespace than the fork's.
+/// a fold returns the refusal of this runtime's session of the source when
+/// that session is closed and still ending, or fenced: `writer_session_closed`
+/// or `writer_fenced`. The fork doesn't wait for the session to end, it
+/// writes nothing, and it doesn't claim the source back from the writer that
+/// fenced the session.
 #[tokio::test]
-async fn a_fork_waits_for_its_sources_ending_session_and_folds_in_a_new_one() {
+async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
     for fenced in [false, true] {
         let name = if fenced {
             "fenced-source"
@@ -500,17 +500,21 @@ async fn a_fork_waits_for_its_sources_ending_session_and_folds_in_a_new_one() {
             () = gated.gate.wait_until_blocked() => {}
         }
         let b = clocked_runtime(&gated.store, &gated.clock, &format!("{name}-b")).await;
-        let close = gated.handle.clone().close();
+        let on_b = b.open_namespace(&gated.namespace_id).expect("open on b");
+        let actor = loonfs_test_support::test_actor();
+        let close = async {
+            if !fenced {
+                gated.handle.clone().close().await;
+            }
+        };
         tokio::pin!(close);
         if fenced {
-            b.open_namespace(&gated.namespace_id)
-                .expect("open on b")
-                .put_file("/b", b"b", &loonfs_test_support::test_actor())
+            on_b.put_file("/b", b"b", &actor)
                 .await
                 .expect("b claims with a commit");
             let error = gated
                 .handle
-                .put_file("/c", b"c", &loonfs_test_support::test_actor())
+                .put_file("/c", b"c", &actor)
                 .await
                 .expect_err("b's claim fences a's session");
             assert_eq!(error.code(), ErrorCode::WriterFenced, "{name}: {error:?}");
@@ -519,23 +523,32 @@ async fn a_fork_waits_for_its_sources_ending_session_and_folds_in_a_new_one() {
         }
         gated.clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS + 1);
         let fork_id = namespace_id(&format!("{name}-fork"));
-        let actor = loonfs_test_support::test_actor();
-        let fork = gated
+        let refusal = if fenced {
+            ErrorCode::WriterFenced
+        } else {
+            ErrorCode::WriterSessionClosed
+        };
+        let error = gated
             .a
-            .fork_namespace(&gated.namespace_id, &fork_id, &actor);
-        tokio::pin!(fork);
-        assert_waits(&mut fork, "the fork").await;
-        gated.gate.release();
-        let (forked, _, _) = tokio::join!(fork, fold, close);
-        forked.unwrap_or_else(|error| panic!("{name}: {error:?}"));
-        let file = gated
-            .a
-            .open_namespace(&fork_id)
-            .expect("open the fork")
-            .read_file("/a")
+            .fork_namespace(&gated.namespace_id, &fork_id, &actor)
             .await
-            .expect("read the fork");
-        assert_eq!(file.bytes, b"a", "{name}");
+            .expect_err("the source's session refuses the fork's fold");
+        assert_eq!(error.code(), refusal, "{name}: {error:?}");
+        gated.gate.release();
+        let _ = tokio::join!(fold, close);
+        if fenced {
+            // The fenced session's work has ended, and its handle still
+            // exists, so the fork is still refused and b is still the writer.
+            let error = gated
+                .a
+                .fork_namespace(&gated.namespace_id, &fork_id, &actor)
+                .await
+                .expect_err("the session stays fenced while its handle exists");
+            assert_eq!(error.code(), ErrorCode::WriterFenced, "{name}: {error:?}");
+            on_b.put_file("/d", b"d", &actor)
+                .await
+                .expect("b is still the writer");
+        }
         b.shutdown().await.expect("shutdown b");
         gated.a.shutdown().await.expect("shutdown a");
     }

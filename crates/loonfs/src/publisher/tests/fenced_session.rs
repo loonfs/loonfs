@@ -87,7 +87,6 @@ async fn assert_old_handle_refuses_submission(delete: bool) {
     let first_error = discover_fence(&old).await;
     writer.drain().await.expect("fenced work ends");
     let publisher = &old.session().publisher;
-    assert!(writer.mode.publisher.live_publisher(old.id()).is_none());
     let replacement = writer.open_namespace(old.id()).expect("replacement");
     assert!(!Arc::ptr_eq(
         &publisher.state,
@@ -244,15 +243,19 @@ async fn a_candidate_charged_before_fencing_is_refused_at_queue_insertion() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that a commit queued behind the unit that finds the fence is
+/// refused with the fence, that an open is refused while that work runs, and
+/// that the fenced session leaves the table with its last handle.
 #[tokio::test]
-async fn queued_work_keeps_a_fenced_session_registered_until_it_settles() {
+async fn a_fenced_session_refuses_its_queued_work_and_leaves_with_its_last_handle() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
     let (writer, old, _) = superseded_session(store.clone()).await;
-    let publisher = &old.session().publisher;
+    let namespace_id = old.id().clone();
+    let publisher = &old.session().publisher.clone();
     let engine = publisher.engine.lock().await;
     let mut discovery = Box::pin(discover_fence(&old));
     assert!(futures::poll!(discovery.as_mut()).is_pending());
@@ -304,10 +307,20 @@ async fn queued_work_keeps_a_fenced_session_registered_until_it_settles() {
         .expect("shutdown drains queued work")
         .expect("shutdown");
     assert_no_work(publisher);
-    assert!(writer.mode.publisher.live_publisher(old.id()).is_none());
+    assert!(writer
+        .mode
+        .publisher
+        .live_publisher(&namespace_id)
+        .is_some());
+    drop(old);
+    assert!(writer
+        .mode
+        .publisher
+        .live_publisher(&namespace_id)
+        .is_none());
     assert_eq!(store.counts(), requests);
     assert_eq!(
-        publisher.context.admission.namespace_usage(old.id()),
+        publisher.context.admission.namespace_usage(&namespace_id),
         (0, 0)
     );
     assert_eq!(

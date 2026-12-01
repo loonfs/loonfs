@@ -11,7 +11,7 @@ use loonfs::{
 };
 use loonfs_grep::GrepService;
 use loonfs_objectstore::presign::DirectTransferIssuers;
-use loonfs_types::{Context, ErrorCode, MonotonicTimer, NamespaceId, SecretString};
+use loonfs_types::{Context, MonotonicTimer, NamespaceId, SecretString};
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
@@ -126,8 +126,8 @@ pub struct HttpHandles {
     pub runtime: LoonFs<Writable>,
     /// The writer sessions that every write request opens its namespace's
     /// writable handle through. They're sessions of [`Self::runtime`], and
-    /// the HTTP API sends a fenced request again on the handle of the next
-    /// open (see [`WriterSessions::open`]). Deleting a namespace drops its session,
+    /// a request whose session another writer fenced returns `writer_fenced`
+    /// (see [`WriterSessions::open`]). Deleting a namespace drops its session,
     /// and enabling or disabling its grep index marks the session for the
     /// host's maintenance. A host usually passes a [`Namespaces`] table.
     pub namespaces: Arc<dyn WriterSessions>,
@@ -241,10 +241,12 @@ impl HttpState {
 /// The writer sessions that a host keeps open for the handlers.
 ///
 /// The handlers open a namespace's writable handle through these methods. An
-/// open returns the held handle only while its session is open. When the
-/// held session is fenced, or found its namespace deleted, the open drops
-/// the handle, waits for the old session's work to end, and opens the
-/// namespace again in a new session.
+/// open returns the held handle while its session is open, and while it's
+/// fenced, so that every request for a namespace that another writer took
+/// returns `writer_fenced` until a release or the host's restart. When the
+/// held session found its namespace deleted, the open drops the handle,
+/// waits for the old session's work to end, and opens the namespace again in
+/// a new session.
 pub trait WriterSessions: Send + Sync {
     /// Opens the namespace's writable handle without a request to the store.
     /// The session's first read or publication returns `namespace_not_found`
@@ -268,8 +270,10 @@ pub trait WriterSessions: Send + Sync {
     /// opens a new session, whose first publication claims the namespace
     /// back ([Writer topology and fencing](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#53-writer-topology-and-fencing)).
     /// A session that another writer fenced isn't open, so the release
-    /// leaves it for the host's maintenance to close or the next open to
-    /// drop, and returns `None`. A session that its caller closed, or that
+    /// drops it and returns `None`, and the next open starts a new session,
+    /// whose first publication claims the namespace. A release is the one
+    /// call that lets a host write a namespace again after another writer
+    /// took it. A session that its caller closed, or that
     /// found its namespace deleted, is ending, so the release closes it as an
     /// open would, and the report shows that it wasn't open. Once the
     /// runtime's shutdown has begun, a release returns `shutting_down` and
@@ -311,23 +315,20 @@ pub trait WriterSessions: Send + Sync {
 }
 
 /// Runs `request` on the writable handle that `sessions` keeps for
-/// `namespace_id`, acting in `context`, and runs it once more on a new
-/// handle when the first attempt returns `writer_fenced`.
+/// `namespace_id`, acting in `context`.
 ///
-/// Every route that opens a writer session opens it here, so this is
-/// the one place where the HTTP API sends a request again after a newer
-/// writer fenced it. The function takes the sessions as a trait object, so a
-/// host's scheduler can run a call through its [`Namespaces`] table in the
-/// same way, with the table's `Arc` converted to `Arc<dyn WriterSessions>`.
-/// A trait method that is generic over the request couldn't be called on
-/// the `dyn WriterSessions` of [`HttpState::namespaces`]. Each attempt's
-/// [`WriterRequestHandle`] keeps a clone of the `Arc`, so the function takes
-/// the `Arc` itself.
+/// Every route that opens a writer session opens it here. The function
+/// takes the sessions as a trait object, so a host's scheduler can run a
+/// call through its [`Namespaces`] table in the same way, with the table's
+/// `Arc` converted to `Arc<dyn WriterSessions>`. A trait method that is
+/// generic over the request couldn't be called on the `dyn WriterSessions`
+/// of [`HttpState::namespaces`]. The request's [`WriterRequestHandle`] keeps
+/// a clone of the `Arc`, so the function takes the `Arc` itself.
 ///
 /// The open reads nothing from the store, so a request for a namespace that
 /// is missing or deleted gets that error from its own first read or from the
-/// claim of its first publication. Each attempt gets its handle in a
-/// [`WriterRequestHandle`], and when the attempt ends in any way (with its
+/// claim of its first publication. The request gets its handle in a
+/// [`WriterRequestHandle`], and when the request ends in any way (with its
 /// result, or because the request was dropped by a client that disconnected
 /// or by the request deadline), dropping that handle closes the namespace's
 /// held session if no other request has its handle and the session doesn't
@@ -336,54 +337,27 @@ pub trait WriterSessions: Send + Sync {
 /// position and its close sends no request, a name that a client sends for a
 /// namespace that doesn't exist leaves no session in the host's table, and
 /// the next request opens a new session for free.
-/// The second attempt's open drops the fenced session and
-/// waits for its admitted commits and running fold to end, so it starts
-/// a new session, whose first publication claims the namespace. A second
-/// attempt that is fenced too returns its own `writer_fenced`, whose
-/// details identify the newer writer.
 ///
-/// `request` runs once for each attempt, so a handler resolves what
-/// identifies the request before this call, such as the commit ID that
-/// the request body includes and the content IDs of inline content. A
-/// merge and a replay commit resolve their range in the first attempt's
-/// plan, and the runtime returns the request with that range in its
-/// [`loonfs::publish::MergeReport`]. Their routes run the second attempt
-/// with that request, so the second plan applies the same range.
-/// Preconditions and a deletion's expected head are evaluated again.
-///
-/// A request with a put whose outcome is unknown returns
-/// `outcome_unknown`, whichever attempt sent the put. The first attempt
-/// isn't sent again after an unknown outcome, because the publisher
-/// settles a commit's attempts so that an unknown outcome stays the
-/// result after any later failure, and a deletion ends at the unknown
-/// outcome of its put. The second attempt's result is the reply.
+/// A request whose session another writer fenced returns `writer_fenced`,
+/// whose details identify the newer writer. The request isn't sent again,
+/// and the session stays fenced in the host's table, so the host doesn't
+/// claim the namespace back (see [`Namespaces`]). A request with a put whose
+/// outcome is unknown returns `outcome_unknown`.
 pub(crate) async fn run_as_writer<T, E, F>(
     sessions: &Arc<dyn WriterSessions>,
     namespace_id: &NamespaceId,
     context: Context,
-    mut request: impl FnMut(WriterRequestHandle) -> F,
+    request: impl FnOnce(WriterRequestHandle) -> F,
 ) -> Result<T, E>
 where
     E: WriterRequestError,
     F: std::future::Future<Output = Result<T, E>>,
 {
-    let first = match open_writer(sessions, namespace_id, context.clone()).await {
-        Ok(namespace) => request(namespace).await,
-        Err(error) => Err(error),
-    };
-    match first {
-        Err(error) if error.code() == ErrorCode::WriterFenced => {
-            match open_writer(sessions, namespace_id, context).await {
-                Ok(namespace) => request(namespace).await,
-                Err(error) => Err(error),
-            }
-        }
-        settled => settled,
-    }
+    request(open_writer(sessions, namespace_id, context).await?).await
 }
 
 /// Opens the writable handle that `sessions` keeps for `namespace_id`,
-/// acting in the request's `context`, for one attempt of a request.
+/// acting in the request's `context`.
 pub(crate) async fn open_writer<E>(
     sessions: &Arc<dyn WriterSessions>,
     namespace_id: &NamespaceId,
@@ -403,16 +377,15 @@ where
     })
 }
 
-/// The writable handle of one attempt of a request through
-/// [`run_as_writer`].
+/// The writable handle of a request through [`run_as_writer`].
 ///
 /// Dropping it closes the namespace's held session when the session is
 /// unused (see [`WriterSessions::close_if_unused`]), so the rule applies
-/// however the attempt ends, including a request future that is dropped
+/// however the request ends, including a request future that is dropped
 /// before it returns. A route that keeps the handle past the door, such as
 /// a streamed upload, gets the same rule when it drops the handle.
 pub(crate) struct WriterRequestHandle {
-    /// The attempt's handle. It's `None` only inside `drop`, which releases
+    /// The request's handle. It's `None` only inside `drop`, which releases
     /// the handle before it checks whether another caller has the session's
     /// handle.
     namespace: Option<Namespace<Writable>>,
@@ -435,7 +408,7 @@ impl Drop for WriterRequestHandle {
             return;
         };
         let namespace_id = namespace.id().clone();
-        // First the attempt's own clone of the handle goes, and then the
+        // First the request's own clone of the handle goes, and then the
         // table checks whether any other caller still has the handle.
         drop(namespace);
         self.sessions.close_if_unused(&namespace_id);
@@ -443,14 +416,10 @@ impl Drop for WriterRequestHandle {
 }
 
 /// The error of a request through [`run_as_writer`], into which the error
-/// of an open converts, and whose code shows whether a newer writer fenced
-/// the attempt.
+/// of an open converts.
 pub(crate) trait WriterRequestError {
     /// Converts the error of a writer session's open.
     fn from_open(error: loonfs::Error) -> Self;
-
-    /// Returns the error's code.
-    fn code(&self) -> ErrorCode;
 }
 
 /// A route's error, which the HTTP API serves.
@@ -458,20 +427,12 @@ impl WriterRequestError for ApiResponseError {
     fn from_open(error: loonfs::Error) -> Self {
         Self::runtime(error)
     }
-
-    fn code(&self) -> ErrorCode {
-        ApiResponseError::code(self)
-    }
 }
 
 /// A runtime error, which a host's own call through [`run_as_writer`] returns.
 impl WriterRequestError for loonfs::Error {
     fn from_open(error: loonfs::Error) -> Self {
         error
-    }
-
-    fn code(&self) -> ErrorCode {
-        loonfs::Error::code(self)
     }
 }
 
@@ -498,14 +459,16 @@ impl HostState for () {
 /// a caught-up session after its last open is old enough and no caller has
 /// a clone. A later write opens a new session and acquires a new writer
 /// epoch. Deletion also drops the handle.
-/// An open returns the held handle only while its session is open. When the
-/// session found its namespace deleted, the open closes the handle. When
-/// another writer fenced the session, the open drops the handle
-/// without a close, so every caller that still has the handle keeps getting
-/// `writer_fenced`. Either way, the open waits for the old session's work to
-/// end, and then starts a new session, whose first publish takes the
-/// namespace back. Sustained fencing of one namespace means two writers
-/// receive its traffic.
+/// An open returns the held handle while its session is open. When the
+/// session found its namespace deleted, the open closes the handle, waits
+/// for the old session's work to end, and then starts a new session. When
+/// another writer fenced the session, the table keeps it, and every open
+/// returns its handle, whose calls as the writer return `writer_fenced`
+/// without a request to the store. The host doesn't claim the namespace back.
+/// A fenced session keeps no position, and it stays until a release drops it
+/// (see [`WriterSessions::release`]) or the host stops. So when two hosts
+/// receive one namespace's writes, the host that claimed last writes it, and
+/// the other returns `writer_fenced` with that host's writer block.
 /// A close, once it begins, runs in its own task to its end and then
 /// removes the entry, even when every caller that waited for it is dropped.
 pub struct Namespaces<S> {
@@ -541,7 +504,8 @@ pub(crate) enum HeldSession {
     /// The session is open and no close has started, so its handle can be used.
     Open(Namespace<Writable>),
     /// Another writer fenced the session, whether or not a close of it has
-    /// started.
+    /// started. An open still returns its handle, which returns
+    /// `writer_fenced`.
     Fenced,
     /// The session isn't fenced, and a close of it has started, or the session
     /// was closed by its caller or because it found its namespace deleted.
@@ -643,8 +607,8 @@ impl<S: HostState> Namespaces<S> {
     }
 
     /// Opens the namespace's session without a request to the store. An open
-    /// waits for the work of a fenced session to end, and for the drain of a
-    /// session that's ending.
+    /// returns the handle of a fenced session as it is, and waits for the
+    /// drain of a session that's ending.
     async fn open_held(&self, namespace_id: &NamespaceId) -> loonfs::Result<Namespace<Writable>> {
         let mut waited = false;
         loop {
@@ -659,12 +623,7 @@ impl<S: HostState> Namespaces<S> {
                             held.last_opened_at_ms = self.timer.monotonic_now_ms();
                             return Ok(handle);
                         }
-                        HeldSession::Fenced => {
-                            drop(held);
-                            handles.remove(namespace_id);
-                            tracing::warn!(%namespace_id, "host dropped a fenced writer session");
-                            None
-                        }
+                        HeldSession::Fenced => return Ok(held.handle.clone()),
                         HeldSession::Ending => {
                             Some(self.close_unless_shutting_down(namespace_id, entry, &mut held)?)
                         }
@@ -690,8 +649,8 @@ impl<S: HostState> Namespaces<S> {
             if let Some(closing) = closing {
                 closing.await?;
             } else {
-                // A fenced session that the table dropped, or one outside the
-                // table, refuses an open until its work ends.
+                // A session outside the table that was fenced or closed
+                // refuses an open until its work ends.
                 self.runtime.wait_for_ended_session(namespace_id).await;
                 waited = true;
             }
@@ -714,7 +673,10 @@ impl<S: HostState> Namespaces<S> {
             let mut held = entry
                 .lock()
                 .expect("a held namespace lock should not be poisoned");
-            if !held.handle.is_exclusively_held()
+            // A fenced session stays in the table until a release, and a
+            // step that ran since the caller looked may have found the fence.
+            if held.handle.session_status() == NamespaceSessionStatus::Fenced
+                || !held.handle.is_exclusively_held()
                 || held.handle.last_published_seq() != expected_seq
                 || !is_quiet(&held)
                 || self
@@ -737,7 +699,7 @@ impl<S: HostState> Namespaces<S> {
         namespace_id: &NamespaceId,
     ) -> loonfs::Result<Option<CloseNamespaceReport>> {
         let closing = {
-            let handles = self.lock();
+            let mut handles = self.lock();
             let Some(entry) = handles.get(namespace_id) else {
                 return Ok(None);
             };
@@ -745,6 +707,11 @@ impl<S: HostState> Namespaces<S> {
                 .lock()
                 .expect("a held namespace lock should not be poisoned");
             if let HeldSession::Fenced = held.session() {
+                // The session wrote nothing since its fence, so the release
+                // has nothing to close, and it drops the session.
+                drop(held);
+                handles.remove(namespace_id);
+                tracing::warn!(%namespace_id, "host released a fenced writer session");
                 return Ok(None);
             }
             self.close_unless_shutting_down(namespace_id, entry, &mut held)?

@@ -29,7 +29,7 @@ use loonfs_types::{
     LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS,
     LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 /// The JSON Pointers of the merge and replay request fields that a rejection can name.
 const MERGE_BODY_FIELDS: &[&str] = &["/source_namespace_id", "/through_seq"];
@@ -760,46 +760,28 @@ pub(super) async fn replay_fork(
 }
 
 /// Runs a merge or a replay commit of `request` through
-/// [`run_as_writer`], and runs a second attempt with the request
-/// that the first attempt's [`MergeReport`] returned, so that the second plan
-/// applies the range that the first plan resolved.
+/// [`run_as_writer`].
 async fn run_merge_as_writer<T, F>(
     state: &HttpState,
     namespace_id: &NamespaceId,
     context: Context,
     request: MergeRequest,
-    merge: impl Fn(WriterRequestHandle, MergeRequest) -> F,
+    merge: impl FnOnce(WriterRequestHandle, MergeRequest) -> F,
 ) -> Result<T, ApiResponseError>
 where
     F: std::future::Future<Output = MergeReport<T>> + Send,
 {
     let commit_id = request.commit_id.clone();
-    let request = Mutex::new(request);
-    let (request, merge) = (&request, &merge);
     run_as_writer(&state.namespaces, namespace_id, context, |namespace| {
         // Boxed so the router's `Send` check doesn't recurse through
         // every engine future that the merge awaits.
-        let attempt = merge(namespace, lock_request(request).clone()).boxed();
+        let merge = merge(namespace, request).boxed();
         async move {
-            let report = attempt.await;
-            // `run_as_writer` runs a second attempt only after
-            // `writer_fenced`, and that attempt sends the request as the
-            // first plan resolved it.
-            *lock_request(request) = report.request;
-            report.result.map_err(|error| {
+            merge.await.result.map_err(|error| {
                 ApiResponseError::runtime(error).with_body_field_params(MERGE_BODY_FIELDS)
             })
         }
     })
     .await
     .map_err(|error| error.with_commit_id(&commit_id))
-}
-
-/// Locks the request that a merge's attempts share.
-fn lock_request(request: &Mutex<MergeRequest>) -> std::sync::MutexGuard<'_, MergeRequest> {
-    // A critical section under this lock only clones or replaces the request,
-    // so it can't panic and poison the lock.
-    request
-        .lock()
-        .expect("the merge request lock should not be poisoned")
 }

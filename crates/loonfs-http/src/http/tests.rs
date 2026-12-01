@@ -3,7 +3,7 @@
 mod attribution;
 mod diff;
 mod expired_reads;
-mod fenced_retry;
+mod fenced_sessions;
 mod handler_panics;
 mod hosted_content_ref_access;
 mod http_access;
@@ -1034,15 +1034,12 @@ async fn grep_error_unreadable_entries_and_segments_are_index_corrupt_and_core_r
 }
 
 /// Checks that an enable whose manifest put another writer's enable beat
-/// succeeds with the other writer's index, instead of returning
-/// `grep_publication_conflict`, and that core reads still work. The server's
-/// session has claimed the namespace with a commit, so the put that loses is
-/// the enable's own. The put finds the other writer's manifests above the
-/// session's position and returns `writer_fenced`, and the server sends the
-/// enable once more in a new session, which reads the other writer's entry
-/// and publishes nothing.
+/// returns `writer_fenced`, and not `grep_publication_conflict`, and that
+/// core reads still work. The server's session has claimed the namespace
+/// with a commit, so the put that loses is the enable's own. The put finds
+/// the other writer's manifests above the session's position.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_enable_that_meets_another_writers_enable_succeeds() {
+async fn an_enable_that_meets_another_writers_enable_returns_writer_fenced() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = namespace_id("grep-error-conflict");
     let gate = Arc::new(BlockingStore::new(
@@ -1087,14 +1084,12 @@ async fn an_enable_that_meets_another_writers_enable_succeeds() {
         ));
         gate.release();
     });
-    let enabled = result.expect("the enable finds the other writer's index");
-    assert!(
-        matches!(
-            enabled.status,
-            loonfs_types::GrepIndexStatus::Backfilling { .. }
-        ),
-        "{enabled:?}"
-    );
+    match result {
+        Err(loonfs_client::ClientError::Api { response, .. }) => {
+            assert_eq!(response.code, "writer_fenced");
+        }
+        other => panic!("expected writer_fenced for the enable that lost, got {other:?}"),
+    }
     let core = NamespacePath::parse(namespace_id.as_str(), "/core.txt").expect("core target");
     let bytes = client
         .read_file(&core)

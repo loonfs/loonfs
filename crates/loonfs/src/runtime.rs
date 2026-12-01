@@ -300,7 +300,7 @@ impl LoonFs<Writable> {
     /// session for the namespace.
     ///
     /// The host's table of writer sessions in `loonfs-http` waits here when
-    /// its open finds no held session, such as after it dropped a fenced
+    /// its open finds no held session, such as after it released a fenced
     /// one, before it opens a new session. The session's stop is already
     /// set, so the wait ends once the commits and the maintenance that the
     /// session admitted and a running fold end.
@@ -590,8 +590,7 @@ impl LoonFs<Writable> {
                         let source = self
                             .mode
                             .publisher
-                            .open_session_once_ended(source_namespace_id)
-                            .await?;
+                            .open_session_for_fold(source_namespace_id)?;
                         source.admit()?.fold(FoldWhen::Always).await?;
                     }
                 }

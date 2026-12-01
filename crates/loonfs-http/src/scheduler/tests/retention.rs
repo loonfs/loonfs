@@ -344,15 +344,15 @@ async fn session_steps_never_advance_the_floor_and_the_next_round_does() {
     drop(held);
 }
 
-/// Checks that an operation that another writer fenced is sent once more in
-/// a new session, which claims the namespace back, as a request is. Another
-/// runtime claims a namespace whose open session has a folded commit older
-/// than the window. When the open session hasn't seen the claim yet, the
-/// round's advance is fenced and sent again. When it has, the table drops the
-/// fenced session at the advance's open. Either way, one round moves the
-/// floor in a new session with a higher writer epoch and records no failure.
+/// Checks that an operation whose session another writer fenced fails with
+/// `writer_fenced`, as a request does, and that the host doesn't claim the
+/// namespace back. Another runtime claims a namespace whose open session has
+/// a folded commit older than the window. Whether or not the open session has
+/// seen the claim, the round's operations are refused: the floor stays, the
+/// writer epoch stays the other runtime's, the round records a failed call,
+/// and the fenced session stays in the table.
 #[tokio::test]
-async fn a_fenced_operation_is_sent_again_in_a_new_session_that_claims_the_namespace_back() {
+async fn a_fenced_operation_fails_and_the_host_claims_nothing() {
     for fence_found in [false, true] {
         let directory = tempdir().expect("tempdir");
         let store: SharedObjectStore = local_store(directory.path());
@@ -401,30 +401,32 @@ async fn a_fenced_operation_is_sent_again_in_a_new_session_that_claims_the_names
         }
         drop(held);
 
-        assert!(server.scheduler.run_round().await.complete);
+        let floor = server.retention_floor(&namespace_id).await;
+        server.scheduler.run_round().await;
         assert_eq!(
             server.retention_floor(&namespace_id).await,
-            seq,
-            "fence found {fence_found}: the advance moves the floor in one round"
+            floor,
+            "fence found {fence_found}: the floor stays"
         );
         assert_eq!(
             writer_epoch(store.as_ref(), &namespace_id).await,
-            other_epoch + 1,
-            "fence found {fence_found}: the advance's new session claims the namespace back"
+            other_epoch,
+            "fence found {fence_found}: the host claims nothing"
         );
-        for call in MaintenanceCall::ALL {
-            assert_eq!(
-                server.call_failures(call),
-                0,
-                "fence found {fence_found}: {call:?}"
-            );
-        }
-        let open = namespaces
-            .entry(&namespace_id)
-            .is_some_and(|entry| matches!(lock(&entry).session(), HeldSession::Open(_)));
+        let failures: u64 = MaintenanceCall::ALL
+            .into_iter()
+            .map(|call| server.call_failures(call))
+            .sum();
         assert!(
-            open,
-            "fence found {fence_found}: the new session stays open"
+            failures > 0,
+            "fence found {fence_found}: the round records the refused operation"
+        );
+        let fenced = namespaces
+            .entry(&namespace_id)
+            .is_some_and(|entry| matches!(lock(&entry).session(), HeldSession::Fenced));
+        assert!(
+            fenced,
+            "fence found {fence_found}: the fenced session stays in the table"
         );
     }
 }
