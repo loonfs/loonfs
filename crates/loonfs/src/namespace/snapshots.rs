@@ -259,6 +259,11 @@ impl Namespace<Writable> {
     /// `MAX_CONTENTION_ATTEMPTS` attempts in all, and then returns
     /// `store_contention` (format spec, "Creating and verifying a
     /// snapshot").
+    ///
+    /// The call checks that the handle's subject administers the namespace
+    /// before it folds, and again at the manifest that each attempt
+    /// captures. A subject that a commit under that manifest replaced as
+    /// administrator is refused with `forbidden`, and no record is written.
     pub async fn create_snapshot_with_options(
         &self,
         options: &CreateSnapshotOptions,
@@ -269,16 +274,26 @@ impl Namespace<Writable> {
                 let expires_at_ms = options
                     .ttl_ms
                     .map(|ttl_ms| expires_at_ms(self.core.now_ms(), ttl_ms));
-                let administrator = self.administrator().await?;
-                let administrator = &administrator;
+                // This check refuses a subject that isn't the administrator
+                // before the session folds or claims for the snapshot.
+                self.administrator().await?;
                 self.session()
                     .admit()?
                     .snapshot_after_fold(|basis| {
                         let engine = self.engine();
                         async move {
+                            // The fold covers commits that arrived after the
+                            // check above, so each attempt checks the
+                            // subject's rights again, at the manifest that
+                            // it captures. The attempt keeps the session's
+                            // publication lane, so it takes no read permit:
+                            // a read that settles its position waits for the
+                            // lane with its permit.
+                            let administrator =
+                                engine.verify_administrator_at_manifest(&basis).await?;
                             engine
                                 .create_snapshot(
-                                    administrator,
+                                    &administrator,
                                     options.name.clone(),
                                     expires_at_ms,
                                     basis,

@@ -10,7 +10,9 @@ use crate::error::{CoreError, Result};
 use crate::metadata::access::is_administrator;
 use crate::namespace::basis::{ReadBasis, SnapshotReadBasis};
 use crate::namespace::boundary::KeptBoundary;
+use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
+use crate::namespace::state::NamespaceReadState;
 use crate::namespace::store::NamespaceStore;
 use crate::path::read::{
     CurrentFileState, DirectDownloadByInodeTarget, DirectDownloadTarget, FileBytes,
@@ -420,6 +422,22 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         basis: &Held<ReadBasis>,
     ) -> Result<Administrator> {
         self.verify_administrator(&RuntimeReadContext::of_any_status(basis, None))
+            .await
+    }
+
+    /// Checks, as [`Self::verify_administrator`] does, that this engine's
+    /// reader administers the namespace at the head of `manifest`, a
+    /// manifest that covers the namespace's head, such as the one that a fold
+    /// published or found current.
+    ///
+    /// A snapshot checks the manifest that it captures this way, so the
+    /// proof is for the head that the snapshot keeps.
+    pub async fn verify_administrator_at_manifest(
+        &self,
+        manifest: &Held<LoadedManifest>,
+    ) -> Result<Administrator> {
+        let head = manifest.with_head(NamespaceReadState::from(manifest.manifest().payload()));
+        self.verify_administrator(&RuntimeReadContext::new(&head, None)?)
             .await
     }
 
