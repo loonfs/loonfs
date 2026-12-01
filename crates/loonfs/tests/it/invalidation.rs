@@ -220,8 +220,9 @@ async fn a_session_behind_another_writer(
 /// Checks that a session's delete of a namespace that another writer claimed
 /// and then deleted returns `writer_fenced`, because a writer session checks
 /// the writer epoch of the manifest it loads before the namespace's status,
-/// and that the delete marks the session fenced. A delete through a new
-/// handle of the same runtime opens a new session, which finds the
+/// and that the delete marks the session fenced. The session stays fenced in
+/// the runtime while its handle exists, so an open returns `writer_fenced`.
+/// After the session's close, an open starts a new session, which finds the
 /// tombstone when it claims the namespace and returns `namespace_deleted`.
 #[tokio::test]
 async fn a_delete_after_another_writers_delete_is_fenced_and_a_new_session_finds_the_tombstone() {
@@ -241,9 +242,18 @@ async fn a_delete_after_another_writers_delete_is_fenced_and_a_new_session_finds
         namespace_writer_a.session_status(),
         loonfs::NamespaceSessionStatus::Fenced
     );
+    let refused = writer_a
+        .open_namespace(&namespace_id)
+        .expect_err("the session stays fenced while its handle exists");
+    assert_eq!(
+        refused.code(),
+        loonfs::ErrorCode::WriterFenced,
+        "{refused:?}"
+    );
+    namespace_writer_a.close().await;
     let retried = writer_a
         .open_namespace(&namespace_id)
-        .expect("open namespace")
+        .expect("open a new session")
         .delete()
         .await
         .expect_err("the namespace is deleted");

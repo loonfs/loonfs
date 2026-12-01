@@ -172,6 +172,73 @@ async fn a_release_lets_a_fenced_host_claim_the_namespace_again() {
     assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch + 1);
 }
 
+/// Checks that a fork and a merge that have to fold a namespace whose
+/// session on this host another host fenced return `writer_fenced`, and that
+/// neither claims the namespace back, so the other host still writes it.
+///
+/// A fork of the head folds its source first, and a merge folds its fork
+/// first, when the namespace's tail has a commit older than
+/// `MAX_TAIL_COMMIT_AGE_MS`. The fold runs as a writer session of that
+/// namespace in the host's runtime, which keeps the fenced session while the
+/// host's table has its handle.
+#[tokio::test]
+async fn a_fork_and_a_merge_that_fold_a_fenced_namespace_return_writer_fenced() {
+    let directory = tempdir().expect("tempdir");
+    let clock = Arc::new(loonfs_test_support::clock::ManualClock::at_system_time());
+    let app = |writer_id| {
+        test_app_with_sessions(
+            test_options(directory.path(), writer_id),
+            TestAppOptions {
+                wall_clock: Some(clock.clone()),
+                ..TestAppOptions::default()
+            },
+        )
+    };
+    let (router, state, namespaces) = app("first-host").await.expect("app");
+    let (other_router, _, _) = app("winning-host").await.expect("other host");
+    let main = namespace_id("main");
+    create_namespace(&state, &main).await;
+    create_directory(&router, &main, "/first").await;
+    let forks = |source: &NamespaceId| format!("/v0/namespaces/{source}/forks");
+    let (status, bytes) = send(&router, Method::POST, &forks(&main), String::new()).await;
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    let fork = serde_json::from_slice::<loonfs_types::NamespaceMetadata>(&bytes)
+        .expect("the fork")
+        .namespace_id;
+
+    // Both hosts write the fork, so the other host's claim fences this
+    // host's session, and this host's next write finds the fence.
+    create_directory(&router, &fork, "/ours").await;
+    create_directory(&other_router, &fork, "/theirs").await;
+    let commits = format!("/v0/namespaces/{fork}/commits");
+    let refused = serde_json::json!({
+        "commit_id": "refused",
+        "operations": [{"kind": "create_directory", "path": "/refused"}],
+    })
+    .to_string();
+    let (status, bytes) = send(&router, Method::POST, &commits, refused).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+    assert_eq!(error_body(&bytes).code, ErrorCode::WriterFenced.as_str());
+    let winning_epoch = writer_epoch(&state, &fork).await;
+
+    clock.advance_ms(loonfs_core::limits::MAX_TAIL_COMMIT_AGE_MS + 1);
+    let merge = format!(r#"{{"source_namespace_id":"{fork}","commit_id":"merge"}}"#);
+    let merges = format!("/v0/namespaces/{main}/merges");
+    for (uri, body) in [(forks(&fork), String::new()), (merges, merge)] {
+        let (status, bytes) = send(&router, Method::POST, &uri, body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{uri}: {bytes:?}");
+        assert_eq!(
+            error_body(&bytes).code,
+            ErrorCode::WriterFenced.as_str(),
+            "{uri}"
+        );
+        assert_eq!(writer_epoch(&state, &fork).await, winning_epoch, "{uri}");
+    }
+    assert!(namespaces.held_ids().contains(&fork));
+    create_directory(&other_router, &fork, "/still-theirs").await;
+    assert_eq!(writer_epoch(&state, &fork).await, winning_epoch);
+}
+
 /// Checks that a commit whose precondition would fail, and a deletion whose
 /// expected head wouldn't match, in a held session that another host
 /// displaced and that hasn't put since, return `writer_fenced` and not a

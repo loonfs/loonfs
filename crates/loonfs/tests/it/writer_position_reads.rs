@@ -212,11 +212,7 @@ impl Fixture {
     /// Closes the writer session, so its position becomes the namespace's
     /// cached head.
     async fn close_session(&self) {
-        self.writer
-            .open_namespace(&self.namespace_id)
-            .expect("a handle on the session")
-            .close()
-            .await;
+        self.namespace.clone().close().await;
     }
 
     fn tail_replays(&self) -> u64 {

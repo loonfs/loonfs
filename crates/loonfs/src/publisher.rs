@@ -374,9 +374,8 @@ impl NamespacePublisher {
     /// Removes this session from the table once it has ended and nothing it
     /// admitted is still running. Dropping the last handle, the worker's
     /// exit, the fold's exit, a close, and the end of a maintenance call each
-    /// call this, so whichever of them comes last removes the session. A
-    /// session whose writer status ended it (a fence, or a deleted
-    /// namespace) ends even while handles still exist.
+    /// call this, so whichever of them comes last removes the session (see
+    /// [`Self::has_ended_with`]).
     /// A session the registry has removed never starts a task and never
     /// has queued work. Admission and task starts keep the writer-session
     /// lock through their decision, so fencing prevents both before removal.
@@ -385,14 +384,13 @@ impl NamespacePublisher {
             return;
         };
         let mut registry = shared.lock_state();
-        let held = match registry.sessions.get(&self.namespace_id) {
+        let handles = match registry.sessions.get(&self.namespace_id) {
             Some(live) if Arc::ptr_eq(&live.publisher.state, &self.state) => {
-                live.session.strong_count() > 0
+                live.session.strong_count()
             }
             _ => return,
         };
-        let held = held && self.live_session().is_ok();
-        if !self.lock_state().has_ended(held) {
+        if !self.has_ended_with(handles) {
             return;
         }
         // Reads stop finding the session once it's removed, so its position
@@ -406,6 +404,20 @@ impl NamespacePublisher {
             .instruments()
             .publisher
             .sessions(sessions);
+    }
+
+    /// Whether the session, which `handles` handles refer to, is over and
+    /// nothing it admitted can still publish (see
+    /// [`NamespacePublisherState::has_ended`]). A session whose namespace is
+    /// gone is over even while handles exist. A fenced session is over as an
+    /// open one is, once its last handle is dropped or it was closed, so the
+    /// namespace stays fenced in this runtime while a caller keeps a handle.
+    pub(super) fn has_ended_with(&self, handles: usize) -> bool {
+        let gone = matches!(
+            *self.lane.session_status().lock(),
+            WriterSessionStatus::NamespaceGone
+        );
+        self.lock_state().has_ended(handles > 0 && !gone)
     }
 
     pub(super) fn admitted_session(

@@ -77,7 +77,10 @@ fn assert_no_work(publisher: &NamespacePublisher) {
     assert_eq!(state.next_task_id, 0);
 }
 
-async fn assert_old_handle_refuses_submission(delete: bool) {
+/// Checks that a fenced session stays in the table while its handle exists,
+/// so an open returns its `writer_fenced`, and that a commit or a delete
+/// through the handle is refused before admission, without a store request.
+async fn assert_fenced_handle_refuses_submission(delete: bool) {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
@@ -87,12 +90,14 @@ async fn assert_old_handle_refuses_submission(delete: bool) {
     let first_error = discover_fence(&old).await;
     writer.drain().await.expect("fenced work ends");
     let publisher = &old.session().publisher;
-    assert!(writer.mode.publisher.live_publisher(old.id()).is_none());
-    let replacement = writer.open_namespace(old.id()).expect("replacement");
-    assert!(!Arc::ptr_eq(
-        &publisher.state,
-        &replacement.session().publisher.state
-    ));
+    assert!(writer.mode.publisher.live_publisher(old.id()).is_some());
+    assert_eq!(
+        writer
+            .open_namespace(old.id())
+            .expect_err("the session stays fenced while its handle exists")
+            .code(),
+        ErrorCode::WriterFenced
+    );
     let capacity = writer.execution_budget().publication_permit().await;
     let before = writer.execution_budget().stats();
     let usage = publisher.context.admission.namespace_usage(old.id());
@@ -122,7 +127,6 @@ async fn assert_old_handle_refuses_submission(delete: bool) {
         .expect("shutdown completes")
         .expect("shutdown");
     assert_no_work(publisher);
-    assert_no_work(&replacement.session().publisher);
     assert_eq!(writer.execution_budget().stats(), before);
     drop(capacity);
     assert_eq!(
@@ -132,17 +136,20 @@ async fn assert_old_handle_refuses_submission(delete: bool) {
 }
 
 #[tokio::test]
-async fn an_old_fenced_handle_refuses_a_commit_before_admission() {
-    assert_old_handle_refuses_submission(false).await;
+async fn a_fenced_handle_refuses_a_commit_before_admission() {
+    assert_fenced_handle_refuses_submission(false).await;
 }
 
 #[tokio::test]
-async fn an_old_fenced_handle_refuses_a_delete_before_admission() {
-    assert_old_handle_refuses_submission(true).await;
+async fn a_fenced_handle_refuses_a_delete_before_admission() {
+    assert_fenced_handle_refuses_submission(true).await;
 }
 
+/// Checks that a fenced session starts no fold or compaction, that its
+/// close sends no request, and that the close ends the session, so the next
+/// open starts a new session, whose fold claims the namespace.
 #[tokio::test]
-async fn a_fenced_session_starts_no_fold_or_compaction() {
+async fn a_fenced_session_starts_no_fold_or_compaction_and_ends_at_its_close() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
@@ -151,32 +158,27 @@ async fn a_fenced_session_starts_no_fold_or_compaction() {
     let (writer, old, _) = superseded_session(store.clone()).await;
     discover_fence(&old).await;
     writer.drain().await.expect("fenced work ends");
-    let replacement = writer.open_namespace(old.id()).expect("replacement");
     let publisher = &old.session().publisher;
     let requests = store.counts();
     assert!(publisher.start_fold().is_none());
     publisher.start_compaction();
     assert_no_work(publisher);
     assert_eq!(store.counts(), requests);
-    let maintenance = writer.clone();
-    assert_eq!(
-        maintenance
-            .open_namespace(old.id())
-            .expect("open namespace")
-            .fold_wal()
-            .await
-            .expect("explicit fold")
-            .outcome,
-        FoldWalOutcome::Published
-    );
-    assert_no_work(publisher);
-    assert_no_work(&replacement.session().publisher);
-    let requests = store.counts();
     let report = old.clone().close().await;
     assert!(report.fenced);
     assert_no_work(publisher);
     assert_eq!(store.counts(), requests);
-    assert_eq!(replacement.session_status(), NamespaceSessionStatus::Open);
+    let reopened = writer.open_namespace(old.id()).expect("a new session");
+    assert!(!Arc::ptr_eq(
+        &publisher.state,
+        &reopened.session().publisher.state
+    ));
+    assert_eq!(
+        reopened.fold_wal().await.expect("explicit fold").outcome,
+        FoldWalOutcome::Published
+    );
+    assert_eq!(reopened.session_status(), NamespaceSessionStatus::Open);
+    assert_no_work(publisher);
     writer.shutdown().await.expect("shutdown");
     assert_eq!(
         writer.execution_budget().stats(),
@@ -221,7 +223,6 @@ async fn a_candidate_charged_before_fencing_is_refused_at_queue_insertion() {
         .expect("admit before fencing");
     discover_fence(&old).await;
     writer.drain().await.expect("fenced work ends");
-    let _replacement = writer.open_namespace(old.id()).expect("replacement");
     let (sender, _receiver) = oneshot::channel();
     let admission = publisher.admit(
         candidate.candidate.commit_id().clone(),
@@ -244,15 +245,19 @@ async fn a_candidate_charged_before_fencing_is_refused_at_queue_insertion() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that a commit queued behind the unit that finds the fence is
+/// refused with the fence, and that the fenced session leaves the table
+/// once its last handle is dropped.
 #[tokio::test]
-async fn queued_work_keeps_a_fenced_session_registered_until_it_settles() {
+async fn a_fenced_session_refuses_its_queued_work_and_leaves_with_its_last_handle() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(RecordingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
     let (writer, old, _) = superseded_session(store.clone()).await;
-    let publisher = &old.session().publisher;
+    let namespace_id = old.id().clone();
+    let publisher = &old.session().publisher.clone();
     let engine = publisher.engine.lock().await;
     let mut discovery = Box::pin(discover_fence(&old));
     assert!(futures::poll!(discovery.as_mut()).is_pending());
@@ -277,7 +282,7 @@ async fn queued_work_keeps_a_fenced_session_registered_until_it_settles() {
     assert_eq!(
         writer
             .open_namespace(old.id())
-            .expect_err("queued work still belongs to old session")
+            .expect_err("the session stays fenced while its handle exists")
             .code(),
         ErrorCode::WriterFenced
     );
@@ -304,10 +309,20 @@ async fn queued_work_keeps_a_fenced_session_registered_until_it_settles() {
         .expect("shutdown drains queued work")
         .expect("shutdown");
     assert_no_work(publisher);
-    assert!(writer.mode.publisher.live_publisher(old.id()).is_none());
+    assert!(writer
+        .mode
+        .publisher
+        .live_publisher(&namespace_id)
+        .is_some());
+    drop(old);
+    assert!(writer
+        .mode
+        .publisher
+        .live_publisher(&namespace_id)
+        .is_none());
     assert_eq!(store.counts(), requests);
     assert_eq!(
-        publisher.context.admission.namespace_usage(old.id()),
+        publisher.context.admission.namespace_usage(&namespace_id),
         (0, 0)
     );
     assert_eq!(
