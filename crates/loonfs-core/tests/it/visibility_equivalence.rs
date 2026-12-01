@@ -951,14 +951,14 @@ async fn run_maintenance_order(namespace: &str, order: MaintenanceOrder) {
             drain_compaction(&harness, &expected, "before retention").await;
             harness
                 .fixture
-                .advance_retention_floor(loonfs_core::RetentionTarget::Head)
+                .advance_retention_floor(loonfs_types::RetentionTarget::Head)
                 .await
                 .expect("advance retention after compaction");
         }
         MaintenanceOrder::RetainThenCompact => {
             harness
                 .fixture
-                .advance_retention_floor(loonfs_core::RetentionTarget::Head)
+                .advance_retention_floor(loonfs_types::RetentionTarget::Head)
                 .await
                 .expect("advance retention before compaction");
             // The floor has passed the deletions of /old and /grave, so both

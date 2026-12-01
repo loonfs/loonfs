@@ -1485,7 +1485,9 @@ async fn commit_and_compact_at_the_floor(
                 .await
                 .expect("fold to the floor");
             let advanced = maintenance
-                .advance_retention_floor(loonfs_core::RetentionTarget::Seq(RETENTION_FLOOR))
+                .advance_retention_floor(loonfs_types::RetentionTarget::Seq {
+                    to_seq: RETENTION_FLOOR,
+                })
                 .await
                 .expect("advance the floor");
             assert_eq!(advanced.retention_floor_seq, RETENTION_FLOOR);

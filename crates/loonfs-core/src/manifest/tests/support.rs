@@ -7,7 +7,6 @@ pub(super) use super::super::load::{
     load_manifest_segments_for_inspection, load_manifest_state_for_inspection,
 };
 pub(super) use super::super::publish::ManifestPublicationOutcome;
-pub(super) use super::super::retention::RetentionTarget;
 pub(super) use crate::block_cache::ObjectStoreScope;
 pub(super) use crate::changes::list_changes_after;
 pub(super) use crate::compaction::group_compaction::run_metadata_compaction;
@@ -57,6 +56,7 @@ pub(super) use loonfs_types::format::segment_blocks::{
     decode_data_block, string_prefix_upper_bound, BlockHandle, DecodedDataBlock,
     SegmentBlocksBuilder, SegmentIndexEntry, DEFAULT_TARGET_BLOCK_BYTES,
 };
+pub(super) use loonfs_types::RetentionTarget;
 pub(super) use loonfs_types::{
     AbsolutePath, CommitId, CommitSeq, DestinationBehavior, EffectiveLimit, InodeId, ManifestNo,
     NameKey, NamespaceId, RevisionNo, RunNo, SnapshotId,
@@ -216,7 +216,9 @@ pub(super) async fn advance_floor_through<S: ObjectStore + ?Sized>(
     fixture.folded_manifest().await.expect("fold the deletion");
     clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
     let advanced = fixture
-        .advance_retention_floor(RetentionTarget::Seq(deletion_seq))
+        .advance_retention_floor(RetentionTarget::Seq {
+            to_seq: deletion_seq,
+        })
         .await
         .expect("advance the floor to the deletion");
     assert_eq!(advanced.retention_floor_seq, deletion_seq);

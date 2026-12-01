@@ -37,7 +37,9 @@ async fn advance_floor_through(
         .await
         .expect("fold the deletion");
     let advanced = other_writer
-        .advance_retention_floor(loonfs_core::RetentionTarget::Seq(deletion_seq))
+        .advance_retention_floor(loonfs_types::RetentionTarget::Seq {
+            to_seq: deletion_seq,
+        })
         .await
         .expect("advance the floor to the deletion");
     assert_eq!(advanced.retention_floor_seq, deletion_seq);

@@ -7,7 +7,6 @@ use crate::limits::{
     CONTENT_RECLAMATION_GRACE_WINDOW_MS, GC_GRACE_WINDOW_MS, UPLOAD_SESSION_LEASE_MS,
 };
 use crate::manifest::tests::{compact_a_family_group, create_snapshot, write_test_file, writer_at};
-use crate::manifest::RetentionTarget;
 use crate::path::write::{CommitIntent, FilesystemOperation};
 use crate::test_support::WriterAt;
 use crate::upload::records::UploadSessionState;
@@ -24,6 +23,7 @@ use loonfs_types::format::control::{
     UploadOutcome, UploadOutcomePayload,
 };
 use loonfs_types::format::wal::WalObjectBody;
+use loonfs_types::RetentionTarget;
 use loonfs_types::{ContentRef, ManifestNo, NamespaceId, SnapshotId, UploadId};
 use loonfs_types::{GcResponse, PoolGcResponse, PoolId};
 use std::collections::BTreeSet;

@@ -11,7 +11,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
-/// A request to advance the retention floor to the folded manifest head, or to the one target that
+/// A request to advance the retention floor to the folded manifest head, or to the target that
 /// the request sets: a sequence, a time, or the namespace's retention window.
 ///
 /// Whatever the target, the floor doesn't pass a commit that's less than 24 hours old (the
@@ -20,25 +20,52 @@ use std::num::NonZeroU64;
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AdvanceRetentionRequest {
-    /// The sequence to advance the floor to. If the folded manifest head is lower, the floor
-    /// advances to the head instead. This field can't be combined with `cutoff_at_ms` or
-    /// `window`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub to_seq: Option<CommitSeq>,
-    /// A Unix time in milliseconds. The floor advances to the last commit made at or before this
-    /// time. LoonFS reads commits upward from the floor, and the first commit made after this time
-    /// ends the advance. This field can't be combined with `to_seq` or `window`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub cutoff_at_ms: Option<u64>,
-    /// Whether the floor advances under the namespace's own retention window, to the last commit
-    /// made at or before the server's current time minus the window, as `cutoff_at_ms` would for
-    /// that time. The job reads the window from the manifest that it plans from, and a namespace
-    /// without a window keeps its floor. This field can't be combined with `to_seq` or
-    /// `cutoff_at_ms`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub window: bool,
+    /// Where the floor advances to. Without it, the floor advances to the folded manifest head.
+    #[serde(default, skip_serializing_if = "RetentionTarget::is_head")]
+    pub target: RetentionTarget,
+}
+
+/// Where a retention advance moves the floor.
+///
+/// The floor never moves down and never passes the folded manifest head. Whatever the target, the
+/// advance also treats the time 24 hours (the garbage collection grace window) before its clock as
+/// a cutoff, so the floor stops at or below the last commit made at or before that time, found by
+/// the same walk as a `cutoff` target. A target at or below the current floor leaves the floor
+/// where it is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RetentionTarget {
+    /// The folded manifest head.
+    #[default]
+    Head,
+    /// A sequence.
+    Seq {
+        /// The sequence to advance the floor to. If the folded manifest head is lower, the floor
+        /// advances to the head instead.
+        to_seq: CommitSeq,
+    },
+    /// The last commit made at or before a time.
+    ///
+    /// Commit times come from writers' clocks and need not increase with sequence, so the advance
+    /// reads commits upward from the floor and stops at the first one made after the cutoff.
+    Cutoff {
+        /// A Unix time in milliseconds.
+        cutoff_at_ms: u64,
+    },
+    /// The last commit made at or before the server's current time minus the namespace's
+    /// retention window. When the namespace has no window, the floor stays where it is.
+    ///
+    /// The advance reads the namespace's window from the manifest that it plans from, so a host
+    /// that advances floors on a schedule needs no extra request to read each namespace's window.
+    Window,
+}
+
+impl RetentionTarget {
+    /// Returns whether the target is the folded manifest head.
+    pub fn is_head(&self) -> bool {
+        matches!(self, Self::Head)
+    }
 }
 
 /// The result of advancing the retention floor.
@@ -58,10 +85,10 @@ pub struct AdvanceRetentionResponse {
     /// that such an advance can move the floor now. It's absent when the namespace has no window,
     /// and when no such advance can move the floor before a commit that the job didn't read is
     /// folded, such as a later commit. The job to send at that time, or at once for a time that
-    /// isn't in the future, is a `retention` job with `window`. A job with no target or with a
+    /// isn't in the future, is a `retention` job with a `window` target. A job with no target or with a
     /// fixed `to_seq` is wrong at that time, because a job with no target advances as far as the
     /// grace window allows, past commits that the window keeps, and a fixed `to_seq` can report a
-    /// time that isn't in the future on every call. When a job with `window` moves nothing and the time still isn't
+    /// time that isn't in the future on every call. When a job with a `window` target moves nothing and the time still isn't
     /// in the future, the commit above the floor is in the WAL tail, and a `metadata` job folds it
     /// first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -862,32 +889,49 @@ mod tests {
                 )),
             ),
             (
-                serde_json::json!({"kind": "retention", "to_seq": 12}),
+                serde_json::json!({"kind": "retention", "target": {"kind": "seq", "to_seq": 12}}),
                 Some(RunMaintenanceJobRequest::Retention(
                     AdvanceRetentionRequest {
-                        to_seq: Some(CommitSeq(12)),
-                        ..AdvanceRetentionRequest::default()
+                        target: RetentionTarget::Seq {
+                            to_seq: CommitSeq(12),
+                        },
                     },
                 )),
             ),
             (
-                serde_json::json!({"kind": "retention", "cutoff_at_ms": 1_752_624_000_000u64}),
+                serde_json::json!({
+                    "kind": "retention",
+                    "target": {"kind": "cutoff", "cutoff_at_ms": 1_752_624_000_000u64}
+                }),
                 Some(RunMaintenanceJobRequest::Retention(
                     AdvanceRetentionRequest {
-                        cutoff_at_ms: Some(1_752_624_000_000),
-                        ..AdvanceRetentionRequest::default()
+                        target: RetentionTarget::Cutoff {
+                            cutoff_at_ms: 1_752_624_000_000,
+                        },
                     },
                 )),
             ),
             (
-                serde_json::json!({"kind": "retention", "window": true}),
+                serde_json::json!({"kind": "retention", "target": {"kind": "window"}}),
                 Some(RunMaintenanceJobRequest::Retention(
                     AdvanceRetentionRequest {
-                        window: true,
-                        ..AdvanceRetentionRequest::default()
+                        target: RetentionTarget::Window,
                     },
                 )),
             ),
+            (
+                serde_json::json!({"kind": "retention", "target": {"kind": "seq"}}),
+                None,
+            ),
+            (
+                serde_json::json!({"kind": "retention", "target": {"kind": "seq", "to_seq": 1, "cutoff_at_ms": 0}}),
+                None,
+            ),
+            (
+                serde_json::json!({"kind": "retention", "target": {"kind": "everything"}}),
+                None,
+            ),
+            (serde_json::json!({"kind": "retention", "to_seq": 12}), None),
             (
                 serde_json::json!({"kind": "retention_window"}),
                 Some(RunMaintenanceJobRequest::RetentionWindow(

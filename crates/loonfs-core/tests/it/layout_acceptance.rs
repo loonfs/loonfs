@@ -221,7 +221,7 @@ async fn maintenance_preserves_the_logical_head() {
         .await
         .expect("snapshot");
     fixture
-        .advance_retention_floor(loonfs_core::RetentionTarget::Head)
+        .advance_retention_floor(loonfs_types::RetentionTarget::Head)
         .await
         .expect("advance floor");
     namespace_store(&store, &namespace_id)

@@ -887,7 +887,9 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Seq(CommitSeq(deletion_seq.0 - 1)))
+    .advance_retention_floor(RetentionTarget::Seq {
+        to_seq: CommitSeq(deletion_seq.0 - 1),
+    })
     .await
     .expect("advance the floor to the last revision");
     // Above the floor: two more revisions of the file that stays.

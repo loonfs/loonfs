@@ -305,8 +305,18 @@ async fn a_targeted_advance_stops_at_the_cutoff_or_the_sequence_and_never_lowers
             },
             CommitSeq(3),
         ),
-        (RetentionTarget::Seq(CommitSeq(2)), CommitSeq(3)),
-        (RetentionTarget::Seq(CommitSeq(99)), CommitSeq(4)),
+        (
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(2),
+            },
+            CommitSeq(3),
+        ),
+        (
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(99),
+            },
+            CommitSeq(4),
+        ),
     ] {
         let before = current_manifest_no(&store, &namespace_id).await;
         let floor = crate::test_support::NamespaceFixture::new(
@@ -323,7 +333,11 @@ async fn a_targeted_advance_stops_at_the_cutoff_or_the_sequence_and_never_lowers
         .retention_floor_seq;
         assert_eq!(floor, expected_floor, "{target:?}");
         assert_eq!(read_floor_seq(&store, &namespace_id).await, expected_floor);
-        if target == RetentionTarget::Seq(CommitSeq(2)) {
+        if target
+            == (RetentionTarget::Seq {
+                to_seq: CommitSeq(2),
+            })
+        {
             assert_eq!(
                 current_manifest_no(&store, &namespace_id).await,
                 before,
@@ -384,13 +398,21 @@ async fn an_advance_stops_below_the_first_commit_younger_than_the_grace_window()
         // Commit 3 is two windows old, but commit 2 is half a window old, so
         // the walk stops before commit 2 and the floor stays at 1. A commit
         // dated out of order can only stop the floor earlier.
-        (RetentionTarget::Seq(CommitSeq(3)), now_ms, CommitSeq(1)),
+        (
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(3),
+            },
+            now_ms,
+            CommitSeq(1),
+        ),
         // Commit 5 is half a window old, so the floor stops at commit 4.
         (RetentionTarget::Head, now_ms + grace_ms, CommitSeq(4)),
         // A sequence above the head targets the head, and commit 6 is still
         // dated after the advance's clock.
         (
-            RetentionTarget::Seq(CommitSeq(99)),
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(99),
+            },
             now_ms + 2 * grace_ms,
             CommitSeq(5),
         ),
@@ -616,13 +638,17 @@ async fn an_advance_sends_one_get_for_each_refill_of_commit_blocks_up_to_where_i
         // The sequence ends the walk after commit 14, the last row of the
         // first block, so the walk sends no GET after its first refill.
         (
-            RetentionTarget::Seq(CommitSeq(14)),
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(14),
+            },
             CommitSeq(14),
             CommitSeq(14),
         ),
         // Commit 65 ends the walk below the sequence.
         (
-            RetentionTarget::Seq(CommitSeq(100)),
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(100),
+            },
             CommitSeq(64),
             CommitSeq(65),
         ),

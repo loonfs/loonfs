@@ -271,7 +271,7 @@ impl Namespace<Writable> {
     /// The time is about an advance toward
     /// [`RetentionTarget::Window`](crate::RetentionTarget::Window), whatever
     /// this call's target was, so the caller makes that advance at the time
-    /// (over HTTP, a `retention` job with `window`), not this call again. A call toward
+    /// (over HTTP, a `retention` job with a `window` target), not this call again. A call toward
     /// [`RetentionTarget::Head`](crate::RetentionTarget::Head) advances as
     /// far as the grace window allows, past commits that the window keeps,
     /// and a call toward a fixed [`RetentionTarget::Seq`](crate::RetentionTarget::Seq)

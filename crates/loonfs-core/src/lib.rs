@@ -237,7 +237,7 @@ pub use install::{Build, InstallOutcome, InstallTurnOutcome, VerifiedBuild};
 pub use loonfs_types::options::{CreateNamespaceOptions, DeleteNamespaceOptions};
 pub use manifest::{
     ExtensionBasis, ExtensionBuild, FoldWalOutcome, FoldWalResponse, FoldWriteOutcome, FoldWrites,
-    FoldedWalTail, ManifestLoadError, PlannedFloor, RetentionPlan, RetentionTail, RetentionTarget,
+    FoldedWalTail, ManifestLoadError, PlannedFloor, RetentionPlan, RetentionTail,
     VerifiedExtensionBuild,
 };
 pub use merge::{

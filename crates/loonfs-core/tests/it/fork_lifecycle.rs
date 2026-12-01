@@ -130,7 +130,7 @@ async fn snapshot_fork_keeps_its_view_after_source_compaction_collection_and_sna
         .await
         .expect("fold current source");
     let floor = namespace_fixture(&store, &source, &context)
-        .advance_retention_floor(loonfs_core::RetentionTarget::Head)
+        .advance_retention_floor(loonfs_types::RetentionTarget::Head)
         .await
         .expect("advance floor");
     assert!(floor.retention_floor_seq > snapshot.captured_seq);

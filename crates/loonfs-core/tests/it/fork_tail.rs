@@ -5,7 +5,7 @@
 
 use crate::common::*;
 use loonfs_core::test_support::{namespace_store, pool_store, NamespaceFixture};
-use loonfs_core::{CoreError, RetentionTarget};
+use loonfs_core::CoreError;
 use loonfs_objectstore::keys::{
     content_blob, metadata_manifest_object, metadata_manifest_prefix, snapshot_prefix,
     snapshot_record,
@@ -16,7 +16,7 @@ use loonfs_objectstore::ObjectStoreExtension;
 use loonfs_test_support::ids::{namespace_id, numbered_content_id};
 use loonfs_test_support::stores::{FailStore, InjectedError, KeyPredicate, OperationSelector};
 use loonfs_types::format::control::NamespaceStatus;
-use loonfs_types::{ManifestNo, NamespaceId};
+use loonfs_types::{ManifestNo, NamespaceId, RetentionTarget};
 use std::assert_matches;
 use tempfile::tempdir;
 

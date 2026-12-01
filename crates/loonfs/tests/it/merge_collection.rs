@@ -199,7 +199,9 @@ impl Family {
             .open_namespace(&self.fork_id)
             .expect("open namespace")
             .advance_retention_floor_with_options(&AdvanceRetentionFloorOptions {
-                target: RetentionTarget::Seq(self.v2_seq),
+                target: RetentionTarget::Seq {
+                    to_seq: self.v2_seq,
+                },
             })
             .await
             .expect("advance the fork's retention floor");

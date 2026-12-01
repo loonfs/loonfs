@@ -184,8 +184,14 @@ async fn a_replay_commit_reads_the_rebase_forks_own_fork_point_and_resume_after_
     )
     .await
     .expect("a commit in the rebase fork");
-    let floor =
-        advance_floor_and_compact(&store, &rebase, RetentionTarget::Seq(own_fork_point)).await;
+    let floor = advance_floor_and_compact(
+        &store,
+        &rebase,
+        RetentionTarget::Seq {
+            to_seq: own_fork_point,
+        },
+    )
+    .await;
     assert_eq!(floor, own_fork_point);
     assert!(FORK_POINT < floor);
     let inherited = crate::test_support::namespace_store(&store, &rebase)

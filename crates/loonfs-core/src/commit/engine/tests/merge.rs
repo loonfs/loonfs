@@ -8,9 +8,9 @@ mod rebase;
 use super::*;
 use crate::changes::list_changes_after;
 use crate::compaction::CompactionUnitOutcome;
-use crate::manifest::RetentionTarget;
 use crate::test_support::NamespaceFixture;
 use loonfs_types::format::wal::{ForkRange, MergeRecord, MAX_WAL_OBJECT_BYTES};
+use loonfs_types::RetentionTarget;
 use loonfs_types::{AbsolutePath, DisplayName, EffectiveLimit, InodeId, Merge};
 use std::collections::BTreeMap;
 
@@ -817,8 +817,12 @@ async fn a_merge_whose_fork_point_is_below_the_retention_floor_is_refused() {
     publish(&store, &namespace_id, &writer, first)
         .await
         .expect("the first merge");
-    let floor =
-        advance_floor_and_compact(&store, &namespace_id, RetentionTarget::Seq(FORK_POINT)).await;
+    let floor = advance_floor_and_compact(
+        &store,
+        &namespace_id,
+        RetentionTarget::Seq { to_seq: FORK_POINT },
+    )
+    .await;
     assert_eq!(floor, FORK_POINT);
     let repeat = merge_candidate("repeat", "repeat", merge(7, 9));
     publish(&store, &namespace_id, &writer, repeat)

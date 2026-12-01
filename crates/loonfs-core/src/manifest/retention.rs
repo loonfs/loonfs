@@ -12,42 +12,10 @@ use crate::namespace::control::LoadedManifest;
 use crate::namespace::store::NamespaceStore;
 use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::{CommitSeq, RetentionAdvanceDue, RetentionWindow, SetRetentionWindowResponse};
+use loonfs_types::{
+    CommitSeq, RetentionAdvanceDue, RetentionTarget, RetentionWindow, SetRetentionWindowResponse,
+};
 use std::num::NonZeroU64;
-
-/// Where a retention advance moves the floor.
-///
-/// The floor never moves down and never passes the folded manifest head.
-/// Whatever the target, the advance also treats the grace window
-/// ([`GC_GRACE_WINDOW_MS`]) before its clock as a cutoff, so the floor stops
-/// at or below the last commit at or before that time, found by the same walk as a
-/// [`Self::Cutoff`] target (format spec, "Advancing the retention floor"). A
-/// target at or below the current floor leaves the floor where it is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum RetentionTarget {
-    /// The folded manifest head.
-    #[default]
-    Head,
-    /// This sequence.
-    Seq(CommitSeq),
-    /// The last commit committed at or before `cutoff_at_ms`.
-    ///
-    /// Commit times come from writers' clocks and need not increase with
-    /// sequence, so the advance reads commits upward from the floor and stops
-    /// at the first one committed after the cutoff.
-    Cutoff {
-        /// A Unix time in milliseconds.
-        cutoff_at_ms: u64,
-    },
-    /// The last commit committed at or before the current time minus the
-    /// namespace's retention window. When the namespace has no window, the
-    /// floor stays where it is.
-    ///
-    /// The advance reads the namespace's window from the manifest it loads
-    /// to find the target, so a host that advances floors on a schedule
-    /// needs no extra request to read each namespace's window.
-    Window,
-}
 
 /// What a retention advance does, planned from one manifest, and when an
 /// advance toward [`RetentionTarget::Window`] next moves the floor.
@@ -147,7 +115,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         let age_cutoff_at_ms = now_ms.saturating_sub(GC_GRACE_WINDOW_MS);
         let (through, cutoff_at_ms) = match target {
             RetentionTarget::Head => (manifest.head_seq, age_cutoff_at_ms),
-            RetentionTarget::Seq(seq) => (seq.min(manifest.head_seq), age_cutoff_at_ms),
+            RetentionTarget::Seq { to_seq } => (to_seq.min(manifest.head_seq), age_cutoff_at_ms),
             RetentionTarget::Cutoff { cutoff_at_ms } => {
                 (manifest.head_seq, cutoff_at_ms.min(age_cutoff_at_ms))
             }

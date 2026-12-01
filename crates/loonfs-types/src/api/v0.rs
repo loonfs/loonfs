@@ -39,7 +39,7 @@ pub use maintenance::{
     InstallRefusal, InstallRefusedError, InstallRequest, InstallResponse,
     MetadataMaintenanceOutcome, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
     MetadataSkippedWork, ReleaseWriterSessionOutcome, ReleaseWriterSessionResponse,
-    RetentionAdvanceDue, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
+    RetentionAdvanceDue, RetentionTarget, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
     RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse, SetRetentionWindowRequest,
     SetRetentionWindowResponse,
 };

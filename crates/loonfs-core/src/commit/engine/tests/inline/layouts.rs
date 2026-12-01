@@ -943,7 +943,7 @@ async fn prune_revisions(store: &RecordingStore<LocalFsStore>, namespace_id: &Na
 
 /// Moves the retention floor to the head.
 async fn advance_floor(store: &RecordingStore<LocalFsStore>, namespace_id: &NamespaceId) {
-    use crate::manifest::RetentionTarget;
+    use loonfs_types::RetentionTarget;
     crate::test_support::NamespaceFixture::new(
         store,
         namespace_id,

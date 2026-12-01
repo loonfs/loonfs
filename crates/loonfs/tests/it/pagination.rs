@@ -800,7 +800,9 @@ async fn a_revision_listing_paged_across_a_compaction_neither_repeats_nor_skips(
         .advance_retention_floor_with_options(
             &namespace_id,
             &AdvanceRetentionFloorOptions {
-                target: RetentionTarget::Seq(committed[2]),
+                target: RetentionTarget::Seq {
+                    to_seq: committed[2],
+                },
             },
         )
         .await
