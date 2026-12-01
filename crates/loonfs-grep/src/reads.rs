@@ -452,41 +452,47 @@ pub(crate) struct PublishedRevision<'a> {
     pub(crate) content_ref: &'a ContentRef,
 }
 
-/// Returns the file revision published by a change event.
+/// Returns the file revision published by a change event, or `None` for an
+/// event that publishes no content, which needs no index update.
 ///
-/// Events that do not change file content need no index update. The index is
-/// keyed by `(inode_id, revision_no)`, and queries verify each candidate
-/// against current state before returning it.
-pub(crate) fn published_revision(event: &FilesystemEvent) -> Option<PublishedRevision<'_>> {
+/// An event of a kind that this build doesn't know is an error. Skipping it
+/// would move the index past a change that the index never read.
+pub(crate) fn published_revision(event: &FilesystemEvent) -> Result<Option<PublishedRevision<'_>>> {
     match event {
         FilesystemEvent::FileCreated {
             inode_id,
             revision_no,
             content_ref,
             ..
-        } => Some(PublishedRevision {
+        } => Ok(Some(PublishedRevision {
             inode_id: *inode_id,
             revision_no: *revision_no,
             content_ref,
-        }),
+        })),
         FilesystemEvent::ContentChanged {
             inode_id,
             revision_no,
             content_ref,
             ..
-        } => Some(PublishedRevision {
+        } => Ok(Some(PublishedRevision {
             inode_id: *inode_id,
             revision_no: *revision_no,
             content_ref,
-        }),
+        })),
         // A created directory publishes no content.
         FilesystemEvent::DirectoryCreated { .. }
         | FilesystemEvent::Moved { .. }
         | FilesystemEvent::Deleted { .. }
         | FilesystemEvent::Restored { .. }
         | FilesystemEvent::AttributesChanged { .. }
-        | FilesystemEvent::AccessChanged { .. }
-        | FilesystemEvent::Unknown => None,
+        | FilesystemEvent::AccessChanged { .. } => Ok(None),
+        FilesystemEvent::Unknown => Err(GrepError::Runtime(
+            CoreError::NamespaceCorrupt(
+                "the change feed returned an event of a kind that this build doesn't know"
+                    .to_owned(),
+            )
+            .into(),
+        )),
     }
 }
 
@@ -498,4 +504,20 @@ pub(crate) fn page_limit(limit: usize) -> EffectiveLimit {
         "an internal page size should be a constant or a step budget validated against the \
          pagination contract",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::published_revision;
+    use loonfs_types::{ErrorCode, FilesystemEvent};
+
+    /// Checks that an event of a kind that this build doesn't know is an
+    /// error, where an event that publishes no content is skipped.
+    #[test]
+    fn an_unknown_change_event_is_an_error() {
+        assert!(matches!(
+            published_revision(&FilesystemEvent::Unknown),
+            Err(error) if error.code() == ErrorCode::NamespaceCorrupt
+        ));
+    }
 }

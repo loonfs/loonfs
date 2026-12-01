@@ -24,7 +24,7 @@ use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::ManifestRef;
-use loonfs_types::format::manifest::MetadataSegmentRef;
+use loonfs_types::format::manifest::{MetadataSegmentRef, RunTier};
 use loonfs_types::{MetadataSkippedWork, NamespaceId, RunNo};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,18 +131,23 @@ pub enum CompactionBuildOutcome {
 /// publishes (see [`Build`](crate::Build)).
 ///
 /// It records the manifest that the build planned from, the family group,
-/// the input runs with the segments that the build read from them, and the
-/// output segments, which the build wrote with fresh IDs. It records no
-/// clock, retention floor, placement or run number, because the install
-/// dates the outputs by their provider timestamps and places the output run
-/// in the manifest that it publishes over. It is plain data, so a process
-/// other than the writer can build it and send it to the writer.
+/// the tier that the build planned its output for, the input runs with the
+/// segments that the build read from them, and the output segments, which
+/// the build wrote with fresh IDs. It records no clock, retention floor or
+/// run number, because the install dates the outputs by their provider
+/// timestamps and places the output run in the manifest that it publishes
+/// over. The install refuses a result that planned a base when it would
+/// place the output as a delta. It is plain data, so a process other than
+/// the writer can build it and send it to the writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionBuild {
     /// The manifest that the build planned from, whose head a base output
     /// is placed at.
     pub(crate) planned_from: ManifestRef,
     pub(crate) group: MetadataFamilyGroup,
+    /// The tier that the build planned its output for. A build that planned
+    /// a base dropped the rows that a base may drop.
+    pub(crate) planned_tier: RunTier,
     /// The input runs, in compaction order.
     pub(crate) input_runs: Vec<RunNo>,
     /// The descriptors of the group's segments in the input runs, in the
@@ -155,7 +160,8 @@ pub struct CompactionBuild {
 
 impl CompactionBuild {
     /// Returns the result of a build of `group` that planned from the
-    /// manifest that `planned_from` refers to, read `input_runs` with the
+    /// manifest that `planned_from` refers to, planned its output for
+    /// `planned_tier`, read `input_runs` with the
     /// segments that `input_segments` lists (the group's descriptors in each
     /// input run, in the order of `input_runs`, as that manifest lists
     /// them), and wrote
@@ -172,6 +178,7 @@ impl CompactionBuild {
     pub fn from_parts(
         planned_from: ManifestRef,
         group: MetadataFamilyGroup,
+        planned_tier: RunTier,
         input_runs: Vec<RunNo>,
         input_segments: Vec<MetadataSegmentRef>,
         output_segments: Vec<MetadataSegmentRef>,
@@ -194,6 +201,7 @@ impl CompactionBuild {
         Ok(Self {
             planned_from,
             group,
+            planned_tier,
             input_runs,
             input_segments,
             output_segments,
@@ -212,6 +220,7 @@ impl CompactionBuild {
         Self {
             planned_from,
             group: spec.group(),
+            planned_tier: spec.placement().output_tier(),
             input_runs: spec.inputs().to_vec(),
             input_segments,
             output_segments,
@@ -226,6 +235,11 @@ impl CompactionBuild {
     /// Returns the family group that the build compacted.
     pub fn group(&self) -> MetadataFamilyGroup {
         self.group
+    }
+
+    /// Returns the tier that the build planned its output for.
+    pub fn planned_tier(&self) -> RunTier {
+        self.planned_tier
     }
 
     /// Returns the input runs, in compaction order.

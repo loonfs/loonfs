@@ -3203,7 +3203,7 @@
         "type": "string"
       },
       "InstallBuild": {
-        "description": "A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded\nruntime return it.\n\nThe result records the manifest that the build planned from, its inputs and its outputs, and\nno time, floor, placement or run number.",
+        "description": "A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded\nruntime return it.\n\nThe result records the manifest that the build planned from, its inputs and its outputs. A\ncompaction unit's result also records the tier that the build planned its output for. A\nresult records no time, floor or run number.",
         "discriminator": {
           "mapping": {
             "extension": "#/components/schemas/InstallBuildExtension",
@@ -3306,11 +3306,16 @@
           "planned_from": {
             "$ref": "#/components/schemas/ManifestRef",
             "description": "The reference of the manifest that the build planned from, whose `head_seq` a base\noutput is placed at."
+          },
+          "planned_tier": {
+            "$ref": "#/components/schemas/RunTier",
+            "description": "The tier that the build planned its output for. It's `base` when the build's window\nincluded the group's oldest run in the manifest that the build planned from, so the\nbuild dropped the rows that a base may drop, and `delta` otherwise."
           }
         },
         "required": [
           "planned_from",
           "group",
+          "planned_tier",
           "input_runs",
           "input_segments",
           "output_segments",
@@ -3387,6 +3392,7 @@
           "mapping": {
             "inputs_gone": "#/components/schemas/InstallRefusalInputsGone",
             "invalid_candidate": "#/components/schemas/InstallRefusalInvalidCandidate",
+            "older_run_below_base": "#/components/schemas/InstallRefusalOlderRunBelowBase",
             "output_checksum_mismatch": "#/components/schemas/InstallRefusalOutputChecksumMismatch",
             "output_missing": "#/components/schemas/InstallRefusalOutputMissing",
             "output_of_another_namespace": "#/components/schemas/InstallRefusalOutputOfAnotherNamespace",
@@ -3402,6 +3408,9 @@
           },
           {
             "$ref": "#/components/schemas/InstallRefusalPlannedAheadOfBasis"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalOlderRunBelowBase"
           },
           {
             "$ref": "#/components/schemas/InstallRefusalOutputOfAnotherNamespace"
@@ -3454,6 +3463,21 @@
         },
         "required": [
           "message",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalOlderRunBelowBase": {
+        "description": "The build planned its output as the group's base, and the manifest that the install\npublishes over has an older run of the group below the result's inputs. A base's build\ndrops rows that an older run's rows would need, so the install doesn't place such an\noutput as a delta.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "older_run_below_base"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
           "kind"
         ],
         "type": "object"
@@ -5642,6 +5666,14 @@
           "kind"
         ],
         "type": "object"
+      },
+      "RunTier": {
+        "description": "Identifies the compaction tier that contains a metadata run.",
+        "enum": [
+          "delta",
+          "base"
+        ],
+        "type": "string"
       },
       "SignUploadPartsRequest": {
         "additionalProperties": false,

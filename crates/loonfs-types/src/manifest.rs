@@ -65,6 +65,7 @@ impl NamespaceManifestKind {
 
 /// Identifies the compaction tier that contains a metadata run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunTier {
     /// Contains rows that no compaction has dropped.

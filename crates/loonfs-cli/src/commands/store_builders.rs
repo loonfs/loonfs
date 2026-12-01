@@ -350,12 +350,6 @@ pub(crate) fn r2_store(
             "bucket",
             source,
         )?,
-        account_id: required_field(
-            args.account_id.as_ref(),
-            current.map(|value| &value.account_id),
-            "account-id",
-            source,
-        )?,
         endpoint_url: required_field(
             args.endpoint_url.as_ref(),
             current.map(|value| &value.endpoint_url),

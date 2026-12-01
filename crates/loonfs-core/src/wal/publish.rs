@@ -23,7 +23,8 @@ pub(crate) async fn publish_wal_object<S: ObjectStore + ?Sized>(
     store.put_if_absent(&object_key, Bytes::copy_from_slice(wal.as_bytes())).await
         .map_err(|error| -> crate::error::CoreError {
             match error {
-                // Another batch took this number; the caller re-plans at the tip.
+                // Another writer took this number, and the caller settles it: a claim
+                // puts its fence at the new tip, and a commit's session is fenced.
                 ObjectStoreError::PreconditionFailed { .. } => WalPublishError::NumberTaken.into(),
                 error => {
                     tracing::error!(namespace_id = %payload.namespace_id, %object_key, %error, "WAL publication failed");

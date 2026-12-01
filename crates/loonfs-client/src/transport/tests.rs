@@ -744,6 +744,47 @@ fn retries_cover_transport_failures_and_unavailability_only() {
     }
 }
 
+/// Checks that a request without an operation deadline waits a
+/// `Retry-After` of 30 minutes, and that a longer one returns the error
+/// without sending again.
+#[tokio::test(start_paused = true)]
+async fn a_retry_after_above_thirty_minutes_ends_the_retries() {
+    let limit_seconds = MAX_RETRY_AFTER_MS / 1_000;
+    let transport = scripted_transport::script([
+        scripted_transport::Outcome::RefusedRetryAfter(ErrorCode::ServerBusy, limit_seconds),
+        scripted_transport::Outcome::Success(b"{}".to_vec()),
+    ]);
+    let client = scripted_transport::client(&transport);
+    let request = client.request(
+        Operation::retry_without_deadline(Method::GET),
+        "http://example.invalid/control",
+    );
+    let mut call = std::pin::pin!(client.call(&request));
+    assert!(futures::poll!(&mut call).is_pending());
+    tokio::time::advance(Duration::from_millis(MAX_RETRY_AFTER_MS)).await;
+    call.now_or_never()
+        .expect("the wait is over")
+        .expect("the second attempt succeeds");
+    assert_eq!(transport.attempts(), 2);
+
+    let transport = scripted_transport::script([scripted_transport::Outcome::RefusedRetryAfter(
+        ErrorCode::ServerBusy,
+        limit_seconds + 1,
+    )]);
+    let client = scripted_transport::client(&transport);
+    let request = client.request(
+        Operation::retry_without_deadline(Method::GET),
+        "http://example.invalid/control",
+    );
+    let error = client
+        .call(&request)
+        .now_or_never()
+        .expect("a wait above the limit returns at once")
+        .expect_err("the refusal is returned");
+    assert_eq!(error.code(), Some(ErrorCode::ServerBusy));
+    assert_eq!(transport.attempts(), 1);
+}
+
 #[tokio::test]
 async fn a_request_that_cant_be_built_is_refused_without_a_send() {
     let transport = scripted_transport::script([]);

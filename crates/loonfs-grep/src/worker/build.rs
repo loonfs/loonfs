@@ -361,7 +361,7 @@ async fn plan_incremental_unit(
     'changes: for change in &feed.changes {
         let event_count = change.events.len();
         for (event_index, event) in resume.events_after(change)? {
-            let Some(revision) = published_revision(event) else {
+            let Some(revision) = published_revision(event)? else {
                 continue;
             };
             let content_bytes = Some(revision.content_ref.size_bytes)

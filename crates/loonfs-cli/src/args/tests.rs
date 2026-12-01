@@ -531,11 +531,9 @@ fn provider_create_commands_only_expose_applicable_flags() {
     let s3 = subcommand(create, "s3");
     assert!(has_argument(s3, "credential_source"));
     assert!(has_argument(s3, "session_token"));
-    assert!(!has_argument(s3, "account_id"));
 
     let r2 = subcommand(create, "r2");
     assert!(has_argument(r2, "credential_source"));
-    assert!(has_argument(r2, "account_id"));
     assert!(!has_argument(r2, "region"));
 
     let abs = subcommand(create, "abs");

@@ -578,7 +578,6 @@ Profile create options
 
   loonfs profile create r2:
     --bucket <name>
-    --account-id <id>
     --endpoint-url <url>
     --credential-source <ambient|static>
     --access-key-id <id>               static credentials only
@@ -635,7 +634,6 @@ Update options
 
   cloudflare_r2 profile updates:
     --bucket <name>
-    --account-id <id>
     --endpoint-url <url>
     --credential-source <ambient|static>
     --access-key-id <id>
