@@ -170,13 +170,13 @@ impl SchedulerServer {
         self
     }
 
-    /// Sets whether the scheduler's rounds send operations, for a test that
+    /// Sets whether the scheduler's rounds send jobs, for a test that
     /// runs rounds with and without them on one server.
-    fn send_operations(&mut self, send_operations: bool) {
+    fn sends_jobs(&mut self, sends_jobs: bool) {
         Arc::get_mut(&mut self.scheduler.inner)
             .expect("a test's scheduler has one owner")
             .config
-            .send_operations = send_operations;
+            .sends_jobs = sends_jobs;
     }
 
     async fn wal_tail_objects(&self, namespace_id: &NamespaceId) -> u64 {
@@ -356,10 +356,10 @@ async fn a_restart_then_one_round_folds_a_tail_past_the_fold_age_and_collects_ga
     );
 }
 
-/// Checks that a round with operations claims only the namespaces with work
+/// Checks that a round with jobs claims only the namespaces with work
 /// due. A namespace whose tail reached the fold age gets a `metadata`
-/// operation, whose session claims it and folds the tail, and a folded
-/// namespace with nothing due gets no operation, so the round puts no
+/// job, whose session claims it and folds the tail, and a folded
+/// namespace with nothing due gets no job, so the round puts no
 /// manifest and no WAL object of it. The idle namespace's requests are the
 /// due report's discovery and the collection's reads, listings and raise of
 /// the manifest boundary, and none puts a manifest or a WAL object.
@@ -430,7 +430,7 @@ async fn a_round_claims_only_namespaces_with_work_due() {
 }
 
 /// Checks that a round of a server whose writer sessions don't build sends
-/// no operation for a compaction unit or for index work alone, so it opens no
+/// no job for a compaction unit or for index work alone, so it opens no
 /// session and claims neither namespace, and that it still folds a tail that
 /// reached the fold age.
 #[tokio::test]
@@ -568,12 +568,12 @@ async fn an_idle_session_that_doesnt_build_closes_with_a_unit_due() {
 /// Checks rounds over a namespace that a live writer in another runtime
 /// writes. While nothing is due, a round sends no claim and the writer keeps
 /// committing. Once the writer's tail reaches the fold age on the round's
-/// server's clock, a round without operations still collects the namespace
+/// server's clock, a round without jobs still collects the namespace
 /// and opens no session, so the writer's epoch stays and it keeps
-/// committing, and a round with operations claims the namespace and folds
+/// committing, and a round with jobs claims the namespace and folds
 /// the tail, after which the writer's next commit returns `writer_fenced`.
 #[tokio::test]
-async fn a_round_claims_a_live_writers_namespace_only_with_operations_and_work_due() {
+async fn a_round_claims_a_live_writers_namespace_only_with_jobs_and_work_due() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = local_store(directory.path());
     let namespace_id = namespace_id("live");
@@ -608,7 +608,7 @@ async fn a_round_claims_a_live_writers_namespace_only_with_operations_and_work_d
         .await
         .expect("the writer keeps committing");
 
-    server.send_operations(false);
+    server.sends_jobs(false);
     assert!(server.round_after(2 * DAY_MS).await.complete);
     assert_eq!(
         epoch(store.clone()).await,
@@ -622,28 +622,28 @@ async fn a_round_claims_a_live_writers_namespace_only_with_operations_and_work_d
         .await
         .expect("the writer keeps committing");
 
-    server.send_operations(true);
+    server.sends_jobs(true);
     assert!(server.round_after(0).await.complete);
     assert_eq!(
         epoch(store.clone()).await,
         writer_epoch + 1,
-        "the tail is past the fold age, so the round's operation claims"
+        "the tail is past the fold age, so the round's job claims"
     );
     assert_eq!(server.wal_tail_objects(&namespace_id).await, 0);
     let fenced = session
         .put_file("/after.txt", b"after", &test_actor())
         .await
-        .expect_err("the operation's claim fences the writer");
+        .expect_err("the job's claim fences the writer");
     assert_eq!(fenced.code(), loonfs::ErrorCode::WriterFenced);
     writer.shutdown().await.expect("stop the writer");
 }
 
 /// Checks that a round collects a deleted namespace and its pool, and
 /// retires the namespace once the grace window passes, and that the
-/// namespace's due report, which finds it deleted, ends its operations
+/// namespace's due report, which finds it deleted, ends its jobs
 /// without a failure, so the round opens no session for it.
 #[tokio::test]
-async fn a_round_retires_a_deleted_namespace_after_its_grace_and_sends_it_no_operation() {
+async fn a_round_retires_a_deleted_namespace_after_its_grace_and_sends_it_no_job() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = local_store(directory.path());
     let namespace_id = namespace_id("deleted");
@@ -850,7 +850,7 @@ async fn a_round_opens_a_session_whose_index_steps_drive_a_grep_backfill_to_acti
 /// Checks that a round reads a namespace's index item on its own. A grep
 /// entry that this build can't read fails the index check, which counts as a
 /// failed `grep_index` call, and the namespace still gets the `metadata`
-/// operation that folds its tail past the fold age. The grep entry lives in
+/// job that folds its tail past the fold age. The grep entry lives in
 /// the namespace's manifest, which every core read loads too, so the test
 /// publishes an entry of a newer version than this build reads instead of
 /// failing a store key.
@@ -947,7 +947,7 @@ async fn a_round_survives_a_failing_namespace() {
     assert_eq!(
         server.wal_tail_objects(&names[1]).await,
         0,
-        "a round's operation keeps no retry state, so the next round sends it again"
+        "a round's job keeps no retry state, so the next round sends it again"
     );
 }
 
@@ -1093,12 +1093,12 @@ impl ObjectStore for PanicOnBoundaryRead {
     }
 }
 
-/// Checks that a panic in the operations of one namespace, at the read of
+/// Checks that a panic in the jobs of one namespace, at the read of
 /// its due report, is a failed call that leaves the round to send the other
-/// namespaces their operations, and that it changes no retry state of the
-/// namespace's open session, so the next round sends the operations again.
+/// namespaces their jobs, and that it changes no retry state of the
+/// namespace's open session, so the next round sends the jobs again.
 #[tokio::test]
-async fn a_panic_in_one_namespaces_operations_leaves_the_round_to_finish_the_others() {
+async fn a_panic_in_one_namespaces_jobs_leaves_the_round_to_finish_the_others() {
     let directory = tempdir().expect("tempdir");
     let base: SharedObjectStore = local_store(directory.path());
     let names = ["alpha", "beta", "gamma"].map(namespace_id);
@@ -1130,10 +1130,10 @@ async fn a_panic_in_one_namespaces_operations_leaves_the_round_to_finish_the_oth
     assert_eq!(
         server.wal_tail_objects(&names[2]).await,
         0,
-        "the panic doesn't stop the operations of other namespaces"
+        "the panic doesn't stop the jobs of other namespaces"
     );
     // The read of the due report panics, which counts as a failed metadata
-    // call and ends the namespace's operations. The collections of the
+    // call and ends the namespace's jobs. The collections of the
     // namespace and its pool read the same manifest boundary, so they panic
     // too.
     assert_eq!(server.counter("loonfs.maintenance.call_panics", &[]), 3);
@@ -1148,14 +1148,14 @@ async fn a_panic_in_one_namespaces_operations_leaves_the_round_to_finish_the_oth
     assert_eq!(
         server.retry(&names[1], MaintenanceCall::Metadata),
         StepRetry::default(),
-        "an operation's failure changes no retry state of the session's steps"
+        "a job's failure changes no retry state of the session's steps"
     );
 
     assert!(server.round_after(0).await.complete);
     assert_eq!(
         server.wal_tail_objects(&names[1]).await,
         0,
-        "the next round sends the operation again"
+        "the next round sends the job again"
     );
 }
 
@@ -1462,9 +1462,7 @@ async fn a_parked_namespace_does_not_hold_up_later_pages() {
         }
     })
     .await
-    .expect(
-        "every namespace on the later pages gets its operations while the first namespace is parked",
-    );
+    .expect("every namespace on the later pages gets its jobs while the first namespace is parked");
     assert!(
         !round.is_finished(),
         "the round waits for the parked namespace"
@@ -1542,7 +1540,7 @@ async fn a_listing_failure_on_a_later_page_lets_started_namespaces_finish_and_fa
     assert_eq!(server.wal_tail_objects(&started).await, 0);
     assert!(
         server.wal_tail_objects(&unlisted).await > 0,
-        "no namespace starts its operations after the failed listing"
+        "no namespace starts its jobs after the failed listing"
     );
     assert_eq!(
         server.counter("loonfs.maintenance.rounds", &[("result", "error")]),
@@ -1623,7 +1621,7 @@ async fn a_stop_between_two_pages_leaves_the_round_not_complete() {
     assert_eq!(server.wal_tail_objects(&parked).await, 0);
     assert!(
         server.wal_tail_objects(&unlisted).await > 0,
-        "no namespace starts its operations after the stop"
+        "no namespace starts its jobs after the stop"
     );
 }
 
@@ -1635,7 +1633,7 @@ enum Grep {
 }
 
 /// Requests one idle namespace costs in a round, with and without the
-/// round's operations, and how many of them are lists. The round includes
+/// round's jobs, and how many of them are lists. The round includes
 /// the collection of the namespace's pool. Each call finds the namespace's
 /// newest manifest with a read of the manifest boundary, a listing of the
 /// manifests, and a second read of the boundary. An earlier round loaded the
@@ -1650,9 +1648,9 @@ enum Grep {
 /// content, so the two collections cost 8 and 10, which is 18 requests for
 /// the collection pass whether or not the host builds the grep index.
 ///
-/// The operations add the due report, which finds and checks the manifest as
+/// The jobs add the due report, which finds and checks the manifest as
 /// the pool's collection does (6). Nothing is due, so the round opens no
-/// session and sends no operation. On a grep index host, the report adds a
+/// session and sends no job. On a grep index host, the report adds a
 /// check of whether index work is due, which finds the newest manifest (3).
 ///
 /// An enabled index was published by a session that claimed the namespace,
@@ -1660,24 +1658,24 @@ enum Grep {
 /// due for it. The pool's collection reads the member's roots from a
 /// discovery of the head, which reads every WAL object above the manifest,
 /// the fence and the two WAL numbers after it, to find the tip (12), so the
-/// collection pass costs 20. The first round's operation opened each
+/// collection pass costs 20. The first round's job opened each
 /// namespace's session for its index work, and the session's index step
 /// built the index, so the session stays open. The due report reads the tail
 /// from the store all the same, so it costs 8, and the grep check finds the
 /// newest manifest and checks it with a HEAD of the next manifest number and
 /// a read of the boundary (5). The docs quote these numbers.
-const IDLE_ROUND_REQUESTS: [(Grep, Operations, usize, usize); 6] = [
-    (Grep::NotMaintained, Operations::Off, 18, 11),
-    (Grep::NotMaintained, Operations::On, 24, 12),
-    (Grep::Maintained, Operations::Off, 18, 11),
-    (Grep::Maintained, Operations::On, 27, 13),
-    (Grep::Enabled, Operations::Off, 20, 11),
-    (Grep::Enabled, Operations::On, 33, 13),
+const IDLE_ROUND_REQUESTS: [(Grep, Jobs, usize, usize); 6] = [
+    (Grep::NotMaintained, Jobs::Off, 18, 11),
+    (Grep::NotMaintained, Jobs::On, 24, 12),
+    (Grep::Maintained, Jobs::Off, 18, 11),
+    (Grep::Maintained, Jobs::On, 27, 13),
+    (Grep::Enabled, Jobs::Off, 20, 11),
+    (Grep::Enabled, Jobs::On, 33, 13),
 ];
 
-/// Whether a test's rounds send operations.
+/// Whether a test's rounds send jobs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Operations {
+enum Jobs {
     Off,
     On,
 }
@@ -1721,7 +1719,7 @@ async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests
         ));
         let mut config =
             scheduler_config((grep != Grep::NotMaintained).then(GrepWorkerConfig::default));
-        config.scheduler.send_operations = sends == Operations::On;
+        config.scheduler.sends_jobs = sends == Jobs::On;
         let server = SchedulerServer::start(store.clone(), &config, now_ms + 2 * DAY_MS).await;
         if grep == Grep::Enabled {
             for namespace_id in &names {
@@ -1755,7 +1753,7 @@ async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests
         let scheduler = server.scheduler.page_limit(page_limit(2));
         // The first round collects what the seed left behind, so the rounds
         // below find nothing to collect and nothing inside its grace. With
-        // operations, it opens the session of each namespace whose enabled
+        // jobs, it opens the session of each namespace whose enabled
         // index has work, and the session's index step builds the index.
         assert!(scheduler.run_round().await.complete);
         scheduler.run_due_steps().await;
@@ -1803,7 +1801,7 @@ async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests
             assert_eq!(
                 (namespace_requests.len(), lists),
                 (per_namespace, lists_per_namespace),
-                "requests and lists for `{namespace_id}`, grep {grep:?}, operations {sends:?}"
+                "requests and lists for `{namespace_id}`, grep {grep:?}, jobs {sends:?}"
             );
         }
         assert_eq!(
@@ -1815,17 +1813,16 @@ async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests
 
 /// Requests that one retired namespace whose prefix stores its boundary and
 /// its fences costs in a round, under the namespace's prefix, with and
-/// without the round's operations, and how many of them are lists. The
+/// without the round's jobs, and how many of them are lists. The
 /// namespace's collection reads the boundary and lists the namespace's
-/// prefix (2). With the operations, the due report reads the boundary too
-/// and stops at the retired boundary (1), and its error ends the operations,
+/// prefix (2). With the jobs, the due report reads the boundary too
+/// and stops at the retired boundary (1), and its error ends the jobs,
 /// so the round makes no grep index call and no retention advance for the
 /// namespace, and a maintained grep index adds nothing. The namespace's
 /// retirement deleted its member entry, so the pool's collection doesn't
 /// read the namespace. A retired namespace can't enable grep, so the enabled
 /// case is left out.
-const RETIRED_ROUND_REQUESTS: [(Operations, usize, usize); 2] =
-    [(Operations::Off, 2, 1), (Operations::On, 3, 1)];
+const RETIRED_ROUND_REQUESTS: [(Jobs, usize, usize); 2] = [(Jobs::Off, 2, 1), (Jobs::On, 3, 1)];
 
 #[tokio::test(start_paused = true)]
 #[allow(
@@ -1833,7 +1830,7 @@ const RETIRED_ROUND_REQUESTS: [(Operations, usize, usize); 2] =
     reason = "drives paused Tokio timers during scheduler round test"
 )]
 async fn a_retired_namespace_costs_a_round_a_fixed_number_of_requests_and_no_failure() {
-    for (grep, (operations, requests, lists_per_round)) in [Grep::NotMaintained, Grep::Maintained]
+    for (grep, (jobs, requests, lists_per_round)) in [Grep::NotMaintained, Grep::Maintained]
         .into_iter()
         .flat_map(|grep| RETIRED_ROUND_REQUESTS.map(|counts| (grep, counts)))
     {
@@ -1855,7 +1852,7 @@ async fn a_retired_namespace_costs_a_round_a_fixed_number_of_requests_and_no_fai
         ));
         let mut config =
             scheduler_config((grep != Grep::NotMaintained).then(GrepWorkerConfig::default));
-        config.scheduler.send_operations = operations == Operations::On;
+        config.scheduler.sends_jobs = jobs == Jobs::On;
         let server = SchedulerServer::start(store.clone(), &config, now_ms + 2 * DAY_MS).await;
         // The first round's collection retires the deleted namespace, and the
         // second round's collection leaves the boundary and the two fences.
@@ -1883,8 +1880,8 @@ async fn a_retired_namespace_costs_a_round_a_fixed_number_of_requests_and_no_fai
         assert_eq!(
             (namespace_requests.len(), lists),
             (requests, lists_per_round),
-            "requests and lists for the retired namespace, grep {grep:?}, operations \
-             {operations:?}: {namespace_requests:?}"
+            "requests and lists for the retired namespace, grep {grep:?}, jobs \
+             {jobs:?}: {namespace_requests:?}"
         );
         assert!(
             !operations.iter().any(|operation| matches!(
@@ -1907,11 +1904,11 @@ async fn a_retired_namespace_costs_a_round_a_fixed_number_of_requests_and_no_fai
     }
 }
 
-/// Requests that a round with operations costs for a namespace with an open,
+/// Requests that a round with jobs costs for a namespace with an open,
 /// idle session, whose own fold left nothing due. The due report reads the
 /// namespace's newest manifest and tail from the store, as it does for a
 /// namespace without a session, and nothing is due, so the round sends no
-/// operation, and the collections cost what they cost for any idle
+/// job, and the collections cost what they cost for any idle
 /// namespace that has a pool of its own.
 const OPEN_IDLE_ROUND_REQUESTS: usize = 24;
 
@@ -2021,7 +2018,7 @@ async fn a_stray_child_of_the_namespace_prefix_is_not_a_failed_call() {
         .iter()
         .filter(|operation| operation.key().starts_with("namespaces/stray/"))
         .collect();
-    // The due report finds no namespace, so the round sends no operation. The
+    // The due report finds no namespace, so the round sends no job. The
     // due report and the collection each look for the newest manifest: a
     // read of the manifest boundary, a listing of the manifests, and a second
     // read of the boundary.

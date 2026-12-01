@@ -680,7 +680,7 @@ async fn a_merge_that_deletes_a_file_plans_again_after_a_write() {
         .main
         .put_file_with_options(
             "/a.txt",
-            b"theirs",
+            b"target",
             &actor(),
             &crate::PutFileOptions {
                 behavior: loonfs_types::DestinationBehavior::Replace,
@@ -864,7 +864,7 @@ async fn a_merge_plans_again_after_a_stale_revision() {
         .fork
         .put_file_with_options(
             "/a.txt",
-            b"ours",
+            b"source",
             &actor(),
             &crate::PutFileOptions {
                 behavior: loonfs_types::DestinationBehavior::Replace,
@@ -879,7 +879,7 @@ async fn a_merge_plans_again_after_a_stale_revision() {
         .main
         .put_file_with_options(
             "/a.txt",
-            b"theirs",
+            b"target",
             &actor(),
             &crate::PutFileOptions {
                 behavior: loonfs_types::DestinationBehavior::Replace,

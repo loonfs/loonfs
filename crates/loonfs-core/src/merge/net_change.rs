@@ -73,24 +73,24 @@ impl Changed {
 /// One inode's change over the range.
 pub(super) struct InodeChange {
     /// The inode's state at the range's end.
-    pub(super) ours: InodeState,
+    pub(super) source: InodeState,
     /// The inode's state at the range's start, or `None` when the fork
     /// created it in the range.
     pub(super) before: Option<InodeState>,
     pub(super) changed: Changed,
 }
 
-/// Reads `inode_id`'s state at the range's end from `ours` and at its start
+/// Reads `inode_id`'s state at the range's end from `source` and at its start
 /// from `before`, and returns the inode's change, or `None` when the fork
 /// changed none of its components. `fork` is the fork, whose commits in the
 /// range touched the inode.
 pub(super) async fn inode_change<S: ObjectStore + ?Sized>(
-    ours: &mut StateReader<'_, '_, S>,
+    source: &mut StateReader<'_, '_, S>,
     before: &mut StateReader<'_, '_, S>,
     fork: &NamespaceId,
     inode_id: InodeId,
 ) -> Result<Option<InodeChange>> {
-    let state = ours.state(inode_id).await?.ok_or_else(|| {
+    let state = source.state(inode_id).await?.ok_or_else(|| {
         CoreError::NamespaceCorrupt(format!(
             "a commit of fork `{fork}` touched inode `{inode_id}`, which the fork doesn't have"
         ))
@@ -98,7 +98,7 @@ pub(super) async fn inode_change<S: ObjectStore + ?Sized>(
     let start = before.state(inode_id).await?;
     Ok(
         Changed::between(start.as_ref(), &state).map(|changed| InodeChange {
-            ours: state,
+            source: state,
             before: start,
             changed,
         }),

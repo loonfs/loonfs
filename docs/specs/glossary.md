@@ -258,7 +258,7 @@ The floor only moves forward, in a manifest that the namespace's writer publishe
 
 ### Retention window
 
-An optional per-namespace duration in milliseconds (at least the 24-hour [grace window](#grace-window)) controlling how much history an advance under the window keeps when it moves the [retention floor](#retention-floor). Such an advance is an [operation](#operation), which a deployment's scheduler sends, or which the reference server's round sends unless its `send_operations` setting is `false`. Stored as `retention_window_ms` in the manifest (defaulting to the server's `namespace.default_retention_window_ms` when omitted on create). Namespaces without a window aren't advanced on a schedule. See [Advancing the retention floor](format.md#101-advancing-the-retention-floor).
+An optional per-namespace duration in milliseconds (at least the 24-hour [grace window](#grace-window)) controlling how much history an advance under the window keeps when it moves the [retention floor](#retention-floor). Such an advance is a `retention` [job](#job) with a `window` target, which a deployment's scheduler sends, or which a host's [round](#round) sends unless the host sets its scheduler's `sends_jobs` to `false`. Stored as `retention_window_ms` in the manifest (defaulting to the server's `namespace.default_retention_window_ms` when omitted on create). Namespaces without a window aren't advanced on a schedule. See [Advancing the retention floor](format.md#101-advancing-the-retention-floor).
 
 ### Control object
 
@@ -290,6 +290,10 @@ A new namespace created as a zero-copy clone of another namespace at a point in 
 ### Source
 
 The namespace an operation reads from: for a fork, its parent namespace, and for a [merge](#merge) or [rebase](#rebase), the fork whose commits are being applied.
+
+### Target
+
+The namespace that a [merge](#merge) or a [rebase](#rebase)'s replay commit commits into. For a merge, it's normally the fork's parent namespace, and for a replay commit, it's the rebase's new fork. A merge conflict reports the inode's current version in the target as `target`.
 
 ### Fork point
 
@@ -371,23 +375,19 @@ A commitless WAL object written by a new writer session at the next WAL number t
 
 ### Job
 
-One maintenance API request (`POST .../jobs`) and the work it executes, selected by `kind` (`metadata`, `retention`, `retention_window`, `install`, or `gc` on namespaces, or `gc` on pools). Jobs run to completion, return a report, and never create snapshots. See [Maintenance jobs](api.md#maintenance-jobs).
+One maintenance API request (`POST .../jobs`) and the work it executes, selected by `kind` (`metadata`, `retention`, `retention_window`, `install`, or `gc` on namespaces, or `gc` on pools). Jobs run to completion, return a report, and never create snapshots. A deployment can send jobs on a schedule (for example, a `retention` job with a `window` target to each namespace once a day), and a host's [round](#round) sends each namespace the `metadata` and `retention` jobs that the namespace's due report shows due, through the host's writer sessions instead of the API. See [Maintenance jobs](api.md#maintenance-jobs).
 
 ### Step
 
 One bounded unit of background maintenance work on a namespace's open [writer session](#writer-session) (a metadata fold/compaction step, a grep index step, or the close of an idle session). A [node](#node), such as the reference server, runs the due steps of each session that it has open every maintenance interval (5 seconds by default), and runs no step for a namespace that it doesn't have open.
 
-### Operation
-
-A request for writer work on a namespace that the deployment starts, rather than a client or the namespace's [writer session](#writer-session): an advance of the [retention floor](#retention-floor), a change of the [retention window](#retention-window), a fold or a compaction unit (the `metadata` job), or a namespace deletion. An operation reaches the namespace's writer session as a write does, so an operation for a namespace that no node has open opens a session, whose first publication claims the namespace. For example, a scheduler outside the nodes can send each namespace a `retention` job with a `window` target once a day. The reference server's round sends the operations that each namespace's due report shows due, unless its `send_operations` setting is `false`. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
-
 ### Collection pass
 
-One process's walk over a store that collects it. The process lists every namespace (including deleted and retired ones) and collects each one, then lists every [pool](#pool) and collects each one. A collection needs no writer session and claims nothing, so the pass does no writer work. One process should make the pass over a store at a time, because a second pass repeats every listing. The reference server's [round](#round) makes the pass, at start and then every 24 hours by default, unless its `collection_pass` setting is `false`. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
+One process's walk over a store that collects it. The process lists every namespace (including deleted and retired ones) and collects each one, then lists every [pool](#pool) and collects each one. A collection needs no writer session and claims nothing, so the pass does no writer work. One process should make the pass over a store at a time, because a second pass repeats every listing. A host's [round](#round), such as the reference server's, makes the pass, at start and then every 24 hours by default, unless the host sets its scheduler's `makes_collection_pass` to `false`. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
 
 ### Round
 
-The reference server's scheduled walk over its store, at start and then every 24 hours by default (`round_interval_ms`). A round lists every namespace in the store. It sends each namespace the [operations](#operation) that the items of its due report show due, unless the server's `send_operations` setting is `false`, and it makes the [collection pass](#collection-pass), unless `collection_pass` is `false`. For example, a round on a server with both settings on folds the tail that a stopped process left in a namespace, advances the floor of each namespace with a [retention window](#retention-window), and collects every namespace and pool. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
+A host's scheduled walk over its store, such as the reference server's, at start and then every 24 hours by default (the scheduler's `round_interval_ms`). A round lists every namespace in the store. It sends each namespace the [jobs](#job) that the items of its due report show due, unless the host sets its scheduler's `sends_jobs` to `false`, and it makes the [collection pass](#collection-pass), unless the host sets `makes_collection_pass` to `false`. A job reaches the namespace's [writer session](#writer-session) as a write does, so a job for a namespace that no node has open opens a session, whose first publication claims the namespace. For example, a round with both settings on folds the tail that a stopped process left in a namespace, advances the floor of each namespace with a [retention window](#retention-window), and collects every namespace and pool. See [Deleting, retaining, and reclaiming](api.md#deleting-retaining-and-reclaiming).
 
 ### Compare-and-swap (CAS)
 

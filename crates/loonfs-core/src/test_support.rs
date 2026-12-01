@@ -1223,7 +1223,7 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
         };
         let verified = match self
             .namespace
-            .verify_build(crate::Build::MetadataCompaction(build.clone()))
+            .verify_build(crate::Build::Compaction(build.clone()))
             .await?
         {
             Ok(verified) => verified,
@@ -1277,7 +1277,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         lane: &crate::publish::PublicationLane,
     ) -> crate::error::Result<crate::CompactionUnitOutcome> {
         let installed = self
-            .install_in_lane(lane, crate::Build::MetadataCompaction(build.clone()))
+            .install_in_lane(lane, crate::Build::Compaction(build.clone()))
             .await?;
         Ok(crate::CompactionUnitOutcome::installed(
             &build,

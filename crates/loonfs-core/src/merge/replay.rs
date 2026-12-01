@@ -353,7 +353,7 @@ impl<'v, S: ObjectStore + ?Sized> Classifier<'v, S> {
 
     /// Records a `dependency` conflict for each change that needs a
     /// directory in `depends_on` whose create or restore is skipped, and
-    /// returns how many it recorded. `theirs` is the fork's version of the
+    /// returns how many it recorded. `dependency` is the fork's version of the
     /// first such directory.
     async fn skip_changes_in_skipped_directories(
         &mut self,
@@ -373,13 +373,13 @@ impl<'v, S: ObjectStore + ?Sized> Classifier<'v, S> {
             }) else {
                 continue;
             };
-            let theirs = self
-                .ours
+            let dependency = self
+                .source
                 .state(directory)
                 .await?
                 .and_then(|state| state.conflict_version());
             let skip = self.plans[index].skip();
-            self.target_conflict(inode_id, skip, MergeConflictKind::Dependency, theirs)
+            self.target_conflict(inode_id, skip, MergeConflictKind::Dependency, dependency)
                 .await?;
             recorded += 1;
         }
@@ -389,7 +389,7 @@ impl<'v, S: ObjectStore + ?Sized> Classifier<'v, S> {
     /// Records a `dependency` conflict for each delete of a directory in
     /// `deleted_directories` that, in the new fork, contains a skipped inode
     /// that's visible in the fork, and returns how many it recorded.
-    /// `theirs` is the skipped inode's version in the fork.
+    /// `dependency` is the skipped inode's version in the fork.
     ///
     /// The fork deleted the directory, so a skipped inode that's visible in
     /// the fork moved out of it there, and the directory's recursive delete
@@ -409,8 +409,8 @@ impl<'v, S: ObjectStore + ?Sized> Classifier<'v, S> {
             .collect();
         for inode_id in skipped {
             examined.insert(inode_id);
-            let Some(ours) = self
-                .ours
+            let Some(dependency) = self
+                .source
                 .state(inode_id)
                 .await?
                 .and_then(|state| state.conflict_version())
@@ -418,14 +418,14 @@ impl<'v, S: ObjectStore + ?Sized> Classifier<'v, S> {
                 continue;
             };
             let mut walk = AncestorWalk::new(inode_id);
-            while let Some(ancestor) = walk.next(self.theirs.session()).await? {
+            while let Some(ancestor) = walk.next(self.target.session()).await? {
                 if deleted_directories.contains(&ancestor) && !self.skipped.contains_key(&ancestor)
                 {
                     self.target_conflict(
                         ancestor,
                         Skip::Whole,
                         MergeConflictKind::Dependency,
-                        Some(ours.clone()),
+                        Some(dependency.clone()),
                     )
                     .await?;
                     recorded += 1;

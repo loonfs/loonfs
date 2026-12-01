@@ -23,8 +23,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Sleep;
 
 mod calls;
+mod jobs;
 mod metrics;
-mod operations;
 mod retries;
 mod steps;
 
@@ -87,10 +87,10 @@ pub(crate) struct StepRetry {
 /// Runs each open session's due steps every `maintenance_interval_ms`, and
 /// a round over every namespace in the store every `round_interval_ms`.
 ///
-/// Every step and every operation that publishes a manifest or writes a WAL
+/// Every step and every job that publishes a manifest or writes a WAL
 /// object runs on the namespace's writable handle, as the namespace's writer
 /// session, which claims the namespace first when it has no writer epoch
-/// (format spec, "Writer ownership"). So a step or an operation on a
+/// (format spec, "Writer ownership"). So a step or a job on a
 /// namespace that another server writes displaces that server.
 ///
 /// Every maintenance interval, a session that has a writer position
@@ -101,7 +101,7 @@ pub(crate) struct StepRetry {
 /// shows to be not due costs no store requests. The scheduler then runs the
 /// first due step of index and close. A session without a position gets no
 /// metadata step, because it isn't writing, and its namespace's metadata
-/// gets a `metadata` operation from a round or from the deployment, as a
+/// gets a `metadata` job from a round or from the deployment, as a
 /// namespace without a session does. The one exception is a step
 /// that reads the store. It runs when the tail's oldest commit reaches the
 /// fold age, at the time that the session's last step reported, or once the
@@ -131,8 +131,8 @@ pub(crate) struct StepRetry {
 /// A round runs at start and then every `round_interval_ms`, beside the
 /// session steps. It lists every namespace in the store, including deleted
 /// and retired ones. For each one, in a slot of its own, it sends the
-/// namespace's operations when the config sets `send_operations`, and it
-/// collects the namespace when the config sets `collection_pass`. Then, with
+/// namespace's jobs when the config sets `sends_jobs`, and it
+/// collects the namespace when the config sets `makes_collection_pass`. Then, with
 /// the collection pass on, it lists every pool and collects each one. Neither
 /// half reads the other's results, so each can be turned off on its own, and
 /// a round with both off lists nothing.
@@ -143,33 +143,33 @@ pub(crate) struct StepRetry {
 /// nothing, so an object that no manifest references any more is deleted by
 /// the first round after it becomes reclaimable.
 ///
-/// The operations of a namespace come from the items of its due report,
+/// The jobs of a namespace come from the items of its due report,
 /// which the round reads as the maintenance API's due report does, with
 /// [`Maintenance::due_maintenance`] for the fold, compaction and retention
 /// items and [`GrepIndexing::index_due`] for the index item. The round reads
 /// the two parts on their own, so a failure of one read ends only its own
-/// part's operations. For each item that is due now, the round sends one operation through the table of sessions, the
-/// way the HTTP API sends a request: a `metadata` operation
+/// part's jobs. For each item that is due now, the round sends one job through the table of sessions, the
+/// way the HTTP API sends a request: a `metadata` job
 /// (`maintain_metadata_while_due`) for a fold or a compaction unit, and then
 /// an advance of the retention floor under the namespace's window, because an
-/// advance reads only folded commits and the metadata operation folds a
+/// advance reads only folded commits and the metadata job folds a
 /// commit in the tail that is old enough for the window. Index work needs no
-/// operation of its own. The round opens the namespace's session and marks
+/// job of its own. The round opens the namespace's session and marks
 /// its index, so the session stays open and its next index step builds. An
-/// operation for a namespace without an open session opens one, which claims
-/// the namespace at its first publication, and an operation whose session
+/// job for a namespace without an open session opens one, which claims
+/// the namespace at its first publication, and a job whose session
 /// another writer fenced fails with `writer_fenced`. So a host with more
 /// than one server on a store turns
-/// `send_operations` off on every server. A read that finds the namespace
-/// deleted or missing ends the namespace's operations without a failure. An
-/// operation keeps no retry state and changes no step's state, so the next
-/// round sends a failed operation again.
+/// `sends_jobs` off on every server. A read that finds the namespace
+/// deleted or missing ends the namespace's jobs without a failure. An
+/// job keeps no retry state and changes no step's state, so the next
+/// round sends a failed job again.
 ///
 /// The scheduler reads whether the runtime's writer sessions build (see
 /// [`LoonFs::writer_builds`](loonfs::LoonFs::writer_builds)) from the runtime
 /// that its table of sessions was built from. When they don't, a metadata
 /// step folds and runs no compaction unit, no session gets an index step, and
-/// a round sends a `metadata` operation only for a fold that is due now and
+/// a round sends a `metadata` job only for a fold that is due now and
 /// reads no index item, so it opens no session for a compaction unit or index
 /// work alone.
 ///
@@ -177,12 +177,12 @@ pub(crate) struct StepRetry {
 /// that other sessions started at the interval before, so a long step on one
 /// session delays no other session's steps. Rounds and session steps share
 /// `max_concurrent_maintenance` slots, and the scheduler never runs the
-/// steps of one session twice at once. An operation and a step that reach
+/// steps of one session twice at once. A job and a step that reach
 /// one session at once are both items in the session's publication lane, so
-/// neither waits for the other except where the lane orders them. An
-/// operation keeps its slot while it waits at the fold lock or for its turn
+/// neither waits for the other except where the lane orders them. A
+/// job keeps its slot while it waits at the fold lock or for its turn
 /// in the lane behind a running step, so a round over namespaces with long
-/// steps running can fill the free slots with waiting operations, and other
+/// steps running can fill the free slots with waiting jobs, and other
 /// sessions' steps wait for a slot meanwhile. A listing
 /// failure stops a round from starting more namespaces or pools, and the
 /// namespaces and pools it already started finish before it returns a
@@ -288,21 +288,21 @@ pub struct SchedulerConfig {
     /// Whether each round makes the collection pass, which makes every
     /// collection that the scheduler makes. A host that leaves the store's
     /// collection to another process sets this to `false`.
-    pub collection_pass: bool,
-    /// Whether each round sends every listed namespace the operations that
+    pub makes_collection_pass: bool,
+    /// Whether each round sends every listed namespace the jobs that
     /// its due report shows due, which claims a namespace that another
     /// server writes. A host with more than one server on a store sets this
     /// to `false` on every server.
-    pub send_operations: bool,
+    pub sends_jobs: bool,
 }
 
 impl Default for SchedulerConfig {
     /// Returns the `DEFAULT_*` constants of this crate, with both halves of
     /// the round on, which is the setting of a store with one host.
     ///
-    /// A deployment of several nodes turns `send_operations` off on every
-    /// node, because a node that sends operations claims the namespaces that
-    /// other nodes write, and leaves `collection_pass` on in at most one
+    /// A deployment of several nodes turns `sends_jobs` off on every
+    /// node, because a node that sends jobs claims the namespaces that
+    /// other nodes write, and leaves `makes_collection_pass` on in at most one
     /// process, because a second pass doubles the pass's requests.
     fn default() -> Self {
         Self {
@@ -311,8 +311,8 @@ impl Default for SchedulerConfig {
             metadata_retry_interval_ms: DEFAULT_METADATA_RETRY_INTERVAL_MS,
             round_interval_ms: DEFAULT_ROUND_INTERVAL_MS,
             idle_session_close_after_ms: DEFAULT_IDLE_SESSION_CLOSE_AFTER_MS,
-            collection_pass: true,
-            send_operations: true,
+            makes_collection_pass: true,
+            sends_jobs: true,
         }
     }
 }
@@ -426,21 +426,21 @@ impl Scheduler {
         self
     }
 
-    /// Runs one round: the operations and the collection of every namespace
+    /// Runs one round: the jobs and the collection of every namespace
     /// that the store lists, as the config sets them, and then, with the
     /// collection pass on, a collection of every pool that the store lists.
     ///
-    /// Returns what the round listed and collected, once the operations and
+    /// Returns what the round listed and collected, once the jobs and
     /// collections it had started finished. A failed call on one namespace or
     /// pool doesn't stop the round, and a listing failure stops it from
     /// starting more namespaces or pools. The report isn't complete after a
     /// failed listing, a listing that the stop cut short, a failed
     /// collection, or a round without the collection pass.
-    /// After the [`Scheduler`] is stopped, no namespace starts its operations
+    /// After the [`Scheduler`] is stopped, no namespace starts its jobs
     /// or its collection, no pool starts its collection, and a running
     /// compaction unit stops at its next block.
-    /// A scheduler whose config sets neither `collection_pass` nor
-    /// `send_operations` lists nothing and returns a report of zero
+    /// A scheduler whose config sets neither `makes_collection_pass` nor
+    /// `sends_jobs` lists nothing and returns a report of zero
     /// namespaces and pools that isn't complete.
     ///
     /// A session that the round opens for index work is built for and closed
@@ -449,7 +449,7 @@ impl Scheduler {
     pub async fn run_round(&self) -> CollectionReport {
         let inner = &self.inner;
         let config = &inner.config;
-        if !config.collection_pass && !config.send_operations {
+        if !config.makes_collection_pass && !config.sends_jobs {
             return CollectionReport {
                 namespaces: 0,
                 pools: 0,
@@ -463,7 +463,7 @@ impl Scheduler {
         // A pool listing that doesn't run didn't reach its last page, so a
         // round without the collection pass isn't complete.
         let mut pools = Covered::default();
-        if config.collection_pass && listing.is_ok() {
+        if config.makes_collection_pass && listing.is_ok() {
             (pools, listing) = self.collect_every_pool().await;
         }
         let sum = namespaces.sum.add(pools.sum);
@@ -542,9 +542,9 @@ impl Scheduler {
         .await
     }
 
-    /// Takes a slot, sends the namespace's operations when the config sets
-    /// `send_operations`, and collects the namespace when it sets
-    /// `collection_pass`. Returns the collection's result, or `None` when the
+    /// Takes a slot, sends the namespace's jobs when the config sets
+    /// `sends_jobs`, and collects the namespace when it sets
+    /// `makes_collection_pass`. Returns the collection's result, or `None` when the
     /// collection failed or didn't run.
     async fn run_on_namespace(&self, namespace_id: NamespaceId) -> Option<Collected> {
         let inner = &self.inner;
@@ -553,10 +553,10 @@ impl Scheduler {
             () = inner.stop.cancelled() => return None,
             permit = inner.slots.acquire() => permit.ok()?,
         };
-        if inner.config.send_operations {
-            self.send_operations(&namespace_id).await;
+        if inner.config.sends_jobs {
+            self.send_jobs(&namespace_id).await;
         }
-        if !inner.config.collection_pass {
+        if !inner.config.makes_collection_pass {
             return None;
         }
         self.collect(&namespace_id).await

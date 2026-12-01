@@ -225,8 +225,8 @@ async fn missing_path_has_one_debug_completion_and_no_errors() {
         "logging-missing-path",
         "logging-missing-path",
     );
-    config.scheduler.collection_pass = false;
-    config.scheduler.send_operations = false;
+    config.scheduler.makes_collection_pass = false;
+    config.scheduler.sends_jobs = false;
     let (router, host) = app(config).await;
     let writer = host.http.runtime;
     writer
@@ -269,8 +269,8 @@ async fn expected_typed_errors_use_debug_or_warn_and_keep_completion_fields() {
         "logging-expected-errors",
         "logging-expected-errors",
     );
-    config.scheduler.collection_pass = false;
-    config.scheduler.send_operations = false;
+    config.scheduler.makes_collection_pass = false;
+    config.scheduler.sends_jobs = false;
     config.max_concurrent_uploads = std::num::NonZeroUsize::MIN.get();
     let (router, host) = app(config).await;
     let writer = host.http.runtime;
@@ -385,8 +385,8 @@ async fn store_fault_has_one_error_from_the_boundary() {
     let store_root = temp_dir.path().join("store");
     let key_prefix = "logging-store-fault";
     let mut config = test_config(store_root.clone(), "logging-store-fault", key_prefix);
-    config.scheduler.collection_pass = false;
-    config.scheduler.send_operations = false;
+    config.scheduler.makes_collection_pass = false;
+    config.scheduler.sends_jobs = false;
 
     let failing = Arc::new(FailStore::new(
         LocalFsStore::with_key_prefix(&store_root, Some(key_prefix)).expect("build local store"),

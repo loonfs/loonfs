@@ -2580,7 +2580,7 @@ async fn an_output_that_ages_past_the_bound_after_its_heads_is_refused_at_the_pu
         .expect("claim the namespace");
     let verified = fixture
         .namespace()
-        .verify_build(crate::Build::MetadataCompaction(build_of(
+        .verify_build(crate::Build::Compaction(build_of(
             &built.spec,
             &built.input,
             &built.result,

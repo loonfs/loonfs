@@ -548,7 +548,7 @@ fn a_merge_record_round_trips_its_conflict_report() {
             revision_no: RevisionNo(3),
             content_ref: ContentRef::blob_v1(
                 ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff").expect("content id"),
-                b"ours",
+                b"source",
                 crate::ChecksumAlgorithm::Crc64nvme,
             ),
         }),
@@ -557,11 +557,12 @@ fn a_merge_record_round_trips_its_conflict_report() {
         inode_id: InodeId(2),
         kind: crate::MergeConflictKind::Content,
         base: Some(version("/a.txt")),
-        ours: Some(version("/a.txt")),
-        theirs: Some(crate::MergeConflictVersion {
+        source: Some(version("/a.txt")),
+        target: Some(crate::MergeConflictVersion {
             path: crate::AbsolutePath::parse("/b").expect("path"),
             revision: None,
         }),
+        dependency: None,
     }];
     let with = MergeRecord {
         conflicts: conflicts.clone(),

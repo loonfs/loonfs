@@ -496,9 +496,9 @@ fn merge_conflict_line(conflict: &MergeConflict) -> String {
         MergeConflictKind::Dependency => "dependency",
     };
     let version = conflict
-        .ours
+        .source
         .as_ref()
-        .or(conflict.theirs.as_ref())
+        .or(conflict.target.as_ref())
         .or(conflict.base.as_ref());
     match version {
         Some(version) => format!("conflict: {kind} {}", version.path),

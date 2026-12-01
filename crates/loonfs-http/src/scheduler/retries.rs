@@ -63,9 +63,9 @@ struct Retry {
 /// by these names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MaintenanceCall {
-    /// A session's metadata step, or a round's `metadata` operation. A
+    /// A session's metadata step, or a round's `metadata` job. A
     /// round's read of a namespace's fold, compaction and retention items
-    /// counts as this call too, because those operations wait for it.
+    /// counts as this call too, because those jobs wait for it.
     Metadata,
     /// A session's index step, a round's read of a namespace's index item, or
     /// a round's open of the session of a namespace with index work.
@@ -74,7 +74,7 @@ pub(super) enum MaintenanceCall {
     /// collection pass makes. It also collects the segments of extensions
     /// such as the grep index.
     Gc,
-    /// The retention advance, which only a round's operations make.
+    /// The retention advance, which only a round's jobs make.
     Retention,
     /// The garbage collection of a pool, which only a round's collection
     /// pass makes.

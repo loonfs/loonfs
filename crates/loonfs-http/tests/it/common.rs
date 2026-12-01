@@ -239,8 +239,8 @@ pub(crate) struct TestServer {
 // maintenance interval, and turns off both halves of the scheduler's round,
 // so a round's traffic never reaches a test's request counts.
 pub(crate) async fn start_server(mut config: HostConfig) -> TestServer {
-    config.scheduler.collection_pass = false;
-    config.scheduler.send_operations = false;
+    config.scheduler.makes_collection_pass = false;
+    config.scheduler.sends_jobs = false;
     let (store_root, store_key_prefix) = match &config.store {
         StoreConfig::LocalFs(LocalFsStoreConfig { root, key_prefix }) => {
             (Some(PathBuf::from(root)), key_prefix.clone())

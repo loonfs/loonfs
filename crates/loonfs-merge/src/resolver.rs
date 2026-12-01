@@ -9,8 +9,8 @@ use std::future::Future;
 /// A program or a person that resolves a rebase's conflicts in the new fork.
 ///
 /// A resolver reads each conflict's versions through the ordinary read
-/// routes: `ours` from the fork that the new fork's
-/// `fork_basis.rebased_from` identifies, `theirs` from the namespace that the
+/// routes: `source` from the fork that the new fork's
+/// `fork_basis.rebased_from` identifies, `target` from the namespace that the
 /// session merges into, and the base from the new fork through its fork
 /// point snapshot, which `fork_basis.fork_point_snapshot_id` identifies (API
 /// spec, `POST /rebases`). It writes the resolved content into the new fork
