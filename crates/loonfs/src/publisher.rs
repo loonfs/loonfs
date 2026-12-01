@@ -59,9 +59,9 @@ use loonfs_core::publish::{
 };
 use loonfs_core::time::Observation;
 use loonfs_core::MaintenanceCancellation;
-use loonfs_types::{CommitId, CommitSeq, NamespaceId, WriterId};
+use loonfs_types::{CommitSeq, NamespaceId, WriterId};
 pub(crate) use maintenance::AdmittedMaintenance;
-use queue::{InFlightRequest, OpenBatch};
+use queue::{OpenBatch, QueuedRequest, RequestWaiters};
 use registry::RegistryShared;
 pub use registry::{CloseNamespaceReport, ClosedSession, NamespaceSessionStatus};
 pub(crate) use registry::{MergeReservation, NamespaceSession, PublisherRegistry};
@@ -252,7 +252,8 @@ struct NamespacePublisherState {
     /// Admitted commits in admission order, which coalesce into the tail
     /// batch.
     queue: VecDeque<OpenBatch>,
-    in_flight: HashMap<CommitId, InFlightRequest>,
+    /// The waiters of each request that is queued or being published.
+    in_flight: HashMap<QueuedRequest, RequestWaiters>,
     admission: PublisherAdmissionStatus,
     /// The worker draining `queue`, while one is running. A live entry is
     /// what makes the loop single-flight: a worker installs itself under

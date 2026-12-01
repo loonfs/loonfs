@@ -8,7 +8,6 @@ use crate::publish::CommitCandidate;
 use crate::trace::phase_event;
 use crate::{CoreError, Result};
 use loonfs_core::commit::CommitFingerprint;
-use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
 use loonfs_core::publish::WalPublishError;
 use loonfs_core::Phase;
 use loonfs_types::format::wal::{MAX_WAL_OBJECT_BYTES, WAL_OBJECT_OVERHEAD_BYTES};
@@ -53,7 +52,7 @@ impl PreparedCandidate {
 #[derive(Clone)]
 pub(super) struct BatchCandidate {
     pub(super) permit: Arc<AdmissionPermit>,
-    pub(super) commit_id: CommitId,
+    pub(super) request: QueuedRequest,
     pub(super) candidate: CommitCandidate,
     pub(super) enqueued_at: u64,
     /// Whether this commit was queued when a wait at the write stop ended, so
@@ -69,29 +68,25 @@ pub(super) struct BatchCandidate {
     pub(super) write_stop_reason: Option<String>,
 }
 
-pub(super) struct InFlightRequest {
+/// One request in flight: its commit ID and its semantic fingerprint.
+///
+/// Callers that send the same request share one queued candidate and its
+/// result. A request with another request's commit ID and another
+/// fingerprint is a request of its own, so it gets a candidate of its own,
+/// and the engine decides what each of the two gets, from the commit's
+/// receipt first.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct QueuedRequest {
+    pub(super) commit_id: CommitId,
     pub(super) semantic_identity: CommitFingerprint,
-    pub(super) waiters: Vec<AdmittedWaiter<Result<Commit>>>,
 }
 
-pub(super) enum SubmissionAdmission {
-    /// This submission owns the published outcome, either as the primary or
-    /// as an exact duplicate of it.
-    OwnOutcome,
-    /// A different claim currently owns the commit ID. Its successful outcome
-    /// supplies the receipt evidence this submission needs for a useful
-    /// conflict; if it fails, this submission gets another turn at admission.
-    Contended {
-        primary_identity: CommitFingerprint,
-        candidate: Box<PreparedCandidate>,
-        semantic_identity: CommitFingerprint,
-    },
-}
+/// The callers that wait for one request's result.
+pub(super) type RequestWaiters = Vec<AdmittedWaiter<Result<Commit>>>;
 
-/// An admitted submission, and the queue depth and reason that its
-/// admission traces once the state lock is released.
+/// The queue depth and the reason that an admitted submission traces once
+/// the state lock is released.
 pub(super) struct AdmittedSubmission {
-    pub(super) admission: SubmissionAdmission,
     pub(super) queue_depth: usize,
     pub(super) reason: &'static str,
 }
@@ -111,10 +106,9 @@ impl NamespacePublisher {
 
     /// Admits the request before awaiting its result.
     ///
-    /// The first poll either admits the candidate, waits behind an in-flight
-    /// claim on its commit ID, or returns an error. Once the candidate enters
-    /// the queue, cancelling the caller only drops result delivery; the worker
-    /// still owns and publishes the request.
+    /// The first poll either admits the candidate or returns an error. Once
+    /// the candidate enters the queue, cancelling the caller only drops
+    /// result delivery; the worker still owns and publishes the request.
     #[cfg(test)]
     pub(super) async fn submit(&self, candidate: CommitCandidate) -> Result<Commit> {
         let candidate = PreparedCandidate::new(candidate);
@@ -163,58 +157,30 @@ impl NamespacePublisher {
 
     async fn submit_admitted(
         &self,
-        mut candidate: PreparedCandidate,
+        candidate: PreparedCandidate,
         permit: &Arc<AdmissionPermit>,
     ) -> Result<Commit> {
         let commit_id = candidate.candidate.commit_id().clone();
         let enqueued_at = self.context.runtime_core.timer().monotonic_now_ms();
-        let mut semantic_identity = candidate.candidate.semantic_identity(&self.namespace_id);
-        for _ in 0..MAX_CONTENTION_ATTEMPTS {
-            let (sender, receiver) = oneshot::channel();
-            let admitted = self.admit(
-                commit_id.clone(),
-                candidate,
-                semantic_identity,
-                AdmittedWaiter::new(sender, permit),
-                enqueued_at,
-            )?;
-            self.trace_enqueue(admitted.queue_depth, admitted.reason);
-            let result = receiver.await.map_err(|_| {
-                CoreError::WalPublish(WalPublishError::OutcomeUnknown(
-                    "publisher task stopped before reporting an outcome".to_owned(),
-                ))
-            })?;
-            match admitted.admission {
-                SubmissionAdmission::OwnOutcome => return result,
-                SubmissionAdmission::Contended {
-                    primary_identity,
-                    candidate: returned_candidate,
-                    semantic_identity: returned_identity,
-                } => match result {
-                    Ok(response) => {
-                        return Err(CoreError::CommitIdReuseConflict {
-                            commit_id: commit_id.to_string(),
-                            committed: Some(loonfs_types::CommittedReceipt {
-                                committed_seq: response.committed_seq,
-                                committed_fingerprint: primary_identity,
-                            }),
-                        }
-                        .into())
-                    }
-                    Err(_) => {
-                        candidate = *returned_candidate;
-                        semantic_identity = returned_identity;
-                    }
-                },
-            }
-        }
-        Err(CoreError::CommitIdReuseConflict {
-            commit_id: commit_id.to_string(),
-            committed: None,
-        }
-        .into())
+        let semantic_identity = candidate.candidate.semantic_identity(&self.namespace_id);
+        let (sender, receiver) = oneshot::channel();
+        let admitted = self.admit(
+            commit_id,
+            candidate,
+            semantic_identity,
+            AdmittedWaiter::new(sender, permit),
+            enqueued_at,
+        )?;
+        self.trace_enqueue(admitted.queue_depth, admitted.reason);
+        receiver.await.map_err(|_| {
+            CoreError::WalPublish(WalPublishError::OutcomeUnknown(
+                "publisher task stopped before reporting an outcome".to_owned(),
+            ))
+        })?
     }
 
+    /// Queues `candidate`, or adds `waiter` to the request in flight that has
+    /// the candidate's commit ID and fingerprint (see [`QueuedRequest`]).
     pub(super) fn admit(
         &self,
         commit_id: CommitId,
@@ -223,25 +189,15 @@ impl NamespacePublisher {
         waiter: AdmittedWaiter<Result<Commit>>,
         enqueued_at: u64,
     ) -> std::result::Result<AdmittedSubmission, CoreError> {
+        let request = QueuedRequest {
+            commit_id,
+            semantic_identity,
+        };
         let mut state = self.lock_state();
         let session = self.admitted_session(&state)?;
-        if let Some(existing) = state.in_flight.get_mut(&commit_id) {
-            if existing.semantic_identity != semantic_identity {
-                let primary_identity = existing.semantic_identity.clone();
-                existing.waiters.push(waiter);
-                return Ok(AdmittedSubmission {
-                    admission: SubmissionAdmission::Contended {
-                        primary_identity,
-                        candidate: Box::new(candidate),
-                        semantic_identity,
-                    },
-                    queue_depth: queued_candidates(&state),
-                    reason: "contended",
-                });
-            }
-            existing.waiters.push(waiter);
+        if let Some(waiters) = state.in_flight.get_mut(&request) {
+            waiters.push(waiter);
             return Ok(AdmittedSubmission {
-                admission: SubmissionAdmission::OwnOutcome,
                 queue_depth: queued_candidates(&state),
                 reason: "duplicate",
             });
@@ -253,7 +209,7 @@ impl NamespacePublisher {
         let inline_content_bytes = candidate.inline_content_bytes;
         let candidate = BatchCandidate {
             permit: Arc::clone(&waiter.permit),
-            commit_id: commit_id.clone(),
+            request: request.clone(),
             candidate: candidate.candidate,
             enqueued_at,
             write_stop_wait_recorded: false,
@@ -291,13 +247,7 @@ impl NamespacePublisher {
                 inline_content_bytes,
             }),
         }
-        state.in_flight.insert(
-            commit_id,
-            InFlightRequest {
-                semantic_identity,
-                waiters: vec![waiter],
-            },
-        );
+        state.in_flight.insert(request, vec![waiter]);
         self.spawn_worker_if_idle(&mut state);
         self.count_queued(&mut state);
         // The report runs host code, which may read this session's status,
@@ -306,7 +256,6 @@ impl NamespacePublisher {
         drop(state);
         self.report_queue_depth();
         Ok(AdmittedSubmission {
-            admission: SubmissionAdmission::OwnOutcome,
             queue_depth: queued + 1,
             reason: "new",
         })
