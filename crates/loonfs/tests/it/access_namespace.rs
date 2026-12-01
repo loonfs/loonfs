@@ -1,9 +1,11 @@
 //! Namespace administration, and setting administrators in the service context.
 
 use loonfs::publish::{CommitIntent, FilesystemOperation};
-use loonfs::{CreateSnapshotOptions, LoonFs, Writable};
+use loonfs::{CreateSnapshotOptions, LoonFs, SharedObjectStore, Writable};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
+use loonfs_test_support::clock::bounded;
 use loonfs_test_support::ids::namespace_id;
+use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector};
 use loonfs_types::FilesystemEvent;
 use loonfs_types::{
     AbsolutePath, AccessGrants, AccessRevisionNo, AccessRight, AccessRights, CommitId, CommitSeq,
@@ -12,6 +14,7 @@ use loonfs_types::{
 use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 fn subject(principal: &str) -> Subject {
     Subject {
@@ -560,4 +563,65 @@ async fn a_snapshot_without_a_session_checks_rights_at_the_head_it_captures() {
         .await
         .expect("the new administrator's snapshot")
         .expect("the fold's manifest covers the head");
+}
+
+/// Checks that a writer session's snapshot checks the subject's rights at
+/// the manifest that it captures.
+///
+/// The snapshot's session has to claim before it folds, and the test holds
+/// the claim's manifest put, which the session sends after the snapshot's
+/// first check. The namespace's writer then commits a change that replaces
+/// the subject as administrator. The claim's discovery reads that commit,
+/// the snapshot's fold covers it, and the snapshot is refused.
+#[tokio::test]
+async fn a_writer_sessions_snapshot_checks_rights_at_the_manifest_it_captures() {
+    let (directory, writer, namespace) = create_namespace().await;
+    let gate = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::manifest(&namespace),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let snapshotter =
+        LoonFs::builder_with_store(gate.clone() as SharedObjectStore, loonfs::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("snapshotter"))
+            .build()
+            .await
+            .expect("snapshotter")
+            .with_actor(loonfs_test_support::test_actor());
+    let root = snapshotter
+        .with_context(subject("prn_root").into())
+        .open_namespace(&namespace)
+        .expect("open namespace");
+
+    gate.block_next();
+    let snapshot = tokio::spawn(async move { root.create_snapshot().await });
+    bounded(Duration::from_secs(10), gate.wait_until_blocked())
+        .await
+        .expect("the snapshot passed its first check and claims for its fold");
+    commit_as(
+        &writer,
+        &namespace,
+        subject("prn_root"),
+        FilesystemOperation::UpdateAccess {
+            path: AbsolutePath::root(),
+            boundary: false,
+            grants: AccessGrants::new(BTreeMap::from([(
+                PrincipalId::parse("prn_new_root").expect("principal"),
+                AccessRight::Admin.into(),
+            )]))
+            .expect("grants"),
+            expected_inode_id: None,
+            expected_access_revision_no: None,
+        },
+    )
+    .await
+    .expect("replace the administrator");
+    gate.release();
+
+    let refused = bounded(Duration::from_secs(10), snapshot)
+        .await
+        .expect("the snapshot settles")
+        .expect("join the snapshot")
+        .expect_err("the fold's manifest has the new administrator");
+    assert_eq!(refused.code(), ErrorCode::Forbidden);
 }
