@@ -66,11 +66,12 @@ impl Scheduler {
         // reading. A wall clock that jumps after the call's check moves that
         // time by the jump, and a step that runs early finds the fold not due
         // and reports its time again.
-        let fold_wait_ms = result.as_ref().ok().and_then(|response| {
-            response
-                .next_due_at_ms
-                .map(|due_at_ms| due_at_ms.saturating_sub(inner.maintenance.now_ms()))
-        });
+        let fold_wait_ms = match outcome {
+            Ok(MetadataMaintenanceOutcome::DueAt { due_at_ms }) => {
+                Some(due_at_ms.saturating_sub(inner.maintenance.now_ms()))
+            }
+            _ => None,
+        };
         let fold_due_at_ms =
             fold_wait_ms.map(|wait_ms| inner.timer.monotonic_now_ms().saturating_add(wait_ms));
         // A caught-up session whose position shows nothing due costs nothing

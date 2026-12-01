@@ -160,7 +160,7 @@ async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
     store.reset();
     let (status, body) = run(&router, &namespace, r#"{"kind":"metadata"}"#).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["outcome"], "caught_up");
+    assert_eq!(body["outcome"]["kind"], "caught_up");
     let units = body["compaction_units"]
         .as_u64()
         .expect("a count of compaction units");
@@ -222,7 +222,7 @@ async fn a_metadata_run_that_doesnt_build_reports_only_the_fold_and_the_due_repo
     store.reset();
     let (status, body) = run(&router, &namespace, r#"{"kind":"metadata"}"#).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["outcome"], "caught_up", "{body}");
+    assert_eq!(body["outcome"]["kind"], "caught_up", "{body}");
     assert_eq!(body["compaction_units"], 0, "{body}");
     assert_eq!(
         store.count(OperationSelector::Put),

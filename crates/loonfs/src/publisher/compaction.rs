@@ -20,6 +20,17 @@ use tracing::Instrument;
 /// be refused again.
 const MAX_REFUSED_COMPACTION_UNITS: usize = 3;
 
+/// Returns the outcome of a metadata call that stopped because no compaction
+/// unit was due: [`MetadataMaintenanceOutcome::DueAt`] at `fold_due_at_ms`
+/// when a fold waits for the fold age, and otherwise
+/// [`MetadataMaintenanceOutcome::CaughtUp`].
+pub(super) fn outcome_without_unit(fold_due_at_ms: Option<u64>) -> MetadataMaintenanceOutcome {
+    match fold_due_at_ms {
+        Some(due_at_ms) => MetadataMaintenanceOutcome::DueAt { due_at_ms },
+        None => MetadataMaintenanceOutcome::CaughtUp,
+    }
+}
+
 /// Compaction units that one call of [`NamespacePublisher::compact_namespace`]
 /// publishes before it returns, so a namespace with a backlog cannot keep
 /// its caller waiting for long.
@@ -64,11 +75,13 @@ impl NamespacePublisher {
     /// publishes [`MAX_COMPACTION_UNITS_PER_CALL`] units. `cancellation`
     /// stops the loop before its next unit, and a unit in progress before its
     /// turn in the publication lane (see [`Self::compact_once`]). The response's
-    /// outcome is [`MetadataMaintenanceOutcome::CaughtUp`] only when the call
-    /// stopped because no unit was due.
+    /// outcome is [`MetadataMaintenanceOutcome::CaughtUp`], or
+    /// [`MetadataMaintenanceOutcome::DueAt`] at `fold_due_at_ms` when it's
+    /// given, only when the call stopped because no unit was due.
     pub(super) async fn compact_namespace(
         &self,
         mut observed: Option<Held<LoadedManifest>>,
+        fold_due_at_ms: Option<u64>,
         cancellation: &MaintenanceCancellation,
     ) -> Result<MetadataMaintenanceResponse> {
         let mut refused_units = 0;
@@ -99,7 +112,7 @@ impl NamespacePublisher {
                 CompactionUnitOutcome::NotNeeded if cancellation.is_cancelled() => {
                     break MetadataMaintenanceOutcome::Due
                 }
-                CompactionUnitOutcome::NotNeeded => break MetadataMaintenanceOutcome::CaughtUp,
+                CompactionUnitOutcome::NotNeeded => break outcome_without_unit(fold_due_at_ms),
                 CompactionUnitOutcome::Cancelled => break MetadataMaintenanceOutcome::Due,
             }
         };
@@ -108,7 +121,6 @@ impl NamespacePublisher {
             outcome,
             compaction_units: loonfs_types::u64_from_usize(published_units),
             skipped,
-            next_due_at_ms: None,
         })
     }
 

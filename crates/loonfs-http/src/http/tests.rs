@@ -138,6 +138,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "direct_put",
     "directory_created",
     "display_name",
+    "due_at",
     "event_index",
     "expected_attributes_revision_no",
     "expected_binding_version",
