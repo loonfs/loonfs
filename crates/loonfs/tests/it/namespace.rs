@@ -480,77 +480,94 @@ async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
     }
 }
 
-/// Checks that the close's fold keeps the session: an open during the fold
-/// gets `writer_session_closed`, and a second close and the runtime's
-/// shutdown wait for the fold, which publishes the drained commit.
+/// Checks that the close's fold keeps the session: an open, a second close
+/// and the runtime's shutdown wait for the fold, which publishes the drained
+/// commit. The open then starts a new session, which claims the namespace.
+/// An open that waited while the shutdown began returns `shutting_down`.
 #[tokio::test]
-async fn an_open_during_the_closes_fold_is_refused_and_a_second_close_and_shutdown_wait_for_it() {
-    let temp_dir = tempdir().expect("tempdir");
-    let namespace_id = NamespaceId::parse("closing-fold").expect("namespace id");
-    let blocking = Arc::new(BlockingStore::new(
-        LocalFsStore::new(temp_dir.path()).expect("create store"),
-        KeyPredicate::manifest(&namespace_id),
-        OperationSelector::PutCreateIfAbsent,
-    ));
-    let store: SharedObjectStore = blocking.clone();
-    let writer = writer(store.clone(), "closing-fold").await;
-    create_namespace(&writer, &namespace_id).await;
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
-    let commit = namespace
-        .create_directory("/folded")
-        .await
-        .expect("claim and commit");
-    let second_handle = namespace.clone();
+async fn an_open_a_second_close_and_shutdown_wait_for_the_closes_fold() {
+    for shutting_down in [false, true] {
+        let temp_dir = tempdir().expect("tempdir");
+        let namespace_id = NamespaceId::parse("closing-fold").expect("namespace id");
+        let blocking = Arc::new(BlockingStore::new(
+            LocalFsStore::new(temp_dir.path()).expect("create store"),
+            KeyPredicate::manifest(&namespace_id),
+            OperationSelector::PutCreateIfAbsent,
+        ));
+        let store: SharedObjectStore = blocking.clone();
+        let writer = writer(store.clone(), "closing-fold").await;
+        create_namespace(&writer, &namespace_id).await;
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace");
+        let commit = namespace
+            .create_directory("/folded")
+            .await
+            .expect("claim and commit");
+        let claimed = writer_epoch(&store, &namespace_id).await;
+        let second_handle = namespace.clone();
 
-    blocking.block_next();
-    let close = tokio::spawn(namespace.close());
-    bounded(Duration::from_secs(10), blocking.wait_until_blocked())
-        .await
-        .expect("the close's fold puts its manifest");
-    expect_code(
-        writer.open_namespace(&namespace_id).await,
-        ErrorCode::WriterSessionClosed,
-    );
-    let mut second = Box::pin(second_handle.close());
-    assert!(futures::poll!(second.as_mut()).is_pending());
-    let mut shutdown = Box::pin(writer.shutdown());
-    assert!(futures::poll!(shutdown.as_mut()).is_pending());
+        blocking.block_next();
+        let close = tokio::spawn(namespace.close());
+        bounded(Duration::from_secs(10), blocking.wait_until_blocked())
+            .await
+            .expect("the close's fold puts its manifest");
+        let mut opening = Box::pin(writer.open_namespace(&namespace_id));
+        assert!(futures::poll!(opening.as_mut()).is_pending());
+        let mut second = Box::pin(second_handle.close());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        let mut shutdown = Box::pin(writer.shutdown());
+        if shutting_down {
+            assert!(futures::poll!(shutdown.as_mut()).is_pending());
+        }
 
-    blocking.release();
-    let report = bounded(Duration::from_secs(10), close)
-        .await
-        .expect("the close ends")
-        .expect("join the close");
-    assert_eq!(
-        report,
-        CloseNamespaceReport {
-            closed: Some(ClosedSession {
-                drained_commits: 0,
-                tail_folded: true,
-            }),
-            fenced: false,
+        blocking.release();
+        let report = bounded(Duration::from_secs(10), close)
+            .await
+            .expect("the close ends")
+            .expect("join the close");
+        assert_eq!(
+            report,
+            CloseNamespaceReport {
+                closed: Some(ClosedSession {
+                    drained_commits: 0,
+                    tail_folded: true,
+                }),
+                fenced: false,
+            }
+        );
+        let second = bounded(Duration::from_secs(10), second)
+            .await
+            .expect("the second close ends");
+        assert_eq!(
+            second,
+            CloseNamespaceReport {
+                closed: None,
+                fenced: false,
+            }
+        );
+        let opened = bounded(Duration::from_secs(10), opening)
+            .await
+            .expect("the open ends");
+        if shutting_down {
+            expect_code(opened, ErrorCode::ShuttingDown);
+        } else {
+            let opened = opened.expect("the open starts a new session");
+            assert_eq!(opened.session_status(), NamespaceSessionStatus::Open);
+            assert_eq!(writer_epoch(&store, &namespace_id).await, claimed + 1);
         }
-    );
-    let second = bounded(Duration::from_secs(10), second)
-        .await
-        .expect("the second close ends");
-    assert_eq!(
-        second,
-        CloseNamespaceReport {
-            closed: None,
-            fenced: false,
-        }
-    );
-    bounded(Duration::from_secs(10), shutdown)
-        .await
-        .expect("the shutdown ends")
-        .expect("shutdown");
-    let stored = stored_state(&store, &namespace_id).await;
-    assert_eq!(stored.head_seq, commit.committed_seq);
-    assert_eq!(stored.wal_tail_objects, 0, "the close's fold published");
+        bounded(Duration::from_secs(10), shutdown)
+            .await
+            .expect("the shutdown ends")
+            .expect("shutdown");
+        let stored = stored_state(&store, &namespace_id).await;
+        assert_eq!(stored.head_seq, commit.committed_seq);
+        // The close's fold published, and the tail has only the fence of the
+        // new session's claim.
+        let fences = if shutting_down { 0 } else { 1 };
+        assert_eq!(stored.wal_tail_objects, fences);
+    }
 }
 
 /// Checks that a close that runs during the runtime's shutdown joins

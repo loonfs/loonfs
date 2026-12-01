@@ -176,7 +176,6 @@ async fn a_clear_of_the_window_after_a_takeover_is_fenced_and_its_retry_clears_i
     assert_eq!(current_window(&store, &namespace_id).await, Some(DAY_MS));
 
     drop(a_session);
-    a.wait_for_ended_session(&namespace_id).await;
     a.open_namespace(&namespace_id)
         .await
         .expect("a new session")
@@ -482,14 +481,15 @@ async fn an_advance_whose_floor_manifest_put_follows_a_deletion_is_fenced() {
     gated.a.shutdown().await.expect("shutdown a");
 }
 
-/// Checks that a fork of a namespace whose tail is too old to fork without
-/// a fold returns the refusal of this runtime's session of the source when
-/// that session is closed and still ending, or fenced: `writer_session_closed`
-/// or `writer_fenced`. The fork doesn't wait for the session to end, it
-/// writes nothing, and it doesn't claim the source back from the writer that
-/// fenced the session.
+/// Checks what a fork of a namespace whose tail is too old to fork without
+/// a fold does when this runtime's session of the source admits no more
+/// work. While a close of that session is ending, the fork waits for the
+/// close and then folds the source through a new session. When another
+/// writer fenced that session, the fork returns `writer_fenced` without a
+/// wait, it writes nothing, and it doesn't claim the source back from the
+/// writer that fenced the session.
 #[tokio::test]
-async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
+async fn a_fork_waits_for_its_sources_close_and_returns_the_refusal_of_a_fenced_session() {
     for fenced in [false, true] {
         let name = if fenced {
             "fenced-source"
@@ -504,18 +504,13 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
             ended = &mut fold => panic!("{name}: the fold ended before its put: {ended:?}"),
             () = gated.gate.wait_until_blocked() => {}
         }
-        let b = clocked_runtime(&gated.store, &gated.clock, &format!("{name}-b")).await;
-        let on_b = b
-            .open_namespace(&gated.namespace_id)
-            .await
-            .expect("open on b");
-        let close = async {
-            if !fenced {
-                gated.handle.clone().close().await;
-            }
-        };
-        tokio::pin!(close);
+        let fork_id = namespace_id(&format!("{name}-fork"));
         if fenced {
+            let b = clocked_runtime(&gated.store, &gated.clock, &format!("{name}-b")).await;
+            let on_b = b
+                .open_namespace(&gated.namespace_id)
+                .await
+                .expect("open on b");
             on_b.put_file("/b", b"b")
                 .await
                 .expect("b claims with a commit");
@@ -525,25 +520,15 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
                 .await
                 .expect_err("b's claim fences a's session");
             assert_eq!(error.code(), ErrorCode::WriterFenced, "{name}: {error:?}");
-        } else {
-            assert_waits(&mut close, "the close").await;
-        }
-        gated.clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS + 1);
-        let fork_id = namespace_id(&format!("{name}-fork"));
-        let refusal = if fenced {
-            ErrorCode::WriterFenced
-        } else {
-            ErrorCode::WriterSessionClosed
-        };
-        let error = gated
-            .a
-            .fork_namespace(&gated.namespace_id, &fork_id)
-            .await
-            .expect_err("the source's session refuses the fork's fold");
-        assert_eq!(error.code(), refusal, "{name}: {error:?}");
-        gated.gate.release();
-        let _ = tokio::join!(fold, close);
-        if fenced {
+            gated.clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS + 1);
+            let error = gated
+                .a
+                .fork_namespace(&gated.namespace_id, &fork_id)
+                .await
+                .expect_err("the source's session refuses the fork's fold");
+            assert_eq!(error.code(), ErrorCode::WriterFenced, "{name}: {error:?}");
+            gated.gate.release();
+            let _ = fold.await;
             // The fenced session's work has ended, and its handle still
             // exists, so the fork is still refused and b is still the writer.
             let error = gated
@@ -555,8 +540,19 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
             on_b.put_file("/d", b"d")
                 .await
                 .expect("b is still the writer");
+            b.shutdown().await.expect("shutdown b");
+        } else {
+            let close = gated.handle.clone().close();
+            tokio::pin!(close);
+            assert_waits(&mut close, "the close").await;
+            gated.clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS + 1);
+            let fork = gated.a.fork_namespace(&gated.namespace_id, &fork_id);
+            tokio::pin!(fork);
+            assert_waits(&mut fork, "the fork").await;
+            gated.gate.release();
+            let (_, _, forked) = tokio::join!(fold, close, fork);
+            forked.expect("the fork folds the source through a new session");
         }
-        b.shutdown().await.expect("shutdown b");
         gated.a.shutdown().await.expect("shutdown a");
     }
 }

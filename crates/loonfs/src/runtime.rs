@@ -300,14 +300,15 @@ impl LoonFs<Writable> {
     /// publishes nothing, such as a read, needs no session (see
     /// [`Self::namespace`]).
     ///
+    /// When this runtime's session of the namespace admits no more work,
+    /// because a [`Namespace::close`] closed it, another writer fenced it,
+    /// or a put with an unknown outcome ended it, the open waits for that
+    /// session's work to end and then starts a new session, even if clones
+    /// of the old session still exist.
+    ///
     /// Fails with `namespace_not_found` for a namespace that has no manifest
     /// or is initializing, and with `namespace_deleted` for a deleted one.
-    /// Fails with `writer_session_closed` while a [`Namespace::close`] of
-    /// this namespace's session drains, or while a session that a put with
-    /// an unknown outcome ended finishes its work, and with the session's
-    /// `writer_fenced` while a fenced session finishes its work. Once that
-    /// work ends, opening starts a new session even if clones of the old
-    /// session still exist. Fails with `shutting_down` after shutdown begins.
+    /// Fails with `shutting_down` after shutdown begins.
     pub async fn open_namespace(&self, namespace_id: &NamespaceId) -> Result<Namespace<Writable>> {
         trace::in_operation(
             operation_span!(self.core, "open_namespace", namespace_id),
@@ -317,26 +318,6 @@ impl LoonFs<Writable> {
             },
         )
         .await
-    }
-
-    /// Waits until this runtime's writer session for `namespace_id`, if
-    /// another writer has fenced it or a close is ending it, has finished its
-    /// work, so that the next [`Self::open_namespace`] starts a new session
-    /// instead of failing with that session's `writer_fenced` or
-    /// `writer_session_closed`. Returns at once when the runtime has no such
-    /// session for the namespace.
-    ///
-    /// The host's table of writer sessions in `loonfs-http` waits here when
-    /// its open finds no held session, such as after it released a fenced
-    /// one, before it opens a new session. The session's stop is already
-    /// set, so the wait ends once the commits and the maintenance that the
-    /// session admitted and a running fold end.
-    pub async fn wait_for_ended_session(&self, namespace_id: &NamespaceId) {
-        tracing::Instrument::instrument(
-            self.mode.publisher.wait_for_ended_session(namespace_id),
-            operation_span!(self.core, "wait_for_ended_session", namespace_id),
-        )
-        .await;
     }
 
     /// Returns the maintenance capability of this runtime that needs no

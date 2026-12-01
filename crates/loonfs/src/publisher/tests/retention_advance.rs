@@ -407,7 +407,6 @@ async fn an_advance_whose_session_loses_its_epoch_at_the_pause_returns_writer_se
     );
     recv_unknown_outcome(lost, "lost-answer").await;
 
-    runtime._writer.wait_for_ended_session(&namespace_id).await;
     let reopened = runtime
         ._writer
         .open_namespace(&namespace_id)

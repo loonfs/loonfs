@@ -53,9 +53,9 @@ pub use merges::MergeReport;
 /// has ended, the next [`LoonFs::open_namespace`] starts a new one, which
 /// acquires a new writer epoch. The runtime never opens a
 /// session by itself and never closes one to make room for another.
-/// A fenced session stays dead through every clone. Opening again returns
-/// the session's `writer_fenced` while its work ends, then starts a new
-/// session even if clones of the dead session still exist. A put of the
+/// A fenced session stays dead through every clone. Opening again waits for
+/// the session's work to end and then starts a new session, even if clones
+/// of the dead session still exist. A put of the
 /// session whose outcome is unknown ends the session in the same way, and
 /// its clones return `writer_session_closed`.
 ///

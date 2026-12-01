@@ -360,7 +360,6 @@ async fn a_deletion_whose_session_loses_its_epoch_at_the_pause_returns_writer_se
     );
     recv_unknown_outcome(lost, "lost-answer").await;
 
-    seeded._writer.wait_for_ended_session(&namespace_id).await;
     let reopened = seeded
         ._writer
         .open_namespace(&namespace_id)
@@ -543,7 +542,6 @@ async fn an_unknown_tombstone_put_ends_the_session_and_an_open_finds_the_tombsto
         loonfs_test_support::stores::StoreCounts::default()
     );
 
-    seeded._writer.wait_for_ended_session(&namespace_id).await;
     let found = bounded(
         Duration::from_secs(10),
         seeded._writer.open_namespace(&namespace_id),
@@ -591,12 +589,10 @@ async fn a_deletion_dropped_during_its_ordinary_fold_ends_the_session_and_leaves
     .expect("a fold of the ended session");
     assert_eq!(fold.code(), ErrorCode::WriterSessionClosed);
     let writer = &seeded._writer;
-    bounded(
-        Duration::from_secs(10),
-        writer.wait_for_ended_session(&namespace_id),
-    )
-    .await
-    .expect("the session's work ends");
+    bounded(Duration::from_secs(10), writer.drain())
+        .await
+        .expect("the session's work ends")
+        .expect("drain");
     assert_eq!(
         writer.execution_budget().stats(),
         crate::ExecutionBudgetStats::default(),
@@ -672,7 +668,6 @@ async fn a_deletion_dropped_during_its_tombstone_put_ends_the_session_and_an_ope
     .expect_err("a second deletion through the ended session");
     assert_eq!(second.code(), ErrorCode::WriterSessionClosed);
 
-    seeded._writer.wait_for_ended_session(&namespace_id).await;
     let found = seeded
         ._writer
         .open_namespace(&namespace_id)

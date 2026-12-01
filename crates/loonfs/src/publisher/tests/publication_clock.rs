@@ -114,7 +114,6 @@ async fn a_request_sent_again_replays_a_published_commit_after_its_content_proof
         .expect_err("the put's answer is lost");
     assert_eq!(error.code(), ErrorCode::OutcomeUnknown);
     assert!(clock.now_ms() > expires, "the proof has expired");
-    writer.wait_for_ended_session(&namespace_id).await;
     let reopened = writer
         .open_namespace(&namespace_id)
         .await
