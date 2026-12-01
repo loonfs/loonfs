@@ -15,7 +15,7 @@ use loonfs_types::options::DeleteNamespaceOptions;
 use loonfs_types::{CommitSeq, DeleteNamespaceResponse};
 
 /// The forms that a test uses whose engine no other task uses, so the engine
-/// takes its own publication lane whenever it claims, as the session's
+/// takes its own publication lane whenever it acquires, as the session's
 /// runtime does with the engine released first.
 impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// Returns the session's status, for a test that reads the status or
@@ -24,7 +24,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         self.lane.session_status().clone()
     }
 
-    /// Returns where the next unit starts, after a claim in the session's
+    /// Returns where the next unit starts, after an acquisition in the session's
     /// own publication lane when the session has no writer epoch.
     pub async fn start_alone(&mut self) -> Result<UnitStart> {
         if let Some(start) = self.kept_start()? {
@@ -32,17 +32,17 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         }
         let lane = self.publication_lane();
         let guard = lane.lock().await;
-        Ok(UnitStart::Claimed(self.claim(&guard).await?))
+        Ok(UnitStart::Acquired(self.acquire(&guard).await?))
     }
 
-    /// Loads the session's position, after a claim when the session needs
+    /// Loads the session's position, after an acquisition when the session needs
     /// one (see [`Self::load_position`]).
     pub async fn load_position_alone(&mut self) -> Result<WriterPosition> {
         let start = self.start_alone().await?;
         self.load_position(start).await
     }
 
-    /// Publishes `candidates` as one batch, after a claim when the session
+    /// Publishes `candidates` as one batch, after an acquisition when the session
     /// needs one (see [`Self::publish_batch`]).
     pub async fn publish_batch_alone(
         &mut self,
@@ -113,7 +113,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// next manifest as one publication of its lane (format spec,
     /// "Publishing a manifest").
     ///
-    /// A session without its writer epoch claims it first. The fold writes
+    /// A session without its writer epoch acquires it first. The fold writes
     /// its segments from the session's position (see
     /// [`NamespaceStore::write_fold_segments`](crate::namespace::store::NamespaceStore::write_fold_segments)), and then publishes in its
     /// turn (see [`NamespaceStore::publish_fold_in_turn`](crate::namespace::store::NamespaceStore::publish_fold_in_turn)), which records the
@@ -174,7 +174,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// and publishes its change as one publication of this session's lane
     /// (see [`NamespaceStore::install_in_turn`](crate::namespace::store::NamespaceStore::install_in_turn)).
     /// A build of another namespace returns `invalid_request` from the check
-    /// of its outputs, before the session claims anything.
+    /// of its outputs, before the session acquires anything.
     pub async fn install(
         &mut self,
         build: crate::Build,

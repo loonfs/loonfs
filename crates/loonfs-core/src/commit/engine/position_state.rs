@@ -47,7 +47,7 @@ impl PositionState {
     }
 
     /// Loads the view that one publication unit plans against, from
-    /// `start`: the claim's discovery, the position once the store shows
+    /// `start`: the acquisition's discovery, the position once the store shows
     /// that it's still current, or the namespace's current manifest and WAL
     /// tail.
     ///
@@ -68,7 +68,9 @@ impl PositionState {
                 };
                 (acquired_writer, start)
             }
-            UnitStart::Claimed(claim) => (claim.writer, ViewStart::Anchor(claim.anchor)),
+            UnitStart::Acquired(acquisition) => {
+                (acquisition.writer, ViewStart::Anchor(acquisition.anchor))
+            }
         };
         let loaded = namespace
             .load_publish_metadata_view(acquired_writer, start, attempt.clone())

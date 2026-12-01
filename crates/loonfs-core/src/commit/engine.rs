@@ -9,9 +9,8 @@ use super::unit_report::{UnitBasis, UnitReport};
 use crate::error::{CoreError, Result, WriterFence};
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
-use crate::namespace::read_anchor::WriterAnchor;
 use crate::namespace::store::NamespaceStore;
-use crate::namespace::writer_epoch::AcquiredWriter;
+use crate::namespace::writer_epoch::{AcquiredWriter, WriterAcquisition};
 use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::{Commit, CommitSeq, WriterId};
@@ -226,7 +225,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// the session's publication lane, and the engine: the position that the
     /// session keeps, or the position from the load of the namespace from
     /// the store under the session's writer epoch, or, for a session without
-    /// its epoch, the position of the discovery of a claim in `lane` (see
+    /// its epoch, the position of the discovery of an acquisition in `lane` (see
     /// [`Self::load_position`]). A deletion starts from it, and so does a
     /// publication of the lane that loads its position again after a check
     /// found it behind.
@@ -237,8 +236,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
 
     /// Returns where the session's next unit of the commit queue or of the
     /// publication lane starts when the session has its writer epoch, or
-    /// `None` when the session has none, so the unit claims one first (see
-    /// [`Self::claim`]). A fenced session returns `writer_fenced`, and a
+    /// `None` when the session has none, so the unit acquires one first (see
+    /// [`Self::acquire`]). A fenced session returns `writer_fenced`, and a
     /// session whose namespace is gone returns `namespace_deleted`, each
     /// without a request to the store.
     pub fn kept_start(&self) -> Result<Option<UnitStart>> {
@@ -255,41 +254,42 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     }
 
     /// Returns where the session's next unit starts (see
-    /// [`Self::kept_start`]), after a claim in `lane`, the session's
+    /// [`Self::kept_start`]), after an acquisition in `lane`, the session's
     /// publication lane, when the session has no writer epoch. The caller
-    /// keeps `lane` and the engine, as [`Self::claim`] requires.
+    /// keeps `lane` and the engine, as [`Self::acquire`] requires.
     pub async fn unit_start(&mut self, lane: &LaneGuard<'_>) -> Result<UnitStart> {
         match self.kept_start()? {
             Some(start) => Ok(start),
-            None => Ok(UnitStart::Claimed(self.claim(lane).await?)),
+            None => Ok(UnitStart::Acquired(self.acquire(lane).await?)),
         }
     }
 
     /// Acquires a writer epoch for a session that has none (see
-    /// [`Self::kept_start`]) with a claim and a fence, and returns the claim
-    /// for the next unit to start from. The claim doesn't compare the newest
-    /// manifest's epoch with the epoch the session used before, and an
-    /// acquisition that returns `writer_fenced` records the session as
-    /// fenced.
+    /// [`Self::kept_start`]) with a claim and a fence, and returns the
+    /// acquisition for the next unit to start from. The acquisition doesn't
+    /// compare the newest manifest's epoch with the epoch the session used
+    /// before, and an acquisition that returns `writer_fenced` records the
+    /// session as fenced.
     ///
     /// The caller keeps `lane`, the session's publication lane, and the
-    /// engine, so the claim keeps both queues while it runs, and no put of
-    /// the session is in flight. A put whose future was dropped can still
+    /// engine, so the acquisition keeps both queues while it runs, and no put
+    /// of the session is in flight. A put whose future was dropped can still
     /// reach the store, but its drop ended the epoch before its queue was
-    /// released, and the claim's own puts either collide with it or take
-    /// its number first (format spec, "Failed and unknown outcomes"). The
-    /// claim records its manifest as the session's newest published
-    /// manifest, which a publication that planned before the claim then
-    /// builds on. A position of the session's earlier epoch never follows
-    /// it, and the next unit starts from the claim's discovery.
-    pub async fn claim(&mut self, lane: &LaneGuard<'_>) -> Result<Claim> {
+    /// released, and the acquisition's own puts either collide with it or
+    /// take its number first (format spec, "Failed and unknown outcomes").
+    /// The acquisition records the claim's manifest as the session's newest
+    /// published manifest, which a publication that planned before the
+    /// acquisition then builds on. A position of the session's earlier epoch
+    /// never follows it, and the next unit starts from the acquisition's
+    /// discovery.
+    pub async fn acquire(&mut self, lane: &LaneGuard<'_>) -> Result<WriterAcquisition> {
         assert!(
             lane.is_guard_of(&self.lane),
-            "a session claims in its own publication lane"
+            "a session acquires in its own publication lane"
         );
         assert!(
             matches!(self.kept_start(), Ok(None)),
-            "a session claims only without an epoch"
+            "a session acquires only without an epoch"
         );
         let acquisition = self
             .namespace
@@ -300,14 +300,11 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
             acquisition.writer.clone(),
             acquisition.anchor.held().clone(),
         );
-        Ok(Claim {
-            writer: acquisition.writer,
-            anchor: Box::new(acquisition.anchor),
-        })
+        Ok(acquisition)
     }
 
     /// Returns this session's position, loaded as a commit loads its view
-    /// from `start`: the claim's discovery, the engine's position once the
+    /// from `start`: the acquisition's discovery, the engine's position once the
     /// store shows that it's still current, or the writer's load. The engine
     /// keeps the position, and a failed load drops it.
     ///
@@ -336,17 +333,17 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     }
 
     /// Returns the turn of a publication of the session's lane, which `lane`
-    /// keeps (see [`LaneGuard::turn`]), after a claim when the session has
-    /// no writer epoch. The engine keeps the position of the claim's
-    /// discovery. A fenced session returns `writer_fenced`.
+    /// keeps (see [`LaneGuard::turn`]), after an acquisition when the session
+    /// has no writer epoch. The engine keeps the position of the
+    /// acquisition's discovery. A fenced session returns `writer_fenced`.
     pub async fn lane_turn<'g>(&mut self, lane: &'g mut LaneGuard<'_>) -> Result<LaneTurn<'g>> {
         assert!(
             lane.is_guard_of(&self.lane),
             "a publication takes its turn in its own session's lane"
         );
         if self.kept_start()?.is_none() {
-            let claim = self.claim(lane).await?;
-            self.load_position(UnitStart::Claimed(claim)).await?;
+            let acquisition = self.acquire(lane).await?;
+            self.load_position(UnitStart::Acquired(acquisition)).await?;
         }
         Ok(lane.acquired_turn())
     }
@@ -360,8 +357,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// the runtime's `fold_then_pause`), so the WAL put in flight is settled
     /// and no commit is written until the step ends. The step loads the
     /// session's position (see [`Self::load_position_in_lane`]), so a
-    /// session without its writer epoch claims it here and folds from the
-    /// claim's position, and then publishes one manifest that includes the
+    /// session without its writer epoch acquires it here and folds from the
+    /// acquisition's position, and then publishes one manifest that includes the
     /// fold of the position's tail and whose floor is the higher of the old
     /// floor and `target` (see [`NamespaceStore::raise_retention_floor`]).
     /// Every commit after the step is validated against that floor, because
@@ -407,8 +404,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     ///
     /// The caller takes `start` from [`Self::kept_start`], which returns
     /// `writer_fenced` for a fenced session, or, for a session without its
-    /// writer epoch, from a claim (see [`Self::claim`]). A claimed unit
-    /// starts from the claim's discovery, and any other unit starts from the
+    /// writer epoch, from an acquisition (see [`Self::acquire`]). An acquired
+    /// unit starts from the acquisition's discovery, and any other unit starts from the
     /// session's position, or from the writer's load, with the engine alone.
     pub async fn publish_batch(
         &mut self,
@@ -440,15 +437,6 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     }
 }
 
-/// A claim of the session's writer epoch, from
-/// [`NamespaceCommitEngine::claim`], with the discovery that the claim's
-/// fence was put after, which the next unit starts from.
-#[derive(Debug)]
-pub struct Claim {
-    writer: AcquiredWriter,
-    anchor: Box<WriterAnchor>,
-}
-
 /// Where a unit of the session's commit queue, or a publication that loads
 /// the session's position, starts its view.
 #[derive(Debug)]
@@ -457,9 +445,9 @@ pub enum UnitStart {
     /// session's position or from the writer's load (see
     /// [`NamespaceCommitEngine::kept_start`]).
     Kept(AcquiredWriter),
-    /// The caller claimed the writer epoch for the unit, which starts from
-    /// the claim's discovery.
-    Claimed(Claim),
+    /// The caller acquired the writer epoch for the unit, which starts from
+    /// the acquisition's discovery.
+    Acquired(WriterAcquisition),
 }
 
 fn repeated_error(count: usize, error: CoreError) -> Vec<Result<Commit>> {

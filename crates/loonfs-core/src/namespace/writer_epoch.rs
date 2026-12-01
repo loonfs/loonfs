@@ -26,11 +26,12 @@ pub struct AcquiredWriter {
 }
 
 /// A writer epoch that a session acquired: the epoch, and the read anchor
-/// whose tip is the fence and whose manifest is the claim manifest.
+/// whose tip is the fence and whose manifest is the claim manifest, which
+/// the next unit starts from.
 #[derive(Debug)]
-pub(crate) struct WriterAcquisition {
+pub struct WriterAcquisition {
     pub(crate) writer: AcquiredWriter,
-    pub(crate) anchor: WriterAnchor,
+    pub(crate) anchor: Box<WriterAnchor>,
 }
 
 impl<S: ObjectStore> NamespaceStore<S> {
@@ -100,7 +101,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 .await?;
             return Ok(WriterAcquisition {
                 writer: acquired,
-                anchor,
+                anchor: Box::new(anchor),
             });
         }
         Err(CoreError::contention_exhausted(

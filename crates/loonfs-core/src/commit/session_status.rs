@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// the session's commit queue, its publication lane and the runtime share.
 ///
 /// While the session has its writer epoch, the status includes the newest
-/// manifest that the session published for its namespace. A claim sets the
-/// session's epoch with the claim's manifest. A publication of the session's
+/// manifest that the session published for its namespace. An acquisition
+/// sets the session's epoch with the claim's manifest. A publication of the session's
 /// lane records its own manifest here as soon as its put and its boundary
 /// read succeed, before the lane takes the next publication, without waiting
 /// for a publication unit that has the engine.
@@ -65,7 +65,7 @@ pub enum FollowOutcome {
     /// the session doesn't have the writer epoch that the position was
     /// loaded under. The next load starts after the manifest was recorded,
     /// so it finds that manifest or a later one, and a session without its
-    /// epoch claims before it loads.
+    /// epoch acquires one before it loads.
     Dropped,
 }
 
@@ -131,13 +131,13 @@ impl SharedWriterSessionStatus {
 
     /// Settles a put of the session at its end: a put whose outcome isn't
     /// `known` ends the session's writer epoch, so the session's next
-    /// publication claims (see
+    /// publication acquires (see
     /// [`SessionEpoch::send_put`](super::session_epoch::SessionEpoch::send_put)).
     /// A fenced session, or one whose namespace is gone, keeps its status.
     /// Returns whether the session still has its epoch.
     ///
     /// The status is the one that the put was sent under, or that an
-    /// earlier unknown outcome left, because a claim waits until neither of
+    /// earlier unknown outcome left, because an acquisition waits until neither of
     /// the session's queues has a put in flight.
     pub(crate) fn settle_put(&self, known: bool) -> bool {
         let mut status = self.lock();
@@ -176,7 +176,7 @@ impl LockedWriterSessionStatus<'_> {
         *self.status = status;
     }
 
-    /// Starts the writer epoch `writer`, which a claim acquired, with
+    /// Starts the writer epoch `writer`, which the session acquired, with
     /// `claimed`, the claim's manifest, as the session's newest published
     /// manifest.
     pub(crate) fn acquire(&mut self, writer: AcquiredWriter, claimed: Held<LoadedManifest>) {
