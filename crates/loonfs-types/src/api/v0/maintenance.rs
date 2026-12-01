@@ -268,7 +268,7 @@ pub enum InstallJobOutcome {
         /// The number of the manifest that the job published.
         manifest_no: ManifestNo,
         /// Whether a metadata compaction unit is due on that manifest, as the due report's
-        /// `compaction` reports it. A builder of compaction units builds again while it's
+        /// `compaction_due` reports it. A builder of compaction units builds again while it's
         /// `true`.
         compaction_due: bool,
     },
@@ -544,7 +544,7 @@ pub struct DueMaintenance {
     pub fold: FoldDue,
     /// Whether a metadata compaction unit is due on the current manifest. A unit becomes due only
     /// when a publication changes the manifest's runs, such as a fold's, so this item has no time.
-    pub compaction: bool,
+    pub compaction_due: bool,
     /// When an advance of the retention floor under the namespace's retention window moves the
     /// floor.
     pub retention_advance: RetentionAdvanceDue,
@@ -554,7 +554,7 @@ impl DueMaintenance {
     /// Returns whether any maintenance is due now.
     pub fn any(&self) -> bool {
         self.fold == FoldDue::Now
-            || self.compaction
+            || self.compaction_due
             || self.retention_advance == RetentionAdvanceDue::Now
     }
 }
@@ -629,7 +629,7 @@ pub struct DueMaintenanceResponse {
     /// any other server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub index: Option<bool>,
+    pub grep_index_due: Option<bool>,
 }
 
 /// Whether metadata maintenance left work due for a namespace.
@@ -741,48 +741,48 @@ mod tests {
     }
 
     /// Checks that the due report lists each item flat beside the namespace, tags each timed item
-    /// with `due`, leaves out `index` on a server that doesn't build the grep index, and decodes a
-    /// state from a newer server as `Unknown`.
+    /// with `due`, leaves out `grep_index_due` on a server that doesn't build the grep index, and
+    /// decodes a state from a newer server as `Unknown`.
     #[test]
     fn a_due_report_tags_each_item_and_leaves_out_index_work_it_has_none_of() {
         let namespace_id = NamespaceId::parse("demo").expect("namespace id");
-        for (maintenance, index, json) in [
+        for (maintenance, grep_index_due, json) in [
             (
                 DueMaintenance {
                     fold: FoldDue::At {
                         due_at_ms: 1_752_624_900_000,
                     },
-                    compaction: false,
+                    compaction_due: false,
                     retention_advance: RetentionAdvanceDue::NoWindow,
                 },
                 None,
                 serde_json::json!({
                     "namespace_id": "demo",
                     "fold": {"due": "at", "due_at_ms": 1_752_624_900_000u64},
-                    "compaction": false,
+                    "compaction_due": false,
                     "retention_advance": {"due": "no_window"}
                 }),
             ),
             (
                 DueMaintenance {
                     fold: FoldDue::OnWalGrowth,
-                    compaction: true,
+                    compaction_due: true,
                     retention_advance: RetentionAdvanceDue::Now,
                 },
                 Some(true),
                 serde_json::json!({
                     "namespace_id": "demo",
                     "fold": {"due": "on_wal_growth"},
-                    "compaction": true,
+                    "compaction_due": true,
                     "retention_advance": {"due": "now"},
-                    "index": true
+                    "grep_index_due": true
                 }),
             ),
         ] {
             let response = DueMaintenanceResponse {
                 namespace_id: namespace_id.clone(),
                 maintenance,
-                index,
+                grep_index_due,
             };
             assert_eq!(
                 serde_json::to_value(&response).expect("serialize a due report"),
@@ -797,7 +797,7 @@ mod tests {
         let newer: DueMaintenanceResponse = serde_json::from_value(serde_json::json!({
             "namespace_id": "demo",
             "fold": {"due": "after_install"},
-            "compaction": false,
+            "compaction_due": false,
             "retention_advance": {"due": "paused", "until_ms": 1},
             "install": true
         }))

@@ -488,7 +488,7 @@ async fn a_round_that_doesnt_build_opens_sessions_only_for_folds() {
             .due_maintenance(&compaction)
             .await
             .expect("the due report")
-            .compaction,
+            .compaction_due,
         "the due report shows the compaction unit"
     );
     assert!(server.scheduler.run_round().await.complete);
@@ -547,7 +547,7 @@ async fn an_idle_session_that_doesnt_build_closes_with_a_unit_due() {
             .due_maintenance(&namespace_id)
             .await
             .expect("the due report")
-            .compaction,
+            .compaction_due,
         "the due report shows the compaction unit"
     );
     let namespaces = &server.scheduler.inner.namespaces;

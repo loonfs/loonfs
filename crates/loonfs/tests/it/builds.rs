@@ -472,6 +472,6 @@ async fn a_writer_that_doesnt_build_installs_a_builders_result() {
         .due_maintenance(&namespace_id)
         .await
         .expect("the due report");
-    assert_eq!(compaction_due, due.compaction);
+    assert_eq!(compaction_due, due.compaction_due);
     writer.shutdown().await.expect("shutdown");
 }
