@@ -32,7 +32,7 @@ use loonfs_types::{
 use std::sync::{Arc, Mutex};
 
 /// The JSON Pointers of the merge and replay request fields that a rejection can name.
-const MERGE_BODY_FIELDS: &[&str] = &["/source_namespace_id", "/through_seq"];
+const MERGE_BODY_FIELDS: &[&str] = &["/source_namespace_id", "/source_through_seq"];
 
 /// The JSON Pointers of the rebase request fields that a rejection can name.
 const REBASE_BODY_FIELDS: &[&str] = &["/source_namespace_id", "/new_namespace_id"];
@@ -527,7 +527,7 @@ pub(super) async fn fork_namespace(
         path = "/v0/namespaces/{namespace_id}/merges",
         tag = "namespaces",
         summary = "Merge a fork",
-        description = "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
+        description = "Merges a fork's commits into the namespace as one commit. The merge applies the fork's net change since its previous merge, or since the fork point, through `source_through_seq` or the fork's head. A change that conflicts with the namespace returns `merge_conflict`, and nothing is committed. The commit ID makes retries idempotent. The merge's WAL object counts toward the namespace's fold triggers like any commit.",
         params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace that the merge commits into.")),
         request_body = MergeForkRequest,
         responses(
@@ -553,13 +553,13 @@ pub(super) async fn merge_fork(
 ) -> Result<Json<Commit>, ApiResponseError> {
     let MergeForkRequest {
         source_namespace_id,
-        through_seq,
+        source_through_seq,
         commit_id,
         message,
     } = request;
     let request = MergeRequest {
         source_namespace_id,
-        through_seq,
+        through_seq: source_through_seq,
         after_seq: None,
         commit_id,
         actor_id,
@@ -736,13 +736,13 @@ pub(super) async fn replay_fork(
 ) -> Result<Json<ReplayForkResponse>, ApiResponseError> {
     let ReplayForkRequest {
         source_namespace_id,
-        through_seq,
+        source_through_seq,
         commit_id,
         message,
     } = request;
     let request = MergeRequest {
         source_namespace_id,
-        through_seq,
+        through_seq: source_through_seq,
         after_seq: None,
         commit_id,
         actor_id,

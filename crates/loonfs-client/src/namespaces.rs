@@ -199,7 +199,7 @@ impl Client {
                 .header(headers::ACTOR, self.mutation_actor()?.as_str())
                 .json(&MergeForkRequest {
                     source_namespace_id: source_namespace_id.clone(),
-                    through_seq: options.through_seq,
+                    source_through_seq: options.through_seq,
                     commit_id: options.commit_id.clone().unwrap_or_else(CommitId::generate),
                     message: options.message.clone(),
                 })?,
@@ -286,7 +286,7 @@ impl Client {
                 .header(headers::ACTOR, self.mutation_actor()?.as_str())
                 .json(&ReplayForkRequest {
                     source_namespace_id: source_namespace_id.clone(),
-                    through_seq: options.through_seq,
+                    source_through_seq: options.through_seq,
                     commit_id: options.commit_id.clone().unwrap_or_else(CommitId::generate),
                     message: options.message.clone(),
                 })?,

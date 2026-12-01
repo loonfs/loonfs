@@ -20,7 +20,7 @@ pub struct MergeForkRequest {
     /// applies them through the fork's head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub through_seq: Option<CommitSeq>,
+    pub source_through_seq: Option<CommitSeq>,
     /// The caller's idempotency key for the merge.
     pub commit_id: CommitId,
     /// An annotation from the caller. The message is part of the merge's identity.
@@ -57,7 +57,7 @@ pub struct ReplayForkRequest {
     /// the replay commit replays them through the fork's head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub through_seq: Option<CommitSeq>,
+    pub source_through_seq: Option<CommitSeq>,
     /// The caller's idempotency key for the replay commit.
     pub commit_id: CommitId,
     /// An annotation from the caller. The message is part of the replay commit's identity.
