@@ -1261,6 +1261,35 @@ async fn a_delete_of_an_initializing_namespace_publishes_the_tombstone_without_a
     );
 }
 
+/// Checks that the deletion of an initializing namespace refuses a manifest
+/// that isn't initializing: for an active namespace it returns `None` and
+/// publishes nothing, because only the namespace's writer deletes it.
+#[tokio::test]
+async fn a_delete_of_an_initializing_namespace_refuses_an_active_manifest() {
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let namespace_id = NamespaceId::parse("active").expect("namespace id");
+    let fixture = NamespaceFixture::new(&store, &namespace_id, &context());
+    fixture.create().await.expect("create");
+    let engine = fixture.engine();
+    let namespace = &engine.namespace;
+    let crate::namespace::control::NewestManifest::Manifest(active) = namespace
+        .find_newest_manifest(namespace.start_clock().origin())
+        .await
+        .expect("the newest manifest")
+    else {
+        panic!("the namespace has a manifest");
+    };
+    let before = manifest_payloads(&store, &namespace_id).await;
+    let administrator = crate::test_support::administrator_of(&store, &namespace_id);
+    let refused = engine
+        .delete_initializing(&administrator, active, Default::default())
+        .await
+        .expect("the call");
+    assert_eq!(refused, None);
+    assert_eq!(manifest_payloads(&store, &namespace_id).await, before);
+}
+
 /// Deletes the namespace of `engine` when its newest manifest is
 /// initializing, as a runtime does: it finds the manifest, checks the
 /// engine's reader against it, and publishes the tombstone.

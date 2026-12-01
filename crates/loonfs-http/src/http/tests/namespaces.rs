@@ -212,6 +212,60 @@ async fn a_deleted_namespace_leaves_no_writer_handle_in_the_host() {
     );
 }
 
+/// Checks that a deletion of an initializing namespace whose tombstone
+/// loses its manifest number to the namespace's activation deletes the
+/// active namespace through its writer session, and returns the deletion.
+#[tokio::test]
+async fn a_deletion_that_loses_to_the_activation_deletes_the_active_namespace() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("activated");
+    // The gate holds the tombstone's put, and the store under it refuses
+    // the create's member entry once, which leaves the namespace
+    // initializing.
+    let store = Arc::new(BlockingStore::new(
+        FailStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::new(|key| key.starts_with("pools/") && key.contains("/members/")),
+            OperationSelector::Put,
+            InjectedError::Transport("member entry".into()),
+        ),
+        KeyPredicate::prefix(loonfs_objectstore::keys::metadata_manifest_prefix(
+            &namespace_id,
+        )),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let (router, state, _) = test_app_with_sessions(
+        test_options(directory.path(), "activation-race-host"),
+        options_with_store(store.clone()),
+    )
+    .await
+    .expect("app");
+    store.inner().fail_all();
+    state
+        .runtime
+        .create_namespace(&namespace_id)
+        .await
+        .expect_err("the member entry write fails");
+    store.inner().clear();
+
+    let uri = format!("/v0/namespaces/{namespace_id}");
+    store.block_next();
+    let deleting = tokio::spawn({
+        let (router, uri) = (router.clone(), uri.clone());
+        async move { send(&router, Method::DELETE, &uri, String::new()).await }
+    });
+    store.wait_until_blocked().await;
+    create_namespace(&state, &namespace_id).await;
+    store.release();
+
+    let (status, bytes) = deleting.await.expect("join the deletion");
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert_eq!(
+        send(&router, Method::GET, &uri, String::new()).await.0,
+        StatusCode::GONE
+    );
+}
+
 /// Checks that a deletion of an active namespace lists no manifests. The
 /// search for an initializing manifest runs only when the namespace's
 /// session reports the namespace missing.

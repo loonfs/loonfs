@@ -97,9 +97,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Deletes the namespace whose newest manifest is `initializing` (from
     /// [`NamespaceStore::find_initializing_manifest`]), and returns `None`
-    /// when the manifest that activates the namespace wins the tombstone's
-    /// number, so that the caller deletes the namespace through its writer
-    /// session (see
+    /// when that manifest isn't initializing, or when the manifest that
+    /// activates the namespace wins the tombstone's number, so that the
+    /// caller deletes the namespace through its writer session (see
     /// [`NamespaceCommitEngine::delete_namespace`](crate::publish::NamespaceCommitEngine::delete_namespace)).
     ///
     /// An initializing namespace has no writer and no WAL objects, so its
@@ -119,8 +119,14 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     ) -> Result<Option<DeleteNamespaceResponse>> {
         let namespace = &self.namespace;
         administrator.assert_for(&namespace.namespace_id);
+        let payload = initializing.manifest().payload();
+        // Only an initializing namespace has no writer and no WAL tail. A
+        // tombstone over any other manifest would skip the writer's fold.
+        if !matches!(payload.status, NamespaceStatus::Initializing {}) {
+            return Ok(None);
+        }
         let clock = namespace.start_clock();
-        let head_seq = initializing.manifest().payload().head_seq;
+        let head_seq = payload.head_seq;
         if let Some(expected) = options.expected_head_seq {
             if head_seq != expected {
                 return Err(CoreError::StaleHeadPrecondition {
