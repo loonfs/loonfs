@@ -378,11 +378,14 @@ impl NamespacePublisher {
     /// a session does once, when it opens (format spec, "Writer ownership").
     /// A session that has its epoch claims nothing. An open of a session
     /// that another open is claiming waits for that claim at the engine,
-    /// and finds the session's position.
+    /// and finds the session's position. A claim puts a manifest and a
+    /// fence, so it takes one of the runtime's publication slots, as a
+    /// commit batch does.
     pub(super) async fn claim(&self) -> crate::Result<()> {
         if self.has_writer_epoch() {
             return Ok(());
         }
+        let _publication = self.context.admission.publication_permit().await;
         self.writer_position().await.map(drop)
     }
 

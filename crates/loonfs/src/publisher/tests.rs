@@ -3664,6 +3664,58 @@ async fn zero_head_and_wal_tail_limits_cache_nothing_and_sessions_keep_their_tai
         .expect("drain settles every publisher");
 }
 
+/// Checks that the claim of a new session takes one of the runtime's
+/// publication slots. While another namespace's commit keeps the only slot,
+/// an open of a namespace without a session waits for the slot, and it
+/// claims once the slot is free.
+#[tokio::test]
+async fn a_new_sessions_claim_waits_for_a_publication_slot() {
+    let temp_dir = tempdir().expect("tempdir");
+    let a = NamespaceId::parse("a").expect("namespace");
+    let b = NamespaceId::parse("b").expect("namespace");
+    let store = Arc::new(blocking_publication_store(temp_dir.path(), &a));
+    let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("one-slot-writer"))
+        .execution_budget(
+            ExecutionBudget::builder()
+                .max_concurrent_publications(NonZeroUsize::MIN)
+                .build(),
+        )
+        .build()
+        .await
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
+    for namespace in [&a, &b] {
+        writer.create_namespace(namespace).await.expect("bootstrap");
+    }
+    let writer_a = writer.open_namespace(&a).await.expect("open namespace");
+    store.block_next();
+    let first = tokio::spawn(async move {
+        writer_a
+            .commit_candidate(CommitCandidate::new(create_directory_request(
+                "first", "first",
+            )))
+            .await
+    });
+    store.wait_until_blocked().await;
+
+    let budget = writer.execution_budget().clone();
+    let mut opening = Box::pin(writer.open_namespace(&b));
+    assert!(futures::poll!(opening.as_mut()).is_pending());
+    let stats = budget.stats();
+    assert_eq!(
+        (stats.publications_running, stats.publications_waiting),
+        (1, 1),
+        "the claim of b waits for the slot that the commit to a keeps"
+    );
+    store.release();
+    first.await.expect("first task").expect("the commit to a");
+    let writer_b = opening.await.expect("the open claims b");
+    assert!(writer_b.session().publisher.has_writer_epoch());
+    drop(writer_b);
+    writer.shutdown().await.expect("drain");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn registry_shares_admission_and_publication_slots_after_caller_cancellation() {
     let temp_dir = tempdir().expect("tempdir");

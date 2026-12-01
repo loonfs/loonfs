@@ -113,10 +113,9 @@ async fn two_commits_to_one_namespace_use_one_writer_epoch() {
 
 /// Checks that the requests for a namespace that the table has no entry for
 /// share one open, which runs in its own task: a second open joins the
-/// first, the open still puts its session in the table when the caller that
-/// began it is dropped, and a later open returns that session.
+/// first and returns the same session, and the table keeps it.
 #[tokio::test]
-async fn opens_of_one_namespace_share_one_open_that_runs_to_its_end() {
+async fn opens_of_one_namespace_share_one_open() {
     let (_directory, _router, state, namespaces) = host("shared-open-host").await;
     let namespace_id = namespace_id("shared-open");
     create_namespace(&state, &namespace_id).await;
@@ -129,19 +128,42 @@ async fn opens_of_one_namespace_share_one_open_that_runs_to_its_end() {
     let mut joined = Box::pin(state.namespaces.open(&namespace_id));
     assert!(futures::poll!(joined.as_mut()).is_pending());
     assert!(namespaces.held_ids().is_empty());
-    drop(began);
 
-    let first = joined
-        .await
-        .expect("the open that the dropped caller began");
+    let (first, second) = tokio::join!(began, joined);
+    let (first, second) = (first.expect("open"), second.expect("the joined open"));
     assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
-    let second = state.namespaces.open(&namespace_id).await.expect("open");
     first.create_directory("/first").await.expect("commit");
     assert!(first.last_published_seq().is_some());
     assert_eq!(
         second.last_published_seq(),
         first.last_published_seq(),
         "both handles are of one session"
+    );
+}
+
+/// Checks that an open whose only caller is dropped while the open is under
+/// way leaves no session in the table, for a namespace that doesn't exist.
+#[tokio::test]
+async fn an_open_that_its_caller_leaves_keeps_no_session() {
+    let (_directory, _router, state, namespaces) = host("left-open-host").await;
+    let missing = namespace_id("never-created");
+
+    let mut left = Box::pin(state.namespaces.open(&missing));
+    assert!(futures::poll!(left.as_mut()).is_pending());
+    drop(left);
+    // The open's task runs to its end without its caller.
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
+        while namespaces.opens_under_way() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the open ends");
+    assert!(namespaces.held_ids().is_empty());
+    assert_eq!(
+        namespaces.close(&missing).await.expect("close"),
+        None,
+        "the host kept a handle"
     );
 }
 
@@ -187,6 +209,60 @@ async fn a_deleted_namespace_leaves_no_writer_handle_in_the_host() {
         namespaces.close(&kept).await.expect("close"),
         Some(_),
         "the host holds the written namespace"
+    );
+}
+
+/// Checks that a deletion of an initializing namespace whose tombstone
+/// loses its manifest number to the namespace's activation deletes the
+/// active namespace through its writer session, and returns the deletion.
+#[tokio::test]
+async fn a_deletion_that_loses_to_the_activation_deletes_the_active_namespace() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("activated");
+    // The gate holds the tombstone's put, and the store under it refuses
+    // the create's member entry once, which leaves the namespace
+    // initializing.
+    let store = Arc::new(BlockingStore::new(
+        FailStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::new(|key| key.starts_with("pools/") && key.contains("/members/")),
+            OperationSelector::Put,
+            InjectedError::Transport("member entry".into()),
+        ),
+        KeyPredicate::prefix(loonfs_objectstore::keys::metadata_manifest_prefix(
+            &namespace_id,
+        )),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let (router, state, _) = test_app_with_sessions(
+        test_options(directory.path(), "activation-race-host"),
+        options_with_store(store.clone()),
+    )
+    .await
+    .expect("app");
+    store.inner().fail_all();
+    state
+        .runtime
+        .create_namespace(&namespace_id)
+        .await
+        .expect_err("the member entry write fails");
+    store.inner().clear();
+
+    let uri = format!("/v0/namespaces/{namespace_id}");
+    store.block_next();
+    let deleting = tokio::spawn({
+        let (router, uri) = (router.clone(), uri.clone());
+        async move { send(&router, Method::DELETE, &uri, String::new()).await }
+    });
+    store.wait_until_blocked().await;
+    create_namespace(&state, &namespace_id).await;
+    store.release();
+
+    let (status, bytes) = deleting.await.expect("join the deletion");
+    assert_eq!(status, StatusCode::OK, "{bytes:?}");
+    assert_eq!(
+        send(&router, Method::GET, &uri, String::new()).await.0,
+        StatusCode::GONE
     );
 }
 
@@ -1153,6 +1229,64 @@ async fn a_close_refuses_held_handles_drains_admitted_commits_and_makes_a_waitin
         writer_epoch(&state, &namespace_id).await,
         epoch + 1,
         "the commit claims nothing"
+    );
+}
+
+/// Checks that a close waits for an open of the namespace that is under
+/// way, and closes its session. The open's claim is parked at its manifest
+/// put when the close arrives. The close answers only after the claim, with
+/// the report of a closed session, and the host keeps no session, so it
+/// claims nothing after its answer.
+#[tokio::test]
+async fn a_close_waits_for_an_open_under_way_and_closes_its_session() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("closed-while-opening");
+    let blocking = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(loonfs_objectstore::keys::metadata_manifest_prefix(
+            &namespace_id,
+        )),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let (_, state, namespaces) = test_app_with_sessions(
+        test_options(directory.path(), "leaving-host"),
+        options_with_store(blocking.clone()),
+    )
+    .await
+    .expect("host");
+    create_namespace(&state, &namespace_id).await;
+    let created = writer_epoch(&state, &namespace_id).await;
+
+    blocking.block_next();
+    let opening = tokio::spawn({
+        let (state, namespace_id) = (state.clone(), namespace_id.clone());
+        async move { state.namespaces.open(&namespace_id).await }
+    });
+    blocking.wait_until_blocked().await;
+    let mut closing = Box::pin(namespaces.close(&namespace_id));
+    assert!(
+        futures::poll!(closing.as_mut()).is_pending(),
+        "the close waits for the open"
+    );
+    blocking.release();
+
+    assert_eq!(
+        closing.await.expect("close"),
+        Some(CloseNamespaceReport {
+            closed: Some(ClosedSession {
+                drained_commits: 0,
+                tail_folded: true,
+            }),
+            fenced: false,
+        })
+    );
+    let opened = opening.await.expect("join the open").expect("the open");
+    assert_eq!(opened.session_status(), NamespaceSessionStatus::Closed);
+    assert!(namespaces.held_ids().is_empty());
+    assert_eq!(
+        writer_epoch(&state, &namespace_id).await,
+        created + 1,
+        "the open claimed before the close answered"
     );
 }
 
