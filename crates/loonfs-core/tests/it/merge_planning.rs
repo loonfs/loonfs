@@ -300,7 +300,7 @@ impl Family {
         let fixture = namespace_fixture(&self.store, namespace_id, &self.writer);
         fixture.folded_manifest().await.expect("fold");
         fixture
-            .advance_retention_floor(RetentionTarget::Head)
+            .advance_retention_floor(RetentionTarget::Head {})
             .await
             .expect("advance the floor")
             .retention_floor_seq

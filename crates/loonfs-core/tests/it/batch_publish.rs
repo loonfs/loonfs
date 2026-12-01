@@ -1013,7 +1013,7 @@ async fn snapshot_commit_row_keeps_the_response_after_the_commit_wal_is_compacte
         .await
         .expect("compact commit into receipt row");
     namespace_fixture(&store, &namespace_id, &first_context)
-        .advance_retention_floor(loonfs_types::RetentionTarget::Head)
+        .advance_retention_floor(loonfs_types::RetentionTarget::Head {})
         .await
         .expect("advance retention floor past the commit");
 

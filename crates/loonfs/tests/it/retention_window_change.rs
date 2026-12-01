@@ -150,7 +150,7 @@ impl Fixture {
             .open_namespace(&self.namespace_id)
             .expect("open namespace")
             .advance_retention_floor_with_options(&AdvanceRetentionFloorOptions {
-                target: RetentionTarget::Window,
+                target: RetentionTarget::Window {},
             })
             .await
     }

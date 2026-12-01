@@ -114,12 +114,12 @@ impl<S: ObjectStore> NamespaceStore<S> {
         let retention_floor_seq = manifest.retention_floor_seq;
         let age_cutoff_at_ms = now_ms.saturating_sub(GC_GRACE_WINDOW_MS);
         let (through, cutoff_at_ms) = match target {
-            RetentionTarget::Head => (manifest.head_seq, age_cutoff_at_ms),
+            RetentionTarget::Head {} => (manifest.head_seq, age_cutoff_at_ms),
             RetentionTarget::Seq { to_seq } => (to_seq.min(manifest.head_seq), age_cutoff_at_ms),
             RetentionTarget::Cutoff { cutoff_at_ms } => {
                 (manifest.head_seq, cutoff_at_ms.min(age_cutoff_at_ms))
             }
-            RetentionTarget::Window => match manifest.retention_window_ms {
+            RetentionTarget::Window {} => match manifest.retention_window_ms {
                 Some(window_ms) => (
                     manifest.head_seq,
                     now_ms.saturating_sub(window_ms.get()).min(age_cutoff_at_ms),

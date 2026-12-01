@@ -184,7 +184,7 @@ async fn advance_floor_past<S: ObjectStore + Clone>(
 ) {
     clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
     fixture
-        .advance_retention_floor(RetentionTarget::Head)
+        .advance_retention_floor(RetentionTarget::Head {})
         .await
         .expect("advance floor");
 }
@@ -971,7 +971,7 @@ async fn a_collection_keeps_folded_fences_and_deletes_commit_objects() {
             crate::test_support::grace_elapsed_after(setup.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance floor");
     namespace

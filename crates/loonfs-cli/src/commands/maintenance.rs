@@ -202,8 +202,8 @@ async fn run_maintenance_retention_advance(
                 target: match (args.to_seq, args.before, args.window) {
                     (Some(to_seq), _, _) => RetentionTarget::Seq { to_seq },
                     (None, Some(cutoff_at_ms), _) => RetentionTarget::Cutoff { cutoff_at_ms },
-                    (None, None, true) => RetentionTarget::Window,
-                    (None, None, false) => RetentionTarget::Head,
+                    (None, None, true) => RetentionTarget::Window {},
+                    (None, None, false) => RetentionTarget::Head {},
                 },
             },
         )

@@ -952,7 +952,7 @@ async fn advance_floor(store: &RecordingStore<LocalFsStore>, namespace_id: &Name
             crate::test_support::grace_elapsed_after(1_000),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("floor");
 }

@@ -212,7 +212,7 @@ async fn a_fork_point_snapshot_keeps_a_replaced_revisions_content_until_the_fork
         .await
         .expect("the source folds its tail");
     source_fixture
-        .advance_retention_floor(RetentionTarget::Head)
+        .advance_retention_floor(RetentionTarget::Head {})
         .await
         .expect("advance the source's floor");
     for namespace_id in [&source, &fork] {

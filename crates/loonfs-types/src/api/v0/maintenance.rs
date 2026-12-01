@@ -32,13 +32,14 @@ pub struct AdvanceRetentionRequest {
 /// a cutoff, so the floor stops at or below the last commit made at or before that time, found by
 /// the same walk as a `cutoff` target. A target at or below the current floor leaves the floor
 /// where it is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RetentionTarget {
+    // Empty braces make serde reject another target's field. A unit variant
+    // would silently ignore the field.
     /// The folded manifest head.
-    #[default]
-    Head,
+    Head {},
     /// A sequence.
     Seq {
         /// The sequence to advance the floor to. If the folded manifest head is lower, the floor
@@ -58,13 +59,19 @@ pub enum RetentionTarget {
     ///
     /// The advance reads the namespace's window from the manifest that it plans from, so a host
     /// that advances floors on a schedule needs no extra request to read each namespace's window.
-    Window,
+    Window {},
+}
+
+impl Default for RetentionTarget {
+    fn default() -> Self {
+        Self::Head {}
+    }
 }
 
 impl RetentionTarget {
     /// Returns whether the target is the folded manifest head.
     pub fn is_head(&self) -> bool {
-        matches!(self, Self::Head)
+        matches!(self, Self::Head {})
     }
 }
 
@@ -915,9 +922,17 @@ mod tests {
                 serde_json::json!({"kind": "retention", "target": {"kind": "window"}}),
                 Some(RunMaintenanceJobRequest::Retention(
                     AdvanceRetentionRequest {
-                        target: RetentionTarget::Window,
+                        target: RetentionTarget::Window {},
                     },
                 )),
+            ),
+            (
+                serde_json::json!({"kind": "retention", "target": {"kind": "head", "to_seq": 12}}),
+                None,
+            ),
+            (
+                serde_json::json!({"kind": "retention", "target": {"kind": "window", "to_seq": 12}}),
+                None,
             ),
             (
                 serde_json::json!({"kind": "retention", "target": {"kind": "seq"}}),

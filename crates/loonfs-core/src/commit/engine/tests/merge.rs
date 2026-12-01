@@ -833,7 +833,7 @@ async fn a_merge_whose_fork_point_is_below_the_retention_floor_is_refused() {
     publish(&store, &namespace_id, &writer, after)
         .await
         .expect("an ordinary commit after the merges");
-    let floor = advance_floor_and_compact(&store, &namespace_id, RetentionTarget::Head).await;
+    let floor = advance_floor_and_compact(&store, &namespace_id, RetentionTarget::Head {}).await;
     let index = crate::test_support::namespace_store(&store, &namespace_id)
         .load_current_metadata_view()
         .await

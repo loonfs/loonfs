@@ -409,7 +409,7 @@ async fn a_floor_advance_between_two_pages_fails_the_later_page() {
             crate::test_support::grace_elapsed_after(COMMITTED_AT_MS),
         ),
     )
-    .advance_retention_floor(loonfs_types::RetentionTarget::Head)
+    .advance_retention_floor(loonfs_types::RetentionTarget::Head {})
     .await
     .expect("advance the floor")
     .retention_floor_seq;

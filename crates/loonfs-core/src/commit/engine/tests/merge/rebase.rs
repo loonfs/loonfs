@@ -100,7 +100,7 @@ async fn a_rebase_fork_records_where_the_forks_next_merge_starts() {
         assert_eq!(rebased_from.resume_after_seq, resume_after_seq);
     }
 
-    let floor = advance_floor_and_compact(&store, &main, RetentionTarget::Head).await;
+    let floor = advance_floor_and_compact(&store, &main, RetentionTarget::Head {}).await;
     let refused = rebase_fork("refused");
     let error = fork_for_rebase(&store, &main, &writer, &refused)
         .await
@@ -231,7 +231,7 @@ async fn a_replay_commit_reads_the_rebase_forks_own_fork_point_and_resume_after_
     .expect_err("a replay that overlaps the first");
     assert_range_conflict(error, 9, 7);
 
-    let floor = advance_floor_and_compact(&store, &rebase, RetentionTarget::Head).await;
+    let floor = advance_floor_and_compact(&store, &rebase, RetentionTarget::Head {}).await;
     assert!(own_fork_point < floor);
     let error = publish(
         &store,
