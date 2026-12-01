@@ -33,7 +33,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// An initializing namespace has no writer session, so this call returns
     /// `namespace_not_found` for it, as every call of a session does. Its
     /// deletion is
-    /// [`NamespaceEngine::delete_if_initializing`](crate::engine::NamespaceEngine::delete_if_initializing).
+    /// [`NamespaceEngine::delete_initializing`](crate::engine::NamespaceEngine::delete_initializing).
     ///
     /// The caller keeps `lane`, the session's publication lane, and the
     /// engine for this whole step, after the deletion's ordinary fold (see
