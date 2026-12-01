@@ -34,6 +34,9 @@ impl NamespacePublisher {
                 self.namespace_id
             )))
             .await?;
+        // A session that keeps no position loads it before the wait for a
+        // fold permit, because the load takes a read permit.
+        self.writer_position().await?;
         let permit = self.unless_stopped(self.fold_permit()).await?;
         Ok(FoldTurn {
             publisher: self,

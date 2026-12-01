@@ -237,7 +237,8 @@ impl NamespacePublisher {
     ///
     /// The check of whether a fold is due reads the session's position (see
     /// [`Self::writer_position`]), which a session that keeps none loads
-    /// first, and takes no fold lock and no fold permit
+    /// first, with a read permit that it releases before the fold waits for
+    /// its fold permit. The check takes no fold lock and no fold permit
     /// when nothing is due, and the check runs again under the fold lock,
     /// because a fold that had the lock may have folded the tail. A fold
     /// that is due is an item of the session's
@@ -474,6 +475,9 @@ impl NamespacePublisher {
             return Ok(folded.current);
         }
         drop(self.live_session()?);
+        // A session that keeps no position loads it before the wait for a
+        // fold permit, because the load takes a read permit.
+        self.writer_position().await?;
         let _permit = self.unless_stopped(self.fold_permit()).await?;
         Ok(self.fold_under_turn(FoldWhen::Always).await?.current)
     }
@@ -482,14 +486,18 @@ impl NamespacePublisher {
     /// when a fold is due.
     ///
     /// The tail is the position's. A session that keeps no position loads
-    /// it for the check under [`FoldWhen::Due`], and the check under
+    /// it for the check under [`FoldWhen::Due`] and [`FoldWhen::Always`],
+    /// so that the fold that follows starts from it, and the check under
     /// [`FoldWhen::PositionHasCommit`] returns the session's refusal of new
     /// work. Either way, the
     /// check dates the tail's oldest commit by its `committed_at_ms`, on the
     /// runtime's wall clock.
     async fn fold_not_due(&self, when: FoldWhen) -> Result<Option<NamespaceFold>> {
         let max_wal_tail_objects = match when {
-            FoldWhen::Always => return Ok(None),
+            FoldWhen::Always => {
+                self.writer_position().await?;
+                return Ok(None);
+            }
             FoldWhen::PositionHasCommit => {
                 let position = self
                     .current_position()
@@ -539,14 +547,18 @@ impl NamespacePublisher {
     /// its put: the position that the session keeps, or,
     /// when it keeps none, the position that the engine loads as a commit
     /// loads its view. The load publishes nothing, so it takes the engine
-    /// alone. A call that waited for the engine while another task loaded
-    /// the position returns that position. A fenced session returns
-    /// `writer_fenced`.
+    /// alone. It reads the manifest and the WAL tail from the store, so it
+    /// takes a read permit from the runtime's execution budget first, as a
+    /// read that settles a position does, and a session that keeps its
+    /// position takes none. A call that waited for the engine while another
+    /// task loaded the position returns that position. A fenced session
+    /// returns `writer_fenced`.
     pub(super) async fn writer_position(&self) -> Result<WriterPosition> {
         drop(self.live_session()?);
         if let Some(position) = self.current_position() {
             return Ok(position);
         }
+        let _permit = self.context.runtime_core.read_permit().await;
         let mut engine = self.lock_engine().await;
         if let Some(position) = engine.writer_position() {
             return Ok(position);
