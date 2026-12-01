@@ -342,8 +342,10 @@ async fn change_feed_does_not_read_folded_wal_before_current_manifest() {
 }
 
 /// Checks that a commit whose WAL put is written and loses its answer
-/// returns `outcome_unknown`, and that the same request sent again replays
-/// the commit from its receipt without a second WAL object.
+/// returns `outcome_unknown` and ends the session, so the session's next
+/// commit returns `writer_session_closed`, and that the same request sent
+/// again in a new session replays the commit from its receipt without a
+/// second WAL object.
 #[tokio::test]
 async fn an_ack_lost_wal_put_commits_once_and_the_request_sent_again_returns_the_commit() {
     let temp_dir = tempdir().expect("tempdir");
@@ -382,7 +384,17 @@ async fn an_ack_lost_wal_put_commits_once_and_the_request_sent_again_returns_the
         .expect("one result")
         .expect_err("the put's answer is lost");
     assert_eq!(unknown.code(), ErrorCode::OutcomeUnknown);
-    let committed = fixture
+    assert_eq!(
+        fixture
+            .publish_candidates(vec![put.clone()])
+            .await
+            .pop()
+            .expect("one result")
+            .expect_err("the session ended with its epoch")
+            .code(),
+        ErrorCode::WriterSessionClosed
+    );
+    let committed = NamespaceFixture::new(&store, &namespace_id, &context)
         .publish_candidates(vec![put])
         .await
         .pop()

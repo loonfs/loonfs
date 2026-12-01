@@ -189,14 +189,13 @@ async fn a_fork_whose_new_fork_merged_can_neither_merge_nor_rebase_again() {
             "the message identifies the new fork: {error}"
         );
     }
-    family
+    let missing = family
         .runtime
-        .open_namespace(&refused)
-        .await
-        .expect("open the refused new fork")
+        .namespace(&refused)
         .metadata()
         .await
         .expect_err("the refused rebase creates no new fork");
+    assert_eq!(missing.code(), ErrorCode::NamespaceNotFound, "{missing:?}");
     family.assert_keep_restored().await;
     family
         .main

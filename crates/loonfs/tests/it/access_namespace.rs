@@ -5,7 +5,9 @@ use loonfs::{CreateSnapshotOptions, LoonFs, SharedObjectStore, Writable};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::bounded;
 use loonfs_test_support::ids::namespace_id;
-use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector};
+use loonfs_test_support::stores::{
+    BlockingStore, KeyPredicate, OperationSelector, RecordedOperation, RecordingStore,
+};
 use loonfs_types::FilesystemEvent;
 use loonfs_types::{
     AbsolutePath, AccessGrants, AccessRevisionNo, AccessRight, AccessRights, CommitId, CommitSeq,
@@ -590,39 +592,69 @@ async fn a_snapshot_without_a_session_checks_rights_at_the_head_it_captures() {
 /// Checks that a writer session's snapshot checks the subject's rights at
 /// the manifest that it captures.
 ///
-/// The snapshot's session has to claim before it folds, and the test holds
-/// the claim's manifest put, which the session sends after the snapshot's
-/// first check. The namespace's writer then commits a change that replaces
-/// the subject as administrator. The claim's discovery reads that commit,
-/// the snapshot's fold covers it, and the snapshot is refused.
+/// The test parks a fold of the session at its manifest put, so the
+/// snapshot that arrives next passes its first check, a strong read whose
+/// head is pinned once the read of the manifest boundary is done, and then
+/// waits for the parked fold. The session then commits a change that
+/// replaces the subject as administrator. The parked fold took its input
+/// before the snapshot arrived, so the snapshot folds again, its fold covers
+/// the change, and the snapshot is refused at the manifest that it captures.
 #[tokio::test]
 async fn a_writer_sessions_snapshot_checks_rights_at_the_manifest_it_captures() {
-    let (directory, writer, namespace) = create_namespace().await;
+    let (directory, _writer, namespace) = create_namespace().await;
     let gate = Arc::new(BlockingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::manifest(&namespace),
         OperationSelector::PutCreateIfAbsent,
     ));
-    let snapshotter =
-        LoonFs::builder_with_store(gate.clone() as SharedObjectStore, loonfs::Context::Service)
-            .writer_id(loonfs_test_support::ids::writer_id("snapshotter"))
-            .build()
-            .await
-            .expect("snapshotter")
-            .with_actor(loonfs_test_support::test_actor());
+    let recording = Arc::new(RecordingStore::new(gate.clone(), KeyPredicate::any()));
+    let snapshotter = LoonFs::builder_with_store(
+        recording.clone() as SharedObjectStore,
+        loonfs::Context::Service,
+    )
+    .writer_id(loonfs_test_support::ids::writer_id("snapshotter"))
+    .build()
+    .await
+    .expect("snapshotter")
+    .with_actor(loonfs_test_support::test_actor());
     let root = snapshotter
         .with_context(subject("prn_root").into())
         .open_namespace(&namespace)
         .await
         .expect("open namespace");
+    commit_as(
+        &snapshotter,
+        &namespace,
+        subject("prn_root"),
+        create_directory("/before"),
+    )
+    .await
+    .expect("a commit for the parked fold");
 
     gate.block_next();
-    let snapshot = tokio::spawn(async move { root.create_snapshot().await });
+    let parked = tokio::spawn({
+        let root = root.clone();
+        async move { root.fold_wal().await }
+    });
     bounded(Duration::from_secs(10), gate.wait_until_blocked())
         .await
-        .expect("the snapshot passed its first check and claims for its fold");
-    commit_as(
-        &writer,
+        .expect("the fold is parked at its manifest put");
+    recording.reset();
+    let snapshot = tokio::spawn({
+        let root = root.clone();
+        async move { root.create_snapshot().await }
+    });
+    let boundary = loonfs_objectstore::keys::boundary(&namespace);
+    crate::common::wait_for_operation(&recording, |operation| {
+        matches!(
+            operation,
+            RecordedOperation::Get { key, .. } | RecordedOperation::GetWithMetadata { key, .. }
+                if *key == boundary
+        )
+    })
+    .await;
+    let replaced = commit_as(
+        &snapshotter,
         &namespace,
         subject("prn_root"),
         FilesystemOperation::UpdateAccess {
@@ -640,6 +672,10 @@ async fn a_writer_sessions_snapshot_checks_rights_at_the_manifest_it_captures() 
     .await
     .expect("replace the administrator");
     gate.release();
+    parked
+        .await
+        .expect("join the parked fold")
+        .expect("the parked fold publishes");
 
     let refused = bounded(Duration::from_secs(10), snapshot)
         .await
@@ -647,4 +683,16 @@ async fn a_writer_sessions_snapshot_checks_rights_at_the_manifest_it_captures() 
         .expect("join the snapshot")
         .expect_err("the fold's manifest has the new administrator");
     assert_eq!(refused.code(), ErrorCode::Forbidden);
+    let manifest = loonfs_core::test_support::namespace_store(
+        recording.clone() as SharedObjectStore,
+        &namespace,
+    )
+    .load_current_manifest()
+    .await
+    .expect("the current manifest");
+    assert_eq!(
+        manifest.payload().head_seq,
+        replaced.committed_seq,
+        "the snapshot's fold covers the change, so the refusal comes at the manifest it captures"
+    );
 }

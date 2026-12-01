@@ -283,7 +283,7 @@ async fn shutdown_closes_admission_before_the_listener_and_folds_each_open_tail(
             .expect("open the session")
             .create_directory("/unfolded")
             .await
-            .expect("claim and commit");
+            .expect("commit");
         commits.push(commit);
     }
 
@@ -474,7 +474,7 @@ async fn shutdown_drops_a_session_close_at_its_deadline_and_leaves_the_tail() {
         .expect("open the session")
         .create_directory("/unfolded")
         .await
-        .expect("claim and commit");
+        .expect("commit");
     store.block_next();
     let (shutdown_tx, server) = spawn_host(&host, shutdown_deadline_ms);
 

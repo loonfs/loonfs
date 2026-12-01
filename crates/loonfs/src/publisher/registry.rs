@@ -172,11 +172,6 @@ impl NamespaceSession {
         self.publisher.current_position().is_some()
     }
 
-    /// Whether the session has its writer epoch.
-    pub(crate) fn has_writer_epoch(&self) -> bool {
-        self.publisher.has_writer_epoch()
-    }
-
     pub(crate) async fn wait_for_fold(&self) -> Result<()> {
         self.publisher.wait_for_fold().await
     }
@@ -344,11 +339,11 @@ impl PublisherRegistry {
     /// an open fails with the session's `writer_fenced` or
     /// `namespace_deleted` while its work ends, then starts a new session
     /// even while old handles still exist.
-    pub(crate) fn open_session(
+    pub(crate) async fn open_session(
         &self,
         namespace_id: &NamespaceId,
-    ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
-        self.open(namespace_id, true)
+    ) -> crate::Result<Arc<NamespaceSession>> {
+        self.open(namespace_id, true).await
     }
 
     /// Opens the namespace's session as [`Self::open_session`] does, for a
@@ -358,17 +353,35 @@ impl PublisherRegistry {
     /// of the namespace is fenced and a caller still has a handle to it, the
     /// open fails with the session's `writer_fenced`. Only a caller's own
     /// open starts a new session over that one.
-    pub(crate) fn open_session_for_fold(
+    pub(crate) async fn open_session_for_fold(
         &self,
         namespace_id: &NamespaceId,
-    ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
-        self.open(namespace_id, false)
+    ) -> crate::Result<Arc<NamespaceSession>> {
+        self.open(namespace_id, false).await
+    }
+
+    /// Returns the namespace's session with its claim made, starting one
+    /// when the table has none (see [`Self::session_entry`]).
+    ///
+    /// A new session claims the namespace before the open returns its
+    /// handle, and an open of a session whose claim is under way waits for
+    /// that claim. A claim that fails returns its error, and the session,
+    /// which has no epoch and no work, leaves the table when the open drops
+    /// its handle.
+    async fn open(
+        &self,
+        namespace_id: &NamespaceId,
+        over_fenced: bool,
+    ) -> crate::Result<Arc<NamespaceSession>> {
+        let session = self.session_entry(namespace_id, over_fenced)?;
+        session.publisher.claim().await?;
+        Ok(session)
     }
 
     /// Returns the namespace's session, starting one when the table has
     /// none. `over_fenced` is whether the open starts a new session over a
     /// fenced one that a caller still has a handle to.
-    fn open(
+    fn session_entry(
         &self,
         namespace_id: &NamespaceId,
         over_fenced: bool,

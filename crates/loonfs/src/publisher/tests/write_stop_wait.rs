@@ -15,7 +15,6 @@ struct Fixture {
     store: Arc<BlockingStore<LocalFsStore>>,
     recorder: Arc<DefaultMetricsRecorder>,
     writer: crate::LoonFs<crate::Writable>,
-    namespace_id: NamespaceId,
     namespace: crate::Namespace<crate::Writable>,
 }
 
@@ -25,6 +24,29 @@ async fn fixture(
     configure: impl FnOnce(
         crate::LoonFsBuilder<crate::Writable>,
     ) -> crate::LoonFsBuilder<crate::Writable>,
+) -> Fixture {
+    seeded_fixture(configure, None).await
+}
+
+/// Creates a fixture whose namespace's tail is at the write stop before
+/// the open: [`start_commit_at_the_write_stop`] starts a commit there.
+async fn fixture_at_the_write_stop(
+    configure: impl FnOnce(
+        crate::LoonFsBuilder<crate::Writable>,
+    ) -> crate::LoonFsBuilder<crate::Writable>,
+) -> Fixture {
+    seeded_fixture(configure, Some(MAX_UNFOLDED_WAL_OBJECTS)).await
+}
+
+/// Creates a fixture with a writer built by `configure`, with its namespace
+/// created, its tail seeded to `seeded_objects` WAL objects from another
+/// writer when that is given, and the namespace opened. The open's claim
+/// appends the session's fence to the tail, one more WAL object.
+async fn seeded_fixture(
+    configure: impl FnOnce(
+        crate::LoonFsBuilder<crate::Writable>,
+    ) -> crate::LoonFsBuilder<crate::Writable>,
+    seeded_objects: Option<u64>,
 ) -> Fixture {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("stopped").expect("valid namespace id");
@@ -49,6 +71,9 @@ async fn fixture(
         .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
+    if let Some(objects) = seeded_objects {
+        seed_wal_tail(store.inner(), &namespace_id, objects).await;
+    }
     let namespace = writer
         .open_namespace(&namespace_id)
         .await
@@ -58,7 +83,6 @@ async fn fixture(
         store,
         recorder,
         writer,
-        namespace_id,
         namespace,
     }
 }
@@ -78,19 +102,23 @@ fn short_write_stop_wait() -> crate::PublicationPolicy {
 const MANUAL_WRITE_STOP_WAIT_BUDGET_MS: u64 = 2_000;
 
 /// Creates a fixture whose writer reads `clock`, with a write-stop wait of
-/// [`MANUAL_WRITE_STOP_WAIT_BUDGET_MS`].
-async fn fixture_with_clock(clock: &Arc<ManualClock>) -> Fixture {
+/// [`MANUAL_WRITE_STOP_WAIT_BUDGET_MS`], and whose tail is seeded to
+/// `seeded_objects` WAL objects before the open (see [`seeded_fixture`]).
+async fn fixture_with_clock(clock: &Arc<ManualClock>, seeded_objects: u64) -> Fixture {
     let clock = Arc::clone(clock);
-    fixture(|builder| {
-        builder.monotonic_timer(clock).config(crate::RuntimeConfig {
-            min_publish_interval_ms: 0,
-            publication: crate::PublicationPolicy {
-                write_stop_wait_budget_ms: MANUAL_WRITE_STOP_WAIT_BUDGET_MS,
-                ..crate::PublicationPolicy::default()
-            },
-            ..crate::RuntimeConfig::default()
-        })
-    })
+    seeded_fixture(
+        |builder| {
+            builder.monotonic_timer(clock).config(crate::RuntimeConfig {
+                min_publish_interval_ms: 0,
+                publication: crate::PublicationPolicy {
+                    write_stop_wait_budget_ms: MANUAL_WRITE_STOP_WAIT_BUDGET_MS,
+                    ..crate::PublicationPolicy::default()
+                },
+                ..crate::RuntimeConfig::default()
+            })
+        },
+        Some(seeded_objects),
+    )
     .await
 }
 
@@ -127,7 +155,7 @@ async fn unfolded_wal_objects<S: ObjectStore + ?Sized>(
 /// Appends WAL objects from another writer until the namespace's tail has
 /// `objects` WAL objects.
 ///
-/// Runs before the session's first publish, which acquires a later writer
+/// Runs before the namespace's open, whose claim acquires a later writer
 /// epoch.
 async fn seed_wal_tail<S: ObjectStore + ?Sized>(
     store: &S,
@@ -150,18 +178,13 @@ async fn seed_wal_tail<S: ObjectStore + ?Sized>(
     assert_eq!(unfolded_wal_objects(store, namespace_id).await, objects);
 }
 
-/// Seeds the tail to the write stop, parks the next fold at its manifest
-/// put, and starts a commit, which the engine refuses at the write stop.
+/// Parks the next fold of a fixture from [`fixture_at_the_write_stop`] at
+/// its manifest put, and starts a commit, which the engine refuses at the
+/// write stop.
 ///
 /// Returns once the commit waits at the front of the queue, or once it has
 /// settled after a short write-stop wait.
 async fn start_commit_at_the_write_stop(fixture: &Fixture) -> JoinHandle<crate::Result<Commit>> {
-    seed_wal_tail(
-        fixture.store.inner(),
-        &fixture.namespace_id,
-        MAX_UNFOLDED_WAL_OBJECTS,
-    )
-    .await;
     fixture.store.block_next();
     let commit = spawn_commit(
         &fixture.namespace,
@@ -203,7 +226,7 @@ async fn engine_wal_tail_objects(publisher: &NamespacePublisher) -> u64 {
 /// object stop, isn't committed, and that `write_stop_refusals` records it.
 #[tokio::test]
 async fn a_commit_past_the_write_stop_wait_returns_maintenance_required() {
-    let fixture = fixture(|builder| {
+    let fixture = fixture_at_the_write_stop(|builder| {
         builder.config(crate::RuntimeConfig {
             min_publish_interval_ms: 0,
             publication: short_write_stop_wait(),
@@ -251,30 +274,27 @@ async fn commits_waiting_at_the_write_stop_are_committed_in_arrival_order() {
     // length, so some of these commits wait for the next fold.
     let waiting_commits =
         usize::try_from(FOLD_AT_WAL_OBJECTS.get()).expect("a WAL object count") + 8;
-    let fixture = fixture(|builder| {
-        builder
-            .execution_budget(one_fold_at_a_time())
-            .config(crate::RuntimeConfig {
-                min_publish_interval_ms: 0,
-                inline_content: crate::InlineContentPolicy {
-                    inline_content_wal_object_budget_bytes: BODY_BYTES,
-                    ..crate::InlineContentPolicy::default()
-                },
-                ..crate::RuntimeConfig::default()
-            })
-    })
+    // The open's epoch fence and the first commit then reach the fold
+    // trigger, and the fold parks at its manifest put, so it frees only the
+    // tail that it began with.
+    let fixture = seeded_fixture(
+        |builder| {
+            builder
+                .execution_budget(one_fold_at_a_time())
+                .config(crate::RuntimeConfig {
+                    min_publish_interval_ms: 0,
+                    inline_content: crate::InlineContentPolicy {
+                        inline_content_wal_object_budget_bytes: BODY_BYTES,
+                        ..crate::InlineContentPolicy::default()
+                    },
+                    ..crate::RuntimeConfig::default()
+                })
+        },
+        Some(FOLD_AT_WAL_OBJECTS.get() - 2),
+    )
     .await;
     let (store, namespace) = (&fixture.store, &fixture.namespace);
     let publisher = namespace.session().publisher.clone();
-    // The session's epoch fence and first commit then reach the fold
-    // trigger, and the fold parks at its manifest put, so it frees only the
-    // tail that it began with.
-    seed_wal_tail(
-        store.inner(),
-        &fixture.namespace_id,
-        FOLD_AT_WAL_OBJECTS.get() - 2,
-    )
-    .await;
     store.block_next();
     for fill in 0.. {
         if engine_wal_tail_objects(&publisher).await >= MAX_UNFOLDED_WAL_OBJECTS {
@@ -354,7 +374,7 @@ async fn commits_waiting_at_the_write_stop_are_committed_in_arrival_order() {
 /// worker releases the publication slot, so another namespace publishes.
 #[tokio::test]
 async fn another_namespace_publishes_while_a_commit_waits_at_the_write_stop() {
-    let fixture = fixture(|builder| {
+    let fixture = fixture_at_the_write_stop(|builder| {
         builder.execution_budget(
             ExecutionBudget::builder()
                 .max_concurrent_publications(NonZeroUsize::MIN)
@@ -399,7 +419,7 @@ async fn another_namespace_publishes_while_a_commit_waits_at_the_write_stop() {
 /// reaches the write-stop wait.
 #[tokio::test]
 async fn closing_and_draining_wait_for_commits_at_the_write_stop() {
-    let closing = fixture(|builder| builder).await;
+    let closing = fixture_at_the_write_stop(|builder| builder).await;
     let commit = start_commit_at_the_write_stop(&closing).await;
     let close = tokio::spawn(closing.namespace.clone().close());
     wait_until(
@@ -418,7 +438,7 @@ async fn closing_and_draining_wait_for_commits_at_the_write_stop() {
         .expect("join the close");
     assert_eq!(report.closed.map(|closed| closed.drained_commits), Some(1));
 
-    let draining = fixture(|builder| {
+    let draining = fixture_at_the_write_stop(|builder| {
         builder.config(crate::RuntimeConfig {
             min_publish_interval_ms: 0,
             publication: short_write_stop_wait(),
@@ -443,15 +463,16 @@ async fn closing_and_draining_wait_for_commits_at_the_write_stop() {
         .expect("shut down writer");
 }
 
-/// Checks that a commit whose first attempt had an unknown outcome, and that
-/// the engine then refuses at the write stop, keeps `outcome_unknown`
-/// under the settling rule instead of waiting.
+/// Checks that a commit whose WAL put has an unknown outcome and brings
+/// the tail to the write stop keeps `outcome_unknown` instead of waiting at
+/// the write stop, and that the same request sent again through a new
+/// session is committed.
 ///
-/// The first attempt's epoch fence is written, but its acknowledgement is
-/// lost, so the retry acquires another epoch, and the second fence fills the
-/// tail to the write stop.
+/// The seeded tail and the open's epoch fence leave the tail one WAL object
+/// below the write stop. The commit's WAL put is written, but its
+/// acknowledgement is lost, which ends the session.
 #[tokio::test]
-async fn an_unknown_outcome_before_the_write_stop_keeps_outcome_unknown() {
+async fn an_unknown_outcome_at_the_write_stop_keeps_outcome_unknown() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("unknown").expect("valid namespace id");
     let prefix = wal_prefix(&namespace_id);
@@ -464,10 +485,10 @@ async fn an_unknown_outcome_before_the_write_stop_keeps_outcome_unknown() {
                         operation.kind(),
                         OperationKind::Put { bytes, mode: PutMode::CreateIfAbsent }
                             if decode_wal_object_envelope_zstd(bytes)
-                                .is_ok_and(|wal| !matches!(wal.payload().body, loonfs_types::format::wal::WalObjectBody::Commits(_)))
+                                .is_ok_and(|wal| matches!(wal.payload().body, loonfs_types::format::wal::WalObjectBody::Commits(_)))
                     )
             },
-            InjectedError::Transport("lost fence acknowledgement".to_owned()),
+            InjectedError::Transport("lost commit acknowledgement".to_owned()),
         )
         .apply_then_fail(),
     );
@@ -483,11 +504,11 @@ async fn an_unknown_outcome_before_the_write_stop_keeps_outcome_unknown() {
         .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
+    seed_wal_tail(failing.inner(), &namespace_id, MAX_UNFOLDED_WAL_OBJECTS - 2).await;
     let namespace = writer
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace");
-    seed_wal_tail(failing.inner(), &namespace_id, MAX_UNFOLDED_WAL_OBJECTS - 2).await;
 
     failing.fail_next(1);
     let request = || CommitCandidate::new(create_directory_request("unknown", "unknown"));
@@ -497,14 +518,24 @@ async fn an_unknown_outcome_before_the_write_stop_keeps_outcome_unknown() {
     )
     .await
     .expect("the commit doesn't wait")
-    .expect_err("the first attempt's outcome is unknown");
+    .expect_err("the commit's outcome is unknown");
     assert_eq!(error.code(), ErrorCode::OutcomeUnknown);
+    assert_eq!(
+        unfolded_wal_objects(failing.inner(), &namespace_id).await,
+        MAX_UNFOLDED_WAL_OBJECTS,
+        "the written commit brings the tail to the write stop"
+    );
     assert_eq!(counter(&recorder, "loonfs.publisher.write_stop_waits"), 0);
 
+    writer.wait_for_ended_session(&namespace_id).await;
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open a new session");
     namespace
         .commit_candidate(request())
         .await
-        .expect("a retry with the same commit ID is committed after the fold");
+        .expect("a retry with the same commit ID is committed");
     writer.shutdown().await.expect("shut down writer");
 }
 
@@ -514,16 +545,10 @@ async fn an_unknown_outcome_before_the_write_stop_keeps_outcome_unknown() {
 #[tokio::test]
 async fn a_retry_queued_behind_an_expired_wait_returns_its_original_commit() {
     let clock = Arc::new(ManualClock::new(0));
-    let fixture = fixture_with_clock(&clock).await;
-    // The session's epoch fence and the committed request fill the tail to
-    // the write stop, and the fold that the request starts parks at its
+    // The open's epoch fence and the committed request fill the tail to the
+    // write stop, and the fold that the request starts parks at its
     // manifest put.
-    seed_wal_tail(
-        fixture.store.inner(),
-        &fixture.namespace_id,
-        MAX_UNFOLDED_WAL_OBJECTS - 2,
-    )
-    .await;
+    let fixture = fixture_with_clock(&clock, MAX_UNFOLDED_WAL_OBJECTS - 2).await;
     fixture.store.block_next();
     let committed = || CommitCandidate::new(create_directory_request("committed", "committed"));
     let original = fixture
@@ -575,7 +600,7 @@ async fn a_retry_queued_behind_an_expired_wait_returns_its_original_commit() {
 #[tokio::test]
 async fn a_commit_queued_behind_an_expired_wait_is_refused_after_the_engine_examines_it() {
     let clock = Arc::new(ManualClock::new(0));
-    let fixture = fixture_with_clock(&clock).await;
+    let fixture = fixture_with_clock(&clock, MAX_UNFOLDED_WAL_OBJECTS).await;
     let commit = start_commit_at_the_write_stop(&fixture).await;
     let behind = spawn_commit(
         &fixture.namespace,

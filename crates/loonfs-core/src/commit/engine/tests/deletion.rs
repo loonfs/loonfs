@@ -325,7 +325,9 @@ type TombstoneFailStore = loonfs_test_support::stores::FailStore<LocalFsStore>;
 /// bytes when the put in flight would be applied.
 ///
 /// The session claimed at manifest 3 and committed `alpha`, and the deletion
-/// folded into manifest 4.
+/// folded into manifest 4. The unknown outcome ended that session, so
+/// `engine` is the engine of the next session of the same writer, which
+/// hasn't acquired yet.
 struct UnknownTombstone {
     _directory: tempfile::TempDir,
     namespace_id: NamespaceId,
@@ -338,8 +340,11 @@ struct UnknownTombstone {
 }
 
 impl UnknownTombstone {
-    /// Runs the deletion up to its unknown outcome, and checks that it
-    /// returns `outcome_unknown` and leaves the session without its epoch.
+    /// Runs the deletion up to its unknown outcome, checks that it returns
+    /// `outcome_unknown` and ends the session's epoch, and checks that the
+    /// session's next commit returns `writer_session_closed`. The returned
+    /// value holds the engine of a new session over the same store, which
+    /// hasn't acquired yet.
     async fn new() -> Self {
         use loonfs_objectstore::PutMode;
         use loonfs_test_support::stores::{FailStore, InjectedError, OperationKind};
@@ -390,7 +395,22 @@ impl UnknownTombstone {
         assert_matches!(deleted, Err(CoreError::OutcomeUnknown { .. }));
         assert_matches!(
             *engine.session_status().lock(),
-            WriterSessionStatus::Unacquired
+            WriterSessionStatus::EpochEnded
+        );
+        assert_matches!(
+            engine
+                .publish_batch_alone([create_dir("beta", "beta")], &writer.clock())
+                .await
+                .results
+                .remove(0),
+            Err(CoreError::WriterSessionClosed { .. }),
+            "the session whose epoch ended starts no unit"
+        );
+        // The tests go on in a new session over the same store, which
+        // acquires at its first unit.
+        let engine = NamespaceCommitEngine::new(
+            crate::test_support::namespace_store(Arc::clone(&store), &namespace_id),
+            writer.writer_id.clone(),
         );
         let tombstone = in_flight
             .lock()
@@ -426,14 +446,14 @@ impl UnknownTombstone {
 }
 
 /// Checks that a deletion whose tombstone put has an unknown outcome can't
-/// end the namespace below a commit that the session acknowledged after the
-/// unknown outcome, and that the session doesn't acknowledge commits after
-/// the tombstone is written (API spec, "DELETE /v0/namespaces/{ns}": deletion
-/// linearizes at the manifest put).
+/// end the namespace below a commit that the next session acknowledged after
+/// the unknown outcome, and that the next session doesn't acknowledge commits
+/// after the tombstone is written (API spec, "DELETE /v0/namespaces/{ns}":
+/// deletion linearizes at the manifest put).
 ///
-/// After the unknown outcome (see [`UnknownTombstone`]), the session commits
-/// `gamma`, and the put in flight is written at manifest 5. The session then
-/// tries to commit `delta`.
+/// After the unknown outcome (see [`UnknownTombstone`]), a new session
+/// commits `gamma`, and the put in flight is written at manifest 5. The new
+/// session then tries to commit `delta`.
 #[tokio::test]
 async fn a_late_tombstone_put_never_ends_the_namespace_below_an_acknowledged_commit() {
     let mut unknown = UnknownTombstone::new().await;
@@ -472,12 +492,12 @@ async fn a_late_tombstone_put_never_ends_the_namespace_below_an_acknowledged_com
     assert!(broken.is_empty(), "{broken:#?}");
 }
 
-/// Checks that the session's next commit after a tombstone put with an
-/// unknown outcome claims a new epoch at the tombstone's manifest number, so
-/// the late tombstone put collides with the claim and the namespace stays
+/// Checks that the first commit of a new session after a tombstone put with
+/// an unknown outcome claims a new epoch at the tombstone's manifest number,
+/// so the late tombstone put collides with the claim and the namespace stays
 /// active with the commit.
 #[tokio::test]
-async fn a_commit_after_an_unknown_tombstone_put_claims_the_tombstones_number() {
+async fn a_new_sessions_commit_after_an_unknown_tombstone_put_claims_the_tombstones_number() {
     let mut unknown = UnknownTombstone::new().await;
     let writer = unknown.writer.clone();
 
@@ -503,8 +523,8 @@ async fn a_commit_after_an_unknown_tombstone_put_claims_the_tombstones_number() 
     assert!(!unknown.newest().await.status.is_deleted());
 }
 
-/// Checks that the session's next commit after a tombstone put with an
-/// unknown outcome returns `namespace_deleted` when the late tombstone put
+/// Checks that the first commit of a new session after a tombstone put with
+/// an unknown outcome returns `namespace_deleted` when the late tombstone put
 /// was written before the commit's claim.
 #[tokio::test]
 async fn a_commit_after_a_late_tombstone_is_written_returns_namespace_deleted() {
@@ -532,8 +552,9 @@ async fn a_commit_after_a_late_tombstone_is_written_returns_namespace_deleted() 
 }
 
 /// Checks that a retry of a deletion whose tombstone put has an unknown
-/// outcome claims a new epoch at the tombstone's manifest number and
-/// publishes its own tombstone, so the late tombstone put collides.
+/// outcome, sent in a new session, claims a new epoch at the tombstone's
+/// manifest number and publishes its own tombstone, so the late tombstone
+/// put collides.
 #[tokio::test]
 async fn a_retried_deletion_after_an_unknown_tombstone_put_claims_and_deletes() {
     let mut unknown = UnknownTombstone::new().await;

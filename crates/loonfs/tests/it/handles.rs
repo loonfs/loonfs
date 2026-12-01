@@ -544,10 +544,6 @@ fn a_failed_fold_preserves_the_write_stop_until_the_store_recovers() {
             .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
-        let namespace = writer
-            .open_namespace(&namespace_id)
-            .await
-            .expect("open namespace");
         // The seed leaves room for a few commits below the write stop. The
         // first of them starts the session's fold, which fails, and the rest
         // check that commits continue after a failed fold.
@@ -564,6 +560,12 @@ fn a_failed_fold_preserves_the_write_stop_until_the_store_recovers() {
         .append_wal_objects(seed_wal_objects)
         .await
         .expect("seed WAL tail over the fold trigger and below the write stop");
+        // The open claims after the seed's writer, so the seed doesn't fence
+        // the session.
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace");
 
         failing.fail_all();
         for round in 0..rounds {
@@ -660,6 +662,9 @@ fn an_over_limit_commit_at_the_write_stop_is_refused_without_waiting_for_a_fold(
     });
 }
 
+/// Checks that a commit whose WAL object crosses the fold threshold returns
+/// while the fold it starts is parked at its manifest put, and that the
+/// released fold publishes a manifest.
 #[test]
 fn a_threshold_crossing_publish_returns_before_its_fold_completes() {
     let temp_dir = tempdir().expect("tempdir");
@@ -679,10 +684,6 @@ fn a_threshold_crossing_publish_returns_before_its_fold_completes() {
             .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
-        let namespace = writer
-            .open_namespace(&namespace_id)
-            .await
-            .expect("open namespace");
         loonfs_core::test_support::NamespaceFixture::new(
             blocking.inner(),
             &namespace_id,
@@ -694,6 +695,12 @@ fn a_threshold_crossing_publish_returns_before_its_fold_completes() {
         .append_wal_objects(wal_tail_object_threshold() - 1)
         .await
         .expect("seed the WAL tail below the fold threshold");
+        // The open claims after the seed's writer, so the seed doesn't fence
+        // the session.
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace");
 
         blocking.block_next();
         let put = tokio::spawn({

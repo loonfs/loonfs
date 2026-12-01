@@ -172,8 +172,8 @@ pub enum GrepReorganizeOutcome {
 /// entry in the namespace's manifests through the writable
 /// [`Namespace`](loonfs::Namespace) that its caller passes to
 /// [`Self::enable`], [`Self::disable`] and [`Self::steps`], so the entry is
-/// published as the namespace's writer session, which claims the namespace
-/// first when it has no writer epoch. A run of steps loads the manifest
+/// published as the namespace's writer session, which claimed the namespace
+/// at its open. A run of steps loads the manifest
 /// that its change builds on from the session's position, so the change and
 /// its publication start from the same manifest. A process other than the
 /// namespace's writer builds the index through a read-only handle with

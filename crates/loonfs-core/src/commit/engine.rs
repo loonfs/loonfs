@@ -66,7 +66,8 @@ pub enum TailSource {
 }
 
 /// Tracks writer state for one namespace session: unacquired, acquired,
-/// permanently fenced, or without a namespace that the store still has.
+/// without its epoch after a put whose outcome is unknown, permanently
+/// fenced, or without a namespace that the store still has.
 ///
 /// Object storage can't reconstruct whether the current session was fenced,
 /// so a runtime keeps the session's engine for as long as the session
@@ -74,10 +75,8 @@ pub enum TailSource {
 /// [`SharedWriterSessionStatus`](crate::commit::session_status::SharedWriterSessionStatus) keeps.
 #[derive(Debug, Default)]
 pub enum WriterSessionStatus {
-    /// No epoch: the session's next publish acquires one with a claim and a
-    /// fence. A new session starts here, and so does a session after a put
-    /// of either of its queues whose outcome is unknown (format spec,
-    /// "Failed and unknown outcomes").
+    /// No epoch yet: a new session starts here, and acquires its epoch once,
+    /// with a claim and a fence, before its first unit.
     #[default]
     Unacquired,
     /// Writer epoch acquired by a claim and a fence, and reused for the
@@ -90,6 +89,12 @@ pub enum WriterSessionStatus {
         /// position follows (see [`SharedWriterSessionStatus::follow`](crate::commit::session_status::SharedWriterSessionStatus::follow)).
         published: Held<LoadedManifest>,
     },
+    /// A put of either of the session's queues had an unknown outcome, which
+    /// ended the session's epoch (format spec, "Failed and unknown
+    /// outcomes"). A session acquires once, so every later unit of the
+    /// session returns `writer_session_closed` without a request to the
+    /// store, and a new session acquires the next epoch.
+    EpochEnded,
     /// Permanent fencing record for this session. Later publishes return
     /// `writer_fenced` without accessing the store. Acquiring a new writer epoch
     /// requires an explicit caller action.
@@ -236,10 +241,11 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
 
     /// Returns where the session's next unit of the commit queue or of the
     /// publication lane starts when the session has its writer epoch, or
-    /// `None` when the session has none, so the unit acquires one first (see
-    /// [`Self::acquire`]). A fenced session returns `writer_fenced`, and a
-    /// session whose namespace is gone returns `namespace_deleted`, each
-    /// without a request to the store.
+    /// `None` when the session hasn't acquired one yet, so the unit acquires
+    /// first (see [`Self::acquire`]). A fenced session returns
+    /// `writer_fenced`, a session whose namespace is gone returns
+    /// `namespace_deleted`, and a session whose epoch ended returns
+    /// `writer_session_closed`, each without a request to the store.
     pub fn kept_start(&self) -> Result<Option<UnitStart>> {
         match &*self.position.lock_session() {
             WriterSessionStatus::Acquired { writer, .. } => {
@@ -247,6 +253,9 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
             }
             WriterSessionStatus::Fenced(fence) => Err(CoreError::WriterFenced(fence.clone())),
             WriterSessionStatus::NamespaceGone => Err(CoreError::NamespaceDeleted {
+                namespace_id: self.namespace.namespace_id.clone(),
+            }),
+            WriterSessionStatus::EpochEnded => Err(CoreError::WriterSessionClosed {
                 namespace_id: self.namespace.namespace_id.clone(),
             }),
             WriterSessionStatus::Unacquired => Ok(None),

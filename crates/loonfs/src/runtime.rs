@@ -291,24 +291,32 @@ impl LoonFs<Writable> {
 
     /// Opens the writer session for `namespace_id` and returns a handle to it.
     ///
-    /// If a handle for this namespace is already open in this runtime, the
-    /// new handle shares its session unless that session is fenced. Opening
-    /// does no store IO and acquires
-    /// no writer epoch; the session's first publish does. The caller owns
-    /// the session from here on (see [`Namespace`]). Fails with
-    /// `writer_session_closed` while a [`Namespace::close`] of this
-    /// namespace's session drains, and with the session's `writer_fenced`
-    /// while a fenced session finishes its work. Once that work ends, opening
-    /// starts a new session even if clones of the old session still exist.
-    /// Fails with `shutting_down` after shutdown begins.
+    /// A new session claims the namespace before the open returns: it
+    /// publishes a manifest with the next writer epoch, writes its fence and
+    /// loads its position, so another writer's session of the namespace is
+    /// fenced. If a handle for this namespace is already open in this
+    /// runtime, the new handle shares its session and claims nothing. The
+    /// caller owns the session from here on (see [`Namespace`]). A call that
+    /// publishes nothing, such as a read, needs no session (see
+    /// [`Self::namespace`]).
+    ///
+    /// Fails with `namespace_not_found` for a namespace that has no manifest
+    /// or is initializing, and with `namespace_deleted` for a deleted one.
+    /// Fails with `writer_session_closed` while a [`Namespace::close`] of
+    /// this namespace's session drains, or while a session that a put with
+    /// an unknown outcome ended finishes its work, and with the session's
+    /// `writer_fenced` while a fenced session finishes its work. Once that
+    /// work ends, opening starts a new session even if clones of the old
+    /// session still exist. Fails with `shutting_down` after shutdown begins.
     pub async fn open_namespace(&self, namespace_id: &NamespaceId) -> Result<Namespace<Writable>> {
-        trace::in_operation_sync(
+        trace::in_operation(
             operation_span!(self.core, "open_namespace", namespace_id),
-            || {
-                let session = self.mode.publisher.open_session(namespace_id)?;
+            async {
+                let session = self.mode.publisher.open_session(namespace_id).await?;
                 Ok(Namespace::open(self, session))
             },
         )
+        .await
     }
 
     /// Waits until this runtime's writer session for `namespace_id`, if
@@ -657,7 +665,8 @@ impl LoonFs<Writable> {
             let source = self
                 .mode
                 .publisher
-                .open_session_for_fold(source_namespace_id)?;
+                .open_session_for_fold(source_namespace_id)
+                .await?;
             source.admit()?.fold(FoldWhen::Always).await?;
             match fork_once().await? {
                 ForkOutcome::Created(created) => Ok(created),

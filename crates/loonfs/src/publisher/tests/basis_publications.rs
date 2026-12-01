@@ -7,7 +7,6 @@
 //! number, while its commits continue.
 
 use super::*;
-use loonfs_core::publish::{UnitBasis, UnitReport};
 use loonfs_objectstore::layout::manifest_no_of;
 use loonfs_test_support::stores::RecordedOperation;
 use loonfs_types::{ExtensionName, ManifestNo};
@@ -597,14 +596,14 @@ async fn the_writers_snapshot_is_not_refused_by_its_own_window_change() {
     fixture.shut_down().await;
 }
 
-/// Checks that a claim waits for an item of the session's publication lane
-/// in flight (`writer_lane` `MC_TwoQueuesClaimWaitsWitness`): a new session
-/// without its writer epoch writes a snapshot's record as an item of its
+/// Checks that a new session's claim comes before every item of its
+/// publication lane: the open of the session publishes the claim's
+/// manifest, the session writes a snapshot's record as an item of its
 /// lane, and a commit that arrives while the record's put is in flight
-/// claims only after the snapshot's verification, so the snapshot isn't
-/// refused by the claim's manifest.
+/// publishes no manifest and is acknowledged before the record's put
+/// returns, so the snapshot isn't refused by a claim's manifest.
 #[tokio::test]
-async fn a_claim_waits_for_a_lane_item_in_flight() {
+async fn a_new_sessions_claim_comes_before_its_lane_items() {
     let fixture = Fixture::new(|builder| builder).await;
     fixture.namespace.fold_wal().await.expect("fold the tail");
     fixture.writer.drain().await.expect("drain");
@@ -622,10 +621,20 @@ async fn a_claim_waits_for_a_lane_item_in_flight() {
     .await
     .expect("build the other writer")
     .with_actor(loonfs_test_support::test_actor());
+    let claim = fixture
+        .current_manifest_no()
+        .await
+        .successor()
+        .expect("next manifest number");
+    fixture.reset_requests();
     let namespace = other
         .open_namespace(&fixture.namespace_id)
         .await
         .expect("open a new session");
+    assert_eq!(fixture.manifest_puts(), [claim], "the open claims");
+    // The fold folds the claim's fence, so the snapshot finds the tail
+    // folded and writes its record on the fold's manifest.
+    namespace.fold_wal().await.expect("fold the claim's fence");
     fixture.reset_requests();
     fixture.snapshot_gate.block_next();
     let snapshotting = namespace.clone();
@@ -636,21 +645,21 @@ async fn a_claim_waits_for_a_lane_item_in_flight() {
     )
     .await
     .expect("the snapshot reaches its record put");
-    let mut commit = std::pin::pin!(namespace.commit_candidate(CommitCandidate::new(
-        create_directory_request("claimed", "claimed")
-    )));
-    assert_matches!(
-        bounded(Duration::from_millis(200), commit.as_mut()).await,
-        Err(_),
-        "the commit's claim waits for the snapshot"
-    );
+    bounded(
+        Duration::from_secs(10),
+        namespace.commit_candidate(CommitCandidate::new(create_directory_request(
+            "claimed", "claimed",
+        ))),
+    )
+    .await
+    .expect("the commit doesn't wait for the snapshot")
+    .expect("the commit commits");
     assert_eq!(
         fixture.manifest_puts(),
         [],
-        "no claim manifest while the snapshot's record put is in flight"
+        "no manifest while the snapshot's record put is in flight"
     );
     fixture.snapshot_gate.release();
-    commit.await.expect("the commit claims and commits");
     bounded(Duration::from_secs(10), snapshot)
         .await
         .expect("the snapshot settles")
@@ -844,14 +853,14 @@ async fn an_advance_a_deletion_and_commits_finish_beside_a_fold() {
     fixture.shut_down().await;
 }
 
-/// Checks that two units that both need a claim claim once: a commit and a
-/// fold of a new session both find the session without its writer epoch.
-/// The commit, which waited for the engine first, claims with the lane and
-/// the engine, and the fold, which waits for the lane meanwhile, then finds
-/// the commit's claim and writes its segments from the position that the
-/// commit kept, without a load, so it folds the commit.
+/// Checks that two opens of a new session at once claim once: the second
+/// open waits for the first open's claim, which waits at its manifest put,
+/// and shares the session. A commit through the session then commits from
+/// the position that the claim kept, and a fold after it writes its
+/// segments from the position that the commit kept, without a load, so it
+/// folds the commit.
 #[tokio::test]
-async fn a_unit_that_waits_for_a_claim_starts_from_the_kept_position() {
+async fn an_open_that_waits_for_a_claim_shares_the_session_and_its_position() {
     let fixture = Fixture::new(|builder| builder).await;
     let other = crate::LoonFs::builder_with_store(
         fixture.snapshot_gate.clone() as SharedStore,
@@ -867,51 +876,62 @@ async fn a_unit_that_waits_for_a_claim_starts_from_the_kept_position() {
     .await
     .expect("build the other writer")
     .with_actor(loonfs_test_support::test_actor());
-    let namespace = other
-        .open_namespace(&fixture.namespace_id)
-        .await
-        .expect("open a new session");
     let claim = fixture
         .current_manifest_no()
         .await
         .successor()
         .expect("next manifest number");
-    let engine = namespace.session().publisher.lock_engine().await;
-    let committing = namespace.clone();
-    let mut commit = tokio::spawn(async move {
-        committing
-            .commit_candidate(CommitCandidate::new(create_directory_request(
-                "claimed", "claimed",
-            )))
-            .await
-    });
-    assert_matches!(
-        bounded(Duration::from_millis(200), &mut commit).await,
-        Err(_),
-        "the commit waits for the engine"
-    );
-    let folding = namespace.clone();
-    let mut fold = tokio::spawn(async move { folding.fold_wal().await });
-    assert_matches!(
-        bounded(Duration::from_millis(200), &mut fold).await,
-        Err(_),
-        "the fold waits for the engine"
-    );
     fixture.reset_requests();
-    drop(engine);
-    let folded = bounded(Duration::from_secs(10), fold)
+    fixture.manifest_gate.block_next();
+    let opening = other.clone();
+    let namespace_id = fixture.namespace_id.clone();
+    let first_open = tokio::spawn(async move { opening.open_namespace(&namespace_id).await });
+    bounded(
+        Duration::from_secs(10),
+        fixture.manifest_gate.wait_until_blocked(),
+    )
+    .await
+    .expect("the first open's claim reaches its manifest put");
+    let opening = other.clone();
+    let namespace_id = fixture.namespace_id.clone();
+    let mut second_open = tokio::spawn(async move { opening.open_namespace(&namespace_id).await });
+    assert_matches!(
+        bounded(Duration::from_millis(200), &mut second_open).await,
+        Err(_),
+        "the second open waits for the first open's claim"
+    );
+    fixture.manifest_gate.release();
+    let namespace = bounded(Duration::from_secs(10), first_open)
+        .await
+        .expect("the first open settles")
+        .expect("join the first open")
+        .expect("the first open claims");
+    let shared = bounded(Duration::from_secs(10), second_open)
+        .await
+        .expect("the second open settles")
+        .expect("join the second open")
+        .expect("the second open shares the session");
+    assert!(
+        std::ptr::eq(namespace.session(), shared.session()),
+        "both opens return the same session"
+    );
+    assert_eq!(fixture.manifest_puts(), [claim], "one claim");
+    let committed = bounded(
+        Duration::from_secs(10),
+        shared.commit_candidate(CommitCandidate::new(create_directory_request(
+            "claimed", "claimed",
+        ))),
+    )
+    .await
+    .expect("the commit settles")
+    .expect("the commit commits");
+    let folded = bounded(Duration::from_secs(10), namespace.fold_wal())
         .await
         .expect("the fold settles")
-        .expect("join the fold")
         .expect("fold");
-    let committed = bounded(Duration::from_secs(10), commit)
-        .await
-        .expect("the commit settles")
-        .expect("join the commit")
-        .expect("the commit commits");
     assert_eq!(
         folded.manifest_head_seq, committed.committed_seq,
-        "the commit claimed, and the fold folds it"
+        "the fold folds the commit"
     );
     let operations = fixture.store.snapshot();
     let wal = wal_prefix(&fixture.namespace_id);
@@ -929,8 +949,8 @@ async fn a_unit_that_waits_for_a_claim_starts_from_the_kept_position() {
     );
     assert_eq!(
         fixture.manifest_puts(),
-        numbers_from(claim, 2),
-        "one claim, then the fold"
+        [claim.successor().expect("next manifest number")],
+        "the fold's manifest after the claim"
     );
     other.shutdown().await.expect("shut down the other writer");
 }
@@ -1031,15 +1051,12 @@ async fn a_fold_writes_its_segments_once_whatever_publishes_before_its_turn() {
 
 /// Checks that a window change that the session's newest published manifest
 /// already has, whose confirmation runs while a commit's unknown outcome ends
-/// the session's writer epoch and the same commit, sent again, claims it
-/// again, finds the claim's manifest after its own and loads the session's
-/// position again without another claim: the session claims once, and the
-/// call returns the unchanged window.
+/// the session, returns `writer_session_closed` and publishes nothing.
 ///
-/// The confirmation keeps no lock of the session, so the commit's claim
-/// doesn't wait for it.
+/// The confirmation keeps no lock of the session, so the commit doesn't
+/// wait for it.
 #[tokio::test]
-async fn a_confirmation_that_finds_the_sessions_own_claim_loads_the_position_without_a_claim() {
+async fn a_confirmation_whose_session_ends_while_it_waits_publishes_nothing() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("confirm-claims").expect("namespace id");
     let store = Arc::new(RecordingStore::new(
@@ -1105,17 +1122,24 @@ async fn a_confirmation_that_finds_the_sessions_own_claim_loads_the_position_wit
     failing.fail_next(1);
     bounded(
         Duration::from_secs(10),
-        commit_again_after_an_unknown_outcome(&namespace.session().publisher, "unknown"),
+        recv_unknown_outcome(
+            admit_commit(
+                &namespace.session().publisher,
+                &namespace_id,
+                create_directory_request("unknown", "unknown"),
+            ),
+            "unknown",
+        ),
     )
     .await
-    .expect("the commit claims while the confirmation waits");
+    .expect("the commit settles while the confirmation waits");
     gate.release();
-    let changed = bounded(Duration::from_secs(10), change)
+    let refused = bounded(Duration::from_secs(10), change)
         .await
         .expect("the window change settles")
         .expect("join the window change")
-        .expect("change the window");
-    assert_eq!(changed.retention_window_ms, Some(retention_window(0).get()));
+        .expect_err("the window change of the ended session");
+    assert_eq!(refused.code(), crate::ErrorCode::WriterSessionClosed);
     let manifests = metadata_manifest_prefix(&namespace_id);
     let manifest_puts = store
         .take()
@@ -1125,102 +1149,6 @@ async fn a_confirmation_that_finds_the_sessions_own_claim_loads_the_position_wit
                 && operation.key().starts_with(&manifests)
         })
         .count();
-    assert_eq!(manifest_puts, 1, "the session claims once");
+    assert_eq!(manifest_puts, 0, "the window change publishes nothing");
     writer.shutdown().await.expect("shut down writer");
-}
-
-/// Checks that a value that a unit computed from the session's own state is
-/// returned only when the session's check confirms a position with the
-/// writer epoch that the session had before the unit ran.
-///
-/// Each run of the unit computes its value under the session's epoch, and
-/// then a commit's WAL put ends with an unknown outcome, which ends the
-/// epoch, and the same commit, sent again, claims a new epoch and loads a
-/// new position.
-/// The check then confirms that new position, so the session runs the unit
-/// once more. A second value that rests on the store is returned, and a
-/// second value from the session's own state, which the check doesn't
-/// confirm either, returns `store_contention` instead.
-#[tokio::test]
-async fn a_value_confirmed_under_a_newer_epoch_is_computed_again() {
-    for second_from_store in [true, false] {
-        let value = computed_twice_under_new_epochs(second_from_store).await;
-        match second_from_store {
-            true => assert_eq!(value.expect("the unit's value"), "second"),
-            false => assert_eq!(
-                value.expect_err("the second value isn't confirmed").code(),
-                crate::ErrorCode::StoreContention
-            ),
-        }
-    }
-}
-
-/// Runs a unit through [`NamespacePublisher::run_confirmed`] whose every run
-/// ends the session's epoch before it returns its value, and whose second
-/// run's value rests on the store when `second_from_store` is true, and on
-/// the session's state under the epoch that the run started with otherwise,
-/// and returns what the session returns.
-async fn computed_twice_under_new_epochs(second_from_store: bool) -> crate::Result<&'static str> {
-    let directory = tempdir().expect("tempdir");
-    let namespace_id = NamespaceId::parse("confirm-epoch").expect("namespace id");
-    let failing = Arc::new(
-        FailStore::new(
-            Arc::new(LocalFsStore::new(directory.path()).expect("store")),
-            KeyPredicate::prefix(wal_prefix(&namespace_id)),
-            OperationSelector::PutCreateIfAbsent,
-            InjectedError::Transport("lost acknowledgment".into()),
-        )
-        .apply_then_fail(),
-    );
-    let writer =
-        crate::LoonFs::builder_with_store(failing.clone() as SharedStore, crate::Context::Service)
-            .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
-            .config(crate::RuntimeConfig {
-                min_publish_interval_ms: 0,
-                ..crate::RuntimeConfig::default()
-            })
-            .build()
-            .await
-            .expect("build writer")
-            .with_actor(loonfs_test_support::test_actor());
-    writer
-        .create_namespace(&namespace_id)
-        .await
-        .expect("create namespace");
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
-    namespace
-        .commit_candidate(CommitCandidate::new(create_directory_request(
-            "first", "first",
-        )))
-        .await
-        .expect("the session's first commit");
-    let publisher = namespace.session().publisher.clone();
-    let runs = std::sync::atomic::AtomicUsize::new(0);
-    let (runs, failing, publisher_ref) = (&runs, &failing, &publisher);
-    let value: crate::Result<&str> = publisher
-        .run_confirmed(move || async move {
-            let writer_epoch = publisher_ref
-                .current_position()
-                .expect("the session's position before the run")
-                .read_basis()
-                .head()
-                .writer_epoch;
-            let session = UnitBasis::Session { writer_epoch };
-            let (name, value, basis) = match runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            {
-                0 => ("unknown", "first", session),
-                _ if second_from_store => ("unknown-again", "second", UnitBasis::Store),
-                _ => ("unknown-again", "second", session),
-            };
-            failing.fail_next(1);
-            commit_again_after_an_unknown_outcome(publisher_ref, name).await;
-            Ok(UnitReport { value, basis })
-        })
-        .await;
-    assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 2);
-    writer.shutdown().await.expect("shut down writer");
-    value
 }

@@ -38,10 +38,6 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
     let namespace_id = namespace_id("cold-diff-page");
     let actor = loonfs_test_support::test_actor();
     let writer = writer(store.clone(), "cold-diff-writer").await;
-    let maintenance = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
     writer
         .create_namespace(&namespace_id)
         .await
@@ -50,6 +46,7 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace");
+    let maintenance = namespace_writer.clone();
     namespace_writer
         .create_directory("/files")
         .await

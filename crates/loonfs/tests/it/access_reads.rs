@@ -641,10 +641,8 @@ async fn every_read_of_a_deleted_namespace_returns_namespace_deleted_for_any_sub
             .with_context(subject(principal).into())
             .namespace(&namespace_id);
         let writable = observer
-            .open_namespace(&namespace_id)
-            .await
-            .expect("open namespace")
-            .with_context(subject(principal).into());
+            .with_context(subject(principal).into())
+            .namespace(&namespace_id);
         let ttl_ms = std::num::NonZeroU64::new(60_000).expect("ttl");
         let errors = [
             ("read_view", reader.read_view().await.err()),
@@ -697,10 +695,7 @@ async fn every_read_of_a_deleted_namespace_returns_namespace_deleted_for_any_sub
         }
     }
 
-    let service = observer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
+    let service = observer.namespace(&namespace_id);
     let ttl_ms = std::num::NonZeroU64::new(60_000).expect("ttl");
     assert_eq!(
         service

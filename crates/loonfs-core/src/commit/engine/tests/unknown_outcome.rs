@@ -51,27 +51,29 @@ fn holding_store(
     (store, last)
 }
 
-/// Checks that a writer session whose WAL put has an unknown outcome claims
-/// a new epoch and writes a fence at its next publication, so its own put
-/// can't leave an emptied number at the session's next WAL number (format
-/// spec, "Publication and group commit").
+/// Checks that a writer session whose WAL put has an unknown outcome ends,
+/// so its next publication returns `writer_session_closed`, and that a new
+/// session of the same writer claims a new epoch and writes a fence at its
+/// first publication, so the old session's put can't leave an emptied number
+/// at the new session's next WAL number (format spec, "Publication and group
+/// commit").
 ///
 /// The put of `beta` at WAL 3 loses its acknowledgment and stays in flight
-/// at the provider. The session's next publication, of `gamma`, claims and
-/// then stalls before its first WAL put, the fence. Meanwhile the put of
+/// at the provider. The new session's first publication, of `gamma`, claims
+/// and then stalls before its first WAL put, the fence. Meanwhile the put of
 /// `beta` is written at 3, a fold covers 3, and a collection that runs after
 /// the grace window deletes the commit object at 3. A session that planned
 /// `gamma` from a fresh discovery would plan it at 3, and its put there
-/// would succeed and acknowledge a commit that no reader replays. A session
-/// without its epoch puts the fence first, and the check after that put
-/// finds the fold's manifest of the claim's epoch, published after the
-/// claim, so `gamma` returns `namespace_corrupt` and no commit is
-/// acknowledged at that number.
+/// would succeed and acknowledge a commit that no reader replays. The new
+/// session puts the fence first, and the check after that put finds the
+/// fold's manifest of the claim's epoch, published after the claim, so
+/// `gamma` returns `namespace_corrupt` and no commit is acknowledged at that
+/// number.
 ///
 /// With one writer per namespace a store can't get into this state, because
 /// only the claim's own session publishes under its epoch and it publishes
 /// nothing between its claim and its fence. The test plants the fold's
-/// manifest and the collection's deletion, and checks that the session
+/// manifest and the collection's deletion, and checks that the new session
 /// returns `namespace_corrupt` for a store in that state.
 #[tokio::test]
 async fn a_stalled_put_after_an_unknown_outcome_is_never_written_at_an_emptied_number() {
@@ -105,9 +107,10 @@ async fn a_stalled_put_after_an_unknown_outcome_is_never_written_at_an_emptied_n
         .expect("lock")
         .take()
         .expect("the put of beta");
+    let mut next = assert_the_session_ends(&mut engine, &writer).await;
 
     let gamma = publish_while_the_put_is_written_and_collected(
-        &mut engine,
+        &mut next,
         &store,
         &directory,
         &local,
@@ -121,6 +124,30 @@ async fn a_stalled_put_after_an_unknown_outcome_is_never_written_at_an_emptied_n
         Err(CoreError::NamespaceCorrupt(message)) if message.contains("after the claim manifest")
     );
     assert_readable(&local, &namespace_id, &["alpha", "beta"]).await;
+}
+
+/// Checks that `engine`'s session has ended its epoch after a put whose
+/// outcome is unknown, and that its next commit returns
+/// `writer_session_closed`. Returns the engine of a new session of the same
+/// writer over the same store, which acquires at its first unit.
+async fn assert_the_session_ends<S: ObjectStore + Clone>(
+    engine: &mut NamespaceCommitEngine<S>,
+    writer: &WriterAt,
+) -> NamespaceCommitEngine<S> {
+    assert_matches!(
+        *engine.position.lock_session(),
+        WriterSessionStatus::EpochEnded,
+        "the session has no epoch"
+    );
+    let closed = engine
+        .publish_batch_alone(vec![create_dir("closed", "closed")], &writer.clock())
+        .await;
+    assert_matches!(
+        closed.results.as_slice(),
+        [Err(CoreError::WriterSessionClosed { .. })],
+        "the session starts no unit"
+    );
+    NamespaceCommitEngine::new(engine.namespace.clone(), engine.writer_id.clone())
 }
 
 /// Publishes `name` while the session's first WAL put is held. Meanwhile
@@ -200,13 +227,14 @@ async fn assert_readable(local: &LocalFsStore, namespace_id: &NamespaceId, names
 }
 
 /// Checks that a caller that drops the session's publish future while its
-/// WAL put is in flight leaves the session without its epoch, so the put
-/// can't be written at a number that the session's next commit uses after a
+/// WAL put is in flight leaves the session without its epoch, so the
+/// session's next commit returns `writer_session_closed`, and the put can't
+/// be written at a number that a new session's commit uses after a
 /// collection empties it.
 ///
 /// The put of `beta` is held before the store sees it, and the caller drops
-/// the future. The session's next publication, of `gamma`, claims and then
-/// stalls before its fence put while the put of `beta` is written at 3,
+/// the future. A new session's first publication, of `gamma`, claims and
+/// then stalls before its fence put while the put of `beta` is written at 3,
 /// folded and collected. A session that kept its epoch would plan `gamma`
 /// at 3 and acknowledge a commit that no reader replays. The check after
 /// the claim's fence finds the fold's manifest of the claim's epoch instead,
@@ -248,15 +276,10 @@ async fn a_dropped_publish_future_leaves_the_session_without_its_epoch() {
         .expect("lock")
         .take()
         .expect("the put of beta");
+    let mut next = assert_the_session_ends(&mut engine, &writer).await;
 
     let gamma = publish_while_the_put_is_written_and_collected(
-        &mut engine,
-        &store,
-        &directory,
-        &local,
-        &writer,
-        in_flight,
-        "gamma",
+        &mut next, &store, &directory, &local, &writer, in_flight, "gamma",
     )
     .await;
     assert_matches!(
@@ -358,9 +381,11 @@ async fn commit_ids_after(
     objects
 }
 
-/// Checks that a lone writer session whose fence put after an unknown
-/// outcome also loses its acknowledgment isn't fenced by itself. Its next
-/// publication claims again and puts a fence, and its commit is readable.
+/// Checks that a lone writer isn't fenced by its own fence put whose
+/// acknowledgment is lost. After a WAL put with an unknown outcome ends the
+/// first session, a second session claims, and the acknowledgment of its
+/// fence put is lost too, so the second session never acquires. A third
+/// session claims, puts a fence and commits, and its commit is readable.
 #[tokio::test]
 async fn a_lost_fence_acknowledgment_never_fences_a_lone_writer() {
     let directory = tempdir().expect("tempdir");
@@ -388,9 +413,11 @@ async fn a_lost_fence_acknowledgment_never_fences_a_lone_writer() {
             _
         )))]
     );
-    // The next WAL put is the fence, and its acknowledgment is lost too.
+    let mut second = assert_the_session_ends(&mut engine, &writer).await;
+    // The second session's first WAL put is its fence, and its
+    // acknowledgment is lost too.
     store.fail_next(1);
-    let fence_lost = engine
+    let fence_lost = second
         .publish_batch_alone(vec![create_dir("gamma", "gamma")], &writer.clock())
         .await;
     assert_eq!(
@@ -400,7 +427,20 @@ async fn a_lost_fence_acknowledgment_never_fences_a_lone_writer() {
             .code(),
         ErrorCode::OutcomeUnknown
     );
-    let gamma = engine
+    // The fence put was the second session's acquisition, so the second
+    // session never acquired, as an open whose claim fails leaves no
+    // session. A third session of the same writer claims again.
+    assert_matches!(
+        *second.position.lock_session(),
+        WriterSessionStatus::Unacquired,
+        "the second session never acquired"
+    );
+    drop(second);
+    let mut third = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        writer.writer_id.clone(),
+    );
+    let gamma = third
         .publish_batch_alone(vec![create_dir("gamma", "gamma")], &writer.clock())
         .await;
     gamma.results[0]
@@ -409,13 +449,14 @@ async fn a_lost_fence_acknowledgment_never_fences_a_lone_writer() {
     assert_readable(&local, &namespace_id, &["alpha", "gamma"]).await;
 }
 
-/// Checks that a session whose WAL put had an unknown outcome takes the
-/// namespace back from a writer that took it over in the meantime. The
-/// session has no epoch after the unknown outcome, so its next publication
-/// claims the epoch after the takeover's, writes a fence and commits, and
-/// the other writer is fenced (format spec, "Writer ownership").
+/// Checks that after a session's WAL put had an unknown outcome, which ends
+/// the session, a new session of the same writer takes the namespace back
+/// from a writer that took it over in the meantime. The new session's first
+/// publication claims the epoch after the takeover's, writes a fence and
+/// commits, and the other writer is fenced (format spec, "Writer
+/// ownership").
 #[tokio::test]
-async fn a_session_whose_put_was_unknown_acquires_past_a_takeover() {
+async fn a_new_session_after_an_unknown_put_acquires_past_a_takeover() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let local = LocalFsStore::new(directory.path()).expect("store");
@@ -456,10 +497,11 @@ async fn a_session_whose_put_was_unknown_acquires_past_a_takeover() {
         other => panic!("writer b has its epoch: {other:?}"),
     };
 
-    publish_one(&mut engine, &writer, "gamma").await;
-    let reacquired = match &*engine.position.lock_session() {
+    let mut next = assert_the_session_ends(&mut engine, &writer).await;
+    publish_one(&mut next, &writer, "gamma").await;
+    let reacquired = match &*next.position.lock_session() {
         WriterSessionStatus::Acquired { writer, .. } => writer.writer_epoch,
-        other => panic!("the session acquires the writer epoch back: {other:?}"),
+        other => panic!("the new session acquires the writer epoch back: {other:?}"),
     };
     assert!(reacquired > takeover_epoch, "{reacquired:?}");
     assert_readable(&local, &namespace_id, &["alpha", "gamma"]).await;
@@ -587,41 +629,40 @@ async fn session_after_alpha<'s, S: ObjectStore>(
     engine
 }
 
-/// Checks that the session's next publication after a lane item's put whose
-/// outcome is unknown acquires a new epoch and commits: the session has no
-/// epoch and no position, and `beta` is readable with `alpha`.
-async fn assert_the_next_publication_acquires(
-    engine: &mut NamespaceCommitEngine<impl ObjectStore>,
+/// Checks that a lane item's put whose outcome is unknown ends the session:
+/// the session has no epoch and no position, and its next commit returns
+/// `writer_session_closed`. Then checks that a new session of the same
+/// writer acquires a new epoch at its first commit, and that `beta` is
+/// readable with `alpha`.
+async fn assert_the_session_ends_and_a_new_session_acquires<S: ObjectStore + Clone>(
+    engine: &mut NamespaceCommitEngine<S>,
     local: &LocalFsStore,
     namespace_id: &NamespaceId,
     writer: &WriterAt,
 ) {
-    assert_matches!(
-        *engine.position.lock_session(),
-        WriterSessionStatus::Unacquired,
-        "the session has no epoch"
-    );
     assert!(
         engine.writer_position().is_none(),
         "the session has no position"
     );
+    let mut next = assert_the_session_ends(engine, writer).await;
     let before = newest_epoch(local, namespace_id).await;
-    publish_one(engine, writer, "beta").await;
+    publish_one(&mut next, writer, "beta").await;
     assert!(
         newest_epoch(local, namespace_id).await > before,
-        "the session's next commit acquires"
+        "the new session's first commit acquires"
     );
     assert_readable(local, namespace_id, &["alpha", "beta"]).await;
 }
 
 /// Checks that a fold whose manifest put has an unknown outcome ends the
-/// session's epoch and drops its position, and that the session's next
-/// publication acquires (`writer_lane` `MC_TwoQueuesNoReleaseAroundManifestPut`,
-/// `lane_two_folds` `MC_KeepPositionOnUnknown`). A position kept at the
-/// fold's starting manifest could be one manifest behind the late put, so a
-/// deletion from it would fold WAL objects again.
+/// session and drops its position, and that a new
+/// session's first publication acquires (`writer_lane`
+/// `MC_TwoQueuesNoReleaseAroundManifestPut`, `lane_two_folds`
+/// `MC_KeepPositionOnUnknown`). A position kept at the fold's starting
+/// manifest could be one manifest behind the late put, so a deletion from it
+/// would fold WAL objects again.
 #[tokio::test]
-async fn an_unknown_manifest_outcome_drops_the_epoch_and_the_position_and_the_next_publication_acquires(
+async fn an_unknown_manifest_outcome_ends_the_session_and_drops_its_position_and_a_new_session_acquires(
 ) {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
@@ -640,13 +681,15 @@ async fn an_unknown_manifest_outcome_drops_the_epoch_and_the_position_and_the_ne
         engine.fold().await.map(|folded| folded.response),
         Err(CoreError::OutcomeUnknown { .. })
     );
-    assert_the_next_publication_acquires(&mut engine, &local, &namespace_id, &writer).await;
+    assert_the_session_ends_and_a_new_session_acquires(&mut engine, &local, &namespace_id, &writer)
+        .await;
 }
 
 /// Checks that a fold whose manifest put succeeds but whose boundary read
 /// after the put fails has an unknown outcome, which ends the session's
-/// epoch, because the session can't tell whether the manifest counts
-/// (`writer_lane` `MC_LoadCompareBoundaryReadKnown`).
+/// epoch and the session, because the session can't tell whether the
+/// manifest counts (`writer_lane` `MC_LoadCompareBoundaryReadKnown`), and
+/// that a new session acquires.
 #[tokio::test]
 async fn a_failed_boundary_read_after_a_written_put_is_an_unknown_outcome() {
     let directory = tempdir().expect("tempdir");
@@ -675,7 +718,8 @@ async fn a_failed_boundary_read_after_a_written_put_is_an_unknown_outcome() {
         folded_no,
         "the fold's manifest put was written"
     );
-    assert_the_next_publication_acquires(&mut engine, &local, &namespace_id, &writer).await;
+    assert_the_session_ends_and_a_new_session_acquires(&mut engine, &local, &namespace_id, &writer)
+        .await;
 }
 
 /// Returns the number of the namespace's newest manifest.
@@ -694,7 +738,8 @@ async fn newest_manifest_no(
 /// Checks that a caller that drops a fold's future while the fold's
 /// manifest put is in flight leaves the session without its epoch and
 /// without a position, because the put can still be written at its number,
-/// and that the session's next publication acquires (`commit_outcome`
+/// so the session's next commit returns `writer_session_closed`, and that a
+/// new session's first publication acquires (`commit_outcome`
 /// `MC_ReleaseOnOutcome`).
 #[tokio::test]
 async fn a_dropped_manifest_put_future_leaves_the_session_without_its_epoch() {
@@ -718,109 +763,61 @@ async fn a_dropped_manifest_put_future_leaves_the_session_without_its_epoch() {
         }
     }
     store.release();
-    assert_the_next_publication_acquires(&mut engine, &local, &namespace_id, &writer).await;
+    assert_the_session_ends_and_a_new_session_acquires(&mut engine, &local, &namespace_id, &writer)
+        .await;
 }
 
-/// Who folds the tail in
-/// [`a_fold_whose_session_acquires_before_its_turn_builds_on_the_claim`]
-/// between the fold's writes and its turn.
-#[derive(Debug, Clone, Copy)]
-enum FoldBeforeTurn {
-    /// Nobody: the session's own claim is the only manifest in between.
-    Nobody,
-    /// Another writer claims the namespace and folds the tail first.
-    AnotherWriter,
-}
-
-/// Checks a fold whose session loses its writer epoch between the fold's
-/// writes and its turn, so the turn acquires first. With no other writer, the
-/// claim keeps the folded WAL number that the fold started from, the fold
-/// publishes over its own claim manifest, and a reader sees every commit
-/// that was written.
-/// When another writer claimed and folded the tail first, the session's
-/// claim builds on that fold, and the fold publishes nothing and returns the
-/// claim manifest, which covers its tail.
+/// Checks that a fold whose session's epoch ends between the fold's writes
+/// and its turn gets no turn: the turn returns `writer_session_closed`, and
+/// the fold publishes nothing.
 #[tokio::test]
-async fn a_fold_whose_session_acquires_before_its_turn_builds_on_the_claim() {
-    for before in [FoldBeforeTurn::Nobody, FoldBeforeTurn::AnotherWriter] {
-        let directory = tempdir().expect("tempdir");
-        let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-        let local = LocalFsStore::new(directory.path()).expect("store");
-        let (store, _) = holding_store(&directory, &namespace_id);
-        let writer = context("writer-a");
-        crate::test_support::NamespaceFixture::new(&local, &namespace_id, &writer)
-            .create()
-            .await
-            .expect("bootstrap");
-        let mut engine = NamespaceCommitEngine::new(
-            crate::test_support::namespace_store(&store, &namespace_id),
-            writer.writer_id.clone(),
-        );
-        publish_one(&mut engine, &writer, "alpha").await;
-        let position = engine.writer_position().expect("the position after alpha");
-        let clock = writer.clock();
-        let crate::manifest::FoldWriteOutcome::Written(writes) = engine
-            .namespace
-            .write_fold_segments(&position, &clock)
-            .await
-            .expect("the fold's writes")
-        else {
-            panic!("the tail has a commit to fold");
-        };
-        store.fail_next(1);
-        let lost = engine
-            .publish_batch_alone(vec![create_dir("beta", "beta")], &writer.clock())
-            .await;
-        assert_matches!(
-            lost.results.as_slice(),
-            [Err(CoreError::WalPublish(WalPublishError::OutcomeUnknown(
-                _
-            )))]
-        );
-        if let FoldBeforeTurn::AnotherWriter = before {
-            crate::test_support::namespace_store(&local, &namespace_id)
-                .fold_as_test_writer()
-                .await
-                .expect("another writer folds");
-        }
-        let lane = engine.publication_lane();
-        let mut guard = lane.lock().await;
-        let turn = engine
-            .lane_turn(&mut guard)
-            .await
-            .expect("the turn acquires");
-        let claim = turn.basis().manifest_no();
-        let folded = engine
-            .namespace
-            .publish_fold_in_turn(turn, writes, &clock)
-            .await
-            .expect("the fold's turn");
-        drop(guard);
-        match before {
-            FoldBeforeTurn::Nobody => {
-                assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
-                assert_eq!(
-                    Some(folded.response.manifest_no),
-                    claim.successor().ok(),
-                    "the fold publishes over its session's claim"
-                );
-                // The put of `beta` failed before it reached the store.
-                assert_readable(&local, &namespace_id, &["alpha"]).await;
-            }
-            FoldBeforeTurn::AnotherWriter => {
-                assert_eq!(folded.response.outcome, FoldWalOutcome::AlreadyCurrent);
-                assert_eq!(folded.response.manifest_no, claim);
-                assert_eq!(
-                    crate::test_support::namespace_store(&local, &namespace_id)
-                        .load_current_manifest()
-                        .await
-                        .expect("current manifest")
-                        .payload()
-                        .manifest_no,
-                    claim,
-                    "the fold publishes nothing"
-                );
-            }
-        }
-    }
+async fn a_fold_whose_session_ends_before_its_turn_publishes_nothing() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let local = LocalFsStore::new(directory.path()).expect("store");
+    let (store, _) = holding_store(&directory, &namespace_id);
+    let writer = context("writer-a");
+    crate::test_support::NamespaceFixture::new(&local, &namespace_id, &writer)
+        .create()
+        .await
+        .expect("bootstrap");
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        writer.writer_id.clone(),
+    );
+    publish_one(&mut engine, &writer, "alpha").await;
+    let position = engine.writer_position().expect("the position after alpha");
+    let clock = writer.clock();
+    let crate::manifest::FoldWriteOutcome::Written(_writes) = engine
+        .namespace
+        .write_fold_segments(&position, &clock)
+        .await
+        .expect("the fold's writes")
+    else {
+        panic!("the tail has a commit to fold");
+    };
+    store.fail_next(1);
+    let lost = engine
+        .publish_batch_alone(vec![create_dir("beta", "beta")], &writer.clock())
+        .await;
+    assert_matches!(
+        lost.results.as_slice(),
+        [Err(CoreError::WalPublish(WalPublishError::OutcomeUnknown(
+            _
+        )))]
+    );
+    let manifest_no = newest_manifest_no(&local, &namespace_id).await;
+    let lane = engine.publication_lane();
+    let mut guard = lane.lock().await;
+    assert_matches!(
+        engine.lane_turn(&mut guard).await,
+        Err(CoreError::WriterSessionClosed { .. }),
+        "the fold gets no turn"
+    );
+    drop(guard);
+    assert_eq!(
+        newest_manifest_no(&local, &namespace_id).await,
+        manifest_no,
+        "the fold publishes nothing"
+    );
 }

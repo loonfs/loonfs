@@ -104,18 +104,41 @@ async fn a_namespace_created_without_a_window_has_the_runtimes_default_window() 
     );
 }
 
+/// Checks that the open of a new session claims the namespace: the open puts
+/// the claim manifest at the next manifest number with the next writer epoch
+/// and puts its fence at the first WAL number, and the first commit after the
+/// open puts only its own WAL object and keeps the epoch.
 #[tokio::test]
-async fn opening_does_no_store_io_and_the_first_publish_acquires_the_epoch() {
+async fn opening_claims_the_epoch_and_the_first_commit_sends_only_its_wal_put() {
     let temp_dir = tempdir().expect("tempdir");
     let recording = Arc::new(RecordingStore::new(
         LocalFsStore::new(temp_dir.path()).expect("create store"),
         KeyPredicate::any(),
     ));
     let store: SharedObjectStore = recording.clone();
-    let writer = writer(store.clone(), "cheap-open").await;
-    let namespace_id = NamespaceId::parse("cheap-open").expect("namespace id");
+    let writer = writer(store.clone(), "claiming-open").await;
+    let namespace_id = NamespaceId::parse("claiming-open").expect("namespace id");
     create_namespace(&writer, &namespace_id).await;
     let created = writer_epoch(&store, &namespace_id).await;
+    let created_manifest_no = stored_state(&store, &namespace_id)
+        .await
+        .current_manifest_no
+        .expect("the created namespace has a manifest");
+    let claim_manifest = loonfs_objectstore::keys::metadata_manifest_object(
+        &namespace_id,
+        &created_manifest_no
+            .successor()
+            .expect("next manifest number"),
+    );
+    let puts = |operations: &[RecordedOperation]| {
+        operations
+            .iter()
+            .filter_map(|operation| match operation {
+                RecordedOperation::Put { key, .. } => Some(key.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
 
     recording.reset();
     let namespace = writer
@@ -123,13 +146,34 @@ async fn opening_does_no_store_io_and_the_first_publish_acquires_the_epoch() {
         .await
         .expect("open namespace");
     let operations = recording.take();
-    assert!(operations.is_empty(), "opening touched {operations:?}");
-    assert_eq!(writer_epoch(&store, &namespace_id).await, created);
+    assert_eq!(
+        puts(&operations),
+        vec![
+            claim_manifest,
+            crate::common::wal_key(&namespace_id, loonfs_types::WalNo(1)),
+        ],
+        "the open puts the claim manifest and then the fence: {operations:?}"
+    );
+    assert_eq!(writer_epoch(&store, &namespace_id).await, created + 1);
 
+    recording.reset();
     namespace
         .create_directory("/first")
         .await
         .expect("first publish");
+    let operations = recording.take();
+    let commit_wal = crate::common::wal_key(&namespace_id, loonfs_types::WalNo(2));
+    assert!(
+        matches!(
+            operations.as_slice(),
+            [RecordedOperation::Put {
+                key,
+                mode: loonfs_objectstore::PutMode::CreateIfAbsent,
+                ..
+            }] if *key == commit_wal
+        ),
+        "the first commit after the open sends its WAL put and no claim: {operations:?}"
+    );
     assert_eq!(writer_epoch(&store, &namespace_id).await, created + 1);
 }
 
@@ -293,8 +337,8 @@ async fn a_close_whose_fold_fails_ends_the_session_and_reports_the_tail_unfolded
 /// The sessions whose close has nothing to fold.
 #[derive(Debug, Clone, Copy)]
 enum NothingToFold {
-    /// A session that never published, so it has no position.
-    NoPosition,
+    /// A session that only opened, so its tail is its claim's fence.
+    Opened,
     /// A session that another writer fenced.
     Fenced,
     /// A session that deleted its namespace.
@@ -315,17 +359,17 @@ enum Ending {
     Shutdown,
 }
 
-/// Checks that the close of a session without a position, of a fenced
+/// Checks that the close of a session that only opened, of a fenced
 /// session, of a session that deleted its namespace, and of a session whose
-/// tail has no commit sends no store request, so the close neither folds
-/// nor claims, whether the session's handle closes it or the runtime's
-/// shutdown does. A tail without a commit counts as folded, and a session
-/// without a position, a fenced session and a deleted namespace leave the
-/// tail unfolded.
+/// tail has no commit sends no store request after the open's claim, so the
+/// close neither folds nor claims, whether the session's handle closes it or
+/// the runtime's shutdown does. A tail without a commit counts as folded,
+/// such as the tail of a session that only opened, and a fenced session and
+/// a deleted namespace leave the tail unfolded.
 #[tokio::test]
 async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
     let cases = [
-        NothingToFold::NoPosition,
+        NothingToFold::Opened,
         NothingToFold::Fenced,
         NothingToFold::Deleted,
         NothingToFold::FoldedTail,
@@ -349,7 +393,14 @@ async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
             .await
             .expect("open namespace");
         match case {
-            NothingToFold::NoPosition => {}
+            NothingToFold::Opened => {
+                let stored = stored_state(&store, &namespace_id).await;
+                assert_eq!(
+                    (stored.wal_tail_objects, stored.wal_tail_oldest_commit_at_ms),
+                    (1, None),
+                    "the open's fence is the tail"
+                );
+            }
             NothingToFold::Fenced => {
                 namespace
                     .create_directory("/first")
@@ -408,7 +459,9 @@ async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
                             drained_commits: 0,
                             tail_folded: matches!(
                                 case,
-                                NothingToFold::FoldedTail | NothingToFold::FencesOnly
+                                NothingToFold::Opened
+                                    | NothingToFold::FoldedTail
+                                    | NothingToFold::FencesOnly
                             ),
                         }),
                         fenced: matches!(case, NothingToFold::Fenced),
@@ -779,6 +832,9 @@ async fn reopening_after_close_starts_a_new_epoch() {
     assert_eq!(writer_epoch(&store, &namespace_id).await, first_epoch + 1);
 }
 
+/// Checks that a session that another writer's open fences stays fenced for
+/// every later commit until its close, and that an open after the close
+/// starts a new session that takes the next epoch.
 #[tokio::test]
 async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
     let temp_dir = tempdir().expect("tempdir");
@@ -791,19 +847,19 @@ async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
     let handle_a = writer_a
         .open_namespace(&namespace_id)
         .await
-        .expect("open writer A");
-    let handle_b = writer_b
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open writer B");
+        .expect("writer A claims the epoch");
     handle_a
         .create_directory("/a-one")
         .await
-        .expect("writer A acquires the epoch");
+        .expect("writer A commits");
+    let handle_b = writer_b
+        .open_namespace(&namespace_id)
+        .await
+        .expect("writer B takes over");
     handle_b
         .create_directory("/b-one")
         .await
-        .expect("writer B takes over");
+        .expect("writer B commits");
     let taken_over = writer_epoch(&store, &namespace_id).await;
 
     for path in ["/a-two", "/a-three"] {
@@ -819,11 +875,11 @@ async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
     let reopened_a = writer_a
         .open_namespace(&namespace_id)
         .await
-        .expect("reopen writer A");
+        .expect("the reopened session claims a new epoch");
     reopened_a
         .create_directory("/a-four")
         .await
-        .expect("the reopened session acquires a new epoch");
+        .expect("the reopened session commits");
     assert_eq!(writer_epoch(&store, &namespace_id).await, taken_over + 1);
 }
 

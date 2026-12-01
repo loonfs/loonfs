@@ -1948,9 +1948,7 @@ async fn a_round_over_an_open_idle_session_costs_the_due_report_and_the_collecti
         .open(&namespace_id)
         .await
         .expect("open the session");
-    held.put_file("/note.txt", b"note")
-        .await
-        .expect("claim and commit");
+    held.put_file("/note.txt", b"note").await.expect("commit");
     held.fold_wal().await.expect("the session folds its tail");
     // The first round collects what the seed and the claim left behind, so
     // the round below finds nothing to collect and nothing inside its grace.

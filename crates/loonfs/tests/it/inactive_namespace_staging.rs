@@ -248,9 +248,11 @@ async fn assert_every_staging_commits(harness: &Harness, namespace_id: &Namespac
     }
 }
 
-/// Checks that staging content is refused while a create is interrupted,
-/// before or after the namespace's member entry is written, and succeeds
-/// once a retry finishes the create.
+/// Checks that while a create is interrupted, before or after the
+/// namespace's member entry is written, the open of a writer session and the
+/// upload steps return `namespace_not_found` and write nothing under the
+/// pool's prefix, and that every way of staging content succeeds once a
+/// retry finishes the create.
 #[tokio::test]
 async fn staging_waits_until_an_interrupted_create_finishes() {
     let namespace_id = namespace_id("half");
@@ -270,19 +272,32 @@ async fn staging_waits_until_an_interrupted_create_finishes() {
     for (interruption, failing_keys) in interruptions {
         let harness = open(failing_keys, staging_policy()).await;
         let pool_id = interrupt_create(&harness, &namespace_id).await;
-        let namespace = harness
+        let error = harness
             .writer
             .open_namespace(&namespace_id)
             .await
-            .expect("open namespace");
-
-        assert_every_staging_is_refused(
-            &harness,
-            &namespace,
-            &pool_id,
+            .expect_err("an initializing namespace has no writer session");
+        assert_eq!(
+            error.code(),
             ErrorCode::NamespaceNotFound,
-        )
-        .await;
+            "{interruption}: {error}"
+        );
+        let namespace = harness.writer.namespace(&namespace_id);
+        let uploads = [
+            ("create_upload", namespace.create_upload().await.err()),
+            (
+                "create_direct_put_upload_target",
+                namespace.create_direct_put_upload_target().await.err(),
+            ),
+        ];
+        for (operation, error) in uploads {
+            let error = error.unwrap_or_else(|| panic!("{operation} should be refused"));
+            assert_eq!(
+                error.code(),
+                ErrorCode::NamespaceNotFound,
+                "{interruption}: {operation}: {error}"
+            );
+        }
         assert!(
             staged_objects(&harness.store, &pool_id).await.is_empty(),
             "{interruption}"
@@ -340,25 +355,29 @@ async fn staging_is_refused_after_a_delete() {
 }
 
 /// Checks that content at or under the default inline threshold is prepared
-/// for a namespace that is being created, without a write, and that its
-/// commit returns `namespace_not_found`.
+/// on a session whose namespace is deleted, without a write, and that its
+/// commit returns `namespace_deleted`.
 #[tokio::test]
-async fn inline_content_is_prepared_and_its_commit_is_refused_while_a_create_is_interrupted() {
-    let namespace_id = namespace_id("half");
+async fn inline_content_is_prepared_and_its_commit_is_refused_after_a_delete() {
+    let namespace_id = namespace_id("deleted");
     let harness = open(
-        KeyPredicate::exact(loonfs_objectstore::keys::metadata_manifest_object(
-            &namespace_id,
-            &ManifestNo(2),
-        )),
+        KeyPredicate::new(|_| false),
         loonfs::InlineContentPolicy::default(),
     )
     .await;
-    let pool_id = interrupt_create(&harness, &namespace_id).await;
+    harness
+        .writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("create namespace");
+    let pool_id =
+        loonfs_core::test_support::load_pool_id(harness.store.as_ref(), &namespace_id).await;
     let namespace = harness
         .writer
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace");
+    namespace.delete().await.expect("delete namespace");
 
     let prepared = namespace
         .prepare_content(BYTES)
@@ -368,7 +387,7 @@ async fn inline_content_is_prepared_and_its_commit_is_refused_while_a_create_is_
     let error = namespace
         .put_file_prepared("/f", prepared)
         .await
-        .expect_err("an initializing namespace refuses the commit");
-    assert_eq!(error.code(), ErrorCode::NamespaceNotFound, "{error}");
+        .expect_err("a deleted namespace refuses the commit");
+    assert_eq!(error.code(), ErrorCode::NamespaceDeleted, "{error}");
     assert!(staged_objects(&harness.store, &pool_id).await.is_empty());
 }

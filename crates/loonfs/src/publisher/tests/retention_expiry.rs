@@ -185,7 +185,7 @@ async fn an_advance_orders_the_restores_around_its_pause() {
 
 /// The deletion sequences that a strong listing of the namespace's trash
 /// returns.
-async fn listed_deletions(namespace: &crate::Namespace<crate::Writable>) -> Vec<CommitSeq> {
+async fn listed_deletions(namespace: &crate::Namespace<crate::ReadOnly>) -> Vec<CommitSeq> {
     namespace
         .strong()
         .list_trash()
@@ -222,10 +222,7 @@ async fn a_cached_reader_drops_a_deletion_that_the_writers_advance_expired() {
     namespace.fold_wal().await.expect("fold the deletion");
     let reader_clock = Arc::new(ManualClock::at_system_time());
     let reader = runtime_at(store.clone(), "reader", &reader_clock).await;
-    let reads = reader
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
+    let reads = reader.namespace(&namespace_id);
     assert_eq!(listed_deletions(&reads).await, [deletion_seq]);
 
     writer_clock.advance_ms(crate::GC_GRACE_WINDOW_MS);

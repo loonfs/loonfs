@@ -7,6 +7,11 @@ use loonfs_test_support::stores::{FailStore, InjectedError, MetadataMapStore, Op
 use loonfs_types::ErrorCode;
 use std::assert_matches;
 
+/// Checks that an inline commit whose WAL put lost its acknowledgment ends
+/// the session, and that the request sent again in a new session, after the
+/// commit is folded and its WAL object collected, replays the original commit
+/// from its receipt, as it does after a restart, and that a changed request
+/// with the same commit ID returns `commit_id_reuse_conflict`.
 #[tokio::test]
 async fn inline_retry_after_lost_ack_and_wal_collection_replays_the_original_commit() {
     let (_directory, store, engine, context) = setup().await;
@@ -84,19 +89,30 @@ async fn inline_retry_after_lost_ack_and_wal_collection_replays_the_original_com
     assert_ne!(original.content_ref(), retried_value.content_ref());
     let retry = candidate("lost-ack", vec![retried_value]);
     store.reset();
-    let committed = publish(&mut engine, &context, retry.clone())
+    // The lost acknowledgment ended the session's epoch and the session, so
+    // the session starts no unit, and the retry is sent in a new session.
+    assert_matches!(
+        publish(&mut engine, &context, retry.clone()).await,
+        Err(CoreError::WriterSessionClosed { .. })
+    );
+    assert_no_writes(&store);
+    drop(engine);
+    let mut next = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        context.writer_id.clone(),
+    );
+    let committed = publish(&mut next, &context, retry.clone())
         .await
         .expect("recover the original receipt");
     assert_eq!(committed.committed_seq, CommitSeq(1));
     assert_eq!(committed.committed_at_ms, context.now_ms);
-    // The lost acknowledgment left the session without its epoch, so the
-    // retry claims a new epoch and puts a fence before it finds the receipt,
-    // and it writes no commit.
+    // The new session claims a new epoch and puts a fence before the retry
+    // finds the receipt, and the retry writes no commit.
     assert!(crate::test_support::commit_wal_keys(&store, &namespace_id)
         .await
         .is_empty());
 
-    drop(engine);
+    drop(next);
     let mut restarted = NamespaceCommitEngine::new(
         crate::test_support::namespace_store(&store, &namespace_id),
         context.writer_id.clone(),

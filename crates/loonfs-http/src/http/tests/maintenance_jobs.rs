@@ -197,9 +197,9 @@ async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
 }
 
 /// Checks that, when the runtime's writer sessions don't build, a `metadata`
-/// run over a namespace with a compaction unit due and nothing to fold
-/// returns `caught_up` with no unit and sends no put, and that the due report
-/// still shows the unit due.
+/// run on an open session over a namespace with a compaction unit due and
+/// nothing to fold returns `caught_up` with no unit and sends no put, and
+/// that the due report still shows the unit due.
 #[tokio::test]
 async fn a_metadata_run_that_doesnt_build_reports_only_the_fold_and_the_due_report_shows_the_unit()
 {
@@ -222,6 +222,9 @@ async fn a_metadata_run_that_doesnt_build_reports_only_the_fold_and_the_due_repo
     )
     .await
     .expect("app");
+    // The open claims the namespace, and the run's own puts are counted
+    // after it.
+    let _session = state.namespaces.open(&namespace).await.expect("open");
 
     store.reset();
     let (status, body) = run(&router, &namespace, r#"{"kind":"metadata"}"#).await;
@@ -652,10 +655,10 @@ async fn the_due_report_of_an_idle_namespace_costs_the_same_with_or_without_a_se
 }
 
 /// Checks that, when the runtime's writer sessions don't build, an enable of
-/// an index that another runtime enabled marks no index work, so the request
-/// leaves no session in the table.
+/// an index that another runtime enabled marks no index work on the session
+/// that the request opened.
 #[tokio::test]
-async fn an_enable_that_doesnt_build_leaves_no_session() {
+async fn an_enable_that_doesnt_build_marks_no_index_work() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let namespace = namespace_id("indexed-elsewhere");
@@ -689,8 +692,8 @@ async fn an_enable_that_doesnt_build_leaves_no_session() {
     let uri = format!("/v0/maintenance/namespaces/{namespace}/grep/index/enable");
     let (status, body) = send(&router, "POST", &uri, "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    super::namespaces::wait_until_held(&sessions, &[]).await;
-    assert!(sessions.entry(&namespace).is_none());
+    let entry = sessions.entry(&namespace).expect("the enable's session");
+    assert!(!entry.lock().expect("entry").index_dirty);
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 
@@ -923,33 +926,18 @@ async fn an_install_job_claims_installs_a_builders_unit_and_refuses_it_again() {
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 
-/// Checks that an `install` job whose output is missing returns `refused`
-/// with `output_missing` after the HEADs and before any claim, and that a
-/// body that doesn't decode, a build result of an unknown `kind`, a
-/// compaction result without an input run, a result that lists an input run
-/// or an output twice, a result planned from another namespace, and a body
-/// over the route's limit are refused before any store request.
+/// Checks that a body that doesn't decode, a build result of an unknown
+/// `kind`, a compaction result without an input run, a result that lists an
+/// input run or an output twice, a result planned from another namespace,
+/// and a body over the route's limit are refused before any store request,
+/// so before the job opens a session, and that an `install` job whose output
+/// is missing returns `refused` with `output_missing` and writes nothing.
 #[tokio::test]
 async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_body_before_any_request() {
     let (_directory, store, namespace, router, state, build) = built_unit("refused").await;
     let outputs = output_segments(&build);
     let missing = loonfs_objectstore::keys::metadata_segment_object_key(&outputs[0]);
     store.delete(&missing).await.expect("delete an output");
-
-    store.reset();
-    let (status, refused) = run(&router, &namespace, &install_body(&build)).await;
-    assert_eq!(status, StatusCode::OK, "{refused}");
-    assert_eq!(
-        refused["outcome"],
-        serde_json::json!({
-            "kind": "refused",
-            "reason": {"kind": "output_missing", "object_key": missing}
-        })
-    );
-    assert!(
-        loonfs_test_support::stores::write_keys(&store.snapshot(), &KeyPredicate::any()).is_empty(),
-        "a refusal of the outputs claims nothing"
-    );
 
     // A descriptor repeated until the body passes the route's limit.
     let descriptor = serde_json::to_string(&outputs[0]).expect("encode a descriptor");
@@ -1021,6 +1009,24 @@ async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_body_before_a
             expected.1
         );
     }
+
+    // The open claims the namespace, and the job's own writes are counted
+    // after it.
+    let _session = state.namespaces.open(&namespace).await.expect("open");
+    store.reset();
+    let (status, refused) = run(&router, &namespace, &install_body(&build)).await;
+    assert_eq!(status, StatusCode::OK, "{refused}");
+    assert_eq!(
+        refused["outcome"],
+        serde_json::json!({
+            "kind": "refused",
+            "reason": {"kind": "output_missing", "object_key": missing}
+        })
+    );
+    assert!(
+        loonfs_test_support::stores::write_keys(&store.snapshot(), &KeyPredicate::any()).is_empty(),
+        "a refusal of the outputs writes nothing"
+    );
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 
@@ -1274,8 +1280,7 @@ async fn write_grep_segments(
 /// existing run of a grep entry larger than half the job route's body limit
 /// sends a body far below the limit, because the result keeps the entry's
 /// other runs by their numbers and the run's other segments by their IDs.
-/// The job's session hasn't published, and the install sends one HEAD, for
-/// the added segment, and after the session's claim, one manifest put.
+/// The install sends one HEAD, for the added segment, and one manifest put.
 #[tokio::test]
 async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
     const RUNS: u64 = 40;
@@ -1363,6 +1368,9 @@ async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
     )
     .await
     .expect("app");
+    // The open claims the namespace, and the jobs' own requests are counted
+    // after it.
+    let _session = state.namespaces.open(&namespace).await.expect("open");
     let stale = edited_install_body(&build, |build| {
         build["started_from_change_no"] = serde_json::json!(7);
     });
@@ -1381,8 +1389,8 @@ async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
     );
     assert_eq!(
         requests.len(),
-        4,
-        "the session has no position, so the job loads the current manifest: {requests:?}"
+        CONFIRMED_ENTRY_READ_REQUESTS,
+        "the session confirms its position and reads the entry there: {requests:?}"
     );
     store.reset();
     let (status, response) = run(&router, &namespace, &body).await;
@@ -1399,8 +1407,8 @@ async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
         .count();
     assert_eq!(
         (heads, segment_heads_and_manifest_puts(&store).1),
-        (1, 2),
-        "one HEAD for the added segment, and the claim's put and the install's"
+        (1, 1),
+        "one HEAD for the added segment, and the install's put"
     );
     let changed =
         current_manifest(&store, &namespace).await.extensions[&grep_extension_name()].clone();
@@ -1414,16 +1422,18 @@ async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
 
 /// Checks that an `install` job whose output records another namespace as
 /// its owner returns `refused` with `output_of_another_namespace` and sends
-/// no HEAD, that one to a namespace that doesn't exist, whose outputs don't
-/// exist either, returns `refused` with `output_missing`, because the HEADs
-/// run before the claim, and that one to a deleted namespace whose outputs
-/// exist returns `namespace_deleted` from the claim.
+/// no HEAD, that one to a namespace that doesn't exist returns
+/// `namespace_not_found` from its session's open, and that one to a deleted
+/// namespace whose outputs exist returns `namespace_deleted` from the open.
 #[tokio::test]
 async fn an_install_job_refuses_foreign_outputs_and_meets_a_missing_or_deleted_namespace() {
     let (_directory, store, namespace, router, state, build) = built_unit("foreign").await;
     let foreign = edited_install_body(&build, |build| {
         build["output_segments"][0]["owner_namespace_id"] = serde_json::json!("elsewhere");
     });
+    // The open claims the namespace, and the job's own requests are counted
+    // after it.
+    let session = state.namespaces.open(&namespace).await.expect("open");
     store.reset();
     let (status, refused) = run(&router, &namespace, &foreign).await;
     assert_eq!(status, StatusCode::OK, "{refused}");
@@ -1443,18 +1453,14 @@ async fn an_install_job_refuses_foreign_outputs_and_meets_a_missing_or_deleted_n
             output["owner_namespace_id"] = serde_json::json!("missing");
         }
     });
-    let (status, refused) = run(&router, &missing, &to_missing).await;
-    assert_eq!(status, StatusCode::OK, "{refused}");
-    assert_eq!(refused["outcome"]["reason"]["kind"], "output_missing");
+    let (status, error) = run(&router, &missing, &to_missing).await;
+    assert_eq!(
+        (status, error["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("namespace_not_found")),
+        "{error}"
+    );
 
-    state
-        .runtime
-        .open_namespace(&namespace)
-        .await
-        .expect("open namespace")
-        .delete()
-        .await
-        .expect("delete namespace");
+    session.delete().await.expect("delete namespace");
     let (status, error) = run(&router, &namespace, &install_body(&build)).await;
     assert_eq!(
         (status, error["code"].as_str()),

@@ -119,7 +119,7 @@ async fn a_fenced_commit_returns_writer_fenced_and_the_host_stays_fenced() {
 
 /// Checks that a close drops a fenced session and reports that the host
 /// wasn't the writer, and that the host's next write opens a new session,
-/// whose first publication claims the namespace.
+/// which claims the namespace.
 #[tokio::test]
 async fn a_close_lets_a_fenced_host_claim_the_namespace_again() {
     let (directory, router, state, namespaces) = host("released-host").await;

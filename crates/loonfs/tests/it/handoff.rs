@@ -36,6 +36,10 @@ async fn put_file(namespace: &Namespace<Writable>, path: &str) {
         .expect("publish file");
 }
 
+/// Checks that another node's open while a publish of the first node is
+/// paused at its WAL put fences the first node: the paused publish and every
+/// later publish return `writer_fenced` without a store request, and both
+/// nodes read the first node's first commit and the second node's commit.
 #[tokio::test]
 async fn a_takeover_during_a_paused_publish_fences_the_old_node() {
     let temp_dir = tempdir().expect("tempdir");
@@ -61,10 +65,6 @@ async fn a_takeover_during_a_paused_publish_fences_the_old_node() {
         .open_namespace(&namespace_id)
         .await
         .expect("open writer A");
-    let namespace_writer_b = writer_b
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open writer B");
     namespace_writer_a
         .create_directory("/from-a-first")
         .await
@@ -77,10 +77,14 @@ async fn a_takeover_during_a_paused_publish_fences_the_old_node() {
     });
     failing.inner().wait_until_blocked().await;
 
+    let namespace_writer_b = writer_b
+        .open_namespace(&namespace_id)
+        .await
+        .expect("writer B takes over");
     namespace_writer_b
         .create_directory("/from-b")
         .await
-        .expect("writer B takes over and publishes");
+        .expect("writer B publishes");
     failing.inner().release();
     expect_code(
         parked.await.expect("join writer A publish"),

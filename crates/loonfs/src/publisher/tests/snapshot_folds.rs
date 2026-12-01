@@ -113,8 +113,7 @@ async fn creations_wait_for_a_fold_permit_when_they_fold() {
         })
         .await
         .expect("create the snapshot a fork starts from");
-    let unfolded_tail = wal_tail_objects(store.as_ref(), &unfolded).await;
-    assert!(unfolded_tail > 0);
+    assert!(wal_tail_objects(store.as_ref(), &unfolded).await > 0);
     assert_eq!(wal_tail_objects(store.as_ref(), &folded).await, 0);
 
     let permits = hold_every_fold_permit(&writer).await;
@@ -123,10 +122,13 @@ async fn creations_wait_for_a_fold_permit_when_they_fold() {
     // A snapshot of a tail with a commit folds under its namespace's fold
     // lock, and a fork folds the source's tail into itself without that
     // lock, so the snapshot and the fork of the unfolded namespace both wait
-    // for a permit. A snapshot of the folded namespace, whose session has no
-    // position, has nothing to fold, so it writes its record on the current
+    // for a permit. A snapshot of the folded namespace, whose tail has no
+    // commit, has nothing to fold, so it writes its record on the current
     // manifest without a permit, and only the fork of that namespace waits.
     wait_for_fold_waiters(&writer, 3).await;
+    // The tail of the unfolded namespace holds the seeded objects and the
+    // fence of the claim that the open in `start_creations` made.
+    let unfolded_tail = wal_tail_objects(store.as_ref(), &unfolded).await;
     bounded(
         Duration::from_secs(10),
         writer.fork_namespace_with_options(

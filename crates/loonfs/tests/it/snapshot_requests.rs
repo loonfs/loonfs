@@ -266,10 +266,9 @@ async fn quiet_writer(
     (recording, namespace_id, writer, namespace)
 }
 
-/// Checks that a snapshot in a runtime whose session has no position, of a
+/// Checks that a snapshot without a writer session, in another runtime, of a
 /// namespace whose tail has no commit, writes its record on the current
-/// manifest without a fold or a claim. It pins behaviour that this change
-/// keeps, and it passes before the change too. The pinned requests are the
+/// manifest without a fold or a claim. The pinned requests are the
 /// discovery of the head (a read of the boundary, the manifest listing, a
 /// GET of the newest manifest, and a second read of the boundary), the GET
 /// of the next WAL number that finds the tail empty, the check of the
@@ -281,10 +280,14 @@ async fn a_snapshot_with_no_commit_in_its_tail_writes_its_record_without_a_claim
     let (recording, namespace_id, _writer, _held) = quiet_writer("snapshot-no-tail", true).await;
     let store: SharedObjectStore = recording.clone();
     let other = loonfs::test_support::writer(store.clone(), "snapshot-no-tail-other").await;
-    let session = other.open_namespace(&namespace_id).await.expect("open");
     let epoch = crate::common::writer_epoch(&store, &namespace_id).await;
     recording.reset();
-    session.create_snapshot().await.expect("snapshot");
+    other
+        .namespace(&namespace_id)
+        .create_snapshot_if_folded()
+        .await
+        .expect("snapshot")
+        .expect("the folded tail takes a snapshot");
     let operations = recording.take();
     assert!(
         operations.iter().all(|operation| {
@@ -319,10 +322,10 @@ async fn a_snapshot_with_no_commit_in_its_tail_writes_its_record_without_a_claim
     );
 }
 
-/// Checks that a snapshot in a runtime whose session has no position, of a
-/// namespace whose tail has a commit, claims the namespace and folds the
-/// tail as its writer, so the snapshot's manifest covers the commit, and the
-/// session that wrote the commit is displaced.
+/// Checks that a snapshot in a new session of another runtime, of a
+/// namespace whose tail has a commit, folds the tail as the writer whose
+/// open claimed the namespace, so the snapshot's manifest covers the commit,
+/// and the session that wrote the commit is displaced.
 #[tokio::test]
 async fn a_snapshot_with_a_commit_in_its_tail_claims_and_folds() {
     let (recording, namespace_id, _writer, held) = quiet_writer("snapshot-tail", false).await;
@@ -339,7 +342,7 @@ async fn a_snapshot_with_a_commit_in_its_tail_claims_and_folds() {
     assert_eq!(
         crate::common::writer_epoch(&store, &namespace_id).await,
         epoch + 1,
-        "the snapshot's session claims the namespace"
+        "the snapshot's session claimed the namespace at its open"
     );
     assert_eq!(snapshot.captured_seq, loonfs_types::CommitSeq(1));
     let fenced = held
@@ -374,10 +377,10 @@ async fn refusing_runtime(
     (runtime, publishing)
 }
 
-/// Checks that a snapshot of a namespace with no commit in its tail, whose
-/// first record a newer manifest refuses, takes its second record at the
-/// newer manifest, claims nothing, and lists only that record. It pins
-/// behaviour that this change keeps, and it passes before the change too.
+/// Checks that a snapshot without a writer session, of a namespace with no
+/// commit in its tail, whose first record a newer manifest refuses, takes
+/// its second record at the newer manifest, claims nothing, and lists only
+/// that record.
 ///
 /// The namespace's writer runs in another runtime and publishes a manifest
 /// that folds no WAL object, as its compaction or window change does, just
@@ -391,12 +394,11 @@ async fn a_snapshot_refused_once_succeeds_at_the_newer_manifest() {
     let (other, publishing) =
         refusing_runtime(&recording, &namespace_id, "snapshot-refused-once-other", 1).await;
     let snapshot = other
-        .open_namespace(&namespace_id)
+        .namespace(&namespace_id)
+        .create_snapshot_if_folded()
         .await
-        .expect("open")
-        .create_snapshot()
-        .await
-        .expect("the second record is verified");
+        .expect("the second record is verified")
+        .expect("the folded tail takes a snapshot");
     assert_eq!(publishing.published(), 1);
     let newest = loonfs_core::test_support::namespace_store(store.clone(), &namespace_id)
         .load_current_manifest()
@@ -420,12 +422,11 @@ async fn a_snapshot_refused_once_succeeds_at_the_newer_manifest() {
     );
 }
 
-/// Checks that a snapshot of a namespace with no commit in its tail, whose
-/// record a newer manifest refuses at each verification, gives up after
-/// `MAX_CONTENTION_ATTEMPTS` (8) records with `store_contention`, marks
-/// each refused record deleted, so no snapshot is listed, and claims
-/// nothing. It pins behaviour that this change keeps, and it passes before
-/// the change too.
+/// Checks that a snapshot without a writer session, of a namespace with no
+/// commit in its tail, whose record a newer manifest refuses at each
+/// verification, gives up after `MAX_CONTENTION_ATTEMPTS` (8) records with
+/// `store_contention`, marks each refused record deleted, so no snapshot is
+/// listed, and claims nothing.
 ///
 /// The namespace's writer runs in another runtime and publishes a manifest
 /// that folds no WAL object, as its compaction or window change does, just
@@ -445,10 +446,8 @@ async fn a_snapshot_refused_eight_times_returns_store_contention() {
     )
     .await;
     let error = other
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open")
-        .create_snapshot()
+        .namespace(&namespace_id)
+        .create_snapshot_if_folded()
         .await
         .expect_err("every record is refused");
     assert_eq!(
@@ -548,15 +547,16 @@ async fn runtime_acting_before_record(
     loonfs::test_support::writer(store, name).await
 }
 
-/// Checks that a snapshot whose first record a newer manifest refuses, and
-/// whose retry then finds a commit in the tail, claims the namespace, folds
-/// the tail, and takes the snapshot at the fold, which covers the commit.
+/// Checks that a snapshot without a writer session whose first record a
+/// newer manifest refuses, and whose retry then finds a commit in the tail,
+/// returns no snapshot, claims nothing, and marks the refused record
+/// deleted.
 ///
 /// The namespace's writer runs in another runtime. Before the first
 /// record's put, it commits and folds, which refuses the record, and commits
 /// again, so the retry finds that commit in the tail.
 #[tokio::test]
-async fn a_snapshot_whose_retry_finds_a_commit_in_its_tail_claims_and_folds() {
+async fn a_snapshot_without_a_session_whose_retry_finds_a_commit_in_its_tail_returns_none() {
     let (recording, namespace_id, _writer, held) = quiet_writer("snapshot-retry-tail", true).await;
     let store: SharedObjectStore = recording.clone();
     let epoch = crate::common::writer_epoch(&store, &namespace_id).await;
@@ -581,21 +581,18 @@ async fn a_snapshot_whose_retry_finds_a_commit_in_its_tail_claims_and_folds() {
     )
     .await;
     let snapshot = other
-        .open_namespace(&namespace_id)
+        .namespace(&namespace_id)
+        .create_snapshot_if_folded()
         .await
-        .expect("open")
-        .create_snapshot()
-        .await
-        .expect("the retry's snapshot");
-    assert_eq!(
-        crate::common::writer_epoch(&store, &namespace_id).await,
-        epoch + 1,
-        "the retry claims to fold the tail"
+        .expect("the retry ends");
+    assert!(
+        snapshot.is_none(),
+        "the retry finds the tail's commit and takes no snapshot: {snapshot:?}"
     );
     assert_eq!(
-        snapshot.captured_seq,
-        loonfs_types::CommitSeq(3),
-        "the snapshot covers the tail's commit"
+        crate::common::writer_epoch(&store, &namespace_id).await,
+        epoch,
+        "the snapshot claims nothing"
     );
     let listed = other
         .read_only()
@@ -604,52 +601,51 @@ async fn a_snapshot_whose_retry_finds_a_commit_in_its_tail_claims_and_folds() {
         .page()
         .await
         .expect("list the snapshots");
-    assert_eq!(
-        listed.snapshots.len(),
-        1,
-        "the refused record is marked deleted"
+    assert!(
+        listed.snapshots.is_empty(),
+        "the refused record is marked deleted: {listed:?}"
     );
+    held.put_file("/after", b"after")
+        .await
+        .expect("the writer keeps its epoch");
 }
 
 /// Checks that a snapshot whose verification finds another writer's claim
-/// takes its snapshot again: the claim refuses the first record, and the
-/// retry finds the claiming writer's commit in the tail, so it claims the
-/// namespace back, folds, and takes the snapshot at the fold.
+/// returns `writer_fenced`: the rival's open claims the namespace and
+/// refuses the first record, and the retry of the fenced session publishes
+/// nothing, so the rival keeps the namespace and no snapshot is listed.
 #[tokio::test]
-async fn a_snapshot_whose_verification_finds_another_writers_claim_takes_it_again() {
+async fn a_snapshot_whose_verification_finds_another_writers_claim_is_fenced() {
     let (recording, namespace_id, _writer, _held) = quiet_writer("snapshot-claimed", true).await;
     let store: SharedObjectStore = recording.clone();
     let rival = loonfs::test_support::writer(store.clone(), "snapshot-claimed-rival").await;
-    let rival_session = rival
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open the rival");
     let other = runtime_acting_before_record(
         &recording,
         &namespace_id,
         "snapshot-claimed-other",
-        Box::new(move || {
-            Box::pin(async move {
-                rival_session
-                    .put_file("/rival", b"rival")
-                    .await
-                    .expect("the rival claims and commits");
-            })
+        Box::new({
+            let rival = rival.clone();
+            let namespace_id = namespace_id.clone();
+            move || {
+                Box::pin(async move {
+                    rival
+                        .open_namespace(&namespace_id)
+                        .await
+                        .expect("the rival claims")
+                        .put_file("/rival", b"rival")
+                        .await
+                        .expect("the rival commits");
+                })
+            }
         }),
     )
     .await;
-    let snapshot = other
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open")
+    let session = other.open_namespace(&namespace_id).await.expect("open");
+    let error = session
         .create_snapshot()
         .await
-        .expect("the retry's snapshot");
-    assert_eq!(
-        snapshot.captured_seq,
-        loonfs_types::CommitSeq(2),
-        "the snapshot covers the rival's commit"
-    );
+        .expect_err("the rival's claim fences the snapshot's session");
+    assert_eq!(error.code(), loonfs::ErrorCode::WriterFenced, "{error:?}");
     let manifest = loonfs_core::test_support::namespace_store(store.clone(), &namespace_id)
         .load_current_manifest()
         .await
@@ -661,9 +657,20 @@ async fn a_snapshot_whose_verification_finds_another_writers_claim_takes_it_agai
             .clone()
             .map(|writer| writer.writer_id),
         Some(loonfs_test_support::ids::writer_id(
-            "snapshot-claimed-other"
+            "snapshot-claimed-rival"
         )),
-        "the retry's session claimed the namespace back"
+        "the rival keeps the namespace"
+    );
+    let listed = other
+        .read_only()
+        .namespace(&namespace_id)
+        .list_snapshots()
+        .page()
+        .await
+        .expect("list the snapshots");
+    assert!(
+        listed.snapshots.is_empty(),
+        "no snapshot is listed: {listed:?}"
     );
     rival.shutdown().await.expect("stop the rival");
 }

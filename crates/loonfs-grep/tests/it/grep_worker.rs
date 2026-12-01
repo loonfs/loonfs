@@ -992,6 +992,9 @@ async fn enable_and_disable_refuse_an_entry_of_another_version_and_leave_it() {
     host.enable_of(&namespace_id).await.expect("enable");
     drive_worker_to_current(&host, &namespace_id, GramIndexBuildPolicy::default()).await;
     publish_entry_of_another_version(&host, &namespace_id).await;
+    // Both refusals go through one writer session, whose open published its
+    // claim, so the manifest is compared from after the open.
+    let session = crate::common::writer_session(&store, &namespace_id).await;
     let before = control::metadata_manifest(&store, &namespace_id).await;
     assert!(
         !before.payload().extensions[&grep_extension_name()]
@@ -1000,8 +1003,8 @@ async fn enable_and_disable_refuse_an_entry_of_another_version_and_leave_it() {
         "the other version's entry lists the index's runs"
     );
 
-    assert_unsupported_version_error("enable", host.enable_of(&namespace_id).await);
-    assert_unsupported_version_error("disable", host.disable_of(&namespace_id).await);
+    assert_unsupported_version_error("enable", host.worker.enable(&session).await);
+    assert_unsupported_version_error("disable", host.worker.disable(&session).await);
     assert_eq!(
         control::metadata_manifest(&store, &namespace_id)
             .await

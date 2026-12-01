@@ -4,10 +4,10 @@
 use super::contain;
 use super::retries::{CallFailure, MaintenanceCall};
 use super::{GrepIndexing, Scheduler};
-use crate::state::{run_as_writer, WriterRequestHandle};
+use crate::state::run_as_writer;
 use crate::WriterSessions;
 use futures::FutureExt as _;
-use loonfs::{AdvanceRetentionFloorOptions, NamespaceId, RetentionTarget};
+use loonfs::{AdvanceRetentionFloorOptions, Namespace, NamespaceId, RetentionTarget, Writable};
 use loonfs_types::{DueMaintenance, FoldDue, RetentionAdvanceDue};
 use std::future::Future;
 use std::sync::Arc;
@@ -138,7 +138,7 @@ impl Scheduler {
         &self,
         namespace_id: &NamespaceId,
         call: MaintenanceCall,
-        job: impl FnOnce(WriterRequestHandle) -> F + Send,
+        job: impl FnOnce(Namespace<Writable>) -> F + Send,
     ) where
         F: Future<Output = loonfs::Result<()>> + Send,
     {

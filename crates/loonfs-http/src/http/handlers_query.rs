@@ -218,9 +218,6 @@ pub(super) async fn enable_grep_index(
     NoBody: NoBody,
 ) -> Result<Json<GrepIndex>, ApiResponseError> {
     let (worker_ref, state_ref, namespace_ref) = (&worker, &state, &namespace_id);
-    // The mark comes before the request ends, so the end leaves the
-    // session for the host's index work even when the call published
-    // nothing.
     let outcome = run_as_writer(
         &state.namespaces,
         &namespace_id,
@@ -326,9 +323,6 @@ pub(super) async fn disable_grep_index(
     NoBody: NoBody,
 ) -> Result<Json<GrepIndex>, ApiResponseError> {
     let (worker_ref, state_ref, namespace_ref) = (&worker, &state, &namespace_id);
-    // The mark comes before the request ends, so the end leaves the
-    // session for the host's index work even when the call published
-    // nothing.
     let outcome = run_as_writer(
         &state.namespaces,
         &namespace_id,

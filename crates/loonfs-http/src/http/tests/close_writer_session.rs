@@ -169,10 +169,11 @@ enum Departure {
 }
 
 /// Pins the store requests of the first commit that a second server sends
-/// after the first server left the namespace. The open reads nothing. After
-/// a close or shutdown the claim finds an empty tail, and the commit sends
-/// 8 reads and 3 puts. After a death the claim reads the three WAL objects
-/// in windows of 1, 2 and 4, for a total of 14 reads and 3 puts.
+/// after the first server left the namespace, with the open of the second
+/// server's session. After a close or shutdown the open's claim finds an
+/// empty tail, and the request sends 8 reads and 3 puts. After a death the
+/// claim reads the three WAL objects in windows of 1, 2 and 4, for a total
+/// of 14 reads and 3 puts.
 #[tokio::test]
 async fn the_next_servers_first_commit_after_a_close_request_a_shutdown_or_a_death_sends_these_requests(
 ) {

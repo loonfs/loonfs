@@ -4,7 +4,6 @@ use super::error::ApiResponseError;
 use super::extractors::{ActorHeader, ContextHeaders};
 use super::handlers_uploads::{direct_multipart_issuer, direct_put_issuer};
 use super::query_params::{at_consistency, effective_page_limit, required_query_param};
-use crate::state::WriterRequestHandle;
 
 use super::{AppJson, AppQuery, HttpState, NamespaceIdPath, NoQuery, OptionalAppJson};
 use crate::state::run_as_writer;
@@ -12,7 +11,7 @@ use axum::extract::State;
 use axum::Json;
 use futures::FutureExt;
 use loonfs::publish::{MergeReport, MergeRequest};
-use loonfs::{Consistency, CreateNamespaceOptions, DeleteNamespaceOptions};
+use loonfs::{Consistency, CreateNamespaceOptions, DeleteNamespaceOptions, Namespace, Writable};
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
@@ -443,8 +442,9 @@ pub(super) async fn delete_namespace(
     )
     .await;
     let response = match deleted {
-        // A namespace whose creation didn't finish has no writer, so its
-        // session treats it as missing, and its deletion needs no session.
+        // A namespace whose creation didn't finish has no writer, so the
+        // session's open treats it as missing, and its deletion needs no
+        // session.
         Err(not_found) if not_found.code() == loonfs::ErrorCode::NamespaceNotFound => state
             .runtime_for(context)
             .delete_initializing_namespace(&namespace_id, options)
@@ -771,7 +771,7 @@ async fn run_merge_as_writer<T, F>(
     namespace_id: &NamespaceId,
     context: Context,
     request: MergeRequest,
-    merge: impl FnOnce(WriterRequestHandle, MergeRequest) -> F,
+    merge: impl FnOnce(Namespace<Writable>, MergeRequest) -> F,
 ) -> Result<T, ApiResponseError>
 where
     F: std::future::Future<Output = MergeReport<T>> + Send,

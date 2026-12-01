@@ -89,10 +89,9 @@ impl NamespacePublisher {
     /// The check confirms the position that the session has when the check
     /// runs, so the value is returned only when the confirmed position has
     /// the writer epoch that the unit computed its value under, which the
-    /// unit reports with its basis. A session can lose its epoch to an
-    /// unknown outcome on its other queue while `run` computes, and acquire
-    /// and load again before the check. Otherwise `run` runs once more. The
-    /// second run's value rests on the store when its start acquires or loads
+    /// unit reports with its basis. Otherwise `run` runs once more, for
+    /// example when the session dropped its position while `run` computed.
+    /// The second run's value rests on the store when its start loads
     /// a position, and a session that the check found fenced returns
     /// `writer_fenced`. A second value that the unit computed from the
     /// session's own state again is confirmed by the same check, under the

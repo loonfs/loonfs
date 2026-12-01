@@ -216,8 +216,7 @@ impl Namespace<Writable> {
     /// floor is the higher of the old floor and the target, even when
     /// nothing arrived. So commits pause only for the fold of what arrived
     /// and one manifest put, and the session's later commits are validated
-    /// against the new floor. A session without its writer epoch claims it
-    /// first ([Advancing the retention
+    /// against the new floor ([Advancing the retention
     /// floor](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#101-advancing-the-retention-floor)).
     ///
     /// The manifest that the advance plans from may be replaced, and its

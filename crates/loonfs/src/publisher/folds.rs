@@ -244,8 +244,7 @@ impl NamespacePublisher {
     /// because a fold that had the lock may have folded the tail. Without a
     /// position, the check loads the tail from the store under the fold lock,
     /// and acquires nothing. A fold that is due is an item of the session's
-    /// publication lane, which starts from the session's position, so a
-    /// session without its writer epoch acquires it first (see
+    /// publication lane, which starts from the session's position (see
     /// [`Self::run_from_position`] and [`Self::lane_turn`]). Under
     /// [`FoldWhen::PositionHasCommit`], a session without a position or
     /// without its epoch returns its refusal of new work instead of loading
@@ -449,8 +448,7 @@ impl NamespacePublisher {
     /// spec, "Creating and verifying a snapshot").
     ///
     /// The manifest that covers the tail is a fold's when the session has a
-    /// position, or when the tail has a commit, so such a snapshot folds, and
-    /// a session without its writer epoch acquires it first. A tail of only
+    /// position, or when the tail has a commit, so such a snapshot folds. A tail of only
     /// fences counts as empty. Otherwise the snapshot is taken at the current
     /// manifest that the head was read from, and the call acquires nothing.
     /// The check of the tail takes a read permit, which it releases before
@@ -586,11 +584,11 @@ impl NamespacePublisher {
     }
 
     /// Returns the turn of a publication of the session's lane, which the
-    /// caller keeps as `lane`, over the session's newest published manifest,
-    /// after an acquisition when the session has no writer epoch (see
-    /// `NamespaceCommitEngine::lane_turn`), which locks the engine. A fenced
-    /// session returns `writer_fenced`. Every publication of the lane starts its turn here,
-    /// so each checks the session's epoch in this one place.
+    /// caller keeps as `lane`, over the session's newest published manifest.
+    /// A fenced session returns `writer_fenced`, and a session whose epoch
+    /// ended returns `writer_session_closed`. Every publication of the lane
+    /// starts its turn here, so each checks the session's epoch in this one
+    /// place.
     ///
     /// The caller keeps the lane and then locks the engine, which is the
     /// order of the session's locks, so an acquisition keeps both queues.
@@ -610,7 +608,7 @@ impl NamespacePublisher {
     /// its put: the position that the session keeps, or,
     /// when it keeps none, the position that the engine loads as a commit
     /// loads its view. The load publishes nothing, so it takes the engine
-    /// alone, after an acquisition when the session has no writer epoch, which
+    /// alone, after the acquisition of a new session's claim, which
     /// keeps the publication lane and the engine (see
     /// [`Self::lock_engine_for_unit`]). A fenced session returns
     /// `writer_fenced`.

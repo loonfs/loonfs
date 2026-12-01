@@ -177,8 +177,7 @@ impl NamespacePublisher {
     /// compaction permit from the runtime's execution budget, and
     /// `cancellation` ends either wait or stops the build at its next block.
     /// The build plans from the manifest of the session's position (see
-    /// [`Self::writer_position`]), so a session without its writer epoch
-    /// acquires it first, and writes its output outside the session's
+    /// [`Self::writer_position`]), and writes its output outside the session's
     /// publication lane. A position whose manifest is missing from the store
     /// and at or below the manifest boundary returns `head_moved`, and the
     /// session loads its position again (see [`Self::run_from_position`]).
