@@ -438,7 +438,8 @@ impl ObjectStore for ProviderObjectStore {
     /// range is `InvalidRange` before existence is consulted, a missing object
     /// is otherwise `Ok(None)` however the request was shaped, an end past the
     /// object clamps, `start == size` reads empty, and `start > size` is
-    /// `InvalidRange`.
+    /// `InvalidRange`. The provider clamps an end past the object itself, as
+    /// an HTTP range request requires, so that read is one request.
     async fn get(&self, key: &str, range: Option<ByteRange>) -> Result<Option<Bytes>> {
         let path = self.to_path(key)?;
         let Some(range) = range else {
@@ -489,20 +490,6 @@ impl ObjectStore for ProviderObjectStore {
                     }
                     Some(metadata) if range.start_inclusive == metadata.size_bytes => {
                         Ok(Some(Bytes::new()))
-                    }
-                    Some(metadata) if range.end_exclusive > metadata.size_bytes => {
-                        // A strict provider rejected the over-long end
-                        // instead of clamping; clamp and retry once.
-                        match self
-                            .ranged_get(&path, range.start_inclusive, metadata.size_bytes)
-                            .await
-                        {
-                            RangedGet::Bytes(bytes) => Ok(Some(bytes)),
-                            RangedGet::NotFound => Ok(None),
-                            RangedGet::Refused(err) | RangedGet::Failed(err) => {
-                                Err(map_provider_error(key, err, ProviderClient::Retrying))
-                            }
-                        }
                     }
                     Some(_) => Err(map_provider_error(key, err, ProviderClient::Retrying)),
                 }
