@@ -1144,7 +1144,7 @@ fn openapi_names_tagged_one_of_alternatives() {
         ),
         (
             "InstallBuild",
-            &["InstallBuildMetadataCompaction", "InstallBuildExtension"][..],
+            &["InstallBuildCompaction", "InstallBuildExtension"][..],
         ),
         (
             "InstallJobOutcome",

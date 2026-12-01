@@ -779,7 +779,7 @@ fn edited_install_body(build: &Build, edit: impl FnOnce(&mut serde_json::Value))
 
 /// The output segment descriptors of `build`, a compaction unit's result.
 fn output_segments(build: &Build) -> Vec<MetadataSegmentRef> {
-    let InstallBuild::MetadataCompaction {
+    let InstallBuild::Compaction {
         output_segments, ..
     } = InstallBuild::from(build)
     else {
@@ -963,7 +963,7 @@ async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_body_before_a
     for (route, body, expected) in [
         (
             &namespace,
-            r#"{"kind":"install","build":{"kind":"metadata_compaction"}}"#.to_owned(),
+            r#"{"kind":"install","build":{"kind":"compaction"}}"#.to_owned(),
             (StatusCode::BAD_REQUEST, "invalid_request"),
         ),
         (

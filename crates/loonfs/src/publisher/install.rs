@@ -73,7 +73,7 @@ impl NamespacePublisher {
         confirmation: Confirmation,
     ) -> Result<TurnInstall> {
         let compaction = match &build {
-            Build::MetadataCompaction(build) => Some(build.clone()),
+            Build::Compaction(build) => Some(build.clone()),
             Build::Extension(_) => None,
         };
         let installed = self

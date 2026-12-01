@@ -62,7 +62,7 @@ impl Writer {
     /// Checks the outputs of `build` with their HEADs.
     async fn verify_unit(&self, build: CompactionBuild) -> crate::VerifiedBuild {
         self.namespace()
-            .verify_build(crate::Build::MetadataCompaction(build))
+            .verify_build(crate::Build::Compaction(build))
             .await
             .expect("head the unit's outputs")
             .expect("the unit's outputs are written")
@@ -176,7 +176,7 @@ async fn a_compaction_install_refuses_another_namespaces_build() {
     other.store.reset();
     let error = other
         .namespace()
-        .verify_build(crate::Build::MetadataCompaction(build))
+        .verify_build(crate::Build::Compaction(build))
         .await
         .expect_err("a build of another namespace");
     assert_eq!(error.code(), crate::ErrorCode::InvalidRequest, "{error:?}");

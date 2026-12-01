@@ -116,10 +116,10 @@ A build needs no claim. A builder reads the namespace as any reader does, plans 
 
 | Field | Contents |
 | --- | --- |
-| `kind` | `metadata_compaction` or `extension` |
+| `kind` | `compaction` or `extension` |
 | `planned_from` | The [manifest reference](../specs/format.md#25-manifest-references) of the manifest that the build read, whose head a base output is placed at |
-| Inputs | For `metadata_compaction`, the family group and the input run numbers with their segments. For `extension`, the extension's name and the change number of the entry that the build started from. |
-| Outputs | For `metadata_compaction`, each output's segment ID and what its descriptor records about the segment's contents. For `extension`, the entry after the change without its change number: its version, its other members, and its runs, each kept by its number when the starting entry lists it unchanged or listed otherwise. A listed run keeps each segment of the starting entry's run by its ID and lists each segment that the build wrote with its whole descriptor. A run that the result doesn't mention is removed, so the result grows with the segments that the change adds and the runs that it touches, not with the entry. |
+| Inputs | For `compaction`, the family group and the input run numbers with their segments. For `extension`, the extension's name and the change number of the entry that the build started from. |
+| Outputs | For `compaction`, each output's segment ID and what its descriptor records about the segment's contents. For `extension`, the entry after the change without its change number: its version, its other members, and its runs, each kept by its number when the starting entry lists it unchanged or listed otherwise. A listed run keeps each segment of the starting entry's run by its ID and lists each segment that the build wrote with its whole descriptor. A run that the result doesn't mention is removed, so the result grows with the segments that the change adds and the runs that it touches, not with the entry. |
 
 The result records no time, because the writer doesn't use a builder's clock, and no floor, because a base compacted at one floor stays valid at every higher floor. The builder writes each output's descriptor with the namespace as the owner (`owner_namespace_id`), and the install refuses an output whose descriptor records another namespace, so a result can't list another namespace's segment as an output.
 

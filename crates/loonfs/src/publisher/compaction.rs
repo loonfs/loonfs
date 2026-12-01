@@ -243,7 +243,7 @@ impl NamespacePublisher {
         };
         let installed = self
             .install_build(
-                Build::MetadataCompaction(build.clone()),
+                Build::Compaction(build.clone()),
                 account,
                 cancellation,
                 Confirmation::Unconfirmed,
