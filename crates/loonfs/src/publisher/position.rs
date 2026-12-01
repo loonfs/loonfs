@@ -40,8 +40,8 @@ impl NamespacePublisher {
     /// and runs the writer's load, which returns `writer_fenced`, and marks
     /// the session fenced, when another writer claimed the namespace.
     ///
-    /// The call never claims: a session without its epoch has no position to
-    /// settle, and a read must never cause a claim. When it returns, the
+    /// The call never acquires: a session without its epoch has no position
+    /// to settle, and a read must never cause an acquisition. When it returns, the
     /// session's position isn't on `replaced`: it follows a newer manifest of
     /// the session, or it was loaded again, or the session has none.
     pub(crate) async fn settle_replaced_position(
@@ -90,9 +90,9 @@ impl NamespacePublisher {
     /// runs, so the value is returned only when the confirmed position has
     /// the writer epoch that the unit computed its value under, which the
     /// unit reports with its basis. A session can lose its epoch to an
-    /// unknown outcome on its other queue while `run` computes, and claim
+    /// unknown outcome on its other queue while `run` computes, and acquire
     /// and load again before the check. Otherwise `run` runs once more. The
-    /// second run's value rests on the store when its start claims or loads
+    /// second run's value rests on the store when its start acquires or loads
     /// a position, and a session that the check found fenced returns
     /// `writer_fenced`. A second value that the unit computed from the
     /// session's own state again is confirmed by the same check, under the
@@ -101,7 +101,7 @@ impl NamespacePublisher {
     ///
     /// A unit that returns an error isn't confirmed. Every such error comes
     /// from the store or from the session's own status, not from the kept
-    /// position: a fenced, closed or deleted session's refusal, a claim's or
+    /// position: a fenced, closed or deleted session's refusal, an acquisition's or
     /// a load's error, a write of segments or content, a publication budget
     /// that ran out on the unit's own clock, and a position found behind,
     /// which [`Self::run_from_position`] settles.

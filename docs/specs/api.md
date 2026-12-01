@@ -121,7 +121,7 @@ The feature registry is stable within a protocol version, and new feature keys a
 | `maintenance.grep.index` | Grep index administration: `GET /v0/maintenance/namespaces/{ns}/grep/index` and its `enable` and `disable` routes. | Independent of `query.grep`, because index maintenance and query serving can be deployed separately. Deployments without index maintenance return `not_supported` with this `feature` key. Every deployment's `gc` jobs still collect unreferenced grep index segments. |
 | `filesystem.changes.split_commits` | The `split_commits` and `event_index` query parameters on `GET /v0/namespaces/{ns}/changes` and `GET /v0/namespaces/{ns}/diff`, and `next_event_index` in their responses. | Lets a page stop inside a single commit that exceeds the page budget and resume at an event index (see [`GET /changes`](#611-get-changes)). Without it, both routes return every commit whole. |
 | `filesystem.commits.inline_content` | Sending file bytes inline in `put_file`, `create_file_by_inode`, or `put_file_revision_by_inode`. | Bounded per file by `commit.max_inline_content_bytes_per_operation`. Every deployment that accepts writes advertises this key. Clients upload content above that limit before committing. |
-| `filesystem.merges` | Fork merges and rebases: `POST /v0/namespaces/{ns}/merges`, `GET /v0/namespaces/{ns}/merges`, `POST /v0/namespaces/{ns}/rebases`, and `POST /v0/namespaces/{ns}/replays`. | Plans a fork's net change since its previous merge into one commit (see [`POST /merges`](#614-post-merges)), or replays unmerged commits into a new fork while reporting conflicts (see [`POST /rebases`](#616-post-rebases) and [`POST /replays`](#617-post-replays)). Every deployment that accepts writes advertises this key. |
+| `filesystem.merges` | Fork merges and rebases: `POST /v0/namespaces/{ns}/merges`, `GET /v0/namespaces/{ns}/merges/next`, `POST /v0/namespaces/{ns}/rebases`, and `POST /v0/namespaces/{ns}/replays`. | Plans a fork's net change since its previous merge into one commit (see [`POST /merges`](#614-post-merges)), or replays unmerged commits into a new fork while reporting conflicts (see [`POST /rebases`](#616-post-rebases) and [`POST /replays`](#617-post-replays)). Every deployment that accepts writes advertises this key. |
 | `filesystem.uploads.direct_put` | Presigned `direct_put` upload sessions (`POST /v0/namespaces/{ns}/uploads`). | Returns a short-lived, create-only presigned PUT URL for the exact content object, and requires a provider that reports a durable whole-object checksum. Advertised only on endpoints verified by the live conformance suite. Independent of `filesystem.uploads.direct_multipart`. Never exposes raw object keys. |
 | `filesystem.uploads.direct_multipart` | Presigned `direct_multipart` upload sessions (`POST /v0/namespaces/{ns}/uploads`) and part signing (`POST /v0/namespaces/{ns}/uploads/{upload_id}/parts`). | Opens a provider multipart upload and returns short-lived, checksum-bound presigned URLs per part. Requires an S3-style multipart API, so providers without one omit this key while still advertising `direct_put` and `filesystem.downloads.direct_get`. |
 | `filesystem.downloads.direct_get` | Presigned download URLs (`POST /v0/namespaces/{ns}/filesystem/downloads`, `POST /v0/namespaces/{ns}/inodes/{inode_id}/downloads`, and `POST /v0/namespaces/{ns}/inodes/{inode_id}/revisions/{revision_no}/downloads`). | Returns short-lived presigned GET URLs for the selected content object without exposing raw object keys. Every deployment that offers direct writes also advertises this key so large files written directly can be read back directly. |
@@ -734,7 +734,7 @@ The table below lists every v0 operation, its retry class, and its representativ
 | Delete a snapshot | `delete_snapshot` | `idempotent` | `DELETE /v0/namespaces/{ns}/snapshots/{snapshot_id}` (missing IDs succeed) |
 | Fork a namespace | `fork_namespace` | `not_idempotent` | `POST /v0/namespaces/{source_ns}/forks`. Requires `Loonfs-Actor`. |
 | Merge a fork | `merge_fork` | `replayable` | `POST /v0/namespaces/{ns}/merges`. Requires `Loonfs-Actor`. |
-| Read where a fork's next merge starts | `get_next_merge_range` | `idempotent` | `GET /v0/namespaces/{ns}/merges?source_namespace_id=demo-branch` |
+| Read where a fork's next merge starts | `get_next_merge_range` | `idempotent` | `GET /v0/namespaces/{ns}/merges/next?source_namespace_id=demo-branch` |
 | Create a rebase's new fork | `fork_namespace_for_rebase` | `not_idempotent` | `POST /v0/namespaces/{ns}/rebases`. Requires `Loonfs-Actor`. |
 | Replay a fork into a rebase's new fork | `replay_fork` | `replayable` | `POST /v0/namespaces/{ns}/replays`. Requires `Loonfs-Actor`. |
 | Delete a namespace | `delete_namespace` | `not_idempotent` | `DELETE /v0/namespaces/{ns}?expected_head_seq=418` (`expected_head_seq` is optional) |
@@ -789,14 +789,14 @@ The report has one field for each kind of work. An item with a time reports when
 | Field | States | Job that does the work |
 | --- | --- | --- |
 | `fold` | `now`: the WAL tail has reached a fold threshold or the [fold age](glossary.md#fold-age). `at`: the tail's oldest commit reaches the fold age at `due_at_ms`. `on_wal_growth`: the tail has no commit, so no fold becomes due by age, and a fold becomes due once the tail grows to a fold threshold, through a commit or a claim's fence. | `metadata` |
-| `compaction` | `true` when a metadata compaction unit is due on the current manifest. A unit becomes due only when a publication changes the manifest's runs, such as a fold's, so the item has no time. | `metadata` |
+| `compaction_due` | `true` when a metadata compaction unit is due on the current manifest. A unit becomes due only when a publication changes the manifest's runs, such as a fold's, so the item has no time. | `metadata` |
 | `retention_advance` | `now`: an advance under the namespace's [retention window](glossary.md#retention-window) moves the floor. `at`: such an advance doesn't move the floor before `due_at_ms`, the time at which the first commit above the floor that the report read becomes older than both the window and the grace window, as a `retention` job's `next_due_at_ms` reports it (see [Retention jobs](#retention-jobs)). `on_commit`: the namespace has no commit above its floor. `no_window`: the namespace has no retention window. | `retention` with a `window` target |
-| `index` | `true` when the namespace's grep index has a backfill, a reorganization, or commits to build. Present only on a server whose configuration includes the grep index, whether or not its writer builds. | The server's maintenance step, for a namespace that it has a writer session for, on a server whose `writer_builds` setting is on |
+| `grep_index_due` | `true` when the namespace's grep index has a backfill, a reorganization, or commits to build. Present only on a server whose configuration includes the grep index, whether or not its writer builds. | The server's maintenance step, for a namespace that it has a writer session for, on a server whose `writer_builds` setting is on |
 
 A `retention_advance` time that isn't in the future means that a commit in the WAL tail is old enough, so an advance can move the floor once a fold publishes the tail. The time comes from the tail's earliest-dated commit, and the first commit above the floor by sequence can be younger than that commit, so a `retention` job after the fold can still move nothing. That tail commit is older than the fold age, so `fold` is `now`, and a `metadata` job folds the tail first.
 
 ```json
-{"namespace_id":"demo","fold":{"due":"at","due_at_ms":1752624900000},"compaction":false,"retention_advance":{"due":"at","due_at_ms":1753228800000},"index":false}
+{"namespace_id":"demo","fold":{"due":"at","due_at_ms":1752624900000},"compaction_due":false,"retention_advance":{"due":"at","due_at_ms":1753228800000},"grep_index_due":false}
 ```
 
 #### Jobs and outcomes
@@ -878,7 +878,7 @@ The install checks that the result's inputs are listed in the manifest that it p
 
 The server sends the outputs' HEADs before the writer session's first publication claims the namespace. So a compaction unit's install to a namespace that doesn't exist, whose outputs don't exist either, returns `refused` with `output_missing`, not `namespace_not_found`, and one to a deleted namespace returns `namespace_deleted` while its outputs exist, because the claim finds the tombstone, and `refused` with `output_missing` once a collection has deleted an output. An extension's install reads the namespace's entry first, so it returns `namespace_not_found` or `namespace_deleted` from that read, before any HEAD. A builder treats that refusal like any other `output_missing` and builds again, and its next build of the namespace returns the namespace's own error (`namespace_not_found` or `namespace_deleted`).
 
-The response's `outcome` has a `kind` (clients MUST tolerate unknown values). It's `installed` with `manifest_no`, the number of the manifest that the job published, and `compaction_due`, whether a compaction unit is due on that manifest (as the due report's `compaction` reports it), so a builder builds again while it's `true`. It's `refused` with `reason` when the job published nothing, which isn't an error, because the request is valid and the namespace is as it was. Nothing references a refused result's outputs, so a collection deletes them by age. A `reason` has a `kind` (clients MUST tolerate unknown values), and the table lists what the builder does next:
+The response's `outcome` has a `kind` (clients MUST tolerate unknown values). It's `installed` with `manifest_no`, the number of the manifest that the job published, and `compaction_due`, whether a compaction unit is due on that manifest (as the due report's `compaction_due` reports it), so a builder builds again while it's `true`. It's `refused` with `reason` when the job published nothing, which isn't an error, because the request is valid and the namespace is as it was. Nothing references a refused result's outputs, so a collection deletes them by age. A `reason` has a `kind` (clients MUST tolerate unknown values), and the table lists what the builder does next:
 
 | `kind` | Fields | The install refused the result because | The builder |
 | --- | --- | --- | --- |
@@ -2586,7 +2586,7 @@ Error conditions:
 
 ### 6.14 `POST /merges`
 
-Merges a fork's net change over a commit range into its parent namespace as one commit. For each inode touched by the fork's commits in the range, the "net change" is the difference between its state at the range end (`source_through_seq`, or the fork's head) and its state at the range start (after the fork's previous merge into this namespace, or after `fork_point_seq` for the first merge). The server determines the range start automatically from the merge index (callers can inspect it with [`GET /merges`](#615-get-merges)).
+Merges a fork's net change over a commit range into its parent namespace as one commit. For each inode touched by the fork's commits in the range, the "net change" is the difference between its state at the range end (`source_through_seq`, or the fork's head) and its state at the range start (after the fork's previous merge into this namespace, or after `fork_point_seq` for the first merge). The server determines the range start automatically from the merge index (callers can inspect it with [`GET /merges/next`](#615-get-mergesnext)).
 
 Representative request and response:
 
@@ -2707,13 +2707,13 @@ Merge-specific errors beyond ordinary commit errors:
 | `namespace_not_found`, `namespace_deleted` | 404, 410 | Target or fork is missing or deleted (`details.namespace_id` identifies which). |
 | `invalid_request` | 400 | Fork wasn't created from this namespace, or a rebase's new fork already merged the fork's work (`param`: `/source_namespace_id`), `source_through_seq` is out of range, or operations couldn't be ordered (`param`: `/source_through_seq`). |
 
-### 6.15 `GET /merges`
+### 6.15 `GET /merges/next`
 
 Returns where a fork's next merge into this namespace starts without planning the merge. Clients don't need this route to call `POST /merges`, and instead use it to resume a merge loop after a crash or inspect unmerged commits (by reading the fork's change feed after `next_after_seq`). Requires an administrator in both namespaces, or the service context.
 
 Representative request and response:
 
-`GET /v0/namespaces/demo/merges?source_namespace_id=demo-branch`
+`GET /v0/namespaces/demo/merges/next?source_namespace_id=demo-branch`
 
 ```json
 {
@@ -2744,7 +2744,7 @@ Representative request and response:
 | `source_head_seq` | Fork's head sequence when read (default end of a merge without `source_through_seq`). |
 | `outcome` | Whether the fork can merge: `open`, `range_start_below_floor`, `fork_point_below_floor`, or `covered` (clients MUST tolerate other values). |
 
-Rather than returning `below_retention_floor` or `invalid_request` when steps 3 to 5 of [`POST /merges`](#614-post-merges) fail a floor check or find a covered fork, `GET /merges` reports the status in `outcome` with outcome-specific sibling fields:
+Rather than returning `below_retention_floor` or `invalid_request` when steps 3 to 5 of [`POST /merges`](#614-post-merges) fail a floor check or find a covered fork, `GET /merges/next` reports the status in `outcome` with outcome-specific sibling fields:
 
 | `outcome` | Fields | Means |
 | --- | --- | --- |

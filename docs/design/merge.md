@@ -159,7 +159,7 @@ Why a new fork and not the fork itself? The conflict rule checks which commit wr
 
 ### The next-range query
 
-`GET /v0/namespaces/{ns}/merges?source_namespace_id={fork}` returns where the fork's next merge into `ns` starts, without planning the merge. The response has the fork point (`fork_point_seq`), the fork's head (`source_head_seq`), and an `outcome` that says whether the retention floors allow the merge, with that outcome's own fields beside it:
+`GET /v0/namespaces/{ns}/merges/next?source_namespace_id={fork}` returns where the fork's next merge into `ns` starts, without planning the merge. The response has the fork point (`fork_point_seq`), the fork's head (`source_head_seq`), and an `outcome` that says whether the retention floors allow the merge, with that outcome's own fields beside it:
 
 | `outcome` | Fields | Meaning |
 | --- | --- | --- |

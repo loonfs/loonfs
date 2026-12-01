@@ -67,11 +67,11 @@
 //! let mut publisher = NamespaceCommitEngine::new(namespace, writer_id);
 //! let lane = publisher.publication_lane();
 //! let _ = async move {
-//!     // A new session claims its writer epoch first, in its publication lane.
-//!     let claim = publisher.claim(&lane.lock().await).await?;
+//!     // A new session acquires its writer epoch first, in its publication lane.
+//!     let acquisition = publisher.acquire(&lane.lock().await).await?;
 //!     let published = publisher
 //!         .publish_batch(
-//!             UnitStart::Claimed(claim),
+//!             UnitStart::Acquired(acquisition),
 //!             vec![CommitCandidate::new(CommitIntent::single(
 //!                 CommitId::generate(),
 //!                 ActorId::parse("example-service").expect("a static actor ID should parse"),
@@ -200,7 +200,7 @@ pub mod control {
 /// filesystem handlers.
 pub mod publish {
     pub use crate::commit::engine::{
-        Claim, CommitCandidate, ContentPreparationError, NamespaceCommitEngine,
+        CommitCandidate, ContentPreparationError, NamespaceCommitEngine,
         NamespaceCommitEnginePublishOutcome, TailSource, UnitStart, WalTailReport,
         WriterSessionStatus,
     };
@@ -211,7 +211,7 @@ pub mod publish {
     };
     pub use crate::commit::unit_report::{UnitBasis, UnitReport};
     pub use crate::commit::CommitFingerprint;
-    pub use crate::namespace::writer_epoch::AcquiredWriter;
+    pub use crate::namespace::writer_epoch::{AcquiredWriter, WriterAcquisition};
     pub use crate::path::write::{CommitIntent, FilesystemOperation};
     pub use crate::storage::content_admission::PreparedContent;
     pub use crate::storage::inline_content::InlineContent;

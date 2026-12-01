@@ -1053,7 +1053,7 @@ fn maintenance_and_changes_commands_report_the_same_shapes_in_both_modes() {
             due_data["retention_advance"],
             serde_json::json!({"due": "no_window"})
         );
-        assert!(due_data["compaction"].is_boolean(), "{due_data}");
+        assert!(due_data["compaction_due"].is_boolean(), "{due_data}");
         assert!(due_data["fold"]["due"].is_string(), "{due_data}");
         let due_human = harness.run(&["maintenance", "due", "--profile", profile]);
         assert_success(&due_human);

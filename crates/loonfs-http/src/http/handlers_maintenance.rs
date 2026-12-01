@@ -62,7 +62,7 @@ pub(super) async fn get_due_maintenance(
         .due_maintenance(&namespace_id)
         .await
         .map_err(ApiResponseError::runtime)?;
-    let index = match &state.grep_indexing {
+    let grep_index_due = match &state.grep_indexing {
         Some(grep) => Some(
             grep.index_due(&namespace_id)
                 .await
@@ -73,7 +73,7 @@ pub(super) async fn get_due_maintenance(
     Ok(Json(DueMaintenanceResponse {
         namespace_id,
         maintenance,
-        index,
+        grep_index_due,
     }))
 }
 

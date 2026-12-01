@@ -11,7 +11,7 @@ use std::future::Future;
 /// A writer session's epoch, through which the session sends each of its
 /// puts as the writer: a commit's WAL put, and every manifest put of an
 /// item of its publication lane (format spec, "Failed
-/// and unknown outcomes"). A claim's puts and the publications that
+/// and unknown outcomes"). An acquisition's puts and the publications that
 /// initialize a namespace aren't sent under an epoch.
 ///
 /// The session keeps its epoch across the put. A put whose outcome stays

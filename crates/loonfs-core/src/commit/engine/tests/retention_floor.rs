@@ -89,7 +89,7 @@ async fn delete<S: ObjectStore>(
 /// with the new floor, which the position follows, so a restore of a
 /// deletion at the new floor returns `not_deleted`, and one above it
 /// succeeds. The manifest with the floor contains the restore made before
-/// the advance, the advance writes no WAL object, and the session claims no
+/// the advance, the advance writes no WAL object, and the session acquires no
 /// epoch for it.
 #[tokio::test]
 async fn a_sessions_advance_orders_its_restores_around_the_floor() {
@@ -146,7 +146,7 @@ async fn a_sessions_advance_orders_its_restores_around_the_floor() {
     assert_eq!(
         after.read_basis().head.writer_epoch,
         before.read_basis().head.writer_epoch,
-        "the advance claims no epoch"
+        "the advance acquires no epoch"
     );
 
     let error = publish(
@@ -225,13 +225,13 @@ async fn an_advance_publishes_its_floor_in_a_manifest_and_puts_no_wal_object() {
     assert_eq!(floor.runs, fold.runs, "nothing arrived to fold");
 }
 
-/// Checks that an advance of a session without its writer epoch claims it
+/// Checks that an advance of a session without its writer epoch acquires it
 /// first and publishes the floor in a manifest of the new epoch, and that a
 /// session that the claim displaced publishes nothing: its ordinary fold's
 /// put collides with the claim's manifests, and the advance returns
 /// `writer_fenced`.
 #[tokio::test]
-async fn an_advance_claims_first_or_returns_writer_fenced() {
+async fn an_advance_acquires_first_or_returns_writer_fenced() {
     let temp_dir = tempdir().expect("tempdir");
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("fenced-floor").expect("valid namespace id");
@@ -248,8 +248,8 @@ async fn an_advance_claims_first_or_returns_writer_fenced() {
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let planned = namespace.load_current_manifest().await.expect("planned");
 
-    // A new session of the same writer has no epoch, so it claims first.
-    let mut claiming = NamespaceCommitEngine::new(
+    // A new session of the same writer has no epoch, so it acquires first.
+    let mut acquiring = NamespaceCommitEngine::new(
         crate::test_support::namespace_store(&store, &namespace_id),
         context("writer").writer_id,
     );
@@ -258,16 +258,16 @@ async fn an_advance_claims_first_or_returns_writer_fenced() {
         .await
         .expect("head")
         .writer_epoch;
-    let report = claiming
+    let report = acquiring
         .advance_retention_floor_alone(&planned, first_seq)
         .await
-        .expect("the claiming session's advance");
+        .expect("the acquiring session's advance");
     assert_eq!(report.value, first_seq);
     let current = namespace.load_current_manifest().await.expect("current");
     assert_eq!(
         current.payload().writer_epoch.0,
         epoch_before.0 + 1,
-        "the session claims"
+        "the session acquires"
     );
     assert_eq!(
         current.payload().retention_floor_seq,

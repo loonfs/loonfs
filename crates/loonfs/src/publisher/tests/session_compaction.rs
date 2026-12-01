@@ -520,7 +520,7 @@ async fn a_session_that_doesnt_build_folds_and_leaves_its_compaction_unit_due() 
             .due_maintenance(&namespace_id)
             .await
             .expect("the due report")
-            .compaction,
+            .compaction_due,
         "the due report shows the unit that the session left"
     );
     writer.shutdown().await.expect("shut down writer");
@@ -592,7 +592,7 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
             .due_maintenance(&namespace_id)
             .await
             .expect("the due report")
-            .compaction;
+            .compaction_due;
         if unit_due {
             break;
         }

@@ -1280,14 +1280,14 @@ pub(super) async fn advance_in_session<S: ObjectStore>(
         .expect("the session records the manifest it published")
 }
 
-/// Checks that a fold through a commit engine without a writer epoch claims
+/// Checks that a fold through a commit engine without a writer epoch acquires
 /// the epoch and then folds the claim's fence, that a fold through an engine
 /// with a position folds from it with this request sequence and moves the
 /// position, the one the engine stores included, onto the fold's manifest,
 /// that a failed fold drops the position, and that a fenced session's fold
 /// sends no request.
 #[tokio::test]
-async fn a_commit_engine_fold_claims_first_and_then_folds_from_its_position() {
+async fn a_commit_engine_fold_acquires_first_and_then_folds_from_its_position() {
     use loonfs_test_support::stores::{FailStore, InjectedError};
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
@@ -1311,14 +1311,14 @@ async fn a_commit_engine_fold_claims_first_and_then_folds_from_its_position() {
         writer.writer_id.clone(),
     );
 
-    // The claim publishes the next manifest with the next epoch and puts a
+    // The acquisition publishes the next manifest with the next epoch and puts a
     // fence, and the fold publishes the manifest after it, over the fence.
-    let claimed = engine.fold().await.expect("the first fold");
+    let acquired = engine.fold().await.expect("the first fold");
     let epoch = created.writer_epoch.successor().expect("a next epoch");
-    let claimed_no = loonfs_types::ManifestNo(created.manifest_no.0 + 2);
-    assert_eq!(claimed.response.manifest_no, claimed_no);
-    assert_eq!(claimed.response.outcome, crate::FoldWalOutcome::Published);
-    assert_eq!(claimed.current.manifest().payload().writer_epoch, epoch);
+    let acquired_no = loonfs_types::ManifestNo(created.manifest_no.0 + 2);
+    assert_eq!(acquired.response.manifest_no, acquired_no);
+    assert_eq!(acquired.response.outcome, crate::FoldWalOutcome::Published);
+    assert_eq!(acquired.current.manifest().payload().writer_epoch, epoch);
     assert_matches!(
         &*engine.session_status().lock(),
         WriterSessionStatus::Acquired { writer, .. } if writer.writer_epoch == epoch
@@ -1331,10 +1331,10 @@ async fn a_commit_engine_fold_claims_first_and_then_folds_from_its_position() {
     // it again, then the fold puts its segments, its manifest, and reads
     // the boundary. It reads no WAL object.
     let position_manifest =
-        loonfs_objectstore::keys::metadata_manifest_object(&namespace_id, &claimed_no);
+        loonfs_objectstore::keys::metadata_manifest_object(&namespace_id, &acquired_no);
     let folded_manifest = loonfs_objectstore::keys::metadata_manifest_object(
         &namespace_id,
-        &loonfs_types::ManifestNo(claimed_no.0 + 1),
+        &loonfs_types::ManifestNo(acquired_no.0 + 1),
     );
     let segments = loonfs_objectstore::keys::metadata_segment_prefix(&namespace_id);
     let operations = store.take();
@@ -1359,7 +1359,7 @@ async fn a_commit_engine_fold_claims_first_and_then_folds_from_its_position() {
     assert_eq!(folded.response.outcome, crate::FoldWalOutcome::Published);
     assert_eq!(
         folded.response.manifest_no,
-        loonfs_types::ManifestNo(claimed_no.0 + 1)
+        loonfs_types::ManifestNo(acquired_no.0 + 1)
     );
     let position = engine
         .writer_position()

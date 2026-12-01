@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// The publication lane of one writer session, a serial queue beside the
 /// session's commit queue.
 ///
-/// Every manifest publication of the session other than a claim goes
+/// Every manifest publication of the session other than an acquisition goes
 /// through the lane: a fold, a compaction unit's publication, an extension
 /// entry, a retention window change, a deletion's manifests, and a
 /// snapshot's record put with its verification. The heavy work of a
@@ -29,9 +29,9 @@ use std::sync::Arc;
 ///
 /// The lane keeps the session's status with the newest manifest that the
 /// session published, which every copy of the session's position follows
-/// (see [`SharedWriterSessionStatus`]). Only a publication of the lane and a claim
+/// (see [`SharedWriterSessionStatus`]). Only a publication of the lane and an acquisition
 /// record a manifest, each while it keeps the lane, and a load of the
-/// position never does. A claim isn't a publication of the lane: it keeps
+/// position never does. An acquisition isn't a publication of the lane: it keeps
 /// the lane and the commit queue while it runs, so it waits for the
 /// publication in flight, and no publication puts while it runs. The order
 /// of the locks is the namespace's fold lock, then the lane, then the commit
@@ -70,7 +70,7 @@ impl PublicationLane {
     }
 }
 
-/// The publication lane, kept by one publication or claim until the caller
+/// The publication lane, kept by one publication or acquisition until the caller
 /// drops this guard, from [`PublicationLane::lock`].
 #[derive(Debug)]
 pub struct LaneGuard<'a> {
@@ -103,10 +103,10 @@ impl LaneGuard<'_> {
 
     /// Returns the turn of a publication, which builds on the session's
     /// newest published manifest, or returns this guard when the session
-    /// doesn't have its writer epoch, so the publication claims an epoch
+    /// doesn't have its writer epoch, so the publication acquires an epoch
     /// with the guard first (see
     /// [`NamespaceCommitEngine::lane_turn`](crate::publish::NamespaceCommitEngine::lane_turn)).
-    /// The error returns the guard so that the caller can claim with it,
+    /// The error returns the guard so that the caller can acquire with it,
     /// because a caller that tried the turn and then borrowed the guard
     /// again wouldn't compile.
     ///

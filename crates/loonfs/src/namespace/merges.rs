@@ -75,7 +75,7 @@ pub(crate) enum MergeOutcome<R = ()> {
 impl<M: Mode> Namespace<M> {
     /// Returns where the fork `source_namespace_id`'s next merge into this
     /// namespace starts, without planning the merge
-    /// ([API section 6.15](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#615-get-merges)).
+    /// ([API section 6.15](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#615-get-mergesnext)).
     ///
     /// The response has the fork point, the fork's head, the fork's newest
     /// merge into this namespace, and the fork sequence that the next merge

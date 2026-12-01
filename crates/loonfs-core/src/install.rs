@@ -163,7 +163,7 @@ pub enum InstallOutcome {
         manifest: ManifestRef,
         /// Whether a compaction unit is due on the published manifest under
         /// the namespace's run policy, from its descriptors without a
-        /// request, as the due report's `compaction` records it. A caller
+        /// request, as the due report's `compaction_due` records it. A caller
         /// that builds compaction units builds again while it is `true`.
         compaction_due: bool,
     },

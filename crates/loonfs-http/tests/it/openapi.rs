@@ -781,7 +781,12 @@ fn openapi_publishes_the_due_report_as_an_idempotent_admin_read() {
     let report = &spec["components"]["schemas"]["DueMaintenanceResponse"];
     assert_eq!(
         required_fields(report),
-        BTreeSet::from(["compaction", "fold", "namespace_id", "retention_advance"])
+        BTreeSet::from([
+            "compaction_due",
+            "fold",
+            "namespace_id",
+            "retention_advance"
+        ])
     );
     for (name, states) in [
         ("FoldDue", vec!["at", "now", "on_wal_growth"]),
@@ -981,7 +986,7 @@ fn openapi_query_parameters_publish_the_runtime_grammar() {
         "/v0/namespaces/{namespace_id}/inodes/{inode_id}/revisions",
         "/v0/namespaces/{namespace_id}/inodes/{inode_id}/revisions/{revision_no}/content",
         "/v0/namespaces/{namespace_id}",
-        "/v0/namespaces/{namespace_id}/merges",
+        "/v0/namespaces/{namespace_id}/merges/next",
         "/v0/namespaces/{namespace_id}/grep",
     ] {
         let consistency = query_parameter(paths, path, "get", "consistency");
