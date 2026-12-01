@@ -217,7 +217,7 @@ impl Client {
         namespace_id: &NamespaceId,
         source_namespace_id: &NamespaceId,
     ) -> Result<NextMergeRangeResponse> {
-        let mut query = QueryBuilder::new(self.namespace_url(namespace_id, "/merges"));
+        let mut query = QueryBuilder::new(self.namespace_url(namespace_id, "/merges/next"));
         query.push("source_namespace_id", source_namespace_id.as_str());
         self.head_fields().push(&mut query);
         self.send_json(self.request(operations::GET_NEXT_MERGE_RANGE, &query.build()))

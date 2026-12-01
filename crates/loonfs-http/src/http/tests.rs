@@ -1788,7 +1788,7 @@ async fn http_malformed_request_pieces_answer_in_envelope_behind_auth() {
             "path_prefix",
         ),
         (
-            format!("http://{addr}/v0/namespaces/demo/merges?source=fork"),
+            format!("http://{addr}/v0/namespaces/demo/merges/next?source=fork"),
             "source",
         ),
     ] {
