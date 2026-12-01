@@ -58,10 +58,11 @@ async fn create_namespace_with(
     })
     .build()
     .await
-    .expect("writer");
+    .expect("writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("access-namespace");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     loonfs::test_support::set_root_access(&writer, &namespace_id, root_grants(true)).await;
@@ -77,13 +78,13 @@ async fn namespace_operations_need_an_administrator_or_the_service_context() {
     let member_fork_namespace = member.namespace(&fork);
     assert_eq!(
         member
-            .fork_namespace(&namespace, &fork, &loonfs_test_support::test_actor(),)
+            .fork_namespace(&namespace, &fork,)
             .await
             .expect_err("member fork")
             .code(),
         ErrorCode::Forbidden
     );
-    root.fork_namespace(&namespace, &fork, &loonfs_test_support::test_actor())
+    root.fork_namespace(&namespace, &fork)
         .await
         .expect("root fork");
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
@@ -197,7 +198,6 @@ async fn the_service_context_sets_the_administrators() {
     let restored = namespace_writer
         .update_access(
             "/",
-            &loonfs_test_support::test_actor(),
             loonfs::AccessState {
                 boundary: false,
                 grants: root_grants(true),
@@ -278,12 +278,7 @@ async fn a_revoked_administrator_cannot_delete_a_snapshot_through_the_former_wri
     let snapshot_id = snapshot.snapshot_id;
     let options = loonfs::PutFileOptions::default();
     namespace_writer
-        .put_file_with_options(
-            "/file",
-            b"private payload",
-            &loonfs_test_support::test_actor(),
-            &options,
-        )
+        .put_file_with_options("/file", b"private payload", &options)
         .await
         .expect("publish after snapshot creation");
     let peer = LoonFs::builder_with_store(writer.object_store(), loonfs::Context::Service)
@@ -294,7 +289,8 @@ async fn a_revoked_administrator_cannot_delete_a_snapshot_through_the_former_wri
         })
         .build()
         .await
-        .expect("peer");
+        .expect("peer")
+        .with_actor(loonfs_test_support::test_actor());
     commit_as(
         &peer,
         &namespace,
@@ -342,23 +338,21 @@ async fn a_scoped_writer_uses_its_subject_for_commits_and_the_actor_owns_its_upl
     let scoped = writer.with_context(subject("prn_root").into());
     let scoped_namespace_writer = scoped.open_namespace(&namespace).expect("open namespace");
     scoped_namespace_writer
-        .put_file("/scoped", b"bytes", &loonfs_test_support::test_actor())
+        .put_file("/scoped", b"bytes")
         .await
         .expect("scoped commit");
     let upload = scoped_namespace_writer
-        .create_upload(&loonfs_test_support::test_actor())
+        .create_upload()
         .await
         .expect("scoped upload");
     scoped_namespace_writer
-        .get_upload(&upload.upload_id, &loonfs_test_support::test_actor())
+        .get_upload(&upload.upload_id)
         .await
         .expect("same actor");
     assert_eq!(
         scoped_namespace_writer
-            .get_upload(
-                &upload.upload_id,
-                &loonfs_types::ActorId::parse("usr_other").expect("actor id"),
-            )
+            .with_actor(loonfs_types::ActorId::parse("usr_other").expect("actor id"))
+            .get_upload(&upload.upload_id)
             .await
             .expect_err("another actor cannot read the session")
             .code(),
@@ -378,11 +372,7 @@ async fn snapshot_after_administrator_change() -> (
     let namespace_reader = root.namespace(&namespace);
     let namespace_writer = root.open_namespace(&namespace).expect("open namespace");
     namespace_writer
-        .put_file(
-            "/file",
-            b"snapshot payload",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/file", b"snapshot payload")
         .await
         .expect("seed snapshot content");
     let content = namespace_reader

@@ -44,15 +44,16 @@ async fn snapshot_fold_reads(creation: SnapshotCreation, max_segment_bytes: usiz
         )
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     runtime
-        .create_namespace(&demo(), &test_actor())
+        .create_namespace(&demo())
         .await
         .expect("create namespace");
     let namespace = runtime.open_namespace(&demo()).expect("open namespace");
     for path in ["/first.log", "/second.log"] {
         namespace
-            .put_file(path, b"first line\n", &test_actor())
+            .put_file(path, b"first line\n")
             .await
             .expect("put log");
     }
@@ -67,7 +68,7 @@ async fn snapshot_fold_reads(creation: SnapshotCreation, max_segment_bytes: usiz
     // appended bytes reads the chain's layout from the folded segments.
     for path in ["/first.log", "/second.log"] {
         namespace
-            .append_file(path, b"next line\n", &test_actor())
+            .append_file(path, b"next line\n")
             .await
             .expect("append to log");
     }
@@ -102,7 +103,7 @@ async fn snapshot_fold_reads(creation: SnapshotCreation, max_segment_bytes: usiz
             }
             SnapshotCreation::Fork => {
                 runtime
-                    .fork_namespace(&demo(), &namespace_id("fork"), &test_actor())
+                    .fork_namespace(&demo(), &namespace_id("fork"))
                     .await
                     .expect("fork head");
             }
@@ -171,14 +172,15 @@ async fn same_shape_store(
         .metadata_cache(cache.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&demo(), &test_actor())
+        .create_namespace(&demo())
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(&demo()).expect("open namespace");
     namespace
-        .put_file(FOLDED, bytes, &test_actor())
+        .put_file(FOLDED, bytes)
         .await
         .expect("put the folded file");
     writer
@@ -188,7 +190,7 @@ async fn same_shape_store(
         .await
         .expect("fold the first file into segments");
     namespace
-        .put_file(TAIL, bytes, &test_actor())
+        .put_file(TAIL, bytes)
         .await
         .expect("put the tail file");
     writer
@@ -533,12 +535,13 @@ async fn closing_one_runtime_leaves_the_cache_and_the_other_usable() {
             .metadata_cache(cache.clone())
             .build()
             .await
-            .expect("build a new runtime over the first store");
+            .expect("build a new runtime over the first store")
+            .with_actor(loonfs_test_support::test_actor());
     assert_reads(&reopened.read_only(), b"first").await;
     reopened
         .open_namespace(&demo())
         .expect("open namespace")
-        .put_file("/after.txt", b"after", &test_actor())
+        .put_file("/after.txt", b"after")
         .await
         .expect("write through the new runtime");
     let file = reopened
@@ -682,9 +685,10 @@ async fn recorded_writer(
         .metadata_cache(cache)
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&demo(), &test_actor())
+        .create_namespace(&demo())
         .await
         .expect("create namespace");
     (writer, store, root)
@@ -716,10 +720,7 @@ async fn small_content_objects_are_read_from_the_store_once() {
             let (writer, store, _root) = recorded_writer(MetadataCache::default()).await;
             let namespace = writer.open_namespace(&demo()).expect("open namespace");
             let bytes = vec![7; size];
-            namespace
-                .put_file(FOLDED, &bytes, &test_actor())
-                .await
-                .expect("put file");
+            namespace.put_file(FOLDED, &bytes).await.expect("put file");
             // A fold writes inline bytes to a content object.
             writer
                 .open_namespace(&demo())
@@ -799,7 +800,7 @@ async fn reads_of_empty_files_keep_no_content_objects() {
         let paths: Vec<String> = (0..32).map(|index| format!("/empty-{index}")).collect();
         for path in &paths {
             namespace
-                .put_file(path, b"", &test_actor())
+                .put_file(path, b"")
                 .await
                 .expect("put an empty file");
         }
@@ -840,14 +841,15 @@ async fn write_long_named_entries(root: &Path) {
         .writer_id(writer_id("long-names-writer"))
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&demo(), &test_actor())
+        .create_namespace(&demo())
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(&demo()).expect("open namespace");
     namespace
-        .create_directory("/dirs", &test_actor())
+        .create_directory("/dirs")
         .await
         .expect("create the listed directory");
     let mut state = 1_u64;

@@ -57,7 +57,6 @@ async fn a_streamed_put_holds_one_part_of_its_payload() {
         .put_file_stream_with_options(
             PATH,
             streamed(&payload),
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()

@@ -941,7 +941,8 @@ async fn a_recursive_put_finishes_the_folds_it_started_before_returning() {
         .writer_id(loonfs_test_support::ids::writer_id("tail-reader"))
         .build()
         .await
-        .expect("build runtime");
+        .expect("build runtime")
+        .with_actor(loonfs_test_support::test_actor());
         let tail = reader
             .maintenance()
             .diagnostics(&namespace_id)

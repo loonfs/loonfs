@@ -48,7 +48,7 @@ impl Harness {
         let namespace = namespace_id("hosted-inline");
         state
             .runtime
-            .create_namespace(&namespace, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace)
             .await
             .expect("namespace");
         let namespace_writer = state
@@ -57,7 +57,7 @@ impl Harness {
             .await
             .expect("open namespace");
         namespace_writer
-            .create_directory("/warmup", &loonfs_test_support::test_actor())
+            .create_directory("/warmup")
             .await
             .expect("acquire writer epoch");
         store.reset();
@@ -428,7 +428,7 @@ async fn rust_client_small_puts_use_one_request_at_or_under_the_threshold() {
             ClientConfig {
                 server_url: format!("http://{address}"),
                 auth_token: Some("test-token".into()),
-                actor: Some(loonfs_test_support::test_actor()),
+                actor_id: Some(loonfs_test_support::test_actor()),
                 request_timeout_ms: None,
                 disable_transient_retry: true,
                 ca_cert_path: None,

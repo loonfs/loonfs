@@ -791,7 +791,7 @@ async fn delete_below_the_floor<S: ObjectStore>(
             crate::test_support::grace_elapsed_after(context.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance retention floor");
     (deleted_inode_id, deleted)

@@ -53,10 +53,9 @@ async fn a_refusal_of_a_displaced_session_returns_writer_fenced() {
             "displaced-refused-commit"
         };
         let fixture = fixture(name, Parked::WalPuts).await;
-        let actor = loonfs_test_support::test_actor();
         fixture
             .namespace
-            .create_directory("/dir", &actor)
+            .create_directory("/dir")
             .await
             .expect("the session's commit");
         let peer = peer(&fixture, &format!("{name}-peer")).await;
@@ -64,11 +63,11 @@ async fn a_refusal_of_a_displaced_session_returns_writer_fenced() {
             .open_namespace(&fixture.namespace_id)
             .expect("open namespace");
         peer_namespace
-            .delete_path("/dir", &actor)
+            .delete_path("/dir")
             .await
             .expect("the peer claims the namespace and deletes the directory");
         let peer_head = peer_namespace
-            .create_directory("/peer", &actor)
+            .create_directory("/peer")
             .await
             .expect("the peer's commit")
             .committed_seq;
@@ -81,11 +80,7 @@ async fn a_refusal_of_a_displaced_session_returns_writer_fenced() {
                 .await
                 .map(drop)
         } else {
-            fixture
-                .namespace
-                .create_directory("/dir", &actor)
-                .await
-                .map(drop)
+            fixture.namespace.create_directory("/dir").await.map(drop)
         };
         assert_eq!(
             refused.expect_err("the session is displaced").code(),
@@ -109,17 +104,16 @@ async fn a_refusal_of_a_displaced_session_returns_writer_fenced() {
 #[tokio::test]
 async fn a_refused_commit_of_the_writer_sends_one_head_and_one_boundary_read() {
     let fixture = fixture("writer-refused-commit", Parked::WalPuts).await;
-    let actor = loonfs_test_support::test_actor();
     fixture
         .namespace
-        .create_directory("/dir", &actor)
+        .create_directory("/dir")
         .await
         .expect("the session's commit");
     let manifest_no = position_manifest_no(&fixture);
     fixture.recording.reset();
     let refused = fixture
         .namespace
-        .create_directory("/dir", &actor)
+        .create_directory("/dir")
         .await
         .expect_err("the directory exists");
     assert_eq!(refused.code(), ErrorCode::PathConflict);
@@ -136,7 +130,7 @@ async fn a_refused_commit_of_the_writer_sends_one_head_and_one_boundary_read() {
     );
     fixture
         .namespace
-        .create_directory("/other", &actor)
+        .create_directory("/other")
         .await
         .expect("a commit that puts");
     assert!(
@@ -220,10 +214,9 @@ async fn let_spawned_tasks_run() {
 #[tokio::test]
 async fn a_strong_read_during_the_sessions_own_publication_reads_the_published_position() {
     let fixture = fixture("read-during-publication", Parked::BoundaryReads).await;
-    let actor = loonfs_test_support::test_actor();
     fixture
         .namespace
-        .create_directory("/dir", &actor)
+        .create_directory("/dir")
         .await
         .expect("the session's commit");
     let (fold, folded) = fold_parked_before_its_record(&fixture).await;
@@ -233,7 +226,7 @@ async fn a_strong_read_during_the_sessions_own_publication_reads_the_published_p
         async move { reader.stat("/during").await }
     });
     wait_for_head_of(&fixture, folded).await;
-    let commit = bounded(WAIT, fixture.namespace.create_directory("/during", &actor))
+    let commit = bounded(WAIT, fixture.namespace.create_directory("/during"))
         .await
         .expect("the commit doesn't wait for the read")
         .expect("the commit during the publication");
@@ -282,10 +275,9 @@ async fn a_strong_read_during_the_sessions_own_publication_reads_the_published_p
 #[tokio::test]
 async fn an_eventual_read_during_the_sessions_own_publication_sees_an_acknowledged_commit() {
     let fixture = fixture("eventual-during-publication", Parked::BoundaryReads).await;
-    let actor = loonfs_test_support::test_actor();
     fixture
         .namespace
-        .create_directory("/dir", &actor)
+        .create_directory("/dir")
         .await
         .expect("the session's commit");
     fixture
@@ -297,13 +289,10 @@ async fn an_eventual_read_during_the_sessions_own_publication_sees_an_acknowledg
         async move { reader.stat("/dir").await }
     });
     wait_for_head_of(&fixture, folded).await;
-    let commit = bounded(
-        WAIT,
-        fixture.namespace.create_directory("/acknowledged", &actor),
-    )
-    .await
-    .expect("the commit doesn't wait for the read")
-    .expect("the commit during the publication");
+    let commit = bounded(WAIT, fixture.namespace.create_directory("/acknowledged"))
+        .await
+        .expect("the commit doesn't wait for the read")
+        .expect("the commit during the publication");
     let second = tokio::spawn({
         let reader = fixture.reader.clone();
         async move { reader.stat("/acknowledged").await }
@@ -338,17 +327,15 @@ async fn an_eventual_read_during_the_sessions_own_publication_sees_an_acknowledg
 #[tokio::test]
 async fn a_refusal_during_the_sessions_own_publication_is_confirmed_without_a_load() {
     let fixture = fixture("refused-during-publication", Parked::BoundaryReads).await;
-    let actor = loonfs_test_support::test_actor();
     fixture
         .namespace
-        .create_directory("/dir", &actor)
+        .create_directory("/dir")
         .await
         .expect("the session's commit");
     let (fold, folded) = fold_parked_before_its_record(&fixture).await;
     let refused = tokio::spawn({
         let namespace = fixture.namespace.clone();
-        let actor = actor.clone();
-        async move { namespace.create_directory("/dir", &actor).await }
+        async move { namespace.create_directory("/dir").await }
     });
     wait_for_head_of(&fixture, folded).await;
     fixture.recording.inner().release();
@@ -398,24 +385,22 @@ async fn a_refusal_during_the_sessions_own_publication_is_confirmed_without_a_lo
 async fn a_refusal_after_the_sessions_own_publication_and_a_claim_returns_writer_fenced() {
     let name = "refused-after-own-publication";
     let fixture = fixture(name, Parked::BoundaryReads).await;
-    let actor = loonfs_test_support::test_actor();
     fixture
         .namespace
-        .create_directory("/dir", &actor)
+        .create_directory("/dir")
         .await
         .expect("the session's commit");
     let (fold, folded) = fold_parked_before_its_record(&fixture).await;
     let peer = peer(&fixture, &format!("{name}-peer")).await;
     peer.open_namespace(&fixture.namespace_id)
         .expect("open namespace")
-        .delete_path("/dir", &actor)
+        .delete_path("/dir")
         .await
         .expect("the peer claims the namespace and deletes the directory");
     fixture.recording.reset();
     let refused = tokio::spawn({
         let namespace = fixture.namespace.clone();
-        let actor = actor.clone();
-        async move { namespace.create_directory("/dir", &actor).await }
+        async move { namespace.create_directory("/dir").await }
     });
     wait_for_head_of(&fixture, folded).await;
     fixture.recording.inner().release();
@@ -452,7 +437,6 @@ async fn a_refusal_after_the_sessions_own_publication_and_a_claim_returns_writer
 async fn a_window_change_after_the_sessions_own_fold_and_a_claim_returns_writer_fenced() {
     let name = "window-after-own-fold";
     let fixture = fixture(name, Parked::ManifestChecks).await;
-    let actor = loonfs_test_support::test_actor();
     let window = loonfs::RetentionWindow::new(2 * loonfs::GC_GRACE_WINDOW_MS).expect("window");
     fixture
         .namespace
@@ -461,7 +445,7 @@ async fn a_window_change_after_the_sessions_own_fold_and_a_claim_returns_writer_
         .expect("the window change");
     fixture
         .namespace
-        .create_directory("/dir", &actor)
+        .create_directory("/dir")
         .await
         .expect("the session's commit");
     fixture.recording.inner().block_next();
@@ -480,7 +464,7 @@ async fn a_window_change_after_the_sessions_own_fold_and_a_claim_returns_writer_
     let peer = peer(&fixture, &format!("{name}-peer")).await;
     peer.open_namespace(&fixture.namespace_id)
         .expect("open namespace")
-        .put_file("/peer.txt", b"peer", &actor)
+        .put_file("/peer.txt", b"peer")
         .await
         .expect("the peer claims the namespace");
     fixture.recording.inner().release();
@@ -515,7 +499,6 @@ enum Unconfirmed {
 /// `writer_fenced` for each.
 #[tokio::test]
 async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced() {
-    let actor = loonfs_test_support::test_actor();
     let commit_id = loonfs_types::CommitId::parse("replayed").expect("commit id");
     let replayed = loonfs::CreateDirectoryOptions {
         commit: loonfs::CommitOptions {
@@ -539,7 +522,7 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
         match case {
             Unconfirmed::ReceiptReplay => drop(
                 namespace
-                    .create_directory_with_options("/replayed", &actor, &replayed)
+                    .create_directory_with_options("/replayed", &replayed)
                     .await
                     .expect("the commit"),
             ),
@@ -567,12 +550,12 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
             .await
             .open_namespace(&fixture.namespace_id)
             .expect("open namespace")
-            .put_file("/peer.txt", b"peer", &actor)
+            .put_file("/peer.txt", b"peer")
             .await
             .expect("the peer claims the namespace");
         let error = match case {
             Unconfirmed::ReceiptReplay => namespace
-                .create_directory_with_options("/replayed", &actor, &replayed)
+                .create_directory_with_options("/replayed", &replayed)
                 .await
                 .map(drop),
             Unconfirmed::SameWindow => namespace.set_retention_window(Some(window)).await.map(drop),

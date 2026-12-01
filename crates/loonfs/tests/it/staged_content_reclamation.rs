@@ -98,11 +98,7 @@ async fn content_prepared_and_never_published_is_reclaimed_at_the_grace_window()
     // A published file: a revision keeps its content while the prepared
     // object is deleted once it's older than the grace window.
     namespace_writer
-        .put_file(
-            "/docs/live.txt",
-            b"live",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/docs/live.txt", b"live")
         .await
         .expect("published put");
 
@@ -142,11 +138,7 @@ async fn a_published_put_keeps_its_content() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace_writer
-        .put_file(
-            "/docs/kept.txt",
-            b"kept",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/docs/kept.txt", b"kept")
         .await
         .expect("published put");
     let content_ref = namespace
@@ -199,12 +191,7 @@ async fn a_conflicting_upload_is_reclaimed_and_the_published_content_survives() 
     };
 
     let first = namespace_writer
-        .put_file_with_options(
-            "/docs/retry.txt",
-            b"same bytes",
-            &loonfs_test_support::test_actor(),
-            &options(),
-        )
+        .put_file_with_options("/docs/retry.txt", b"same bytes", &options())
         .await
         .expect("first put");
     let committed_content_ref = namespace
@@ -217,12 +204,7 @@ async fn a_conflicting_upload_is_reclaimed_and_the_published_content_survives() 
     let committed_key = content_key(&store, &namespace_id, &committed_content_ref).await;
 
     let retry = namespace_writer
-        .put_file_with_options(
-            "/docs/retry.txt",
-            b"same bytes",
-            &loonfs_test_support::test_actor(),
-            &options(),
-        )
+        .put_file_with_options("/docs/retry.txt", b"same bytes", &options())
         .await
         .expect_err("the fresh upload conflicts with the committed request");
     assert_eq!(
@@ -276,11 +258,7 @@ async fn staging_that_fails_leaves_no_upload_record() {
 
     failing.fail_all();
     namespace_writer
-        .put_file(
-            "/docs/lost.txt",
-            b"never committed",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/docs/lost.txt", b"never committed")
         .await
         .expect_err("the content write fails");
     failing.clear();
@@ -317,11 +295,7 @@ async fn a_put_writes_one_content_object_and_no_upload_record() {
 
     recorded.reset();
     namespace_writer
-        .put_file(
-            "/docs/counted.txt",
-            b"counted",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/docs/counted.txt", b"counted")
         .await
         .expect("put file");
 

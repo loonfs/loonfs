@@ -63,7 +63,7 @@ impl Scheduler {
         }
         if retention_advance_due(due.retention_advance, inner.maintenance.now_ms()) {
             let options = &AdvanceRetentionFloorOptions {
-                target: RetentionTarget::Window,
+                target: RetentionTarget::Window {},
             };
             self.send(
                 namespace_id,

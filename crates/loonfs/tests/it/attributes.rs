@@ -26,7 +26,6 @@ fn owner_update_options() -> UpdateAttributesOptions {
 fn annotate_owner(namespace: &loonfs::Namespace<loonfs::Writable>) {
     block_on(namespace.update_attributes_with_options(
         "/docs/report.txt",
-        &loonfs_test_support::test_actor(),
         owner_changes(),
         &owner_update_options(),
     ))
@@ -46,19 +45,14 @@ fn maximum_small_attribute_updates_reopen_after_one_wal_publication() {
         KeyPredicate::prefix(loonfs_objectstore::keys::wal_prefix(&namespace_id)),
     ));
     let fs = open_runtime(counted.clone(), "large-attributes-writer");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("namespace");
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/file",
-        b"content",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("file");
+    fs.put_file_blocking(&namespace_id, "/file", b"content")
+        .expect("file");
     let mut set = BTreeMap::from([(attribute_key("x"), attribute_text("a"))]);
     let mut remaining = MAX_ATTRIBUTES_TOTAL_BYTES - 2 - 16 * 3;
     for index in 0..16 {
@@ -73,7 +67,6 @@ fn maximum_small_attribute_updates_reopen_after_one_wal_publication() {
     assert_eq!(initial.logical_bytes(), MAX_ATTRIBUTES_TOTAL_BYTES);
     block_on(namespace.update_attributes(
         "/file",
-        &loonfs_test_support::test_actor(),
         AttributeChanges {
             set,
             ..Default::default()
@@ -136,19 +129,14 @@ fn the_write_convenience_matches_a_hand_built_one_operation_commit() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "attributes-parity");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/report.txt",
-        b"body",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"body")
+        .expect("put file");
 
     let actor = loonfs_test_support::test_actor();
     let changes = owner_changes();
@@ -179,13 +167,9 @@ fn the_write_convenience_matches_a_hand_built_one_operation_commit() {
     // request under the same id replays it instead of committing twice.
     // Replay is decided on the fingerprint, so this passing is the parity
     // statement: the convenience compiled into the same commit.
-    let convenience = block_on(namespace.update_attributes_with_options(
-        "/docs/report.txt",
-        &actor,
-        changes,
-        &options,
-    ))
-    .expect("convenience update");
+    let convenience =
+        block_on(namespace.update_attributes_with_options("/docs/report.txt", changes, &options))
+            .expect("convenience update");
     let replayed = fs
         .mutate_blocking(&namespace_id, explicit)
         .expect("the explicit request replays the convenience commit");
@@ -233,19 +217,14 @@ fn a_write_is_visible_to_the_next_stat() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "attributes-round-trip");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/report.txt",
-        b"body",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"body")
+        .expect("put file");
 
     annotate_owner(&namespace);
 
@@ -272,7 +251,6 @@ fn a_write_is_visible_to_the_next_stat() {
     // at its own revision rather than an absent one.
     block_on(namespace.update_attributes(
         "/docs/report.txt",
-        &loonfs_test_support::test_actor(),
         AttributeChanges {
             remove: vec![attribute_key("owner")],
             ..Default::default()
@@ -299,20 +277,15 @@ fn read_options_project_grouped_attributes_or_none() {
     let fs = runtime(temp_dir.path(), "attributes-projection");
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     for path in ["/docs/report.txt", "/docs/notes.txt"] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            b"body",
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, b"body")
+            .expect("put file");
     }
     annotate_owner(&namespace_writer);
 

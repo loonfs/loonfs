@@ -583,7 +583,7 @@ async fn hidden_maintenance_surface_keeps_filesystem_and_query_routes_served() {
     state
         .http
         .runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let commit_response = router

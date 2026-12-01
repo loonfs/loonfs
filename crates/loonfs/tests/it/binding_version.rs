@@ -11,15 +11,10 @@ fn binding_version_changes_on_move_but_not_content_update() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "binding-version-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/report.txt",
-        b"draft one",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put the first revision");
+    fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"draft one")
+        .expect("put the first revision");
 
     let created = fs
         .stat_path_blocking(&namespace_id, "/docs/report.txt")
@@ -38,7 +33,6 @@ fn binding_version_changes_on_move_but_not_content_update() {
         &namespace_id,
         "/docs/report.txt",
         b"draft two",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             ..Default::default()
@@ -65,12 +59,7 @@ fn binding_version_changes_on_move_but_not_content_update() {
     );
 
     let moved_at = fs
-        .move_path_blocking(
-            &namespace_id,
-            "/docs/report.txt",
-            "/docs/final.txt",
-            &loonfs_test_support::test_actor(),
-        )
+        .move_path_blocking(&namespace_id, "/docs/report.txt", "/docs/final.txt")
         .expect("move the file")
         .committed_seq;
     let renamed = fs

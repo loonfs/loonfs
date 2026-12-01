@@ -3,9 +3,7 @@
 //! folds and commits never wait for that compaction, and how two calls'
 //! compaction units take turns.
 
-use loonfs::{
-    ActorId, ErrorCode, LoonFs, MaintenanceCancellation, Namespace, RuntimeConfig, Writable,
-};
+use loonfs::{ErrorCode, LoonFs, MaintenanceCancellation, Namespace, RuntimeConfig, Writable};
 use loonfs_test_support::clock::bounded;
 use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_test_support::stores::{
@@ -30,7 +28,6 @@ struct Backlog {
     recording: Arc<RecordingStore<Arc<BlockingStore<MemoryStore>>>>,
     runtime: LoonFs<Writable>,
     held: Namespace<Writable>,
-    actor: ActorId,
 }
 
 async fn backlog(name: &str) -> Backlog {
@@ -48,11 +45,11 @@ async fn backlog(name: &str) -> Backlog {
         })
         .build()
         .await
-        .expect("runtime");
-    let actor = loonfs_test_support::test_actor();
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id(name);
     runtime
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create");
     let held = runtime.open_namespace(&namespace_id).expect("open");
@@ -60,7 +57,7 @@ async fn backlog(name: &str) -> Backlog {
     // One fold per commit leaves more delta runs than one compaction unit
     // merges.
     for index in 0..2 * DEFAULT_MAX_DELTA_RUNS.get() {
-        held.put_file(&format!("/note-{index}"), b"data", &actor)
+        held.put_file(&format!("/note-{index}"), b"data")
             .await
             .expect("publish");
         maintenance
@@ -75,7 +72,6 @@ async fn backlog(name: &str) -> Backlog {
         recording,
         runtime,
         held,
-        actor,
     }
 }
 
@@ -85,7 +81,7 @@ impl Backlog {
     async fn publish_over_the_fold_trigger(&self) {
         for index in 0..FOLD_AT_WAL_OBJECTS.get() {
             self.held
-                .put_file(&format!("/trigger-{index}"), b"data", &self.actor)
+                .put_file(&format!("/trigger-{index}"), b"data")
                 .await
                 .expect("publish toward the fold trigger");
         }
@@ -157,16 +153,17 @@ async fn a_hosts_call_whose_session_is_fenced_during_its_unit_returns_writer_fen
         .writer_id(writer_id("fenced-call-rival"))
         .build()
         .await
-        .expect("the rival's runtime");
+        .expect("the rival's runtime")
+        .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(backlog.held.id())
         .expect("open on the rival")
-        .put_file("/rival", b"rival", &backlog.actor)
+        .put_file("/rival", b"rival")
         .await
         .expect("the rival claims with a commit");
     let error = backlog
         .held
-        .put_file("/fenced", b"fenced", &backlog.actor)
+        .put_file("/fenced", b"fenced")
         .await
         .expect_err("the rival's claim fences the session");
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
@@ -188,11 +185,7 @@ async fn a_sessions_fold_runs_while_a_hosts_metadata_call_compacts() {
     let backlog = backlog("folding").await;
     backlog
         .runtime
-        .fork_namespace(
-            backlog.held.id(),
-            &namespace_id("folding-copy"),
-            &backlog.actor,
-        )
+        .fork_namespace(backlog.held.id(), &namespace_id("folding-copy"))
         .await
         .expect("fork");
     backlog.store.block_next();
@@ -247,7 +240,7 @@ async fn two_metadata_calls_plan_their_units_from_each_others_manifests() {
     let namespace_id = backlog.held.id();
     backlog
         .runtime
-        .fork_namespace(namespace_id, &copy_id, &backlog.actor)
+        .fork_namespace(namespace_id, &copy_id)
         .await
         .expect("fork");
     let maintenance = backlog.runtime.clone();

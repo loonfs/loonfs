@@ -5,7 +5,6 @@ use crate::error::CoreError;
 use crate::in_flight::{STORE_READS_IN_FLIGHT, STORE_WRITES_IN_FLIGHT};
 use crate::limits::{COMPLETED_CONTENT_GRACE_MS, GC_GRACE_WINDOW_MS, UPLOAD_SESSION_LEASE_MS};
 use crate::manifest::tests::{compact_a_family_group, create_snapshot, write_test_file, writer_at};
-use crate::manifest::RetentionTarget;
 use crate::path::write::{CommitIntent, FilesystemOperation};
 use crate::test_support::WriterAt;
 use crate::upload::records::UploadSessionState;
@@ -22,6 +21,7 @@ use loonfs_types::format::control::{
     UploadOutcome, UploadOutcomePayload,
 };
 use loonfs_types::format::wal::WalObjectBody;
+use loonfs_types::RetentionTarget;
 use loonfs_types::{ContentRef, ManifestNo, NamespaceId, SnapshotId, UploadId};
 use loonfs_types::{GcResponse, PoolGcResponse, PoolId};
 use std::collections::BTreeSet;
@@ -182,7 +182,7 @@ async fn advance_floor_past<S: ObjectStore + Clone>(
 ) {
     clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
     fixture
-        .advance_retention_floor(RetentionTarget::Head)
+        .advance_retention_floor(RetentionTarget::Head {})
         .await
         .expect("advance floor");
 }
@@ -969,7 +969,7 @@ async fn a_collection_keeps_folded_fences_and_deletes_commit_objects() {
             crate::test_support::grace_elapsed_after(setup.now_ms),
         ),
     )
-    .advance_retention_floor(RetentionTarget::Head)
+    .advance_retention_floor(RetentionTarget::Head {})
     .await
     .expect("advance floor");
     namespace

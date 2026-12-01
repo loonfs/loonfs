@@ -60,7 +60,6 @@ async fn written_file(
         .put_file_with_options(
             PATH,
             bytes,
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()
@@ -235,7 +234,6 @@ async fn historical_and_snapshot_reads_stream_the_selected_revision() {
         .put_file_with_options(
             PATH,
             b"tiny",
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()

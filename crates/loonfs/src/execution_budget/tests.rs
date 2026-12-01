@@ -14,7 +14,7 @@ use crate::{
 use loonfs_objectstore::layout::{parse_object_key, DurableObjectFamily};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::bounded;
-use loonfs_test_support::ids::{namespace_id, test_actor};
+use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{BlockingStore, KeyPredicate, OperationSelector};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,7 +61,8 @@ async fn gated_runtime(
     )
     .build()
     .await
-    .expect("build writer");
+    .expect("build writer")
+    .with_actor(loonfs_test_support::test_actor());
     GatedRuntime {
         _root: root,
         store,
@@ -83,7 +84,7 @@ impl GatedRuntime {
     async fn namespace(&self, name: &str) -> Namespace<Writable> {
         let namespace_id = namespace_id(name);
         self.runtime
-            .create_namespace(&namespace_id, &test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         self.runtime
@@ -96,7 +97,7 @@ impl GatedRuntime {
     async fn namespace_with_work(&self, name: &str) -> NamespaceId {
         let namespace_id = namespace_id(name);
         self.runtime
-            .create_namespace(&namespace_id, &test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = self
@@ -106,7 +107,7 @@ impl GatedRuntime {
         let maintenance = self.runtime.clone();
         for index in 0..2 {
             namespace
-                .put_file(&format!("/folded-{index}"), b"body", &test_actor())
+                .put_file(&format!("/folded-{index}"), b"body")
                 .await
                 .expect("put a file");
             maintenance
@@ -117,7 +118,7 @@ impl GatedRuntime {
                 .expect("fold the file into a delta run");
         }
         namespace
-            .put_file("/tail", b"body", &test_actor())
+            .put_file("/tail", b"body")
             .await
             .expect("put the file that stays in the tail");
         self.held
@@ -160,7 +161,7 @@ async fn create_directory(namespace: &Namespace<Writable>) -> crate::Result<()> 
     let mut options = CreateDirectoryOptions::default();
     options.commit.commit_id = Some(CommitId::parse("directory").expect("valid commit id"));
     namespace
-        .create_directory_with_options("/directory", &test_actor(), &options)
+        .create_directory_with_options("/directory", &options)
         .await
         .map(drop)
 }
@@ -347,7 +348,7 @@ async fn an_idle_runtime_strands_no_capacity() {
         let namespace_id = namespace_id(&format!("idle-{index}"));
         gated
             .runtime
-            .create_namespace(&namespace_id, &test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let session = gated
@@ -355,7 +356,7 @@ async fn an_idle_runtime_strands_no_capacity() {
             .open_namespace(&namespace_id)
             .expect("open namespace");
         session
-            .put_file("/idle", b"body", &test_actor())
+            .put_file("/idle", b"body")
             .await
             .expect("put a file");
         idle.push((gated, session));
@@ -743,10 +744,11 @@ async fn content_staging_holds_the_shared_write_permit_without_publication_admis
         })
         .build()
         .await
-        .expect("runtime");
+        .expect("runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("staging");
     runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = runtime.open_namespace(&namespace_id).expect("open");
@@ -818,7 +820,7 @@ async fn an_explicit_collection_waits_for_a_collection_permit() {
     let namespace_id = namespace_id("collected");
     gated
         .runtime
-        .create_namespace(&namespace_id, &test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let maintenance = gated.runtime.clone();

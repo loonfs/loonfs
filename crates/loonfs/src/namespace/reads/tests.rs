@@ -89,10 +89,11 @@ async fn create_compacted_directory(
         .run_policy(loonfs_core::test_support::one_delta_run_policy())
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer.narrow_segment_row_budget(NonZeroUsize::new(ROWS_PER_SEGMENT).expect("nonzero"));
     writer
-        .create_namespace(namespace_id, &actor)
+        .create_namespace(namespace_id)
         .await
         .expect("namespace");
     if subject.is_some() {
@@ -119,7 +120,7 @@ async fn create_compacted_directory(
     };
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");
     namespace
-        .create_directory("/directory", &actor)
+        .create_directory("/directory")
         .await
         .expect("directory");
     let per_batch = FILES / BATCHES;

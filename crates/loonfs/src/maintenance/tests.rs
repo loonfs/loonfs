@@ -37,7 +37,8 @@ async fn manual_deployment(
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("build the writer");
+        .expect("build the writer")
+        .with_actor(loonfs_test_support::test_actor());
     (writer.clone(), writer, recorder)
 }
 
@@ -47,13 +48,13 @@ async fn a_maintenance_gc_step_records_the_collection_counters_once() {
     let (writer, maintenance, recorder) = manual_deployment(temp_dir.path()).await;
     let namespace = namespace_id("maintenance-gc-metrics");
     let pool_id = writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("create namespace")
         .pool_id;
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
     namespace_writer
-        .put_file("/live.txt", b"live", &loonfs_test_support::test_actor())
+        .put_file("/live.txt", b"live")
         .await
         .expect("write a live GC candidate");
 
@@ -104,7 +105,7 @@ async fn write_and_fold(
 ) {
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");
     namespace
-        .put_file(path, path.as_bytes(), &loonfs_test_support::test_actor())
+        .put_file(path, path.as_bytes())
         .await
         .expect("put a file");
     maintenance
@@ -151,7 +152,7 @@ async fn write_a_large_attribute_base(
         .map(|index| attribute_key(&format!("key-{index}")))
         .collect();
     namespace_writer
-        .put_file("/file", b"content", &loonfs_test_support::test_actor())
+        .put_file("/file", b"content")
         .await
         .expect("file");
     // The base's WAL bytes pass the fold trigger, so the session's own fold
@@ -246,11 +247,12 @@ async fn the_compaction_loop_compacts_a_tier_of_deltas_without_reading_a_larger_
         .writer_id(loonfs_test_support::ids::writer_id("writer"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = writer.clone();
     let namespace = namespace_id("tier-above-a-large-base");
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     write_a_large_attribute_base(&writer, &maintenance, &namespace).await;
@@ -262,7 +264,7 @@ async fn the_compaction_loop_compacts_a_tier_of_deltas_without_reading_a_larger_
             attribute_text(&revision.to_string()),
         );
         namespace_writer
-            .update_attributes("/file", &loonfs_test_support::test_actor(), changes)
+            .update_attributes("/file", changes)
             .await
             .expect("write delta");
         maintenance
@@ -328,7 +330,7 @@ async fn a_metadata_loop_call_stops_after_its_unit_cap() {
     let maintenance = writer.clone();
     let namespace = namespace_id("backlog");
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("create the namespace");
     // One unit compacts at most eight runs of one family group, and each
@@ -398,22 +400,22 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let actor = loonfs_test_support::test_actor();
     let [idle, retired, missing] = ["idle", "retired", "missing"].map(namespace_id);
     let writer = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("writer"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     for namespace in [&idle, &retired] {
         writer
-            .create_namespace(namespace, &actor)
+            .create_namespace(namespace)
             .await
             .expect("create the namespace");
         writer
             .open_namespace(namespace)
             .expect("open the namespace")
-            .put_file("/file", b"body", &actor)
+            .put_file("/file", b"body")
             .await
             .expect("put a file");
     }
@@ -434,7 +436,8 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("maintenance");
+        .expect("maintenance")
+        .with_actor(loonfs_test_support::test_actor());
     maintenance
         .open_namespace(&idle)
         .expect("open namespace")
@@ -541,22 +544,22 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let actor = loonfs_test_support::test_actor();
     let namespace = namespace_id("idle");
     let writer = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("writer"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace, &actor)
+        .create_namespace(&namespace)
         .await
         .expect("create the namespace");
     for path in ["/a", "/b"] {
         writer
             .open_namespace(&namespace)
             .expect("open the namespace")
-            .put_file(path, b"body", &actor)
+            .put_file(path, b"body")
             .await
             .expect("put a file");
     }
@@ -578,8 +581,18 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
         (
             CommitSeq(1),
             [
-                (RetentionTarget::Seq(CommitSeq(0)), false),
-                (RetentionTarget::Seq(CommitSeq(1)), false),
+                (
+                    RetentionTarget::Seq {
+                        to_seq: CommitSeq(0),
+                    },
+                    false,
+                ),
+                (
+                    RetentionTarget::Seq {
+                        to_seq: CommitSeq(1),
+                    },
+                    false,
+                ),
                 // The scan reads commit 2 from the commits segment, and
                 // commit 2 is later than the cutoff.
                 (RetentionTarget::Cutoff { cutoff_at_ms: 0 }, true),
@@ -588,8 +601,13 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
         (
             CommitSeq(2),
             [
-                (RetentionTarget::Head, false),
-                (RetentionTarget::Seq(CommitSeq(u64::MAX)), false),
+                (RetentionTarget::Head {}, false),
+                (
+                    RetentionTarget::Seq {
+                        to_seq: CommitSeq(u64::MAX),
+                    },
+                    false,
+                ),
                 // No folded commit is above the head, so the scan reads no
                 // segment.
                 (
@@ -608,7 +626,7 @@ async fn an_advance_that_moves_no_floor_loads_the_manifest_once_and_writes_nothi
         clock
             .past_the_grace_window(advancing.advance_retention_floor_with_options(
                 &AdvanceRetentionFloorOptions {
-                    target: RetentionTarget::Seq(floor),
+                    target: RetentionTarget::Seq { to_seq: floor },
                 },
             ))
             .await
@@ -683,6 +701,7 @@ async fn windowed_writer(
         .build()
         .await
         .expect("writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Creates `namespace` in `writer`, commits one file at each time in
@@ -694,16 +713,15 @@ async fn folded_history(
     namespace: &NamespaceId,
     committed_at_ms: &[u64],
 ) -> crate::Namespace<Writable> {
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(namespace, &actor)
+        .create_namespace(namespace)
         .await
         .expect("create the namespace");
     let session = writer.open_namespace(namespace).expect("open");
     for (index, at_ms) in committed_at_ms.iter().enumerate() {
         clock.set_ms(*at_ms);
         session
-            .put_file(&format!("/file-{index}"), b"body", &actor)
+            .put_file(&format!("/file-{index}"), b"body")
             .await
             .expect("put");
     }
@@ -742,31 +760,36 @@ async fn a_window_advance_reports_when_the_next_one_moves_the_floor() {
     // At day 12.5, the window's cutoff is day 10.5, so the walk passes
     // commit 1 and stops at commit 2, which is a window old at day 13.
     clock.set_ms(25 * DAY_MS / 2);
-    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
     assert_eq!(advanced.next_due_at_ms, Some(13 * DAY_MS));
     // A sequence target at the floor reads no commit, so the next advance
     // may be due now.
-    let advanced = advance_toward(&session, RetentionTarget::Seq(CommitSeq(1))).await;
+    let advanced = advance_toward(
+        &session,
+        RetentionTarget::Seq {
+            to_seq: CommitSeq(1),
+        },
+    )
+    .await;
     assert_eq!(advanced.next_due_at_ms, Some(25 * DAY_MS / 2));
     // At day 13.5, the walk passes commit 2 and reaches the head, and the
     // session's tail has no commit, so nothing is due before a new commit.
     clock.set_ms(27 * DAY_MS / 2);
-    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
     assert_eq!(advanced.next_due_at_ms, None);
     // Commit 3 stays in the tail, and the advance dates it from the session's
     // position, so it is a window old at day 15.5.
-    let actor = loonfs_test_support::test_actor();
-    session.put_file("/c", b"body", &actor).await.expect("put");
-    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    session.put_file("/c", b"body").await.expect("put");
+    let advanced = advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
     assert_eq!(advanced.next_due_at_ms, Some(31 * DAY_MS / 2));
     // A session of another runtime has no position, so it plans from the
     // newest manifest without the tail, and its floor stays at the head.
     let other = windowed_writer(store, &clock, "other").await;
     let unpositioned = other.open_namespace(&windowed).expect("open");
-    let advanced = advance_toward(&unpositioned, RetentionTarget::Window).await;
+    let advanced = advance_toward(&unpositioned, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(2));
     assert_eq!(advanced.next_due_at_ms, None, "the advance read no tail");
     drop(unpositioned);
@@ -777,13 +800,10 @@ async fn a_window_advance_reports_when_the_next_one_moves_the_floor() {
         .set_retention_window(None)
         .await
         .expect("clear the window");
-    unwindowed
-        .put_file("/a", b"body", &actor)
-        .await
-        .expect("put");
+    unwindowed.put_file("/a", b"body").await.expect("put");
     unwindowed.fold_wal().await.expect("fold");
     assert_eq!(
-        advance_toward(&unwindowed, RetentionTarget::Head)
+        advance_toward(&unwindowed, RetentionTarget::Head {})
             .await
             .next_due_at_ms,
         None,
@@ -822,7 +842,7 @@ async fn the_due_report_states_when_each_item_becomes_due() {
     assert_eq!(report.fold, FoldDue::OnWalGrowth, "the fold left no tail");
     assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
     assert!(report.any());
-    let advanced = advance_toward(&session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(1));
     // The report and the advance's response agree on when commit 2 is a
     // window old.
@@ -838,13 +858,12 @@ async fn the_due_report_states_when_each_item_becomes_due() {
     // At day 13.5, the advance reaches the head, and nothing above the floor
     // waits for the window until a commit.
     clock.set_ms(27 * DAY_MS / 2);
-    advance_toward(&session, RetentionTarget::Window).await;
+    advance_toward(&session, RetentionTarget::Window {}).await;
     assert_eq!(
         due(&windowed).await.retention_advance,
         RetentionAdvanceDue::OnCommit
     );
-    let actor = loonfs_test_support::test_actor();
-    session.put_file("/c", b"body", &actor).await.expect("put");
+    session.put_file("/c", b"body").await.expect("put");
     let report = due(&windowed).await;
     let fold_age_ms = crate::RuntimeConfig::default().fold_age_ms.get();
     assert_eq!(
@@ -889,8 +908,7 @@ async fn an_old_unfolded_commit_makes_the_fold_due_now_and_the_advance_due_in_th
     let writer = windowed_writer(store, &clock, "writer").await;
     let windowed = namespace_id("windowed");
     let session = folded_history(&writer, &clock, &windowed, &[]).await;
-    let actor = loonfs_test_support::test_actor();
-    session.put_file("/a", b"body", &actor).await.expect("put");
+    session.put_file("/a", b"body").await.expect("put");
     let maintenance = writer.maintenance();
 
     // A fold age later, the commit's fold is due and the window keeps it.
@@ -963,7 +981,7 @@ async fn the_due_report_dates_the_retention_advance_by_the_first_commit_above_th
     clock.set_ms(25 * DAY_MS / 2);
     let report = maintenance.due_maintenance(&backlog).await.expect("report");
     assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
-    let advanced = advance_toward(&backlog_session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&backlog_session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(8));
 
     // Commit 1 is dated day 11 and commit 2 day 9, so the advance stops at
@@ -978,7 +996,7 @@ async fn the_due_report_dates_the_retention_advance_by_the_first_commit_above_th
             due_at_ms: 13 * DAY_MS
         }
     );
-    let advanced = advance_toward(&unordered_session, RetentionTarget::Window).await;
+    let advanced = advance_toward(&unordered_session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(0));
     assert_eq!(advanced.next_due_at_ms, Some(13 * DAY_MS));
     drop((backlog_session, unordered_session));
@@ -1009,7 +1027,13 @@ async fn every_target_reports_the_next_advance_under_the_window() {
     let now_ms = 25 * DAY_MS / 2;
     clock.set_ms(now_ms);
     for (target, floor, next_due_at_ms) in [
-        (RetentionTarget::Seq(CommitSeq(1)), CommitSeq(1), now_ms),
+        (
+            RetentionTarget::Seq {
+                to_seq: CommitSeq(1),
+            },
+            CommitSeq(1),
+            now_ms,
+        ),
         // Commit 2, at day 11, ends the walk after the cutoff at day 10.5.
         (
             RetentionTarget::Cutoff {
@@ -1019,7 +1043,7 @@ async fn every_target_reports_the_next_advance_under_the_window() {
             13 * DAY_MS,
         ),
         // Commit 3, at day 12, is younger than the grace window.
-        (RetentionTarget::Head, CommitSeq(2), 14 * DAY_MS),
+        (RetentionTarget::Head {}, CommitSeq(2), 14 * DAY_MS),
     ] {
         let advanced = advance_toward(&session, target).await;
         assert_eq!(advanced.retention_floor_seq, floor, "{target:?}");
@@ -1071,12 +1095,12 @@ async fn an_advance_that_folds_commits_that_arrived_after_its_plan_reports_its_c
     store.inner().block_next();
     let advancing = session.clone();
     let advance =
-        tokio::spawn(async move { advance_toward(&advancing, RetentionTarget::Window).await });
+        tokio::spawn(async move { advance_toward(&advancing, RetentionTarget::Window {}).await });
     bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
         .await
         .expect("the advance checks its planned segments");
     session
-        .put_file("/arrived", b"body", &loonfs_test_support::test_actor())
+        .put_file("/arrived", b"body")
         .await
         .expect("a commit during the advance");
     store.inner().release();
@@ -1114,12 +1138,16 @@ async fn an_advance_whose_floor_another_advance_raised_reports_its_clock() {
     // lock, and the second parks at its check of the position, after it
     // loaded the manifest that it plans from.
     store.inner().block_next();
-    let first = spawn_advance(RetentionTarget::Seq(CommitSeq(2)));
+    let first = spawn_advance(RetentionTarget::Seq {
+        to_seq: CommitSeq(2),
+    });
     bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
         .await
         .expect("the first advance checks its planned segments");
     store.block_next();
-    let second = spawn_advance(RetentionTarget::Seq(CommitSeq(1)));
+    let second = spawn_advance(RetentionTarget::Seq {
+        to_seq: CommitSeq(1),
+    });
     bounded(Duration::from_secs(10), store.wait_until_blocked())
         .await
         .expect("the second advance checks its position");
@@ -1155,9 +1183,10 @@ async fn a_repeated_collection_of_an_emptied_pool_lists_once_and_returns_pool_no
         .writer_id(loonfs_test_support::ids::writer_id("retirement-test"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let pool_id = writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace")
         .pool_id;
@@ -1307,11 +1336,12 @@ async fn a_read_after_a_fold_or_a_compaction_unit_sends_no_segment_get() {
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = writer.clone();
     let namespace_id = namespace_id("read-after-maintenance");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let namespace = writer
@@ -1401,9 +1431,10 @@ async fn a_restarted_runtime_reads_a_folded_file_from_the_ssd_tier() {
         .metadata_cache(cache.clone())
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
     let namespace = writer
@@ -1458,21 +1489,21 @@ async fn a_read_after_an_extension_publication_starts_from_the_sessions_position
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let actor = loonfs_test_support::test_actor();
     let namespace = namespace_id("extension");
     let writer = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("writer"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace, &actor)
+        .create_namespace(&namespace)
         .await
         .expect("create the namespace");
     writer
         .open_namespace(&namespace)
         .expect("open the namespace")
-        .put_file("/file", b"body", &actor)
+        .put_file("/file", b"body")
         .await
         .expect("put a file");
     writer.shutdown().await.expect("shut down the writer");
@@ -1483,7 +1514,8 @@ async fn a_read_after_an_extension_publication_starts_from_the_sessions_position
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("maintenance runtime");
+        .expect("maintenance runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = runtime.clone();
     let stat = StatOptions::default();
     let namespace_handle = runtime

@@ -55,7 +55,7 @@ async fn assert_inode_addressing_serves(
     );
 
     namespace
-        .put_file("/loose.txt", b"loose", &loonfs_test_support::test_actor())
+        .put_file("/loose.txt", b"loose")
         .await
         .expect("put a file to move");
     let loose = namespace.stat("/loose.txt").await.expect("stat the file");
@@ -123,7 +123,7 @@ async fn inode_addressing_serves_a_derived_path_over_the_byte_limit() {
     let fs = open_runtime_async(store(temp_dir.path()), "derived-path-bytes").await;
     let namespace_id = namespace_id("demo");
     fs.writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = fs
@@ -148,9 +148,8 @@ async fn inode_addressing_serves_a_derived_path_over_the_depth_limit() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = open_runtime_async(store(temp_dir.path()), "derived-path-depth").await;
     let namespace_id = namespace_id("demo");
-    let actor = loonfs_test_support::test_actor();
     fs.writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = fs
@@ -163,7 +162,6 @@ async fn inode_addressing_serves_a_derived_path_over_the_depth_limit() {
         namespace
             .create_directory_with_options(
                 &chain(root),
-                &actor,
                 &CreateDirectoryOptions {
                     parents: true,
                     ..Default::default()
@@ -180,7 +178,7 @@ async fn inode_addressing_serves_a_derived_path_over_the_depth_limit() {
     // Both paths this move names are within the limits; the subtree it
     // carries ends deeper than any request may name.
     namespace
-        .move_path("/b", &format!("{}/b", chain("a")), &actor)
+        .move_path("/b", &format!("{}/b", chain("a")))
         .await
         .expect("move a directory by path");
     let directory_path = format!("{}{}", chain("a"), chain("b"));

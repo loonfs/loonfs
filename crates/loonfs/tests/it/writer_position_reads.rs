@@ -131,17 +131,17 @@ async fn fixture_with_cache(name: &str, parked: Parked, metadata_cache: Metadata
         .metadata_cache(metadata_cache)
         .build()
         .await
-        .expect("writer");
-    let actor = loonfs_test_support::test_actor();
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace
-        .put_file("/small.txt", &[b's'; 1024], &actor)
+        .put_file("/small.txt", &[b's'; 1024])
         .await
         .expect("small file");
     Fixture {
@@ -162,9 +162,7 @@ pub(crate) async fn peer(fixture: &Fixture, name: &str) -> LoonFs<Writable> {
 
 impl Fixture {
     pub(crate) async fn put(&self, path: &str) -> loonfs::Result<Commit> {
-        self.namespace
-            .put_file(path, b"file", &loonfs_test_support::test_actor())
-            .await
+        self.namespace.put_file(path, b"file").await
     }
 
     /// Returns how many fenced sessions the writer's runtime recorded.
@@ -292,18 +290,17 @@ async fn an_eventual_read_starts_from_the_position_with_no_store_request() {
 #[tokio::test]
 async fn writes_send_no_manifest_check() {
     let fixture = fixture("write-checks", Parked::WalPuts).await;
-    let actor = loonfs_test_support::test_actor();
     let large = vec![b'l'; 128 * 1024];
     fixture.recording.reset();
     fixture.put("/inline.txt").await.expect("an inline put");
     fixture
         .namespace
-        .put_file("/large.bin", &large, &actor)
+        .put_file("/large.bin", &large)
         .await
         .expect("a put above the inline threshold");
     fixture
         .namespace
-        .append_file("/large.bin", b"more", &actor)
+        .append_file("/large.bin", b"more")
         .await
         .expect("an append");
     let operations = fixture.recording.take();
@@ -380,7 +377,7 @@ async fn a_read_that_finds_another_writers_claim_fences_the_idle_session() {
         let peer_commit = peer
             .open_namespace(&fixture.namespace_id)
             .expect("open namespace")
-            .put_file("/peer.txt", b"peer", &loonfs_test_support::test_actor())
+            .put_file("/peer.txt", b"peer")
             .await
             .expect("the peer takes over");
         let folded = peer
@@ -542,7 +539,7 @@ async fn a_fenced_sessions_next_read_reads_the_store() {
     let peer_commit = peer
         .open_namespace(&fixture.namespace_id)
         .expect("open namespace")
-        .put_file("/peer.txt", b"peer", &loonfs_test_support::test_actor())
+        .put_file("/peer.txt", b"peer")
         .await
         .expect("the peer takes over");
     let fenced = fixture.put("/fenced.txt").await;
@@ -574,7 +571,6 @@ async fn a_fork_keeps_the_sources_position() {
         .fork_namespace(
             &fixture.namespace_id,
             &namespace_id("fork-keeps-position-fork"),
-            &loonfs_test_support::test_actor(),
         )
         .await
         .expect("fork");
@@ -1117,24 +1113,23 @@ async fn position_on_a_collected_manifest(
     let fixture = fixture_with_cache(name, Parked::WalPuts, cache.build()).await;
     let store: SharedObjectStore = fixture.recording.clone();
     let namespace_id = fixture.namespace_id.clone();
-    let actor = loonfs_test_support::test_actor();
     if let History::Merged = history {
         let fork = loonfs_test_support::ids::namespace_id(&format!("{name}-fork"));
         fixture
             .writer
-            .fork_namespace(&namespace_id, &fork, &actor)
+            .fork_namespace(&namespace_id, &fork)
             .await
             .expect("fork");
         fixture
             .writer
             .open_namespace(&fork)
             .expect("open the fork")
-            .put_file("/forked.txt", b"fork", &actor)
+            .put_file("/forked.txt", b"fork")
             .await
             .expect("a commit in the fork");
         fixture
             .namespace
-            .merge_fork(&fork, &actor)
+            .merge_fork(&fork)
             .await
             .expect("merge the fork");
     }
@@ -1167,7 +1162,7 @@ async fn position_on_a_collected_manifest(
     if let History::AppendInTail = history {
         fixture
             .namespace
-            .append_file("/small.txt", b"more", &actor)
+            .append_file("/small.txt", b"more")
             .await
             .expect("append");
     }
@@ -1177,7 +1172,7 @@ async fn position_on_a_collected_manifest(
         .expect("open the rival's session");
     for index in 0..8 {
         rival_session
-            .put_file(&format!("/{index}.txt"), b"file", &actor)
+            .put_file(&format!("/{index}.txt"), b"file")
             .await
             .expect("the rival claims and commits");
         rival_session.fold_wal().await.expect("the rival folds");
@@ -1324,7 +1319,7 @@ async fn a_fenced_writer_on_a_collected_manifest_commits_and_folds_in_a_new_sess
         .open_namespace(&fixture.namespace_id)
         .expect("open a new session");
     session
-        .put_file("/after.txt", b"file", &loonfs_test_support::test_actor())
+        .put_file("/after.txt", b"file")
         .await
         .expect("the new session claims and commits");
     assert_eq!(
@@ -1360,7 +1355,7 @@ async fn a_fold_that_finds_a_segment_of_the_current_manifest_missing_is_corrupt(
         .expect("the current manifest");
     fixture
         .namespace
-        .append_file("/small.txt", b"more", &loonfs_test_support::test_actor())
+        .append_file("/small.txt", b"more")
         .await
         .expect("append");
     for segment in current
@@ -1503,16 +1498,15 @@ async fn a_next_merge_range_from_a_fork_position_on_a_collected_manifest_succeed
         .build();
     let fixture = fixture_with_cache(name, Parked::WalPuts, cache).await;
     let store: SharedObjectStore = fixture.recording.clone();
-    let actor = loonfs_test_support::test_actor();
     let fork = namespace_id(&format!("{name}-fork"));
     fixture
         .writer
-        .fork_namespace(&fixture.namespace_id, &fork, &actor)
+        .fork_namespace(&fixture.namespace_id, &fork)
         .await
         .expect("fork");
     let fork_namespace = fixture.writer.open_namespace(&fork).expect("open the fork");
     fork_namespace
-        .put_file("/forked.txt", b"fork", &actor)
+        .put_file("/forked.txt", b"fork")
         .await
         .expect("a commit in the fork");
     fork_namespace.fold_wal().await.expect("fold the fork");
@@ -1527,7 +1521,7 @@ async fn a_next_merge_range_from_a_fork_position_on_a_collected_manifest_succeed
         .expect("open the rival's session");
     for index in 0..8 {
         rival_fork
-            .put_file(&format!("/{index}.txt"), b"file", &actor)
+            .put_file(&format!("/{index}.txt"), b"file")
             .await
             .expect("the rival claims the fork and commits");
         rival_fork.fold_wal().await.expect("the rival folds");
@@ -1583,7 +1577,6 @@ async fn a_rebase_from_a_position_on_a_collected_manifest_succeeds() {
                 &fixture.namespace_id,
                 &namespace_id(&format!("{name}-fork")),
                 &namespace_id(&format!("{name}-rebase")),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .unwrap_or_else(|error| panic!("{:?} {error:?}", error.code()));

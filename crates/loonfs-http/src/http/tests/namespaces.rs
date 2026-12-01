@@ -84,7 +84,7 @@ pub(super) async fn wait_until_held(namespaces: &Namespaces<()>, expected: &[Nam
 pub(super) async fn create_namespace(state: &HttpState, namespace_id: &NamespaceId) {
     state
         .runtime
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
 }
@@ -310,7 +310,7 @@ async fn a_request_that_found_its_namespace_missing_leaves_a_session_that_claime
     .await
     .expect("open");
     let error = first
-        .create_directory("/first", &loonfs_test_support::test_actor())
+        .create_directory("/first")
         .await
         .expect_err("the claim finds no namespace");
     assert_eq!(error.code(), ErrorCode::NamespaceNotFound);
@@ -674,7 +674,7 @@ async fn every_writer_route_returns_the_error_of_an_inactive_namespace() {
     failing.fail_all();
     state
         .runtime
-        .create_namespace(initializing, &loonfs_test_support::test_actor())
+        .create_namespace(initializing)
         .await
         .expect_err("the member entry write fails");
     failing.clear();
@@ -761,20 +761,14 @@ async fn opens_return_a_fenced_session_and_keep_other_sessions() {
     let old = state.namespaces.open(&fenced).await.expect("old session");
     let kept_handle = state.namespaces.open(&kept).await.expect("kept session");
     let winner = other.namespaces.open(&fenced).await.expect("winner");
-    winner
-        .create_directory("/winner", &loonfs_test_support::test_actor())
-        .await
-        .expect("take over");
+    winner.create_directory("/winner").await.expect("take over");
     let winning_epoch = writer_epoch(&state, &fenced).await;
     let errors = futures::future::join_all((0..4).map(|index| {
         let old = old.clone();
         async move {
-            old.create_directory(
-                &format!("/refused-{index}"),
-                &loonfs_test_support::test_actor(),
-            )
-            .await
-            .expect_err("old session is fenced")
+            old.create_directory(&format!("/refused-{index}"))
+                .await
+                .expect_err("old session is fenced")
         }
     }))
     .await;
@@ -803,7 +797,7 @@ async fn opens_return_a_fenced_session_and_keep_other_sessions() {
     assert_eq!(held.last_published_seq(), kept_handle.last_published_seq());
 
     winner
-        .create_directory("/still-the-writer", &loonfs_test_support::test_actor())
+        .create_directory("/still-the-writer")
         .await
         .expect("the winner still writes the namespace");
     assert_eq!(writer_epoch(&state, &fenced).await, winning_epoch);
@@ -848,15 +842,10 @@ async fn requests_that_find_their_session_fenced_during_a_fold_return_writer_fen
         .await
         .expect("old handle");
     blocking.block_next();
-    old.put_file("/fold", b"body", &loonfs_test_support::test_actor())
-        .await
-        .expect("start fold");
+    old.put_file("/fold", b"body").await.expect("start fold");
     blocking.wait_until_blocked().await;
     let winner = other.namespaces.open(&namespace_id).await.expect("winner");
-    winner
-        .create_directory("/winner", &loonfs_test_support::test_actor())
-        .await
-        .expect("take over");
+    winner.create_directory("/winner").await.expect("take over");
     let winning_epoch = writer_epoch(&state, &namespace_id).await;
 
     // Each request finds the fence and returns while the store still holds
@@ -902,12 +891,9 @@ async fn an_idle_close_rechecks_the_seq_and_counts_subject_scoped_handles() {
     create_namespace(&state, &namespace_id).await;
     let namespaces = Namespaces::<()>::new(state.runtime.clone());
     let handle = namespaces.open(&namespace_id).await.expect("open");
-    let initial = handle
-        .put_file("/first", b"first", &loonfs_test_support::test_actor())
-        .await
-        .expect("publish");
+    let initial = handle.put_file("/first", b"first").await.expect("publish");
     let current = handle
-        .put_file("/second", b"second", &loonfs_test_support::test_actor())
+        .put_file("/second", b"second")
         .await
         .expect("publish again");
     let scoped = handle.with_context(
@@ -976,12 +962,11 @@ async fn an_idle_close_keeps_a_session_that_another_writer_fenced() {
     )
     .await
     .expect("other host");
-    let actor = loonfs_test_support::test_actor();
     let namespace_id = namespace_id("fenced-before-the-close");
     create_namespace(&state, &namespace_id).await;
     let held = state.namespaces.open(&namespace_id).await.expect("open");
     let seq = held
-        .create_directory("/first", &actor)
+        .create_directory("/first")
         .await
         .expect("publish")
         .committed_seq;
@@ -990,7 +975,7 @@ async fn an_idle_close_keeps_a_session_that_another_writer_fenced() {
         .open(&namespace_id)
         .await
         .expect("winner")
-        .create_directory("/winner", &actor)
+        .create_directory("/winner")
         .await
         .expect("take over");
     let winning_epoch = writer_epoch(&state, &namespace_id).await;
@@ -1041,14 +1026,10 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
         create_namespace(&state, &namespace_id).await;
         create_namespace(&state, &other).await;
         let old = state.namespaces.open(&namespace_id).await.expect("open");
-        old.create_directory("/first", &loonfs_test_support::test_actor())
-            .await
-            .expect("first publish");
+        old.create_directory("/first").await.expect("first publish");
         let epoch = writer_epoch(&state, &namespace_id).await;
         store.block_next();
-        old.put_file("/fold", b"body", &loonfs_test_support::test_actor())
-            .await
-            .expect("publish");
+        old.put_file("/fold", b"body").await.expect("publish");
         store.wait_until_blocked().await;
         let seq = old.last_published_seq();
         let old_entry = namespaces.entry(&namespace_id).expect("held entry");
@@ -1084,7 +1065,7 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
             std::task::Poll::Ready(Ok(_))
         );
         other_handle
-            .create_directory("/during-close", &loonfs_test_support::test_actor())
+            .create_directory("/during-close")
             .await
             .expect("publish while the other namespace drains");
         assert!(futures::poll!(closing.as_mut()).is_pending());
@@ -1106,7 +1087,7 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
             NamespaceSessionStatus::Closed
         );
         fresh
-            .create_directory("/fresh", &loonfs_test_support::test_actor())
+            .create_directory("/fresh")
             .await
             .expect("publish with fresh session");
         assert_eq!(writer_epoch(&state, &namespace_id).await, epoch + 1);
@@ -1132,18 +1113,16 @@ async fn a_close_refuses_held_handles_drains_admitted_commits_and_makes_a_waitin
     )
     .await
     .expect("host");
-    let actor = loonfs_test_support::test_actor();
     create_namespace(&state, &namespace_id).await;
     let held = state.namespaces.open(&namespace_id).await.expect("open");
-    held.create_directory("/first", &actor)
+    held.create_directory("/first")
         .await
         .expect("claim and commit");
     let epoch = writer_epoch(&state, &namespace_id).await;
     blocking.block_next();
     let admitted = tokio::spawn({
         let held = held.clone();
-        let actor = actor.clone();
-        async move { held.create_directory("/drained", &actor).await }
+        async move { held.create_directory("/drained").await }
     });
     blocking.wait_until_blocked().await;
 
@@ -1151,7 +1130,7 @@ async fn a_close_refuses_held_handles_drains_admitted_commits_and_makes_a_waitin
     assert!(futures::poll!(closing.as_mut()).is_pending());
     wait_until_closed(&held).await;
     let error = held
-        .create_directory("/refused", &actor)
+        .create_directory("/refused")
         .await
         .expect_err("a held handle during the close");
     assert_eq!(error.code(), ErrorCode::WriterSessionClosed);
@@ -1178,7 +1157,7 @@ async fn a_close_refuses_held_handles_drains_admitted_commits_and_makes_a_waitin
     assert_eq!(fresh.last_published_seq(), None, "a new session");
     assert_eq!(writer_epoch(&state, &namespace_id).await, epoch);
     fresh
-        .create_directory("/after", &actor)
+        .create_directory("/after")
         .await
         .expect("the new session commits");
     assert_eq!(
@@ -1200,7 +1179,6 @@ async fn a_close_without_an_open_session_claims_nothing_and_drops_a_fenced_sessi
     )
     .await
     .expect("other host");
-    let actor = loonfs_test_support::test_actor();
     let never_opened = namespace_id("never-opened");
     let fenced = namespace_id("fenced");
     for namespace_id in [&never_opened, &fenced] {
@@ -1213,10 +1191,10 @@ async fn a_close_without_an_open_session_claims_nothing_and_drops_a_fenced_sessi
         .open(&fenced)
         .await
         .expect("winner")
-        .create_directory("/winner", &actor)
+        .create_directory("/winner")
         .await
         .expect("take over");
-    old.create_directory("/refused", &actor)
+    old.create_directory("/refused")
         .await
         .expect_err("the old session is fenced");
     assert_eq!(old.session_status(), NamespaceSessionStatus::Fenced);
@@ -1277,16 +1255,12 @@ async fn host_with_a_parked_fold(
     .expect("host");
     create_namespace(&state, namespace_id).await;
     let handle = state.namespaces.open(namespace_id).await.expect("open");
-    let actor = loonfs_test_support::test_actor();
     handle
-        .create_directory("/first", &actor)
+        .create_directory("/first")
         .await
         .expect("first publish");
     blocking.block_next();
-    handle
-        .put_file("/fold", b"body", &actor)
-        .await
-        .expect("publish");
+    handle.put_file("/fold", b"body").await.expect("publish");
     blocking.wait_until_blocked().await;
     let seq = handle.last_published_seq();
     drop(handle);
@@ -1371,7 +1345,7 @@ async fn a_close_of_a_session_without_a_commit_to_fold_sends_no_store_request() 
         let handle = state.namespaces.open(&namespace_id).await.expect("open");
         if claimed {
             handle
-                .create_directory("/first", &loonfs_test_support::test_actor())
+                .create_directory("/first")
                 .await
                 .expect("claim and commit");
             handle.fold_wal().await.expect("fold the commit");

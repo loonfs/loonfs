@@ -24,11 +24,11 @@ async fn warm_read_of_an_appended_file_gets_every_extent_at_once() {
         .writer_id(writer_id("append-read"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("append-read");
-    let actor = loonfs_test_support::test_actor();
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let namespace = writer
@@ -39,12 +39,9 @@ async fn warm_read_of_an_appended_file_gets_every_extent_at_once() {
     for line_no in 0..LINES {
         let line = vec![b'a' + line_no; usize_from_u64(LINE_BYTES)];
         if line_no == 0 {
-            namespace.put_file(PATH, &line, &actor).await.expect("put");
+            namespace.put_file(PATH, &line).await.expect("put");
         } else {
-            namespace
-                .append_file(PATH, &line, &actor)
-                .await
-                .expect("append");
+            namespace.append_file(PATH, &line).await.expect("append");
         }
         expected.extend_from_slice(&line);
         maintenance

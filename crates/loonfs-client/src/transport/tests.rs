@@ -198,7 +198,7 @@ where
         ClientConfig {
             server_url: "http://127.0.0.1".to_owned(),
             auth_token: Some("test-token".into()),
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: request_timeout_ms.and_then(std::num::NonZeroU64::new),
             disable_transient_retry: true,
             ca_cert_path: None,
@@ -320,7 +320,7 @@ async fn a_client_sends_the_header_of_the_context_it_was_built_with() {
             ClientConfig {
                 server_url: "http://127.0.0.1".to_owned(),
                 auth_token: None,
-                actor: Some(loonfs_test_support::test_actor()),
+                actor_id: Some(loonfs_test_support::test_actor()),
                 request_timeout_ms: None,
                 disable_transient_retry: true,
                 ca_cert_path: None,
@@ -365,7 +365,7 @@ async fn health_and_capabilities_omit_principal_context_headers() {
         ClientConfig {
             server_url: "http://127.0.0.1".to_owned(),
             auth_token: None,
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: None,
             disable_transient_retry: true,
             ca_cert_path: None,
@@ -895,7 +895,7 @@ async fn transport_failures_resend_up_to_the_attempt_cap() {
         ClientConfig {
             server_url: "http://example.invalid".to_owned(),
             auth_token: None,
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: None,
             disable_transient_retry: true,
             ca_cert_path: None,
@@ -1071,7 +1071,7 @@ fn client_without_actor(transport: &scripted_transport::ScriptedTransport) -> Cl
         ClientConfig {
             server_url: "http://example.invalid".to_owned(),
             auth_token: None,
-            actor: None,
+            actor_id: None,
             request_timeout_ms: None,
             disable_transient_retry: true,
             ca_cert_path: None,
@@ -1133,7 +1133,7 @@ async fn a_client_without_an_actor_reads_but_refuses_a_mutation() {
     assert_matches!(
         error,
         ClientError::ConfigField(loonfs_types::config::ConfigFieldError::Missing {
-            field: "actor"
+            field: "actor_id"
         })
     );
     assert_eq!(transport.attempts(), 0);
@@ -1170,7 +1170,7 @@ async fn a_client_without_an_actor_refuses_a_streamed_write_before_reading_it() 
     assert_matches!(
         error,
         ClientError::ConfigField(loonfs_types::config::ConfigFieldError::Missing {
-            field: "actor"
+            field: "actor_id"
         })
     );
     assert_eq!(transport.attempts(), 0);
@@ -1244,7 +1244,7 @@ async fn a_close_of_a_writer_session_retries_past_the_operation_deadline_until_a
         ClientConfig {
             server_url: "http://127.0.0.1".to_owned(),
             auth_token: Some("test-token".into()),
-            actor: None,
+            actor_id: None,
             request_timeout_ms: None,
             disable_transient_retry: false,
             ca_cert_path: None,

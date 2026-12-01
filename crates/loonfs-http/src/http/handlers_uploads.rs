@@ -22,7 +22,7 @@ use loonfs_types::ErrorCode;
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
-    options::DirectMultipartUploadOptions, ActorId, CompleteUploadBody, ContentId, ContentRef,
+    options::DirectMultipartUploadOptions, CompleteUploadBody, ContentId, ContentRef,
     CreateUploadBody, SignUploadPartsRequest, SignUploadPartsResponse, SignedUploadPart, UploadId,
     UploadSession, UploadSessionStatus, FEATURE_UPLOADS_DIRECT_MULTIPART,
     FEATURE_UPLOADS_DIRECT_PUT, LIMIT_UPLOAD_DIRECT_PUT_MAX_CONTENT_BYTES,
@@ -88,20 +88,23 @@ pub(super) async fn create_upload(
     AppQuery(_): AppQuery<NoQuery>,
     AppJson(request): AppJson<CreateUploadBody, MAX_UPLOAD_CONTROL_BODY_BYTES>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
-    let namespace = state.runtime_for(context).namespace(&namespace_id);
+    let namespace = state
+        .runtime_for(context)
+        .namespace(&namespace_id)
+        .with_actor(actor_id);
     // Decoding the body settled which transport this is and that it includes
     // that transport's fields and no other's, so there is nothing left here
     // to check before dispatching on it.
     match request {
         CreateUploadBody::DirectPut { size_bytes } => {
-            begin_direct_put_upload(&state, &namespace, &actor_id, size_bytes).await
+            begin_direct_put_upload(&state, &namespace, size_bytes).await
         }
         CreateUploadBody::DirectMultipart { part_size_bytes } => {
-            begin_direct_multipart_upload(&state, &namespace, &actor_id, part_size_bytes).await
+            begin_direct_multipart_upload(&state, &namespace, part_size_bytes).await
         }
         CreateUploadBody::ServiceProxied {} => {
             let response = namespace
-                .create_upload(&actor_id)
+                .create_upload()
                 .await
                 .map_err(ApiResponseError::runtime)?;
             Ok(Json(response))
@@ -112,7 +115,6 @@ pub(super) async fn create_upload(
 async fn begin_direct_put_upload(
     state: &HttpState,
     namespace: &Namespace<ReadOnly>,
-    actor_id: &ActorId,
     size_bytes: Option<u64>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
     let Some(issuer) = direct_put_issuer(state) else {
@@ -139,7 +141,7 @@ async fn begin_direct_put_upload(
     }
 
     let mut prepared = namespace
-        .create_direct_put_upload_target(actor_id)
+        .create_direct_put_upload_target()
         .await
         .map_err(ApiResponseError::runtime)?;
     fill_direct_put_access(issuer, &prepared.object_key, &mut prepared.session).await?;
@@ -181,7 +183,6 @@ async fn fill_direct_put_access(
 async fn begin_direct_multipart_upload(
     state: &HttpState,
     namespace: &Namespace<ReadOnly>,
-    actor_id: &ActorId,
     part_size_bytes: Option<u64>,
 ) -> Result<Json<UploadSession>, ApiResponseError> {
     if direct_multipart_issuer(state).is_none() {
@@ -193,10 +194,9 @@ async fn begin_direct_multipart_upload(
         ));
     }
     let prepared = namespace
-        .create_direct_multipart_upload_target_with_options(
-            actor_id,
-            &DirectMultipartUploadOptions { part_size_bytes },
-        )
+        .create_direct_multipart_upload_target_with_options(&DirectMultipartUploadOptions {
+            part_size_bytes,
+        })
         .await
         .map_err(|error| {
             ApiResponseError::runtime(error).with_invalid_request_param("/part_size_bytes")
@@ -259,7 +259,8 @@ pub(super) async fn sign_upload_parts(
     let targets = state
         .runtime_for(context)
         .namespace(&namespace_id)
-        .sign_upload_parts(&upload_id, &request.parts, &actor_id)
+        .with_actor(actor_id)
+        .sign_upload_parts(&upload_id, &request.parts)
         .await
         .map_err(ApiResponseError::runtime)?;
     let parts = sign_parts(issuer, &targets).await?;
@@ -468,7 +469,8 @@ pub(super) async fn put_upload_content(
     match state
         .runtime_for(context)
         .namespace(&namespace_id)
-        .put_upload_content_stream(&upload_id, stream, &actor_id)
+        .with_actor(actor_id)
+        .put_upload_content_stream(&upload_id, stream)
         .await
     {
         Ok(response) => Ok(Json(response)),
@@ -528,7 +530,8 @@ pub(super) async fn complete_upload(
     let completed = state
         .runtime_for(context)
         .namespace(&namespace_id)
-        .complete_upload(&upload_id, completion, &actor_id)
+        .with_actor(actor_id)
+        .complete_upload(&upload_id, completion)
         .await
         .map_err(ApiResponseError::runtime)?;
     Ok(Json(with_content_token(
@@ -583,7 +586,8 @@ pub(super) async fn get_upload(
     let mut view = state
         .runtime_for(context)
         .namespace(&namespace_id)
-        .get_upload(&upload_id, &actor_id)
+        .with_actor(actor_id)
+        .get_upload(&upload_id)
         .await
         .map_err(ApiResponseError::runtime)?;
     if let Some(object_key) = &view.direct_put_object_key {
@@ -648,7 +652,8 @@ pub(super) async fn abort_upload(
     let response = state
         .runtime_for(context)
         .namespace(&namespace_id)
-        .abort_upload(&upload_id, &actor_id)
+        .with_actor(actor_id)
+        .abort_upload(&upload_id)
         .await
         .map_err(ApiResponseError::runtime)?;
     Ok(Json(response))
@@ -677,27 +682,23 @@ mod completion_body_tests {
                 .writer_id(loonfs_test_support::ids::writer_id("writer"))
                 .build()
                 .await
-                .expect("writer");
+                .expect("writer")
+                .with_actor(loonfs_test_support::test_actor());
         let namespace_id = NamespaceId::parse("demo").expect("namespace id");
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
             .expect("open namespace");
-        let actor = loonfs_test_support::test_actor();
-        let upload = namespace.create_upload(&actor).await.expect("upload");
+        let upload = namespace.create_upload().await.expect("upload");
         namespace
-            .put_upload_content(&upload.upload_id, b"content", &actor)
+            .put_upload_content(&upload.upload_id, b"content")
             .await
             .expect("content");
         let completed = namespace
-            .complete_upload(
-                &upload.upload_id,
-                CompleteUploadBody::ServiceProxied {},
-                &actor,
-            )
+            .complete_upload(&upload.upload_id, CompleteUploadBody::ServiceProxied {})
             .await
             .expect("complete");
         let loonfs::uploads::UploadSessionView {
@@ -705,7 +706,7 @@ mod completion_body_tests {
             evidence,
             ..
         } = namespace
-            .get_upload(&upload.upload_id, &actor)
+            .get_upload(&upload.upload_id)
             .await
             .expect("eligible status");
         let evidence = evidence.expect("evidence eligible at status read");

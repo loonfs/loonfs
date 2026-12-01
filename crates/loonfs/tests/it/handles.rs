@@ -54,6 +54,7 @@ async fn writer(root: &Path) -> LoonFs<Writable> {
         .build()
         .await
         .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor())
 }
 
 /// Leaves the tail exactly at the write-stop bound: every write here is
@@ -90,18 +91,14 @@ fn writer_reader_and_maintenance_share_a_namespace_through_store_config() {
     block_on(async {
         let writer = writer(temp_dir.path()).await;
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
             .expect("open namespace");
         namespace
-            .put_file(
-                "/docs/hello.txt",
-                b"hello",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/docs/hello.txt", b"hello")
             .await
             .expect("put file");
 
@@ -140,7 +137,8 @@ fn writer_reader_and_maintenance_share_a_namespace_through_store_config() {
             ))
             .build()
             .await
-            .expect("build maintenance");
+            .expect("build maintenance")
+            .with_actor(loonfs_test_support::test_actor());
         let status = maintenance
             .maintenance()
             .diagnostics(&namespace_id)
@@ -160,18 +158,14 @@ fn standalone_reader_builds_without_writer_identity() {
     block_on(async {
         let writer = writer(temp_dir.path()).await;
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace_writer = writer
             .open_namespace(&namespace_id)
             .expect("open namespace");
         namespace_writer
-            .put_file(
-                "/docs/hello.txt",
-                b"hello",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/docs/hello.txt", b"hello")
             .await
             .expect("put file");
 
@@ -221,7 +215,7 @@ fn maintenance_invalidates_the_runtimes_shared_read_caches() {
         let writer = writer(temp_dir.path()).await;
         let maintenance = writer.clone();
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace_writer = writer
@@ -231,11 +225,7 @@ fn maintenance_invalidates_the_runtimes_shared_read_caches() {
         let namespace = reader.namespace(&namespace_id);
         for round in 0..writes_past_wal_tail_threshold() {
             namespace_writer
-                .put_file(
-                    &format!("/docs/file-{round}.txt"),
-                    b"body",
-                    &loonfs_test_support::test_actor(),
-                )
+                .put_file(&format!("/docs/file-{round}.txt"), b"body")
                 .await
                 .expect("put file");
         }
@@ -244,11 +234,7 @@ fn maintenance_invalidates_the_runtimes_shared_read_caches() {
             .await
             .expect("writer fold settles");
         namespace_writer
-            .put_file(
-                "/docs/unfolded.txt",
-                b"body",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/docs/unfolded.txt", b"body")
             .await
             .expect("leave a tail below the threshold");
         let folded = maintenance
@@ -273,11 +259,7 @@ fn maintenance_invalidates_the_runtimes_shared_read_caches() {
             .await
             .expect("read after maintenance is served from revalidated caches");
         namespace_writer
-            .put_file(
-                "/docs/after-maintenance.txt",
-                b"body",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/docs/after-maintenance.txt", b"body")
             .await
             .expect("writes continue against the post-maintenance head");
         namespace
@@ -299,7 +281,7 @@ fn put_file_and_prepare_then_put_commit_equivalent_state() {
             NamespaceId::parse("prepared-put").expect("valid prepared namespace id");
         for namespace_id in [&simple_namespace, &prepared_namespace] {
             writer
-                .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+                .create_namespace(namespace_id)
                 .await
                 .expect("create namespace");
         }
@@ -321,12 +303,7 @@ fn put_file_and_prepare_then_put_commit_equivalent_state() {
         };
 
         let simple = simple_namespace_writer
-            .put_file_with_options(
-                "/file.txt",
-                bytes,
-                &loonfs_test_support::test_actor(),
-                &options,
-            )
+            .put_file_with_options("/file.txt", bytes, &options)
             .await
             .expect("put file bytes");
         let prepared = prepared_namespace_writer
@@ -334,12 +311,7 @@ fn put_file_and_prepare_then_put_commit_equivalent_state() {
             .await
             .expect("prepare file bytes");
         let composed = prepared_namespace_writer
-            .put_file_prepared_with_options(
-                "/file.txt",
-                prepared,
-                &loonfs_test_support::test_actor(),
-                &options,
-            )
+            .put_file_prepared_with_options("/file.txt", prepared, &options)
             .await
             .expect("put prepared file");
 
@@ -390,7 +362,7 @@ fn an_ordinary_writer_folds_on_its_own_without_scheduled_maintenance() {
     block_on(async {
         let writer = writer(temp_dir.path()).await;
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
@@ -398,11 +370,7 @@ fn an_ordinary_writer_folds_on_its_own_without_scheduled_maintenance() {
             .expect("open namespace");
         for round in 0..=(wal_tail_object_threshold() * 2) {
             namespace
-                .put_file(
-                    &format!("/docs/file-{round}.txt"),
-                    b"body",
-                    &loonfs_test_support::test_actor(),
-                )
+                .put_file(&format!("/docs/file-{round}.txt"), b"body")
                 .await
                 .expect("put file");
         }
@@ -417,7 +385,8 @@ fn an_ordinary_writer_folds_on_its_own_without_scheduled_maintenance() {
             ))
             .build()
             .await
-            .expect("build maintenance");
+            .expect("build maintenance")
+            .with_actor(loonfs_test_support::test_actor());
         let status = maintenance
             .maintenance()
             .diagnostics(&namespace_id)
@@ -450,9 +419,10 @@ fn a_commit_at_a_preexisting_write_stopped_tail_waits_for_the_fold_and_is_commit
             ))
             .build()
             .await
-            .expect("build the writer that leaves the debt");
+            .expect("build the writer that leaves the debt")
+            .with_actor(loonfs_test_support::test_actor());
         stalled
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let stalled_namespace_writer = stalled
@@ -462,11 +432,7 @@ fn a_commit_at_a_preexisting_write_stopped_tail_waits_for_the_fold_and_is_commit
         replay_options.commit.commit_id =
             Some(CommitId::parse("before-write-stop").expect("commit id"));
         let original = stalled_namespace_writer
-            .create_directory_with_options(
-                "/before-write-stop",
-                &loonfs_test_support::test_actor(),
-                &replay_options,
-            )
+            .create_directory_with_options("/before-write-stop", &replay_options)
             .await
             .expect("make the commit before the ceiling");
         let tail_store = LocalFsStore::new(temp_dir.path()).expect("open tail store");
@@ -484,17 +450,14 @@ fn a_commit_at_a_preexisting_write_stopped_tail_waits_for_the_fold_and_is_commit
             .writer_id(loonfs_test_support::ids::writer_id("handle-test-writer"))
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
         let namespace = writer
             .open_namespace(&namespace_id)
             .expect("open namespace");
         blocking.block_next();
         let replay = namespace
-            .create_directory_with_options(
-                "/before-write-stop",
-                &loonfs_test_support::test_actor(),
-                &replay_options,
-            )
+            .create_directory_with_options("/before-write-stop", &replay_options)
             .await
             .expect("replay succeeds while the tail remains at the bound");
         assert_eq!(replay, original);
@@ -503,11 +466,7 @@ fn a_commit_at_a_preexisting_write_stopped_tail_waits_for_the_fold_and_is_commit
             let namespace = namespace.clone();
             async move {
                 namespace
-                    .put_file(
-                        "/write-stop/recovered.txt",
-                        b"body",
-                        &loonfs_test_support::test_actor(),
-                    )
+                    .put_file("/write-stop/recovered.txt", b"body")
                     .await
             }
         });
@@ -524,7 +483,8 @@ fn a_commit_at_a_preexisting_write_stopped_tail_waits_for_the_fold_and_is_commit
             ))
             .build()
             .await
-            .expect("build maintenance");
+            .expect("build maintenance")
+            .with_actor(loonfs_test_support::test_actor());
         let status = maintenance
             .maintenance()
             .diagnostics(&namespace_id)
@@ -569,9 +529,10 @@ fn a_failed_fold_preserves_the_write_stop_until_the_store_recovers() {
             })
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
@@ -597,31 +558,19 @@ fn a_failed_fold_preserves_the_write_stop_until_the_store_recovers() {
         failing.fail_all();
         for round in 0..rounds {
             namespace
-                .put_file(
-                    &format!("/failed-fold/file-{round}.txt"),
-                    b"body",
-                    &loonfs_test_support::test_actor(),
-                )
+                .put_file(&format!("/failed-fold/file-{round}.txt"), b"body")
                 .await
                 .expect("publishes below the write-stop bound continue after a failed fold");
         }
         let error = namespace
-            .put_file(
-                "/failed-fold/refused.txt",
-                b"body",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/failed-fold/refused.txt", b"body")
             .await
             .expect_err("the commit at the write stop waits for the whole write-stop wait");
         assert_eq!(error.code(), ErrorCode::MaintenanceRequired);
 
         failing.clear();
         namespace
-            .put_file(
-                "/failed-fold/recovered.txt",
-                b"body",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/failed-fold/recovered.txt", b"body")
             .await
             .expect("the commit at the write stop is committed after the recovered fold");
         let maintenance =
@@ -632,6 +581,7 @@ fn a_failed_fold_preserves_the_write_stop_until_the_store_recovers() {
                 .build()
                 .await
                 .expect("build maintenance")
+                .with_actor(loonfs_test_support::test_actor())
                 .maintenance();
         let status = maintenance
             .diagnostics(&namespace_id)
@@ -661,9 +611,10 @@ fn an_over_limit_commit_at_the_write_stop_is_refused_without_waiting_for_a_fold(
             .writer_id(loonfs_test_support::ids::writer_id("handle-test-writer"))
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         fill_wal_tail_to_write_stop(blocking.as_ref(), &namespace_id).await;
@@ -711,9 +662,10 @@ fn a_threshold_crossing_publish_returns_before_its_fold_completes() {
             .writer_id(loonfs_test_support::ids::writer_id("parked-fold-writer"))
             .build()
             .await
-            .expect("build writer");
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
@@ -734,11 +686,7 @@ fn a_threshold_crossing_publish_returns_before_its_fold_completes() {
         blocking.block_next();
         let put = tokio::spawn({
             let namespace = namespace.clone();
-            async move {
-                namespace
-                    .put_file("/crossing.txt", b"body", &loonfs_test_support::test_actor())
-                    .await
-            }
+            async move { namespace.put_file("/crossing.txt", b"body").await }
         });
         blocking.wait_until_blocked().await;
         let published = match loonfs_test_support::clock::bounded(Duration::from_secs(1), put).await
@@ -781,18 +729,14 @@ fn a_shut_down_writer_refuses_mutations_and_keeps_reading() {
         let writer = writer(temp_dir.path()).await;
         let namespace = writer.namespace(&namespace_id);
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace_writer = writer
             .open_namespace(&namespace_id)
             .expect("open namespace");
         namespace_writer
-            .put_file(
-                "/docs/hello.txt",
-                b"hello",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/docs/hello.txt", b"hello")
             .await
             .expect("put file before the shutdown");
 
@@ -808,6 +752,7 @@ fn a_shut_down_writer_refuses_mutations_and_keeps_reading() {
                 .build()
                 .await
                 .expect("build maintenance")
+                .with_actor(loonfs_test_support::test_actor())
                 .maintenance()
                 .diagnostics(&namespace_id)
                 .await
@@ -816,11 +761,7 @@ fn a_shut_down_writer_refuses_mutations_and_keeps_reading() {
         assert_eq!(tail_at_shutdown, 0, "the shutdown folded the tail");
 
         let refused = namespace_writer
-            .put_file(
-                "/docs/after.txt",
-                b"body",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/docs/after.txt", b"body")
             .await
             .expect_err("a mutation after shutdown must be refused");
         assert_eq!(refused.code(), ErrorCode::ShuttingDown);
@@ -836,7 +777,8 @@ fn a_shut_down_writer_refuses_mutations_and_keeps_reading() {
             ))
             .build()
             .await
-            .expect("build maintenance");
+            .expect("build maintenance")
+            .with_actor(loonfs_test_support::test_actor());
         let status = maintenance
             .maintenance()
             .diagnostics(&namespace_id)
@@ -1015,18 +957,14 @@ fn maintenance_snapshot_and_retention_are_explicit_one_shot_calls() {
     block_on(async {
         let writer = writer(temp_dir.path()).await;
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
             .expect("open namespace");
         namespace
-            .put_file(
-                "/docs/hello.txt",
-                b"hello",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/docs/hello.txt", b"hello")
             .await
             .expect("put file");
 
@@ -1042,7 +980,8 @@ fn maintenance_snapshot_and_retention_are_explicit_one_shot_calls() {
                 .wall_clock(clock)
                 .build()
                 .await
-                .expect("build maintenance");
+                .expect("build maintenance")
+                .with_actor(loonfs_test_support::test_actor());
         let maintenance = maintenance_runtime.clone();
         let snapshot = maintenance_runtime
             .open_namespace(&namespace_id)
@@ -1086,16 +1025,17 @@ async fn namespace_deletion_drops_cached_reads_even_when_its_answer_is_lost() {
             })
             .build()
             .await
-            .expect("writer");
+            .expect("writer")
+            .with_actor(loonfs_test_support::test_actor());
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("namespace");
         let namespace_writer = writer
             .open_namespace(&namespace_id)
             .expect("open namespace");
         namespace_writer
-            .put_file("/file", b"data", &loonfs_test_support::test_actor())
+            .put_file("/file", b"data")
             .await
             .expect("put");
         writer

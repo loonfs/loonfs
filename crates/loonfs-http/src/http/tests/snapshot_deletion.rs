@@ -42,7 +42,7 @@ async fn snapshot_deletes_are_idempotent_and_the_snapshot_inventory_is_read_only
     let namespace_id = namespace_id("snapshots");
     state
         .runtime
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     let snapshot_records = format!("/v0/maintenance/namespaces/{namespace_id}/snapshots");
@@ -115,19 +115,14 @@ async fn a_snapshot_on_a_deleted_namespace_stays_deletable() {
         .await
         .expect("app");
     let namespace_id = namespace_id("deleted-snapshots");
-    let actor = loonfs_test_support::test_actor();
     state
         .runtime
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     state
         .runtime
-        .fork_namespace(
-            &namespace_id,
-            &self::namespace_id("deleted-snapshots-fork"),
-            &actor,
-        )
+        .fork_namespace(&namespace_id, &self::namespace_id("deleted-snapshots-fork"))
         .await
         .expect("fork");
     let snapshots = format!("/v0/namespaces/{namespace_id}/snapshots");

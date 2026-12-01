@@ -18,8 +18,8 @@ use loonfs_core::{
 };
 use loonfs_objectstore::ConfiguredObjectStoreKind;
 use loonfs_types::{
-    u64_from_usize, CapabilityDocument, Context, MonotonicTimer, PoolId, Subject, WriterId,
-    API_GROUP_FILESYSTEM_V0, API_GROUP_MAINTENANCE_V0, FEATURE_CHANGES_SPLIT_COMMITS,
+    u64_from_usize, ActorId, CapabilityDocument, Context, MonotonicTimer, PoolId, Subject,
+    WriterId, API_GROUP_FILESYSTEM_V0, API_GROUP_MAINTENANCE_V0, FEATURE_CHANGES_SPLIT_COMMITS,
     LIMIT_ACCESS_MAX_PRINCIPALS_PER_REQUEST, LIMIT_COMMIT_MAX_CONTENT_TOKENS,
     LIMIT_COMMIT_MAX_MESSAGE_BYTES, LIMIT_COMMIT_MAX_OPERATIONS, LIMIT_COMMIT_MAX_PRECONDITIONS,
     LIMIT_NAMESPACE_DEFAULT_RETENTION_WINDOW_MS, MAX_SUBJECT_PRINCIPALS, PROTOCOL_VERSION,
@@ -41,6 +41,8 @@ pub(crate) use read_position::{CheckedPosition, HeadPositions, ReadPositionSlot}
 pub(crate) struct RuntimeCore {
     inner: Arc<RuntimeCoreInner>,
     subject: Option<Subject>,
+    /// The actor that mutations through this core record.
+    actor: Option<ActorId>,
 }
 
 struct RuntimeCoreInner {
@@ -98,6 +100,7 @@ impl RuntimeCore {
     ) -> Self {
         Self {
             subject: None,
+            actor: None,
             inner: Arc::new(RuntimeCoreInner {
                 store,
                 config,
@@ -120,9 +123,29 @@ impl RuntimeCore {
 
     pub(crate) fn with_context(&self, context: &Context) -> Self {
         Self {
-            inner: Arc::clone(&self.inner),
             subject: context.subject(),
+            ..self.clone()
         }
+    }
+
+    pub(crate) fn with_actor(&self, actor: ActorId) -> Self {
+        Self {
+            actor: Some(actor),
+            ..self.clone()
+        }
+    }
+
+    /// Returns the actor that mutations through this core record.
+    pub(crate) fn actor(&self) -> Option<&ActorId> {
+        self.actor.as_ref()
+    }
+
+    /// Returns the actor for an operation that records one, or an error when
+    /// this core has none.
+    pub(crate) fn mutation_actor(&self) -> crate::Result<&ActorId> {
+        self.actor.as_ref().ok_or_else(|| {
+            crate::Error::Config("missing actor, which `with_actor` sets".to_owned())
+        })
     }
 
     /// Returns the subject this core acts for, or `None` in the service

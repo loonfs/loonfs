@@ -20,19 +20,16 @@ async fn build_namespace(store: &SharedObjectStore, namespace_id: &NamespaceId) 
         .writer_id(loonfs_test_support::ids::writer_id("seed-maintenance"))
         .build()
         .await
-        .expect("build maintenance");
+        .expect("build maintenance")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");
     for index in 0..4 {
         namespace
-            .put_file(
-                &format!("/docs/file-{index}.txt"),
-                b"body",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file(&format!("/docs/file-{index}.txt"), b"body")
             .await
             .expect("seed file");
     }
@@ -89,22 +86,14 @@ async fn warm_reads_and_writes_reuse_their_manifest() {
         .open_namespace(&namespace_id)
         .expect("open namespace");
     namespace_writer
-        .put_file(
-            "/docs/file-5.txt",
-            b"body",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/docs/file-5.txt", b"body")
         .await
         .expect("first write");
     let warmup = manifest_gets(&recording.take_get_keys());
     assert!(!warmup.is_empty(), "the first write loads its manifest");
 
     namespace_writer
-        .put_file(
-            "/docs/file-6.txt",
-            b"body",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/docs/file-6.txt", b"body")
         .await
         .expect("second write");
     let repeats = manifest_gets(&recording.take_get_keys());

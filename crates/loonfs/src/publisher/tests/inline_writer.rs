@@ -96,29 +96,29 @@ async fn check_terminal_reload_failure(include_replay: bool) {
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_reader = writer.namespace(&namespace);
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
-    let actor = loonfs_test_support::test_actor();
     let mut warmup_options = crate::CreateDirectoryOptions::default();
     warmup_options.commit.commit_id = Some(CommitId::parse("warmup").expect("commit"));
     let warmup = namespace_writer
-        .create_directory_with_options("/warmup", &actor, &warmup_options)
+        .create_directory_with_options("/warmup", &warmup_options)
         .await
         .expect("writer epoch");
     let permits = hold_every_fold_permit(&writer).await;
     armed.store(true, Ordering::SeqCst);
     let uncertain = put_options("uncertain");
-    let first = namespace_writer.put_file_with_options("/file", b"four", &actor, &uncertain);
+    let first = namespace_writer.put_file_with_options("/file", b"four", &uncertain);
     let first_error = if include_replay {
         let slots = hold_every_publication_permit(&writer).await;
         let publisher = namespace_writer.session().publisher.clone();
         let (replayed, first, ()) = tokio::join!(
-            namespace_writer.create_directory_with_options("/warmup", &actor, &warmup_options),
+            namespace_writer.create_directory_with_options("/warmup", &warmup_options),
             first,
             async {
                 bounded(
@@ -171,12 +171,7 @@ async fn check_terminal_reload_failure(include_replay: bool) {
 
     unreadable.store(false, Ordering::SeqCst);
     let replay = namespace_writer
-        .put_file_with_options(
-            "/file",
-            b"four",
-            &loonfs_test_support::test_actor(),
-            &put_options("uncertain"),
-        )
+        .put_file_with_options("/file", b"four", &put_options("uncertain"))
         .await
         .expect("replay after recovery");
     assert_eq!(replay.committed_seq, durable.head_seq);
@@ -189,12 +184,7 @@ async fn check_terminal_reload_failure(include_replay: bool) {
         Some(4)
     );
     namespace_writer
-        .put_file_with_options(
-            "/next",
-            b"next",
-            &loonfs_test_support::test_actor(),
-            &put_options("next"),
-        )
+        .put_file_with_options("/next", b"next", &put_options("next"))
         .await
         .expect("the next value publishes inline");
     let recovered = loonfs_core::test_support::namespace_store(store.inner().inner(), &namespace)
@@ -259,15 +249,15 @@ async fn the_fold_trigger_waits_for_the_reloaded_tail_after_an_unknown_outcome()
         })
         .build()
         .await
-        .expect("writer");
-    let actor = loonfs_test_support::test_actor();
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace, &actor)
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
     namespace_writer
-        .create_directory("/warmup", &actor)
+        .create_directory("/warmup")
         .await
         .expect("acquire writer epoch");
     writer.drain().await.expect("drain");
@@ -276,7 +266,7 @@ async fn the_fold_trigger_waits_for_the_reloaded_tail_after_an_unknown_outcome()
     armed.store(true, Ordering::SeqCst);
     let unknown = put_options("unknown");
     let (put, ()) = tokio::join!(
-        namespace_writer.put_file_with_options("/file", b"four", &actor, &unknown),
+        namespace_writer.put_file_with_options("/file", b"four", &unknown),
         async {
             bounded(Duration::from_secs(10), store.wait_until_blocked())
                 .await
@@ -364,15 +354,16 @@ async fn writer_with(
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace = NamespaceId::parse("inline").expect("namespace");
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
     namespace_writer
-        .create_directory("/warmup", &loonfs_test_support::test_actor())
+        .create_directory("/warmup")
         .await
         .expect("acquire writer epoch");
     writer.drain().await.expect("drain");
@@ -433,12 +424,7 @@ async fn small_writes_use_one_wal_put_and_retry_by_bytes() {
     let namespace_reader = writer.namespace(&namespace);
     let options = put_options("small");
     let first = namespace_writer
-        .put_file_with_options(
-            "/file",
-            b"same",
-            &loonfs_test_support::test_actor(),
-            &options,
-        )
+        .put_file_with_options("/file", b"same", &options)
         .await
         .expect("put");
     assert_eq!(store.count(OperationSelector::Put), 1);
@@ -459,12 +445,7 @@ async fn small_writes_use_one_wal_put_and_retry_by_bytes() {
     store.reset();
     assert_eq!(
         namespace_writer
-            .put_file_with_options(
-                "/file",
-                b"same",
-                &loonfs_test_support::test_actor(),
-                &options
-            )
+            .put_file_with_options("/file", b"same", &options)
             .await
             .expect("replay"),
         first
@@ -472,12 +453,7 @@ async fn small_writes_use_one_wal_put_and_retry_by_bytes() {
     assert_eq!(store.count(OperationSelector::Put), 0);
     assert_eq!(
         namespace_writer
-            .put_file_with_options(
-                "/file",
-                b"diff",
-                &loonfs_test_support::test_actor(),
-                &options
-            )
+            .put_file_with_options("/file", b"diff", &options)
             .await
             .expect_err("conflict")
             .code(),
@@ -507,24 +483,14 @@ async fn zero_threshold_and_above_threshold_writes_keep_uploaded_object_identity
             b"large"
         };
         namespace
-            .put_file_with_options(
-                "/file",
-                bytes,
-                &loonfs_test_support::test_actor(),
-                &put_options("staged"),
-            )
+            .put_file_with_options("/file", bytes, &put_options("staged"))
             .await
             .expect("put");
         assert!(family_requests(&store, DurableObjectFamily::ContentBlob) > 0);
         assert!(written_records(&store).await[0].inline_content.is_empty());
         assert_eq!(
             namespace
-                .put_file_with_options(
-                    "/file",
-                    bytes,
-                    &loonfs_test_support::test_actor(),
-                    &put_options("staged")
-                )
+                .put_file_with_options("/file", bytes, &put_options("staged"))
                 .await
                 .expect_err("fresh object conflicts")
                 .code(),
@@ -553,12 +519,7 @@ async fn inline_preparation_makes_no_request_and_retained_values_replay() {
             "prepared"
         });
         let first = namespace_writer
-            .put_file_prepared_with_options(
-                path,
-                prepared.clone(),
-                &loonfs_test_support::test_actor(),
-                &options,
-            )
+            .put_file_prepared_with_options(path, prepared.clone(), &options)
             .await
             .expect("publish");
         assert_eq!(store.count(OperationSelector::Put), 1);
@@ -574,12 +535,7 @@ async fn inline_preparation_makes_no_request_and_retained_values_replay() {
         store.reset();
         assert_eq!(
             namespace_writer
-                .put_file_prepared_with_options(
-                    path,
-                    prepared,
-                    &loonfs_test_support::test_actor(),
-                    &options
-                )
+                .put_file_prepared_with_options(path, prepared, &options)
                 .await
                 .expect("replay"),
             first
@@ -623,12 +579,7 @@ async fn stream_preparation_preserves_chunks_across_the_threshold() {
         let path = format!("/stream-{index}");
         let options = put_options(&format!("stream-{index}"));
         let first = namespace_writer
-            .put_file_prepared_with_options(
-                &path,
-                prepared.clone(),
-                &loonfs_test_support::test_actor(),
-                &options,
-            )
+            .put_file_prepared_with_options(&path, prepared.clone(), &options)
             .await
             .expect("publish");
         assert_eq!(
@@ -638,12 +589,7 @@ async fn stream_preparation_preserves_chunks_across_the_threshold() {
         store.reset();
         assert_eq!(
             namespace_writer
-                .put_file_prepared_with_options(
-                    &path,
-                    prepared,
-                    &loonfs_test_support::test_actor(),
-                    &options
-                )
+                .put_file_prepared_with_options(&path, prepared, &options)
                 .await
                 .expect("replay"),
             first
@@ -746,10 +692,11 @@ async fn retained_receipts_answer_retries_when_content_writes_fail() {
             .monotonic_timer(Arc::new(ManualClock::new(0)))
             .build()
             .await
-            .expect("writer");
+            .expect("writer")
+            .with_actor(loonfs_test_support::test_actor());
         let namespace = NamespaceId::parse("receipt").expect("namespace");
         writer
-            .create_namespace(&namespace, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace)
             .await
             .expect("namespace");
         let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
@@ -758,12 +705,7 @@ async fn retained_receipts_answer_retries_when_content_writes_fail() {
             .await
             .expect("prepare");
         let original = namespace_writer
-            .put_file_prepared_with_options(
-                "/file",
-                prepared.clone(),
-                &loonfs_test_support::test_actor(),
-                &put_options("retry"),
-            )
+            .put_file_prepared_with_options("/file", prepared.clone(), &put_options("retry"))
             .await
             .expect("publish");
         assert_eq!(
@@ -778,12 +720,7 @@ async fn retained_receipts_answer_retries_when_content_writes_fail() {
         store.reset();
         assert_eq!(
             namespace_writer
-                .put_file_prepared_with_options(
-                    "/file",
-                    prepared,
-                    &loonfs_test_support::test_actor(),
-                    &put_options("retry")
-                )
+                .put_file_prepared_with_options("/file", prepared, &put_options("retry"))
                 .await
                 .expect("receipt replays despite failed content writes"),
             original
@@ -791,12 +728,7 @@ async fn retained_receipts_answer_retries_when_content_writes_fail() {
         let mut different = bytes.to_vec();
         different[0] = b'x';
         let error = namespace_writer
-            .put_file_with_options(
-                "/file",
-                &different,
-                &loonfs_test_support::test_actor(),
-                &put_options("retry"),
-            )
+            .put_file_with_options("/file", &different, &put_options("retry"))
             .await
             .expect_err("receipt rejects different bytes");
         assert_eq!(error.code(), ErrorCode::CommitIdReuseConflict);
@@ -997,11 +929,10 @@ async fn queued_writes_split_at_the_wal_object_budget() {
         .await;
     let slots = hold_every_publication_permit(&writer).await;
     let publisher = namespace.session().publisher.clone();
-    let actor = loonfs_test_support::test_actor();
     let (one, two) = (put_options("one"), put_options("two"));
     let (first, second, ()) = tokio::join!(
-        namespace.put_file_with_options("/one", b"one", &actor, &one),
-        namespace.put_file_with_options("/two", b"two", &actor, &two),
+        namespace.put_file_with_options("/one", b"one", &one),
+        namespace.put_file_with_options("/two", b"two", &two),
         async {
             bounded(Duration::from_secs(10), async {
                 while queued_candidates(&publisher.lock_state()) < 2 {
@@ -1058,14 +989,15 @@ async fn a_fold_that_leaves_the_tail_over_the_trigger_folds_again() {
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
     namespace_writer
-        .create_directory("/warmup", &loonfs_test_support::test_actor())
+        .create_directory("/warmup")
         .await
         .expect("acquire writer epoch");
     writer.drain().await.expect("the warmup's fold settles");
@@ -1073,22 +1005,12 @@ async fn a_fold_that_leaves_the_tail_over_the_trigger_folds_again() {
 
     store.block_next();
     namespace_writer
-        .put_file_with_options(
-            "/first",
-            b"four",
-            &loonfs_test_support::test_actor(),
-            &put_options("first"),
-        )
+        .put_file_with_options("/first", b"four", &put_options("first"))
         .await
         .expect("start fold");
     store.wait_until_blocked().await;
     namespace_writer
-        .put_file_with_options(
-            "/during",
-            b"next",
-            &loonfs_test_support::test_actor(),
-            &put_options("during"),
-        )
+        .put_file_with_options("/during", b"next", &put_options("during"))
         .await
         .expect("publish over the trigger during the fold");
     store.release();
@@ -1201,7 +1123,6 @@ async fn put_large_files_until_the_fold_trigger(
             .put_file(
                 &format!("/large-{index}"),
                 &incompressible_bytes(seed, LARGE_FILE_BYTES),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("put a large file");
@@ -1340,9 +1261,10 @@ async fn a_metadata_step_without_a_current_position_counts_the_wal_bytes_that_it
         .monotonic_timer(timer.clone())
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
@@ -1465,7 +1387,8 @@ async fn invalid_inline_policy_is_rejected_before_store_access() {
         })
         .build()
         .await
-        .expect("zero threshold permits empty content");
+        .expect("zero threshold permits empty content")
+        .with_actor(loonfs_test_support::test_actor());
 }
 
 /// A publish can observe the folded manifest before the fold's completion
@@ -1490,20 +1413,16 @@ async fn a_delayed_fold_callback_preserves_a_freshly_observed_tail() {
         .monotonic_timer(Arc::new(ManualClock::new(0)))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_reader = writer.namespace(&namespace);
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect("namespace");
     let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
     namespace_writer
-        .put_file_with_options(
-            "/first",
-            b"four",
-            &loonfs_test_support::test_actor(),
-            &put_options("first"),
-        )
+        .put_file_with_options("/first", b"four", &put_options("first"))
         .await
         .expect("first inline commit");
     let maintenance = writer.clone();
@@ -1524,12 +1443,7 @@ async fn a_delayed_fold_callback_preserves_a_freshly_observed_tail() {
         assert_eq!(usage.wal_tail_inline_bytes, 0);
         writer.mode.publisher.drop_session_view(&namespace).await;
         namespace_writer
-            .put_file_with_options(
-                "/during",
-                b"next",
-                &loonfs_test_support::test_actor(),
-                &put_options("during"),
-            )
+            .put_file_with_options("/during", b"next", &put_options("during"))
             .await
             .expect("publish against the new manifest");
         assert_eq!(

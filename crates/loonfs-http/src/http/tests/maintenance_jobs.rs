@@ -57,7 +57,6 @@ async fn due(router: &axum::Router, namespace_id: &NamespaceId) -> (StatusCode, 
 /// compaction is due, through a runtime that shuts down before the test's
 /// app starts, so no writer session compacts the namespaces on its own.
 async fn write_delta_runs(store: SharedObjectStore, namespaces: &[&NamespaceId]) {
-    let actor = loonfs_test_support::test_actor();
     let writer = LoonFs::builder_with_store(store, loonfs::Context::Service)
         .writer_id(writer_id("history-writer"))
         .config(loonfs::RuntimeConfig {
@@ -66,17 +65,18 @@ async fn write_delta_runs(store: SharedObjectStore, namespaces: &[&NamespaceId])
         })
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let maintenance = writer.clone();
     for namespace_id in namespaces {
         writer
-            .create_namespace(namespace_id, &actor)
+            .create_namespace(namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer.open_namespace(namespace_id).expect("open namespace");
         for index in 0..DEFAULT_MAX_DELTA_RUNS.get() + 2 {
             namespace
-                .put_file(&format!("/file-{index}"), b"body", &actor)
+                .put_file(&format!("/file-{index}"), b"body")
                 .await
                 .expect("put a file");
             // Each fold publishes the commit as its own delta run.
@@ -250,7 +250,7 @@ async fn runtime_jobs_and_the_due_report_return_fixed_codes_for_a_missing_and_a_
     let deleted = namespace_id("deleted");
     state
         .runtime
-        .create_namespace(&deleted, &loonfs_test_support::test_actor())
+        .create_namespace(&deleted)
         .await
         .expect("create namespace");
     state
@@ -309,7 +309,7 @@ async fn a_pool_run_collects_the_pool_and_rejects_a_missing_or_invalid_pool() {
     .expect("app");
     let pool_id = state
         .runtime
-        .create_namespace(&namespace_id("pooled"), &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id("pooled"))
         .await
         .expect("create namespace")
         .pool_id;
@@ -484,15 +484,14 @@ async fn a_maintenance_job_for_a_namespace_another_runtime_writes_claims_it() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let namespace_id = namespace_id("written-elsewhere");
-    let actor = loonfs_test_support::test_actor();
     let other = loonfs::test_support::writer(store.clone(), "other-runtime").await;
     other
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let session = other.open_namespace(&namespace_id).expect("open namespace");
     session
-        .put_file("/tail.txt", b"tail", &actor)
+        .put_file("/tail.txt", b"tail")
         .await
         .expect("a commit in the tail");
     let epoch = || async {
@@ -528,7 +527,7 @@ async fn a_maintenance_job_for_a_namespace_another_runtime_writes_claims_it() {
         "the job claims the namespace"
     );
     let fenced = session
-        .put_file("/later.txt", b"later", &actor)
+        .put_file("/later.txt", b"later")
         .await
         .expect_err("the displaced writer's next commit");
     assert_eq!(fenced.code(), loonfs::ErrorCode::WriterFenced);
@@ -611,7 +610,7 @@ async fn the_due_report_of_an_idle_namespace_costs_the_same_with_or_without_a_se
         // runtime's fold did.
         let writer = sessions.open(&namespace).await.expect("open the session");
         writer
-            .put_file("/second", b"body", &loonfs_test_support::test_actor())
+            .put_file("/second", b"body")
             .await
             .expect("put a file");
         writer.fold_wal().await.expect("fold the tail");
@@ -687,15 +686,14 @@ async fn an_enable_that_doesnt_build_leaves_no_session() {
 /// Writes one commit to a new namespace and folds it, through a runtime
 /// that shuts down before the test's app starts.
 async fn write_one_folded_commit(store: SharedObjectStore, namespace_id: &NamespaceId) {
-    let actor = loonfs_test_support::test_actor();
     let writer = loonfs::test_support::writer(store, "history-writer").await;
     writer
-        .create_namespace(namespace_id, &actor)
+        .create_namespace(namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer.open_namespace(namespace_id).expect("open namespace");
     namespace
-        .put_file("/file", b"body", &actor)
+        .put_file("/file", b"body")
         .await
         .expect("put a file");
     namespace.fold_wal().await.expect("fold the tail");
@@ -723,7 +721,7 @@ async fn the_due_report_of_an_initializing_namespace_is_not_found() {
     let writer = loonfs::test_support::writer(store.clone(), "creator").await;
     store.fail_all();
     writer
-        .create_namespace(&namespace, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace)
         .await
         .expect_err("the activation's put fails");
     store.clear();

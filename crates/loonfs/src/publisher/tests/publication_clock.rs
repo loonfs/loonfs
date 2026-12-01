@@ -43,7 +43,7 @@ async fn publish_after_retry_delay(
     .writer(store.clone())
     .await;
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer

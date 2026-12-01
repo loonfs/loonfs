@@ -63,7 +63,8 @@ async fn open(failing_keys: KeyPredicate, inline_content: loonfs::InlineContentP
         })
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     Harness {
         _directory: directory,
         failing,
@@ -83,7 +84,7 @@ async fn interrupt_create(harness: &Harness, namespace_id: &NamespaceId) -> Pool
     harness.failing.fail_all();
     harness
         .writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect_err("the injected put fails");
     harness.failing.clear();
@@ -93,21 +94,13 @@ async fn interrupt_create(harness: &Harness, namespace_id: &NamespaceId) -> Pool
 /// Uploads `BYTES` through an upload session of `namespace` and returns the
 /// content token of the completed session.
 async fn issue_token(harness: &Harness, namespace: &Namespace<Writable>) -> ContentToken {
-    let actor = loonfs_test_support::test_actor();
-    let upload = namespace
-        .create_upload(&actor)
-        .await
-        .expect("create upload");
+    let upload = namespace.create_upload().await.expect("create upload");
     namespace
-        .put_upload_content(&upload.upload_id, BYTES, &actor)
+        .put_upload_content(&upload.upload_id, BYTES)
         .await
         .expect("upload content");
     let completed = namespace
-        .complete_upload(
-            &upload.upload_id,
-            CompleteUploadBody::ServiceProxied {},
-            &actor,
-        )
+        .complete_upload(&upload.upload_id, CompleteUploadBody::ServiceProxied {})
         .await
         .expect("complete upload");
     let evidence = completed.evidence.expect("evidence inside its window");
@@ -138,7 +131,6 @@ async fn assert_every_staging_is_refused(
     pool_id: &PoolId,
     code: ErrorCode,
 ) {
-    let actor = loonfs_test_support::test_actor();
     let before = staged_objects(&harness.store, pool_id).await;
     let name = DisplayName::parse("f").expect("display name");
     let results = [
@@ -153,28 +145,22 @@ async fn assert_every_staging_is_refused(
                 .await
                 .err(),
         ),
-        (
-            "put_file",
-            namespace.put_file("/f", BYTES, &actor).await.err(),
-        ),
+        ("put_file", namespace.put_file("/f", BYTES).await.err()),
         (
             "put_file_stream",
-            namespace
-                .put_file_stream("/f", streamed(BYTES), &actor)
-                .await
-                .err(),
+            namespace.put_file_stream("/f", streamed(BYTES)).await.err(),
         ),
         (
             "create_file_by_inode",
             namespace
-                .create_file_by_inode(ROOT_INODE_ID, &name, BYTES, &actor)
+                .create_file_by_inode(ROOT_INODE_ID, &name, BYTES)
                 .await
                 .err(),
         ),
         (
             "put_file_by_inode",
             namespace
-                .put_file_by_inode(ROOT_INODE_ID, RevisionNo(1), BYTES, &actor)
+                .put_file_by_inode(ROOT_INODE_ID, RevisionNo(1), BYTES)
                 .await
                 .err(),
         ),
@@ -193,27 +179,23 @@ async fn assert_every_staging_is_refused(
 /// Runs every write that stages content, prepares content in each way and
 /// commits each value, and reads each file back.
 async fn assert_every_staging_commits(harness: &Harness, namespace_id: &NamespaceId) {
-    let actor = loonfs_test_support::test_actor();
     let namespace = harness
         .writer
         .open_namespace(namespace_id)
         .expect("open namespace");
+    namespace.put_file("/put", BYTES).await.expect("put a file");
     namespace
-        .put_file("/put", BYTES, &actor)
-        .await
-        .expect("put a file");
-    namespace
-        .put_file_stream("/put-stream", streamed(BYTES), &actor)
+        .put_file_stream("/put-stream", streamed(BYTES))
         .await
         .expect("put a stream");
     let name = DisplayName::parse("by-inode").expect("display name");
     namespace
-        .create_file_by_inode(ROOT_INODE_ID, &name, BYTES, &actor)
+        .create_file_by_inode(ROOT_INODE_ID, &name, BYTES)
         .await
         .expect("create a file by inode");
     let inode_id = namespace.stat("/by-inode").await.expect("stat").inode_id;
     namespace
-        .put_file_by_inode(inode_id, RevisionNo(1), BYTES, &actor)
+        .put_file_by_inode(inode_id, RevisionNo(1), BYTES)
         .await
         .expect("put a file by inode");
     let token = issue_token(harness, &namespace).await;
@@ -243,7 +225,7 @@ async fn assert_every_staging_commits(harness: &Harness, namespace_id: &Namespac
     ];
     for (path, content) in prepared {
         namespace
-            .put_file_prepared(path, content, &actor)
+            .put_file_prepared(path, content)
             .await
             .expect("commit the prepared content");
     }
@@ -306,7 +288,7 @@ async fn staging_waits_until_an_interrupted_create_finishes() {
 
         harness
             .writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("the retry finishes the create");
         assert_every_staging_commits(&harness, &namespace_id).await;
@@ -320,10 +302,9 @@ async fn staging_waits_until_an_interrupted_create_finishes() {
 async fn staging_is_refused_after_a_delete() {
     let harness = open(KeyPredicate::new(|_| false), staging_policy()).await;
     let namespace_id = namespace_id("deleted");
-    let actor = loonfs_test_support::test_actor();
     harness
         .writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let pool_id =
@@ -349,7 +330,7 @@ async fn staging_is_refused_after_a_delete() {
         .expect_err("a deleted namespace refuses to prepare a token");
     assert_eq!(error.code(), ErrorCode::NamespaceDeleted, "{error}");
     let error = namespace
-        .put_file_prepared("/token", redeemed, &actor)
+        .put_file_prepared("/token", redeemed)
         .await
         .expect_err("a deleted namespace refuses the commit");
     assert_eq!(error.code(), ErrorCode::NamespaceDeleted, "{error}");
@@ -374,7 +355,6 @@ async fn inline_content_is_prepared_and_its_commit_is_refused_while_a_create_is_
         .writer
         .open_namespace(&namespace_id)
         .expect("open namespace");
-    let actor = loonfs_test_support::test_actor();
 
     let prepared = namespace
         .prepare_content(BYTES)
@@ -382,7 +362,7 @@ async fn inline_content_is_prepared_and_its_commit_is_refused_while_a_create_is_
         .expect("prepare inline content");
     assert!(staged_objects(&harness.store, &pool_id).await.is_empty());
     let error = namespace
-        .put_file_prepared("/f", prepared, &actor)
+        .put_file_prepared("/f", prepared)
         .await
         .expect_err("an initializing namespace refuses the commit");
     assert_eq!(error.code(), ErrorCode::NamespaceNotFound, "{error}");

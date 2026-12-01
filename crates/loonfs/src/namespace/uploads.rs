@@ -13,8 +13,8 @@ use crate::{CompleteUploadBody, UploadSession};
 use loonfs_core::RuntimeReadContext;
 use loonfs_types::options::DirectMultipartUploadOptions;
 use loonfs_types::u64_from_usize;
+use loonfs_types::UploadId;
 use loonfs_types::UploadPartChecksumClaim;
-use loonfs_types::{ActorId, UploadId};
 
 impl<M: crate::Mode> Namespace<M> {
     /// Returns the read context of this runtime's head of the namespace, as
@@ -28,11 +28,13 @@ impl<M: crate::Mode> Namespace<M> {
     }
 
     /// Starts a durable upload session for a namespace. The session belongs
-    /// to `actor`, and every later step of the upload takes the same actor.
-    pub async fn create_upload(&self, actor: &ActorId) -> Result<UploadSession> {
+    /// to this handle's actor, and every later step of the upload needs a
+    /// handle with the same actor.
+    pub async fn create_upload(&self) -> Result<UploadSession> {
         trace::in_operation(
             operation_span!(self.core, "create_upload", self.namespace_id),
             async {
+                let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
                     .core
@@ -46,10 +48,7 @@ impl<M: crate::Mode> Namespace<M> {
 
     /// Mints the content object a direct upload will write to and returns
     /// the internal target for server-side signing.
-    pub async fn create_direct_put_upload_target(
-        &self,
-        actor: &ActorId,
-    ) -> Result<DirectPutUploadTarget> {
+    pub async fn create_direct_put_upload_target(&self) -> Result<DirectPutUploadTarget> {
         trace::in_operation(
             operation_span!(
                 self.core,
@@ -57,6 +56,7 @@ impl<M: crate::Mode> Namespace<M> {
                 self.namespace_id
             ),
             async {
+                let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
                     .core
@@ -72,10 +72,8 @@ impl<M: crate::Mode> Namespace<M> {
     /// with the default part size.
     pub async fn create_direct_multipart_upload_target(
         &self,
-        actor: &ActorId,
     ) -> Result<DirectMultipartUploadTarget> {
         self.create_direct_multipart_upload_target_with_options(
-            actor,
             &DirectMultipartUploadOptions::default(),
         )
         .await
@@ -86,7 +84,6 @@ impl<M: crate::Mode> Namespace<M> {
     /// for server-side signing.
     pub async fn create_direct_multipart_upload_target_with_options(
         &self,
-        actor: &ActorId,
         options: &DirectMultipartUploadOptions,
     ) -> Result<DirectMultipartUploadTarget> {
         trace::in_operation(
@@ -96,6 +93,7 @@ impl<M: crate::Mode> Namespace<M> {
                 self.namespace_id
             ),
             async {
+                let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
                     .core
@@ -112,11 +110,11 @@ impl<M: crate::Mode> Namespace<M> {
         &self,
         upload_id: &UploadId,
         requested: &[UploadPartChecksumClaim],
-        actor: &ActorId,
     ) -> Result<MultipartPartTargets> {
         trace::in_operation(
             operation_span!(self.core, "sign_upload_parts", self.namespace_id),
             async {
+                let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
                     .core
@@ -133,7 +131,6 @@ impl<M: crate::Mode> Namespace<M> {
         &self,
         upload_id: &UploadId,
         bytes: &[u8],
-        actor: &ActorId,
     ) -> Result<UploadSession> {
         trace::in_operation(
             operation_span!(
@@ -143,6 +140,7 @@ impl<M: crate::Mode> Namespace<M> {
                 payload_class = trace::payload_class(u64_from_usize(bytes.len()))
             ),
             async {
+                let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
                     .core
@@ -166,7 +164,6 @@ impl<M: crate::Mode> Namespace<M> {
         &self,
         upload_id: &UploadId,
         body: ByteStream,
-        actor: &ActorId,
     ) -> Result<UploadSession> {
         trace::in_operation(
             operation_span!(
@@ -176,6 +173,7 @@ impl<M: crate::Mode> Namespace<M> {
                 payload_class = "streamed"
             ),
             async {
+                let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
                     .core
@@ -192,11 +190,11 @@ impl<M: crate::Mode> Namespace<M> {
         &self,
         upload_id: &UploadId,
         completion: CompleteUploadBody,
-        actor: &ActorId,
     ) -> Result<CompletedUpload> {
         trace::in_operation(
             operation_span!(self.core, "complete_upload", self.namespace_id),
             async {
+                let actor = self.core.mutation_actor()?;
                 let context = self.live_context().await?;
                 Ok(self
                     .core
@@ -209,14 +207,11 @@ impl<M: crate::Mode> Namespace<M> {
     }
 
     /// Aborts an upload session and deletes the content object it owned.
-    pub async fn abort_upload(
-        &self,
-        upload_id: &UploadId,
-        actor: &ActorId,
-    ) -> Result<UploadSession> {
+    pub async fn abort_upload(&self, upload_id: &UploadId) -> Result<UploadSession> {
         trace::in_operation(
             operation_span!(self.core, "abort_upload", self.namespace_id),
             async {
+                let actor = self.core.mutation_actor()?;
                 let head = self
                     .core
                     .current_head_of_created_namespace(&self.namespace_id)
@@ -232,14 +227,11 @@ impl<M: crate::Mode> Namespace<M> {
     }
 
     /// Returns an upload session and new evidence when the upload is complete.
-    pub async fn get_upload(
-        &self,
-        upload_id: &UploadId,
-        actor: &ActorId,
-    ) -> Result<UploadSessionView> {
+    pub async fn get_upload(&self, upload_id: &UploadId) -> Result<UploadSessionView> {
         trace::in_operation(
             operation_span!(self.core, "get_upload", self.namespace_id),
             async {
+                let actor = self.core.mutation_actor()?;
                 let _permit = self.core.read_permit().await;
                 let context = self.live_context().await?;
                 Ok(self

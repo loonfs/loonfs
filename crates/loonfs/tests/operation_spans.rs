@@ -35,7 +35,7 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
     block_on(async {
         let writer = capture::writer(temp_dir.path(), "operation-span-writer").await;
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         writer
@@ -43,7 +43,6 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
             .expect("open namespace")
             .update_access(
                 "/",
-                &loonfs_test_support::test_actor(),
                 loonfs::AccessState {
                     boundary: false,
                     grants: loonfs_types::AccessGrants::default(),
@@ -65,6 +64,7 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
                 .build()
                 .await
                 .expect("build maintenance")
+                .with_actor(loonfs_test_support::test_actor())
                 .maintenance();
         maintenance
             .diagnostics(&namespace_id)
@@ -109,9 +109,8 @@ fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
 
     let (report, log) = block_on(async {
         let writer = capture::writer(temp_dir.path(), "compaction-unit-span-writer").await;
-        let actor = loonfs_test_support::test_actor();
         writer
-            .create_namespace(&namespace_id, &actor)
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
@@ -120,7 +119,7 @@ fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
         // One fold per commit leaves the delta runs that make a unit due.
         for index in 0..DEFAULT_MAX_DELTA_RUNS.get() {
             namespace
-                .put_file(&format!("/note-{index}"), b"data", &actor)
+                .put_file(&format!("/note-{index}"), b"data")
                 .await
                 .expect("put file");
             namespace.fold_wal().await.expect("fold");
@@ -184,16 +183,15 @@ fn a_retention_advances_paused_fold_puts_its_manifest_in_a_fold_span() {
         let (writer, clock) =
             loonfs::test_support::writer_with_offset_clock(base.object_store(), "paused-fold")
                 .await;
-        let actor = loonfs_test_support::test_actor();
         writer
-            .create_namespace(&namespace_id, &actor)
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
             .expect("open namespace");
         namespace
-            .put_file("/note", b"data", &actor)
+            .put_file("/note", b"data")
             .await
             .expect("put file");
         // With the tail folded, the advance's ordinary fold publishes
@@ -244,7 +242,7 @@ fn delegated_writer_calls_close_one_operation_span() {
     let (create_log, put_log) = block_on(async {
         let writer = capture::writer(temp_dir.path(), "operation-span-count-writer").await;
         writer
-            .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+            .create_namespace(&namespace_id)
             .await
             .expect("create namespace");
         let namespace = writer
@@ -252,16 +250,12 @@ fn delegated_writer_calls_close_one_operation_span() {
             .expect("open namespace");
         let _setup_log = take_log(&captured);
         namespace
-            .create_directory("/docs", &loonfs_test_support::test_actor())
+            .create_directory("/docs")
             .await
             .expect("create directory");
         let create_log = take_log(&captured);
         namespace
-            .put_file(
-                "/docs/file.txt",
-                b"body",
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file("/docs/file.txt", b"body")
             .await
             .expect("put file");
         let put_log = take_log(&captured);

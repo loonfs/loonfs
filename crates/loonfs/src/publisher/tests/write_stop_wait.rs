@@ -40,9 +40,13 @@ async fn fixture(
             ..crate::RuntimeConfig::default()
         })
         .metrics_recorder(recorder.clone());
-    let writer = configure(builder).build().await.expect("build writer");
+    let writer = configure(builder)
+        .build()
+        .await
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -299,11 +303,7 @@ async fn commits_waiting_at_the_write_stop_are_committed_in_arrival_order() {
         let namespace = namespace.clone();
         commits.push(tokio::spawn(async move {
             namespace
-                .put_file(
-                    &format!("/waiting-{index:02}"),
-                    &[b'w'; BODY_BYTES],
-                    &loonfs_test_support::test_actor(),
-                )
+                .put_file(&format!("/waiting-{index:02}"), &[b'w'; BODY_BYTES])
                 .await
         }));
         wait_until(
@@ -364,7 +364,7 @@ async fn another_namespace_publishes_while_a_commit_waits_at_the_write_stop() {
     let other_id = NamespaceId::parse("other").expect("valid namespace id");
     fixture
         .writer
-        .create_namespace(&other_id, &loonfs_test_support::test_actor())
+        .create_namespace(&other_id)
         .await
         .expect("create the other namespace");
     let other = fixture
@@ -475,9 +475,10 @@ async fn an_unknown_outcome_before_the_write_stop_keeps_outcome_unknown() {
         .metrics_recorder(recorder.clone())
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -751,14 +752,13 @@ async fn inline_commits_stop_at_the_inline_tail_limit_until_a_fold() {
         &fixture.namespace,
         fixture.namespace.session().publisher.clone(),
     );
-    let actor = loonfs_test_support::test_actor();
     let file = vec![b'f'; MAX_WAL_INLINE_CONTENT_BYTES];
     // The fourth file reaches the fold trigger, a quarter of the limit, and
     // the fold that it makes due parks at its manifest put.
     fixture.store.block_next();
     for index in 0..FILES / 4 {
         namespace
-            .put_file(&format!("/file-{index}"), &file, &actor)
+            .put_file(&format!("/file-{index}"), &file)
             .await
             .expect("a file below the fold trigger");
     }
@@ -766,7 +766,7 @@ async fn inline_commits_stop_at_the_inline_tail_limit_until_a_fold() {
     assert!(publisher_state(&publisher).fold.is_some());
     for index in FILES / 4..FILES {
         namespace
-            .put_file(&format!("/file-{index}"), &file, &actor)
+            .put_file(&format!("/file-{index}"), &file)
             .await
             .expect("a commit below the limit while the fold is parked");
     }
@@ -777,8 +777,7 @@ async fn inline_commits_stop_at_the_inline_tail_limit_until_a_fold() {
 
     let stopped = {
         let namespace = namespace.clone();
-        let actor = actor.clone();
-        tokio::spawn(async move { namespace.put_file("/stopped", b"stopped", &actor).await })
+        tokio::spawn(async move { namespace.put_file("/stopped", b"stopped").await })
     };
     wait_until(
         || waits_at_the_write_stop(&publisher, "inline content bytes") || stopped.is_finished(),
@@ -802,7 +801,7 @@ async fn inline_commits_stop_at_the_inline_tail_limit_until_a_fold() {
         .await
         .expect("the released fold settles");
     namespace
-        .put_file("/resumed", b"resumed", &actor)
+        .put_file("/resumed", b"resumed")
         .await
         .expect("an inline commit after the fold");
     let missing = namespace

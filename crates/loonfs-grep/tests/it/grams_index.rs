@@ -46,7 +46,7 @@ async fn put_new_content(
 ) -> String {
     let blobs_before = content_blob_keys(store).await;
     namespace
-        .put_file(path, bytes, &loonfs_test_support::test_actor())
+        .put_file(path, bytes)
         .await
         .expect("write the file");
     let new_blobs: Vec<String> = content_blob_keys(store)
@@ -102,7 +102,6 @@ async fn a_worker_policy_bounds_each_build_step() {
             .put_file(
                 &format!("/notes/needle-{index}.txt"),
                 format!("a needle numbered {index}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write file");
@@ -168,12 +167,13 @@ async fn a_thousand_file_commit_is_byte_bounded_query_complete_and_crash_resumab
         })
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     let host = GrepHost::new(&store).await;
 
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -404,11 +404,7 @@ async fn grep_answers_identically_across_tiered_reorganizations() {
     for round in 0..10u32 {
         let path = format!("/notes/needle-{round:02}.txt");
         namespace
-            .put_file(
-                &path,
-                format!("a needle numbered {round}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
-            )
+            .put_file(&path, format!("a needle numbered {round}\n").as_bytes())
             .await
             .expect("write file");
         drive_worker_step(&host, &namespace_id, GramIndexBuildPolicy::default()).await;
@@ -461,19 +457,11 @@ async fn repeated_grep_serves_posting_blocks_from_the_grep_cache() {
     let host = GrepHost::new(&store).await;
 
     namespace
-        .put_file(
-            "/alpha.txt",
-            b"a needle in alpha\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/alpha.txt", b"a needle in alpha\n")
         .await
         .expect("write alpha");
     namespace
-        .put_file(
-            "/bravo.txt",
-            b"nothing here\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/bravo.txt", b"nothing here\n")
         .await
         .expect("write bravo");
 
@@ -529,7 +517,8 @@ async fn a_failed_candidate_read_surfaces_in_traversal_order() {
         })
         .build()
         .await
-        .expect("build writer");
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
     crate::common::share_writer(&store, &writer);
     // The test deletes bravo's content object after a healthy query, so the
     // reader must not keep that object in its cache, or the second
@@ -540,7 +529,7 @@ async fn a_failed_candidate_read_surfaces_in_traversal_order() {
     .await;
 
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -643,11 +632,7 @@ async fn an_oversized_tail_candidate_is_skipped_without_a_content_read() {
     .await;
 
     namespace
-        .put_file(
-            "/alpha.txt",
-            b"a needle in alpha\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/alpha.txt", b"a needle in alpha\n")
         .await
         .expect("write alpha");
     // A fold writes alpha's inline bytes to a content object, so verifying
@@ -671,11 +656,7 @@ async fn an_oversized_tail_candidate_is_skipped_without_a_content_read() {
     let oversized_content_key =
         put_new_content(&store, &namespace, "/bravo.big", &oversized_bytes).await;
     namespace
-        .put_file(
-            "/charlie.txt",
-            b"a needle in charlie\n",
-            &loonfs_test_support::test_actor(),
-        )
+        .put_file("/charlie.txt", b"a needle in charlie\n")
         .await
         .expect("write charlie");
     // No step after these writes: bravo and charlie stay in the unindexed
@@ -761,7 +742,6 @@ async fn a_query_during_an_incomplete_reorganization_returns_every_match() {
             .put_file(
                 &format!("/notes/needle-{round:02}.txt"),
                 format!("a needle numbered {round}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write file");
@@ -834,7 +814,6 @@ async fn a_cold_reorganization_fans_out_its_segment_opens_within_the_io_cap() {
             .put_file(
                 &format!("/notes/needle-{round:02}.txt"),
                 format!("a needle numbered {round}\n").as_bytes(),
-                &loonfs_test_support::test_actor(),
             )
             .await
             .expect("write file");

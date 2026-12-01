@@ -29,29 +29,19 @@ fn path_entries_pager_preserves_each_page_head() {
     let fs = runtime(temp_dir.path(), "path-pager-drift-test");
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in ["/docs/a.txt", "/docs/b.txt", "/docs/c.txt"] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
 
     let mut pager = namespace.list("/docs").page_limit(page_limit(2));
     let first = block_on(pager.next())
         .expect("a first page")
         .expect("page succeeds");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/z.txt",
-        b"newer",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put later file");
+    fs.put_file_blocking(&namespace_id, "/docs/z.txt", b"newer")
+        .expect("put later file");
     let second = block_on(pager.next())
         .expect("a second page")
         .expect("page succeeds");
@@ -65,7 +55,7 @@ fn directory_pages_use_canonical_name_key_order() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "directory-page-order-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in [
         "/docs/Zebra.txt",
@@ -73,13 +63,8 @@ fn directory_pages_use_canonical_name_key_order() {
         "/docs/B.txt",
         "/docs/a.txt",
     ] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
     fs.create_snapshot_blocking(&namespace_id)
         .expect("snapshot");
@@ -112,7 +97,7 @@ fn file_revision_pages_merge_manifest_and_wal_tail_newest_first() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "file-revision-page-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
 
     let replace = PutFileOptions {
@@ -125,39 +110,16 @@ fn file_revision_pages_merge_manifest_and_wal_tail_newest_first() {
         expected_inode_id: None,
         expected_revision_no: None,
     };
-    fs.put_file_blocking(
-        &namespace_id,
-        "/doc.txt",
-        b"v1",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put v1");
-    fs.put_file_with_options_blocking(
-        &namespace_id,
-        "/doc.txt",
-        b"v2",
-        &loonfs_test_support::test_actor(),
-        &replace,
-    )
-    .expect("put v2");
+    fs.put_file_blocking(&namespace_id, "/doc.txt", b"v1")
+        .expect("put v1");
+    fs.put_file_with_options_blocking(&namespace_id, "/doc.txt", b"v2", &replace)
+        .expect("put v2");
     fs.create_snapshot_blocking(&namespace_id)
         .expect("snapshot after v2");
-    fs.put_file_with_options_blocking(
-        &namespace_id,
-        "/doc.txt",
-        b"v3",
-        &loonfs_test_support::test_actor(),
-        &replace,
-    )
-    .expect("put v3");
-    fs.put_file_with_options_blocking(
-        &namespace_id,
-        "/doc.txt",
-        b"v4",
-        &loonfs_test_support::test_actor(),
-        &replace,
-    )
-    .expect("put v4");
+    fs.put_file_with_options_blocking(&namespace_id, "/doc.txt", b"v3", &replace)
+        .expect("put v3");
+    fs.put_file_with_options_blocking(&namespace_id, "/doc.txt", b"v4", &replace)
+        .expect("put v4");
 
     let limit = page_limit(2);
     let first = block_on(
@@ -199,16 +161,11 @@ fn directory_cursor_from_the_future_is_rejected() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "directory-page-future-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in ["/docs/a.txt", "/docs/b.txt", "/docs/c.txt"] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
 
     let first = block_on(
@@ -239,16 +196,11 @@ fn directory_cursor_resumes_across_a_wal_fold() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "directory-page-floor-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in ["/docs/a.txt", "/docs/b.txt", "/docs/c.txt"] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
 
     let first = block_on(
@@ -259,13 +211,8 @@ fn directory_cursor_resumes_across_a_wal_fold() {
     .expect("first directory page");
     let cursor = first.next_cursor.clone().expect("next cursor");
 
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/z.txt",
-        b"newer",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put later file");
+    fs.put_file_blocking(&namespace_id, "/docs/z.txt", b"newer")
+        .expect("put later file");
     fs.create_snapshot_blocking(&namespace_id)
         .expect("snapshot newer snapshot");
 
@@ -287,14 +234,13 @@ fn revisions_cursor_resumes_after_later_writes() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "revisions-page-drift-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for body in ["one", "two", "three"] {
         fs.put_file_with_options_blocking(
             &namespace_id,
             "/docs/report.txt",
             body.as_bytes(),
-            &loonfs_test_support::test_actor(),
             &PutFileOptions {
                 behavior: DestinationBehavior::Replace,
                 ..Default::default()
@@ -323,7 +269,6 @@ fn revisions_cursor_resumes_after_later_writes() {
         &namespace_id,
         "/docs/report.txt",
         b"four",
-        &loonfs_test_support::test_actor(),
         &PutFileOptions {
             behavior: DestinationBehavior::Replace,
             ..Default::default()
@@ -357,16 +302,11 @@ fn directory_cursor_rejects_path_inode_mismatch() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "directory-page-mismatch-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in ["/docs/a.txt", "/docs/b.txt"] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
 
     let first = block_on(
@@ -394,16 +334,11 @@ fn inode_children_pages_stay_on_the_renamed_directory() {
     let fs = runtime(temp_dir.path(), "inode-children-rename-test");
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in ["/docs/a.txt", "/docs/b.txt", "/docs/c.txt"] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
     let docs = fs
         .stat_path_blocking(&namespace_id, "/docs")
@@ -418,20 +353,10 @@ fn inode_children_pages_stay_on_the_renamed_directory() {
     assert_eq!(display_names(&first.entries), vec!["a.txt", "b.txt"]);
     assert_eq!(first.parent_inode_id, docs.inode_id);
 
-    fs.move_path_blocking(
-        &namespace_id,
-        "/docs",
-        "/renamed",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("rename the listed directory between pages");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/decoy.txt",
-        b"decoy",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("rebind the old path to a fresh directory");
+    fs.move_path_blocking(&namespace_id, "/docs", "/renamed")
+        .expect("rename the listed directory between pages");
+    fs.put_file_blocking(&namespace_id, "/docs/decoy.txt", b"decoy")
+        .expect("rebind the old path to a fresh directory");
 
     let second = block_on(pager.next())
         .expect("a second page")
@@ -448,7 +373,7 @@ fn inode_children_pages_follow_the_directory_to_a_new_ancestor() {
     let fs = runtime(temp_dir.path(), "inode-children-move-test");
     let namespace_id = namespace_id("demo");
     let namespace = fs.reader.namespace(&namespace_id);
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in [
         "/left/docs/a.txt",
@@ -456,13 +381,8 @@ fn inode_children_pages_follow_the_directory_to_a_new_ancestor() {
         "/left/docs/c.txt",
         "/right/keep.txt",
     ] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
     let docs = fs
         .stat_path_blocking(&namespace_id, "/left/docs")
@@ -476,20 +396,10 @@ fn inode_children_pages_follow_the_directory_to_a_new_ancestor() {
         .expect("first page succeeds");
     assert_eq!(display_names(&first.entries), vec!["a.txt", "b.txt"]);
 
-    fs.move_path_blocking(
-        &namespace_id,
-        "/left/docs",
-        "/right/docs",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("move the listed directory under a different ancestor");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/left/docs/decoy.txt",
-        b"decoy",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("rebind the old path to a fresh directory");
+    fs.move_path_blocking(&namespace_id, "/left/docs", "/right/docs")
+        .expect("move the listed directory under a different ancestor");
+    fs.put_file_blocking(&namespace_id, "/left/docs/decoy.txt", b"decoy")
+        .expect("rebind the old path to a fresh directory");
 
     let second = block_on(pager.next())
         .expect("a second page")
@@ -505,15 +415,10 @@ fn inode_children_rejects_files_and_missing_inodes() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "inode-children-target-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/a.txt",
-        b"a",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put file");
+    fs.put_file_blocking(&namespace_id, "/docs/a.txt", b"a")
+        .expect("put file");
     let file = fs
         .stat_path_blocking(&namespace_id, "/docs/a.txt")
         .expect("stat file");
@@ -541,9 +446,9 @@ fn inode_children_of_an_empty_directory_is_an_empty_page() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "inode-children-empty-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.create_directory_blocking(&namespace_id, "/empty", &loonfs_test_support::test_actor())
+    fs.create_directory_blocking(&namespace_id, "/empty")
         .expect("create empty directory");
     let empty = fs
         .stat_path_blocking(&namespace_id, "/empty")
@@ -565,22 +470,16 @@ fn inode_children_rejects_a_recursively_deleted_directory() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "inode-children-deleted-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    fs.put_file_blocking(
-        &namespace_id,
-        "/docs/child.txt",
-        b"child",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("put child");
+    fs.put_file_blocking(&namespace_id, "/docs/child.txt", b"child")
+        .expect("put child");
     let docs = fs
         .stat_path_blocking(&namespace_id, "/docs")
         .expect("stat directory");
     fs.delete_path_with_options_blocking(
         &namespace_id,
         "/docs",
-        &loonfs_test_support::test_actor(),
         &DeleteOptions {
             behavior: DeleteDirectoryBehavior::Recursive,
             ..Default::default()
@@ -603,7 +502,7 @@ fn inode_children_cursor_rejects_a_different_directory() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "inode-children-cursor-mismatch-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in [
         "/first/a.txt",
@@ -611,13 +510,8 @@ fn inode_children_cursor_rejects_a_different_directory() {
         "/second/a.txt",
         "/second/b.txt",
     ] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
     let first_directory = fs
         .stat_path_blocking(&namespace_id, "/first")
@@ -649,16 +543,11 @@ fn inode_children_cursor_from_the_future_is_rejected() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "inode-children-future-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in ["/docs/a.txt", "/docs/b.txt", "/docs/c.txt"] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
     let docs = fs
         .stat_path_blocking(&namespace_id, "/docs")
@@ -691,16 +580,11 @@ fn inode_children_of_the_root_list_by_the_root_inode() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "inode-children-root-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in ["/a.txt", "/b.txt"] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
     let root = fs
         .stat_path_blocking(&namespace_id, "/")
@@ -722,16 +606,11 @@ fn inode_children_empty_resumed_page_reports_the_drifted_head() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = runtime(temp_dir.path(), "inode-children-drift-head-test");
     let namespace_id = namespace_id("demo");
-    fs.create_namespace_blocking(&namespace_id, &loonfs_test_support::test_actor())
+    fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     for path in ["/docs/a.txt", "/docs/b.txt", "/docs/c.txt"] {
-        fs.put_file_blocking(
-            &namespace_id,
-            path,
-            path.as_bytes(),
-            &loonfs_test_support::test_actor(),
-        )
-        .expect("put file");
+        fs.put_file_blocking(&namespace_id, path, path.as_bytes())
+            .expect("put file");
     }
     let docs = fs
         .stat_path_blocking(&namespace_id, "/docs")
@@ -744,12 +623,8 @@ fn inode_children_empty_resumed_page_reports_the_drifted_head() {
     .expect("first page");
     let cursor = first.next_cursor.clone().expect("next cursor");
 
-    fs.delete_path_blocking(
-        &namespace_id,
-        "/docs/c.txt",
-        &loonfs_test_support::test_actor(),
-    )
-    .expect("delete the remaining child");
+    fs.delete_path_blocking(&namespace_id, "/docs/c.txt")
+        .expect("delete the remaining child");
 
     let resumed = block_on(
         fs.list_by_inode(&namespace_id, docs.inode_id)
@@ -773,8 +648,7 @@ async fn a_revision_listing_paged_across_a_compaction_neither_repeats_nor_skips(
     )
     .await;
     let namespace_id = namespace_id("demo");
-    let actor = loonfs_test_support::test_actor();
-    fs.create_namespace(&namespace_id, &actor)
+    fs.create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let replace = PutFileOptions {
@@ -785,7 +659,7 @@ async fn a_revision_listing_paged_across_a_compaction_neither_repeats_nor_skips(
     for bodies in [&["v1"][..], &["v2", "v3"], &["v4", "v5", "v6"]] {
         for body in bodies {
             let commit = fs
-                .put_file_with_options(&namespace_id, "/doc.txt", body.as_bytes(), &actor, &replace)
+                .put_file_with_options(&namespace_id, "/doc.txt", body.as_bytes(), &replace)
                 .await
                 .expect("put revision");
             committed.push(commit.committed_seq);
@@ -800,7 +674,9 @@ async fn a_revision_listing_paged_across_a_compaction_neither_repeats_nor_skips(
         .advance_retention_floor_with_options(
             &namespace_id,
             &AdvanceRetentionFloorOptions {
-                target: RetentionTarget::Seq(committed[2]),
+                target: RetentionTarget::Seq {
+                    to_seq: committed[2],
+                },
             },
         )
         .await

@@ -39,7 +39,8 @@ async fn grep_allow_stale_serves_indexed_results_and_warns_for_jsonl() {
     .writer_id(loonfs_test_support::ids::writer_id("stale-grep-fixture"))
     .build()
     .await
-    .expect("build writer");
+    .expect("build writer")
+    .with_actor(loonfs_test_support::test_actor());
     let namespace_id = loonfs_types::NamespaceId::parse("demo").expect("namespace id");
     let namespace = writer
         .open_namespace(&namespace_id)

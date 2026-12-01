@@ -7,7 +7,7 @@ use loonfs::{
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::ManualClock;
-use loonfs_test_support::ids::{namespace_id, test_actor, writer_id};
+use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_types::options::AttributeInclusion;
 use loonfs_types::{AccessGrants, AccessRight, NamespaceId, PrincipalId, PrincipalSet, Subject};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +37,9 @@ async fn advance_floor_through(
         .await
         .expect("fold the deletion");
     let advanced = other_writer
-        .advance_retention_floor(loonfs_core::RetentionTarget::Seq(deletion_seq))
+        .advance_retention_floor(loonfs_types::RetentionTarget::Seq {
+            to_seq: deletion_seq,
+        })
         .await
         .expect("advance the floor to the deletion");
     assert_eq!(advanced.retention_floor_seq, deletion_seq);
@@ -152,14 +154,14 @@ async fn every_read_by_inode_refuses_an_expired_subtree_and_serves_one_in_the_tr
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
     let namespace_id = namespace_id("demo");
-    let actor = test_actor();
     let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .writer_id(writer_id("expired-reads"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     writer
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     let namespace = writer
@@ -167,20 +169,17 @@ async fn every_read_by_inode_refuses_an_expired_subtree_and_serves_one_in_the_tr
         .expect("open namespace");
     let mut inodes = BTreeMap::new();
     for path in ["/kept.txt", "/old/draft.txt", "/old/notes.txt"] {
-        namespace.put_file(path, b"one", &actor).await.expect("put");
+        namespace.put_file(path, b"one").await.expect("put");
         inodes.insert(path, namespace.stat(path).await.expect("stat").inode_id);
     }
     let inner = namespace
-        .delete_path("/old/draft.txt", &actor)
+        .delete_path("/old/draft.txt")
         .await
         .expect("delete")
         .committed_seq;
-    namespace
-        .delete_path("/kept.txt", &actor)
-        .await
-        .expect("delete");
+    namespace.delete_path("/kept.txt").await.expect("delete");
     let outer = namespace
-        .delete_path_with_options("/old", &actor, &recursive())
+        .delete_path_with_options("/old", &recursive())
         .await
         .expect("delete directory")
         .committed_seq;
@@ -287,15 +286,15 @@ async fn once_a_deletion_expires_no_principal_reads_its_subtree_by_inode() {
     let temp_dir = tempfile::tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
     let namespace_id = namespace_id("acl-expiry");
-    let actor = test_actor();
     let admin = subject("prn_root");
     let service = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .writer_id(writer_id("acl-expiry"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     service
-        .create_namespace(&namespace_id, &actor)
+        .create_namespace(&namespace_id)
         .await
         .expect("create namespace");
     loonfs::test_support::set_root_access(
@@ -313,16 +312,16 @@ async fn once_a_deletion_expires_no_principal_reads_its_subtree_by_inode() {
         ("/team/hr", access(true, "ada", &[Read, History])),
     ] {
         namespace
-            .create_directory(path, &actor)
+            .create_directory(path)
             .await
             .expect("create directory");
         namespace
-            .update_access(path, &actor, state)
+            .update_access(path, state)
             .await
             .expect("update access");
     }
     namespace
-        .put_file("/team/hr/salaries.csv", b"salaries", &actor)
+        .put_file("/team/hr/salaries.csv", b"salaries")
         .await
         .expect("put file");
     let salaries = namespace
@@ -339,7 +338,7 @@ async fn once_a_deletion_expires_no_principal_reads_its_subtree_by_inode() {
         .expect("create snapshot")
         .snapshot_id;
     let deletion = namespace
-        .delete_path_with_options("/team/hr", &actor, &recursive())
+        .delete_path_with_options("/team/hr", &recursive())
         .await
         .expect("delete directory");
 
@@ -392,14 +391,14 @@ async fn a_fork_lists_only_the_deletions_it_made_and_its_source_keeps_its_own() 
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let store: SharedObjectStore = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
         let (source_id, fork_id) = (namespace_id("source"), namespace_id("fork"));
-        let actor = test_actor();
         let service = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
             .writer_id(writer_id("fork-trash"))
             .build()
             .await
-            .expect("writer");
+            .expect("writer")
+            .with_actor(loonfs_test_support::test_actor());
         service
-            .create_namespace(&source_id, &actor)
+            .create_namespace(&source_id)
             .await
             .expect("create namespace");
         let writer = if administered {
@@ -415,15 +414,15 @@ async fn a_fork_lists_only_the_deletions_it_made_and_its_source_keeps_its_own() 
         };
         let source = writer.open_namespace(&source_id).expect("open source");
         for path in ["/inherited.txt", "/forked.txt"] {
-            source.put_file(path, b"bytes", &actor).await.expect("put");
+            source.put_file(path, b"bytes").await.expect("put");
         }
         let inherited = source
-            .delete_path("/inherited.txt", &actor)
+            .delete_path("/inherited.txt")
             .await
             .expect("delete in the source")
             .committed_seq;
         writer
-            .fork_namespace(&source_id, &fork_id, &actor)
+            .fork_namespace(&source_id, &fork_id)
             .await
             .expect("fork");
 
@@ -447,7 +446,7 @@ async fn a_fork_lists_only_the_deletions_it_made_and_its_source_keeps_its_own() 
         let own = writer
             .open_namespace(&fork_id)
             .expect("open fork")
-            .delete_path("/forked.txt", &actor)
+            .delete_path("/forked.txt")
             .await
             .expect("delete in the fork")
             .committed_seq;

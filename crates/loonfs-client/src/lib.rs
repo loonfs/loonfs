@@ -10,7 +10,7 @@
 //! the requests act for. There's no default context, so each application
 //! chooses one when it builds the client.
 //!
-//! The config's `actor` is sent as `Loonfs-Actor` on commits, uploads, and
+//! The config's `actor_id` is sent as `Loonfs-Actor` on commits, uploads, and
 //! namespace creation and forks. A client without an actor can read, delete
 //! namespaces, and manage snapshots, but an operation that records an actor
 //! fails before it is sent.
@@ -185,7 +185,7 @@ impl Client {
         self.actor
             .as_ref()
             .ok_or(ClientError::ConfigField(ConfigFieldError::Missing {
-                field: "actor",
+                field: "actor_id",
             }))
     }
 
@@ -230,7 +230,7 @@ impl Client {
         Ok(Self {
             context,
             consistency: Consistency::Eventual,
-            actor: config.actor,
+            actor: config.actor_id,
             base_url: config.server_url.trim().trim_end_matches('/').to_owned(),
             auth_token: config.auth_token,
             transport: BoxCloneSyncService::new(service),

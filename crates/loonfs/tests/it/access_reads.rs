@@ -47,7 +47,7 @@ async fn check_buffered_read_access(content_size: usize) {
     let writer = writer(store.clone(), "access-reads").await;
     let namespace_id = namespace_id("access-reads");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     loonfs::test_support::set_root_access(
@@ -208,7 +208,7 @@ async fn check_eventual_read_access(content_size: usize) {
     let writer = writer(store.clone(), "eventual-access").await;
     let namespace_id = namespace_id("eventual-access");
     writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     loonfs::test_support::set_root_access(
@@ -223,12 +223,7 @@ async fn check_eventual_read_access(content_size: usize) {
     let bytes = vec![b'a'; content_size];
     namespace_writer
         .with_context(subject("prn_root").into())
-        .put_file_with_options(
-            "/team/file",
-            &bytes,
-            &loonfs_test_support::test_actor(),
-            &loonfs::PutFileOptions::default(),
-        )
+        .put_file_with_options("/team/file", &bytes, &loonfs::PutFileOptions::default())
         .await
         .expect("publish file");
     let access = |grants| {
@@ -321,10 +316,11 @@ async fn check_former_writer_read(warm_before_handoff: bool, consistency: Consis
         .monotonic_timer(clock.clone())
         .build()
         .await
-        .expect("old writer");
+        .expect("old writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("access-handoff");
     old_writer
-        .create_namespace(&namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(&namespace_id)
         .await
         .expect("namespace");
     loonfs::test_support::set_root_access(
@@ -339,12 +335,7 @@ async fn check_former_writer_read(warm_before_handoff: bool, consistency: Consis
     let options = loonfs::PutFileOptions::default();
     old_namespace_writer
         .with_context(subject("prn_root").into())
-        .put_file_with_options(
-            "/team/file",
-            b"private payload",
-            &loonfs_test_support::test_actor(),
-            &options,
-        )
+        .put_file_with_options("/team/file", b"private payload", &options)
         .await
         .expect("publish file");
     let access = |grants| FilesystemOperation::UpdateAccess {
@@ -424,7 +415,8 @@ async fn a_stat_batch_returns_readable_unknown_and_unreadable_inodes_in_request_
         .writer_id(loonfs_test_support::ids::writer_id("stat-batch-access"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("stat-batch-access");
     // Each index adds three requests, so the batch is three read windows
     // long and later requests start while earlier ones are in flight.
@@ -493,7 +485,8 @@ async fn listing_a_snapshots_files_requires_an_administrator() {
         .writer_id(loonfs_test_support::ids::writer_id("snapshot-files-access"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("snapshot-files-access");
     publish_team_and_private_files(&writer, &namespace_id, 1).await;
     let snapshot = writer
@@ -547,7 +540,7 @@ async fn publish_team_and_private_files(
     files: usize,
 ) {
     writer
-        .create_namespace(namespace_id, &loonfs_test_support::test_actor())
+        .create_namespace(namespace_id)
         .await
         .expect("namespace");
     loonfs::test_support::set_root_access(
@@ -607,7 +600,8 @@ async fn every_read_of_a_deleted_namespace_returns_namespace_deleted_for_any_sub
         .writer_id(loonfs_test_support::ids::writer_id("deleted-reads"))
         .build()
         .await
-        .expect("writer");
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
     let namespace_id = namespace_id("deleted-reads");
     publish_team_and_private_files(&writer, &namespace_id, 1).await;
     let namespace = writer
@@ -630,7 +624,8 @@ async fn every_read_of_a_deleted_namespace_returns_namespace_deleted_for_any_sub
         ))
         .build()
         .await
-        .expect("observer");
+        .expect("observer")
+        .with_actor(loonfs_test_support::test_actor());
     for principal in ["viewer", "prn_root"] {
         let reader = observer
             .read_only()

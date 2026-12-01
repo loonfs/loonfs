@@ -155,7 +155,11 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
         Some(metadata_cache) => builder.metadata_cache(metadata_cache),
         None => builder,
     };
-    let runtime = builder.build().await.expect("build the host runtime");
+    let runtime = builder
+        .build()
+        .await
+        .expect("build the host runtime")
+        .with_actor(loonfs_test_support::test_actor());
     let grep_indexing = match config.grep {
         GrepMode::Disabled => None,
         GrepMode::Index | GrepMode::IndexAndQueries => Some(GrepIndexing::new(
@@ -282,7 +286,7 @@ fn client(server_url: &str, auth_token: String) -> Client {
         ClientConfig {
             server_url: server_url.to_owned(),
             auth_token: Some(auth_token.into()),
-            actor: Some(loonfs_test_support::test_actor()),
+            actor_id: Some(loonfs_test_support::test_actor()),
             request_timeout_ms: None,
             disable_transient_retry: false,
             ca_cert_path: None,
