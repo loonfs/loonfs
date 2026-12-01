@@ -268,6 +268,49 @@ async fn a_session_without_a_position_stores_one_at_its_next_commit() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that an open of a session that has its epoch and no position
+/// loads the position, and returns the load's error when the load fails. So
+/// an open never returns a session whose position no open loaded.
+#[tokio::test]
+async fn an_open_of_a_session_without_a_position_loads_it_or_fails() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let store = Arc::new(FailStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(loonfs_objectstore::keys::namespace_prefix(&namespace_id)),
+        OperationSelector::Read,
+        InjectedError::Transport("load".into()),
+    ));
+    let writer = test_writer_with_interval(store.clone() as SharedStore, 0).await;
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("create namespace");
+    let first = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
+    let publisher = first.session().publisher.clone();
+    writer.mode.publisher.drop_session_view(&namespace_id).await;
+    assert!(publisher.has_writer_epoch());
+    assert!(publisher.current_position().is_none());
+
+    store.fail_all();
+    writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect_err("the open's load of the position fails");
+    assert!(publisher.current_position().is_none());
+    store.clear();
+    let second = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("the open loads the position");
+    assert!(second.session().publisher.current_position().is_some());
+    drop((first, second));
+    writer.shutdown().await.expect("shutdown");
+}
+
 /// Checks that a fold that this runtime publishes while a commit's WAL put is
 /// in flight moves the position that reads start from onto its manifest at
 /// once, without waiting for the publish to release the engine, and that the

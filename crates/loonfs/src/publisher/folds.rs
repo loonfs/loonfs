@@ -539,13 +539,18 @@ impl NamespacePublisher {
     /// its put: the position that the session keeps, or,
     /// when it keeps none, the position that the engine loads as a commit
     /// loads its view. The load publishes nothing, so it takes the engine
-    /// alone. A fenced session returns `writer_fenced`.
+    /// alone. A call that waited for the engine while another task loaded
+    /// the position returns that position. A fenced session returns
+    /// `writer_fenced`.
     pub(super) async fn writer_position(&self) -> Result<WriterPosition> {
         drop(self.live_session()?);
         if let Some(position) = self.current_position() {
             return Ok(position);
         }
         let mut engine = self.lock_engine().await;
+        if let Some(position) = engine.writer_position() {
+            return Ok(position);
+        }
         engine.load_position().await.map_err(Error::from)
     }
 
