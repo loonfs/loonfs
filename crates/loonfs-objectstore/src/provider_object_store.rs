@@ -507,8 +507,8 @@ impl ObjectStore for ProviderObjectStore {
         }
         let size_bytes = bytes.len() as u64;
         // A conditional write is one request at every size, so its
-        // precondition failure is never its own write, and a publication
-        // ends within one request's allowance.
+        // precondition failure is never its own write, and each send of a
+        // publication ends within one request's allowance.
         let compare_and_swap = matches!(mode, PutMode::CompareAndSwap { .. });
         let options = PutOptions {
             mode: self.map_put_mode(mode),
@@ -556,6 +556,16 @@ impl ObjectStore for ProviderObjectStore {
                     .put_if_absent(key, head, parts, PROVIDER_MULTIPART_PARTS_IN_FLIGHT)
                     .await
             }
+        })
+        .await
+    }
+
+    /// Each send is the single-request create that [`Self::put`] sends, so a
+    /// publication that goes through here ends within the retry policy's
+    /// operation deadline, one backoff and one request's allowance.
+    async fn put_if_absent_retried(&self, key: &str, bytes: Bytes) -> Result<ObjectMetadata> {
+        crate::immutable_write::create_retried(self, &self.retry, key, &bytes, || {
+            self.put(key, bytes.clone(), PutMode::CreateIfAbsent)
         })
         .await
     }

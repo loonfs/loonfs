@@ -660,6 +660,22 @@ pub trait ObjectStore: Send + Sync + Debug {
         crate::immutable_write::verify_created(self, key, &expected, created).await
     }
 
+    /// Creates `key` only when no object is present, and sends the create
+    /// again after a retryable transport failure.
+    ///
+    /// The default sends one create. A provider store sends it again under
+    /// one operation deadline. An earlier send may have written the object,
+    /// so a create that was sent again and is then refused, because the key
+    /// is occupied or for any other reason, reads the object, and succeeds
+    /// when its bytes equal `bytes`. Any other object returns the refusal,
+    /// which is [`ObjectStoreError::PreconditionFailed`] for an occupied
+    /// key, as for a create that was sent once. When the key is empty, or
+    /// the read fails, the write's outcome isn't known, and the call returns
+    /// a transport failure.
+    async fn put_if_absent_retried(&self, key: &str, bytes: Bytes) -> Result<ObjectMetadata> {
+        self.put(key, bytes, PutMode::CreateIfAbsent).await
+    }
+
     /// Creates `key` from `sources` in order followed by the pieces in `tail`.
     ///
     /// `expected` and source checksums use the store's algorithm.
@@ -875,6 +891,10 @@ impl<T: ObjectStore + ?Sized> ObjectStore for Arc<T> {
         self.as_ref().put_immutable_verified(key, bytes).await
     }
 
+    async fn put_if_absent_retried(&self, key: &str, bytes: Bytes) -> Result<ObjectMetadata> {
+        self.as_ref().put_if_absent_retried(key, bytes).await
+    }
+
     async fn assemble(
         &self,
         key: &str,
@@ -967,6 +987,10 @@ impl<T: ObjectStore + ?Sized> ObjectStore for &T {
 
     async fn put_immutable_verified(&self, key: &str, bytes: Bytes) -> Result<ObjectMetadata> {
         (*self).put_immutable_verified(key, bytes).await
+    }
+
+    async fn put_if_absent_retried(&self, key: &str, bytes: Bytes) -> Result<ObjectMetadata> {
+        (*self).put_if_absent_retried(key, bytes).await
     }
 
     async fn assemble(

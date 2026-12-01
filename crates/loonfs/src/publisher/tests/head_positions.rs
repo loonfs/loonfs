@@ -952,8 +952,8 @@ async fn a_read_after_a_commit_acknowledged_without_the_epoch_sees_the_commit() 
 /// lost its epoch to a commit's WAL put with an unknown outcome leaves no
 /// cached head below its manifest when its caller hears the outcome, so a
 /// read meanwhile that cached a head below the manifest doesn't hide the
-/// change. The test keeps the engine, so the commit's retry can't claim
-/// before the window change returns.
+/// change. The test keeps the engine, so no publication can claim before
+/// the window change returns.
 #[tokio::test]
 async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publication() {
     let temp_dir = tempdir().expect("tempdir");

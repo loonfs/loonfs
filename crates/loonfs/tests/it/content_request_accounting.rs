@@ -876,8 +876,10 @@ async fn in_flight_duplicate_performs_no_additional_content_operations() {
     );
 }
 
+/// Checks that a candidate sent again after its WAL put failed without an
+/// answer publishes on its prepared content, with no content request.
 #[tokio::test]
-async fn a_lost_wal_put_retry_preserves_content_admission() {
+async fn a_candidate_sent_again_after_a_lost_wal_put_makes_no_content_request() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("stale-head-retry").expect("valid namespace id");
     let recording = RequestLog::new(temp_dir.path());
@@ -898,15 +900,21 @@ async fn a_lost_wal_put_retry_preserves_content_admission() {
         .into_content_ref();
     let intent = put_request("retry-put", "/file.txt", content_ref.clone());
     // Full preparation deliberately costs one content HEAD and one GET; do it
-    // before the reset so this phase isolates publication retries.
+    // before the reset so this phase isolates the two publications.
     let prepared = prepare_content(&store, &namespace_id, &content_ref).await;
+    let candidate = CommitCandidate::prepared(intent, vec![prepared]);
     recording.reset();
     lost.fail_next(1);
 
-    namespace
-        .commit_candidate(CommitCandidate::prepared(intent, vec![prepared]))
+    let error = namespace
+        .commit_candidate(candidate.clone())
         .await
-        .expect("publish after the lost WAL put's retry");
+        .expect_err("the WAL put fails without an answer");
+    assert_eq!(error.code(), loonfs::ErrorCode::OutcomeUnknown);
+    namespace
+        .commit_candidate(candidate)
+        .await
+        .expect("publish when the candidate is sent again");
 
     assert_eq!(lost.attempts(), 2);
     assert_content_counts(recording.snapshot(), 0, 0, 0, 0);

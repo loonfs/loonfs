@@ -296,9 +296,10 @@ async fn a_failed_first_fold_leaves_the_floor_where_it_was() {
 /// Checks that an advance whose session loses its writer epoch before the
 /// pause continues from the position that the next publication's claim
 /// loads. The advance waits for the fold lock while a commit's put is
-/// written but its answer is lost, the commit's retry claims and finds its
-/// receipt, and the advance then folds from the claim's position and
-/// publishes its floor under that claim's epoch, without a claim of its own.
+/// written but its answer is lost, the same commit, sent again, claims and
+/// finds its receipt, and the advance then folds from the claim's position
+/// and publishes its floor under that claim's epoch, without a claim of its
+/// own.
 #[tokio::test]
 async fn an_advance_whose_session_loses_its_epoch_before_the_pause_continues_from_the_claim() {
     let directory = tempdir().expect("tempdir");
@@ -321,14 +322,16 @@ async fn an_advance_whose_session_loses_its_epoch_before_the_pause_continues_fro
     let_the_worker_run().await;
     store.fail_next(1);
     assert_eq!(
-        commit_now(&publisher, "lost-answer").await.committed_seq,
+        commit_again_after_an_unknown_outcome(&publisher, "lost-answer")
+            .await
+            .committed_seq,
         CommitSeq(2),
-        "the commit's retry claims and finds its receipt"
+        "the commit sent again claims and finds its receipt"
     );
     let claimed = newest_manifest(store.as_ref(), &namespace_id)
         .await
         .writer_epoch;
-    assert!(claimed > epoch_before, "the commit's retry claimed");
+    assert!(claimed > epoch_before, "the commit sent again claimed");
     drop(fold_lock);
 
     assert_eq!(
@@ -400,10 +403,11 @@ async fn an_advance_whose_session_loses_its_epoch_at_the_pause_claims_and_publis
         CommitSeq(2),
         "the claim's discovery found the written commit"
     );
+    recv_unknown_outcome(lost, "lost-answer").await;
     assert_eq!(
-        recv_commit(lost, "lost-answer").await.committed_seq,
+        commit_now(&publisher, "lost-answer").await.committed_seq,
         CommitSeq(2),
-        "the commit's retry finds its receipt"
+        "the commit sent again finds its receipt"
     );
 }
 

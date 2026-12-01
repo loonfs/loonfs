@@ -1,4 +1,5 @@
-//! Verified writes for objects whose keys name immutable bytes.
+//! Creates that are sent again after a transport failure, and that settle
+//! an occupied key by the object stored there.
 
 use crate::object_store::Result;
 use crate::retry::TransportRetry;
@@ -36,6 +37,62 @@ where
             .await
         }
         written => written,
+    }
+}
+
+/// Creates an object through `create`, sent again under `retry` while it
+/// fails with a retryable transport error, and settles a create that was
+/// sent again and then refused by the bytes stored at the key.
+///
+/// An earlier send may have written the object, so the refusal of a later
+/// send, whether it is an occupied key or any other refusal, doesn't say
+/// what the create did. Stored bytes equal to `bytes` are the create's own
+/// write. Any other object returns the refusal. An empty key, or a read that
+/// fails, returns a transport failure, because an earlier send can still
+/// write the object, so the write's outcome isn't known.
+pub(crate) async fn create_retried<S, F, Fut>(
+    store: &S,
+    retry: &TransportRetry,
+    key: &str,
+    bytes: &Bytes,
+    mut create: F,
+) -> Result<ObjectMetadata>
+where
+    S: ObjectStore + ?Sized,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<ObjectMetadata>>,
+{
+    let mut sends = 0_u32;
+    let created = retry
+        .run(key, "put_if_absent_retried", bytes.len() as u64, || {
+            sends += 1;
+            create()
+        })
+        .await;
+    let refusal = match created {
+        Err(refusal) if sends > 1 && !matches!(refusal, ObjectStoreError::Transport { .. }) => {
+            refusal
+        }
+        created => return created,
+    };
+    match store.get_with_metadata(key).await {
+        Ok(Some(stored)) if stored.bytes == *bytes => Ok(stored.metadata),
+        Ok(Some(_)) => Err(refusal),
+        Ok(None) => Err(ObjectStoreError::transport(
+            key,
+            format!(
+                "the create was sent again and refused ({}), and the key is empty",
+                refusal.public_message()
+            ),
+        )),
+        Err(error) => Err(ObjectStoreError::transport(
+            key,
+            format!(
+                "the create was sent again and refused ({}), and the read of the key failed: {}",
+                refusal.public_message(),
+                error.public_message()
+            ),
+        )),
     }
 }
 
@@ -85,6 +142,43 @@ pub(crate) fn verify_stored_checksum(
 mod tests {
     use super::*;
     use std::assert_matches;
+
+    /// Checks that a create which was sent again and then refused returns a
+    /// transport failure when the key is empty at the read, whatever the
+    /// refusal, because an earlier send can still write the object.
+    #[tokio::test(start_paused = true)]
+    async fn a_retried_create_whose_occupied_key_is_empty_at_the_read_has_an_unknown_outcome() {
+        let directory = tempfile::tempdir().expect("directory");
+        let store = crate::local_fs_store::LocalFsStore::new(directory.path()).expect("store");
+        let retry = TransportRetry::new(std::sync::Arc::new(
+            loonfs_types::StdMonotonicTimer::default(),
+        ));
+        let key = "namespaces/demo/wal/0000000002.json";
+        for refusal in [
+            ObjectStoreError::PreconditionFailed {
+                object_key: key.to_owned(),
+            },
+            ObjectStoreError::PermissionDenied {
+                object_key: key.to_owned(),
+                message: "denied".to_owned(),
+            },
+        ] {
+            let mut answers = vec![
+                refusal,
+                ObjectStoreError::retryable_transport(key, "timed out"),
+            ];
+
+            let error = create_retried(&store, &retry, key, &Bytes::from_static(b"commit"), || {
+                let answer = answers.pop().expect("two sends");
+                async move { Err(answer) }
+            })
+            .await
+            .expect_err("the outcome is unknown");
+
+            assert_matches!(error, ObjectStoreError::Transport { .. });
+            assert!(answers.is_empty());
+        }
+    }
 
     #[test]
     fn occupied_keys_require_an_equal_stored_checksum_in_the_same_algorithm() {
