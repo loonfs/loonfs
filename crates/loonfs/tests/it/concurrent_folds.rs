@@ -180,6 +180,7 @@ async fn folds_for(shape: Shape) -> Folds {
         .expect("create the namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open the namespace");
     stream::iter(0..shape.sessions)
         .map(|session| session_turns(&namespace, session, shape.turns))

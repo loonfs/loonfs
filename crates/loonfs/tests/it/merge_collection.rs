@@ -89,7 +89,10 @@ async fn family() -> Family {
         .fork_namespace(&source_id, &fork_id)
         .await
         .expect("fork the source");
-    let fork = writer.open_namespace(&fork_id).expect("open the fork");
+    let fork = writer
+        .open_namespace(&fork_id)
+        .await
+        .expect("open the fork");
     let v1_seq = fork
         .put_file("/f", b"version 1")
         .await
@@ -97,6 +100,7 @@ async fn family() -> Family {
         .committed_seq;
     maintenance
         .open_namespace(&fork_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -115,6 +119,7 @@ async fn family() -> Family {
         .committed_seq;
     maintenance
         .open_namespace(&fork_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -129,7 +134,10 @@ async fn family() -> Family {
         .content_id;
     let family = Family {
         v1_content_key: loonfs_objectstore::keys::content_blob(&pool_id, &v1_content_id),
-        source: writer.open_namespace(&source_id).expect("open the source"),
+        source: writer
+            .open_namespace(&source_id)
+            .await
+            .expect("open the source"),
         directory,
         store,
         clock,
@@ -195,6 +203,7 @@ impl Family {
         let advanced = self
             .maintenance
             .open_namespace(&self.fork_id)
+            .await
             .expect("open namespace")
             .advance_retention_floor_with_options(&AdvanceRetentionFloorOptions {
                 target: RetentionTarget::Seq {

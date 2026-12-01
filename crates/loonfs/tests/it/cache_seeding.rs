@@ -74,6 +74,7 @@ async fn runtime_publish_reuses_wal_tail_projection_while_a_fold_runs() {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     recording.inner().block_next();
     for number in 0..FOLD_AT_WAL_OBJECTS.get() + 3 {

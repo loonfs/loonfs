@@ -691,6 +691,7 @@ mod completion_body_tests {
             .expect("namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         let upload = namespace.create_upload().await.expect("upload");
         namespace

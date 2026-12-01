@@ -111,6 +111,62 @@ async fn two_commits_to_one_namespace_use_one_writer_epoch() {
     assert_eq!(writer_epoch(&state, &namespace_id).await, created + 1);
 }
 
+/// Checks that the requests for a namespace that the table has no entry for
+/// share one open, which runs in its own task: a second open joins the
+/// first and returns the same session, and the table keeps it.
+#[tokio::test]
+async fn opens_of_one_namespace_share_one_open() {
+    let (_directory, _router, state, namespaces) = host("shared-open-host").await;
+    let namespace_id = namespace_id("shared-open");
+    create_namespace(&state, &namespace_id).await;
+
+    let mut began = Box::pin(state.namespaces.open(&namespace_id));
+    assert!(
+        futures::poll!(began.as_mut()).is_pending(),
+        "the open runs in its own task"
+    );
+    let mut joined = Box::pin(state.namespaces.open(&namespace_id));
+    assert!(futures::poll!(joined.as_mut()).is_pending());
+    assert!(namespaces.held_ids().is_empty());
+
+    let (first, second) = tokio::join!(began, joined);
+    let (first, second) = (first.expect("open"), second.expect("the joined open"));
+    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
+    first.create_directory("/first").await.expect("commit");
+    assert!(first.last_published_seq().is_some());
+    assert_eq!(
+        second.last_published_seq(),
+        first.last_published_seq(),
+        "both handles are of one session"
+    );
+}
+
+/// Checks that an open whose only caller is dropped while the open is under
+/// way leaves no session in the table, for a namespace that doesn't exist.
+#[tokio::test]
+async fn an_open_that_its_caller_leaves_keeps_no_session() {
+    let (_directory, _router, state, namespaces) = host("left-open-host").await;
+    let missing = namespace_id("never-created");
+
+    let mut left = Box::pin(state.namespaces.open(&missing));
+    assert!(futures::poll!(left.as_mut()).is_pending());
+    drop(left);
+    // The open's task runs to its end without its caller.
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
+        while namespaces.opens_under_way() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the open ends");
+    assert!(namespaces.held_ids().is_empty());
+    assert_eq!(
+        namespaces.close(&missing).await.expect("close"),
+        None,
+        "the host kept a handle"
+    );
+}
+
 #[tokio::test]
 async fn all_optional_post_routes_accept_an_empty_body() {
     let (_directory, router, _state, _) = host("empty-body-host").await;

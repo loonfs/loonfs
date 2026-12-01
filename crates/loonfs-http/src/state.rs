@@ -483,9 +483,17 @@ impl HostState for () {
 /// the other returns `writer_fenced` with that host's writer block.
 /// A close, once it begins, runs in its own task to its end and then
 /// removes the entry, even when every caller that waited for it is dropped.
+/// An open runs in its own task too, and requests for a namespace that the
+/// table has no entry for share one open, so no request opens a session
+/// over an entry that another request put in the table. A request that
+/// waited for the open puts the session in the table, so an open that every
+/// request left keeps no session.
 pub struct Namespaces<S> {
     runtime: LoonFs<Writable>,
     handles: Arc<HeldTable<S>>,
+    /// The opens that are under way (see [`Self::begin_open`]). This map
+    /// changes only while the table is locked.
+    opening: Arc<Mutex<BTreeMap<NamespaceId, NamespaceOpen>>>,
     timer: Arc<dyn MonotonicTimer>,
 }
 
@@ -509,6 +517,16 @@ pub struct HeldNamespace<S> {
 }
 
 type NamespaceClose = Shared<BoxFuture<'static, loonfs::Result<CloseNamespaceReport>>>;
+
+type NamespaceOpen = Shared<BoxFuture<'static, loonfs::Result<Namespace<Writable>>>>;
+
+/// What an open waits for when the table has no open session to return.
+enum OpenWait {
+    /// The close of the table's session, which is ending.
+    Close(NamespaceClose),
+    /// The open of a session for a namespace that the table has no entry for.
+    Open(NamespaceOpen),
+}
 
 /// Whether a held session can be used, as [`HeldNamespace::session`]
 /// returns it.
@@ -544,6 +562,7 @@ impl<S: HostState> Namespaces<S> {
             timer: runtime.monotonic_timer(),
             runtime,
             handles: Arc::default(),
+            opening: Arc::default(),
         }
     }
 
@@ -619,54 +638,121 @@ impl<S: HostState> Namespaces<S> {
     }
 
     /// Opens the namespace's session without a request to the store. An open
-    /// returns the handle of a fenced session as it is, and waits for the
-    /// drain of a session that's ending.
+    /// returns the handle of a fenced session as it is, waits for the
+    /// drain of a session that's ending, and joins an open of the namespace
+    /// that's under way (see [`Self::begin_open`]).
     async fn open_held(&self, namespace_id: &NamespaceId) -> loonfs::Result<Namespace<Writable>> {
-        let mut waited = false;
         loop {
-            let closing = {
-                let mut handles = self.lock();
-                if let Some(entry) = handles.get(namespace_id) {
-                    let mut held = entry
-                        .lock()
-                        .expect("a held namespace lock should not be poisoned");
-                    match held.session() {
-                        HeldSession::Open(handle) => {
-                            held.last_opened_at_ms = self.timer.monotonic_now_ms();
-                            return Ok(handle);
-                        }
-                        HeldSession::Fenced => return Ok(held.handle.clone()),
-                        HeldSession::Ending => {
-                            Some(self.close_unless_shutting_down(namespace_id, entry, &mut held)?)
+            let wait = {
+                let handles = self.lock();
+                match handles.get(namespace_id) {
+                    Some(entry) => {
+                        let mut held = entry
+                            .lock()
+                            .expect("a held namespace lock should not be poisoned");
+                        match held.session() {
+                            HeldSession::Open(handle) => {
+                                held.last_opened_at_ms = self.timer.monotonic_now_ms();
+                                return Ok(handle);
+                            }
+                            HeldSession::Fenced => return Ok(held.handle.clone()),
+                            HeldSession::Ending => OpenWait::Close(
+                                self.close_unless_shutting_down(namespace_id, entry, &mut held)?,
+                            ),
                         }
                     }
-                } else if waited {
-                    let handle = self.runtime.open_namespace(namespace_id)?;
-                    let now_ms = self.timer.monotonic_now_ms();
-                    handles.insert(
-                        namespace_id.clone(),
-                        Arc::new(Mutex::new(HeldNamespace {
-                            handle: handle.clone(),
-                            last_opened_at_ms: now_ms,
-                            closing: None,
-                            index_dirty: false,
-                            host_state: S::new(),
-                        })),
-                    );
-                    return Ok(handle);
-                } else {
-                    None
+                    // The table stays locked until the open is recorded, so
+                    // every request that finds no entry joins that open.
+                    None => OpenWait::Open(self.begin_open(namespace_id)),
                 }
             };
-            if let Some(closing) = closing {
-                closing.await?;
-            } else {
-                // A session outside the table that was fenced or closed
-                // refuses an open until its work ends.
-                self.runtime.wait_for_ended_session(namespace_id).await;
-                waited = true;
+            match wait {
+                OpenWait::Close(closing) => {
+                    closing.await?;
+                }
+                OpenWait::Open(opening) => return Ok(self.hold(namespace_id, opening.await?)),
             }
         }
+    }
+
+    /// Puts `handle`, the handle of a session that an open of the namespace
+    /// returned, in the table, and returns the handle of the table's session.
+    /// When another request that waited for the same open put the session in
+    /// the table first, the table keeps that entry.
+    fn hold(&self, namespace_id: &NamespaceId, handle: Namespace<Writable>) -> Namespace<Writable> {
+        let now_ms = self.timer.monotonic_now_ms();
+        let handles = &mut self.lock();
+        let entry = handles.entry(namespace_id.clone()).or_insert_with(|| {
+            Arc::new(Mutex::new(HeldNamespace {
+                handle,
+                last_opened_at_ms: now_ms,
+                closing: None,
+                index_dirty: false,
+                host_state: S::new(),
+            }))
+        });
+        let held = entry
+            .lock()
+            .expect("a held namespace lock should not be poisoned");
+        held.handle.clone()
+    }
+
+    /// Starts the open of the namespace's session, or joins the open that's
+    /// running. The caller keeps the table locked, and the table has no
+    /// entry for the namespace.
+    ///
+    /// The open runs in a task, so it runs to its end even when every caller
+    /// that waits for it is dropped, and requests for other namespaces don't
+    /// wait for it. The task first waits for the work of a session outside
+    /// the table that was fenced or closed, which refuses an open until its
+    /// work ends. The requests that wait for the open get handles of its one
+    /// session, and the first of them puts it in the table (see
+    /// [`Self::hold`]), so a request never opens a second session beside an
+    /// entry, such as a session that another writer fenced. When every
+    /// request that waited is dropped, nothing keeps the session, and the
+    /// table gets no entry. A panic inside the open becomes an error, as a
+    /// close's does (see [`Self::begin_close`]).
+    fn begin_open(&self, namespace_id: &NamespaceId) -> NamespaceOpen {
+        let mut opening = lock_opens(&self.opening);
+        if let Some(open) = opening.get(namespace_id) {
+            return open.clone();
+        }
+        let runtime = self.runtime.clone();
+        let handles = Arc::clone(&self.handles);
+        let opens = Arc::clone(&self.opening);
+        let opened_id = namespace_id.clone();
+        let task = tokio::spawn(async move {
+            let open = async {
+                runtime.wait_for_ended_session(&opened_id).await;
+                runtime.open_namespace(&opened_id).await
+            };
+            let opened = AssertUnwindSafe(open)
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|payload| {
+                    Err(loonfs::Error::RuntimeTask(format!(
+                        "opening the session panicked: {}",
+                        loonfs_types::panic_message(payload.as_ref())
+                    )))
+                });
+            // The table is locked, as it is whenever the opens under way
+            // change.
+            let _handles = lock_table(&handles);
+            lock_opens(&opens).remove(&opened_id);
+            opened
+        });
+        let open = task
+            .map(|joined| {
+                joined.unwrap_or_else(|error| {
+                    Err(loonfs::Error::RuntimeTask(format!(
+                        "the task that opens the session failed: {error}"
+                    )))
+                })
+            })
+            .boxed()
+            .shared();
+        opening.insert(namespace_id.clone(), open.clone());
+        open
     }
 
     /// Rechecks the seq, idle age, and exclusive ownership under the table lock.
@@ -797,6 +883,14 @@ fn lock_table<S>(
         .expect("the held namespace table lock should not be poisoned")
 }
 
+fn lock_opens(
+    opening: &Mutex<BTreeMap<NamespaceId, NamespaceOpen>>,
+) -> MutexGuard<'_, BTreeMap<NamespaceId, NamespaceOpen>> {
+    opening
+        .lock()
+        .expect("the lock of the opens under way should not be poisoned")
+}
+
 impl<S: HostState> WriterSessions for Namespaces<S> {
     fn open<'a>(
         &'a self,
@@ -841,6 +935,11 @@ mod tests {
         /// Lists held ids without extending any writer handle's lifetime.
         pub(crate) fn held_ids(&self) -> Vec<NamespaceId> {
             self.lock().keys().cloned().collect()
+        }
+
+        /// Returns the number of opens that are under way.
+        pub(crate) fn opens_under_way(&self) -> usize {
+            lock_opens(&self.opening).len()
         }
     }
 }

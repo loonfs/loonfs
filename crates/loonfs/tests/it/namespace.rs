@@ -1,7 +1,7 @@
 //! The per-namespace handle: opening, sharing, closing, dropping, epochs,
 //! and the read-only mode.
 
-use crate::common::{data_wal_put_for, expect_code, writer_epoch};
+use crate::common::{block_on, data_wal_put_for, expect_code, writer_epoch};
 use loonfs::test_support::writer;
 use loonfs::{
     CloseNamespaceReport, ClosedSession, CreateNamespaceOptions, ErrorCode, LoonFs,
@@ -73,6 +73,7 @@ async fn a_namespace_created_without_a_window_has_the_runtimes_default_window() 
             .expect("create namespace");
         let metadata = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .metadata()
             .await
@@ -119,6 +120,7 @@ async fn opening_does_no_store_io_and_the_first_publish_acquires_the_epoch() {
     recording.reset();
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let operations = recording.take();
     assert!(operations.is_empty(), "opening touched {operations:?}");
@@ -150,9 +152,7 @@ async fn concurrent_opens_share_one_session_and_one_epoch() {
                 let barrier = Arc::clone(&barrier);
                 scope.spawn(move || {
                     barrier.wait();
-                    writer
-                        .open_namespace(&namespace_id)
-                        .expect("open namespace")
+                    block_on(writer.open_namespace(&namespace_id)).expect("open namespace")
                 })
             })
             .collect::<Vec<_>>();
@@ -188,6 +188,7 @@ async fn close_drains_admitted_commits_folds_them_and_refuses_later_work_from_ev
     create_namespace(&writer, &namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let clone = namespace.clone();
 
@@ -254,6 +255,7 @@ async fn a_close_whose_fold_fails_ends_the_session_and_reports_the_tail_unfolded
     create_namespace(&writer, &namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit = namespace
         .create_directory("/unfolded")
@@ -281,6 +283,7 @@ async fn a_close_whose_fold_fails_ends_the_session_and_reports_the_tail_unfolded
     assert!(stored.wal_tail_oldest_commit_at_ms.is_some());
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("the next open starts a new session")
         .create_directory("/after")
         .await
@@ -343,6 +346,7 @@ async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
         create_namespace(&writer, &namespace_id).await;
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         match case {
             NothingToFold::NoPosition => {}
@@ -354,6 +358,7 @@ async fn a_close_or_a_shutdown_with_nothing_to_fold_sends_no_store_request() {
                 let other = loonfs::test_support::writer(store.clone(), "other-writer").await;
                 other
                     .open_namespace(&namespace_id)
+                    .await
                     .expect("open the other writer")
                     .create_directory("/other")
                     .await
@@ -439,6 +444,7 @@ async fn an_open_during_the_closes_fold_is_refused_and_a_second_close_and_shutdo
     create_namespace(&writer, &namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit = namespace
         .create_directory("/folded")
@@ -452,7 +458,7 @@ async fn an_open_during_the_closes_fold_is_refused_and_a_second_close_and_shutdo
         .await
         .expect("the close's fold puts its manifest");
     expect_code(
-        writer.open_namespace(&namespace_id),
+        writer.open_namespace(&namespace_id).await,
         ErrorCode::WriterSessionClosed,
     );
     let mut second = Box::pin(second_handle.close());
@@ -517,6 +523,7 @@ async fn a_close_during_shutdown_joins_shutdowns_close_of_the_session() {
     create_namespace(&writer, &namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit = namespace
         .create_directory("/folded")
@@ -599,6 +606,7 @@ async fn a_close_whose_fold_finds_the_epoch_lost_claims_nothing() {
     create_namespace(&writer, &namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .create_directory("/unfolded")
@@ -691,6 +699,7 @@ async fn a_close_after_an_unseen_displacement_loses_its_fold_and_claims_nothing(
     create_namespace(&displaced, &namespace_id).await;
     let namespace = displaced
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .create_directory("/displaced")
@@ -699,6 +708,7 @@ async fn a_close_after_an_unseen_displacement_loses_its_fold_and_claims_nothing(
     let other = writer(store.clone(), "newer-writer").await;
     other
         .open_namespace(&namespace_id)
+        .await
         .expect("open the newer writer")
         .create_directory("/newer")
         .await
@@ -749,6 +759,7 @@ async fn reopening_after_close_starts_a_new_epoch() {
 
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .create_directory("/before")
@@ -759,6 +770,7 @@ async fn reopening_after_close_starts_a_new_epoch() {
 
     let reopened = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("reopen namespace");
     reopened
         .create_directory("/after")
@@ -778,9 +790,11 @@ async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
     create_namespace(&writer_a, &namespace_id).await;
     let handle_a = writer_a
         .open_namespace(&namespace_id)
+        .await
         .expect("open writer A");
     let handle_b = writer_b
         .open_namespace(&namespace_id)
+        .await
         .expect("open writer B");
     handle_a
         .create_directory("/a-one")
@@ -804,6 +818,7 @@ async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
 
     let reopened_a = writer_a
         .open_namespace(&namespace_id)
+        .await
         .expect("reopen writer A");
     reopened_a
         .create_directory("/a-four")
@@ -823,6 +838,7 @@ async fn dropping_the_last_clone_ends_the_session_and_a_kept_clone_keeps_it_open
 
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let kept = namespace.clone();
     namespace
@@ -834,6 +850,7 @@ async fn dropping_the_last_clone_ends_the_session_and_a_kept_clone_keeps_it_open
 
     let shared = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open while a clone is kept");
     shared
         .create_directory("/shared")
@@ -853,6 +870,7 @@ async fn dropping_the_last_clone_ends_the_session_and_a_kept_clone_keeps_it_open
         .expect("let the dropped session's admitted work finish");
     let reopened = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("reopen namespace");
     assert_eq!(reopened.session_status(), NamespaceSessionStatus::Open);
     reopened
@@ -888,6 +906,7 @@ async fn a_read_only_handle_does_no_io_and_does_not_keep_the_session_open() {
 
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .create_directory("/first")
@@ -903,6 +922,7 @@ async fn a_read_only_handle_does_no_io_and_does_not_keep_the_session_open() {
 
     let reopened = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("reopen namespace");
     reopened
         .create_directory("/reopened")
@@ -944,8 +964,12 @@ async fn shutdown_publishes_the_commits_open_handles_queued_and_folds_every_open
     create_namespace(&writer, &idle_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
-    let idle = writer.open_namespace(&idle_id).expect("open namespace");
+    let idle = writer
+        .open_namespace(&idle_id)
+        .await
+        .expect("open namespace");
     let idle_commit = idle
         .create_directory("/idle")
         .await

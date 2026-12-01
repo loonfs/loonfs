@@ -59,9 +59,11 @@ async fn a_takeover_during_a_paused_publish_fences_the_old_node() {
         .expect("create namespace");
     let namespace_writer_a = writer_a
         .open_namespace(&namespace_id)
+        .await
         .expect("open writer A");
     let namespace_writer_b = writer_b
         .open_namespace(&namespace_id)
+        .await
         .expect("open writer B");
     namespace_writer_a
         .create_directory("/from-a-first")
@@ -119,6 +121,7 @@ async fn a_closed_session_does_not_reopen_for_a_stale_request() {
         .expect("create namespace");
     let namespace_writer_a = writer_a
         .open_namespace(&namespace_id)
+        .await
         .expect("open writer A session");
     let stale_a = namespace_writer_a.clone();
     namespace_writer_a
@@ -134,6 +137,7 @@ async fn a_closed_session_does_not_reopen_for_a_stale_request() {
 
     let namespace_writer_b = writer_b
         .open_namespace(&namespace_id)
+        .await
         .expect("open writer B session");
     namespace_writer_b
         .create_directory("/from-b")
@@ -142,6 +146,7 @@ async fn a_closed_session_does_not_reopen_for_a_stale_request() {
 
     let namespace_writer_a = writer_a
         .open_namespace(&namespace_id)
+        .await
         .expect("reopen writer A session");
     namespace_writer_a
         .create_directory("/from-a-reopened")
@@ -166,6 +171,7 @@ async fn a_cold_node_reconstructs_current_state_during_active_writes() {
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let fold_threshold = usize::try_from(
         MaintainMetadataOptions::default()

@@ -28,6 +28,7 @@ async fn writable_namespace(root: &Path, writer_id: &str) -> (TestRuntime, Names
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     (fs, namespace)
 }
@@ -45,6 +46,7 @@ async fn stat_inode_tracks_a_rename_and_retained_revisions_keep_the_same_identit
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .put_file("/before.txt", b"one")
@@ -171,6 +173,7 @@ async fn stat_inode_preserves_the_nameless_root_and_revision_error_conventions()
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     let root = namespace
@@ -234,6 +237,7 @@ async fn stat_inode_and_stat_path_have_the_same_point_lookup_request_count() {
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .put_file("/file.txt", b"body")

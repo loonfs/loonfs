@@ -127,6 +127,7 @@ async fn an_advance_orders_the_restores_around_its_pause() {
         .expect("create");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     create_directories(&namespace, "restored").await;
     create_directories(&namespace, "expired").await;
@@ -214,6 +215,7 @@ async fn a_cached_reader_drops_a_deletion_that_the_writers_advance_expired() {
         .expect("create");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     create_directories(&namespace, "deleted").await;
     let (_, deletion_seq) = delete_a_directory(&namespace, "deleted").await;
@@ -222,6 +224,7 @@ async fn a_cached_reader_drops_a_deletion_that_the_writers_advance_expired() {
     let reader = runtime_at(store.clone(), "reader", &reader_clock).await;
     let reads = reader
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     assert_eq!(listed_deletions(&reads).await, [deletion_seq]);
 

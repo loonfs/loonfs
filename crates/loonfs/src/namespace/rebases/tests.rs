@@ -39,13 +39,16 @@ async fn a_replay_and_its_retry_fold_nothing() {
         .with_actor(loonfs_test_support::test_actor());
     let [main_id, fork_id, rebase_id] = ["main", "main-fork", "main-rebase"].map(namespace_id);
     runtime.create_namespace(&main_id).await.expect("main");
-    let main = runtime.open_namespace(&main_id).expect("open main");
+    let main = runtime.open_namespace(&main_id).await.expect("open main");
     main.put_file("/a.txt", b"a").await.expect("seed");
     runtime
         .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
-    let fork = runtime.open_namespace(&fork_id).expect("open the fork");
+    let fork = runtime
+        .open_namespace(&fork_id)
+        .await
+        .expect("open the fork");
     fork.put_file("/b.txt", b"b")
         .await
         .expect("write in the fork");
@@ -55,6 +58,7 @@ async fn a_replay_and_its_retry_fold_nothing() {
         .expect("the rebase's new fork");
     let rebase = runtime
         .open_namespace(&rebase_id)
+        .await
         .expect("open the new fork");
     let options = MergeForkOptions {
         commit_id: Some(CommitId::parse("replay").expect("commit id")),
@@ -104,6 +108,7 @@ async fn a_replay_request_records_the_actor_of_its_handle() {
     let handle_actor = ActorId::parse("handle-actor").expect("actor id");
     let rebase = runtime
         .open_namespace(&rebase_id)
+        .await
         .expect("open the new fork")
         .with_actor(handle_actor.clone());
     let report = rebase
@@ -138,13 +143,16 @@ async fn runtime_on(store: Arc<LocalFsStore>, writer: &str) -> LoonFs<Writable> 
 async fn rebase_with_one_conflict(runtime: &LoonFs<Writable>) -> (NamespaceId, NamespaceId) {
     let [main_id, fork_id, rebase_id] = ["main", "main-fork", "main-rebase"].map(namespace_id);
     runtime.create_namespace(&main_id).await.expect("main");
-    let main = runtime.open_namespace(&main_id).expect("open main");
+    let main = runtime.open_namespace(&main_id).await.expect("open main");
     main.put_file("/a.txt", b"base").await.expect("seed");
     runtime
         .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
-    let fork = runtime.open_namespace(&fork_id).expect("open the fork");
+    let fork = runtime
+        .open_namespace(&fork_id)
+        .await
+        .expect("open the fork");
     let replace = PutFileOptions {
         behavior: DestinationBehavior::Replace,
         ..PutFileOptions::default()
@@ -174,6 +182,7 @@ async fn replay(
     };
     runtime
         .open_namespace(rebase_id)
+        .await
         .expect("open the new fork")
         .replay_fork_with_options(fork_id, &options)
         .await
@@ -235,13 +244,16 @@ async fn a_rebase_of_a_fork_below_its_own_floor_creates_nothing() {
     let (runtime, clock) = writer_with_offset_clock(store.clone(), "rebase-writer").await;
     let [main_id, fork_id, rebase_id] = ["main", "main-fork", "main-rebase"].map(namespace_id);
     runtime.create_namespace(&main_id).await.expect("main");
-    let main = runtime.open_namespace(&main_id).expect("open main");
+    let main = runtime.open_namespace(&main_id).await.expect("open main");
     main.put_file("/a.txt", b"a").await.expect("seed");
     runtime
         .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
-    let fork = runtime.open_namespace(&fork_id).expect("open the fork");
+    let fork = runtime
+        .open_namespace(&fork_id)
+        .await
+        .expect("open the fork");
     for path in ["/b.txt", "/c.txt"] {
         fork.put_file(path, b"b").await.expect("write in the fork");
     }
@@ -309,7 +321,7 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
         .with_actor(loonfs_test_support::test_actor());
     let [main_id, fork_id, rebase_id] = ["main", "main-fork", "main-rebase"].map(namespace_id);
     runtime.create_namespace(&main_id).await.expect("main");
-    let main = runtime.open_namespace(&main_id).expect("open main");
+    let main = runtime.open_namespace(&main_id).await.expect("open main");
     for path in ["/d/x.txt", "/d/y.txt"] {
         main.put_file(path, b"a").await.expect("seed");
     }
@@ -317,7 +329,10 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
         .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
-    let fork = runtime.open_namespace(&fork_id).expect("open the fork");
+    let fork = runtime
+        .open_namespace(&fork_id)
+        .await
+        .expect("open the fork");
     let deleted = fork
         .delete_path_with_options(
             "/d",
@@ -336,6 +351,7 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
         .expect("the rebase's new fork");
     let rebase = runtime
         .open_namespace(&rebase_id)
+        .await
         .expect("open the new fork");
     let request = MergeRequest {
         source_namespace_id: fork_id.clone(),

@@ -49,7 +49,7 @@ async fn diverged_on(directory: TempDir, store: crate::SharedObjectStore) -> Div
         .with_actor(loonfs_test_support::test_actor());
     let [main_id, fork_id] = ["main", "main-fork"].map(namespace_id);
     runtime.create_namespace(&main_id).await.expect("main");
-    let main = runtime.open_namespace(&main_id).expect("open main");
+    let main = runtime.open_namespace(&main_id).await.expect("open main");
     for path in ["/a.txt", "/keep.txt"] {
         main.put_file(path, b"base").await.expect("seed");
     }
@@ -58,7 +58,10 @@ async fn diverged_on(directory: TempDir, store: crate::SharedObjectStore) -> Div
         .fork_namespace(&main_id, &fork_id)
         .await
         .expect("fork");
-    let fork = runtime.open_namespace(&fork_id).expect("open the fork");
+    let fork = runtime
+        .open_namespace(&fork_id)
+        .await
+        .expect("open the fork");
     fork.put_file("/b.txt", b"b")
         .await
         .expect("create a file in the fork");
@@ -90,6 +93,7 @@ impl Diverged {
         let new_fork = self
             .runtime
             .open_namespace(&new_fork_id)
+            .await
             .expect("open the new fork");
         let replayed = new_fork.replay_fork(fork_id).await.expect("the replay");
         assert_eq!(replayed.conflicts, Vec::new());
@@ -188,6 +192,7 @@ async fn a_fork_whose_new_fork_merged_can_neither_merge_nor_rebase_again() {
     family
         .runtime
         .open_namespace(&refused)
+        .await
         .expect("open the refused new fork")
         .metadata()
         .await

@@ -111,6 +111,7 @@ async fn a_panic_in_a_commits_preparation_fails_it_and_is_recorded() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for candidate in setup_candidates() {
         namespace

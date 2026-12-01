@@ -145,6 +145,7 @@ async fn build_mixed_namespace(fs: &TestRuntime, namespace_id: &NamespaceId) {
     let namespace = fs
         .writer
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace");
     for (path, bytes) in [
         ("/docs/alpha.txt", &b"alpha"[..]),
@@ -219,6 +220,7 @@ async fn snapshot_enumeration_answers_the_state_it_captured() {
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     // Ground truth, collected through the ordinary read surface BEFORE the
@@ -379,6 +381,7 @@ async fn a_listing_at_a_sequence_lists_the_files_as_they_were() {
     .expect("replace a file after the sequence");
     fs.writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .delete_path("/docs/deep/bravo.txt")
         .await
@@ -512,6 +515,7 @@ async fn a_fork_targets_snapshot_enumerates_the_source_state() {
     // The source folds its tail, so the fork inherits the source's segments
     // and has no fold of its own.
     fs.namespace_writer(&source)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -595,6 +599,7 @@ async fn a_deleted_snapshot_refuses_enumeration_instead_of_answering_current_sta
         .await
         .expect("create snapshot");
     fs.namespace_writer(&namespace_id)
+        .await
         .expect("open namespace")
         .delete_snapshot(&snapshot.snapshot_id)
         .await
@@ -629,6 +634,7 @@ async fn stat_current_files_by_inode_answers_the_whole_matrix_in_input_order() {
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for (path, bytes) in [
         ("/m/unchanged.txt", &b"unchanged"[..]),
@@ -938,6 +944,7 @@ async fn a_standalone_reader_serves_every_operation() {
     let namespace_writer = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let snapshot = fs
         .create_snapshot(&namespace_id)

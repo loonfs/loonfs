@@ -166,6 +166,7 @@ async fn every_read_by_inode_refuses_an_expired_subtree_and_serves_one_in_the_tr
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let mut inodes = BTreeMap::new();
     for path in ["/kept.txt", "/old/draft.txt", "/old/notes.txt"] {
@@ -306,6 +307,7 @@ async fn once_a_deletion_expires_no_principal_reads_its_subtree_by_inode() {
     let writer = service.with_context(admin.clone().into());
     let namespace: Namespace<Writable> = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for (path, state) in [
         ("/team", access(false, "team", &[Read, History])),
@@ -412,7 +414,10 @@ async fn a_fork_lists_only_the_deletions_it_made_and_its_source_keeps_its_own() 
         } else {
             service
         };
-        let source = writer.open_namespace(&source_id).expect("open source");
+        let source = writer
+            .open_namespace(&source_id)
+            .await
+            .expect("open source");
         for path in ["/inherited.txt", "/forked.txt"] {
             source.put_file(path, b"bytes").await.expect("put");
         }
@@ -445,6 +450,7 @@ async fn a_fork_lists_only_the_deletions_it_made_and_its_source_keeps_its_own() 
         );
         let own = writer
             .open_namespace(&fork_id)
+            .await
             .expect("open fork")
             .delete_path("/forked.txt")
             .await

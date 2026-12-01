@@ -98,6 +98,7 @@ impl AclPages {
         .await;
         let admin = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .with_context(subject("prn_root").into());
         let pages = Self {
@@ -343,6 +344,7 @@ async fn a_base_reorganization_of_an_acl_namespace_scans_as_the_service() {
         pages
             .host
             .steps_of(&pages.namespace_id, 0)
+            .await
             .reorganize_step(to_base)
             .await
             .expect("a reorganize step");

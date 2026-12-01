@@ -100,6 +100,7 @@ async fn a_retention_advance_expires_every_deletion_at_or_below_the_floor_withou
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     let below_floor = 3;
@@ -113,6 +114,7 @@ async fn a_retention_advance_expires_every_deletion_at_or_below_the_floor_withou
         .expect("delete directories");
     maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -128,6 +130,7 @@ async fn a_retention_advance_expires_every_deletion_at_or_below_the_floor_withou
     clock.advance_ms(loonfs::GC_GRACE_WINDOW_MS);
     let advanced = maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .advance_retention_floor()
         .await
@@ -183,7 +186,10 @@ async fn a_forks_inherited_deletions_have_expired_and_its_first_write_commits_no
         .create_namespace(&source_id)
         .await
         .expect("create the source");
-    let source = writer.open_namespace(&source_id).expect("open the source");
+    let source = writer
+        .open_namespace(&source_id)
+        .await
+        .expect("open the source");
     source
         .commit(intent("create", create_directories(0..2)))
         .await
@@ -205,7 +211,10 @@ async fn a_forks_inherited_deletions_have_expired_and_its_first_write_commits_no
         .await
         .expect("list the fork's trash");
     assert!(fork_trash.is_empty(), "{fork_trash:?}");
-    let fork_writer = writer.open_namespace(&fork_id).expect("open the fork");
+    let fork_writer = writer
+        .open_namespace(&fork_id)
+        .await
+        .expect("open the fork");
     let error = fork_writer
         .restore_deleted(deleted_roots(&deleted)[0], deleted.committed_seq)
         .await

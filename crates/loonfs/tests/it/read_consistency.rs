@@ -70,6 +70,7 @@ async fn fixture_with_staleness(name: &str, max_staleness_ms: u64) -> Fixture {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .put_file("/file.txt", b"file")
@@ -208,6 +209,7 @@ async fn a_fold_that_finds_its_manifest_current_confirms_the_cached_head() {
     fixture
         .writer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -234,6 +236,7 @@ async fn a_fold_that_finds_its_manifest_current_confirms_the_cached_head() {
     fixture.clock.advance_ms(INTERVAL_MS);
     let folded = other_runtime
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -445,6 +448,7 @@ async fn an_eventual_read_after_a_strong_read_of_a_head_too_large_to_cache_loads
         .expect("namespace");
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/file.txt", b"file")
         .await
@@ -491,6 +495,7 @@ async fn an_eventual_read_after_a_strong_read_of_a_head_too_large_to_cache_loads
     let peer = loonfs::test_support::writer(store.clone(), "b").await;
     let commit = peer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/peer.txt", &[b'p'; 8 * 1024])
         .await
@@ -563,6 +568,7 @@ async fn an_eventual_read_after_a_dropped_position_reads_the_current_head() {
     let peer = writer_position_reads::peer(&fixture, "dropped-position-peer").await;
     let peer_commit = peer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/peer.txt", b"peer")
         .await
@@ -612,6 +618,7 @@ async fn a_load_that_spans_a_writer_session_does_not_restore_an_older_head() {
         fixture
             .writer
             .open_namespace(&fixture.namespace_id)
+            .await
             .expect("a handle on the session")
             .close()
             .await;
@@ -711,6 +718,7 @@ async fn a_closed_sessions_position_becomes_the_cached_head() {
     fixture
         .writer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("a handle on the session")
         .close()
         .await;

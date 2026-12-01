@@ -710,6 +710,7 @@ async fn maintenance_namespace_diagnostics_route_answers_storage_fields() {
     let namespace = state
         .runtime
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .put_file("/note.txt", b"diagnostic tail")
@@ -1053,6 +1054,7 @@ async fn an_enable_that_meets_another_writers_enable_returns_writer_fenced() {
     // put.
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -2442,7 +2444,10 @@ async fn seed_grep_error_namespace_on(writer: &LoonFs<Writable>, namespace_id: &
         .create_namespace(namespace_id)
         .await
         .expect("create grep-error namespace");
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     namespace
         .put_file("/core.txt", b"core remains readable")
         .await
@@ -2461,9 +2466,10 @@ struct TestGrepWorker {
 }
 
 impl TestGrepWorker {
-    fn session(&self, namespace_id: &NamespaceId) -> loonfs::Namespace<Writable> {
+    async fn session(&self, namespace_id: &NamespaceId) -> loonfs::Namespace<Writable> {
         self.writer
             .open_namespace(namespace_id)
+            .await
             .expect("open the namespace")
     }
 
@@ -2471,23 +2477,23 @@ impl TestGrepWorker {
         &self,
         namespace_id: &NamespaceId,
     ) -> loonfs_grep::Result<loonfs_grep::GrepEnableOutcome> {
-        self.worker.enable(&self.session(namespace_id)).await
+        self.worker.enable(&self.session(namespace_id).await).await
     }
 
     async fn disable(
         &self,
         namespace_id: &NamespaceId,
     ) -> loonfs_grep::Result<loonfs_grep::GrepDisableOutcome> {
-        self.worker.disable(&self.session(namespace_id)).await
+        self.worker.disable(&self.session(namespace_id).await).await
     }
 
-    fn steps(
+    async fn steps(
         &self,
         namespace_id: &NamespaceId,
         publish_interval_ms: u64,
     ) -> loonfs_grep::GrepSteps<'_, SharedObjectStore> {
         self.worker
-            .steps(&self.session(namespace_id), publish_interval_ms)
+            .steps(&self.session(namespace_id).await, publish_interval_ms)
     }
 }
 
@@ -2535,6 +2541,7 @@ async fn build_active_grep_index(
 ) -> Vec<loonfs_types::format::manifest::ExtensionSegmentRef> {
     writer
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/needle.txt", b"a needle in the index")
         .await
@@ -2544,6 +2551,7 @@ async fn build_active_grep_index(
     loop {
         match worker
             .steps(namespace_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await
             .expect("build step")
@@ -2572,7 +2580,10 @@ async fn publish_grep_entry(
     version: u32,
     state: serde_json::Map<String, serde_json::Value>,
 ) {
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     let basis = namespace
         .load_extension_basis()
         .await
@@ -2720,7 +2731,10 @@ async fn write_file_bytes(
     bytes: &[u8],
     commit_id: &str,
 ) {
-    let namespace = fs.open_namespace(namespace_id).expect("open namespace");
+    let namespace = fs
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     namespace
         .put_file_with_options(
             absolute_path,
@@ -2813,7 +2827,10 @@ mod direct_download {
             .create_namespace(&namespace)
             .await
             .expect("namespace");
-        let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+        let namespace_writer = writer
+            .open_namespace(&namespace)
+            .await
+            .expect("open namespace");
         let values = [
             ("/path", Bytes::from_static(b"inline download")),
             ("/inode", Bytes::from_static(b"inline download")),
@@ -3105,6 +3122,7 @@ mod direct_download {
         state
             .runtime
             .open_namespace(&namespace)
+            .await
             .expect("open namespace")
             .put_file("/report.txt", b"report")
             .await

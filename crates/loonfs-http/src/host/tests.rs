@@ -114,6 +114,7 @@ async fn test_runtime(store: SharedObjectStore, writer_id: &str) -> LoonFs<Writa
 async fn write_and_fold(writer: &LoonFs<Writable>, namespace_id: &NamespaceId, path: &str) {
     let namespace = writer
         .open_namespace(namespace_id)
+        .await
         .expect("open the namespace");
     namespace
         .put_file(path, b"body")

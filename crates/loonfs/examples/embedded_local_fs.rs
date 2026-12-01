@@ -40,7 +40,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
         )
         .await?;
-    let namespace = runtime.open_namespace(&namespace_id)?;
+    let namespace = runtime.open_namespace(&namespace_id).await?;
     namespace
         .put_file_with_options(
             "/hello.txt",

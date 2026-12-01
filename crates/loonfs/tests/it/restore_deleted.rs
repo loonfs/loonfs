@@ -61,10 +61,8 @@ fn a_restore_recovers_a_deleted_file_and_positions_stay_scoped() {
     let namespace = fs.reader.namespace(&namespace_id);
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace_writer = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace_writer =
+        block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"draft one")
         .expect("put revision one");
     fs.put_file_with_options_blocking(
@@ -182,10 +180,7 @@ fn a_restore_recovers_a_deleted_subtree_and_rejects_covered_children() {
     let namespace_id = namespace_id("demo");
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace = block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     fs.put_file_blocking(&namespace_id, "/docs/notes/a.txt", b"alpha")
         .expect("put nested file");
     let directory_inode = fs
@@ -248,10 +243,7 @@ fn a_restore_of_an_ancestor_keeps_independently_deleted_children_hidden() {
     let namespace_id = namespace_id("demo");
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace = block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     fs.put_file_blocking(
         &namespace_id,
         "/docs/notes/secret.txt",
@@ -318,10 +310,7 @@ fn a_restore_survives_snapshots_and_reopen_in_both_orders() {
         let fs = open_runtime(object_store.clone(), "restore-persist-a");
         fs.create_namespace_blocking(&namespace_id)
             .expect("create namespace");
-        let namespace = fs
-            .writer
-            .open_namespace(&namespace_id)
-            .expect("open namespace");
+        let namespace = block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
         fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"persisted")
             .expect("put file");
         let inode_id = fs
@@ -384,10 +373,7 @@ fn a_restore_survives_snapshots_and_reopen_in_both_orders() {
             "step must materialize the tail"
         );
         let fs = open_runtime(object_store.clone(), "restore-persist-c");
-        let namespace = fs
-            .writer
-            .open_namespace(&namespace_id)
-            .expect("open namespace");
+        let namespace = block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
         block_on(namespace.restore_deleted_with_options(
             inode_id,
             second_deletion,
@@ -421,10 +407,8 @@ fn change_feed_reports_the_deletion_position_a_restore_takes() {
     let namespace = fs.reader.namespace(&namespace_id);
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace_writer = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace_writer =
+        block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"feed")
         .expect("put file");
     let inode_id = fs
@@ -508,10 +492,8 @@ fn a_restore_that_misses_the_trash_entry_reports_both_sequences() {
     let actor = loonfs_test_support::test_actor();
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace_writer = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace_writer =
+        block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"draft")
         .expect("put file");
     let report = fs
@@ -687,7 +669,10 @@ async fn a_deleted_file_keeps_its_newest_revision_at_the_floor_and_a_restore_bri
         .await
         .expect("stat before delete")
         .inode_id;
-    let namespace_writer = fs.namespace_writer(&namespace_id).expect("open namespace");
+    let namespace_writer = fs
+        .namespace_writer(&namespace_id)
+        .await
+        .expect("open namespace");
     let deletion = namespace_writer
         .delete_path("/docs/report.txt")
         .await
@@ -710,6 +695,7 @@ async fn a_deleted_file_keeps_its_newest_revision_at_the_floor_and_a_restore_bri
         .expect("advance the floor to the newest revision");
     assert_eq!(advanced.retention_floor_seq, newest_seq);
     fs.namespace_writer(&namespace_id)
+        .await
         .expect("open a new session")
         .restore_deleted(inode_id, deletion.committed_seq)
         .await
@@ -719,7 +705,12 @@ async fn a_deleted_file_keeps_its_newest_revision_at_the_floor_and_a_restore_bri
         .expect("fold the restore");
     // The base compaction applies the floor: the file keeps its newest
     // revision at the floor and loses the older one.
-    compact_until_done(&fs.namespace_writer(&namespace_id).expect("open namespace")).await;
+    compact_until_done(
+        &fs.namespace_writer(&namespace_id)
+            .await
+            .expect("open namespace"),
+    )
+    .await;
     let reader = fresh_reader(store(temp_dir.path())).await;
     let namespace = reader.namespace(&namespace_id);
     assert_eq!(

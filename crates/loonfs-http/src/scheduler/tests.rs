@@ -114,9 +114,10 @@ impl SchedulerServer {
     }
 
     /// Opens `namespace_id`'s writer session in the server's runtime.
-    fn session(&self, namespace_id: &NamespaceId) -> Namespace<Writable> {
+    async fn session(&self, namespace_id: &NamespaceId) -> Namespace<Writable> {
         self.runtime
             .open_namespace(namespace_id)
+            .await
             .expect("open the namespace")
     }
 
@@ -282,6 +283,7 @@ async fn seed_unfolded_tail(writer: &LoonFs<Writable>, namespace_id: &NamespaceI
         .expect("create the namespace");
     writer
         .open_namespace(namespace_id)
+        .await
         .expect("open the namespace")
         .put_file("/tail.txt", b"unfolded")
         .await
@@ -310,12 +312,14 @@ async fn a_restart_then_one_round_folds_a_tail_past_the_fold_age_and_collects_ga
     seed_unfolded_tail(&writer, &namespace_id).await;
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
         .expect("fold the first commit");
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open the namespace")
         .put_file("/second.txt", b"left unfolded")
         .await
@@ -377,6 +381,7 @@ async fn a_round_claims_only_namespaces_with_work_due() {
     }
     writer
         .open_namespace(&idle)
+        .await
         .expect("open the idle namespace")
         .fold_wal()
         .await
@@ -445,14 +450,14 @@ async fn a_round_that_doesnt_build_opens_sessions_only_for_folds() {
     }
     let delta_runs = loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS.get();
     for index in 0..delta_runs + 2 {
-        let namespace = writer.open_namespace(&compaction).expect("open");
+        let namespace = writer.open_namespace(&compaction).await.expect("open");
         namespace
             .put_file(&format!("/file-{index}"), b"body")
             .await
             .expect("put a file");
         namespace.fold_wal().await.expect("fold the file as a run");
     }
-    let namespace = writer.open_namespace(&indexed).expect("open");
+    let namespace = writer.open_namespace(&indexed).await.expect("open");
     namespace.fold_wal().await.expect("fold the tail");
     GrepWorker::new(
         writer.object_store(),
@@ -582,6 +587,7 @@ async fn a_round_claims_a_live_writers_namespace_only_with_jobs_and_work_due() {
     seed_unfolded_tail(&writer, &namespace_id).await;
     let session = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("the writer's session");
     session.fold_wal().await.expect("the writer folds its tail");
     let epoch = |store: SharedObjectStore| {
@@ -652,6 +658,7 @@ async fn a_round_retires_a_deleted_namespace_after_its_grace_and_sends_it_no_job
     seed_unfolded_tail(&writer, &namespace_id).await;
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open the namespace")
         .delete()
         .await
@@ -734,7 +741,7 @@ async fn grep_gc_runs_in_a_round() {
     .await;
     let worker = server.grep_worker.as_ref().expect("grep worker");
     worker
-        .enable(&server.session(&namespace_id))
+        .enable(&server.session(&namespace_id).await)
         .await
         .expect("enable grep");
     assert!(server.scheduler.run_round().await.complete);
@@ -744,7 +751,7 @@ async fn grep_gc_runs_in_a_round() {
         GrepIndexStatus::Active { .. }
     );
     worker
-        .disable(&server.session(&namespace_id))
+        .disable(&server.session(&namespace_id).await)
         .await
         .expect("disable grep");
     let segments_prefix =
@@ -784,6 +791,7 @@ async fn a_round_opens_a_session_whose_index_steps_drive_a_grep_backfill_to_acti
         .expect("create the namespace");
     let session = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open the namespace");
     let files = super::MAX_GREP_STEPS_PER_INDEX_STEP + 4;
     for index in 0..files {
@@ -809,7 +817,7 @@ async fn a_round_opens_a_session_whose_index_steps_drive_a_grep_backfill_to_acti
         .grep_worker
         .as_ref()
         .expect("grep worker")
-        .enable(&server.session(&namespace_id))
+        .enable(&server.session(&namespace_id).await)
         .await
         .expect("enable grep");
 
@@ -863,6 +871,7 @@ async fn a_failing_index_check_leaves_the_round_to_send_the_fold() {
     seed_unfolded_tail(&writer, &namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open the namespace");
     let basis = namespace
         .load_extension_basis()
@@ -965,6 +974,7 @@ async fn a_round_reports_what_its_collections_listed_and_whether_it_covered_the_
         // The pool's collection reports when it can reclaim the open upload.
         writer
             .open_namespace(namespace_id)
+            .await
             .expect("open the namespace")
             .create_upload()
             .await
@@ -1236,6 +1246,7 @@ impl SchedulerServer {
     async fn metadata_caught_up(&self, namespace_id: &NamespaceId) -> bool {
         self.maintenance
             .open_namespace(namespace_id)
+            .await
             .expect("open namespace")
             .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
             .await
@@ -1692,6 +1703,7 @@ async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests
             seed_unfolded_tail(&writer, namespace_id).await;
             seed_maintenance
                 .open_namespace(namespace_id)
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await
@@ -1727,7 +1739,7 @@ async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests
                     .grep_worker
                     .as_ref()
                     .expect("grep worker")
-                    .enable(&server.session(namespace_id))
+                    .enable(&server.session(namespace_id).await)
                     .await
                     .expect("enable grep");
                 // The enable's session claimed the namespace, which leaves
@@ -1841,6 +1853,7 @@ async fn a_retired_namespace_costs_a_round_a_fixed_number_of_requests_and_no_fai
         seed_unfolded_tail(&writer, &retired).await;
         writer
             .open_namespace(&retired)
+            .await
             .expect("open the namespace")
             .delete()
             .await

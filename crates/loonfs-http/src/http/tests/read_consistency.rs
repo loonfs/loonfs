@@ -51,6 +51,7 @@ async fn fixture(name: &str, max_staleness_ms: u64) -> Fixture {
         .expect("namespace");
     writer
         .open_namespace(&namespace)
+        .await
         .expect("open namespace")
         .put_file("/file.txt", b"file")
         .await
@@ -352,6 +353,7 @@ async fn a_strong_read_sees_a_write_through_another_runtime_and_an_eventual_read
     let writer = super::test_runtime(store, "consistency-follows-writes-second").await;
     let namespace = writer
         .open_namespace(&namespace_id("demo"))
+        .await
         .expect("open namespace");
     namespace
         .append_file("/file.txt", b" and more")

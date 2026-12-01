@@ -115,7 +115,10 @@ async fn seed(writer: &LoonFs<Writable>) -> Namespace<Writable> {
         grants("root", &[AccessRight::Admin]),
     )
     .await;
-    let namespace_writer = writer.open_namespace(&namespace()).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace())
+        .await
+        .expect("open namespace");
     let mut seed = request(
         "seed",
         "root",
@@ -161,6 +164,7 @@ async fn retained_receipt_replays(state: ReceiptState) {
     if matches!(state, ReceiptState::Folded | ReceiptState::ManifestOnly) {
         writer
             .open_namespace(&namespace())
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -169,7 +173,10 @@ async fn retained_receipt_replays(state: ReceiptState) {
     if matches!(state, ReceiptState::Restarted | ReceiptState::ManifestOnly) {
         writer.shutdown().await.expect("shutdown original writer");
         writer = open(recording.clone(), 1).await;
-        namespace_writer = writer.open_namespace(&namespace()).expect("open namespace");
+        namespace_writer = writer
+            .open_namespace(&namespace())
+            .await
+            .expect("open namespace");
     }
     if matches!(state, ReceiptState::ManifestOnly) {
         namespace_writer
@@ -277,7 +284,10 @@ async fn failed_receipt_lookup_writes_no_durable_state() {
         .expect("original commit");
     writer.shutdown().await.expect("shutdown original writer");
     let writer = open(recording.clone(), 1).await;
-    let namespace_writer = writer.open_namespace(&namespace()).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace())
+        .await
+        .expect("open namespace");
     failing.fail_all();
     recording.reset();
     assert_eq!(

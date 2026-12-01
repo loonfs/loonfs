@@ -74,6 +74,7 @@ impl Fixture {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         namespace
             .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -199,6 +200,7 @@ async fn an_explicit_fold_from_a_live_session_puts_on_its_basis_with_no_request_
         fixture
             .writer
             .open_namespace(&fixture.namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal(),
     )
@@ -232,6 +234,7 @@ async fn a_retention_advance_from_a_live_session_checks_the_position_and_folds_o
     let maintenance = fixture.writer.clone();
     maintenance
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -249,6 +252,7 @@ async fn a_retention_advance_from_a_live_session_checks_the_position_and_folds_o
         Duration::from_secs(10),
         maintenance
             .open_namespace(&fixture.namespace_id)
+            .await
             .expect("open namespace")
             .advance_retention_floor(),
     )
@@ -453,6 +457,7 @@ async fn a_publication_behind_on_both_runs_returns_what_the_writers_load_finds()
                     if claimed && run == 1 {
                         rival_ref
                             .open_namespace(namespace_id)
+                            .await
                             .expect("open on the rival")
                             .create_directory("/rival")
                             .await
@@ -619,6 +624,7 @@ async fn a_claim_waits_for_a_lane_item_in_flight() {
     .with_actor(loonfs_test_support::test_actor());
     let namespace = other
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open a new session");
     fixture.reset_requests();
     fixture.snapshot_gate.block_next();
@@ -863,6 +869,7 @@ async fn a_unit_that_waits_for_a_claim_starts_from_the_kept_position() {
     .with_actor(loonfs_test_support::test_actor());
     let namespace = other
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open a new session");
     let claim = fixture
         .current_manifest_no()
@@ -964,6 +971,7 @@ async fn a_fold_writes_its_segments_once_whatever_publishes_before_its_turn() {
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -1070,6 +1078,7 @@ async fn a_confirmation_that_finds_the_sessions_own_claim_loads_the_position_wit
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -1180,6 +1189,7 @@ async fn computed_twice_under_new_epochs(second_from_store: bool) -> crate::Resu
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .commit_candidate(CommitCandidate::new(create_directory_request(

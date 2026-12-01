@@ -95,6 +95,7 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
         .expect("create namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     // Publish the namespace's first manifest up front, so each maintenance
     // step below adds exactly one delta run to it. A fold needs a tail to
@@ -107,6 +108,7 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
         .expect("seed the first manifest");
     maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -171,6 +173,7 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
             .expect("write the file that every run lists");
         maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await

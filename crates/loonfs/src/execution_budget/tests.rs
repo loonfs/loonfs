@@ -89,6 +89,7 @@ impl GatedRuntime {
             .expect("create namespace");
         self.runtime
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
     }
 
@@ -103,6 +104,7 @@ impl GatedRuntime {
         let namespace = self
             .runtime
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         let maintenance = self.runtime.clone();
         for index in 0..2 {
@@ -112,6 +114,7 @@ impl GatedRuntime {
                 .expect("put a file");
             maintenance
                 .open_namespace(&namespace_id)
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await
@@ -134,6 +137,7 @@ impl GatedRuntime {
         tokio::spawn(async move {
             maintenance
                 .open_namespace(&namespace_id)
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await
@@ -147,6 +151,7 @@ impl GatedRuntime {
         tokio::spawn(async move {
             maintenance
                 .open_namespace(&namespace_id)
+                .await
                 .expect("open namespace")
                 .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
                 .await
@@ -354,6 +359,7 @@ async fn an_idle_runtime_strands_no_capacity() {
         let session = gated
             .runtime
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         session
             .put_file("/idle", b"body")
@@ -427,6 +433,7 @@ async fn shutting_down_one_runtime_leaves_the_budget_usable() {
         tokio::spawn(async move {
             let error = runtime
                 .open_namespace(&namespace_id)
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await
@@ -751,7 +758,7 @@ async fn content_staging_holds_the_shared_write_permit_without_publication_admis
         .create_namespace(&namespace_id)
         .await
         .expect("namespace");
-    let namespace = runtime.open_namespace(&namespace_id).expect("open");
+    let namespace = runtime.open_namespace(&namespace_id).await.expect("open");
     store.inner().block_next();
     let mut writes = std::pin::pin!(async {
         tokio::join!(

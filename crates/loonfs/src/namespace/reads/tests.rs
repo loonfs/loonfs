@@ -118,7 +118,10 @@ async fn create_compacted_directory(
         Some(subject) => writer.with_context(subject.clone().into()),
         None => writer,
     };
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     namespace
         .create_directory("/directory")
         .await

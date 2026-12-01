@@ -139,6 +139,7 @@ async fn fixture_with_cache(name: &str, parked: Parked, metadata_cache: Metadata
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .put_file("/small.txt", &[b's'; 1024])
@@ -212,6 +213,7 @@ impl Fixture {
     async fn close_session(&self) {
         self.writer
             .open_namespace(&self.namespace_id)
+            .await
             .expect("a handle on the session")
             .close()
             .await;
@@ -376,12 +378,14 @@ async fn a_read_that_finds_another_writers_claim_fences_the_idle_session() {
         let peer = peer(&fixture, &peer_id).await;
         let peer_commit = peer
             .open_namespace(&fixture.namespace_id)
+            .await
             .expect("open namespace")
             .put_file("/peer.txt", b"peer")
             .await
             .expect("the peer takes over");
         let folded = peer
             .open_namespace(&fixture.namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -458,6 +462,7 @@ async fn a_read_after_this_runtimes_own_fold_during_a_publish_starts_from_the_fo
     let session = fixture
         .writer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace");
     let replays = fixture.tail_replays();
     let manifest = |manifest_no| RecordedOperation::Head {
@@ -538,6 +543,7 @@ async fn a_fenced_sessions_next_read_reads_the_store() {
     let peer = peer(&fixture, "fenced-peer").await;
     let peer_commit = peer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/peer.txt", b"peer")
         .await
@@ -699,6 +705,7 @@ async fn rival_changes_the_window_twice(fixture: &Fixture, rival_name: &str) {
     let rival = peer(fixture, rival_name).await;
     let session = rival
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open the rival's session");
     for windows in [2, 3] {
         session
@@ -866,6 +873,7 @@ async fn a_fold_from_a_collected_position_after_a_claim_returns_writer_fenced() 
     fixture
         .writer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open a new session")
         .fold_wal()
         .await
@@ -1123,6 +1131,7 @@ async fn position_on_a_collected_manifest(
         fixture
             .writer
             .open_namespace(&fork)
+            .await
             .expect("open the fork")
             .put_file("/forked.txt", b"fork")
             .await
@@ -1169,6 +1178,7 @@ async fn position_on_a_collected_manifest(
     let rival = peer(&fixture, &format!("{name}-rival")).await;
     let rival_session = rival
         .open_namespace(&namespace_id)
+        .await
         .expect("open the rival's session");
     for index in 0..8 {
         rival_session
@@ -1317,6 +1327,7 @@ async fn a_fenced_writer_on_a_collected_manifest_commits_and_folds_in_a_new_sess
     let session = fixture
         .writer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("open a new session");
     session
         .put_file("/after.txt", b"file")
@@ -1504,7 +1515,11 @@ async fn a_next_merge_range_from_a_fork_position_on_a_collected_manifest_succeed
         .fork_namespace(&fixture.namespace_id, &fork)
         .await
         .expect("fork");
-    let fork_namespace = fixture.writer.open_namespace(&fork).expect("open the fork");
+    let fork_namespace = fixture
+        .writer
+        .open_namespace(&fork)
+        .await
+        .expect("open the fork");
     fork_namespace
         .put_file("/forked.txt", b"fork")
         .await
@@ -1518,6 +1533,7 @@ async fn a_next_merge_range_from_a_fork_position_on_a_collected_manifest_succeed
     let rival = peer(&fixture, &format!("{name}-rival")).await;
     let rival_fork = rival
         .open_namespace(&fork)
+        .await
         .expect("open the rival's session");
     for index in 0..8 {
         rival_fork
@@ -1649,6 +1665,7 @@ async fn a_strong_read_from_a_cached_head_below_a_claim_reads_the_newest_manifes
     fixture
         .writer
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("a handle on the session")
         .close()
         .await;
@@ -1727,6 +1744,7 @@ async fn administrator_checks_from_a_collected_position_succeed() {
                 .writer
                 .with_context(context)
                 .open_namespace(&fixture.namespace_id)
+                .await
                 .expect("open the namespace")
                 .delete()
                 .await

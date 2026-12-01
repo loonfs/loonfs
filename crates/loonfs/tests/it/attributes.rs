@@ -47,10 +47,7 @@ fn maximum_small_attribute_updates_reopen_after_one_wal_publication() {
     let fs = open_runtime(counted.clone(), "large-attributes-writer");
     fs.create_namespace_blocking(&namespace_id)
         .expect("namespace");
-    let namespace = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace = block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     fs.put_file_blocking(&namespace_id, "/file", b"content")
         .expect("file");
     let mut set = BTreeMap::from([(attribute_key("x"), attribute_text("a"))]);
@@ -131,10 +128,7 @@ fn the_write_convenience_matches_a_hand_built_one_operation_commit() {
     let namespace_id = namespace_id("demo");
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace = block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"body")
         .expect("put file");
 
@@ -219,10 +213,7 @@ fn a_write_is_visible_to_the_next_stat() {
     let namespace_id = namespace_id("demo");
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace = block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     fs.put_file_blocking(&namespace_id, "/docs/report.txt", b"body")
         .expect("put file");
 
@@ -279,10 +270,8 @@ fn read_options_project_grouped_attributes_or_none() {
     let namespace = fs.reader.namespace(&namespace_id);
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace_writer = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace_writer =
+        block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     for path in ["/docs/report.txt", "/docs/notes.txt"] {
         fs.put_file_blocking(&namespace_id, path, b"body")
             .expect("put file");

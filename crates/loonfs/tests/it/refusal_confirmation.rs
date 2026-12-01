@@ -61,6 +61,7 @@ async fn a_refusal_of_a_displaced_session_returns_writer_fenced() {
         let peer = peer(&fixture, &format!("{name}-peer")).await;
         let peer_namespace = peer
             .open_namespace(&fixture.namespace_id)
+            .await
             .expect("open namespace");
         peer_namespace
             .delete_path("/dir")
@@ -393,6 +394,7 @@ async fn a_refusal_after_the_sessions_own_publication_and_a_claim_returns_writer
     let (fold, folded) = fold_parked_before_its_record(&fixture).await;
     let peer = peer(&fixture, &format!("{name}-peer")).await;
     peer.open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace")
         .delete_path("/dir")
         .await
@@ -463,6 +465,7 @@ async fn a_window_change_after_the_sessions_own_fold_and_a_claim_returns_writer_
     assert_eq!(folded.outcome, loonfs::FoldWalOutcome::Published);
     let peer = peer(&fixture, &format!("{name}-peer")).await;
     peer.open_namespace(&fixture.namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/peer.txt", b"peer")
         .await
@@ -549,6 +552,7 @@ async fn every_value_without_a_put_of_a_displaced_session_returns_writer_fenced(
         peer(&fixture, &format!("{name}-peer"))
             .await
             .open_namespace(&fixture.namespace_id)
+            .await
             .expect("open namespace")
             .put_file("/peer.txt", b"peer")
             .await
@@ -585,6 +589,7 @@ async fn a_read_never_causes_a_claim() {
     let other = peer(&fixture, "read-never-claims-other").await;
     let _session = other
         .open_namespace(&fixture.namespace_id)
+        .await
         .expect("a session without an epoch");
     fixture.recording.reset();
     for reader in [

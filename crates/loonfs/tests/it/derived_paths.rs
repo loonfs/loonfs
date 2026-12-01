@@ -129,6 +129,7 @@ async fn inode_addressing_serves_a_derived_path_over_the_byte_limit() {
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     let mut directory = ROOT_INODE_ID;
@@ -155,6 +156,7 @@ async fn inode_addressing_serves_a_derived_path_over_the_depth_limit() {
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     let chain = |root: &str| format!("/{root}{}", "/d".repeat(64));

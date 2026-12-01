@@ -44,6 +44,7 @@ async fn grep_allow_stale_serves_indexed_results_and_warns_for_jsonl() {
     let namespace_id = loonfs_types::NamespaceId::parse("demo").expect("namespace id");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let prepared = namespace
         .prepare_content(b"needle\n")

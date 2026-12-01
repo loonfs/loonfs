@@ -62,7 +62,7 @@ async fn fixture(fold: Fold) -> Fixture {
         .create_namespace(&namespace_id)
         .await
         .expect("namespace");
-    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     for index in 0..4 {
         let path = format!("/doc-{index}");
         let put = namespace.put_file(&path, b"doc");
@@ -72,6 +72,7 @@ async fn fixture(fold: Fold) -> Fixture {
         let maintenance = writer.clone();
         let folded = maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -256,7 +257,7 @@ async fn quiet_writer(
         .create_namespace(&namespace_id)
         .await
         .expect("namespace");
-    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     namespace.put_file("/doc", b"doc").await.expect("put");
     if fold {
         namespace.fold_wal().await.expect("fold");
@@ -280,7 +281,7 @@ async fn a_snapshot_with_no_commit_in_its_tail_writes_its_record_without_a_claim
     let (recording, namespace_id, _writer, _held) = quiet_writer("snapshot-no-tail", true).await;
     let store: SharedObjectStore = recording.clone();
     let other = loonfs::test_support::writer(store.clone(), "snapshot-no-tail-other").await;
-    let session = other.open_namespace(&namespace_id).expect("open");
+    let session = other.open_namespace(&namespace_id).await.expect("open");
     let epoch = crate::common::writer_epoch(&store, &namespace_id).await;
     recording.reset();
     session.create_snapshot().await.expect("snapshot");
@@ -330,6 +331,7 @@ async fn a_snapshot_with_a_commit_in_its_tail_claims_and_folds() {
     let epoch = crate::common::writer_epoch(&store, &namespace_id).await;
     let snapshot = other
         .open_namespace(&namespace_id)
+        .await
         .expect("open")
         .create_snapshot()
         .await
@@ -390,6 +392,7 @@ async fn a_snapshot_refused_once_succeeds_at_the_newer_manifest() {
         refusing_runtime(&recording, &namespace_id, "snapshot-refused-once-other", 1).await;
     let snapshot = other
         .open_namespace(&namespace_id)
+        .await
         .expect("open")
         .create_snapshot()
         .await
@@ -443,6 +446,7 @@ async fn a_snapshot_refused_eight_times_returns_store_contention() {
     .await;
     let error = other
         .open_namespace(&namespace_id)
+        .await
         .expect("open")
         .create_snapshot()
         .await
@@ -578,6 +582,7 @@ async fn a_snapshot_whose_retry_finds_a_commit_in_its_tail_claims_and_folds() {
     .await;
     let snapshot = other
         .open_namespace(&namespace_id)
+        .await
         .expect("open")
         .create_snapshot()
         .await
@@ -615,7 +620,10 @@ async fn a_snapshot_whose_verification_finds_another_writers_claim_takes_it_agai
     let (recording, namespace_id, _writer, _held) = quiet_writer("snapshot-claimed", true).await;
     let store: SharedObjectStore = recording.clone();
     let rival = loonfs::test_support::writer(store.clone(), "snapshot-claimed-rival").await;
-    let rival_session = rival.open_namespace(&namespace_id).expect("open the rival");
+    let rival_session = rival
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open the rival");
     let other = runtime_acting_before_record(
         &recording,
         &namespace_id,
@@ -632,6 +640,7 @@ async fn a_snapshot_whose_verification_finds_another_writers_claim_takes_it_agai
     .await;
     let snapshot = other
         .open_namespace(&namespace_id)
+        .await
         .expect("open")
         .create_snapshot()
         .await

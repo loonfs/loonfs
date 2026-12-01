@@ -31,6 +31,7 @@ impl ResolvedTarget {
         let writer = host
             .runtime
             .open_namespace(namespace_id)
+            .await
             .map_err(crate::error::CliError::from)?;
         let steps = tokio::sync::Mutex::new(
             host.grep_worker

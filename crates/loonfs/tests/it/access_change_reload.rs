@@ -123,10 +123,12 @@ async fn fixture(name: &str) -> Fixture {
         wall_clock,
         admin: writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .with_context(subject("prn_admin").into()),
         service: writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace"),
         user: writer
             .read_only()

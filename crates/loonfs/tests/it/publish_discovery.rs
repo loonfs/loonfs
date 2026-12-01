@@ -49,6 +49,7 @@ async fn acquisition_shares_discovery_and_an_own_fold_needs_none() {
         .with_actor(loonfs_test_support::test_actor());
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     store.reset();
     namespace
@@ -156,6 +157,7 @@ async fn the_first_commit_after_a_create_claims_on_the_created_manifest() {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     store.reset();
     namespace
@@ -198,6 +200,7 @@ async fn the_first_read_after_a_create_sends_no_request() {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     store.reset();
     namespace.stat("/").await.expect("stat the root");
@@ -253,6 +256,7 @@ async fn a_create_that_finds_the_namespace_claimed_leaves_the_first_read_to_disc
             .expect("the other runtime finishes the create");
         other
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .create_directory("/acknowledged")
             .await
@@ -263,6 +267,7 @@ async fn a_create_that_finds_the_namespace_claimed_leaves_the_first_read_to_disc
     created.expect("the create finds the namespace active");
     let namespace = creator
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     store.reset();
     namespace
@@ -322,6 +327,7 @@ async fn the_first_commit_after_a_fork_claims_on_the_forked_manifest() {
     writer.create_namespace(&source_id).await.expect("source");
     writer
         .open_namespace(&source_id)
+        .await
         .expect("open source")
         .create_directory("/inherited")
         .await
@@ -330,7 +336,7 @@ async fn the_first_commit_after_a_fork_claims_on_the_forked_manifest() {
         .fork_namespace(&source_id, &fork_id)
         .await
         .expect("fork");
-    let fork = writer.open_namespace(&fork_id).expect("open fork");
+    let fork = writer.open_namespace(&fork_id).await.expect("open fork");
     store.reset();
     fork.create_directory("/inherited/child")
         .await
@@ -374,6 +380,7 @@ async fn a_directory_created_during_a_fold_is_seen_after_the_projection_is_dropp
         .expect("namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .create_directory("/first")

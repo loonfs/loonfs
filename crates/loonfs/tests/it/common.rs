@@ -303,7 +303,7 @@ impl TestRuntime {
         namespace_id: &NamespaceId,
         options: &AdvanceRetentionFloorOptions,
     ) -> loonfs::Result<AdvanceRetentionResponse> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = self.namespace_writer(namespace_id).await?;
         self.clock
             .past_the_grace_window(namespace.advance_retention_floor_with_options(options))
             .await
@@ -311,17 +311,27 @@ impl TestRuntime {
 
     /// Returns the handle this fixture holds for `namespace_id`, opening it
     /// on first use.
-    pub(crate) fn namespace_writer(
+    pub(crate) async fn namespace_writer(
         &self,
         namespace_id: &NamespaceId,
     ) -> loonfs::Result<Namespace<Writable>> {
-        let mut held = self.namespaces.lock().expect("namespace writer map lock");
-        if let Some(namespace) = held.get(namespace_id) {
-            return Ok(namespace.clone());
+        let held = self
+            .namespaces
+            .lock()
+            .expect("namespace writer map lock")
+            .get(namespace_id)
+            .cloned();
+        if let Some(namespace) = held {
+            return Ok(namespace);
         }
-        let namespace = self.writer.open_namespace(namespace_id)?;
-        held.insert(namespace_id.clone(), namespace.clone());
-        Ok(namespace)
+        let namespace = self.writer.open_namespace(namespace_id).await?;
+        Ok(self
+            .namespaces
+            .lock()
+            .expect("namespace writer map lock")
+            .entry(namespace_id.clone())
+            .or_insert(namespace)
+            .clone())
     }
 
     pub(crate) async fn create_namespace(
@@ -337,7 +347,7 @@ impl TestRuntime {
         absolute_path: &str,
         bytes: &[u8],
     ) -> loonfs::Result<Commit> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = self.namespace_writer(namespace_id).await?;
         namespace.put_file(absolute_path, bytes).await
     }
 
@@ -348,7 +358,7 @@ impl TestRuntime {
         bytes: &[u8],
         options: &PutFileOptions,
     ) -> loonfs::Result<Commit> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = self.namespace_writer(namespace_id).await?;
         namespace
             .put_file_with_options(absolute_path, bytes, options)
             .await
@@ -417,7 +427,8 @@ impl TestRuntime {
         &self,
         namespace_id: &NamespaceId,
     ) -> loonfs::Result<Snapshot> {
-        self.namespace_writer(namespace_id)?
+        self.namespace_writer(namespace_id)
+            .await?
             .create_snapshot_with_options(&loonfs::CreateSnapshotOptions {
                 name: Some("test-snapshot".to_owned()),
                 ..loonfs::CreateSnapshotOptions::default()
@@ -429,7 +440,7 @@ impl TestRuntime {
         &self,
         namespace_id: &NamespaceId,
     ) -> loonfs::Result<loonfs::uploads::DirectPutUploadTarget> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = self.namespace_writer(namespace_id).await?;
         namespace.create_direct_put_upload_target().await
     }
 
@@ -439,7 +450,7 @@ impl TestRuntime {
         upload_id: &UploadId,
         content: loonfs::UploadContentClaim,
     ) -> loonfs::Result<UploadSession> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = self.namespace_writer(namespace_id).await?;
         namespace
             .complete_upload(upload_id, CompleteUploadBody::DirectPut { content })
             .await
@@ -478,7 +489,7 @@ impl TestRuntime {
         options: MaintainMetadataOptions,
     ) -> loonfs::Result<MetadataMaintenanceResponse> {
         block_on(
-            self.namespace_writer(namespace_id)?
+            block_on(self.namespace_writer(namespace_id))?
                 .maintain_metadata_while_due_with_options(
                     &loonfs::MaintenanceCancellation::new(),
                     &options,
@@ -490,7 +501,7 @@ impl TestRuntime {
         &self,
         namespace_id: &NamespaceId,
     ) -> loonfs::Result<FoldWalResponse> {
-        block_on(self.namespace_writer(namespace_id)?.fold_wal())
+        block_on(block_on(self.namespace_writer(namespace_id))?.fold_wal())
     }
 
     pub(crate) fn stat_path_blocking(
@@ -542,7 +553,7 @@ impl TestRuntime {
         namespace_id: &NamespaceId,
         absolute_path: &str,
     ) -> loonfs::Result<Commit> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = block_on(self.namespace_writer(namespace_id))?;
         block_on(namespace.create_directory(absolute_path))
     }
 
@@ -551,7 +562,7 @@ impl TestRuntime {
         namespace_id: &NamespaceId,
         absolute_path: &str,
     ) -> loonfs::Result<Commit> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = block_on(self.namespace_writer(namespace_id))?;
         block_on(namespace.delete_path(absolute_path))
     }
 
@@ -561,7 +572,7 @@ impl TestRuntime {
         absolute_path: &str,
         options: &DeleteOptions,
     ) -> loonfs::Result<Commit> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = block_on(self.namespace_writer(namespace_id))?;
         block_on(namespace.delete_path_with_options(absolute_path, options))
     }
 
@@ -571,7 +582,7 @@ impl TestRuntime {
         source_path: &str,
         destination_path: &str,
     ) -> loonfs::Result<Commit> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = block_on(self.namespace_writer(namespace_id))?;
         block_on(namespace.move_path(source_path, destination_path))
     }
 
@@ -581,7 +592,7 @@ impl TestRuntime {
         source_path: &str,
         destination_path: &str,
     ) -> loonfs::Result<Commit> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = block_on(self.namespace_writer(namespace_id))?;
         block_on(namespace.copy_path(source_path, destination_path))
     }
 
@@ -589,7 +600,7 @@ impl TestRuntime {
         &self,
         namespace_id: &NamespaceId,
     ) -> loonfs::Result<UploadSession> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = block_on(self.namespace_writer(namespace_id))?;
         block_on(namespace.create_upload())
     }
 
@@ -599,7 +610,7 @@ impl TestRuntime {
         upload_id: &UploadId,
         bytes: &[u8],
     ) -> loonfs::Result<UploadSession> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = block_on(self.namespace_writer(namespace_id))?;
         block_on(namespace.put_upload_content(upload_id, bytes))
     }
 
@@ -608,7 +619,7 @@ impl TestRuntime {
         namespace_id: &NamespaceId,
         upload_id: &UploadId,
     ) -> loonfs::Result<UploadSession> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = block_on(self.namespace_writer(namespace_id))?;
         block_on(namespace.complete_upload(upload_id, CompleteUploadBody::ServiceProxied {}))
             .map(|completed| completed.response)
     }
@@ -618,7 +629,7 @@ impl TestRuntime {
         namespace_id: &NamespaceId,
         request: CommitIntent,
     ) -> loonfs::Result<Commit> {
-        let namespace = self.namespace_writer(namespace_id)?;
+        let namespace = block_on(self.namespace_writer(namespace_id))?;
         block_on(namespace.commit(request))
     }
 
@@ -627,7 +638,7 @@ impl TestRuntime {
         namespace_id: &NamespaceId,
         requests: Vec<CommitIntent>,
     ) -> Vec<loonfs::Result<Commit>> {
-        let namespace = match self.namespace_writer(namespace_id) {
+        let namespace = match block_on(self.namespace_writer(namespace_id)) {
             Ok(namespace) => namespace,
             Err(error) => return requests.iter().map(|_| Err(error.clone())).collect(),
         };

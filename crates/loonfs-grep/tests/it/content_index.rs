@@ -91,6 +91,7 @@ impl ContentFixture {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         let maintenance = writer.clone();
         Self {
@@ -212,6 +213,7 @@ impl ContentFixture {
     pub(crate) async fn build_step(&self) -> GrepBuildOutcome {
         self.host
             .steps_of(&self.namespace_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await
             .expect("grep build step")
@@ -224,6 +226,7 @@ impl ContentFixture {
     ) -> GrepReorganizeOutcome {
         self.host
             .steps_of(&self.namespace_id, 0)
+            .await
             .reorganize_step(policy)
             .await
             .expect("grep reorganize step")
@@ -355,6 +358,7 @@ impl ContentFixture {
     pub(crate) async fn advance_retention_floor(&self) -> CommitSeq {
         self.maintenance
             .open_namespace(&self.namespace_id)
+            .await
             .expect("open namespace")
             .maintain_metadata_while_due_with_options(
                 &loonfs::MaintenanceCancellation::new(),
@@ -367,6 +371,7 @@ impl ContentFixture {
         self.clock.advance_ms(loonfs::GC_GRACE_WINDOW_MS);
         self.maintenance
             .open_namespace(&self.namespace_id)
+            .await
             .expect("open namespace")
             .advance_retention_floor()
             .await

@@ -43,10 +43,7 @@ fn a_created_snapshot_is_listed_with_its_expiry() {
 
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace = block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
     fs.put_file_blocking(&namespace_id, "/docs/hello.txt", b"hello")
         .expect("put file");
 
@@ -96,6 +93,7 @@ async fn snapshot_create_recovers_a_record_write_with_an_ambiguous_outcome() {
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     store.fail_next(1);
 
@@ -140,6 +138,7 @@ async fn snapshot_extension_recovers_a_record_write_with_an_ambiguous_outcome() 
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let snapshot = namespace
         .create_snapshot_with_options(&CreateSnapshotOptions {
@@ -186,6 +185,7 @@ async fn a_snapshot_delete_succeeds_after_an_uncertain_write() {
     let namespace = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let snapshot = namespace
         .create_snapshot_with_options(&loonfs::CreateSnapshotOptions {
@@ -270,7 +270,10 @@ async fn a_deleted_namespace_keeps_its_snapshot_inventory_and_snapshot_delete() 
         .await
         .expect("build deleting writer")
         .with_actor(loonfs_test_support::test_actor());
-    let namespace = deleter.open_namespace(&source).expect("open namespace");
+    let namespace = deleter
+        .open_namespace(&source)
+        .await
+        .expect("open namespace");
     namespace.delete().await.expect("delete source namespace");
 
     let observer = LoonFs::builder_with_store(store, loonfs::Context::Service)
@@ -296,7 +299,10 @@ async fn a_deleted_namespace_keeps_its_snapshot_inventory_and_snapshot_delete() 
         .iter()
         .any(|record| record.snapshot_id == fork_snapshot_id));
 
-    let namespace = observer.open_namespace(&source).expect("open namespace");
+    let namespace = observer
+        .open_namespace(&source)
+        .await
+        .expect("open namespace");
     let deleted = namespace
         .delete_snapshot(&snapshot.snapshot_id)
         .await
@@ -342,7 +348,10 @@ async fn snapshot_lookups_refuse_a_deleted_namespace_and_a_missing_one() {
         .create_namespace(&source)
         .await
         .expect("create namespace");
-    let namespace = deleter.open_namespace(&source).expect("open namespace");
+    let namespace = deleter
+        .open_namespace(&source)
+        .await
+        .expect("open namespace");
     let snapshot = namespace
         .create_snapshot()
         .await
@@ -405,7 +414,10 @@ async fn an_expired_snapshot_is_not_found_and_not_listed_but_stays_in_the_invent
         .create_namespace(&source)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(&source).expect("open namespace");
+    let namespace = writer
+        .open_namespace(&source)
+        .await
+        .expect("open namespace");
     namespace
         .put_file("/file", b"captured")
         .await
@@ -489,7 +501,10 @@ async fn shared_read_options_select_the_snapshot_for_paths_and_inodes() {
         .create_namespace(&namespace)
         .await
         .expect("namespace");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     let replace = loonfs::PutFileOptions {
         behavior: loonfs::DestinationBehavior::Replace,
         ..Default::default()
@@ -564,7 +579,10 @@ async fn reads_through_a_snapshot_view_read_the_captured_state() {
         .create_namespace(&namespace)
         .await
         .expect("namespace");
-    let namespace_writer = writer.open_namespace(&namespace).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
     namespace_writer
         .put_file("/file", b"before")
         .await
@@ -676,6 +694,7 @@ async fn a_fork_point_snapshot_reads_a_revision_that_the_sources_tail_replaced()
     // The source folds its tail, then a later revision, so the compaction
     // has two runs to combine.
     fs.namespace_writer(&source)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -686,6 +705,7 @@ async fn a_fork_point_snapshot_reads_a_revision_that_the_sources_tail_replaced()
     // The floor advances to the folded head, so the later revision is folded
     // first, and the compaction keeps only that revision.
     fs.namespace_writer(&source)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -693,7 +713,7 @@ async fn a_fork_point_snapshot_reads_a_revision_that_the_sources_tail_replaced()
     fs.advance_retention_floor(&source)
         .await
         .expect("advance the floor to the head");
-    compact_until_done(&fs.namespace_writer(&source).expect("open namespace")).await;
+    compact_until_done(&fs.namespace_writer(&source).await.expect("open namespace")).await;
 
     // A fresh reader reads the compacted manifest instead of a cached view.
     let reader = loonfs::test_support::fresh_reader(store(temp_dir.path())).await;
@@ -759,6 +779,7 @@ async fn a_handle_without_a_session_uploads_and_edits_snapshots() {
     let snapshot = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .create_snapshot_with_options(&CreateSnapshotOptions {
             name: None,
@@ -831,6 +852,7 @@ async fn a_handle_without_a_session_snapshots_a_folded_head_only() {
     let writer = fs
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     writer.create_directory("/docs").await.expect("commit");
     assert!(

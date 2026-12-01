@@ -38,10 +38,8 @@ fn a_commit_request_records_the_actor_of_its_handle() {
     let namespace_id = namespace_id("demo");
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace_writer = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace_writer =
+        block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
 
     let handle_actor = actor("handle-actor");
     block_on(
@@ -74,6 +72,7 @@ async fn a_handle_without_an_actor_reads_and_refuses_a_mutation() {
         .expect("create namespace");
     let namespace = runtime
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     assert_eq!(namespace.actor(), None);
 
@@ -99,10 +98,8 @@ fn embedded_reads_project_commit_attribution_without_rewriting_inode_creation() 
     let namespace = fs.reader.namespace(&namespace_id);
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace_writer = fs
-        .writer
-        .open_namespace(&namespace_id)
-        .expect("open namespace");
+    let namespace_writer =
+        block_on(fs.writer.open_namespace(&namespace_id)).expect("open namespace");
 
     let creator = actor("creator");
     let create = block_on(
@@ -234,10 +231,7 @@ fn attributes_root_forks_and_trash_report_their_row_attribution() {
     let source_namespace = fs.reader.namespace(&source_id);
     fs.create_namespace_blocking(&source_id)
         .expect("create namespace");
-    let namespace = fs
-        .writer
-        .open_namespace(&source_id)
-        .expect("open namespace");
+    let namespace = block_on(fs.writer.open_namespace(&source_id)).expect("open namespace");
     let root = fs.stat_path_blocking(&source_id, "/").expect("stat root");
     assert_eq!(root.created_by, ActorId::loonfs());
     let root_attributes = root.attributes.expect("root attributes projection");
@@ -312,7 +306,7 @@ fn attributes_root_forks_and_trash_report_their_row_attribution() {
     fs.advance_retention_floor_blocking(&source_id)
         .expect("advance retention");
     let trash_creator = actor("trash-creator");
-    let namespace = fs.namespace_writer(&source_id).expect("open namespace");
+    let namespace = block_on(fs.namespace_writer(&source_id)).expect("open namespace");
     block_on(
         namespace
             .with_actor(trash_creator.clone())

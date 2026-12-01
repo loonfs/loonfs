@@ -94,6 +94,7 @@ async fn content_prepared_and_never_published_is_reclaimed_at_the_grace_window()
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     // A published file: a revision keeps its content while the prepared
     // object is deleted once it's older than the grace window.
@@ -136,6 +137,7 @@ async fn a_published_put_keeps_its_content() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .put_file("/docs/kept.txt", b"kept")
@@ -182,6 +184,7 @@ async fn a_conflicting_upload_is_reclaimed_and_the_published_content_survives() 
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let options = || {
         let mut options = PutFileOptions::default();
@@ -254,6 +257,7 @@ async fn staging_that_fails_leaves_no_upload_record() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     failing.fail_all();
@@ -291,6 +295,7 @@ async fn a_put_writes_one_content_object_and_no_upload_record() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     recorded.reset();

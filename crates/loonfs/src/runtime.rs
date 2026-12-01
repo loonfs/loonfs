@@ -301,7 +301,7 @@ impl LoonFs<Writable> {
     /// while a fenced session finishes its work. Once that work ends, opening
     /// starts a new session even if clones of the old session still exist.
     /// Fails with `shutting_down` after shutdown begins.
-    pub fn open_namespace(&self, namespace_id: &NamespaceId) -> Result<Namespace<Writable>> {
+    pub async fn open_namespace(&self, namespace_id: &NamespaceId) -> Result<Namespace<Writable>> {
         trace::in_operation_sync(
             operation_span!(self.core, "open_namespace", namespace_id),
             || {
@@ -667,7 +667,10 @@ mod tests {
                 .await
                 .expect("create namespace");
         }
-        let source = runtime.open_namespace(&source_id).expect("open source");
+        let source = runtime
+            .open_namespace(&source_id)
+            .await
+            .expect("open source");
         source
             .put_file("/file.txt", b"body")
             .await
@@ -717,7 +720,10 @@ mod tests {
             .create_namespace(&source_id)
             .await
             .expect("create the source");
-        let source = runtime.open_namespace(&source_id).expect("open the source");
+        let source = runtime
+            .open_namespace(&source_id)
+            .await
+            .expect("open the source");
         source
             .put_file("/file.txt", b"body")
             .await
@@ -817,6 +823,7 @@ mod tests {
         source
             .runtime
             .open_namespace(&namespace_id("source"))
+            .await
             .expect("open the source")
             .fold_wal()
             .await
@@ -878,6 +885,7 @@ mod tests {
             .expect("create namespace");
         writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .put_file("/file.txt", b"body")
             .await
@@ -949,6 +957,7 @@ mod tests {
                 .await;
         let namespace = runtime
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
 
         // Park a publication so the shutdown's publication drain is still

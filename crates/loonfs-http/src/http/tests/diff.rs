@@ -35,6 +35,7 @@ async fn fixture() -> Fixture {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id("demo"))
+        .await
         .expect("open namespace");
     let from_seq = namespace
         .put_file("/a.txt", b"one")

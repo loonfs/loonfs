@@ -32,6 +32,7 @@ async fn fork(fixture: &ContentFixture) -> (NamespaceId, Namespace<Writable>) {
         .host
         .writer
         .open_namespace(&fork_id)
+        .await
         .expect("open the fork");
     (fork_id, handle)
 }
@@ -98,6 +99,7 @@ async fn a_fork_answers_from_the_inherited_index_before_any_step() {
         fixture
             .host
             .steps_of(&fork_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await,
         Ok(GrepBuildOutcome::Indexed {
@@ -151,6 +153,7 @@ async fn the_gap_below_the_fork_point_is_read_through_the_fork_snapshot() {
         match fixture
             .host
             .steps_of(&fork_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await
             .expect("fork build step")
@@ -239,6 +242,7 @@ async fn a_fork_reads_the_gap_and_then_its_own_commits() {
         match fixture
             .host
             .steps_of(&fork_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await
             .expect("fork build step")
@@ -290,6 +294,7 @@ async fn a_fork_restarts_an_inherited_backfill_and_keeps_its_segments() {
     fixture
         .host
         .steps_of(&fixture.namespace_id, 0)
+        .await
         .build_step(one_file)
         .await
         .expect("index one file");
@@ -304,7 +309,7 @@ async fn a_fork_restarts_an_inherited_backfill_and_keeps_its_segments() {
     let fork_head = control::head(&fixture.store, &fork_id).await.seq;
     fixture.content_reads();
     assert_matches!(
-        fixture.host.steps_of(&fork_id, 0).build_step(one_file).await,
+        fixture.host.steps_of(&fork_id, 0).await.build_step(one_file).await,
         Ok(GrepBuildOutcome::BackfillRestarted { captured_seq }) if captured_seq == fork_head
     );
     let restarted = entry(&fixture, &fork_id).await;
@@ -369,6 +374,7 @@ async fn a_forks_first_step_clears_an_inherited_reorganization() {
         fixture
             .host
             .steps_of(&fork_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await,
         Ok(GrepBuildOutcome::UpToDate { .. })
@@ -382,6 +388,7 @@ async fn a_forks_first_step_clears_an_inherited_reorganization() {
             fixture
                 .host
                 .steps_of(&fork_id, 0)
+                .await
                 .reorganize_step(small_steps)
                 .await
                 .expect("fork reorganize step"),
@@ -453,7 +460,7 @@ async fn a_forks_restart_publishes_after_clearing_an_inherited_reorganization() 
         .put_file("/own.txt", b"both needle in the fork\n")
         .await
         .expect("write the fork");
-    let mut steps = fixture.host.steps_of(&fork_id, u64::MAX);
+    let mut steps = fixture.host.steps_of(&fork_id, u64::MAX).await;
     assert_matches!(
         steps.build_step(GramIndexBuildPolicy::default()).await,
         Ok(GrepBuildOutcome::BackfillRestarted { .. })

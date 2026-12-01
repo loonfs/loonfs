@@ -55,6 +55,7 @@ async fn written_file(
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .put_file_with_options(
@@ -222,6 +223,7 @@ async fn historical_and_snapshot_reads_stream_the_selected_revision() {
     let namespace_writer = runtime
         .writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let snapshot = namespace_writer
         .create_snapshot_with_options(&loonfs::CreateSnapshotOptions {

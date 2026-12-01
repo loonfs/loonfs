@@ -51,7 +51,7 @@ async fn created(name: &str) -> Created {
     let namespace_id = namespace_id(name);
     let a = runtime(&store, &format!("{name}-a")).await;
     a.create_namespace(&namespace_id).await.expect("create");
-    let handle = a.open_namespace(&namespace_id).expect("open");
+    let handle = a.open_namespace(&namespace_id).await.expect("open");
     handle.put_file("/a", b"a").await.expect("write");
     Created {
         recording,
@@ -126,7 +126,10 @@ async fn a_clone_of_a_closed_session_publishes_nothing_and_claims_nothing() {
     assert_eq!(error.code(), ErrorCode::WriterSessionClosed);
     assert!(recording.take().is_empty(), "nothing is sent to the store");
 
-    let reopened = a.open_namespace(&namespace_id).expect("a new session");
+    let reopened = a
+        .open_namespace(&namespace_id)
+        .await
+        .expect("a new session");
     reopened
         .put_file("/b", b"b")
         .await
@@ -158,6 +161,7 @@ async fn a_clear_of_the_window_after_a_takeover_is_fenced_and_its_retry_clears_i
     assert!(a_session.has_current_writer_position());
     let b = runtime(&store, "window-takeover-b").await;
     b.open_namespace(&namespace_id)
+        .await
         .expect("open on b")
         .set_retention_window(Some(RetentionWindow::new(DAY_MS).expect("window")))
         .await
@@ -174,6 +178,7 @@ async fn a_clear_of_the_window_after_a_takeover_is_fenced_and_its_retry_clears_i
     drop(a_session);
     a.wait_for_ended_session(&namespace_id).await;
     a.open_namespace(&namespace_id)
+        .await
         .expect("a new session")
         .set_retention_window(None)
         .await
@@ -211,6 +216,7 @@ async fn an_extension_basis_of_another_namespace_is_refused_before_a_claim() {
     for target_id in [&other, &fork] {
         let target = a
             .open_namespace(target_id)
+            .await
             .expect("open the other namespace");
         recording.reset();
         let name = loonfs::engine::ExtensionName::parse("grep").expect("name");
@@ -258,6 +264,7 @@ async fn an_advance_after_another_runtimes_deletion_returns_writer_fenced() {
     assert!(handle.has_current_writer_position());
     let b = runtime(&store, "advance-deleted-b").await;
     b.open_namespace(&namespace_id)
+        .await
         .expect("open on b")
         .delete()
         .await
@@ -306,7 +313,7 @@ async fn gated(name: &str, family: fn(&NamespaceId) -> String) -> Gated {
     let clock = Arc::new(ManualClock::at_system_time());
     let a = clocked_runtime(&store, &clock, &format!("{name}-a")).await;
     a.create_namespace(&namespace_id).await.expect("create");
-    let handle = a.open_namespace(&namespace_id).expect("open");
+    let handle = a.open_namespace(&namespace_id).await.expect("open");
     handle
         .put_file("/a", b"a")
         .await
@@ -407,7 +414,10 @@ async fn a_deletion_whose_fold_loses_to_another_writers_fold_is_fenced() {
         ended = &mut deletion => panic!("the deletion ended before its fold's put: {ended:?}"),
         () = gated.gate.wait_until_blocked() => {}
     }
-    let b_session = b.open_namespace(&gated.namespace_id).expect("open on b");
+    let b_session = b
+        .open_namespace(&gated.namespace_id)
+        .await
+        .expect("open on b");
     b_session
         .put_file("/b", b"b")
         .await
@@ -450,6 +460,7 @@ async fn an_advance_whose_floor_manifest_put_follows_a_deletion_is_fenced() {
         () = gated.gate.wait_until_blocked() => {}
     }
     b.open_namespace(&gated.namespace_id)
+        .await
         .expect("open on b")
         .delete()
         .await
@@ -494,7 +505,10 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
             () = gated.gate.wait_until_blocked() => {}
         }
         let b = clocked_runtime(&gated.store, &gated.clock, &format!("{name}-b")).await;
-        let on_b = b.open_namespace(&gated.namespace_id).expect("open on b");
+        let on_b = b
+            .open_namespace(&gated.namespace_id)
+            .await
+            .expect("open on b");
         let close = async {
             if !fenced {
                 gated.handle.clone().close().await;
@@ -562,7 +576,7 @@ async fn a_window_change_that_changes_nothing_claims_nothing_without_a_position(
     let store: SharedObjectStore = recording.clone();
     let before = current_manifest(&store, &namespace_id).await;
     let b = runtime(&store, "unchanged-window-b").await;
-    let b_session = b.open_namespace(&namespace_id).expect("open on b");
+    let b_session = b.open_namespace(&namespace_id).await.expect("open on b");
     recording.reset();
     let unchanged = b_session
         .set_retention_window(None)
@@ -716,6 +730,7 @@ async fn an_advance_whose_fold_loses_to_another_writers_claim_is_fenced() {
     }
     let b = clocked_runtime(&gated.store, &gated.clock, "claim-during-advance-b").await;
     b.open_namespace(&gated.namespace_id)
+        .await
         .expect("open on b")
         .put_file("/c", b"c")
         .await

@@ -48,6 +48,7 @@ async fn a_request_sent_again_replays_a_published_commit_after_its_content_proof
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let publisher = namespace.session().publisher.clone();
     let live_context = loonfs_core::test_support::manifest_context(&store, &namespace_id).await;

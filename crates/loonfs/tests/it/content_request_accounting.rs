@@ -168,7 +168,10 @@ async fn build_initialized_writer(
         .create_namespace(namespace_id)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     namespace
         .create_directory("/catalog-warmup")
         .await
@@ -238,6 +241,7 @@ async fn prepare_content_performs_one_content_put_and_no_reads() {
     let namespace = harness
         .writer
         .open_namespace(&harness.namespace_id)
+        .await
         .expect("open namespace");
     let bytes = b"parallel preparation primitive";
     harness.recording.reset();
@@ -277,12 +281,18 @@ async fn independent_namespaces_sharing_a_store_reject_each_others_prepared_cont
     let source = NamespaceId::parse("shared-source").expect("source namespace id");
     let target = NamespaceId::parse("shared-target").expect("target namespace id");
     let writer = build_initialized_writer(store.clone(), &source, "shared-store-writer").await;
-    let source_writer = writer.open_namespace(&source).expect("open namespace");
+    let source_writer = writer
+        .open_namespace(&source)
+        .await
+        .expect("open namespace");
     writer
         .create_namespace(&target)
         .await
         .expect("create independent target namespace");
-    let target_writer = writer.open_namespace(&target).expect("open namespace");
+    let target_writer = writer
+        .open_namespace(&target)
+        .await
+        .expect("open namespace");
 
     target_writer
         .create_directory("/catalog-warmup")
@@ -312,7 +322,10 @@ async fn fork_and_source_reject_each_others_prepared_content() {
     let source = NamespaceId::parse("fork-source").expect("source namespace id");
     let fork = NamespaceId::parse("fork-target").expect("fork namespace id");
     let writer = build_initialized_writer(store, &source, "fork-sharing-writer").await;
-    let source_writer = writer.open_namespace(&source).expect("open namespace");
+    let source_writer = writer
+        .open_namespace(&source)
+        .await
+        .expect("open namespace");
     let prepared_for_fork = source_writer
         .prepare_content(b"prepared before fork")
         .await
@@ -321,7 +334,7 @@ async fn fork_and_source_reject_each_others_prepared_content() {
         .fork_namespace(&source, &fork)
         .await
         .expect("fork namespace");
-    let fork_writer = writer.open_namespace(&fork).expect("open namespace");
+    let fork_writer = writer.open_namespace(&fork).await.expect("open namespace");
     fork_writer
         .create_directory("/fork-catalog-warmup")
         .await
@@ -356,6 +369,7 @@ async fn proxied_upload_completion_proof_publishes_without_additional_content_io
     let namespace = harness
         .writer
         .open_namespace(&harness.namespace_id)
+        .await
         .expect("open namespace");
     let bytes = b"service proxied upload";
     let begin = namespace.create_upload().await.expect("begin upload");
@@ -412,6 +426,7 @@ async fn proxied_upload_calls_take_the_read_context_from_the_writer_position() {
     let namespace = harness
         .writer
         .open_namespace(&harness.namespace_id)
+        .await
         .expect("open namespace");
     let namespace_prefix = format!("namespaces/{}/", harness.namespace_id.as_str());
     let assert_call = |content: OperationCounts, other: OperationCounts| {
@@ -492,6 +507,7 @@ async fn direct_put_completion_avoids_blob_get_and_prepared_publish_uses_no_cont
     let namespace = harness
         .writer
         .open_namespace(&harness.namespace_id)
+        .await
         .expect("open namespace");
     let bytes = b"direct provider upload";
     let begin = namespace
@@ -564,6 +580,7 @@ async fn an_unprepared_external_ref_fails_typed_without_content_io() {
             let namespace = harness
                 .writer
                 .open_namespace(&harness.namespace_id)
+                .await
                 .expect("open namespace");
             if behavior == DestinationBehavior::Replace {
                 namespace
@@ -609,6 +626,7 @@ async fn prepared_commit_after_concurrent_preparations_uses_no_publication_conte
     let namespace = harness
         .writer
         .open_namespace(&harness.namespace_id)
+        .await
         .expect("open namespace");
     let preparations = [
         b"first prepared content" as &'static [u8],
@@ -672,6 +690,7 @@ async fn restore_revision_uses_retained_metadata_without_content_io() {
     let namespace = harness
         .writer
         .open_namespace(&harness.namespace_id)
+        .await
         .expect("open namespace");
     let first = b"first revision";
     namespace
@@ -724,6 +743,7 @@ async fn commit_id_replay_performs_no_content_operations() {
     let namespace = harness
         .writer
         .open_namespace(&harness.namespace_id)
+        .await
         .expect("open namespace");
     let original = namespace
         .commit_candidate(CommitCandidate::prepared(intent.clone(), vec![prepared]))
@@ -749,6 +769,7 @@ async fn rejected_preparation_replays_durable_receipt_without_content_operations
     let namespace = harness
         .writer
         .open_namespace(&harness.namespace_id)
+        .await
         .expect("open namespace");
     let original = namespace
         .commit_candidate(CommitCandidate::prepared(intent.clone(), vec![prepared]))
@@ -777,6 +798,7 @@ async fn new_rejected_preparation_fails_before_path_planning_without_content_ope
     let namespace = harness
         .writer
         .open_namespace(&harness.namespace_id)
+        .await
         .expect("open namespace");
     harness.recording.reset();
     let intent = CommitIntent::single(
@@ -824,6 +846,7 @@ async fn in_flight_duplicate_performs_no_additional_content_operations() {
     let writer = build_initialized_writer(store.clone(), &namespace_id, "duplicate-writer").await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let content_ref = loonfs_core::test_support::namespace_store(&store, &namespace_id)
         .store_bytes_as_content(b"duplicate content")
@@ -892,6 +915,7 @@ async fn a_candidate_sent_again_after_a_lost_wal_put_makes_no_content_request() 
     let writer = build_initialized_writer(store.clone(), &namespace_id, "retry-writer").await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let content_ref = loonfs_core::test_support::namespace_store(&store, &namespace_id)
         .store_bytes_as_content(b"retry content")
@@ -933,6 +957,7 @@ async fn mixed_batch_publishes_admitted_put_and_rejects_unprepared_put_without_c
     let writer = build_initialized_writer(store.clone(), &namespace_id, "mixed-writer").await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let content_ref = loonfs_core::test_support::namespace_store(&store, &namespace_id)
         .store_bytes_as_content(b"mixed content")

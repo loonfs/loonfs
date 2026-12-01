@@ -117,6 +117,7 @@ async fn a_fold_moves_the_read_position_to_its_manifest() {
         .expect("a position after a commit");
     let folded = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -166,6 +167,7 @@ async fn an_advance_moves_the_sessions_position_onto_its_manifest() {
         .expect("create");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit = |name: &str| {
         namespace.commit_candidate(CommitCandidate::new(create_directory_request(name, name)))
@@ -174,6 +176,7 @@ async fn an_advance_moves_the_sessions_position_onto_its_manifest() {
     let maintenance = writer.clone();
     maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -182,6 +185,7 @@ async fn an_advance_moves_the_sessions_position_onto_its_manifest() {
     clock.advance_ms(crate::GC_GRACE_WINDOW_MS);
     let advanced = maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .advance_retention_floor()
         .await
@@ -445,6 +449,7 @@ async fn a_read_position_that_cannot_follow_a_publication_is_removed_by_the_next
         .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(namespace.id())
+        .await
         .expect("open namespace")
         .commit_candidate(CommitCandidate::new(create_directory_request(
             "rival", "rival",
@@ -624,6 +629,7 @@ async fn a_publication_of_the_lane_saves_the_next_reads_check() {
     clock.advance_ms(1_000);
     let published = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .set_retention_window(Some(
             crate::RetentionWindow::new(2 * crate::GC_GRACE_WINDOW_MS)
@@ -670,6 +676,7 @@ async fn a_fenced_session_keeps_no_read_position() {
         .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(namespace.id())
+        .await
         .expect("open namespace")
         .commit_candidate(CommitCandidate::new(create_directory_request(
             "rival", "rival",
@@ -730,6 +737,7 @@ async fn a_read_during_an_explicit_fold_keeps_the_read_position() {
     store.hold_next();
     let handle = maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let (folded, ()) = futures::join!(handle.fold_wal(), async {
         store.wait_until_held().await;
@@ -787,6 +795,7 @@ async fn a_read_during_a_session_fold_keeps_the_read_position() {
     .expect("seed the WAL tail below the fold threshold");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     // The fold waits for a permit until the gate is armed, so the gate holds
     // the answer to the fold's manifest put and nothing else.
@@ -841,9 +850,11 @@ async fn a_fold_that_finds_the_manifest_current_keeps_an_unused_sessions_cached_
         .expect("create");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let folded = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await

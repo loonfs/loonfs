@@ -39,6 +39,7 @@ async fn expire_old(store: &SharedObjectStore) -> (String, String) {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for path in ["/kept.txt", "/old/notes.txt"] {
         namespace.put_file(path, b"one").await.expect("put");

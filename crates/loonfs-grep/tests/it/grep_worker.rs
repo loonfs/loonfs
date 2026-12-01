@@ -153,6 +153,7 @@ async fn grep_worker_lifecycle_backfills_queries_and_disables() {
     };
     let first = host
         .steps_of(&namespace_id, 0)
+        .await
         .build_step(policy)
         .await
         .expect("first backfill page");
@@ -250,10 +251,12 @@ async fn exhausted_run_numbers_fail_as_index_corruption_without_writing_the_mani
 
     for error in [
         host.steps_of(&namespace_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await
             .expect_err("a build cannot allocate a run above the public maximum"),
         host.steps_of(&namespace_id, 0)
+            .await
             .reorganize_step(GramIndexBuildPolicy {
                 max_delta_runs: NonZeroUsize::MIN,
                 ..GramIndexBuildPolicy::default()
@@ -313,6 +316,7 @@ async fn a_retention_gap_restarts_a_fresh_backfill() {
     // read as "my basis is gone" and answer with a whole new attempt.
     let restart = host
         .steps_of(&namespace_id, 0)
+        .await
         .build_step(GramIndexBuildPolicy::default())
         .await
         .expect("gap restart");
@@ -370,6 +374,7 @@ async fn retention_passing_a_backfill_sequence_restarts_the_backfill() {
     };
     let first = host
         .steps_of(&namespace_id, 0)
+        .await
         .build_step(policy)
         .await
         .expect("first backfill page");
@@ -393,6 +398,7 @@ async fn retention_passing_a_backfill_sequence_restarts_the_backfill() {
     // finishing the walk.
     let restarted = host
         .steps_of(&namespace_id, 0)
+        .await
         .build_step(policy)
         .await
         .expect("restart the backfill");
@@ -508,6 +514,7 @@ async fn commits_during_backfill_are_indexed_once_by_the_feed_phase() {
     };
     let first = host
         .steps_of(&namespace_id, 0)
+        .await
         .build_step(policy)
         .await
         .expect("first backfill page");
@@ -768,6 +775,7 @@ async fn restoring_a_subtree_deleted_before_backfill_needs_no_rebuild() {
 
     let step = host
         .steps_of(&namespace_id, 0)
+        .await
         .build_step(GramIndexBuildPolicy::default())
         .await
         .expect("build step after restore");
@@ -807,6 +815,7 @@ async fn a_failing_worker_step_never_blocks_a_concurrent_commit() {
     let (build, commit) = tokio::join!(
         async {
             host.steps_of(&namespace_id, 0)
+                .await
                 .build_step(GramIndexBuildPolicy::default())
                 .await
         },
@@ -895,6 +904,7 @@ async fn disable_resets_an_invalid_entry_and_enable_starts_a_new_backfill() {
         .expect("create namespace");
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/reset.txt", b"reset needle\n")
         .await
@@ -973,6 +983,7 @@ async fn enable_and_disable_refuse_an_entry_of_another_version_and_leave_it() {
         .expect("create namespace");
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .put_file("/kept.txt", b"kept needle\n")
         .await
@@ -1262,10 +1273,12 @@ async fn grep_worker_pins_reorganized_tail_and_pagination_results() {
             .await
             .expect("write indexed file");
         host.steps_of(&namespace_id, 0)
+            .await
             .build_step(policy)
             .await
             .expect("new build");
         host.steps_of(&namespace_id, 0)
+            .await
             .reorganize_step(policy)
             .await
             .expect("new reorganization");
@@ -1419,7 +1432,10 @@ async fn snapshot_backfill_matches_incremental_worker_results() {
 
     for index in 0..5u32 {
         for namespace_id in [&backfill_namespace, &incremental_namespace] {
-            let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+            let namespace = writer
+                .open_namespace(namespace_id)
+                .await
+                .expect("open namespace");
             namespace
                 .put_file(
                     &format!("/file-{index}.txt"),
@@ -1564,6 +1580,7 @@ async fn enable_disable_and_warm_queries_read_and_write_no_grep_object() {
     let host = GrepHost::new(&store).await;
     host.enable_of(&namespace_id).await.expect("enable");
     host.steps_of(&namespace_id, 0)
+        .await
         .build_step(GramIndexBuildPolicy::default())
         .await
         .expect("empty backfill");
@@ -1643,6 +1660,7 @@ async fn grep_filters_candidates_the_subject_cannot_read() {
     .await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let host = GrepHost::new(&store).await;
     for operation in [
@@ -1793,6 +1811,7 @@ async fn a_subject_without_history_follows_a_cursor_over_unchanged_files() {
     .await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let commit = |operation| {
         namespace.commit(
@@ -1911,6 +1930,7 @@ async fn a_direct_build_policy_rejects_oversized_pages_without_panicking() {
     for limit in [loonfs_types::MAX_PAGE_LIMIT as usize + 1, usize::MAX] {
         let error = host
             .steps_of(&namespace_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy {
                 max_files_per_step: nonzero_usize(limit),
                 ..GramIndexBuildPolicy::default()
@@ -1924,6 +1944,7 @@ async fn a_direct_build_policy_rejects_oversized_pages_without_panicking() {
         );
     }
     host.steps_of(&namespace_id, 0)
+        .await
         .build_step(GramIndexBuildPolicy {
             max_files_per_step: nonzero_usize(loonfs_types::MAX_PAGE_LIMIT as usize),
             ..GramIndexBuildPolicy::default()

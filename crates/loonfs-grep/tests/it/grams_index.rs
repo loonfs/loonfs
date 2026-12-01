@@ -178,9 +178,11 @@ async fn a_thousand_file_commit_is_byte_bounded_query_complete_and_crash_resumab
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     host.enable_grep_index(&namespace_id).await.expect("enable");
     host.steps_of(&namespace_id, 0)
+        .await
         .build_step(GramIndexBuildPolicy::default())
         .await
         .expect("materialize empty backfill");
@@ -232,6 +234,7 @@ async fn a_thousand_file_commit_is_byte_bounded_query_complete_and_crash_resumab
     raw_store.inner().reset();
     let first = host
         .steps_of(&namespace_id, 0)
+        .await
         .build_step(policy)
         .await
         .expect("first bounded build");
@@ -297,6 +300,7 @@ async fn a_thousand_file_commit_is_byte_bounded_query_complete_and_crash_resumab
     raw_store.inner().reset();
     let second = resumed_host
         .steps_of(&namespace_id, 0)
+        .await
         .build_step(policy)
         .await
         .expect("resumed bounded build");
@@ -534,6 +538,7 @@ async fn a_failed_candidate_read_surfaces_in_traversal_order() {
         .expect("create namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     // Content IDs are random, so the walk order decides which file plays
     // alpha. Each file has two matches, so a one-match page fills before the
@@ -639,6 +644,7 @@ async fn an_oversized_tail_candidate_is_skipped_without_a_content_read() {
     // alpha reads that object from the store.
     host.maintenance
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -746,6 +752,7 @@ async fn a_query_during_an_incomplete_reorganization_returns_every_match() {
             .await
             .expect("write file");
         host.steps_of(&namespace_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await
             .expect("build delta segment");
@@ -760,6 +767,7 @@ async fn a_query_during_an_incomplete_reorganization_returns_every_match() {
     let gets_before_reorganization = raw_store.count(OperationSelector::Read);
     let reorganization = host
         .steps_of(&namespace_id, 0)
+        .await
         .reorganize_step(reorganize_policy)
         .await
         .expect("partial reorganization");
@@ -819,6 +827,7 @@ async fn a_cold_reorganization_fans_out_its_segment_opens_within_the_io_cap() {
             .expect("write file");
         assert_matches!(
             host.steps_of(&namespace_id, 0)
+                .await
                 .build_step(policy)
                 .await
                 .expect("grep build step"),
@@ -837,6 +846,7 @@ async fn a_cold_reorganization_fans_out_its_segment_opens_within_the_io_cap() {
     assert_matches!(
         reorganizer
             .steps_of(&namespace_id, 0)
+            .await
             .reorganize_step(policy)
             .await
             .expect("grep reorganization step"),

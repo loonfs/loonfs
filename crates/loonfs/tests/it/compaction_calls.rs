@@ -52,7 +52,7 @@ async fn backlog(name: &str) -> Backlog {
         .create_namespace(&namespace_id)
         .await
         .expect("create");
-    let held = runtime.open_namespace(&namespace_id).expect("open");
+    let held = runtime.open_namespace(&namespace_id).await.expect("open");
     let maintenance = runtime.clone();
     // One fold per commit leaves more delta runs than one compaction unit
     // merges.
@@ -62,6 +62,7 @@ async fn backlog(name: &str) -> Backlog {
             .expect("publish");
         maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .fold_wal()
             .await
@@ -105,6 +106,7 @@ async fn a_close_waits_for_a_hosts_compaction_and_cancels_its_unit() {
     let maintenance = backlog.runtime.clone();
     let handle = maintenance
         .open_namespace(backlog.held.id())
+        .await
         .expect("open namespace");
     let call = handle.maintain_metadata_while_due(&cancellation);
     tokio::pin!(call);
@@ -142,6 +144,7 @@ async fn a_hosts_call_whose_session_is_fenced_during_its_unit_returns_writer_fen
     let handle = backlog
         .runtime
         .open_namespace(backlog.held.id())
+        .await
         .expect("open namespace");
     let call = handle.maintain_metadata_while_due(&cancellation);
     tokio::pin!(call);
@@ -157,6 +160,7 @@ async fn a_hosts_call_whose_session_is_fenced_during_its_unit_returns_writer_fen
         .with_actor(loonfs_test_support::test_actor());
     rival
         .open_namespace(backlog.held.id())
+        .await
         .expect("open on the rival")
         .put_file("/rival", b"rival")
         .await
@@ -193,6 +197,7 @@ async fn a_sessions_fold_runs_while_a_hosts_metadata_call_compacts() {
     let maintenance = backlog.runtime.clone();
     let namespace_2 = maintenance
         .open_namespace(backlog.held.id())
+        .await
         .expect("open namespace");
     let call = namespace_2.maintain_metadata_while_due(&cancellation);
     tokio::pin!(call);
@@ -249,6 +254,7 @@ async fn two_metadata_calls_plan_their_units_from_each_others_manifests() {
     let cancellation = MaintenanceCancellation::new();
     let namespace_3 = maintenance
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace");
     let first = namespace_3.maintain_metadata_while_due(&cancellation);
     tokio::pin!(first);
@@ -258,6 +264,7 @@ async fn two_metadata_calls_plan_their_units_from_each_others_manifests() {
     }
     let namespace_4 = maintenance
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace");
     let second = namespace_4.maintain_metadata_while_due(&cancellation);
     let release = async {

@@ -70,7 +70,10 @@ async fn publish_inline(writer: &LoonFs<Writable>, namespace_id: &NamespaceId) -
         .read_only()
         .with_context(subject("administrator").into())
         .namespace(namespace_id);
-    let namespace_writer = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace_writer = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     let options = PutFileOptions::default();
     namespace_writer
         .with_context(subject("administrator").into())
@@ -96,6 +99,7 @@ async fn by_reference_reads_require_publication_in_the_reading_view() {
     let private_ref = publish_inline(&writer, &source).await;
     writer
         .open_namespace(&source)
+        .await
         .expect("open the source")
         .fold_wal()
         .await

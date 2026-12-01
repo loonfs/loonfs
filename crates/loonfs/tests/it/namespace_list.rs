@@ -91,6 +91,7 @@ async fn a_deleted_namespace_is_left_out_and_keeps_its_place_in_the_page() {
             .expect("three namespaces");
     fs.writer
         .open_namespace(&bravo)
+        .await
         .expect("open namespace")
         .delete()
         .await

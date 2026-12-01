@@ -40,6 +40,7 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
             .expect("create namespace");
         writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .update_access(
                 "/",
@@ -72,6 +73,7 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
             .expect("read namespace diagnostics");
         writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open the namespace")
             .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
             .await
@@ -115,6 +117,7 @@ fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         // One fold per commit leaves the delta runs that make a unit due.
         for index in 0..DEFAULT_MAX_DELTA_RUNS.get() {
@@ -189,6 +192,7 @@ fn a_retention_advances_paused_fold_puts_its_manifest_in_a_fold_span() {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         namespace
             .put_file("/note", b"data")
@@ -247,6 +251,7 @@ fn delegated_writer_calls_close_one_operation_span() {
             .expect("create namespace");
         let namespace = writer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace");
         let _setup_log = take_log(&captured);
         namespace

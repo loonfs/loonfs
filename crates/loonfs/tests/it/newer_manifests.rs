@@ -36,6 +36,7 @@ async fn a_read_succeeds_when_every_wal_get_is_followed_by_a_newer_manifest() {
         .expect("namespace");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for index in 0..10 {
         namespace

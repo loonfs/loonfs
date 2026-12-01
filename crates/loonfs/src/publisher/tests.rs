@@ -317,7 +317,10 @@ async fn session_publisher(
         .create_namespace(namespace_id)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     let publisher = namespace.session().publisher.clone();
     (
         TestSession {
@@ -392,7 +395,10 @@ async fn publish_once_into_each(
             .create_namespace(namespace_id)
             .await
             .expect("bootstrap");
-        let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+        let namespace = writer
+            .open_namespace(namespace_id)
+            .await
+            .expect("open namespace");
         namespace
             .commit_candidate(CommitCandidate::new(create_directory_request(
                 "seed", "docs",
@@ -824,6 +830,7 @@ async fn rejected_duplicate_joins_ready_in_flight_primary() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let publisher = namespace.session().publisher.clone();
     let request = create_directory_request("ready-primary", "ready-primary");
@@ -867,6 +874,7 @@ async fn ready_duplicate_joins_rejected_in_flight_primary() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let publisher = namespace.session().publisher.clone();
     let request = create_directory_request("rejected-primary", "rejected-primary");
@@ -1267,6 +1275,7 @@ async fn a_sequential_follow_up_publishes_at_once() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     for (commit_id, directory) in [("first", "first"), ("second", "second"), ("first", "first")] {
         loonfs_test_support::clock::bounded(
@@ -1481,6 +1490,7 @@ async fn publisher_batches_concurrent_distinct_commits_into_one_wal_object() {
         .expect("bootstrap");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     // Hold the cold publication in flight so both concurrent submissions are
@@ -1598,6 +1608,7 @@ async fn publisher_batches_plain_and_prepared_mutations_together() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let upload = namespace.create_upload().await.expect("begin upload");
     let staged = namespace
@@ -1722,6 +1733,7 @@ async fn registry_close_admission_refuses_new_work_while_admitted_work_drains() 
     let registry = writer.mode.publisher.clone();
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     // An admitted publication blocks at its WAL put...
@@ -1791,6 +1803,7 @@ async fn worker_survives_panic_and_processes_later_queue_items() {
     let registry = writer.mode.publisher.clone();
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     store.arm_blocking_panic();
@@ -1880,6 +1893,7 @@ async fn a_contained_panic_drops_the_view_and_the_next_read_loads_the_namespace(
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -1961,6 +1975,7 @@ async fn a_first_commit_that_panics_after_its_put_drops_the_cached_head() {
     );
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     store.arm_panic_after_put();
     let error = namespace
@@ -2032,6 +2047,7 @@ async fn a_first_commit_with_an_unknown_outcome_drops_the_cached_head() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     armed.store(true, AtomicOrdering::SeqCst);
     let error = namespace
@@ -2075,6 +2091,7 @@ async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_co
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace
         .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -2169,6 +2186,7 @@ async fn the_queue_depth_gauge_sums_the_queues_of_every_namespace() {
         namespaces.push(
             writer
                 .open_namespace(&namespace_id)
+                .await
                 .expect("open namespace"),
         );
     }
@@ -2319,6 +2337,7 @@ async fn a_recorder_may_read_the_session_status_while_the_queue_depth_is_reporte
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     *namespace_slot.lock().expect("namespace lock") = Some(namespace.clone());
 
@@ -2368,6 +2387,7 @@ async fn a_fold_with_no_read_cache_moves_the_position_to_its_manifest() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         store.as_ref(),
@@ -2436,6 +2456,7 @@ async fn a_runtime_fold_materializes_inline_content_and_reanchors_to_an_empty_ta
         .expect("namespace");
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         store.as_ref(),
@@ -2553,6 +2574,7 @@ async fn a_failed_fold_keeps_the_position_until_the_next_fold() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         failing.as_ref(),
@@ -2637,6 +2659,7 @@ async fn a_panicked_fold_drops_the_position_and_the_session_keeps_publishing() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         store.as_ref(),
@@ -2752,10 +2775,15 @@ async fn wal_folds_share_the_writer_concurrency_bound() {
         .await
         .expect("seed the WAL tail below the fold threshold");
     }
-    let namespace_writers = namespaces
-        .iter()
-        .map(|namespace_id| writer.open_namespace(namespace_id).expect("open namespace"))
-        .collect::<Vec<_>>();
+    let mut namespace_writers = Vec::new();
+    for namespace_id in &namespaces {
+        namespace_writers.push(
+            writer
+                .open_namespace(namespace_id)
+                .await
+                .expect("open namespace"),
+        );
+    }
     blocking.block_next();
     blocking.inner().block_next();
     blocking.inner().inner().block_next();
@@ -2844,8 +2872,14 @@ async fn a_late_fold_does_not_republish_an_already_folded_tail() {
         .await
         .expect("seed the WAL tail below the fold threshold");
     }
-    let namespace_writer_a = writer.open_namespace(&namespace_a).expect("open namespace");
-    let namespace_writer_b = writer.open_namespace(&namespace_b).expect("open namespace");
+    let namespace_writer_a = writer
+        .open_namespace(&namespace_a)
+        .await
+        .expect("open namespace");
+    let namespace_writer_b = writer
+        .open_namespace(&namespace_b)
+        .await
+        .expect("open namespace");
     recording.inner().block_next();
     namespace_writer_a
         .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -2864,6 +2898,7 @@ async fn a_late_fold_does_not_republish_an_already_folded_tail() {
         async move {
             maintenance
                 .open_namespace(&namespace_b)
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await
@@ -2920,7 +2955,7 @@ async fn a_metadata_call_with_nothing_to_fold_takes_no_fold_permit() {
         .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
-    let namespace = writer.open_namespace(&namespace_id).expect("open");
+    let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     namespace
         .put_file("/note", b"body")
         .await
@@ -2931,6 +2966,7 @@ async fn a_metadata_call_with_nothing_to_fold_takes_no_fold_permit() {
         Duration::from_secs(10),
         maintenance
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .maintain_metadata_while_due(&crate::MaintenanceCancellation::new()),
     )
@@ -2972,6 +3008,7 @@ async fn successful_delete_waits_for_fold_before_evicting_the_namespace_publishe
     let registry = writer.mode.publisher.clone();
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     loonfs_core::test_support::NamespaceFixture::new(
         blocking.inner(),
@@ -3050,6 +3087,7 @@ async fn successful_delete_waits_for_fold_before_evicting_the_namespace_publishe
     // on the durable tombstone instead of the fast in-memory flag.
     let reopened = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("reopen namespace");
     assert!(!std::ptr::eq(reopened.session(), namespace.session()));
     let late = reopened
@@ -3104,9 +3142,12 @@ async fn a_deletion_waiting_for_a_fold_permit_leaves_other_namespaces_committing
     .append_wal_objects(FOLD_AT_WAL_OBJECTS.get() - 1)
     .await
     .expect("seed the WAL tail below the fold threshold");
-    let writer_folding = writer.open_namespace(&folding).expect("open namespace");
-    let writer_a = writer.open_namespace(&a).expect("open namespace");
-    let writer_b = writer.open_namespace(&b).expect("open namespace");
+    let writer_folding = writer
+        .open_namespace(&folding)
+        .await
+        .expect("open namespace");
+    let writer_a = writer.open_namespace(&a).await.expect("open namespace");
+    let writer_b = writer.open_namespace(&b).await.expect("open namespace");
     blocking.block_next();
     writer_folding
         .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -3158,6 +3199,7 @@ async fn close_admission_refuses_without_creating_publishers() {
     writer.close_admission();
     let refused = writer
         .open_namespace(&namespace_id)
+        .await
         .expect_err("closed registry refuses to open a session");
     assert_eq!(refused.code(), ErrorCode::ShuttingDown);
     assert!(registry.shared.lock_state().sessions.is_empty());
@@ -3177,6 +3219,7 @@ async fn a_deletion_that_runs_when_admission_closes_publishes_and_is_terminal() 
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     // A publication parks at its WAL put with the engine locked, so the
@@ -3388,6 +3431,7 @@ async fn a_writer_keeps_its_tail_out_of_the_read_cache() {
     commit("before-fold").await.expect("commit before the fold");
     writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .fold_wal()
         .await
@@ -3483,6 +3527,7 @@ async fn a_quiet_writer_commits_without_replaying_its_tail() {
         .expect("bootstrap");
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
 
     let quiet_ms = 60 * 60 * 1000;
@@ -3600,8 +3645,8 @@ async fn registry_shares_admission_and_publication_slots_after_caller_cancellati
         writer.create_namespace(namespace).await.expect("bootstrap");
     }
     let registry = writer.mode.publisher.clone();
-    let writer_a = writer.open_namespace(&a).expect("open namespace");
-    let writer_b = writer.open_namespace(&b).expect("open namespace");
+    let writer_a = writer.open_namespace(&a).await.expect("open namespace");
+    let writer_b = writer.open_namespace(&b).await.expect("open namespace");
     store.block_next();
     let first = {
         let writer_a = writer_a.clone();

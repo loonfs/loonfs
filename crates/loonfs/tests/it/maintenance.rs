@@ -136,7 +136,10 @@ async fn namespace_diagnostics_count_unexpired_snapshots_only() {
         .create_namespace(&source)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(&source).expect("open namespace");
+    let namespace = writer
+        .open_namespace(&source)
+        .await
+        .expect("open namespace");
     for ttl_ms in [
         None,
         std::num::NonZeroU64::new(1_000),
@@ -219,10 +222,7 @@ fn namespace_diagnostics_and_step_reject_a_namespace_whose_manifests_are_gone() 
     let deleted_namespace = NamespaceId::parse("deleted").expect("namespace id");
     fs.create_namespace_blocking(&deleted_namespace)
         .expect("create namespace for deletion");
-    let namespace = fs
-        .writer
-        .open_namespace(&deleted_namespace)
-        .expect("open namespace");
+    let namespace = block_on(fs.writer.open_namespace(&deleted_namespace)).expect("open namespace");
     block_on(namespace.delete()).expect("delete namespace");
     block_on(fs.maintenance.gc(&deleted_namespace)).expect("GC accepts a deleted namespace");
 }
@@ -364,7 +364,7 @@ fn the_typed_wrappers_are_single_action_steps() {
         .advance_retention_floor_blocking(&namespace_id)
         .expect("advance retention");
     assert_eq!(advanced.retention_floor_seq, snapshot.captured_seq);
-    let handle = fs.namespace_writer(&namespace_id).expect("open namespace");
+    let handle = block_on(fs.namespace_writer(&namespace_id)).expect("open namespace");
     let retention = fs
         .advance_retention_floor_blocking(&namespace_id)
         .expect("retention-only step");
@@ -440,7 +440,7 @@ fn a_standalone_maintenance_drives_metadata_compaction_itself() {
 
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
-    let namespace = fs.namespace_writer(&namespace_id).expect("open namespace");
+    let namespace = block_on(fs.namespace_writer(&namespace_id)).expect("open namespace");
     let compaction =
         block_on(namespace.maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new()))
             .expect("compact an empty namespace");
@@ -565,7 +565,10 @@ async fn a_second_collection_reads_no_completed_session_record() {
         .await
         .expect("create namespace")
         .pool_id;
-    let namespace = fs.namespace_writer(&namespace_id).expect("open namespace");
+    let namespace = fs
+        .namespace_writer(&namespace_id)
+        .await
+        .expect("open namespace");
     for body in [&b"one"[..], b"two", b"three"] {
         let upload = namespace.create_upload().await.expect("create upload");
         namespace

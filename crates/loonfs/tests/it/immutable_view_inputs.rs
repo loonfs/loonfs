@@ -26,7 +26,10 @@ async fn build_namespace(store: &SharedObjectStore, namespace_id: &NamespaceId) 
         .create_namespace(namespace_id)
         .await
         .expect("create namespace");
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     for index in 0..4 {
         namespace
             .put_file(&format!("/docs/file-{index}.txt"), b"body")
@@ -35,6 +38,7 @@ async fn build_namespace(store: &SharedObjectStore, namespace_id: &NamespaceId) 
     }
     maintenance
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace")
         .maintain_metadata_while_due_with_options(
             &loonfs::MaintenanceCancellation::new(),
@@ -84,6 +88,7 @@ async fn warm_reads_and_writes_reuse_their_manifest() {
     let writer = writer(store.clone(), "warm-writer").await;
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     namespace_writer
         .put_file("/docs/file-5.txt", b"body")

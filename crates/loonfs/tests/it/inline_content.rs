@@ -146,7 +146,7 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
     let source = NamespaceId::parse("source").expect("source");
     let fork = NamespaceId::parse("fork").expect("fork");
     writer.create_namespace(&source).await.expect("namespace");
-    let source_writer = writer.open_namespace(&source).expect("open source");
+    let source_writer = writer.open_namespace(&source).await.expect("open source");
     source_writer.put_file("/log", b"first").await.expect("put");
     let guard = AppendFileOptions {
         expected_inode_id: Some(source_writer.stat("/log").await.expect("stat").inode_id),
@@ -158,7 +158,7 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
         .await
         .expect("append in the source");
     writer.fork_namespace(&source, &fork).await.expect("fork");
-    let fork_writer = writer.open_namespace(&fork).expect("open fork");
+    let fork_writer = writer.open_namespace(&fork).await.expect("open fork");
     let inherited = fork_writer
         .stat("/log")
         .await
@@ -176,6 +176,7 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
         if fold {
             writer
                 .open_namespace(&fork)
+                .await
                 .expect("open namespace")
                 .fold_wal()
                 .await

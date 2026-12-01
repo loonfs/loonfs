@@ -62,7 +62,10 @@ async fn content_object_writer(store: &SharedObjectStore) -> LoonFs<Writable> {
 }
 
 async fn put_files(writer: &LoonFs<Writable>, namespace_id: &NamespaceId, prefix: &str) {
-    let namespace = writer.open_namespace(namespace_id).expect("open namespace");
+    let namespace = writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
     for index in 0..2 {
         namespace
             .put_file(
@@ -109,6 +112,7 @@ async fn parked_build_step<'a>(
     let mut step = Box::pin(async move {
         budgeted
             .steps_of(namespace_id, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await
     });
@@ -169,7 +173,11 @@ async fn no_more_grep_steps_hold_content_than_the_limit() {
 
     let backfills =
         futures::future::try_join_all(namespaces.iter().map(|namespace_id| async move {
-            budgeted.steps_of(namespace_id, 0).build_step(policy).await
+            budgeted
+                .steps_of(namespace_id, 0)
+                .await
+                .build_step(policy)
+                .await
         }))
         .await
         .expect("backfill steps");
@@ -178,7 +186,11 @@ async fn no_more_grep_steps_hold_content_than_the_limit() {
     }
     let increments =
         futures::future::try_join_all(namespaces.iter().map(|namespace_id| async move {
-            budgeted.steps_of(namespace_id, 0).build_step(policy).await
+            budgeted
+                .steps_of(namespace_id, 0)
+                .await
+                .build_step(policy)
+                .await
         }))
         .await
         .expect("incremental steps");
@@ -186,6 +198,7 @@ async fn no_more_grep_steps_hold_content_than_the_limit() {
         futures::future::try_join_all(namespaces.iter().map(|namespace_id| async move {
             budgeted
                 .steps_of(namespace_id, 0)
+                .await
                 .reorganize_step(policy)
                 .await
         }))
@@ -233,6 +246,7 @@ async fn workers_over_two_stores_share_one_step_permit() {
     let mut waiting_step = Box::pin(async {
         second_budgeted
             .steps_of(&second, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await
     });
@@ -286,6 +300,7 @@ async fn an_up_to_date_step_on_either_worker_takes_no_permit() {
             Duration::from_secs(10),
             budgeted
                 .steps_of(namespace_id, 0)
+                .await
                 .build_step(GramIndexBuildPolicy::default()),
         )
         .await
@@ -320,15 +335,24 @@ async fn a_dropped_step_returns_its_permit() {
 
     // One step takes the only permit and parks at its first content read.
     blocking.block_next();
-    let mut holding_step =
-        Box::pin(async { budgeted.steps_of(&holding, 0).build_step(policy).await });
+    let mut holding_step = Box::pin(async {
+        budgeted
+            .steps_of(&holding, 0)
+            .await
+            .build_step(policy)
+            .await
+    });
     tokio::select! {
         outcome = &mut holding_step => panic!("the holding step finished while its read was held: {outcome:?}"),
         () = blocking.wait_until_blocked() => {}
     }
     // Another step with work waits for that permit, and is dropped waiting.
     bounded(Duration::from_millis(200), async {
-        budgeted.steps_of(&waiting, 0).build_step(policy).await
+        budgeted
+            .steps_of(&waiting, 0)
+            .await
+            .build_step(policy)
+            .await
     })
     .await
     .expect_err("a step with work waits while the only permit is held");
@@ -337,7 +361,7 @@ async fn a_dropped_step_returns_its_permit() {
 
     let outcome = bounded(
         Duration::from_secs(10),
-        budgeted.steps_of(&waiting, 0).build_step(policy),
+        budgeted.steps_of(&waiting, 0).await.build_step(policy),
     )
     .await
     .expect("both dropped steps returned the permit")
@@ -361,6 +385,7 @@ async fn a_step_dropped_while_waiting_leaves_the_counts_at_zero() {
     let mut waiting_step = Box::pin(async {
         budgeted
             .steps_of(&waiting, 0)
+            .await
             .build_step(GramIndexBuildPolicy::default())
             .await
     });

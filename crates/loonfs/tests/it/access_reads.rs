@@ -58,6 +58,7 @@ async fn check_buffered_read_access(content_size: usize) {
     .await;
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     // Keep the reader's cache independent so a write cannot invalidate it.
     // A maximum staleness of 0 confirms the head on every read, as a
@@ -219,6 +220,7 @@ async fn check_eventual_read_access(content_size: usize) {
     .await;
     let namespace_writer = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let bytes = vec![b'a'; content_size];
     namespace_writer
@@ -331,6 +333,7 @@ async fn check_former_writer_read(warm_before_handoff: bool, consistency: Consis
     .await;
     let old_namespace_writer = old_writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let options = loonfs::PutFileOptions::default();
     old_namespace_writer
@@ -372,7 +375,10 @@ async fn check_former_writer_read(warm_before_handoff: bool, consistency: Consis
         );
     }
     let peer = writer(store, "peer").await;
-    let peer_namespace_writer = peer.open_namespace(&namespace_id).expect("open namespace");
+    let peer_namespace_writer = peer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
     peer_namespace_writer
         .commit(
             CommitIntent::single(
@@ -491,6 +497,7 @@ async fn listing_a_snapshots_files_requires_an_administrator() {
     publish_team_and_private_files(&writer, &namespace_id, 1).await;
     let snapshot = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace")
         .with_context(subject("prn_root").into())
         .create_snapshot_with_options(&loonfs::CreateSnapshotOptions {
@@ -551,6 +558,7 @@ async fn publish_team_and_private_files(
     .await;
     let namespace_writer = writer
         .open_namespace(namespace_id)
+        .await
         .expect("open namespace")
         .with_context(subject("prn_root").into());
     let prepared = namespace_writer
@@ -606,6 +614,7 @@ async fn every_read_of_a_deleted_namespace_returns_namespace_deleted_for_any_sub
     publish_team_and_private_files(&writer, &namespace_id, 1).await;
     let namespace = writer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let snapshot = namespace.create_snapshot().await.expect("create snapshot");
     let deleted_snapshot = namespace
@@ -633,6 +642,7 @@ async fn every_read_of_a_deleted_namespace_returns_namespace_deleted_for_any_sub
             .namespace(&namespace_id);
         let writable = observer
             .open_namespace(&namespace_id)
+            .await
             .expect("open namespace")
             .with_context(subject(principal).into());
         let ttl_ms = std::num::NonZeroU64::new(60_000).expect("ttl");
@@ -689,6 +699,7 @@ async fn every_read_of_a_deleted_namespace_returns_namespace_deleted_for_any_sub
 
     let service = observer
         .open_namespace(&namespace_id)
+        .await
         .expect("open namespace");
     let ttl_ms = std::num::NonZeroU64::new(60_000).expect("ttl");
     assert_eq!(

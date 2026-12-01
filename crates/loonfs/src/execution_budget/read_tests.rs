@@ -146,7 +146,10 @@ impl Fixture {
             .create_namespace(&namespace_id)
             .await
             .expect("namespace");
-        let namespace = runtime.open_namespace(&namespace_id).expect("session");
+        let namespace = runtime
+            .open_namespace(&namespace_id)
+            .await
+            .expect("session");
         for name in ["a", "b", "c"] {
             namespace
                 .put_file(&format!("/{name}"), b"body")
@@ -261,6 +264,7 @@ async fn commits_folds_and_snapshot_folds_complete_while_a_read_holds_the_only_s
     finish(
         maintenance
             .open_namespace(fixture.namespace.id())
+            .await
             .expect("open namespace")
             .fold_wal(),
     )
@@ -282,6 +286,7 @@ async fn commits_folds_and_snapshot_folds_complete_while_a_read_holds_the_only_s
     finish(
         maintenance
             .open_namespace(fixture.namespace.id())
+            .await
             .expect("open namespace")
             .maintain_metadata_while_due(&crate::MaintenanceCancellation::new()),
     )
