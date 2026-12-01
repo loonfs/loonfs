@@ -279,9 +279,8 @@ impl LoonFs<Writable> {
     /// the session from here on (see [`Namespace`]). Fails with
     /// `writer_session_closed` while a [`Namespace::close`] of this
     /// namespace's session drains, and with the session's `writer_fenced`
-    /// while a handle of a fenced session exists and while that session
-    /// finishes its work. Once every handle of the fenced session is dropped
-    /// or the session is closed, opening starts a new session.
+    /// while a fenced session finishes its work. Once that work ends, opening
+    /// starts a new session even if clones of the old session still exist.
     /// Fails with `shutting_down` after shutdown begins.
     pub fn open_namespace(&self, namespace_id: &NamespaceId) -> Result<Namespace<Writable>> {
         trace::in_operation_sync(
@@ -296,10 +295,9 @@ impl LoonFs<Writable> {
     /// Waits until this runtime's writer session for `namespace_id`, if
     /// another writer has fenced it or a close is ending it, has finished its
     /// work, so that the next [`Self::open_namespace`] starts a new session
-    /// instead of failing with that session's `writer_session_closed`, or
-    /// with its `writer_fenced` when no handle of the session is left.
-    /// Returns at once when the runtime has no such session for the
-    /// namespace.
+    /// instead of failing with that session's `writer_fenced` or
+    /// `writer_session_closed`. Returns at once when the runtime has no such
+    /// session for the namespace.
     ///
     /// The host's table of writer sessions in `loonfs-http` waits here when
     /// its open finds no held session, such as after it released a fenced
@@ -589,7 +587,10 @@ impl LoonFs<Writable> {
                 match outcome {
                     ForkOutcome::Created(created) => return Ok(created),
                     ForkOutcome::SourceTailTooOld => {
-                        let source = self.mode.publisher.open_session(source_namespace_id)?;
+                        let source = self
+                            .mode
+                            .publisher
+                            .open_session_for_fold(source_namespace_id)?;
                         source.admit()?.fold(FoldWhen::Always).await?;
                     }
                 }

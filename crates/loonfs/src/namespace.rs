@@ -52,10 +52,9 @@ pub use merges::MergeReport;
 /// has ended, the next [`LoonFs::open_namespace`] starts a new one, and its
 /// first publish acquires a new writer epoch. The runtime never opens a
 /// session by itself and never closes one to make room for another.
-/// A fenced session stays dead through every clone, and it stays the
-/// namespace's session in the runtime while a clone exists, so opening again
-/// returns the session's `writer_fenced`. Once every clone is dropped, or
-/// after a [`Namespace::close`], opening starts a new session.
+/// A fenced session stays dead through every clone. Opening again returns
+/// the session's `writer_fenced` while its work ends, then starts a new
+/// session even if clones of the dead session still exist.
 ///
 /// A read through a handle reads the live head at the handle's
 /// consistency, which is `eventual` on a new handle. [`Self::strong`] returns

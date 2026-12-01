@@ -270,8 +270,7 @@ pub trait WriterSessions: Send + Sync {
     /// opens a new session, whose first publication claims the namespace
     /// back ([Writer topology and fencing](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#53-writer-topology-and-fencing)).
     /// A session that another writer fenced isn't open, so the release
-    /// drops it, closes it without a request to the store, and returns
-    /// `None`, and the next open starts a new session,
+    /// drops it and returns `None`, and the next open starts a new session,
     /// whose first publication claims the namespace. A release is the one
     /// call that lets a host write a namespace again after another writer
     /// took it. A session that its caller closed, or that
@@ -708,26 +707,16 @@ impl<S: HostState> Namespaces<S> {
                 .lock()
                 .expect("a held namespace lock should not be poisoned");
             if let HeldSession::Fenced = held.session() {
-                let fenced = held.handle.clone();
+                // The session wrote nothing since its fence, so the release
+                // has nothing to close, and it drops the session.
                 drop(held);
                 handles.remove(namespace_id);
                 tracing::warn!(%namespace_id, "host released a fenced writer session");
-                Err(fenced)
-            } else {
-                Ok(self.close_unless_shutting_down(namespace_id, entry, &mut held)?)
+                return Ok(None);
             }
+            self.close_unless_shutting_down(namespace_id, entry, &mut held)?
         };
-        match closing {
-            Ok(closing) => closing.await.map(Some),
-            Err(fenced) => {
-                // The session wrote nothing since its fence, so its close
-                // sends no request. The close ends the session in the
-                // runtime, so the next open starts a new session even while
-                // a caller still has the fenced handle.
-                fenced.close().await;
-                Ok(None)
-            }
-        }
+        closing.await.map(Some)
     }
 
     /// Closes the held session when it's unused, as

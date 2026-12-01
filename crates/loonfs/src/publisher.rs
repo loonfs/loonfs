@@ -411,7 +411,8 @@ impl NamespacePublisher {
     /// [`NamespacePublisherState::has_ended`]). A session whose namespace is
     /// gone is over even while handles exist. A fenced session is over as an
     /// open one is, once its last handle is dropped or it was closed, so the
-    /// namespace stays fenced in this runtime while a caller keeps a handle.
+    /// table still has it for a fold that the runtime starts by itself (see
+    /// [`PublisherRegistry::open_session_for_fold`]).
     pub(super) fn has_ended_with(&self, handles: usize) -> bool {
         let gone = matches!(
             *self.lane.session_status().lock(),

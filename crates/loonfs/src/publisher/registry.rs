@@ -63,7 +63,7 @@ pub enum NamespaceSessionStatus {
 /// Clones share the same sessions and worker tasks. The table keeps a
 /// session while a writable [`Namespace`](crate::Namespace) refers to it or
 /// while work it admitted is still running. A fenced session stays under
-/// the same rule, so the namespace has one session in the runtime at a time.
+/// the same rule until a caller's open starts a new session over it.
 /// Nothing here sets how many sessions exist or how long they live.
 #[derive(Clone)]
 pub(crate) struct PublisherRegistry {
@@ -342,16 +342,36 @@ impl PublisherRegistry {
     /// second session would acquire a new epoch and fence that work. A
     /// session that is fenced, or whose namespace is gone, can't continue, so
     /// an open fails with the session's `writer_fenced` or
-    /// `namespace_deleted` until the session has ended (see
-    /// [`NamespacePublisher::has_ended_with`]), and then starts a new
-    /// session. A fenced session lasts while a caller keeps a handle to it,
-    /// so the runtime doesn't claim the namespace back until every handle is
-    /// dropped or the session is closed. That covers an operation on
-    /// another namespace than the caller's, such as a fork's fold of its
-    /// source.
+    /// `namespace_deleted` while its work ends, then starts a new session
+    /// even while old handles still exist.
     pub(crate) fn open_session(
         &self,
         namespace_id: &NamespaceId,
+    ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
+        self.open(namespace_id, true)
+    }
+
+    /// Opens the namespace's session as [`Self::open_session`] does, for a
+    /// fold that the runtime starts for another namespace than the caller's:
+    /// a fork's fold of its source, and a merge's fold of its fork. The
+    /// runtime doesn't take a namespace back by itself, so while its session
+    /// of the namespace is fenced and a caller still has a handle to it, the
+    /// open fails with the session's `writer_fenced`. Only a caller's own
+    /// open starts a new session over that one.
+    pub(crate) fn open_session_for_fold(
+        &self,
+        namespace_id: &NamespaceId,
+    ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
+        self.open(namespace_id, false)
+    }
+
+    /// Returns the namespace's session, starting one when the table has
+    /// none. `over_fenced` is whether the open starts a new session over a
+    /// fenced one that a caller still has a handle to.
+    fn open(
+        &self,
+        namespace_id: &NamespaceId,
+        over_fenced: bool,
     ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
         let mut state = self.shared.lock_state();
         if state.closed {
@@ -359,7 +379,12 @@ impl PublisherRegistry {
         }
         if let Some(live) = state.sessions.get(namespace_id) {
             if let Some(refusal) = live.publisher.live_session().err() {
-                if !live.publisher.has_ended_with(live.session.strong_count()) {
+                let handles = if over_fenced {
+                    0
+                } else {
+                    live.session.strong_count()
+                };
+                if !live.publisher.has_ended_with(handles) {
                     return Err(refusal);
                 }
                 live.publisher.read_position.clear();
@@ -405,10 +430,9 @@ impl PublisherRegistry {
 
     /// Waits until the namespace's session in this runtime, if it admits no
     /// more work because it's fenced, closed or its namespace is gone, has
-    /// finished its work, and removes it from the table if it has ended. The
-    /// next [`Self::open_session`] then starts a new session, unless a
-    /// handle of a fenced session is left, which keeps the session and its
-    /// refusal. A session that admits work is left alone.
+    /// finished its work, so that the next [`Self::open_session`] starts a
+    /// new session instead of returning the session's refusal. A session
+    /// that admits work is left alone.
     ///
     /// Each of these cancels the session's compaction (see
     /// [`NamespacePublisher::release_engine`]), and such a session admits and

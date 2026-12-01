@@ -465,7 +465,7 @@ impl Namespace<Writable> {
         fork_id: &NamespaceId,
         expires_at_ms: Option<u64>,
     ) -> Result<PinnedRead> {
-        let fork = self.mode.publisher.open_session(fork_id)?;
+        let fork = self.mode.publisher.open_session_for_fold(fork_id)?;
         let (created, verified) = fork
             .admit()?
             .snapshot_after_fold(|manifest| {
