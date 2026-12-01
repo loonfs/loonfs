@@ -2,7 +2,7 @@
 
 use super::{GcRequest, GcResponse, PoolGcResponse};
 use crate::control::ManifestRef;
-use crate::manifest::{ExtensionSegmentRef, MetadataSegmentRef};
+use crate::manifest::{ExtensionSegmentRef, MetadataSegmentRef, RunTier};
 use crate::metadata_rows::MetadataFamilyGroup;
 use crate::{
     CommitSeq, ErrorCode, ExtensionChangeNo, ExtensionName, IndexSegmentId, ManifestNo,
@@ -140,8 +140,9 @@ pub struct InstallRequest {
 /// A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded
 /// runtime return it.
 ///
-/// The result records the manifest that the build planned from, its inputs and its outputs, and
-/// no time, floor, placement or run number.
+/// The result records the manifest that the build planned from, its inputs and its outputs. A
+/// compaction unit's result also records the tier that the build planned its output for. A
+/// result records no time, floor or run number.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -153,6 +154,10 @@ pub enum InstallBuild {
         planned_from: ManifestRef,
         /// The family group that the unit compacted.
         group: MetadataFamilyGroup,
+        /// The tier that the build planned its output for. It's `base` when the build's window
+        /// included the group's oldest run in the manifest that the build planned from, so the
+        /// build dropped the rows that a base may drop, and `delta` otherwise.
+        planned_tier: RunTier,
         /// The input runs, in compaction order.
         input_runs: Vec<RunNo>,
         /// The descriptors of the group's segments in the input runs, as the manifest that the
@@ -301,6 +306,11 @@ pub enum InstallRefusal {
         /// The head of the manifest that the install publishes over.
         basis_head_seq: CommitSeq,
     },
+    /// The build planned its output as the group's base, and the manifest that the install
+    /// publishes over has an older run of the group below the result's inputs. A base's build
+    /// drops rows that an older run's rows would need, so the install doesn't place such an
+    /// output as a delta.
+    OlderRunBelowBase,
     /// An output's descriptor records another namespace as the segment's owner.
     OutputOfAnotherNamespace {
         /// The output's object key.
@@ -960,6 +970,7 @@ mod tests {
             "kind": "metadata_compaction",
             "planned_from": planned_from,
             "group": "revisions",
+            "planned_tier": "delta",
             "input_runs": [7, 8],
             "input_segments": [descriptor("seg_0abyddpw169d8tkf93hd8tcxzr")],
             "output_segments": [descriptor("seg_3s0drmj8em84yb4mnetqkz2j0x")]

@@ -72,12 +72,14 @@ impl Build {
             InstallBuild::MetadataCompaction {
                 planned_from,
                 group,
+                planned_tier,
                 input_runs,
                 input_segments,
                 output_segments,
             } => Self::MetadataCompaction(CompactionBuild::from_parts(
                 planned_from,
                 group,
+                planned_tier,
                 input_runs,
                 input_segments,
                 output_segments,
@@ -108,6 +110,7 @@ impl From<&Build> for InstallBuild {
             Build::MetadataCompaction(build) => Self::MetadataCompaction {
                 planned_from: build.planned_from().clone(),
                 group: build.group(),
+                planned_tier: build.planned_tier(),
                 input_runs: build.input_runs().to_vec(),
                 input_segments: build.input_segments().to_vec(),
                 output_segments: build.output_segments().to_vec(),
