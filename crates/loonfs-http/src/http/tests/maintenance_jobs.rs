@@ -232,7 +232,7 @@ async fn a_metadata_run_that_doesnt_build_reports_only_the_fold_and_the_due_repo
     );
     let (status, body) = due(&router, &namespace).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["compaction"], true, "{body}");
+    assert_eq!(body["compaction_due"], true, "{body}");
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 
@@ -582,11 +582,11 @@ async fn the_due_report_of_an_idle_namespace_costs_the_same_with_or_without_a_se
             let mut report = serde_json::json!({
                 "namespace_id": "idle",
                 "fold": {"due": "on_wal_growth"},
-                "compaction": false,
+                "compaction_due": false,
                 "retention_advance": {"due": "no_window"},
             });
             if let Some(index) = index {
-                report["index"] = serde_json::json!(index);
+                report["grep_index_due"] = serde_json::json!(index);
             }
             report
         };
@@ -886,7 +886,10 @@ async fn an_install_job_claims_installs_a_builders_unit_and_refuses_it_again() {
     assert_eq!(installed["outcome"]["manifest_no"], after.manifest_no.0);
     assert_eq!(after.writer_epoch.0, before.writer_epoch.0 + 1, "one claim");
     let (_, due) = due(&router, &namespace).await;
-    assert_eq!(installed["outcome"]["compaction_due"], due["compaction"]);
+    assert_eq!(
+        installed["outcome"]["compaction_due"],
+        due["compaction_due"]
+    );
     let reader = builder(store.clone(), &namespace).await;
     for index in 0..DEFAULT_MAX_DELTA_RUNS.get() + 2 {
         let file = reader

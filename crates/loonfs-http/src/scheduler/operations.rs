@@ -48,7 +48,7 @@ impl Scheduler {
         };
         let stop = &inner.stop;
         let builds = inner.namespaces.runtime().writer_builds();
-        if due.fold == FoldDue::Now || (due.compaction && builds) {
+        if due.fold == FoldDue::Now || (due.compaction_due && builds) {
             self.send(
                 namespace_id,
                 MaintenanceCall::Metadata,

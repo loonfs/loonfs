@@ -1258,7 +1258,7 @@
       "DueMaintenanceResponse": {
         "description": "The maintenance that the writer of a namespace has due, from the due report of the maintenance\nAPI.",
         "properties": {
-          "compaction": {
+          "compaction_due": {
             "description": "Whether a metadata compaction unit is due on the current manifest. A unit becomes due only\nwhen a publication changes the manifest's runs, such as a fold's, so this item has no time.",
             "type": "boolean"
           },
@@ -1266,7 +1266,7 @@
             "$ref": "#/components/schemas/FoldDue",
             "description": "When a fold of the WAL tail is due."
           },
-          "index": {
+          "grep_index_due": {
             "description": "Whether the namespace's grep index has work to build: a backfill, a reorganization, or a\nbuild of commits that the index doesn't cover yet. It's present on a server whose\nconfiguration includes the grep index, whether or not its writer builds, and absent on\nany other server.",
             "type": "boolean"
           },
@@ -1281,7 +1281,7 @@
         },
         "required": [
           "fold",
-          "compaction",
+          "compaction_due",
           "retention_advance",
           "namespace_id"
         ],
@@ -3345,7 +3345,7 @@
         "description": "The job published the manifest that lists the result's outputs in place of its inputs.",
         "properties": {
           "compaction_due": {
-            "description": "Whether a metadata compaction unit is due on that manifest, as the due report's\n`compaction` reports it. A builder of compaction units builds again while it's\n`true`.",
+            "description": "Whether a metadata compaction unit is due on that manifest, as the due report's\n`compaction_due` reports it. A builder of compaction units builds again while it's\n`true`.",
             "type": "boolean"
           },
           "kind": {

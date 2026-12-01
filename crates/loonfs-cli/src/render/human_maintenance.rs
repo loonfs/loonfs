@@ -312,7 +312,7 @@ pub(super) fn human_grep_index_status(response: &GrepIndex) -> String {
 pub(super) fn human_due_maintenance(response: &DueMaintenanceResponse) -> String {
     let DueMaintenance {
         fold,
-        compaction,
+        compaction_due,
         retention_advance,
     } = response.maintenance;
     let fold = match fold {
@@ -332,11 +332,11 @@ pub(super) fn human_due_maintenance(response: &DueMaintenanceResponse) -> String
     let mut lines = vec![
         format!("due maintenance for {}", response.namespace_id),
         format!("fold: {fold}"),
-        format!("compaction: {}", due(compaction)),
+        format!("compaction: {}", due(compaction_due)),
         format!("retention advance: {retention_advance}"),
     ];
-    if let Some(index) = response.index {
-        lines.push(format!("index: {}", due(index)));
+    if let Some(grep_index_due) = response.grep_index_due {
+        lines.push(format!("grep index: {}", due(grep_index_due)));
     }
     lines.join("\n")
 }

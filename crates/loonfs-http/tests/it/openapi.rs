@@ -781,7 +781,12 @@ fn openapi_publishes_the_due_report_as_an_idempotent_admin_read() {
     let report = &spec["components"]["schemas"]["DueMaintenanceResponse"];
     assert_eq!(
         required_fields(report),
-        BTreeSet::from(["compaction", "fold", "namespace_id", "retention_advance"])
+        BTreeSet::from([
+            "compaction_due",
+            "fold",
+            "namespace_id",
+            "retention_advance"
+        ])
     );
     for (name, states) in [
         ("FoldDue", vec!["at", "now", "on_wal_growth"]),
