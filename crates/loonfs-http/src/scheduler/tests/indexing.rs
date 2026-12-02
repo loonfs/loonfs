@@ -8,7 +8,7 @@ use crate::scheduler::retries::MaintenanceCall;
 use crate::WriterSessions as _;
 use loonfs::{CommitSeq, SharedObjectStore};
 use loonfs_grep::entry::GrepIndexStatus;
-use loonfs_grep::GrepWorkerConfig;
+use loonfs_grep::GramIndexBuildPolicy;
 use loonfs_objectstore::layout::DurableObjectFamily;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::namespace_id;
@@ -28,7 +28,7 @@ async fn session_steps_index_publishes_and_lifecycle_changes_then_cost_nothing()
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let mut config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     config.runtime.fold_age_ms = LONG_FOLD_AGE_MS;
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
     let namespace_id = namespace_id("index-changes");
@@ -104,7 +104,7 @@ async fn enabling_an_empty_namespace_holds_it_and_session_steps_build_without_a_
     ));
     let server = SchedulerServer::start(
         store.clone(),
-        &scheduler_config(Some(GrepWorkerConfig::default())),
+        &scheduler_config(Some(GramIndexBuildPolicy::default())),
         0,
     )
     .await;
@@ -162,7 +162,7 @@ async fn session_steps_that_dont_build_leave_the_index_backfilling() {
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let mut config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     config.runtime.fold_age_ms = LONG_FOLD_AGE_MS;
     config.runtime.writer_builds = false;
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
@@ -204,7 +204,7 @@ async fn session_steps_that_dont_build_leave_the_index_backfilling() {
 async fn a_session_written_at_every_interval_is_indexed_at_every_interval_and_stays_open() {
     let directory = tempdir().expect("tempdir");
     let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let mut config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     // Two intervals without an open would make the session idle.
     config.scheduler.idle_session_close_after_ms = config
         .scheduler
@@ -279,9 +279,9 @@ async fn session_steps_finish_a_backfill_without_a_local_commit_before_closing()
             .expect("publish");
     }
     writer.shutdown().await.expect("stop writer");
-    let config = scheduler_config(Some(GrepWorkerConfig {
-        max_files_per_step: 1,
-        ..GrepWorkerConfig::default()
+    let config = scheduler_config(Some(GramIndexBuildPolicy {
+        max_files_per_step: NonZeroUsize::MIN,
+        ..GramIndexBuildPolicy::default()
     }));
     let server = SchedulerServer::start(store.clone(), &config, now_ms).await;
     server.enable_index(&namespace_id).await;
@@ -339,9 +339,9 @@ async fn pending_reorganization_keeps_an_idle_session_open() {
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let mut config = scheduler_config(Some(GrepWorkerConfig {
-        max_files_per_step: 1,
-        ..GrepWorkerConfig::default()
+    let mut config = scheduler_config(Some(GramIndexBuildPolicy {
+        max_files_per_step: NonZeroUsize::MIN,
+        ..GramIndexBuildPolicy::default()
     }));
     // The first run folds the tail, so only the index step is left due.
     config.runtime.fold_age_ms = std::num::NonZeroU64::MIN;
@@ -461,7 +461,7 @@ async fn an_index_publication_refused_for_an_undated_segment_fails_the_step() {
     let directory = tempdir().expect("tempdir");
     let undated = Arc::new(AtomicBool::new(false));
     let store = undated_segments(directory.path(), &undated);
-    let config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
     let namespace_id = namespace_id("undated-index");
     server
@@ -525,7 +525,7 @@ async fn an_index_publication_refused_for_inputs_gone_counts_no_failure() {
         KeyPredicate::family(DurableObjectFamily::ExtensionSegment),
         OperationSelector::Put,
     ));
-    let config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     let server = SchedulerServer::start(gate.clone(), &config, 0).await;
     let namespace_id = namespace_id("replaced-index");
     server

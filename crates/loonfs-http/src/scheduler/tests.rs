@@ -9,7 +9,7 @@ use futures::TryStreamExt as _;
 use loonfs::metrics::{DefaultMetricsRecorder, MetricValue, MetricsRecorder};
 use loonfs::{LoonFs, Namespace, NamespaceId, SharedObjectStore, Writable};
 use loonfs_grep::entry::{grep_extension_name, GrepIndexStatus};
-use loonfs_grep::{GrepWorker, GrepWorkerConfig};
+use loonfs_grep::{GramIndexBuildPolicy, GrepWorker};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStoreExtension;
 use loonfs_objectstore::{ObjectStore, ObjectStoreError};
@@ -94,9 +94,10 @@ impl SchedulerServer {
                 loonfs_grep::GrepStepBudget::default(),
             )
         });
-        let grep = grep_worker.clone().zip(config.grep).map(|(worker, grep)| {
-            GrepIndexing::new(worker, grep.build_policy().expect("build the grep policy"))
-        });
+        let grep = grep_worker
+            .clone()
+            .zip(config.grep)
+            .map(|(worker, policy)| GrepIndexing::new(worker, policy));
         let scheduler = Scheduler::new(
             config.scheduler,
             Arc::new(Namespaces::new(runtime.clone())),
@@ -243,12 +244,12 @@ impl SchedulerServer {
 struct TestConfig {
     runtime: loonfs::RuntimeConfig,
     scheduler: SchedulerConfig,
-    grep: Option<GrepWorkerConfig>,
+    grep: Option<GramIndexBuildPolicy>,
 }
 
 /// A config with every default, and `grep` maintained when asked. The
 /// runtime records remote traces, as the reference server's runtime does.
-fn scheduler_config(grep: Option<GrepWorkerConfig>) -> TestConfig {
+fn scheduler_config(grep: Option<GramIndexBuildPolicy>) -> TestConfig {
     TestConfig {
         runtime: loonfs::RuntimeConfig {
             trace_mode: loonfs::TraceMode::Remote,
@@ -483,7 +484,7 @@ async fn a_round_that_doesnt_build_opens_sessions_only_for_folds() {
     };
     let epochs = [epoch(&compaction).await, epoch(&indexed).await];
 
-    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let mut config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     config.runtime.writer_builds = false;
     let server = SchedulerServer::start(store.clone(), &config, now_ms).await;
     server.clock.advance_ms(2 * DAY_MS);
@@ -735,7 +736,7 @@ async fn grep_gc_runs_in_a_round() {
     writer.shutdown().await.expect("stop the writer");
     let server = SchedulerServer::start(
         store.clone(),
-        &scheduler_config(Some(GrepWorkerConfig::default())),
+        &scheduler_config(Some(GramIndexBuildPolicy::default())),
         now_ms,
     )
     .await;
@@ -806,9 +807,9 @@ async fn a_round_opens_a_session_whose_index_steps_drive_a_grep_backfill_to_acti
     writer.shutdown().await.expect("stop the writer");
     let server = SchedulerServer::start(
         store,
-        &scheduler_config(Some(GrepWorkerConfig {
-            max_files_per_step: 1,
-            ..GrepWorkerConfig::default()
+        &scheduler_config(Some(GramIndexBuildPolicy {
+            max_files_per_step: std::num::NonZeroUsize::MIN,
+            ..GramIndexBuildPolicy::default()
         })),
         now_ms,
     )
@@ -902,7 +903,7 @@ async fn a_failing_index_check_leaves_the_round_to_send_the_fold() {
 
     let server = SchedulerServer::start(
         store,
-        &scheduler_config(Some(GrepWorkerConfig::default())),
+        &scheduler_config(Some(GramIndexBuildPolicy::default())),
         now_ms + 20 * MINUTE_MS,
     )
     .await;
@@ -1351,7 +1352,7 @@ async fn held_failing_index_server(
     NamespaceId,
     Namespace<Writable>,
 ) {
-    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let mut config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     config.runtime.fold_age_ms = LONG_FOLD_AGE_MS;
     let (store, server, namespace_id, held) =
         held_failing_server(directory, &config, OperationSelector::Any).await;
@@ -1721,7 +1722,7 @@ async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests
             KeyPredicate::any(),
         ));
         let mut config =
-            scheduler_config((grep != Grep::NotMaintained).then(GrepWorkerConfig::default));
+            scheduler_config((grep != Grep::NotMaintained).then(GramIndexBuildPolicy::default));
         config.scheduler.sends_jobs = sends == Jobs::On;
         let server = SchedulerServer::start(store.clone(), &config, now_ms + 2 * DAY_MS).await;
         if grep == Grep::Enabled {
@@ -1855,7 +1856,7 @@ async fn a_retired_namespace_costs_a_round_a_fixed_number_of_requests_and_no_fai
             KeyPredicate::any(),
         ));
         let mut config =
-            scheduler_config((grep != Grep::NotMaintained).then(GrepWorkerConfig::default));
+            scheduler_config((grep != Grep::NotMaintained).then(GramIndexBuildPolicy::default));
         config.scheduler.sends_jobs = jobs == Jobs::On;
         let server = SchedulerServer::start(store.clone(), &config, now_ms + 2 * DAY_MS).await;
         // The first round's collection retires the deleted namespace, and the
@@ -2000,7 +2001,7 @@ async fn a_stray_child_of_the_namespace_prefix_is_not_a_failed_call() {
     }
     let server = SchedulerServer::start(
         store.clone(),
-        &scheduler_config(Some(GrepWorkerConfig::default())),
+        &scheduler_config(Some(GramIndexBuildPolicy::default())),
         0,
     )
     .await;
