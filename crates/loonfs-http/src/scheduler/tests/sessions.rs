@@ -1,10 +1,11 @@
 //! Metadata retry and close costs for held sessions.
 
 use super::{
-    fold_age_ms, held_ids, scheduler_config, seed_unfolded_tail, seed_writer, CollectionReport,
-    SchedulerServer, DAY_MS, LONG_FOLD_AGE_MS, MINUTE_MS,
+    fold_age_ms, held_ids, scheduler_config, seed_unfolded_tail, seed_writer, with_held,
+    CollectionReport, SchedulerServer, DAY_MS, LONG_FOLD_AGE_MS, MINUTE_MS,
 };
 use crate::scheduler::retries::MaintenanceCall;
+use crate::scheduler::steps::Run;
 use crate::WriterSessions as _;
 use loonfs::SharedObjectStore;
 use loonfs_grep::GramIndexBuildPolicy;
@@ -1047,6 +1048,48 @@ async fn session_steps_see_a_session_as_idle_exactly_when_the_runtime_timer_does
         held_ids(namespaces).is_empty(),
         "the session closes once it is idle"
     );
+    server.runtime.shutdown().await.expect("shutdown");
+}
+
+/// Checks that the close reads what a run found against the session's
+/// current seq: an idle session whose metadata the run found caught up stays
+/// open when it has published since the run began, and closes when it hasn't.
+/// A run that found the namespace gone closes the session whatever its seq.
+#[tokio::test]
+async fn a_publish_since_the_run_began_keeps_an_idle_session_open() {
+    let directory = tempdir().expect("tempdir");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let config = scheduler_config(None);
+    let server = SchedulerServer::start(store, &config, 0).await;
+    let namespaces = &server.scheduler.inner.namespaces;
+    let namespace_id = namespace_id("published-since");
+    server
+        .runtime
+        .create_namespace(&namespace_id)
+        .await
+        .expect("create");
+    let handle = namespaces.open(&namespace_id).await.expect("open");
+    let began = handle.last_published_seq();
+    handle.put_file("/note", b"data").await.expect("publish");
+    let published = handle.last_published_seq();
+    drop(handle);
+    server
+        .clock
+        .advance_ms(config.scheduler.idle_session_close_after_ms.get() + 1);
+    let close_due = |seq, namespace_gone| {
+        let run = Run {
+            seq,
+            metadata_settled: true,
+            namespace_gone,
+        };
+        with_held(namespaces, &namespace_id, |held| {
+            server.scheduler.close_due(held, run)
+        })
+        .expect("a held session")
+    };
+    assert!(!close_due(began, false), "the session published since");
+    assert!(close_due(published, false));
+    assert!(close_due(began, true), "the namespace is gone");
     server.runtime.shutdown().await.expect("shutdown");
 }
 

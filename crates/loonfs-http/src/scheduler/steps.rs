@@ -6,29 +6,24 @@ use super::{contain, lock, RunningScheduler, Scheduler, SchedulerInner, Schedule
 use crate::HeldNamespace;
 use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
-use loonfs::{CommitSeq, ErrorCode, MetadataMaintenanceOutcome, NamespaceId, SessionEnd};
+use loonfs::{CommitSeq, ErrorCode, MetadataMaintenanceOutcome, NamespaceId};
 use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::Duration;
 use tokio::sync::SemaphorePermit;
 use tokio::time::MissedTickBehavior;
 
-/// The step that the scheduler runs after the session's metadata step.
-enum Due {
-    Index,
-    Close(Close),
-}
-
-/// Why the scheduler closes a session.
+/// What one run of a session's steps found, which the close reads (see
+/// [`Scheduler::close_due`]).
 #[derive(Debug, Clone, Copy)]
-enum Close {
-    /// The session is idle, and nothing else is due. `metadata_settled` is
-    /// whether the session's metadata needs no more steps: the metadata step
-    /// in the same run found it caught up, or the session has no current
-    /// writer position, so its metadata waits for a `metadata` job.
-    Idle { metadata_settled: bool },
-    /// The session can't maintain its namespace any more, because it was
-    /// closed, or its namespace is gone.
-    Ended,
+pub(super) struct Run {
+    /// The session's published seq when the run began.
+    pub(super) seq: Option<CommitSeq>,
+    /// Whether the run's metadata step found the metadata caught up, so the
+    /// metadata needs no more steps.
+    pub(super) metadata_settled: bool,
+    /// Whether a step of the run found the namespace deleted or missing.
+    pub(super) namespace_gone: bool,
 }
 
 impl Scheduler {
@@ -86,17 +81,15 @@ impl Scheduler {
         Some((running, permit))
     }
 
-    /// Runs the session's metadata step, and then the first due step of
-    /// index and close.
+    /// Runs the session's due steps in order: metadata, index and close.
     ///
     /// The metadata step runs when its retry time has come (see
-    /// [`metadata_due`]). A session that was
-    /// closed, or whose namespace is gone, closes as soon as no caller has its
-    /// handle. A session that another writer fenced gets no step and no
-    /// close, so it stays in the table and the host doesn't claim the
-    /// namespace back (see [`Namespaces`](crate::Namespaces)). The metadata step runs on the session's writable handle, which
-    /// the step clones only while the session is open and drops before the
-    /// close step.
+    /// [`metadata_due`]), and the index step when index work is pending and
+    /// its retry time has come (see [`Self::index_due`]). Both run on the
+    /// session's writable handle, which the run clones only while the session
+    /// is open and drops before the close. So a session that has ended gets
+    /// neither step, and neither does a session that another writer fenced.
+    /// The close runs when [`Self::close_due`] says so.
     ///
     /// A close that fails or panics counts as a failed `close` call, and the
     /// next maintenance interval tries again.
@@ -108,11 +101,7 @@ impl Scheduler {
         let (writer, seq, metadata_due) = {
             let held = lock(&entry);
             (
-                match held.session_end() {
-                    None => Some(held.handle.clone()),
-                    Some(SessionEnd::Fenced(_)) => return,
-                    Some(_) => None,
-                },
+                held.session_end().is_none().then(|| held.handle.clone()),
                 held.handle.last_published_seq(),
                 metadata_due(&held, inner.timer.monotonic_now_ms()),
             )
@@ -123,57 +112,45 @@ impl Scheduler {
             }
             _ => None,
         };
-        let open = writer.is_some();
-        // The close step checks that the table's handle is the only one.
-        drop(writer);
-        let due = match metadata {
-            _ if !open => Due::Close(Close::Ended),
-            Some(Err(code)) if code.is_namespace_gone() => Due::Close(Close::Ended),
-            metadata => {
-                let metadata_settled = metadata == Some(Ok(MetadataMaintenanceOutcome::CaughtUp));
-                let held = lock(&entry);
-                let now_ms = inner.timer.monotonic_now_ms();
-                if self.index_pending(&held, seq)
-                    && now_ms >= held.host_state.index_retry.retry_at_ms
-                {
-                    Due::Index
-                } else if metadata_settled || self.backoff_at_cap(held.host_state.metadata_retry) {
-                    Due::Close(Close::Idle { metadata_settled })
-                } else {
-                    return;
-                }
-            }
+        let mut run = Run {
+            seq,
+            metadata_settled: metadata == Some(Ok(MetadataMaintenanceOutcome::CaughtUp)),
+            namespace_gone: matches!(metadata, Some(Err(code)) if code.is_namespace_gone()),
         };
-        // An index step that finds the namespace gone ends the session, as
-        // the metadata step does.
-        let close = match due {
-            Due::Index => {
-                let writer = {
-                    let held = lock(&entry);
-                    held.session_end().is_none().then(|| held.handle.clone())
-                };
-                match (&inner.grep, writer) {
-                    (Some(grep), Some(writer)) => self
-                        .maintain_index(grep, &writer, namespace_id, &entry, seq)
-                        .await
-                        .is_err_and(ErrorCode::is_namespace_gone)
-                        .then_some(Close::Ended),
-                    _ => None,
-                }
+        match (&inner.grep, &writer) {
+            (Some(grep), Some(writer)) if !run.namespace_gone && self.index_due(&entry, seq) => {
+                run.namespace_gone = self
+                    .maintain_index(grep, writer, namespace_id, &entry, seq)
+                    .await
+                    .is_err_and(ErrorCode::is_namespace_gone);
             }
-            Due::Close(close) => Some(close),
-        };
-        if let Some(close) = close {
-            let result = contain(
-                self.close_session(namespace_id, seq, close)
-                    .map(|result| result.map_err(|error| CallFailure::error(error.code(), error))),
-            )
-            .await;
-            self.record_step(namespace_id, &entry, MaintenanceCall::Close, result, 0);
+            _ => {}
         }
+        // The close checks that the table's handle is the only one.
+        drop(writer);
+        let result = contain(
+            self.close_session(namespace_id, run)
+                .map(|result| result.map_err(|error| CallFailure::error(error.code(), error))),
+        )
+        .await;
+        self.record_step(namespace_id, &entry, MaintenanceCall::Close, result, 0);
     }
 
-    /// Whether an index step is pending for a held session at `seq`: this
+    /// Whether a held session's index step is due: the session is open, index
+    /// work is pending at `seq` (see [`Self::index_pending`]), and the step's
+    /// retry time has come.
+    fn index_due(
+        &self,
+        entry: &Mutex<HeldNamespace<SchedulerState>>,
+        seq: Option<CommitSeq>,
+    ) -> bool {
+        let held = lock(entry);
+        held.session_end().is_none()
+            && self.index_pending(&held, seq)
+            && self.inner.timer.monotonic_now_ms() >= held.host_state.index_retry.retry_at_ms
+    }
+
+    /// Whether index work is pending for a held session at `seq`: this
     /// host builds the grep index, its runtime's writer sessions build (see
     /// [`LoonFs::writer_builds`](loonfs::LoonFs::writer_builds)), and the
     /// index is marked dirty or the scheduler last brought it up to date at
@@ -185,51 +162,52 @@ impl Scheduler {
             && (held.index_dirty || held.host_state.indexed_seq != seq)
     }
 
-    /// Closes the session if no caller has its handle and, for
-    /// [`Close::Idle`], it's still idle with nothing due.
-    async fn close_session(
-        &self,
-        namespace_id: &NamespaceId,
-        seq: Option<CommitSeq>,
-        close: Close,
-    ) -> loonfs::Result<()> {
+    /// Whether the scheduler closes a held session, which the table asks
+    /// under its lock once it has found that no request has the session's
+    /// handle (see [`Namespaces::close_if`](crate::Namespaces::close_if)).
+    /// The table never asks about a session that another writer fenced.
+    ///
+    /// A session that can't maintain its namespace any more closes at once:
+    /// one that has ended, because its caller closed it, a put with an
+    /// unknown outcome ended it, or it deleted its namespace, and one whose
+    /// steps found the namespace gone in `run`. An open session closes when
+    /// it is idle: its last open is older than `idle_session_close_after_ms`,
+    /// it has published nothing since `run` began, and neither step has work
+    /// left.
+    ///
+    /// A step that keeps failing has work left, so the session stays held
+    /// and the scheduler retries the step on its backoff, until the backoff
+    /// reaches its cap (see [`Self::backoff_at_cap`]). Then the session
+    /// closes, and the step's work waits for the namespace's next session or
+    /// a job.
+    pub(super) fn close_due(&self, held: &HeldNamespace<SchedulerState>, run: Run) -> bool {
+        let inner = &self.inner;
+        if held.session_end().is_some() || run.namespace_gone {
+            return true;
+        }
+        let state = &held.host_state;
+        let idle_ms = inner
+            .timer
+            .monotonic_now_ms()
+            .saturating_sub(held.last_opened_at_ms());
+        idle_ms > inner.config.idle_session_close_after_ms.get()
+            && held.handle.last_published_seq() == run.seq
+            && (run.metadata_settled || self.backoff_at_cap(state.metadata_retry))
+            && (!self.index_pending(held, run.seq) || self.backoff_at_cap(state.index_retry))
+    }
+
+    /// Closes the session if no request has its handle and
+    /// [`Self::close_due`] says that it closes.
+    async fn close_session(&self, namespace_id: &NamespaceId, run: Run) -> loonfs::Result<()> {
         let inner = &self.inner;
         if inner.stop.is_cancelled() {
             return Ok(());
         }
-        match close {
-            Close::Ended => {
-                inner
-                    .namespaces
-                    .close_if_idle(namespace_id, seq, 0, |_| true)
-                    .await
-            }
-            Close::Idle { metadata_settled } => {
-                inner
-                    .namespaces
-                    .close_if_idle(
-                        namespace_id,
-                        seq,
-                        inner.config.idle_session_close_after_ms.get(),
-                        |held| {
-                            // A failing step keeps an idle session held, so
-                            // the scheduler retries the step on its backoff,
-                            // until its backoff reaches the cap. Then the
-                            // session closes, and its work waits for the
-                            // namespace's next session or a job.
-                            let at_cap = |call: MaintenanceCall| {
-                                call.retry(&held.host_state)
-                                    .is_some_and(|retry| self.backoff_at_cap(retry))
-                            };
-                            (metadata_settled || at_cap(MaintenanceCall::Metadata))
-                                && (!self.index_pending(held, seq)
-                                    || at_cap(MaintenanceCall::GrepIndex))
-                        },
-                    )
-                    .await
-            }
-        }
-        .map(|_| ())
+        inner
+            .namespaces
+            .close_if(namespace_id, |held| self.close_due(held, run))
+            .await
+            .map(|_| ())
     }
 
     /// Starts the scheduler's two loops on the current Tokio runtime: a round

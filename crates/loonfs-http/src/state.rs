@@ -5,9 +5,7 @@ use crate::http::ApiResponseError;
 use crate::{GrepIndexing, HttpMetrics, RequestLimit, UsageRecorder};
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt as _;
-use loonfs::{
-    CloseNamespaceReport, CommitSeq, LoonFs, Maintenance, Namespace, SessionEnd, Writable,
-};
+use loonfs::{CloseNamespaceReport, LoonFs, Maintenance, Namespace, SessionEnd, Writable};
 use loonfs_grep::GrepService;
 use loonfs_objectstore::presign::DirectTransferIssuers;
 use loonfs_types::{Context, MonotonicTimer, NamespaceId, SecretString};
@@ -453,6 +451,12 @@ impl<S> HeldNamespace<S> {
         let end = self.handle.session_status().end().cloned();
         end.or_else(|| self.closing.as_ref().map(|_| SessionEnd::Closed))
     }
+
+    /// Returns when an open last returned the session's handle, on the
+    /// runtime's monotonic timer.
+    pub fn last_opened_at_ms(&self) -> u64 {
+        self.last_opened_at_ms
+    }
 }
 
 impl<S: HostState> Namespaces<S> {
@@ -653,13 +657,15 @@ impl<S: HostState> Namespaces<S> {
         open
     }
 
-    /// Rechecks the seq, idle age, and exclusive ownership under the table lock.
-    pub async fn close_if_idle(
+    /// Closes the held session if no request has its handle and `is_due`
+    /// says that it closes. The table is locked from the two checks to the
+    /// start of the close, so no open comes between them. A fenced session
+    /// never closes here, because it stays in the table until an explicit
+    /// close (see [`WriterSessions::close`]).
+    pub async fn close_if(
         &self,
         namespace_id: &NamespaceId,
-        expected_seq: Option<CommitSeq>,
-        idle_after_ms: u64,
-        is_quiet: impl FnOnce(&HeldNamespace<S>) -> bool,
+        is_due: impl FnOnce(&HeldNamespace<S>) -> bool,
     ) -> loonfs::Result<Option<CloseNamespaceReport>> {
         let closing = {
             let handles = self.lock();
@@ -669,17 +675,9 @@ impl<S: HostState> Namespaces<S> {
             let mut held = entry
                 .lock()
                 .expect("a held namespace lock should not be poisoned");
-            // A fenced session stays in the table until an explicit close, and a
-            // step that ran since the caller looked may have found the fence.
             if matches!(held.session_end(), Some(SessionEnd::Fenced(_)))
                 || !held.handle.is_exclusively_held()
-                || held.handle.last_published_seq() != expected_seq
-                || !is_quiet(&held)
-                || self
-                    .timer
-                    .monotonic_now_ms()
-                    .saturating_sub(held.last_opened_at_ms)
-                    <= idle_after_ms
+                || !is_due(&held)
             {
                 return Ok(None);
             }
@@ -688,7 +686,7 @@ impl<S: HostState> Namespaces<S> {
         closing.await.map(Some)
     }
 
-    /// Closes the held session without the idle close's checks, and joins a
+    /// Closes the held session without [`Self::close_if`]'s checks, and joins a
     /// close that's running. An open of the namespace that's under way
     /// claims the namespace, so the close waits for it and closes its
     /// session. So a host never claims a namespace after it answered a close

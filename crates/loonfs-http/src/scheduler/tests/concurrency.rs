@@ -270,8 +270,8 @@ async fn session_steps_share_slots_with_a_parked_round_and_continue_when_a_slot_
 /// Checks that index work stays marked on its session when a lifecycle
 /// change arrives during a build, and when the build's step is dropped
 /// during its put. The session of the first gets another index step. The
-/// dropped put ends the session of the second, so its steps send no
-/// request.
+/// dropped put ends the session of the second, so its steps close it
+/// without a request.
 #[tokio::test]
 async fn cancelled_index_work_and_a_lifecycle_change_during_a_build_stay_dirty() {
     for cancel in [false, true] {
@@ -322,16 +322,16 @@ async fn cancelled_index_work_and_a_lifecycle_change_during_a_build_stay_dirty()
             }),
             Some(true)
         );
+        let end = with_held(&server.scheduler.inner.namespaces, &namespace_id, |held| {
+            held.handle.session_status().end().cloned()
+        });
         store.inner().reset();
         server.scheduler.run_due_steps().await;
         if cancel {
-            assert_eq!(
-                with_held(&server.scheduler.inner.namespaces, &namespace_id, |held| {
-                    held.handle.session_status().end().cloned()
-                }),
-                Some(Some(loonfs::SessionEnd::OutcomeUnknown))
-            );
+            assert_eq!(end, Some(Some(loonfs::SessionEnd::OutcomeUnknown)));
+            assert!(server.scheduler.inner.namespaces.held_ids().is_empty());
         } else {
+            assert_eq!(end, Some(None));
             assert!(
                 !store.inner().take().is_empty(),
                 "the dirty entry gets another index step"
