@@ -3,7 +3,7 @@
 use loonfs::publish::{CommitIntent, FilesystemOperation};
 use loonfs::test_support::writer;
 use loonfs::{
-    CommitId, DestinationBehavior, DiffEntryKind, DiffOptions, LoonFs, MaintenanceCancellation,
+    CommitId, DestinationBehavior, DiffEntryKind, ListDiffOptions, LoonFs, MaintenanceCancellation,
     MetadataMaintenanceOutcome, SharedObjectStore,
 };
 use loonfs_objectstore::keys::metadata_segment_object_key;
@@ -135,14 +135,14 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
     // The diff starts after the files' creation, so every file is changed,
     // and the pages read the newest revision of each file at both ends.
     let namespace = reader.namespace(&namespace_id);
-    let mut options = DiffOptions {
+    let mut options = ListDiffOptions {
         path: AbsolutePath::parse("/files").expect("path"),
-        ..DiffOptions::default()
+        ..ListDiffOptions::default()
     };
     let mut entries = Vec::new();
     loop {
         let page = namespace
-            .diff_with_options(from_seq.expect("a commit"), &options)
+            .list_diff_with_options(from_seq.expect("a commit"), &options)
             .await
             .expect("diff page");
         entries.extend(page.entries);

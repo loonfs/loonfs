@@ -107,7 +107,7 @@ pub use loonfs_types::{
     ListFileRevisionsResponse, ListInodeChildrenResponse, ListNamespacesResponse,
     ListPathEntriesResponse, ListSnapshotRecordsResponse, ListSnapshotsResponse, ManifestNo,
     MetadataMaintenanceOutcome, MetadataMaintenanceResponse, MetadataSkippedWork, MonotonicTimer,
-    NameKey, NamespaceDiagnostics, NamespaceId, NamespaceListPageCursor, NamespaceMetadata, Page,
+    NameKey, NamespaceDiagnostics, NamespaceId, NamespaceMetadata, NamespacesPageCursor, Page,
     PageRequest, PathEntry, PathEntryKind, PoolDeletedObjectCounts, PoolGcResponse, PoolId,
     PoolRetainedCandidates, PoolRetainedReason, PrincipalId, PrincipalSet, RetainedCandidates,
     RetainedReason, RetentionAdvanceDue, RetentionTarget, RetentionWindow,
@@ -120,7 +120,7 @@ pub use loonfs_types::{
 pub use loonfs_types::{
     Commit, CompleteUploadBody, CreateUploadBody, DiffEntry, DiffEntryKind, FilesystemEvent,
     ListChangesResponse, ListDiffResponse, MergeConflict, MergeConflictKind, MergeConflictRevision,
-    MergeConflictVersion, NextMergeRangeOutcome, NextMergeRangeResponse, ObjectTransfer,
+    MergeConflictVersion, NextMergeRange, NextMergeRangeOutcome, ObjectTransfer,
     ReplayForkResponse, UploadContentClaim, UploadMode, UploadPartChecksumClaim, UploadSession,
     UploadSessionStatus,
 };
@@ -241,11 +241,11 @@ pub use namespace::Namespace;
 pub use options::{
     AccessState, AdvanceRetentionFloorOptions, AppendFileByInodeOptions, AppendFileOptions,
     AttributeChanges, CommitOptions, Consistency, CopyOptions, CreateDirectoryOptions,
-    CreateSnapshotOptions, DeleteByInodeOptions, DeleteOptions, DiffOptions,
-    DirectMultipartUploadOptions, DownloadOptions, ForkNamespaceOptions, ListChangesOptions,
-    ListOptions, MaintainMetadataOptions, MergeForkOptions, MoveOptions, PutFileOptions,
-    ReadFileStreamOptions, ReadRange, RestoreDeletedDestination, RestoreDeletedOptions,
-    StatOptions, UpdateAccessByInodeOptions, UpdateAccessOptions, UpdateAttributesByInodeOptions,
+    CreateSnapshotOptions, DeleteByInodeOptions, DeleteOptions, DirectMultipartUploadOptions,
+    DownloadOptions, ForkNamespaceOptions, ListChangesOptions, ListDiffOptions, ListOptions,
+    MaintainMetadataOptions, MergeForkOptions, MoveOptions, PutFileOptions, ReadFileStreamOptions,
+    ReadRange, RestoreDeletedDestination, RestoreDeletedOptions, StatOptions,
+    UpdateAccessByInodeOptions, UpdateAccessOptions, UpdateAttributesByInodeOptions,
     UpdateAttributesOptions,
 };
 pub use pagers::{

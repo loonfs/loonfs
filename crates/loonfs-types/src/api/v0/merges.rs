@@ -87,7 +87,7 @@ pub struct ReplayForkResponse {
 /// Where a fork's next merge into a namespace starts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct NextMergeRangeResponse {
+pub struct NextMergeRange {
     /// The namespace that the fork merges into (or, for a rebase, the rebase's new fork).
     pub namespace_id: NamespaceId,
     /// The fork whose next merge range was queried.
@@ -350,7 +350,7 @@ mod tests {
             ),
         ];
         for (outcome, mut expected) in cases {
-            let response = NextMergeRangeResponse {
+            let response = NextMergeRange {
                 namespace_id: NamespaceId::parse("demo").expect("namespace id"),
                 source_namespace_id: NamespaceId::parse("demo-branch").expect("source id"),
                 fork_point_seq: CommitSeq(418),
@@ -363,7 +363,7 @@ mod tests {
             expected["source_head_seq"] = serde_json::json!(440);
             let encoded = serde_json::to_value(&response).expect("serialize the next range");
             assert_eq!(encoded, expected);
-            let decoded: NextMergeRangeResponse =
+            let decoded: NextMergeRange =
                 serde_json::from_value(encoded).expect("decode the next range");
             assert_eq!(decoded, response);
         }
@@ -373,7 +373,7 @@ mod tests {
     /// that every response has.
     #[test]
     fn a_next_range_outcome_from_a_newer_server_decodes_as_unknown() {
-        let response: NextMergeRangeResponse = serde_json::from_value(serde_json::json!({
+        let response: NextMergeRange = serde_json::from_value(serde_json::json!({
             "namespace_id": "demo",
             "source_namespace_id": "demo-branch",
             "fork_point_seq": 418,

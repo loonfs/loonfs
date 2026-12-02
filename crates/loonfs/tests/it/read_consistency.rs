@@ -7,7 +7,7 @@ use crate::writer_position_reads::{self, Parked};
 use loonfs::metrics::DefaultMetricsRecorder;
 use loonfs::test_support::{counter, writer};
 use loonfs::{
-    CommitSeq, Consistency, CoreError, DiffOptions, Error, LoonFs, MetadataCache, Namespace,
+    CommitSeq, Consistency, CoreError, Error, ListDiffOptions, LoonFs, MetadataCache, Namespace,
     NamespaceId, ReadOnly, SharedObjectStore, StatOptions, Writable,
 };
 use loonfs_objectstore::keys::{metadata_manifest_prefix, wal_prefix};
@@ -730,11 +730,11 @@ async fn an_eventual_read_confirms_the_head_for_a_position_ahead_of_its_cached_h
 
     let head_seq = commit(&fixture, "later.txt").await;
     let diff = reader
-        .diff_with_options(
+        .list_diff_with_options(
             cached,
-            &DiffOptions {
+            &ListDiffOptions {
                 to_seq: Some(head_seq),
-                ..DiffOptions::default()
+                ..ListDiffOptions::default()
             },
         )
         .await
@@ -745,7 +745,7 @@ async fn an_eventual_read_confirms_the_head_for_a_position_ahead_of_its_cached_h
     // `from_seq` is the position that the page has to reach.
     let head_seq = commit(&fixture, "latest.txt").await;
     let diff = reader
-        .diff_with_options(head_seq, &DiffOptions::default())
+        .list_diff_with_options(head_seq, &ListDiffOptions::default())
         .await
         .expect("a diff from the writer's head");
     assert_eq!(diff.to_seq, head_seq);
@@ -760,11 +760,11 @@ async fn an_eventual_read_confirms_the_head_for_a_position_ahead_of_its_cached_h
     );
     assert_matches!(
         reader
-            .diff_with_options(
+            .list_diff_with_options(
                 cached,
-                &DiffOptions {
+                &ListDiffOptions {
                     to_seq: Some(ahead),
-                    ..DiffOptions::default()
+                    ..ListDiffOptions::default()
                 },
             )
             .await,
@@ -775,7 +775,7 @@ async fn an_eventual_read_confirms_the_head_for_a_position_ahead_of_its_cached_h
     );
     assert_matches!(
         reader
-            .diff_with_options(ahead, &DiffOptions::default())
+            .list_diff_with_options(ahead, &ListDiffOptions::default())
             .await,
         Err(Error::Core(CoreError::InvalidDiffRange {
             param: "from_seq",

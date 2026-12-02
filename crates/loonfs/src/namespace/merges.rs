@@ -10,7 +10,7 @@ use crate::runtime_core::HeadConfirmation;
 use crate::trace::{self, operation_span};
 use crate::{
     Commit, CommitId, Consistency, CoreError, Error, MergeConflict, MergeForkOptions, Mode,
-    Namespace, NamespaceId, NextMergeRangeResponse, Result, Writable,
+    Namespace, NamespaceId, NextMergeRange, Result, Writable,
 };
 use futures::future::BoxFuture;
 use loonfs_core::limits::{MAX_CONTENTION_ATTEMPTS, OPERATION_SNAPSHOT_TTL_MS};
@@ -95,7 +95,7 @@ impl<M: Mode> Namespace<M> {
     pub async fn next_merge_range(
         &self,
         source_namespace_id: &NamespaceId,
-    ) -> Result<NextMergeRangeResponse> {
+    ) -> Result<NextMergeRange> {
         trace::in_operation(
             operation_span!(self.core, "next_merge_range", self.namespace_id),
             async {

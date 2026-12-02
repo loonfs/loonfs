@@ -132,11 +132,11 @@ impl History {
             .load_current_metadata_view()
             .await
             .expect("load the current view");
-        let options = DiffOptions {
+        let options = ListDiffOptions {
             to_seq,
             after_seq,
             limit: EffectiveLimit::new(NonZeroU32::new(limit).expect("a nonzero limit")),
-            ..DiffOptions::default()
+            ..ListDiffOptions::default()
         };
         diff_page(&view, from_seq, &options).await
     }
@@ -149,10 +149,10 @@ impl History {
             .load_current_metadata_view()
             .await
             .expect("load the current view");
-        let mut options = DiffOptions {
+        let mut options = ListDiffOptions {
             path: AbsolutePath::parse(path).expect("path"),
             limit: EffectiveLimit::new(NonZeroU32::new(limit).expect("a nonzero limit")),
-            ..DiffOptions::default()
+            ..ListDiffOptions::default()
         };
         let mut entries = Vec::new();
         loop {
@@ -688,7 +688,7 @@ async fn a_page_ends_after_the_commit_that_reaches_the_touch_bound() {
         .expect("load the current view");
     // Each commit touches two files, so the second commit takes the page from
     // two touches to four, past the bound of three, and stays whole.
-    let first = diff_page_within(&view, from_seq, &DiffOptions::default(), 3)
+    let first = diff_page_within(&view, from_seq, &ListDiffOptions::default(), 3)
         .await
         .expect("the first page");
     assert_eq!((first.commits_scanned, first.touches_examined), (2, 4));
@@ -701,10 +701,10 @@ async fn a_page_ends_after_the_commit_that_reaches_the_touch_bound() {
     let second = diff_page_within(
         &view,
         from_seq,
-        &DiffOptions {
+        &ListDiffOptions {
             to_seq: Some(first.response.to_seq),
             after_seq: first.response.next_after_seq,
-            ..DiffOptions::default()
+            ..ListDiffOptions::default()
         },
         3,
     )
@@ -813,7 +813,7 @@ async fn a_range_out_of_bounds_is_rejected_and_an_empty_range_is_an_empty_page()
 async fn diff_pages(
     history: &History,
     from_seq: CommitSeq,
-    mut options: DiffOptions,
+    mut options: ListDiffOptions,
     max_touches: usize,
 ) -> Vec<ListDiffResponse> {
     let namespace = namespace_store(&history.store, &history.namespace_id);
@@ -883,14 +883,14 @@ async fn a_commit_over_the_touch_bound_is_read_across_pages_with_split_commits()
     let split = diff_pages(
         &history,
         from_seq,
-        DiffOptions {
+        ListDiffOptions {
             commit_splitting: CommitSplitting::AtPageBudget,
-            ..DiffOptions::default()
+            ..ListDiffOptions::default()
         },
         10,
     )
     .await;
-    let whole = diff_pages(&history, from_seq, DiffOptions::default(), 10).await;
+    let whole = diff_pages(&history, from_seq, ListDiffOptions::default(), 10).await;
     assert_eq!(
         whole.len(),
         2,
@@ -937,11 +937,11 @@ async fn a_diff_refuses_an_event_index_without_split_commits_or_at_from_seq() {
         (after, CommitSplitting::Whole),
         (from_seq, CommitSplitting::AtPageBudget),
     ] {
-        let options = DiffOptions {
+        let options = ListDiffOptions {
             after_seq: Some(after_seq),
             event_index: 1,
             commit_splitting,
-            ..DiffOptions::default()
+            ..ListDiffOptions::default()
         };
         let error = diff_page(&view, from_seq, &options)
             .await
@@ -993,9 +993,9 @@ async fn segment_gets(
     let limit = EffectiveLimit::new(NonZeroU32::new(limit).expect("a nonzero limit"));
     let commits = match page {
         ScanPage::Diff => {
-            let options = DiffOptions {
+            let options = ListDiffOptions {
                 limit,
-                ..DiffOptions::default()
+                ..ListDiffOptions::default()
             };
             let page = diff_page(&view, from_seq, &options)
                 .await

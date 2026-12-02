@@ -44,7 +44,7 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     named.composite::<UploadSession, UploadSessionStatus>("status", Some("unknown"));
     named.composite::<GrepIndex, GrepIndexStatus>("status", Some("unknown"));
     named.composite::<StoreProbeCheck, StoreProbeCheckOutcome>("outcome", Some("unknown"));
-    named.composite::<NextMergeRangeResponse, NextMergeRangeOutcome>("outcome", Some("unknown"));
+    named.composite::<NextMergeRange, NextMergeRangeOutcome>("outcome", Some("unknown"));
     named.composite::<CloseWriterSessionResponse, CloseWriterSessionOutcome>(
         "outcome",
         Some("unknown"),
@@ -215,7 +215,7 @@ impl NamedSchemas {
                     "Whether the store passed the check, failed it, or doesn't support the \
                      capability.",
                 ),
-                "NextMergeRangeResponse" => {
+                "NextMergeRange" => {
                     Some("Whether the fork can merge again, and where its next merge starts.")
                 }
                 _ => None,
@@ -379,7 +379,7 @@ mod tests {
             .as_array()
             .expect("derived schema")
             .contains(&json!("next_cursor")));
-        let request = serde_json::to_value(CommitRequest::schema()).expect("derived schema");
+        let request = serde_json::to_value(CreateCommitRequest::schema()).expect("derived schema");
         assert_eq!(request["properties"]["message"]["type"], "string");
         assert!(!request["required"]
             .as_array()

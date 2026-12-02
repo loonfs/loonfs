@@ -220,7 +220,7 @@ pub struct ListChangesOptions {
 /// their state at its start, and pages through the commits between the two
 /// ([API section 6.12](https://github.com/loonfs/loonfs/blob/main/docs/specs/api.md#612-get-diff)).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffOptions {
+pub struct ListDiffOptions {
     /// The directory whose subtree the diff reports, by default the root.
     pub path: AbsolutePath,
     /// The sequence that the diff ends at, inclusive, or `None` for the head
@@ -240,7 +240,7 @@ pub struct DiffOptions {
     pub commit_splitting: CommitSplitting,
 }
 
-impl Default for DiffOptions {
+impl Default for ListDiffOptions {
     fn default() -> Self {
         Self {
             path: AbsolutePath::root(),

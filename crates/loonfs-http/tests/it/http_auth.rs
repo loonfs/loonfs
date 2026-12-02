@@ -6,7 +6,7 @@ use loonfs_client::NamespacePath;
 use loonfs_test_support::ids::namespace_id;
 use loonfs_types::ContentId;
 use loonfs_types::{
-    AbsolutePath, Commit, CommitId, CommitRequest, CommitSeq, ContentRef, ContentToken,
+    AbsolutePath, Commit, CommitId, CommitSeq, ContentRef, ContentToken, CreateCommitRequest,
     DestinationBehavior, ErrorCode, ErrorResponse, FilesystemOperation,
 };
 use std::io::Read as _;
@@ -23,7 +23,7 @@ fn response_bytes(response: ureq::Response) -> Vec<u8> {
 
 fn assert_content_not_prepared_response(
     result: Result<ureq::Response, Box<ureq::Error>>,
-    request: &CommitRequest,
+    request: &CreateCommitRequest,
     expected_message: &str,
 ) {
     match result {
@@ -45,7 +45,7 @@ fn assert_content_not_prepared_response(
     }
 }
 
-fn missing_content_proof_message(request: &CommitRequest) -> String {
+fn missing_content_proof_message(request: &CreateCommitRequest) -> String {
     let [FilesystemOperation::PutFile {
         content: loonfs_types::FileContent::Ref(content_ref),
         ..
@@ -61,7 +61,7 @@ fn missing_content_proof_message(request: &CommitRequest) -> String {
 
 /// The message a wholly rejected batch of content tokens answers with: one
 /// entry per content ref, naming the ref and why its token was refused.
-fn rejected_content_token_message(request: &CommitRequest, reason: &str) -> String {
+fn rejected_content_token_message(request: &CreateCommitRequest, reason: &str) -> String {
     let [FilesystemOperation::PutFile {
         content: loonfs_types::FileContent::Ref(content_ref),
         ..
@@ -118,7 +118,7 @@ async fn path_puts_without_a_proof_for_their_content_fail_content_not_prepared()
         ),
     ];
     for (label, staged, content_tokens, rejection) in cases {
-        let request = CommitRequest {
+        let request = CreateCommitRequest {
             preconditions: Vec::new(),
             commit_id: CommitId::parse(format!("{label}-put")).expect("valid commit id"),
             message: None,
@@ -162,7 +162,7 @@ async fn committed_path_put_replays_after_content_token_is_absent_rejected_or_ga
         .expect("create namespace");
     let completed = stage_uploaded_content(&harness.client, &namespace, b"token replay").await;
     let content_ref = completed.content_ref.clone();
-    let mut request = CommitRequest {
+    let mut request = CreateCommitRequest {
         preconditions: Vec::new(),
         commit_id: CommitId::parse("token-replay-put").expect("valid commit id"),
         message: None,
@@ -177,7 +177,7 @@ async fn committed_path_put_replays_after_content_token_is_absent_rejected_or_ga
     };
     // Replays must be byte-for-byte: the durable receipt answers, not a
     // fresh evaluation that could phrase the same outcome differently.
-    let send = |request: &CommitRequest| {
+    let send = |request: &CreateCommitRequest| {
         response_bytes(
             send_commit_json(&harness.server_url, &namespace, request)
                 .expect("committed put should replay"),
@@ -232,7 +232,7 @@ async fn puts_with_a_valid_token_reuse_the_ref_and_ignore_irrelevant_tokens() {
     let first = stage_uploaded_content(&harness.client, &namespace, b"first").await;
     // An irrelevant garbage token rides along with the valid proof; only
     // the token covering the operation's ref decides admission.
-    let request = CommitRequest {
+    let request = CreateCommitRequest {
         preconditions: Vec::new(),
         commit_id: CommitId::parse("put-all-proofs").expect("valid commit id"),
         message: None,
@@ -271,7 +271,7 @@ async fn puts_with_a_valid_token_reuse_the_ref_and_ignore_irrelevant_tokens() {
 
     // The same staged ref and token admit a second put: preparation
     // belongs to the content, not to one operation.
-    let repeat_ref = CommitRequest {
+    let repeat_ref = CreateCommitRequest {
         preconditions: Vec::new(),
         commit_id: CommitId::parse("put-repeated-ref").expect("valid commit id"),
         message: None,

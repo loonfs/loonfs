@@ -17,7 +17,7 @@ use loonfs_test_support::ids::{attribute_key, attribute_text, namespace_id};
 use loonfs_types::options::StatOptions;
 use loonfs_types::{
     AbsolutePath, AccessGrants, AccessRight, AccessRights, Commit, CommitId, CommitSeq, ErrorCode,
-    InodeId, Merge, MergeConflictKind, NamespaceId, NextMergeRangeOutcome, NextMergeRangeResponse,
+    InodeId, Merge, MergeConflictKind, NamespaceId, NextMergeRange, NextMergeRangeOutcome,
     PathEntry, PrincipalId, RetentionTarget, Subject,
 };
 use std::assert_matches;
@@ -222,7 +222,7 @@ impl Family {
     }
 
     /// Returns where the fork's next merge into `main` starts.
-    async fn next_range(&self) -> NextMergeRangeResponse {
+    async fn next_range(&self) -> NextMergeRange {
         namespace_engine(&self.store, &self.main, &self.writer)
             .next_merge_range(
                 &administrator_of(&self.store, &self.main),
@@ -2254,7 +2254,7 @@ async fn a_merge_through_a_sequence_below_the_head_leaves_the_rest() {
         .expect("q");
     assert_eq!(
         family.next_range().await,
-        NextMergeRangeResponse {
+        NextMergeRange {
             namespace_id: family.main.clone(),
             source_namespace_id: family.fork.clone(),
             fork_point_seq: fork_point,

@@ -10,8 +10,8 @@ use crate::pinned_read::PinnedRead;
 use crate::read_view::{ReadAdmission, ReadSource, ReadView, SnapshotBoundCursor};
 use crate::trace::{self, operation_span};
 use crate::{
-    CommitSeq, ContentRef, CoreError, DiffOptions, DownloadOptions, FileBytes, FileContentStream,
-    ListChangesOptions, ListChangesResponse, ListDiffResponse, ListOptions,
+    CommitSeq, ContentRef, CoreError, DownloadOptions, FileBytes, FileContentStream,
+    ListChangesOptions, ListChangesResponse, ListDiffOptions, ListDiffResponse, ListOptions,
     ListPathEntriesResponse, Namespace, PathEntry, ReadFileStreamOptions, Result, RevisionNo,
     SharedObjectStore, SnapshotId, StatOptions,
 };
@@ -586,8 +586,8 @@ impl<M: crate::Mode> Namespace<M> {
 
     /// Returns the first page of the diff of the whole namespace from
     /// `from_seq` to the head that the page reads.
-    pub async fn diff(&self, from_seq: CommitSeq) -> Result<ListDiffResponse> {
-        self.diff_with_options(from_seq, &DiffOptions::default())
+    pub async fn list_diff(&self, from_seq: CommitSeq) -> Result<ListDiffResponse> {
+        self.list_diff_with_options(from_seq, &ListDiffOptions::default())
             .await
     }
 
@@ -603,13 +603,13 @@ impl<M: crate::Mode> Namespace<M> {
     /// is above that head confirms the head as a `strong` page does, and a
     /// sequence that is still above the confirmed head returns
     /// `invalid_request`.
-    pub async fn diff_with_options(
+    pub async fn list_diff_with_options(
         &self,
         from_seq: CommitSeq,
-        options: &DiffOptions,
+        options: &ListDiffOptions,
     ) -> Result<ListDiffResponse> {
         trace::in_operation(
-            operation_span!(self.core, "diff", self.namespace_id),
+            operation_span!(self.core, "list_diff", self.namespace_id),
             async {
                 let _permit = self.core.read_permit().await;
                 let page = self

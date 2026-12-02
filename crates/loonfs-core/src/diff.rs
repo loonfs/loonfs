@@ -17,7 +17,7 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::{
     semantic_operation_groups, WalCommitDelta, WalCommitPayload, WalDelta,
 };
-use loonfs_types::options::{CommitSplitting, DiffOptions};
+use loonfs_types::options::{CommitSplitting, ListDiffOptions};
 use loonfs_types::{
     u64_from_usize, AbsolutePath, AccessRevisionNo, AttributesRevisionNo, ChangeFeedPosition,
     CommitSeq, DiffEntry, InodeId, InodeKind, ListDiffResponse, NameKey, NamespaceId, RevisionNo,
@@ -50,7 +50,7 @@ pub struct DiffPage {
 pub(crate) async fn diff_page<S: ObjectStore + ?Sized>(
     view: &LoadedMetadataView<'_, S>,
     from_seq: CommitSeq,
-    options: &DiffOptions,
+    options: &ListDiffOptions,
 ) -> Result<DiffPage> {
     diff_page_within(view, from_seq, options, DIFF_PAGE_TOUCHES).await
 }
@@ -62,10 +62,10 @@ pub(crate) async fn diff_page<S: ObjectStore + ?Sized>(
 async fn diff_page_within<S: ObjectStore + ?Sized>(
     view: &LoadedMetadataView<'_, S>,
     from_seq: CommitSeq,
-    options: &DiffOptions,
+    options: &ListDiffOptions,
     max_touches: usize,
 ) -> Result<DiffPage> {
-    let DiffOptions {
+    let ListDiffOptions {
         path,
         to_seq,
         after_seq,

@@ -15,7 +15,7 @@ use loonfs_test_support::ids::page_limit;
 use loonfs_types::options::DirectMultipartUploadOptions;
 use loonfs_types::{
     ActorId, AttributeKey, AttributeValue, AttributesRevisionNo, BindingVersion, Checksum,
-    ChecksumAlgorithm, CommitId, CommitPrecondition, CommitRequest, CommitSeq, ContentRef,
+    ChecksumAlgorithm, CommitId, CommitPrecondition, CommitSeq, ContentRef, CreateCommitRequest,
     DeleteDirectoryBehavior, DestinationBehavior, DestinationPrecondition, DisplayName,
     ErrorResponse, FilesystemOperation, NamespaceId, PathEntry, PathEntryKind, RevisionNo,
     FEATURE_UPLOADS_DIRECT_MULTIPART, FEATURE_UPLOADS_DIRECT_PUT,
@@ -396,7 +396,7 @@ async fn run_commit_replay(harness: &Harness, case: &Case) {
         .create_namespace(Some(&namespace))
         .await
         .expect("create replay namespace");
-    let commit = CommitRequest::single(
+    let commit = CreateCommitRequest::single(
         commit_id(&request.commit_id),
         Some(request.message),
         FilesystemOperation::CreateDirectory {
@@ -1364,7 +1364,7 @@ async fn run_inode_mutations(harness: &Harness, case: &Case) {
     client
         .commit(
             &namespace,
-            &CommitRequest::single(
+            &CreateCommitRequest::single(
                 commit_id("conf-inode-mutations-inode-directory"),
                 None,
                 FilesystemOperation::CreateDirectoryByInode {
@@ -1380,7 +1380,7 @@ async fn run_inode_mutations(harness: &Harness, case: &Case) {
     client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("conf-inode-mutations-inode-file"),
                 message: None,
@@ -1444,7 +1444,7 @@ async fn run_inode_mutations(harness: &Harness, case: &Case) {
     client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("conf-inode-mutations-revision"),
                 message: None,
@@ -1484,7 +1484,7 @@ async fn run_inode_mutations(harness: &Harness, case: &Case) {
         .expect("rename file by path");
 
     let move_by_inode = |id: &str, expected_binding_version: BindingVersion| {
-        CommitRequest::single(
+        CreateCommitRequest::single(
             commit_id(id),
             None,
             FilesystemOperation::MoveByInode {
@@ -1582,7 +1582,7 @@ async fn run_inode_mutations(harness: &Harness, case: &Case) {
     let deleted = client
         .commit(
             &namespace,
-            &CommitRequest::single(
+            &CreateCommitRequest::single(
                 commit_id("conf-inode-mutations-delete"),
                 None,
                 FilesystemOperation::DeleteByInode {
@@ -1711,7 +1711,7 @@ async fn run_inode_addressing(harness: &Harness, case: &Case) {
     assert_eq!(Some(&grant.content_ref), renamed.content_ref());
 
     let copy = |id: &str, preconditions: Vec<CommitPrecondition>| {
-        CommitRequest::single(
+        CreateCommitRequest::single(
             commit_id(id),
             None,
             FilesystemOperation::CopyByInode {
@@ -2516,7 +2516,7 @@ async fn run_changes(harness: &Harness, case: &Case) {
         .create_namespace(Some(&namespace))
         .await
         .expect("create changes namespace");
-    let commit = CommitRequest::single(
+    let commit = CreateCommitRequest::single(
         commit_id(&request.commit_id),
         None,
         FilesystemOperation::CreateDirectory {

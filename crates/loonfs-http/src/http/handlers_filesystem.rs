@@ -17,14 +17,14 @@ use axum::response::Response;
 use axum::Json;
 use loonfs::publish::{CommitCandidate, CommitIntent, ContentPreparationError};
 use loonfs::{
-    AbsolutePath, CommitSeq, Consistency, DiffOptions, ErrorCode, ListChangesOptions, ListOptions,
-    ReadFileStreamOptions, SnapshotId, StatOptions,
+    AbsolutePath, CommitSeq, Consistency, ErrorCode, ListChangesOptions, ListDiffOptions,
+    ListOptions, ReadFileStreamOptions, SnapshotId, StatOptions,
 };
 use loonfs_types::options::CommitSplitting;
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
-    Commit, CommitRequest, FilesystemOperation, ListChangesResponse, ListDiffResponse,
+    Commit, CreateCommitRequest, FilesystemOperation, ListChangesResponse, ListDiffResponse,
     ListFileRevisionsResponse, ListTrashResponse, RevisionNo,
 };
 use std::sync::Arc;
@@ -608,7 +608,7 @@ pub(super) async fn list_file_revisions(
         summary = "Apply a commit",
         description = "Applies one commit, which is an ordered, non-empty list of path operations that are committed together. The commit ID makes retries idempotent. The server checks the request's preconditions against the state before the commit, after it resolves any commit receipt and before it runs the operations. A failed precondition's position is reported in `details.precondition_index`. A request can contain a single operation. If an operation fails, the whole request fails, and for a request with more than one operation, `details.operation_index` reports the failed operation's position.",
         params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace ID.")),
-        request_body = CommitRequest,
+        request_body = CreateCommitRequest,
         responses(
             (status = 200, description = "Commit applied", body = Commit),
             (status = 400, description = "Invalid commit", body = ErrorResponse),
@@ -628,9 +628,9 @@ pub(super) async fn create_commit(
     ContextHeaders(context): ContextHeaders,
     NamespaceIdPath(namespace_id): NamespaceIdPath,
     AppQuery(_): AppQuery<NoQuery>,
-    AppJson(request): AppJson<CommitRequest>,
+    AppJson(request): AppJson<CreateCommitRequest>,
 ) -> Result<Json<Commit>, ApiResponseError> {
-    let CommitRequest {
+    let CreateCommitRequest {
         preconditions,
         commit_id,
         message,
@@ -830,7 +830,7 @@ pub(super) async fn list_diff(
 ) -> Result<Json<ListDiffResponse>, ApiResponseError> {
     let runtime = state.runtime_for(context);
     let from_seq = required_query_param(query.from_seq, "from_seq")?;
-    let options = DiffOptions {
+    let options = ListDiffOptions {
         path: query.path.unwrap_or_else(AbsolutePath::root),
         to_seq: query.to_seq,
         after_seq: query.after_seq,
@@ -839,7 +839,7 @@ pub(super) async fn list_diff(
         commit_splitting: commit_splitting(query.split_commits),
     };
     let response = at_consistency(runtime.namespace(&namespace_id), query.consistency)
-        .diff_with_options(from_seq, &options)
+        .list_diff_with_options(from_seq, &options)
         .await
         .map_err(ApiResponseError::runtime)?;
     Ok(Json(response))

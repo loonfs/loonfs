@@ -1005,8 +1005,8 @@ function directoryCommit(
     commitId: string,
     path: string,
     message?: string,
-): LoonFS.CommitRequest {
-    const request: LoonFS.CommitRequest = {
+): LoonFS.CreateCommitRequest {
+    const request: LoonFS.CreateCommitRequest = {
         namespace_id: namespaceId,
         commit_id: commitId,
         operations: [{ kind: "create_directory", parents: false, path }],
@@ -1023,8 +1023,8 @@ function fileCommit(
     path: string,
     contentRef: LoonFS.ContentRef,
     contentToken?: LoonFS.ContentToken,
-): LoonFS.CommitRequest {
-    const request: LoonFS.CommitRequest = {
+): LoonFS.CreateCommitRequest {
+    const request: LoonFS.CreateCommitRequest = {
         namespace_id: namespaceId,
         commit_id: commitId,
         operations: [
@@ -1045,7 +1045,7 @@ function fileCommit(
 function proxyDirectoryCommit(
     commitId: string,
     path: string,
-): Omit<LoonFS.CommitRequest, "namespace_id"> {
+): Omit<LoonFS.CreateCommitRequest, "namespace_id"> {
     return {
         commit_id: commitId,
         operations: [{ kind: "create_directory", parents: false, path }],
@@ -1056,8 +1056,8 @@ function proxyFileCommit(
     commitId: string,
     path: string,
     completed: CompletedUpload,
-): Omit<LoonFS.CommitRequest, "namespace_id"> {
-    const request: Omit<LoonFS.CommitRequest, "namespace_id"> = {
+): Omit<LoonFS.CreateCommitRequest, "namespace_id"> {
+    const request: Omit<LoonFS.CreateCommitRequest, "namespace_id"> = {
         commit_id: commitId,
         operations: [
             {
@@ -1079,7 +1079,7 @@ function moveCommit(
     commitId: string,
     fromPath: string,
     toPath: string,
-): LoonFS.CommitRequest {
+): LoonFS.CreateCommitRequest {
     return {
         namespace_id: namespaceId,
         commit_id: commitId,
@@ -1094,7 +1094,7 @@ function moveCommit(
     };
 }
 
-function deleteCommit(namespaceId: string, commitId: string, path: string): LoonFS.CommitRequest {
+function deleteCommit(namespaceId: string, commitId: string, path: string): LoonFS.CreateCommitRequest {
     return {
         namespace_id: namespaceId,
         commit_id: commitId,
@@ -1200,8 +1200,8 @@ function stagedCommit(
     commitId: string,
     operation: LoonFS.FilesystemOperation,
     staged: CompletedUpload,
-): LoonFS.CommitRequest {
-    const request: LoonFS.CommitRequest = {
+): LoonFS.CreateCommitRequest {
+    const request: LoonFS.CreateCommitRequest = {
         namespace_id: namespaceId,
         commit_id: commitId,
         operations: [operation],
@@ -1928,7 +1928,7 @@ conformanceTest("inode_mutations", async (activeHarness, testCase) => {
         ),
         { headers: { "Loonfs-Actor": request.actor_id } },
     );
-    const moveByInode = (commitId: string, version: string): LoonFS.CommitRequest => ({
+    const moveByInode = (commitId: string, version: string): LoonFS.CreateCommitRequest => ({
         namespace_id: namespaceId,
         commit_id: commitId,
         operations: [
@@ -2038,7 +2038,7 @@ conformanceTest("inode_addressing", async (activeHarness, testCase) => {
         operation: LoonFS.FilesystemOperation,
         preconditions?: LoonFS.CommitPrecondition[],
     ): Promise<LoonFS.Commit> => {
-        const commitRequest: LoonFS.CommitRequest = {
+        const commitRequest: LoonFS.CreateCommitRequest = {
             namespace_id: namespaceId,
             commit_id: commitId,
             operations: [operation],

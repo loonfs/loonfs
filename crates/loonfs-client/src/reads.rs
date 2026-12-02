@@ -5,7 +5,7 @@ use crate::read_at_fields::ReadAtFields;
 use crate::transport::QueryBuilder;
 use crate::{Client, ClientError, NamespacePath, PayloadStream, Result};
 use loonfs_types::options::{
-    CommitSplitting, DiffOptions, ListChangesOptions, ListOptions, StatOptions,
+    CommitSplitting, ListChangesOptions, ListDiffOptions, ListOptions, StatOptions,
 };
 use loonfs_types::{ChangeFeedPosition, ListChangesResponse, ListDiffResponse};
 use loonfs_types::{
@@ -380,23 +380,23 @@ impl Client {
 
     /// Returns the first page of the diff of the whole namespace from
     /// `from_seq` to the head that the page reads.
-    pub async fn diff(
+    pub async fn list_diff(
         &self,
         namespace_id: &NamespaceId,
         from_seq: CommitSeq,
     ) -> Result<ListDiffResponse> {
-        self.diff_with_options(namespace_id, from_seq, &DiffOptions::default())
+        self.list_diff_with_options(namespace_id, from_seq, &ListDiffOptions::default())
             .await
     }
 
     /// Returns one page of the diff from `from_seq`, as `options` asks. To
     /// read the next page, pass the returned `to_seq` and `next_after_seq` as
     /// `options.to_seq` and `options.after_seq`.
-    pub async fn diff_with_options(
+    pub async fn list_diff_with_options(
         &self,
         namespace_id: &NamespaceId,
         from_seq: CommitSeq,
-        options: &DiffOptions,
+        options: &ListDiffOptions,
     ) -> Result<ListDiffResponse> {
         let mut query = QueryBuilder::new(self.namespace_url(namespace_id, "/diff"));
         query.push("from_seq", from_seq.0);

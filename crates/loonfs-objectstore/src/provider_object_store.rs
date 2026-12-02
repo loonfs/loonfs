@@ -79,15 +79,6 @@ pub(crate) enum CompareToken {
     Generation,
 }
 
-/// The requests that create an object while its key is absent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CreatePath {
-    /// The provider client's conditional put.
-    ProviderClient,
-    /// A request that the store's signer sends with the object's checksum.
-    Signer,
-}
-
 /// A provider store and the issuers that sign direct transfers against it.
 pub(crate) struct ConfiguredProvider {
     pub(crate) store: ProviderObjectStore,
@@ -99,9 +90,9 @@ pub(crate) struct ProviderParts<P> {
     /// The client that retries each request it sends. Reads, deletes, and
     /// listings go through it.
     pub(crate) provider: Arc<P>,
-    /// The same client built to send each request once. Every single-request
-    /// put goes through it, so [`map_provider_error`] can tell which client
-    /// an error came from.
+    /// The same client built to send each request once. Every
+    /// compare-and-swap goes through it, so [`map_provider_error`] can tell
+    /// which client an error came from.
     pub(crate) one_attempt: Arc<dyn provider_store::ObjectStore>,
     pub(crate) signer: Arc<dyn ProviderSigner>,
     /// The client-driven multipart requests, or `None` for a provider whose
@@ -501,17 +492,16 @@ impl ObjectStore for ProviderObjectStore {
         let path = self.to_path(key)?;
         self.validate_compare_token(key, &mode)?;
         let checksum = Checksum::compute(self.checksum_algorithm(), &bytes);
-        if matches!(mode, PutMode::CreateIfAbsent) && self.kind.create_path() == CreatePath::Signer
-        {
-            return self.signer.create_checked(key, bytes, &checksum).await;
-        }
-        let size_bytes = bytes.len() as u64;
         // A conditional write is one request at every size, so its
         // precondition failure is never its own write, and each send of a
-        // publication ends within one request's allowance.
-        let compare_and_swap = matches!(mode, PutMode::CompareAndSwap { .. });
+        // publication ends within one request's allowance. The store's
+        // signer sends a create with the object's checksum.
+        let PutMode::CompareAndSwap { expected_etag } = mode else {
+            return self.signer.create_checked(key, bytes, &checksum).await;
+        };
+        let size_bytes = bytes.len() as u64;
         let options = PutOptions {
-            mode: self.map_put_mode(mode),
+            mode: self.update_mode(expected_etag),
             ..Default::default()
         };
         match self
@@ -523,11 +513,9 @@ impl ObjectStore for ProviderObjectStore {
                 checksum: Some(checksum),
                 ..self.metadata_from_put_result(result, size_bytes)
             }),
-            Err(err) if compare_and_swap && provider_not_found(&err) => {
-                Err(ObjectStoreError::PreconditionFailed {
-                    object_key: key.to_owned(),
-                })
-            }
+            Err(err) if provider_not_found(&err) => Err(ObjectStoreError::PreconditionFailed {
+                object_key: key.to_owned(),
+            }),
             Err(err) => Err(map_provider_error(key, err, ProviderClient::OneAttempt)),
         }
     }
@@ -751,23 +739,19 @@ impl ObjectStore for ProviderObjectStore {
 }
 
 impl ProviderObjectStore {
-    fn map_put_mode(&self, mode: PutMode) -> provider_store::PutMode {
-        match mode {
-            PutMode::CreateIfAbsent => provider_store::PutMode::Create,
-            PutMode::CompareAndSwap { expected_etag } => {
-                let version = match self.kind.compare_token() {
-                    CompareToken::Etag => UpdateVersion {
-                        e_tag: Some(expected_etag),
-                        version: None,
-                    },
-                    CompareToken::Generation => UpdateVersion {
-                        e_tag: None,
-                        version: Some(expected_etag),
-                    },
-                };
-                provider_store::PutMode::Update(version)
-            }
-        }
+    /// Returns the provider client's mode for a compare-and-swap against
+    /// `expected_etag`, which is the store's compare token.
+    fn update_mode(&self, expected_etag: String) -> provider_store::PutMode {
+        provider_store::PutMode::Update(match self.kind.compare_token() {
+            CompareToken::Etag => UpdateVersion {
+                e_tag: Some(expected_etag),
+                version: None,
+            },
+            CompareToken::Generation => UpdateVersion {
+                e_tag: None,
+                version: Some(expected_etag),
+            },
+        })
     }
 }
 

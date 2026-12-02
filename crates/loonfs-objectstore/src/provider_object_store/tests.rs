@@ -239,11 +239,7 @@ fn compare_tokens_populate_only_the_matching_provider_field() {
     ] {
         let flaky = Arc::new(FlakyStore::default());
         let store = provider_store(Arc::clone(&flaky), flaky, kind, None);
-        let provider_store::PutMode::Update(version) =
-            store.map_put_mode(PutMode::CompareAndSwap {
-                expected_etag: "token".to_owned(),
-            })
-        else {
+        let provider_store::PutMode::Update(version) = store.update_mode("token".to_owned()) else {
             panic!("compare-and-swap maps to an update")
         };
 
@@ -898,7 +894,7 @@ async fn compare_and_swap_never_retries_transport_failures() {
 }
 
 #[tokio::test]
-async fn a_conditional_put_goes_once_to_the_client_that_never_resends() {
+async fn a_compare_and_swap_goes_once_to_the_client_that_never_resends() {
     let resending = Arc::new(FlakyStore::default());
     let one_attempt = Arc::new(FlakyStore {
         inner: resending.inner.clone(),
@@ -910,11 +906,18 @@ async fn a_conditional_put_goes_once_to_the_client_that_never_resends() {
         ConfiguredObjectStoreKind::LocalFs,
         None,
     );
+    let key = "namespaces/demo/boundary.json";
+    let etag = store
+        .put_if_absent(key, Bytes::from_static(b"one"))
+        .await
+        .expect("the signer creates the object")
+        .etag
+        .expect("etag");
+    assert_eq!(resending.puts.load(Ordering::SeqCst), 1);
     script_puts(&one_attempt, [WriteScript::WriteThenFail]);
-    let key = "namespaces/demo/uploads/upl_11.json";
 
     let error = store
-        .put_if_absent(key, Bytes::from_static(b"claim"))
+        .compare_and_swap(key, &etag, Bytes::from_static(b"two"))
         .await
         .expect_err("the successful write's lost answer reaches the caller");
     assert_matches!(error, ObjectStoreError::Transport { .. });
@@ -922,9 +925,9 @@ async fn a_conditional_put_goes_once_to_the_client_that_never_resends() {
 
     assert_eq!(
         store.get(key, None).await.expect("get"),
-        Some(Bytes::from_static(b"claim"))
+        Some(Bytes::from_static(b"two"))
     );
-    assert_eq!(resending.puts.load(Ordering::SeqCst), 0);
+    assert_eq!(resending.puts.load(Ordering::SeqCst), 1);
     assert_eq!(resending.gets.load(Ordering::SeqCst), 1);
     assert_eq!(one_attempt.puts.load(Ordering::SeqCst), 1);
     assert_eq!(one_attempt.gets.load(Ordering::SeqCst), 0);
@@ -1153,11 +1156,17 @@ async fn seed_scoped_object(flaky: &FlakyStore, key: &str, bytes: Bytes) {
 #[derive(Default)]
 struct CountingSigner {
     part_windows: Mutex<Vec<usize>>,
+    creates: AtomicUsize,
 }
 
 impl CountingSigner {
     fn part_windows(&self) -> Vec<usize> {
         self.part_windows.lock().expect("part windows").clone()
+    }
+
+    /// The single-request creates that the signer was sent.
+    fn creates(&self) -> usize {
+        self.creates.load(Ordering::SeqCst)
     }
 }
 
@@ -1170,10 +1179,17 @@ impl ProviderSigner for CountingSigner {
     async fn create_checked(
         &self,
         _key: &str,
-        _bytes: Bytes,
-        _checksum: &Checksum,
+        bytes: Bytes,
+        checksum: &Checksum,
     ) -> Result<ObjectMetadata> {
-        Err(ObjectStoreError::Unsupported("test create"))
+        self.creates.fetch_add(1, Ordering::SeqCst);
+        Ok(ObjectMetadata {
+            etag: None,
+            version: None,
+            size_bytes: bytes.len() as u64,
+            last_modified_at_ms: None,
+            checksum: Some(checksum.clone()),
+        })
     }
 
     async fn put_if_absent(
@@ -1230,7 +1246,7 @@ async fn a_publication_is_one_put_and_only_verified_creates_get_the_part_window(
         .await
         .expect("a publication is one conditional request at every size");
     assert!(controller.part_windows().is_empty());
-    assert_eq!(flaky.puts.load(Ordering::SeqCst), 1);
+    assert_eq!(controller.creates(), 1);
 
     let written = store
         .put_immutable_verified(MULTIPART_KEY, Bytes::from(payload.clone()))
@@ -1242,7 +1258,7 @@ async fn a_publication_is_one_put_and_only_verified_creates_get_the_part_window(
     );
     assert_eq!(written.size_bytes, payload.len() as u64);
     assert_eq!(written.checksum, Some(Checksum::crc64nvme(&payload)));
-    assert_eq!(flaky.puts.load(Ordering::SeqCst), 1);
+    assert_eq!(controller.creates(), 1);
 
     let uploaded = store
         .put_streamed(

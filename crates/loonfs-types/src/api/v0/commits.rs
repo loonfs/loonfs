@@ -568,7 +568,7 @@ pub enum CommitPrecondition {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
-pub struct CommitRequest {
+pub struct CreateCommitRequest {
     /// The caller's idempotency key for the whole request.
     pub commit_id: CommitId,
     /// An annotation from the caller. The message is part of the commit's identity.
@@ -585,7 +585,7 @@ pub struct CommitRequest {
     pub operations: Vec<FilesystemOperation>,
 }
 
-impl CommitRequest {
+impl CreateCommitRequest {
     /// Builds a request for `operations` under the commit ID, message, and
     /// preconditions of `commit`, with a generated commit ID when `commit`
     /// has none.
@@ -624,7 +624,7 @@ impl CommitRequest {
 #[cfg(test)]
 mod tests {
     use super::{
-        Commit, CommitPrecondition, CommitRequest, DiffEntry, DiffEntryKind, FilesystemEvent,
+        Commit, CommitPrecondition, CreateCommitRequest, DiffEntry, DiffEntryKind, FilesystemEvent,
         FilesystemOperation,
     };
     use crate::{AccessRevisionNo, ContentId, ContentRef, InodeId, RevisionNo};
@@ -935,7 +935,7 @@ mod tests {
             })
         };
 
-        let spelled: CommitRequest = serde_json::from_value(put("expected_revision_no"))
+        let spelled: CreateCommitRequest = serde_json::from_value(put("expected_revision_no"))
             .expect("the precondition spelled correctly decodes");
         assert_matches!(
             spelled.operations.as_slice(),
@@ -946,7 +946,7 @@ mod tests {
         );
 
         for misspelling in ["expected_revsion_no", "expectedRevisionNo"] {
-            serde_json::from_value::<CommitRequest>(put(misspelling)).expect_err(&format!(
+            serde_json::from_value::<CreateCommitRequest>(put(misspelling)).expect_err(&format!(
                 "`{misspelling}` decoded instead of failing the request"
             ));
         }
@@ -968,7 +968,7 @@ mod tests {
             })
         };
 
-        let request: CommitRequest = serde_json::from_value(body(crate::MAX_PUBLIC_INTEGER))
+        let request: CreateCommitRequest = serde_json::from_value(body(crate::MAX_PUBLIC_INTEGER))
             .expect("deserialize the maximum revision number");
         assert_matches!(
             request.operations.as_slice(),
@@ -978,8 +978,9 @@ mod tests {
             }] if *value == crate::MAX_PUBLIC_INTEGER
         );
 
-        let error = serde_json::from_value::<CommitRequest>(body(crate::MAX_PUBLIC_INTEGER + 1))
-            .expect_err("reject a revision number above the public limit");
+        let error =
+            serde_json::from_value::<CreateCommitRequest>(body(crate::MAX_PUBLIC_INTEGER + 1))
+                .expect_err("reject a revision number above the public limit");
         assert!(
             error
                 .to_string()
@@ -1005,7 +1006,7 @@ mod tests {
                 }]
             })
         };
-        serde_json::from_value::<CommitRequest>(valid())
+        serde_json::from_value::<CreateCommitRequest>(valid())
             .expect("the same body without a typo decodes");
 
         let mut at_root = valid();
@@ -1026,7 +1027,7 @@ mod tests {
             ("a nested content token", in_content_token),
             ("a content ref below that", in_content_ref),
         ] {
-            serde_json::from_value::<CommitRequest>(body).expect_err(&format!(
+            serde_json::from_value::<CreateCommitRequest>(body).expect_err(&format!(
                 "an unknown field in {level} decoded instead of failing the request"
             ));
         }
