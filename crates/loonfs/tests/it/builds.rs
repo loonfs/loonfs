@@ -437,7 +437,7 @@ async fn a_writer_that_doesnt_build_installs_a_builders_result() {
         session.fold_wal().await.expect("fold");
     }
     let response = session
-        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+        .maintain_metadata(&loonfs::MaintenanceCancellation::new())
         .await
         .expect("the metadata call");
     assert_eq!(

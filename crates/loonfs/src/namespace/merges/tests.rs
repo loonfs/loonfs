@@ -254,23 +254,18 @@ impl Family {
     }
 }
 
-/// Checks that a merge request records the actor of the handle that merges
-/// it, when the request names another actor, and that the report's request
-/// has the handle's actor.
+/// Checks that a merge records the actor of the handle that merges it.
 #[tokio::test]
-async fn a_merge_request_records_the_actor_of_its_handle() {
+async fn a_merge_records_the_actor_of_its_handle() {
     let family = family().await;
     let handle_actor = ActorId::parse("handle-actor").expect("actor id");
-    let mut request = family.request("merge-as-the-handle");
-    request.actor_id = ActorId::parse("request-actor").expect("actor id");
-    let report = family
+    let commit = family
         .main
         .with_actor(handle_actor.clone())
-        .merge(request)
-        .await;
-    let commit = report.result.expect("the merge");
+        .merge_fork(family.fork.id())
+        .await
+        .expect("the merge");
     assert_eq!(commit.committed_by, handle_actor);
-    assert_eq!(report.request.actor_id, handle_actor);
 }
 
 /// Checks that a merge candidate committed through `commit_candidate`
@@ -284,7 +279,12 @@ async fn a_merge_candidate_commits_through_commit_candidate() {
     drop(planned.reservation);
     let budget = family.runtime.execution_budget().clone();
     assert_eq!(budget.stats().admitted_merge_bytes, 0);
-    let head_seq = family.main.metadata().await.expect("metadata").head_seq;
+    let head_seq = family
+        .main
+        .load_metadata()
+        .await
+        .expect("metadata")
+        .head_seq;
     let commit = family
         .main
         .commit_candidate(planned.candidate)
@@ -373,7 +373,12 @@ async fn a_merge_keeps_its_reservation_from_its_plan() {
         })
         .collect::<Vec<_>>();
     let full = budget.stats();
-    let head = family.main.metadata().await.expect("metadata").head_seq;
+    let head = family
+        .main
+        .load_metadata()
+        .await
+        .expect("metadata")
+        .head_seq;
     let error = family
         .main
         .merge_fork(family.fork.id())
@@ -381,7 +386,7 @@ async fn a_merge_keeps_its_reservation_from_its_plan() {
         .expect_err("the allowance is full");
     assert_eq!(error.code(), ErrorCode::ServerBusy);
     assert_eq!(budget.stats(), full);
-    let metadata = family.main.metadata().await.expect("metadata");
+    let metadata = family.main.load_metadata().await.expect("metadata");
     assert_eq!(metadata.head_seq, head, "the refused merge commits nothing");
     drop(others);
     family
@@ -436,7 +441,12 @@ async fn a_merge_whose_plan_memory_doesnt_fit_beside_other_reservations_is_busy(
         })
         .collect::<Vec<_>>();
     let full = budget.stats();
-    let head = family.main.metadata().await.expect("metadata").head_seq;
+    let head = family
+        .main
+        .load_metadata()
+        .await
+        .expect("metadata")
+        .head_seq;
     let error = family
         .main
         .merge_fork(family.fork.id())
@@ -444,7 +454,7 @@ async fn a_merge_whose_plan_memory_doesnt_fit_beside_other_reservations_is_busy(
         .expect_err("the plan's memory doesn't fit");
     assert_eq!(error.code(), ErrorCode::ServerBusy);
     assert_eq!(budget.stats(), full);
-    let metadata = family.main.metadata().await.expect("metadata");
+    let metadata = family.main.load_metadata().await.expect("metadata");
     assert_eq!(metadata.head_seq, head, "the refused merge commits nothing");
     drop(others);
 }
@@ -524,7 +534,12 @@ async fn a_merge_leaves_the_snapshot_its_plan_took_on_the_fork_to_expire() {
     let family = family().await;
     let request = family.request(&"m".repeat(128));
     let manifests = family.manifest_nos().await;
-    let fork_head = family.fork.metadata().await.expect("metadata").head_seq;
+    let fork_head = family
+        .fork
+        .load_metadata()
+        .await
+        .expect("metadata")
+        .head_seq;
     let planned = family.plan(&request).await;
     assert_eq!(
         family.manifest_nos().await,
@@ -590,14 +605,19 @@ async fn a_retry_of_a_merge_in_flight_commits_the_merge_once() {
         .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("the retry");
-    let head = family.main.metadata().await.expect("metadata").head_seq;
+    let head = family
+        .main
+        .load_metadata()
+        .await
+        .expect("metadata")
+        .head_seq;
     let merged = family
         .main
         .submit_merge(candidate, &reservation)
         .await
         .expect("the first plan's commit");
     assert_eq!(merged, retried);
-    let metadata = family.main.metadata().await.expect("metadata");
+    let metadata = family.main.load_metadata().await.expect("metadata");
     assert_eq!(metadata.head_seq, head, "the merge is applied once");
 }
 

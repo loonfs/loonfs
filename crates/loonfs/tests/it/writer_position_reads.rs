@@ -1190,7 +1190,7 @@ async fn position_on_a_collected_manifest(
         rival_session.fold_wal().await.expect("the rival folds");
     }
     rival_session
-        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::default())
+        .maintain_metadata(&loonfs::MaintenanceCancellation::default())
         .await
         .expect("the rival compacts");
     rival.drain().await.expect("drain the rival");
@@ -1418,7 +1418,7 @@ async fn a_maintenance_fold_and_a_snapshot_from_a_position_on_a_collected_manife
         } else {
             fixture
                 .namespace
-                .maintain_metadata_while_due_with_options(
+                .maintain_metadata_with_options(
                     &loonfs::MaintenanceCancellation::new(),
                     &loonfs::MaintainMetadataOptions {
                         max_wal_tail_objects: std::num::NonZeroU64::MIN,
@@ -1455,7 +1455,7 @@ async fn reads_of_the_manifest_alone_from_a_collected_position_succeed() {
         if metadata {
             fixture
                 .reader
-                .head_metadata()
+                .metadata()
                 .await
                 .unwrap_or_else(|error| panic!("{:?} {error:?}", error.code()));
         } else {
@@ -1545,7 +1545,7 @@ async fn a_next_merge_range_from_a_fork_position_on_a_collected_manifest_succeed
         rival_fork.fold_wal().await.expect("the rival folds");
     }
     rival_fork
-        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::default())
+        .maintain_metadata(&loonfs::MaintenanceCancellation::default())
         .await
         .expect("the rival compacts");
     rival.drain().await.expect("drain the rival");
@@ -1710,7 +1710,7 @@ async fn a_strong_read_from_a_cached_head_below_a_claim_reads_the_newest_manifes
 /// from a cached head whose manifest a collection deleted, when neither the
 /// segment cache nor the store has the manifest: a deletion, a lookup of a
 /// snapshot, and a listing of a snapshot's files and a stat through
-/// `read_at_snapshot`, which an HTTP read of a snapshot runs. Those two run
+/// `read_through_view_at_snapshot`, which an HTTP read of a snapshot runs. Those two run
 /// again under the call's one read slot.
 ///
 /// The writer session closes, so its position becomes the cached head. Each
@@ -1753,16 +1753,15 @@ async fn administrator_checks_from_a_collected_position_succeed() {
                 .map(drop),
             "get-snapshot" => reader.get_snapshot(&snapshot_id).await.map(drop),
             "snapshot-files" => reader
-                .read_at_snapshot(&snapshot_id, |view| async move {
+                .read_through_view_at_snapshot(&snapshot_id, |view| async move {
                     view.list_files().page().await
                 })
                 .await
                 .map(drop),
             _ => reader
-                .read_at_snapshot(
-                    &snapshot_id,
-                    |view| async move { view.stat("/small.txt").await },
-                )
+                .read_through_view_at_snapshot(&snapshot_id, |view| async move {
+                    view.stat("/small.txt").await
+                })
                 .await
                 .map(drop),
         };
@@ -1811,7 +1810,7 @@ async fn a_strong_read_from_a_collected_manifest_reads_the_newest_manifest() {
     }
     fixture
         .namespace
-        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::default())
+        .maintain_metadata(&loonfs::MaintenanceCancellation::default())
         .await
         .expect("compact");
     fixture.writer.drain().await.expect("drain");

@@ -1221,7 +1221,7 @@ async fn wal_bytes_make_automatic_and_explicit_folds_due_before_wal_object_count
                 .open_namespace(&namespace)
                 .await
                 .expect("open namespace");
-            let step = handle.maintain_metadata_while_due_with_options(&cancellation, &options);
+            let step = handle.maintain_metadata_with_options(&cancellation, &options);
             tokio::pin!(step);
             for _ in 0..100 {
                 assert!(
@@ -1254,7 +1254,7 @@ async fn wal_bytes_make_automatic_and_explicit_folds_due_before_wal_object_count
             .open_namespace(&namespace)
             .await
             .expect("open namespace")
-            .maintain_metadata_while_due_with_options(&cancellation, &options)
+            .maintain_metadata_with_options(&cancellation, &options)
             .await
             .expect("metadata step after the fold");
         assert_eq!(current_manifest_no().await, folded_manifest_no);
@@ -1339,7 +1339,7 @@ async fn a_metadata_step_without_a_current_position_counts_the_wal_bytes_that_it
         .open_namespace(&namespace)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+        .maintain_metadata(&crate::MaintenanceCancellation::new())
         .await
         .expect("metadata step");
     assert!(

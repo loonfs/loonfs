@@ -536,7 +536,7 @@ async fn an_install_applies_its_change_to_the_starting_entry_exactly() {
         ExtensionBuild::from_parts(
             change.planned_from().clone(),
             grep(),
-            change.started_from(),
+            change.started_from_change_no(),
             1,
             state,
             runs,

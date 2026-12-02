@@ -392,7 +392,7 @@ fn the_typed_wrappers_are_single_action_steps() {
     assert_eq!(retention.retention_floor_seq, advanced.retention_floor_seq);
 
     block_on(fs.maintenance.gc(&namespace_id)).expect("GC run");
-    block_on(handle.maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new()))
+    block_on(handle.maintain_metadata(&loonfs::MaintenanceCancellation::new()))
         .expect("metadata compaction run");
     assert_eq!(
         fs.namespace_diagnostics_blocking(&namespace_id)
@@ -462,9 +462,8 @@ fn a_standalone_maintenance_drives_metadata_compaction_itself() {
     fs.create_namespace_blocking(&namespace_id)
         .expect("create namespace");
     let namespace = block_on(fs.namespace_writer(&namespace_id)).expect("open namespace");
-    let compaction =
-        block_on(namespace.maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new()))
-            .expect("compact an empty namespace");
+    let compaction = block_on(namespace.maintain_metadata(&loonfs::MaintenanceCancellation::new()))
+        .expect("compact an empty namespace");
     assert_eq!(
         (compaction.outcome, compaction.compaction_units),
         (MetadataMaintenanceOutcome::CaughtUp, 0)
@@ -488,7 +487,7 @@ fn a_standalone_maintenance_drives_metadata_compaction_itself() {
 
     // The call publishes the units that the run policy selects.
     assert!(
-        block_on(namespace.maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new()))
+        block_on(namespace.maintain_metadata(&loonfs::MaintenanceCancellation::new()))
             .expect("plan a compaction")
             .compaction_units
             > 0

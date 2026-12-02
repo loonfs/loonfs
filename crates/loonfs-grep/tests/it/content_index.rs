@@ -360,7 +360,7 @@ impl ContentFixture {
             .open_namespace(&self.namespace_id)
             .await
             .expect("open namespace")
-            .maintain_metadata_while_due_with_options(
+            .maintain_metadata_with_options(
                 &loonfs::MaintenanceCancellation::new(),
                 &MaintainMetadataOptions {
                     max_wal_tail_objects: std::num::NonZeroU64::MIN,

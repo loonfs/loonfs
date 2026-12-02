@@ -94,7 +94,7 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
     for pass in 0.. {
         assert!(pass < 16, "compaction catches up");
         let report = maintenance
-            .maintain_metadata_while_due(&MaintenanceCancellation::new())
+            .maintain_metadata(&MaintenanceCancellation::new())
             .await
             .expect("compact");
         if report.outcome == MetadataMaintenanceOutcome::CaughtUp {

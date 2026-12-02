@@ -288,7 +288,7 @@ async fn commits_folds_and_snapshot_folds_complete_while_a_read_holds_the_only_s
             .open_namespace(fixture.namespace.id())
             .await
             .expect("open namespace")
-            .maintain_metadata_while_due(&crate::MaintenanceCancellation::new()),
+            .maintain_metadata(&crate::MaintenanceCancellation::new()),
     )
     .await
     .expect("compaction");
@@ -446,7 +446,7 @@ async fn a_snapshot_view_takes_one_slot_to_capture_and_one_per_read() {
     fixture.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that one read of a snapshot through `read_at_snapshot`, the read
+/// Checks that one read of a snapshot through `read_through_view_at_snapshot`, the read
 /// that an HTTP snapshot request runs, takes exactly one slot for the
 /// capture and the stat or the page.
 #[tokio::test]
@@ -464,31 +464,39 @@ async fn a_read_at_a_snapshot_takes_exactly_one_slot_per_stat_or_page() {
     let namespace = &fixture.namespace;
     let root = fixture
         .one_read(
-            namespace.read_at_snapshot(snapshot_id, |view| async move { view.stat("/").await }),
+            namespace.read_through_view_at_snapshot(snapshot_id, |view| async move {
+                view.stat("/").await
+            }),
         )
         .await;
     fixture
-        .one_read(namespace.read_at_snapshot(snapshot_id, |view| async move {
-            view.stat_by_inode(root.inode_id).await
-        }))
+        .one_read(
+            namespace.read_through_view_at_snapshot(snapshot_id, |view| async move {
+                view.stat_by_inode(root.inode_id).await
+            }),
+        )
         .await;
     fixture
-        .one_read(namespace.read_at_snapshot(snapshot_id, |view| async move {
-            view.list("/").page_limit(one_entry()).page().await
-        }))
+        .one_read(
+            namespace.read_through_view_at_snapshot(snapshot_id, |view| async move {
+                view.list("/").page_limit(one_entry()).page().await
+            }),
+        )
         .await;
     fixture
-        .one_read(namespace.read_at_snapshot(snapshot_id, |view| async move {
-            view.list_by_inode(root.inode_id)
-                .page_limit(one_entry())
-                .page()
-                .await
-        }))
+        .one_read(
+            namespace.read_through_view_at_snapshot(snapshot_id, |view| async move {
+                view.list_by_inode(root.inode_id)
+                    .page_limit(one_entry())
+                    .page()
+                    .await
+            }),
+        )
         .await;
     fixture.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that one slot admits one running read: inside a `read_at_snapshot`
+/// Checks that one slot admits one running read: inside a `read_through_view_at_snapshot`
 /// call, a second read through the call's view waits while the first read
 /// is paused in the store, and the budget reports one running read and none
 /// waiting until both end.
@@ -504,7 +512,7 @@ async fn reads_through_a_shared_slot_run_one_at_a_time() {
         .await
         .expect("snapshot");
     let fixture = &fixture;
-    let (first, second) = finish(fixture.namespace.read_at_snapshot(
+    let (first, second) = finish(fixture.namespace.read_through_view_at_snapshot(
         &snapshot.snapshot_id,
         |view| async move {
             fixture.store.block_next();
@@ -531,7 +539,7 @@ async fn reads_through_a_shared_slot_run_one_at_a_time() {
     fixture.runtime.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a copy of a `read_at_snapshot` call's view, kept after the
+/// Checks that a copy of a `read_through_view_at_snapshot` call's view, kept after the
 /// call returns, keeps the call's slot, and that reads through the copy and
 /// through a copy of the copy still run one at a time.
 #[tokio::test]
@@ -545,7 +553,7 @@ async fn a_kept_copy_of_a_shared_view_reads_one_at_a_time() {
         })
         .await
         .expect("snapshot");
-    let kept = finish(fixture.namespace.read_at_snapshot(
+    let kept = finish(fixture.namespace.read_through_view_at_snapshot(
         &snapshot.snapshot_id,
         |view| async move {
             view.read_file("/a").await?;
@@ -598,7 +606,7 @@ async fn a_second_read_at_a_snapshot_captures_after_the_first_read_ends() {
     let events = Mutex::new(Vec::new());
     let captured = tokio::sync::Notify::new();
     let release = tokio::sync::Notify::new();
-    let first = namespace.read_at_snapshot(snapshot_id, |view| {
+    let first = namespace.read_through_view_at_snapshot(snapshot_id, |view| {
         let (events, captured, release) = (&events, &captured, &release);
         async move {
             events.lock().expect("events").push("first captured");
@@ -609,7 +617,7 @@ async fn a_second_read_at_a_snapshot_captures_after_the_first_read_ends() {
             entry
         }
     });
-    let second = namespace.read_at_snapshot(snapshot_id, |view| {
+    let second = namespace.read_through_view_at_snapshot(snapshot_id, |view| {
         let events = &events;
         async move {
             events.lock().expect("events").push("second captured");

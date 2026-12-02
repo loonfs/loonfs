@@ -96,34 +96,24 @@ async fn a_replay_and_its_retry_fold_nothing() {
     );
 }
 
-/// Checks that a replay request records the actor of the handle that
-/// replays it, when the request names another actor, and that the report's
-/// request has the handle's actor.
+/// Checks that a replay commit records the actor of the handle that replays
+/// it.
 #[tokio::test]
-async fn a_replay_request_records_the_actor_of_its_handle() {
+async fn a_replay_commit_records_the_actor_of_its_handle() {
     let directory = tempfile::tempdir().expect("tempdir");
     let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
     let runtime = runtime_on(store, "rebase-writer").await;
     let (fork_id, rebase_id) = rebase_with_one_conflict(&runtime).await;
     let handle_actor = ActorId::parse("handle-actor").expect("actor id");
-    let rebase = runtime
+    let replayed = runtime
         .open_namespace(&rebase_id)
         .await
         .expect("open the new fork")
-        .with_actor(handle_actor.clone());
-    let report = rebase
-        .replay(MergeRequest {
-            source_namespace_id: fork_id,
-            through_seq: None,
-            after_seq: None,
-            commit_id: CommitId::parse("replay-as-the-handle").expect("commit id"),
-            actor_id: ActorId::parse("request-actor").expect("actor id"),
-            message: None,
-        })
-        .await;
-    let replayed = report.result.expect("the replay");
+        .with_actor(handle_actor.clone())
+        .replay_fork(&fork_id)
+        .await
+        .expect("the replay");
     assert_eq!(replayed.commit.committed_by, handle_actor);
-    assert_eq!(report.request.actor_id, handle_actor);
 }
 
 /// Builds a runtime on `store` with the writer `writer`.
@@ -279,7 +269,7 @@ async fn a_rebase_of_a_fork_below_its_own_floor_creates_nothing() {
     );
     let missing = runtime
         .namespace(&rebase_id)
-        .metadata()
+        .load_metadata()
         .await
         .expect_err("no new fork");
     assert_eq!(missing.code(), ErrorCode::NamespaceNotFound);

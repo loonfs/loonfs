@@ -45,17 +45,16 @@ impl Build {
     }
 
     /// Checks that this build planned from a manifest of `namespace_id`, the
-    /// namespace that installs it, or returns `build_of_another_namespace`,
-    /// which a caller returns before it claims anything.
+    /// namespace that installs it, or returns `invalid_request`, which a
+    /// caller returns before it claims anything.
     pub fn ensure_for(&self, namespace_id: &NamespaceId) -> Result<()> {
         let planned_namespace_id = &self.planned_from().owner_namespace_id;
         if planned_namespace_id == namespace_id {
             return Ok(());
         }
-        Err(CoreError::BuildOfAnotherNamespace {
-            namespace_id: namespace_id.clone(),
-            planned_namespace_id: planned_namespace_id.clone(),
-        })
+        Err(CoreError::InvalidBuild(format!(
+            "it planned from a manifest of namespace `{planned_namespace_id}`, not `{namespace_id}`"
+        )))
     }
 }
 
@@ -118,7 +117,7 @@ impl From<&Build> for InstallBuild {
             Build::Extension(build) => Self::Extension {
                 planned_from: build.planned_from().clone(),
                 name: build.name().clone(),
-                started_from_change_no: build.started_from(),
+                started_from_change_no: build.started_from_change_no(),
                 version: build.version(),
                 state: build.state().clone(),
                 runs: build.runs().to_vec(),
@@ -275,8 +274,8 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 
     /// Returns whether `manifest` has a compaction unit due under the
-    /// namespace's run policy.
-    fn compaction_due(&self, manifest: &NamespaceManifestPayload) -> bool {
+    /// namespace's run policy, from its descriptors without a request.
+    pub(crate) fn compaction_due(&self, manifest: &NamespaceManifestPayload) -> bool {
         select_family_group(&runs_newest_first(manifest), manifest, self.run_policy).is_some()
     }
 }

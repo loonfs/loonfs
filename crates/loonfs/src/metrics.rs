@@ -105,14 +105,14 @@ pub trait GaugeHandle: Send + Sync {
 /// code. A report that races a concurrent change repeats until the gauge
 /// shows the count, so the gauge never stays behind the count once changes
 /// stop.
-pub struct CountGauge {
+pub(crate) struct CountGauge {
     count: AtomicUsize,
     gauge: Arc<dyn GaugeHandle>,
 }
 
 impl CountGauge {
     /// Creates a count of zero reported to `gauge`.
-    pub fn new(gauge: Arc<dyn GaugeHandle>) -> Self {
+    pub(crate) fn new(gauge: Arc<dyn GaugeHandle>) -> Self {
         Self {
             count: AtomicUsize::new(0),
             gauge,
@@ -120,18 +120,18 @@ impl CountGauge {
     }
 
     /// Adds `value` to the count.
-    pub fn add(&self, value: usize) {
+    pub(crate) fn add(&self, value: usize) {
         self.count.fetch_add(value, Ordering::SeqCst);
     }
 
     /// Subtracts `value` from the count.
-    pub fn sub(&self, value: usize) {
+    pub(crate) fn sub(&self, value: usize) {
         self.count.fetch_sub(value, Ordering::SeqCst);
     }
 
     /// Sets the gauge to the count, and sets it again while the count moved
     /// between the read and the set.
-    pub fn report(&self) {
+    pub(crate) fn report(&self) {
         let mut reported = self.count.load(Ordering::SeqCst);
         loop {
             self.gauge.set(i64::try_from(reported).unwrap_or(i64::MAX));

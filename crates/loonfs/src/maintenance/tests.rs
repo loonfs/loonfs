@@ -310,7 +310,7 @@ async fn the_compaction_loop_compacts_a_tier_of_deltas_without_reading_a_larger_
         .open_namespace(&namespace)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+        .maintain_metadata(&crate::MaintenanceCancellation::new())
         .await
         .expect("run the compaction loop");
     assert!(
@@ -367,7 +367,7 @@ async fn a_metadata_loop_call_stops_after_its_unit_cap() {
             .await
             .manifest_no;
         let response = held
-            .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+            .maintain_metadata(&crate::MaintenanceCancellation::new())
             .await
             .expect("run the metadata loop");
         if published.is_empty() {
@@ -482,7 +482,7 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
     cancelled.cancel();
     assert_eq!(
         idle_session
-            .maintain_metadata_while_due(&cancelled)
+            .maintain_metadata(&cancelled)
             .await
             .expect("cancellation is not completion")
             .outcome,
@@ -525,7 +525,7 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
         let metadata = match maintenance.open_namespace(namespace).await {
             Ok(session) => {
                 session
-                    .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+                    .maintain_metadata(&crate::MaintenanceCancellation::new())
                     .await
             }
             Err(refused) => Err(refused),
@@ -1402,7 +1402,7 @@ async fn a_read_after_a_fold_or_a_compaction_unit_sends_no_segment_get() {
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+        .maintain_metadata(&crate::MaintenanceCancellation::new())
         .await
         .expect("compact the runs");
     assert_eq!(

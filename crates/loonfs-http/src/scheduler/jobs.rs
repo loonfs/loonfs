@@ -52,12 +52,7 @@ impl Scheduler {
             self.send(
                 namespace_id,
                 MaintenanceCall::Metadata,
-                |namespace| async move {
-                    namespace
-                        .maintain_metadata_while_due(stop)
-                        .await
-                        .map(|_| ())
-                },
+                |namespace| async move { namespace.maintain_metadata(stop).await.map(|_| ()) },
             )
             .await;
         }

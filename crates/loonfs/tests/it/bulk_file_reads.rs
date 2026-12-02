@@ -363,7 +363,7 @@ async fn a_listing_at_a_sequence_lists_the_files_as_they_were() {
     let namespace = fs.reader.namespace(&namespace_id);
     build_mixed_namespace(&fs, &namespace_id).await;
     let at_seq = listed_files(&fs.reader, &namespace_id).await;
-    let seq = namespace.metadata().await.expect("metadata").head_seq;
+    let seq = namespace.load_metadata().await.expect("metadata").head_seq;
 
     fs.put_file(&namespace_id, "/docs/added-later.txt", b"added later")
         .await

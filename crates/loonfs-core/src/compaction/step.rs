@@ -13,14 +13,14 @@
 //! `max_delta_runs` delta runs.
 
 use super::group_compaction::{run_metadata_compaction, GroupCompactionReport};
-use super::plan::{plan_compaction, select_family_group, MetadataCompactionSpec};
-use super::publication::{ensure_segments_listed_once, input_segments, InstallRefusal};
+use super::plan::{plan_compaction, MetadataCompactionSpec};
+use super::publication::{input_segments, validate_segments_listed_once, InstallRefusal};
 use crate::engine::NamespaceEngine;
 use crate::error::{CoreError, Result};
 use crate::install::InstallTurnOutcome;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
-use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup};
+use crate::segment::runs::MetadataFamilyGroup;
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::ManifestRef;
@@ -70,14 +70,8 @@ pub enum CompactionUnitOutcome {
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Checks `manifest`'s descriptors for a compaction unit that is due
     /// under the namespace's run policy, without reading the store.
-    pub fn metadata_compaction_due(&self, manifest: &LoadedManifest) -> bool {
-        let payload = manifest.envelope.payload();
-        select_family_group(
-            &runs_newest_first(payload),
-            payload,
-            self.namespace.run_policy,
-        )
-        .is_some()
+    pub fn compaction_due(&self, manifest: &LoadedManifest) -> bool {
+        self.namespace.compaction_due(manifest.envelope.payload())
     }
 }
 
@@ -184,19 +178,22 @@ impl CompactionBuild {
         output_segments: Vec<MetadataSegmentRef>,
     ) -> Result<Self> {
         if input_runs.is_empty() || input_segments.is_empty() {
-            return Err(CoreError::CompactionBuildWithoutInputs {
-                namespace_id: planned_from.owner_namespace_id,
-            });
+            return Err(CoreError::InvalidBuild(format!(
+                "a compaction unit's result for namespace `{}` lists no input run or no input segment",
+                planned_from.owner_namespace_id
+            )));
         }
         let mut listed_runs = BTreeSet::new();
         if let Some(run_no) = input_runs
             .iter()
             .find(|run_no| !listed_runs.insert(**run_no))
         {
-            return Err(CoreError::BuildListsRunTwice { run_no: *run_no });
+            return Err(CoreError::InvalidBuild(format!(
+                "it lists run `{run_no}` twice"
+            )));
         }
         for segments in [&input_segments, &output_segments] {
-            ensure_segments_listed_once(segments.iter().map(metadata_segment_object_key))?;
+            validate_segments_listed_once(segments.iter().map(metadata_segment_object_key))?;
         }
         Ok(Self {
             planned_from,

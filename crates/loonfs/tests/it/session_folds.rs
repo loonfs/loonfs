@@ -48,7 +48,7 @@ enum Operation {
     Snapshot,
     /// [`Namespace::fold_wal`](loonfs::Namespace::fold_wal) on the fork.
     FoldWal,
-    /// [`Namespace::maintain_metadata_while_due_with_options`](loonfs::Namespace::maintain_metadata_while_due_with_options) on the fork,
+    /// [`Namespace::maintain_metadata_with_options`](loonfs::Namespace::maintain_metadata_with_options) on the fork,
     /// the call that the HTTP `metadata` job makes, with a fold threshold of
     /// one WAL object.
     Metadata,
@@ -167,10 +167,7 @@ impl Family {
                     .open_namespace(fork_id)
                     .await
                     .expect("open namespace")
-                    .maintain_metadata_while_due_with_options(
-                        &MaintenanceCancellation::new(),
-                        &options,
-                    )
+                    .maintain_metadata_with_options(&MaintenanceCancellation::new(), &options)
                     .await
                     .expect("the metadata call");
             }

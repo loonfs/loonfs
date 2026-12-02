@@ -229,7 +229,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
                     .namespace_writer(&source)
                     .await
                     .expect("open namespace")
-                    .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+                    .maintain_metadata(&loonfs::MaintenanceCancellation::new())
                     .await
                     .expect("rebuild metadata after retention");
                 assert!(

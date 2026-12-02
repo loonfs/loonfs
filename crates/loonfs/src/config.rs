@@ -223,7 +223,7 @@ pub struct RuntimeConfig {
     /// compaction output and index segments. Defaults to `true`.
     ///
     /// With `false`, a session starts no compaction unit after its folds,
-    /// [`Namespace::maintain_metadata_while_due`](crate::Namespace::maintain_metadata_while_due)
+    /// [`Namespace::maintain_metadata`](crate::Namespace::maintain_metadata)
     /// folds when a fold is due and builds nothing, and a host that builds
     /// index segments for its sessions, such as the scheduler of
     /// `loonfs-http`, builds none (it reads the setting with

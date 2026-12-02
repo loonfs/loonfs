@@ -92,7 +92,7 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due(&cancellation)
+        .maintain_metadata(&cancellation)
         .await
         .expect("young tail");
     let young = diagnostics().await;
@@ -106,7 +106,7 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due(&cancellation)
+        .maintain_metadata(&cancellation)
         .await
         .expect("longer fold age");
     let left = diagnostics().await;
@@ -120,13 +120,13 @@ async fn a_fresh_runtime_folds_a_short_tail_once_its_oldest_commit_reaches_the_f
         .await
         .expect("open namespace");
     session
-        .maintain_metadata_while_due(&cancellation)
+        .maintain_metadata(&cancellation)
         .await
         .expect("fold at the fold age");
     let folded = diagnostics().await;
     assert_eq!(folded.wal_tail_objects, 0, "{folded:?}");
     session
-        .maintain_metadata_while_due(&cancellation)
+        .maintain_metadata(&cancellation)
         .await
         .expect("folded tail");
     assert_eq!(

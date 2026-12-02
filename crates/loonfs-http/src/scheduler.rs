@@ -130,7 +130,7 @@ pub(crate) struct StepRetry {
 /// the two parts on their own, so a failure of one read ends only its own
 /// part's jobs. For each item that is due now, the round sends one job through the table of sessions, the
 /// way the HTTP API sends a request: a `metadata` job
-/// (`maintain_metadata_while_due`) for a fold or a compaction unit, and then
+/// (`maintain_metadata`) for a fold or a compaction unit, and then
 /// an advance of the retention floor under the namespace's window, because an
 /// advance reads only folded commits and the metadata job folds a
 /// commit in the tail that is old enough for the window. Index work needs no

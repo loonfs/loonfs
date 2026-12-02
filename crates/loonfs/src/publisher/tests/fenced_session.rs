@@ -437,7 +437,7 @@ async fn a_compaction_unit_that_loses_its_put_to_a_claim_is_fenced_and_records_o
     rival.shutdown().await.expect("rival shutdown");
     let publisher = &old.session().publisher;
     let error = old
-        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+        .maintain_metadata(&crate::MaintenanceCancellation::new())
         .await
         .expect_err("the unit loses its put");
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");

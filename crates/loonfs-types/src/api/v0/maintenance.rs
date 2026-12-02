@@ -171,8 +171,8 @@ pub struct InstallRequest {
     pub build: InstallBuild,
 }
 
-/// A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded
-/// runtime return it.
+/// A build result, which a builder makes outside the namespace's writer and an `install` job
+/// installs.
 ///
 /// The result records the manifest that the build planned from, its inputs and its outputs. A
 /// compaction unit's result also records the tier that the build planned its output for. A
@@ -530,7 +530,7 @@ pub enum RunMaintenanceJobResponse {
 /// The job folds the WAL tail and compacts metadata until nothing is due, or until it reaches a
 /// work limit such as 16 compaction units. On a server whose `writer_builds` setting is off, the
 /// job folds the tail when a fold is due and runs no compaction unit, so its outcome reports only
-/// the fold. `Namespace::maintain_metadata_while_due` in the embedded runtime returns this result.
+/// the fold. `Namespace::maintain_metadata` in the embedded runtime returns this result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct MetadataMaintenanceResponse {

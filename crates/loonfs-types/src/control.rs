@@ -108,23 +108,25 @@ pub enum ManifestBoundary {
     Retired {},
 }
 
-/// One reference to a namespace manifest.
+/// A reference to one namespace manifest.
 ///
-/// Durable objects embed this shape under `manifest`. It identifies the
-/// manifest and provides the checksum required to verify it.
+/// A durable object that refers to a manifest includes this value as its
+/// `manifest` member. The value identifies the manifest and includes the
+/// checksum that a reader verifies the manifest against.
 ///
 /// See [control and manifest payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ManifestRef {
-    /// Namespace under whose prefix the manifest and its segments live.
+    /// The namespace whose prefix stores the manifest and its segments.
     pub owner_namespace_id: NamespaceId,
-    /// Monotonic logical position of the referenced manifest.
+    /// The number of the referenced manifest.
     pub manifest_no: ManifestNo,
     /// The referenced manifest's folded head, a sequence of the owner namespace.
     pub head_seq: CommitSeq,
-    /// Must equal `payload_checksum` in the referenced manifest envelope.
+    /// The checksum of the referenced manifest's payload, which equals
+    /// `payload_checksum` in that manifest's envelope.
     pub payload_checksum: PayloadChecksum,
 }
 
