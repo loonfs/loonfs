@@ -155,7 +155,7 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
     assert_eq!(entries.len(), FILES);
     assert!(entries
         .iter()
-        .all(|entry| entry.kind == DiffEntryKind::Changed));
+        .all(|entry| entry.kind() == DiffEntryKind::Changed));
     let gets = recording.take_gets();
     for (key, data_end) in &data_ends {
         let data_gets: Vec<_> = gets

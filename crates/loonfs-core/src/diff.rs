@@ -20,8 +20,7 @@ use loonfs_types::format::wal::{
 use loonfs_types::options::{CommitSplitting, DiffOptions};
 use loonfs_types::{
     u64_from_usize, AbsolutePath, AccessRevisionNo, AttributesRevisionNo, ChangeFeedPosition,
-    CommitSeq, DiffEntry, DiffEntryKind, InodeId, InodeKind, ListDiffResponse, NameKey,
-    NamespaceId, RevisionNo,
+    CommitSeq, DiffEntry, InodeId, InodeKind, ListDiffResponse, NameKey, NamespaceId, RevisionNo,
 };
 use std::collections::{BTreeSet, HashMap};
 
@@ -352,23 +351,23 @@ impl<S: ObjectStore + ?Sized> Diff<'_, '_, '_, S> {
         {
             return Ok(None);
         }
-        let (kind, from_revisions) = match (&from, &to) {
-            (State::Absent, State::Visible(_)) if at_or_below => (DiffEntryKind::Created, None),
-            (State::Hidden, State::Visible(_)) => (DiffEntryKind::Restored, None),
-            (State::Visible(_), State::Absent | State::Hidden) => (DiffEntryKind::Deleted, None),
+        let (change, from_revisions) = match (&from, &to) {
+            (State::Absent, State::Visible(_)) if at_or_below => (Change::Created, None),
+            (State::Hidden, State::Visible(_)) => (Change::Restored, None),
+            (State::Visible(_), State::Absent | State::Hidden) => (Change::Deleted, None),
             (State::Visible(from_path), State::Visible(to_path))
                 if at_or_below || edge(from_path) != edge(to_path) =>
             {
                 let (from_revisions, _) =
                     self.from.revisions(inode_id, from_path.inode_kind).await?;
-                let kind = if edge(from_path) != edge(to_path) {
-                    DiffEntryKind::Moved
+                let change = if edge(from_path) != edge(to_path) {
+                    Change::Moved
                 } else if Some(from_revisions) != touched.revisions {
-                    DiffEntryKind::Changed
+                    Change::Changed
                 } else {
                     return Ok(None);
                 };
-                (kind, Some(from_revisions))
+                (change, Some(from_revisions))
             }
             // A directory above the requested path that was created, or that
             // kept its parent and name, isn't an entry. Each inode that a
@@ -386,7 +385,7 @@ impl<S: ObjectStore + ?Sized> Diff<'_, '_, '_, S> {
         // changed inode reports each revision that differs between the ends.
         let (revision_no, attributes_revision_no, access_revision_no) =
             match (from_revisions, touched.revisions) {
-                (None, Some(to_revisions)) if kind != DiffEntryKind::Deleted => {
+                (None, Some(to_revisions)) if change != Change::Deleted => {
                     (to_revisions.revision_no, None, None)
                 }
                 (Some(from_revisions), Some(to_revisions)) => (
@@ -404,24 +403,67 @@ impl<S: ObjectStore + ?Sized> Diff<'_, '_, '_, S> {
             .as_ref()
             .or(from.as_ref())
             .expect("an entry's inode should be visible at one end")
-            .inode_kind;
-        Ok(Some(DiffEntry {
-            inode_id,
-            inode_kind: inode_kind.into(),
-            kind,
-            binding_version: to
-                .as_ref()
-                .and_then(|resolved| resolved.binding_version)
-                .map(|position| crate::binding_version::encode(position, self.namespace_id)),
-            path: to.map(|resolved| resolved.absolute_path),
-            previous_path: from
-                .filter(|_| matches!(kind, DiffEntryKind::Moved | DiffEntryKind::Deleted))
-                .map(|resolved| resolved.absolute_path),
-            revision_no,
-            attributes_revision_no,
-            access_revision_no,
+            .inode_kind
+            .into();
+        let binding_version = to
+            .as_ref()
+            .and_then(|resolved| resolved.binding_version)
+            .map(|position| crate::binding_version::encode(position, self.namespace_id));
+        let path = to.map(|resolved| resolved.absolute_path);
+        let previous_path = from.map(|resolved| resolved.absolute_path);
+        const AT_TO_SEQ: &str = "an inode of this change should be visible at `to_seq`";
+        const AT_FROM_SEQ: &str = "an inode of this change should be visible at `from_seq`";
+        Ok(Some(match change {
+            Change::Created => DiffEntry::Created {
+                inode_id,
+                inode_kind,
+                path: path.expect(AT_TO_SEQ),
+                binding_version,
+                revision_no,
+            },
+            Change::Restored => DiffEntry::Restored {
+                inode_id,
+                inode_kind,
+                path: path.expect(AT_TO_SEQ),
+                binding_version,
+                revision_no,
+            },
+            Change::Deleted => DiffEntry::Deleted {
+                inode_id,
+                inode_kind,
+                previous_path: previous_path.expect(AT_FROM_SEQ),
+            },
+            Change::Moved => DiffEntry::Moved {
+                inode_id,
+                inode_kind,
+                path: path.expect(AT_TO_SEQ),
+                previous_path: previous_path.expect(AT_FROM_SEQ),
+                binding_version,
+                revision_no,
+                attributes_revision_no,
+                access_revision_no,
+            },
+            Change::Changed => DiffEntry::Changed {
+                inode_id,
+                inode_kind,
+                path: path.expect(AT_TO_SEQ),
+                binding_version,
+                revision_no,
+                attributes_revision_no,
+                access_revision_no,
+            },
         }))
     }
+}
+
+/// How an inode's visible state differs between the two ends of a diff.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Created,
+    Restored,
+    Deleted,
+    Moved,
+    Changed,
 }
 
 /// The entries that one page reads from part of a commit.

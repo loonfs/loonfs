@@ -445,21 +445,21 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             loop {
                 let page = crate::diff::diff_page(part.view, part.from_seq, &options).await?;
                 for entry in &page.response.entries {
-                    let below: BTreeSet<usize> =
-                        [entry.path.as_ref(), entry.previous_path.as_ref()]
-                            .into_iter()
-                            .flatten()
-                            .flat_map(|path| {
-                                let keys = name_keys(path);
-                                (0..=keys.len())
-                                    .filter_map(|length| by_path.get(&keys[..length]).copied())
-                                    .collect::<Vec<_>>()
-                            })
-                            .filter(|index| {
-                                !changed[*index] && checks[*index].directory != entry.inode_id
-                            })
-                            .collect();
-                    if !below.is_empty() && self.has_foreign_row(entry.inode_id).await? {
+                    let Some(inode_id) = entry.inode_id() else {
+                        continue;
+                    };
+                    let below: BTreeSet<usize> = [entry.path(), entry.previous_path()]
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|path| {
+                            let keys = name_keys(path);
+                            (0..=keys.len())
+                                .filter_map(|length| by_path.get(&keys[..length]).copied())
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|index| !changed[*index] && checks[*index].directory != inode_id)
+                        .collect();
+                    if !below.is_empty() && self.has_foreign_row(inode_id).await? {
                         for index in below {
                             changed[index] = true;
                         }

@@ -9,7 +9,8 @@ use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::stores::RecordingStore;
 use loonfs_types::{
     AccessGrants, AccessRight, AccessRights, AttributeKey, AttributeValue, Commit, CommitId,
-    EffectiveLimit, EntryInodeKind, FilesystemEvent, PrincipalId, PrincipalSet, Subject,
+    DiffEntryKind, EffectiveLimit, EntryInodeKind, FilesystemEvent, PrincipalId, PrincipalSet,
+    Subject,
 };
 use std::assert_matches;
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,10 +174,39 @@ impl History {
 /// The fields of an entry that say what changed, with paths as text.
 fn summary(entry: &DiffEntry) -> (DiffEntryKind, Option<&str>, Option<&str>) {
     (
-        entry.kind,
-        entry.path.as_deref(),
-        entry.previous_path.as_deref(),
+        entry.kind(),
+        entry.path().map(AbsolutePath::as_str),
+        entry.previous_path().map(AbsolutePath::as_str),
     )
+}
+
+/// The revision fields of an entry, with `None` for each field that the
+/// entry's kind doesn't have.
+fn revisions(
+    entry: &DiffEntry,
+) -> (
+    Option<RevisionNo>,
+    Option<AttributesRevisionNo>,
+    Option<AccessRevisionNo>,
+) {
+    match entry {
+        DiffEntry::Created { revision_no, .. } | DiffEntry::Restored { revision_no, .. } => {
+            (*revision_no, None, None)
+        }
+        DiffEntry::Moved {
+            revision_no,
+            attributes_revision_no,
+            access_revision_no,
+            ..
+        }
+        | DiffEntry::Changed {
+            revision_no,
+            attributes_revision_no,
+            access_revision_no,
+            ..
+        } => (*revision_no, *attributes_revision_no, *access_revision_no),
+        DiffEntry::Deleted { .. } | DiffEntry::Unknown => (None, None, None),
+    }
 }
 
 #[tokio::test]
@@ -196,16 +226,12 @@ async fn a_file_appended_by_every_commit_yields_one_entry_at_its_last_touch() {
         let entries = history.diff(from_seq, "/", limit).await;
         assert_eq!(entries.len(), 1, "limit {limit}");
         let entry = &entries[0];
-        assert_eq!(entry.inode_id, history.inode_id("/log.txt").await);
+        assert_eq!(entry.inode_id(), Some(history.inode_id("/log.txt").await));
         assert_eq!(
             summary(entry),
             (DiffEntryKind::Changed, Some("/log.txt"), None)
         );
-        assert_eq!(entry.revision_no, Some(RevisionNo(7)));
-        assert_eq!(
-            (entry.attributes_revision_no, entry.access_revision_no),
-            (None, None)
-        );
+        assert_eq!(revisions(entry), (Some(RevisionNo(7)), None, None));
     }
 }
 
@@ -224,8 +250,6 @@ async fn a_one_commit_file_creation_yields_one_entry() {
         summary(entry),
         (DiffEntryKind::Created, Some("/docs/new.txt"), None)
     );
-    assert_eq!(entry.inode_kind, EntryInodeKind::File);
-    assert_eq!(entry.revision_no, Some(RevisionNo(1)));
     let Some(FilesystemEvent::FileCreated {
         inode_id,
         binding_version,
@@ -234,8 +258,16 @@ async fn a_one_commit_file_creation_yields_one_entry() {
     else {
         panic!("expected a file creation, got {:?}", created.events);
     };
-    assert_eq!(entry.inode_id, *inode_id);
-    assert_eq!(entry.binding_version.as_ref(), Some(binding_version));
+    assert_eq!(
+        entry,
+        &DiffEntry::Created {
+            inode_id: *inode_id,
+            inode_kind: EntryInodeKind::File,
+            path: AbsolutePath::parse("/docs/new.txt").expect("path"),
+            binding_version: Some(binding_version.clone()),
+            revision_no: Some(RevisionNo(1)),
+        }
+    );
 }
 
 fn administrator() -> Subject {
@@ -380,11 +412,11 @@ async fn an_ancestor_changed_after_a_files_last_touch_leaves_the_files_entry() {
     );
     for file in &entries[..3] {
         assert_eq!(
-            file.revision_no.is_some(),
-            file.kind == DiffEntryKind::Changed
+            revisions(file).0.is_some(),
+            file.kind() == DiffEntryKind::Changed
         );
     }
-    assert_eq!(entries[5].access_revision_no, Some(AccessRevisionNo(1)));
+    assert_eq!(revisions(&entries[5]).2, Some(AccessRevisionNo(1)));
 }
 
 #[tokio::test]
@@ -451,8 +483,11 @@ async fn a_restored_directory_is_one_entry_and_its_children_are_not() {
 
     let entries = history.diff(deletion.committed_seq, "/", 1000).await;
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].inode_id, directory);
-    assert_eq!(entries[0].inode_kind, EntryInodeKind::Directory);
+    assert_matches!(
+        &entries[0],
+        DiffEntry::Restored { inode_id, inode_kind: EntryInodeKind::Directory, .. }
+            if *inode_id == directory
+    );
     assert_eq!(
         summary(&entries[0]),
         (DiffEntryKind::Restored, Some("/dir"), None)
@@ -500,7 +535,7 @@ async fn a_move_of_a_directory_above_the_path_is_an_entry() {
             [(DiffEntryKind::Moved, Some("/x"), Some("/a"))],
             "under {path}"
         );
-        assert_eq!(entries[0].inode_id, directory, "under {path}");
+        assert_eq!(entries[0].inode_id(), Some(directory), "under {path}");
     }
     assert!(history.diff(from_seq, "/other", 1000).await.is_empty());
 }
@@ -516,7 +551,7 @@ async fn a_deletion_or_restore_of_a_directory_above_the_path_is_an_entry() {
     let deleted = history.diff(written, "/a/b", 1000).await;
     let summaries: Vec<_> = deleted.iter().map(summary).collect();
     assert_eq!(summaries, [(DiffEntryKind::Deleted, None, Some("/a"))]);
-    assert_eq!(deleted[0].inode_id, directory);
+    assert_eq!(deleted[0].inode_id(), Some(directory));
 
     history
         .commit(FilesystemOperation::RestoreDeleted {
@@ -528,7 +563,7 @@ async fn a_deletion_or_restore_of_a_directory_above_the_path_is_an_entry() {
     let restored = history.diff(deletion.committed_seq, "/a/b", 1000).await;
     let summaries: Vec<_> = restored.iter().map(summary).collect();
     assert_eq!(summaries, [(DiffEntryKind::Restored, Some("/a"), None)]);
-    assert_eq!(restored[0].inode_id, directory);
+    assert_eq!(restored[0].inode_id(), Some(directory));
 }
 
 /// Checks that a directory created above the path isn't an entry, because
@@ -619,11 +654,12 @@ async fn an_attribute_or_access_change_of_a_directory_above_the_path_is_not_an_e
     let summaries: Vec<_> = entries.iter().map(summary).collect();
     assert_eq!(summaries, [(DiffEntryKind::Changed, Some("/a"), None)]);
     assert_eq!(
+        revisions(&entries[0]),
         (
-            entries[0].attributes_revision_no,
-            entries[0].access_revision_no
-        ),
-        (Some(AttributesRevisionNo(1)), Some(AccessRevisionNo(1)))
+            None,
+            Some(AttributesRevisionNo(1)),
+            Some(AccessRevisionNo(1))
+        )
     );
 }
 
@@ -869,7 +905,7 @@ async fn a_commit_over_the_touch_bound_is_read_across_pages_with_split_commits()
         pages
             .iter()
             .flat_map(|page| page.entries.iter())
-            .map(|entry| (entry.inode_id, entry.clone()))
+            .map(|entry| (entry.inode_id(), entry.clone()))
             .collect::<BTreeMap<_, _>>()
     };
     assert_eq!(keyed(&split), keyed(&whole));
@@ -879,7 +915,7 @@ async fn a_commit_over_the_touch_bound_is_read_across_pages_with_split_commits()
         .filter(|page| {
             page.entries
                 .iter()
-                .any(|entry| entry.inode_id == first_directory)
+                .any(|entry| entry.inode_id() == Some(first_directory))
         })
         .count();
     assert_eq!(pages_with_it, 2);
