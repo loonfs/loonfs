@@ -419,13 +419,17 @@ impl PublisherRegistry {
         self.open(namespace_id, true).await
     }
 
-    /// Opens the namespace's session as [`Self::open_session`] does, for a
-    /// fold that the runtime starts for another namespace than the caller's:
-    /// a fork's fold of its source, and a merge's fold of its fork. The
-    /// runtime doesn't take a namespace back by itself, so while its session
-    /// of the namespace is fenced and a caller still has a handle to it, the
-    /// open fails with the session's `writer_fenced`, without a wait. Only a
-    /// caller's own open starts a new session over that one.
+    /// Opens the namespace's session for a fold that the runtime starts for
+    /// another namespace than the caller's: a fork's fold of its source, and
+    /// a merge's fold of its fork. The runtime doesn't take a namespace back
+    /// by itself. While its session of the namespace admits no more work
+    /// and that session's work runs, the open fails with the error of the
+    /// session's end (see [`SessionEnd`]) and doesn't wait, because another
+    /// writer can claim the namespace during the wait. While its session of
+    /// the namespace is fenced and a caller still has a handle to it, the
+    /// open fails with the session's `writer_fenced`. Only a caller's own
+    /// open waits for a session's work or starts a new session over a
+    /// fenced one.
     pub(crate) async fn open_session_for_fold(
         &self,
         namespace_id: &NamespaceId,
@@ -436,8 +440,8 @@ impl PublisherRegistry {
     /// Returns the namespace's session with its claim made, starting one
     /// when the table has none (see [`Self::session_entry`]).
     ///
-    /// The open first waits for the work of a session that admits no more
-    /// work, and looks at the table again. A new session claims the
+    /// A caller's open first waits for the work of a session that admits no
+    /// more work, and looks at the table again. A new session claims the
     /// namespace before the open returns its handle, and an open of a
     /// session whose claim is under way waits for that claim. A claim that
     /// fails returns its error, and the session, which has no epoch and no
@@ -445,10 +449,10 @@ impl PublisherRegistry {
     async fn open(
         &self,
         namespace_id: &NamespaceId,
-        over_fenced: bool,
+        by_caller: bool,
     ) -> crate::Result<Arc<NamespaceSession>> {
         let session = loop {
-            match self.session_entry(namespace_id, over_fenced)? {
+            match self.session_entry(namespace_id, by_caller)? {
                 Entry::Session(session) => break session,
                 Entry::Closing(publisher) => publisher.end_session_work().await,
             }
@@ -458,13 +462,14 @@ impl PublisherRegistry {
     }
 
     /// Returns what an open finds for the namespace in the table, starting a
-    /// session when the table has none. `over_fenced` is whether the open
-    /// starts a new session over a fenced one that a caller still has a
-    /// handle to.
+    /// session when the table has none. `by_caller` is whether a caller
+    /// asked for the session. Only such an open waits for the work of a
+    /// session that admits no more work, and starts a new session over a
+    /// fenced one that a caller still has a handle to.
     fn session_entry(
         &self,
         namespace_id: &NamespaceId,
-        over_fenced: bool,
+        by_caller: bool,
     ) -> std::result::Result<Entry, CoreError> {
         let mut state = self.shared.lock_state();
         if state.closed {
@@ -482,9 +487,11 @@ impl PublisherRegistry {
                     live.session = Arc::downgrade(&session);
                     return Ok(Entry::Session(session));
                 }
-                NamespaceSessionStatus::Closing(end @ SessionEnd::Fenced(_))
-                | NamespaceSessionStatus::Ended(end @ SessionEnd::Fenced(_))
-                    if live.is_held() && !over_fenced =>
+                NamespaceSessionStatus::Closing(end) if !by_caller => {
+                    return Err(end.refusal(namespace_id));
+                }
+                NamespaceSessionStatus::Ended(end @ SessionEnd::Fenced(_))
+                    if !by_caller && live.is_held() =>
                 {
                     return Err(end.refusal(namespace_id));
                 }
