@@ -143,7 +143,7 @@ Deleting an item removes its directory binding and writes a "tombstone" for the 
 Tombstones are sequences of position-ordered events (`committed_seq`, `delta_index`):
 
 - **`set`.** Starts a deletion, storing `root_kind` and `deleted_binding` (`parent_inode_id`, `name_key`, `display_name`) so restoration works even after old bindings compact away.
-- **`revoke`.** Committed by a restore. Cancels one `set` event identified by `DeltaPosition` (`{seq, delta_index}`) and MUST NOT include `deleted_binding`. A restore commits `revoke` alongside a new binding for the item. A later `set` on the same inode begins a new deletion.
+- **`revoke`.** Committed by a restore. Cancels one `set` event identified by `DeltaPosition` (`{committed_seq, delta_index}`) and MUST NOT include `deleted_binding`. A restore commits `revoke` alongside a new binding for the item. A later `set` on the same inode begins a new deletion.
 
 A deletion's `deletion_seq` is the sequence of its `set` commit. Relative to a view's [retention floor](glossary.md#retention-floor), which is the `retention_floor_seq` of the view's manifest ([Advancing the retention floor](#101-advancing-the-retention-floor)):
 
@@ -528,7 +528,7 @@ An upload session tracks one content object that a client uploads, and the sessi
 
 A session uses two write-once put-if-absent records rather than one mutated record (avoiding rapid same-key overwrites that hit 1 write/s provider caps, [Alternatives considered](#13-alternatives-considered)):
 
-- **Session record (`uploads/{upload_id}.json`).** Written at creation with `namespace_id`, `upload_id`, `content_id`, `actor_id` (only that actor may use the session), tagged `mode`, and `expires_at_ms`.
+- **Session record (`uploads/{upload_id}.json`).** Written at creation with `namespace_id`, `upload_id`, `content_id`, `created_by` (only that actor may use the session), tagged `mode`, and `expires_at_ms`.
 - **Outcome record (`uploads/{upload_id}.outcome.json`).** Written once on completion or abort.
 
 | Status | Records present | Meaning |
@@ -1307,7 +1307,7 @@ The manifest boundary and the current manifest of a non-retired namespace are ne
 
 For example, if a collector finds manifest 10 as newest and no snapshot keeps 8 or 9, it keeps manifest 10, all higher numbers, and all segments listed by manifest 10 or any snapshot. Manifests 8 and 9 are deleted once their provider age reaches `T`. A segment listed only by 8 or 9 becomes a candidate immediately, and is deleted once its provider age reaches `T`.
 
-Collections distinguish fences from data WAL objects using object size from the listing alone, avoiding a GET per small WAL object on every pass. Any WAL object of at most `MAX_FENCE_BYTES` (535 bytes) is a fence and is always kept. Larger ones are data WAL objects (writers pad small data WAL objects above 535 bytes, see [WAL records](#a5-wal-records)). For example, if folded WAL objects 1 through 30 include fences 12 and 25 (300 bytes or less) alongside 28 data objects (over 535 bytes), the collector keeps 12 and 25 and deletes the other 28 without reading any of them.
+Collections distinguish fences from data WAL objects using object size from the listing alone, avoiding a GET per small WAL object on every pass. Any WAL object of at most `MAX_FENCE_BYTES` (533 bytes) is a fence and is always kept. Larger ones are data WAL objects (writers pad small data WAL objects above 533 bytes, see [WAL records](#a5-wal-records)). For example, if folded WAL objects 1 through 30 include fences 12 and 25 (300 bytes or less) alongside 28 data objects (over 533 bytes), the collector keeps 12 and 25 and deletes the other 28 without reading any of them.
 
 ### 11.4 Clock and operation assumptions
 
@@ -1678,7 +1678,7 @@ A content reference's checksum covers the prefix it identifies, and a multipart 
 | Rebased from | `source_namespace_id`, `resume_after_seq` |
 | Manifest reference | `owner_namespace_id`, `manifest_no`, `head_seq`, `payload_digest` |
 | Snapshot record | `namespace_id`, `snapshot_id`, `head_seq`, `payload_digest`, `created_at_ms`, `owner` |
-| Upload session record | `namespace_id`, `upload_id`, `content_id`, `actor_id`, `mode`, `expires_at_ms` |
+| Upload session record | `namespace_id`, `upload_id`, `content_id`, `created_by`, `mode`, `expires_at_ms` |
 | Upload outcome record | `namespace_id`, `upload_id`, `outcome` |
 | Member entry | `pool_id`, `namespace_id` |
 | Manifest boundary | `namespace_id`, `boundary` |
@@ -1767,7 +1767,7 @@ There are two kinds of WAL object:
 - **Data WAL object:** `records` is non-empty, `prior_head_seq` is derived via checked subtraction from the first record's sequence (sequence 0 is invalid), and `records` spans `(prior_head_seq, head_seq]` with no gaps.
 - **Fence:** `records` is empty, and `prior_head_seq` equals `head_seq`. Fences participate in WAL numbering and epoch checks without adding logical state. Like every WAL object's, a fence's `writer_epoch` is at least the epoch of the WAL object before it, and it may be equal.
 
-`MAX_FENCE_BYTES` is 535 bytes, which is zstd's compression bound for the longest possible empty-record WAL document (471 bytes uncompressed: envelope fields, a 128-byte `namespace_id`, four 9-byte integers, and an empty record list). Every fence therefore stores in at most 535 bytes, while every data WAL object stores in strictly more than 535 bytes. If a compressed data WAL object would be 535 bytes or smaller, the writer adds a deterministic `padding` byte string to the envelope (generated from successive SHA-256 digests of `payload_digest` plus a 4-byte big-endian counter starting at 0, truncated to the needed length) and re-compresses until the result exceeds 535 bytes. Fences never include `padding`, `payload_digest` doesn't cover `padding`, and readers ignore `padding`. Garbage collection uses this 535-byte threshold to distinguish data WAL objects from fences without reading them (see [Candidate and age rules](#113-candidate-and-age-rules)).
+`MAX_FENCE_BYTES` is 533 bytes, which is zstd's compression bound for the longest possible empty-record WAL document (469 bytes uncompressed: envelope fields, a 128-byte `namespace_id`, four 9-byte integers, and an empty record list). Every fence therefore stores in at most 533 bytes, while every data WAL object stores in strictly more than 533 bytes. If a compressed data WAL object would be 533 bytes or smaller, the writer adds a deterministic `padding` byte string to the envelope (generated from successive SHA-256 digests of `payload_digest` plus a 4-byte big-endian counter starting at 0, truncated to the needed length) and re-compresses until the result exceeds 533 bytes. Fences never include `padding`, `payload_digest` doesn't cover `padding`, and readers ignore `padding`. Garbage collection uses this 533-byte threshold to distinguish data WAL objects from fences without reading them (see [Candidate and age rules](#113-candidate-and-age-rules)).
 
 #### Commit records and deltas
 
@@ -1787,7 +1787,7 @@ Each commit record in `records` contains `committed_seq`, `commit_id`, `committe
 Delta field details:
 
 - Every delta inherits `committed_seq` from its enclosing commit.
-- `target` in unbind and revoke deltas is `{seq, delta_index}`, pointing to the exact event being undone.
+- `target` in unbind and revoke deltas is `{committed_seq, delta_index}`, pointing to the exact event being undone.
 - `bind_direntry.revision` is `{revision_no, content_ref, revision_committed_by, revision_committed_at_ms}`. It MUST be present when `child_kind` is `file` and absent when `child_kind` is `directory` (violations fail with `InvalidWalBind`).
 - `append_file_revision` includes the file's current binding fields (`parent_inode_id`, `name_key`, `display_name`, `bind_position`, `child_created_by`, `child_created_at_ms`), which replay copies into the slot index's summary row (see [Directory bindings](#13-directory-bindings)).
 - `tombstone_subtree` includes `root_kind` and `deleted_binding` (`{parent_inode_id, name_key, display_name}`).
@@ -1857,9 +1857,9 @@ Row field notes:
 
 - A `commit` row matches the WAL commit record in [WAL records](#a5-wal-records) minus `inline_content` (including `inline_content` is invalid).
 - A `merge` row indexes one range of a fork's commits that a merge commit covers, by the fork's `source_namespace_id`. `covered_by_namespace_id` is the merge's own source (see [Merges](#merges)). A merge commit has one row for its own range and one for each of its `covered_ranges`, so scanning a fork's prefix returns the ranges of that fork that merges covered, newest first.
-- In `direntry_binding`, `state` is `{"kind":"bound","display_name":...,"revision"?:...}` (with `revision` present for files and absent for directories) or `{"kind":"unbound"}`, and `bind_position` is `{seq, delta_index}`. Both binding families store full rows. Parity checks compare binding events only, skipping slot-index summary rows (see [Directory bindings](#13-directory-bindings)). Unbound rows are always binding events.
-- In `tombstone`, `committed_seq` and `delta_index` are the row's own position, `action` is `{"kind":"set","root_kind":...,"deleted_binding":...}` or `{"kind":"revoke","target":{seq, delta_index}}`.
-- In `trash`, `action` is nested (not top-level): `listed` contains required `inode_kind` (the `root_kind` of the `set` event), `deleted_at_ms`, `deleted_by`, and `deleted_binding`, while `removed` contains `removed_seq`.
+- In `direntry_binding`, `state` is `{"kind":"bound","display_name":...,"revision"?:...}` (with `revision` present for files and absent for directories) or `{"kind":"unbound"}`, and `bind_position` is `{committed_seq, delta_index}`. Both binding families store full rows. Parity checks compare binding events only, skipping slot-index summary rows (see [Directory bindings](#13-directory-bindings)). Unbound rows are always binding events.
+- In `tombstone`, `committed_seq` and `delta_index` are the row's own position, `action` is `{"kind":"set","root_kind":...,"deleted_binding":...}` or `{"kind":"revoke","target":{committed_seq, delta_index}}`.
+- In `trash`, `action` is nested (not top-level): `listed` contains required `root_kind` (the `root_kind` of the `set` event), `deleted_at_ms`, `deleted_by`, and `deleted_binding`, while `removed` contains `removed_seq`.
 
 #### Row key grammar
 

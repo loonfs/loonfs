@@ -393,7 +393,7 @@ fn drop_pass_keeps_the_floor_visible_binding_across_a_later_rename() {
             committed_by: loonfs_types::ActorId::loonfs(),
             committed_at_ms: 0,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(seq),
+                committed_seq: CommitSeq(seq),
                 delta_index: delta,
             },
         })
@@ -412,7 +412,7 @@ fn drop_pass_keeps_the_floor_visible_binding_across_a_later_rename() {
             committed_by: loonfs_types::ActorId::loonfs(),
             committed_at_ms: 0,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(unbind_seq),
+                committed_seq: CommitSeq(unbind_seq),
                 delta_index: 0,
             },
             state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},
@@ -461,7 +461,7 @@ fn drop_pass_resolves_same_seq_rebinds_by_delta_index() {
             committed_by: loonfs_types::ActorId::loonfs(),
             committed_at_ms: 0,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(1),
+                committed_seq: CommitSeq(1),
                 delta_index: delta,
             },
         })
@@ -479,7 +479,7 @@ fn drop_pass_resolves_same_seq_rebinds_by_delta_index() {
         committed_by: loonfs_types::ActorId::loonfs(),
         committed_at_ms: 0,
         bind_position: loonfs_types::format::manifest::DeltaPosition {
-            seq: CommitSeq(1),
+            committed_seq: CommitSeq(1),
             delta_index: 1,
         },
         state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},

@@ -394,7 +394,7 @@ pub struct UploadSessionPayload {
     pub content_id: ContentId,
     /// The actor that opened the session, the only actor whose requests can
     /// use it.
-    pub actor_id: ActorId,
+    pub created_by: ActorId,
     /// How the bytes reach object storage, settled when the session opened.
     pub mode: UploadSessionMode,
     /// Unix-millisecond instant at which an open session stops accepting

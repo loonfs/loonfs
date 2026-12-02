@@ -600,7 +600,7 @@ mod tests {
         bound: bool,
     ) -> MetadataRow {
         let mut record = crate::test_support::binding_row(parent, name, child, seq);
-        record.bind_position.seq = CommitSeq(bind_seq);
+        record.bind_position.committed_seq = CommitSeq(bind_seq);
         if !bound {
             record.state = loonfs_types::format::manifest::DirentryBindingState::Unbound {};
         }
@@ -716,7 +716,7 @@ mod tests {
         trash_row(
             deletion_seq,
             TrashRowAction::Listed {
-                inode_kind: loonfs_types::InodeKind::Directory,
+                root_kind: loonfs_types::InodeKind::Directory,
                 deleted_at_ms: 1_000,
                 deleted_by: loonfs_types::ActorId::loonfs(),
                 deleted_binding: loonfs_types::format::manifest::DeletedBinding {
@@ -826,7 +826,7 @@ mod tests {
                 } else {
                     crate::metadata::TombstoneRowAction::Revoke {
                         target: loonfs_types::format::manifest::DeltaPosition {
-                            seq: CommitSeq(seq - 1),
+                            committed_seq: CommitSeq(seq - 1),
                             delta_index: 0,
                         },
                     }

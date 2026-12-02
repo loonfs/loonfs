@@ -281,7 +281,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
         let target_edge = target
             .edge()
             .expect("a move or a delete replaces a bound row");
-        if !self.is_own(target_edge.binding.seq).await? {
+        if !self.is_own(target_edge.binding.committed_seq).await? {
             return Ok(Some(MergeConflictKind::Binding));
         }
         if let (true, Some(revision)) = (deletes, &target.revision) {
@@ -508,7 +508,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             .newest_subtree_tombstone(inode_id)
             .await?;
         let seqs = [
-            state.edge().map(|edge| edge.binding.seq),
+            state.edge().map(|edge| edge.binding.committed_seq),
             deletion.map(|row| row.committed_seq),
             state.revision.as_ref().map(|row| row.committed_seq),
             state.attributes.as_ref().map(|row| row.committed_seq),

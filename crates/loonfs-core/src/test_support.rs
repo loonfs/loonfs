@@ -79,7 +79,7 @@ pub(crate) fn binding_row(
     seq: u64,
 ) -> loonfs_types::format::manifest::DirentryBindingRecord {
     let position = loonfs_types::format::manifest::DeltaPosition {
-        seq: loonfs_types::CommitSeq(seq),
+        committed_seq: loonfs_types::CommitSeq(seq),
         delta_index: 0,
     };
     loonfs_types::format::manifest::DirentryBindingRecord {
@@ -89,7 +89,7 @@ pub(crate) fn binding_row(
         child_kind: loonfs_types::InodeKind::File,
         child_created_by: loonfs_types::ActorId::loonfs(),
         child_created_at_ms: 4_200,
-        committed_seq: position.seq,
+        committed_seq: position.committed_seq,
         delta_index: position.delta_index,
         commit_id: binding_commit_id(),
         committed_by: loonfs_types::ActorId::loonfs(),
@@ -117,7 +117,7 @@ pub(crate) fn file_revision_delta(
         name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
         display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
         bind_position: loonfs_types::format::manifest::DeltaPosition {
-            seq: loonfs_types::CommitSeq(1),
+            committed_seq: loonfs_types::CommitSeq(1),
             delta_index: 0,
         },
         child_created_by: loonfs_types::ActorId::loonfs(),
@@ -178,7 +178,7 @@ pub(crate) fn proxied_upload_session(
         namespace_id: namespace_id.clone(),
         upload_id: loonfs_types::UploadId::generate(),
         content_id: loonfs_types::ContentId::generate(),
-        actor_id: loonfs_test_support::test_actor(),
+        created_by: loonfs_test_support::test_actor(),
         mode: loonfs_types::format::control::UploadSessionMode::ServiceProxied {},
         expires_at_ms,
     }

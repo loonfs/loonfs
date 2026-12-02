@@ -195,7 +195,7 @@ mod tests {
                 child_created_by: ActorId::loonfs(),
                 child_created_at_ms: 0,
                 target: loonfs_types::format::manifest::DeltaPosition {
-                    seq: bound_at.seq,
+                    committed_seq: bound_at.seq,
                     delta_index: bound_at.delta_index,
                 },
             },

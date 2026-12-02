@@ -737,7 +737,7 @@ async fn a_parent_binding_cycle_is_namespace_corruption_for_visibility_and_curre
             committed_by: loonfs_types::ActorId::loonfs(),
             committed_at_ms: 0,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(1),
+                committed_seq: CommitSeq(1),
                 delta_index: 0,
             },
         });

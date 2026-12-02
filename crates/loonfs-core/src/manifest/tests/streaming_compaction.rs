@@ -1285,7 +1285,7 @@ async fn install_synthetic_bindings_base(
                 committed_by: loonfs_types::ActorId::loonfs(),
                 committed_at_ms: 0,
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: delta,
                 },
             },
@@ -1304,7 +1304,7 @@ async fn install_synthetic_bindings_base(
                 committed_by: loonfs_types::ActorId::loonfs(),
                 committed_at_ms: 0,
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(2),
+                    committed_seq: CommitSeq(2),
                     delta_index: delta,
                 },
                 state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},

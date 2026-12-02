@@ -216,7 +216,7 @@ fn content_ref(seed: &str) -> ContentRef {
 
 fn position(seq: u64, delta_index: u32) -> DeltaPosition {
     DeltaPosition {
-        seq: CommitSeq(seq),
+        committed_seq: CommitSeq(seq),
         delta_index,
     }
 }
@@ -2119,7 +2119,7 @@ fn model_binding(direntry: &ModelBindingRecord) -> NormalizedDirectoryBinding {
         name_key: direntry.name_key.clone(),
         child_inode_id: direntry.child_inode_id,
         position: DeltaPosition {
-            seq: direntry.committed_seq,
+            committed_seq: direntry.committed_seq,
             delta_index: direntry.delta_index,
         },
         display_name: match &direntry.state {
@@ -2175,7 +2175,7 @@ fn normalize_core(state: &CoreMetadataState) -> NormalizedMetadata {
                         },
                     },
                     CoreTombstoneAction::Revoke { target } => NormalizedTombstoneAction::Revoke {
-                        target_seq: target.seq.0,
+                        target_seq: target.committed_seq.0,
                         target_delta_index: target.delta_index,
                     },
                 },

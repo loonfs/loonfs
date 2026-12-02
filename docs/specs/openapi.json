@@ -4185,16 +4185,16 @@
             "$ref": "#/components/schemas/NamespaceId",
             "description": "The namespace whose prefix stores the manifest and its segments."
           },
-          "payload_checksum": {
-            "$ref": "#/components/schemas/PayloadChecksum",
-            "description": "The checksum of the referenced manifest's payload, which equals\n`payload_checksum` in that manifest's envelope."
+          "payload_digest": {
+            "$ref": "#/components/schemas/PayloadDigest",
+            "description": "The checksum of the referenced manifest's payload, which equals\n`payload_digest` in that manifest's envelope."
           }
         },
         "required": [
           "owner_namespace_id",
           "manifest_no",
           "head_seq",
-          "payload_checksum"
+          "payload_digest"
         ],
         "type": "object"
       },
@@ -4581,14 +4581,14 @@
         "description": "Metadata families compacted together as one consistency unit.",
         "enum": [
           "bindings",
-          "revisions",
+          "file_revisions",
           "inodes",
           "tombstones",
           "trash",
           "commits",
           "content_layouts",
-          "attributes",
-          "access"
+          "attributes_revisions",
+          "access_revisions"
         ],
         "type": "string"
       },
@@ -4670,16 +4670,16 @@
         "description": "Selects a metadata row family and its durable lookup ordering.\n\nSee [metadata rows and row keys](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a6-metadata-rows-and-row-keys).",
         "enum": [
           "inodes",
-          "direntry_binds",
-          "direntry_child_binds",
-          "revisions",
+          "direntry_bindings",
+          "direntry_bindings_by_child",
+          "file_revisions",
           "tombstones",
           "trash",
           "commit_receipts",
           "commits",
           "content_layouts",
-          "attributes",
-          "access",
+          "attributes_revisions",
+          "access_revisions",
           "merges"
         ],
         "type": "string"
@@ -5402,7 +5402,7 @@
         ],
         "type": "object"
       },
-      "PayloadChecksum": {
+      "PayloadDigest": {
         "description": "The SHA-256 digest of a durable envelope's payload bytes, spelled\n`sha256:` and 64 lowercase hex characters.",
         "type": "string"
       },

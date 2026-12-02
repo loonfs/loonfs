@@ -633,7 +633,7 @@ fn binding_version(
 ) -> loonfs_types::BindingVersion {
     crate::binding_version::encode(
         DeltaPosition {
-            seq: committed_seq,
+            committed_seq,
             delta_index,
         },
         namespace_id,

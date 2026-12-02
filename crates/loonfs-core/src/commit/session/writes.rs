@@ -55,7 +55,7 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
         };
         let create_index = self.numbering.reserve_delta_index()?;
         let bind_position = DeltaPosition {
-            seq: self.committed_seq,
+            committed_seq: self.committed_seq,
             delta_index: self.numbering.reserve_delta_index()?,
         };
         let mut deltas = vec![

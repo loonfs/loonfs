@@ -278,7 +278,7 @@ impl DirentryBindingRecord {
     /// Returns the position used to order an edge's values.
     pub fn position(&self) -> DeltaPosition {
         DeltaPosition {
-            seq: self.committed_seq,
+            committed_seq: self.committed_seq,
             delta_index: self.delta_index,
         }
     }
@@ -397,7 +397,7 @@ impl SubtreeTombstoneRecord {
     /// Identifies this event when another event refers to it.
     pub fn position(&self) -> DeltaPosition {
         DeltaPosition {
-            seq: self.committed_seq,
+            committed_seq: self.committed_seq,
             delta_index: self.delta_index,
         }
     }
@@ -527,8 +527,8 @@ pub struct AccessRevisionRecord {
 #[serde(deny_unknown_fields)]
 pub struct DeltaPosition {
     /// Commit sequence that published the event.
-    pub seq: CommitSeq,
-    /// Position that disambiguates the event within `seq`.
+    pub committed_seq: CommitSeq,
+    /// Position that disambiguates the event within `committed_seq`.
     pub delta_index: u32,
 }
 
@@ -592,7 +592,7 @@ pub enum TrashRowAction {
     /// needs no per-entry join.
     Listed {
         /// Whether the deleted root is a file or a directory.
-        inode_kind: InodeKind,
+        root_kind: InodeKind,
         /// Wall-clock stamp of the deleting commit. Observational, like every
         /// `committed_at_ms`.
         deleted_at_ms: u64,

@@ -45,7 +45,7 @@ pub(super) fn rows(start: usize, count: usize, sequence: u64) -> Vec<MetadataRow
                 committed_by: loonfs_types::ActorId::loonfs(),
                 committed_at_ms: 0,
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(sequence),
+                    committed_seq: CommitSeq(sequence),
                     delta_index: 0,
                 },
             })

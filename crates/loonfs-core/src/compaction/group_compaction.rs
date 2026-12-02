@@ -621,7 +621,7 @@ mod tests {
             committed_by: loonfs_types::ActorId::loonfs(),
             committed_at_ms: 0,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(bind_seq),
+                committed_seq: CommitSeq(bind_seq),
                 delta_index: 0,
             },
         })
@@ -641,7 +641,7 @@ mod tests {
             committed_by: loonfs_types::ActorId::loonfs(),
             committed_at_ms: 0,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(bind_seq + 1),
+                committed_seq: CommitSeq(bind_seq + 1),
                 delta_index: 0,
             },
             state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},

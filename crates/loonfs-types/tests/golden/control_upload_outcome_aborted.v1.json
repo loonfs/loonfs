@@ -1,1 +1,1 @@
-{"kind":"upload_outcome","format_version":1,"payload_checksum":"sha256:bb6eacffa20338138704ffb2d9850cc7337dc4ba965ab9af0e733fd4703f97ac","payload":{"namespace_id":"demo","upload_id":"upl_0h248h248h248h248h248h248h","outcome":{"kind":"aborted","aborted_at_ms":5000}}}
+{"kind":"upload_outcome","format_version":1,"payload_digest":"sha256:bb6eacffa20338138704ffb2d9850cc7337dc4ba965ab9af0e733fd4703f97ac","payload":{"namespace_id":"demo","upload_id":"upl_0h248h248h248h248h248h248h","outcome":{"kind":"aborted","aborted_at_ms":5000}}}
