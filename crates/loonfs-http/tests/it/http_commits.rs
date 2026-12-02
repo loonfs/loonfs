@@ -11,9 +11,9 @@ use loonfs_client::{ClientError, NamespacePath};
 use loonfs_objectstore::local_fs_store::LocalFsStoreConfig;
 use loonfs_test_support::ids::namespace_id;
 use loonfs_types::{
-    AbsolutePath, Commit, CommitId, CommitRequest, CommitSeq, ContentRef, DeleteDirectoryBehavior,
-    DestinationBehavior, ErrorCode, ErrorResponse, FilesystemEvent, FilesystemOperation,
-    RevisionNo, ROOT_INODE_ID,
+    AbsolutePath, Commit, CommitId, CommitSeq, ContentRef, CreateCommitRequest,
+    DeleteDirectoryBehavior, DestinationBehavior, ErrorCode, ErrorResponse, FilesystemEvent,
+    FilesystemOperation, RevisionNo, ROOT_INODE_ID,
 };
 use tempfile::tempdir;
 
@@ -126,7 +126,7 @@ async fn a_batch_commits_once_and_matches_the_same_batch_embedded() {
         .client
         .commit(
             &remote_ns,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("batch-one"),
                 message: Some("import the reports".to_owned()),
@@ -257,7 +257,7 @@ async fn a_commit_returns_the_change_it_committed_and_replays_it() {
         .await
         .expect("create namespace");
     let staged = stage_uploaded_content(&harness.client, &namespace, FIRST_BYTES).await;
-    let request = || CommitRequest {
+    let request = || CreateCommitRequest {
         preconditions: Vec::new(),
         commit_id: commit_id("returns-its-change"),
         message: Some("the first report".to_owned()),
@@ -359,7 +359,7 @@ async fn a_replay_from_retained_commit_metadata_keeps_its_events() {
     let staged = stage_uploaded_content(&harness.client, &namespace, FIRST_BYTES).await;
     // Resubmitting the same `content_ref` is what makes the retry
     // semantically identical, so the server replays rather than conflicts.
-    let request = || CommitRequest {
+    let request = || CreateCommitRequest {
         preconditions: Vec::new(),
         commit_id: commit_id("outlives-its-history"),
         message: Some("retired later".to_owned()),
@@ -447,7 +447,7 @@ async fn a_failing_operation_names_its_position_and_commits_nothing() {
         .client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("batch-stops-at-two"),
                 message: None,
@@ -543,7 +543,7 @@ async fn an_empty_operation_list_is_rejected() {
         .client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("empty-batch"),
                 message: None,
@@ -595,7 +595,7 @@ async fn a_put_revision_without_an_inode_identifies_the_revision_field() {
         .client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("revision-without-inode"),
                 message: None,
@@ -667,7 +667,7 @@ async fn a_foreign_binding_precondition_identifies_the_version_field() {
         .client
         .commit(
             &namespace,
-            &CommitRequest::single(
+            &CreateCommitRequest::single(
                 commit_id("foreign-version"),
                 None,
                 FilesystemOperation::CreateDirectory {
@@ -723,7 +723,7 @@ async fn the_root_path_is_rejected_as_a_mutation_target() {
         .client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("root-alone"),
                 message: None,
@@ -756,7 +756,7 @@ async fn the_root_path_is_rejected_as_a_mutation_target() {
         .client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("root-in-batch"),
                 message: None,
@@ -816,7 +816,7 @@ async fn the_root_path_is_rejected_as_a_mutation_target() {
         .client
         .commit(
             &namespace_id("missing"),
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("root-unknown-namespace"),
                 message: None,
@@ -923,7 +923,7 @@ async fn a_commit_id_used_embedded_replays_over_http() {
         .client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("crosses-transports"),
                 message: Some("shaped once".to_owned()),
@@ -951,7 +951,7 @@ async fn a_commit_id_used_embedded_replays_over_http() {
         .client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("crosses-transports"),
                 message: Some("shaped once".to_owned()),
@@ -994,7 +994,7 @@ async fn a_misspelled_commit_precondition_is_rejected_rather_than_dropped() {
         .client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: commit_id("with_preconditions-create"),
                 message: None,

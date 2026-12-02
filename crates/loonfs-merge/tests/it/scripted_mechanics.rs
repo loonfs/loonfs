@@ -13,7 +13,7 @@ use loonfs_types::options::MergeForkOptions;
 use loonfs_types::{
     u64_from_usize, ActorId, Commit, CommitSeq, DeleteNamespaceResponse, ErrorCode, ErrorDetails,
     ErrorResponse, ListSnapshotRecordsResponse, ManifestNo, Merge, MergeConflict, NamespaceId,
-    NamespaceMetadata, NextMergeRangeOutcome, NextMergeRangeResponse, Pager, ReplayForkResponse,
+    NamespaceMetadata, NextMergeRange, NextMergeRangeOutcome, Pager, ReplayForkResponse,
     SnapshotId,
 };
 use serde_json::json;
@@ -244,7 +244,7 @@ impl Mechanics for ScriptedMechanics {
         &self,
         namespace_id: &NamespaceId,
         source_namespace_id: &NamespaceId,
-    ) -> Result<NextMergeRangeResponse> {
+    ) -> Result<NextMergeRange> {
         let sent = Sent::NextMergeRange {
             fork_id: source_namespace_id.clone(),
         };
@@ -253,7 +253,7 @@ impl Mechanics for ScriptedMechanics {
                 next_after_seq,
                 source_head_seq,
                 merged,
-            } => Ok(NextMergeRangeResponse {
+            } => Ok(NextMergeRange {
                 namespace_id: namespace_id.clone(),
                 source_namespace_id: source_namespace_id.clone(),
                 fork_point_seq: CommitSeq(0),
@@ -270,7 +270,7 @@ impl Mechanics for ScriptedMechanics {
             Answer::RangeOutcome {
                 source_head_seq,
                 outcome,
-            } => Ok(NextMergeRangeResponse {
+            } => Ok(NextMergeRange {
                 namespace_id: namespace_id.clone(),
                 source_namespace_id: source_namespace_id.clone(),
                 fork_point_seq: CommitSeq(0),

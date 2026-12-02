@@ -21,7 +21,7 @@ pub use loonfs_types::FilesystemOperation;
 /// previous ones. Either all operations are committed or none are. Requests
 /// with one operation use the same planning, fingerprint, and retry logic.
 ///
-/// This is the wire [`CommitRequest`](loonfs_types::CommitRequest) minus the
+/// This is the wire [`CreateCommitRequest`](loonfs_types::CreateCommitRequest) minus the
 /// content tokens: proofs are checked at the surface that accepts them, and
 /// what reaches the planner is the commit itself.
 ///

@@ -10,7 +10,7 @@ use loonfs_types::options::{
 use loonfs_types::{
     headers, Commit, CommitId, CreateNamespaceRequest, DeleteNamespaceResponse, EffectiveLimit,
     ErrorCode, ForkNamespaceForRebaseRequest, ForkNamespaceRequest, ListNamespacesResponse,
-    MergeForkRequest, NamespaceId, NamespaceMetadata, NextMergeRangeResponse, PageRequest, Pager,
+    MergeForkRequest, NamespaceId, NamespaceMetadata, NextMergeRange, PageRequest, Pager,
     ReplayForkRequest, ReplayForkResponse,
 };
 
@@ -216,7 +216,7 @@ impl Client {
         &self,
         namespace_id: &NamespaceId,
         source_namespace_id: &NamespaceId,
-    ) -> Result<NextMergeRangeResponse> {
+    ) -> Result<NextMergeRange> {
         let mut query = QueryBuilder::new(self.namespace_url(namespace_id, "/merges/next"));
         query.push("source_namespace_id", source_namespace_id.as_str());
         self.head_fields().push(&mut query);

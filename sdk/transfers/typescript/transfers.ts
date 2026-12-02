@@ -189,7 +189,7 @@ export class FilesClient extends GeneratedFilesClient {
                 ? { inline_content: input.prepared.inlineContent }
                 : { content_ref: input.prepared.contentRef };
         const token = "contentRef" in input.prepared ? input.prepared.contentToken : undefined;
-        const request: LoonFS.CommitRequest = {
+        const request: LoonFS.CreateCommitRequest = {
             namespace_id: input.namespace_id,
             commit_id: this.publicationId(input.commit_id),
             content_tokens: token === undefined ? [] : [token],
@@ -215,7 +215,7 @@ export class FilesClient extends GeneratedFilesClient {
         requestOptions: FilesClient.RequestOptions = {},
     ): Promise<LoonFS.Commit> {
         const inline_content = appendContent(input.content);
-        const request: LoonFS.CommitRequest = {
+        const request: LoonFS.CreateCommitRequest = {
             namespace_id: input.namespace_id,
             commit_id: this.publicationId(input.commit_id),
             operations: [

@@ -12,7 +12,7 @@ use loonfs_types::options::{
     UpdateAccessOptions, UpdateAttributesOptions,
 };
 use loonfs_types::{
-    headers, CommitRequest, CommitSeq, ContentRef, FileContent, FilesystemOperation, InodeId,
+    headers, CommitSeq, ContentRef, CreateCommitRequest, FileContent, FilesystemOperation, InodeId,
     NamespaceId, RevisionNo,
 };
 use loonfs_types::{Commit, ContentToken};
@@ -27,7 +27,7 @@ impl Client {
     pub async fn commit(
         &self,
         namespace_id: &NamespaceId,
-        request: &CommitRequest,
+        request: &CreateCommitRequest,
     ) -> Result<Commit> {
         let url = self.namespace_url(namespace_id, "/commits");
         // The request's commit id resolves an ambiguous resend through a durable receipt.
@@ -48,7 +48,7 @@ impl Client {
     ) -> Result<Commit> {
         self.commit(
             namespace_id,
-            &CommitRequest::with_operations(commit, vec![operation]),
+            &CreateCommitRequest::with_operations(commit, vec![operation]),
         )
         .await
     }
@@ -281,7 +281,7 @@ impl Client {
                 content_token,
             } => (FileContent::Ref(content_ref), content_token, upload_id),
         };
-        let mut request = CommitRequest::with_operations(commit, vec![operation(content)]);
+        let mut request = CreateCommitRequest::with_operations(commit, vec![operation(content)]);
         request.content_tokens = content_token.into_iter().collect();
         if let Some(journal) = journal {
             journal

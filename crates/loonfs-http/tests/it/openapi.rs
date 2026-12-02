@@ -1284,7 +1284,7 @@ const UNION_COMPOSITE_ENVELOPES: &[(&str, &[&str])] = &[
     ("GrepIndex", &["namespace_id", "reorganize_pending"]),
     ("StoreProbeCheck", &["name"]),
     (
-        "NextMergeRangeResponse",
+        "NextMergeRange",
         &[
             "namespace_id",
             "source_namespace_id",

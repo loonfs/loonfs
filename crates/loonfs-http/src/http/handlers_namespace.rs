@@ -17,11 +17,11 @@ use loonfs_types::ErrorResponse;
 use loonfs_types::{
     CapabilityDocument, Commit, CommitSeq, Context, CreateNamespaceRequest, EffectiveLimit,
     ForkNamespaceForRebaseRequest, ForkNamespaceRequest, ListNamespacesResponse, MergeForkRequest,
-    NamespaceId, NextMergeRangeResponse, ReplayForkRequest, ReplayForkResponse,
-    API_GROUP_FILESYSTEM_V0, API_GROUP_MAINTENANCE_V0, API_GROUP_QUERY_V0,
-    FEATURE_DOWNLOADS_DIRECT_GET, FEATURE_MAINTENANCE_GREP_INDEX, FEATURE_QUERY_GREP,
-    FEATURE_UPLOADS_DIRECT_MULTIPART, FEATURE_UPLOADS_DIRECT_PUT,
-    LIMIT_COMMIT_MAX_REQUEST_BODY_BYTES, LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS,
+    NamespaceId, NextMergeRange, ReplayForkRequest, ReplayForkResponse, API_GROUP_FILESYSTEM_V0,
+    API_GROUP_MAINTENANCE_V0, API_GROUP_QUERY_V0, FEATURE_DOWNLOADS_DIRECT_GET,
+    FEATURE_MAINTENANCE_GREP_INDEX, FEATURE_QUERY_GREP, FEATURE_UPLOADS_DIRECT_MULTIPART,
+    FEATURE_UPLOADS_DIRECT_PUT, LIMIT_COMMIT_MAX_REQUEST_BODY_BYTES,
+    LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS,
     LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES, LIMIT_QUERY_GREP_SCAN_BUDGET_FILES,
     LIMIT_QUERY_GREP_TAIL_BUDGET_FILES, LIMIT_UPLOAD_COMPLETE_MAX_REQUEST_BODY_BYTES,
     LIMIT_UPLOAD_DIRECT_PUT_MAX_CONTENT_BYTES,
@@ -616,7 +616,7 @@ pub(super) async fn merge_fork(
             NextMergeRangeQuery
         ),
         responses(
-            (status = 200, description = "The fork's next merge range", body = NextMergeRangeResponse),
+            (status = 200, description = "The fork's next merge range", body = NextMergeRange),
             (status = 400, description = "Invalid request or consistency, or the source isn't a fork of this namespace", body = ErrorResponse),
             (status = 401, description = "Unauthorized", body = ErrorResponse),
             (status = 403, description = "Forbidden", body = ErrorResponse),
@@ -631,7 +631,7 @@ pub(super) async fn get_next_merge_range(
     ContextHeaders(context): ContextHeaders,
     NamespaceIdPath(namespace_id): NamespaceIdPath,
     AppQuery(query): AppQuery<NextMergeRangeQuery>,
-) -> Result<Json<NextMergeRangeResponse>, ApiResponseError> {
+) -> Result<Json<NextMergeRange>, ApiResponseError> {
     let source_namespace_id =
         required_query_param(query.source_namespace_id, "source_namespace_id")?;
     let namespace = at_consistency(
