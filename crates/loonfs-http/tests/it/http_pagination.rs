@@ -901,7 +901,7 @@ async fn http_change_feed_and_diff_resume_a_commit_at_an_event_index() {
     let paths = |entries: &[loonfs_types::DiffEntry]| {
         entries
             .iter()
-            .filter_map(|entry| entry.path.as_ref().map(ToString::to_string))
+            .filter_map(|entry| entry.path().map(ToString::to_string))
             .collect::<Vec<_>>()
     };
     assert!(paths(&whole_diff.entries).contains(&"/a".to_owned()));

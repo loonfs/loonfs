@@ -72,16 +72,12 @@ fn read_head_sources_reach_the_registered_instruments() {
 fn a_diff_page_reaches_the_diff_counters() {
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let instruments = RuntimeInstruments::new(Some(recorder.clone()));
-    let entry = loonfs_types::DiffEntry {
+    let entry = loonfs_types::DiffEntry::Created {
         inode_id: loonfs_types::InodeId(7),
         inode_kind: loonfs_types::EntryInodeKind::File,
-        kind: loonfs_types::DiffEntryKind::Created,
-        path: Some(loonfs_types::AbsolutePath::parse("/a.txt").expect("path")),
-        previous_path: None,
+        path: loonfs_types::AbsolutePath::parse("/a.txt").expect("path"),
         binding_version: None,
         revision_no: Some(loonfs_types::RevisionNo(1)),
-        attributes_revision_no: None,
-        access_revision_no: None,
     };
     instruments.diff_page(&loonfs_core::DiffPage {
         response: loonfs_types::ListDiffResponse {

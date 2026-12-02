@@ -1213,19 +1213,49 @@
         "type": "string"
       },
       "DiffEntry": {
-        "description": "One inode whose visible state at the end of a diff differs from its state at the start.\n\n`kind` says how the state differs, and which other fields are present depends on it. Each\nrevision field reports the value at `to_seq`.",
+        "description": "One inode whose visible state at the end of a diff differs from its state at the start.\n\n`kind` says how the state differs, and each kind has its own fields. A newer server can return\na kind that isn't listed here, and clients should skip an entry whose kind they don't\nrecognize.",
+        "discriminator": {
+          "mapping": {
+            "changed": "#/components/schemas/DiffEntryChanged",
+            "created": "#/components/schemas/DiffEntryCreated",
+            "deleted": "#/components/schemas/DiffEntryDeleted",
+            "moved": "#/components/schemas/DiffEntryMoved",
+            "restored": "#/components/schemas/DiffEntryRestored"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/DiffEntryCreated"
+          },
+          {
+            "$ref": "#/components/schemas/DiffEntryRestored"
+          },
+          {
+            "$ref": "#/components/schemas/DiffEntryDeleted"
+          },
+          {
+            "$ref": "#/components/schemas/DiffEntryMoved"
+          },
+          {
+            "$ref": "#/components/schemas/DiffEntryChanged"
+          }
+        ]
+      },
+      "DiffEntryChanged": {
+        "description": "The inode is visible at both sequences under the same parent and name, with a different\ncontent, attribute, or access revision.",
         "properties": {
           "access_revision_no": {
             "$ref": "#/components/schemas/AccessRevisionNo",
-            "description": "The inode's access revision at `to_seq`, on a `changed` or `moved` entry whose access\nrevision differs between the two sequences."
+            "description": "The inode's access revision at `to_seq`, when it differs between the two sequences."
           },
           "attributes_revision_no": {
             "$ref": "#/components/schemas/AttributesRevisionNo",
-            "description": "The inode's attribute revision at `to_seq`, on a `changed` or `moved` entry whose\nattribute revision differs between the two sequences."
+            "description": "The inode's attribute revision at `to_seq`, when it differs between the two sequences."
           },
           "binding_version": {
             "$ref": "#/components/schemas/BindingVersion",
-            "description": "The opaque ID of the inode's binding at `to_seq`. It's absent for `deleted` and for the\nnamespace root."
+            "description": "The opaque ID of the inode's binding at `to_seq`. It's absent for the namespace root."
           },
           "inode_id": {
             "$ref": "#/components/schemas/InodeId",
@@ -1236,39 +1266,184 @@
             "description": "Whether the inode is a file or a directory. A newer server can return another kind."
           },
           "kind": {
-            "$ref": "#/components/schemas/DiffEntryKind",
-            "description": "How the inode's state at `to_seq` differs from its state at `from_seq`."
+            "enum": [
+              "changed"
+            ],
+            "type": "string"
           },
           "path": {
             "$ref": "#/components/schemas/AbsolutePath",
-            "description": "The inode's path at `to_seq`. It's absent for `deleted`."
-          },
-          "previous_path": {
-            "$ref": "#/components/schemas/AbsolutePath",
-            "description": "The inode's path at `from_seq`. It's present for `moved` and `deleted`."
+            "description": "The inode's path at `to_seq`."
           },
           "revision_no": {
             "$ref": "#/components/schemas/RevisionNo",
-            "description": "The file's revision at `to_seq`. A `created` or `restored` file has it, and a `changed` or\n`moved` file has it when its revision differs between the two sequences."
+            "description": "The file's revision at `to_seq`, when it differs between the two sequences."
           }
         },
         "required": [
           "inode_id",
           "inode_kind",
+          "path",
           "kind"
         ],
         "type": "object"
       },
-      "DiffEntryKind": {
-        "description": "How an inode's visible state at the end of a diff differs from its state at the start.\n\nA newer server can return a kind that isn't listed here. Clients should skip an entry whose\nkind they don't recognize.",
-        "enum": [
-          "created",
-          "restored",
-          "deleted",
-          "moved",
-          "changed"
+      "DiffEntryCreated": {
+        "description": "The inode didn't exist at `from_seq`, and it's visible at `to_seq`.",
+        "properties": {
+          "binding_version": {
+            "$ref": "#/components/schemas/BindingVersion",
+            "description": "The opaque ID of the inode's binding at `to_seq`. It's absent for the namespace root."
+          },
+          "inode_id": {
+            "$ref": "#/components/schemas/InodeId",
+            "description": "The inode whose state differs."
+          },
+          "inode_kind": {
+            "$ref": "#/components/schemas/InodeKind",
+            "description": "Whether the inode is a file or a directory. A newer server can return another kind."
+          },
+          "kind": {
+            "enum": [
+              "created"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "$ref": "#/components/schemas/AbsolutePath",
+            "description": "The inode's path at `to_seq`."
+          },
+          "revision_no": {
+            "$ref": "#/components/schemas/RevisionNo",
+            "description": "The file's revision at `to_seq`. A directory has none."
+          }
+        },
+        "required": [
+          "inode_id",
+          "inode_kind",
+          "path",
+          "kind"
         ],
-        "type": "string"
+        "type": "object"
+      },
+      "DiffEntryDeleted": {
+        "description": "The inode was visible at `from_seq`, and a deletion hides it at `to_seq`. A deleted\ndirectory deletes everything below it.",
+        "properties": {
+          "inode_id": {
+            "$ref": "#/components/schemas/InodeId",
+            "description": "The inode whose state differs."
+          },
+          "inode_kind": {
+            "$ref": "#/components/schemas/InodeKind",
+            "description": "Whether the inode is a file or a directory. A newer server can return another kind."
+          },
+          "kind": {
+            "enum": [
+              "deleted"
+            ],
+            "type": "string"
+          },
+          "previous_path": {
+            "$ref": "#/components/schemas/AbsolutePath",
+            "description": "The inode's path at `from_seq`."
+          }
+        },
+        "required": [
+          "inode_id",
+          "inode_kind",
+          "previous_path",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "DiffEntryMoved": {
+        "description": "The inode is visible at both sequences, under a different parent or name. A moved directory\nmoves everything below it, and its descendants aren't entries for the move.",
+        "properties": {
+          "access_revision_no": {
+            "$ref": "#/components/schemas/AccessRevisionNo",
+            "description": "The inode's access revision at `to_seq`, when it differs between the two sequences."
+          },
+          "attributes_revision_no": {
+            "$ref": "#/components/schemas/AttributesRevisionNo",
+            "description": "The inode's attribute revision at `to_seq`, when it differs between the two sequences."
+          },
+          "binding_version": {
+            "$ref": "#/components/schemas/BindingVersion",
+            "description": "The opaque ID of the inode's binding at `to_seq`. It's absent for the namespace root."
+          },
+          "inode_id": {
+            "$ref": "#/components/schemas/InodeId",
+            "description": "The inode whose state differs."
+          },
+          "inode_kind": {
+            "$ref": "#/components/schemas/InodeKind",
+            "description": "Whether the inode is a file or a directory. A newer server can return another kind."
+          },
+          "kind": {
+            "enum": [
+              "moved"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "$ref": "#/components/schemas/AbsolutePath",
+            "description": "The inode's path at `to_seq`."
+          },
+          "previous_path": {
+            "$ref": "#/components/schemas/AbsolutePath",
+            "description": "The inode's path at `from_seq`."
+          },
+          "revision_no": {
+            "$ref": "#/components/schemas/RevisionNo",
+            "description": "The file's revision at `to_seq`, when it differs between the two sequences."
+          }
+        },
+        "required": [
+          "inode_id",
+          "inode_kind",
+          "path",
+          "previous_path",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "DiffEntryRestored": {
+        "description": "A deletion hid the inode at `from_seq`, and it's visible at `to_seq`. The visible\ndescendants of a restored directory come back with it, and they aren't entries.",
+        "properties": {
+          "binding_version": {
+            "$ref": "#/components/schemas/BindingVersion",
+            "description": "The opaque ID of the inode's binding at `to_seq`. It's absent for the namespace root."
+          },
+          "inode_id": {
+            "$ref": "#/components/schemas/InodeId",
+            "description": "The inode whose state differs."
+          },
+          "inode_kind": {
+            "$ref": "#/components/schemas/InodeKind",
+            "description": "Whether the inode is a file or a directory. A newer server can return another kind."
+          },
+          "kind": {
+            "enum": [
+              "restored"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "$ref": "#/components/schemas/AbsolutePath",
+            "description": "The inode's path at `to_seq`."
+          },
+          "revision_no": {
+            "$ref": "#/components/schemas/RevisionNo",
+            "description": "The file's revision at `to_seq`. A directory has none."
+          }
+        },
+        "required": [
+          "inode_id",
+          "inode_kind",
+          "path",
+          "kind"
+        ],
+        "type": "object"
       },
       "DirectoryBinding": {
         "description": "A directory entry's parent and name.",
