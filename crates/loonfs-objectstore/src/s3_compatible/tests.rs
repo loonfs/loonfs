@@ -8,7 +8,7 @@ use crate::presign::{
 };
 use crate::provider_limits::{PROVIDER_ATTEMPT_TIMEOUT, PROVIDER_OPERATION_DEADLINE};
 use crate::provider_object_store::ProviderParts;
-use crate::retry::{one_attempt_retry_config, provider_retry_config, TransportRetry, DEFAULT};
+use crate::retry::{provider_retry_config, TransportRetry, DEFAULT};
 use crate::signed_request::{ensure_succeeded, SignedResponse};
 use crate::signed_upload::ProviderSigner;
 use crate::test_support::{aws_environment_lock, isolated_aws_environment, time_out, RequestFault};
@@ -42,6 +42,9 @@ struct ScriptedProvider {
     operations: Arc<Mutex<Vec<&'static str>>>,
     aborted: Arc<Notify>,
     objects: Arc<Mutex<std::collections::HashMap<String, Bytes>>>,
+    /// The paths of the objects that a compare-and-swap wrote last, whose
+    /// ETag is `"swapped"`. A create's ETag is `"written"`.
+    swapped: Arc<Mutex<std::collections::HashSet<String>>>,
     parts: Arc<Mutex<Vec<Bytes>>>,
 }
 
@@ -133,18 +136,49 @@ impl HttpService for ScriptedProvider {
                 let bytes = body.collect().await?.to_bytes();
                 let checksum = base64_crc64nvme("key", &Checksum::crc64nvme(&bytes)).expect("checksum");
                 assert_eq!(parts.headers["x-amz-checksum-crc64nvme"], checksum);
-                assert_eq!(parts.headers["if-none-match"], "*");
                 assert!(!parts.headers.keys().any(|name| {
                     name.as_str().starts_with("x-amz-meta-")
                 }));
+                let path = parts.uri.path().to_owned();
                 let mut objects = self.objects.lock().expect("objects");
-                let response = if objects.contains_key(parts.uri.path()) {
-                    response.status(http::StatusCode::PRECONDITION_FAILED)
-                } else {
-                    objects.insert(parts.uri.path().to_owned(), bytes);
-                    response
-                        .header(http::header::ETAG, "\"written\"")
-                        .header("x-amz-version-id", "version-1")
+                let mut swapped = self.swapped.lock().expect("swapped");
+                let response = match parts.headers.get("if-match") {
+                    // A swap, which S3 answers with 404 for a key with no
+                    // object.
+                    Some(_) if !objects.contains_key(&path) => {
+                        response.status(http::StatusCode::NOT_FOUND)
+                    }
+                    Some(expected) => {
+                        let etag = if swapped.contains(&path) {
+                            "\"swapped\""
+                        } else {
+                            "\"written\""
+                        };
+                        if expected == etag {
+                            objects.insert(path.clone(), bytes);
+                            swapped.insert(path);
+                            response
+                                .header(http::header::ETAG, "\"swapped\"")
+                                .header("x-amz-version-id", "version-2")
+                        } else {
+                            response.status(http::StatusCode::PRECONDITION_FAILED)
+                        }
+                    }
+                    None => {
+                        assert_eq!(parts.headers["if-none-match"], "*");
+                        use std::collections::hash_map::Entry;
+                        match objects.entry(path) {
+                            Entry::Occupied(_) => {
+                                response.status(http::StatusCode::PRECONDITION_FAILED)
+                            }
+                            Entry::Vacant(vacant) => {
+                                vacant.insert(bytes);
+                                response
+                                    .header(http::header::ETAG, "\"written\"")
+                                    .header("x-amz-version-id", "version-1")
+                            }
+                        }
+                    }
                 };
                 ("put", response.body(Bytes::new()))
             }
@@ -248,9 +282,8 @@ fn scripted_signer<P: HttpService + Clone>(
 }
 
 /// Builds a store over `provider` as the provider constructor does: a
-/// client that retries under the provider retry configuration, the same
-/// client with no retries for conditional puts, and the signer sharing
-/// the store's retry state and its clock.
+/// client that retries under the provider retry configuration, and the
+/// signer sharing the store's retry state and its clock.
 fn scripted_store<P>(kind: ConfiguredObjectStoreKind, provider: &P) -> crate::ProviderObjectStore
 where
     P: object_store::client::HttpConnector + HttpService + Clone,
@@ -267,20 +300,14 @@ where
         .with_http_connector(provider.clone());
     let client = Arc::new(
         builder
-            .clone()
             .with_retry(provider_retry_config())
             .build()
             .expect("client"),
     );
-    let one_attempt = builder
-        .with_retry(one_attempt_retry_config())
-        .build()
-        .expect("client");
     let signer = Arc::new(scripted_signer(kind, provider));
     let retry = Arc::clone(&signer.retry);
     crate::ProviderObjectStore::new(ProviderParts {
         provider: client,
-        one_attempt: Arc::new(one_attempt),
         signer: Arc::clone(&signer) as Arc<dyn ProviderSigner>,
         client_multipart: Some(signer),
         kind,
@@ -298,6 +325,7 @@ fn scripted_provider(kind: ConfiguredObjectStoreKind) -> ScriptedProvider {
         operations: Arc::default(),
         aborted: Arc::default(),
         objects: Arc::default(),
+        swapped: Arc::default(),
         parts: Arc::default(),
     }
 }
@@ -456,6 +484,47 @@ async fn a_failing_request_is_attempted_under_one_retry_budget() {
     }
 }
 
+/// Checks that a create and a compare-and-swap are each one request,
+/// whatever its answer. The store sends neither again, so a publication ends
+/// within one request's allowance.
+#[tokio::test(start_paused = true)]
+async fn a_conditional_put_is_one_request() {
+    for fault in [
+        RequestFault::Status(400),
+        RequestFault::Status(503),
+        RequestFault::Timeout,
+    ] {
+        for swap in [false, true] {
+            let kind = ConfiguredObjectStoreKind::AwsS3;
+            let provider = FaultyProvider {
+                inner: scripted_provider(kind),
+                operation: "put",
+                fault,
+                attempts: Arc::default(),
+            };
+            let store = scripted_store(kind, &provider);
+            let payload = Bytes::from_static(b"payload");
+            let clock = TokioClock::start();
+            let written = if swap {
+                store.compare_and_swap(KEY, "\"base\"", payload).await
+            } else {
+                store.put_if_absent(KEY, payload).await
+            };
+            written.expect_err("the faulted request is the put's answer");
+            assert_eq!(
+                provider.attempts.load(Ordering::SeqCst),
+                1,
+                "{fault:?}, swap {swap}"
+            );
+            assert!(
+                clock.monotonic_now_ms()
+                    <= saturating_duration_ms(crate::PROVIDER_PUBLICATION_REQUEST_BOUND),
+                "{fault:?}, swap {swap}"
+            );
+        }
+    }
+}
+
 /// Checks that a create returns the ETag and the version ID that the
 /// provider's answer names.
 #[tokio::test]
@@ -469,6 +538,42 @@ async fn a_create_returns_the_etag_and_the_version_of_its_answer() {
         .expect("create");
     assert_eq!(created.etag.as_deref(), Some("\"written\""));
     assert_eq!(created.version.as_deref(), Some("version-1"));
+}
+
+/// Checks that a compare-and-swap replaces the object while its ETag
+/// matches and returns the ETag and the version ID that the provider's
+/// answer names, and that it fails its precondition for a stale ETag and
+/// for a key with no object.
+#[tokio::test]
+async fn a_swap_returns_the_etag_and_the_version_of_its_answer() {
+    let kind = ConfiguredObjectStoreKind::AwsS3;
+    let provider = scripted_provider(kind);
+    let store = scripted_store(kind, &provider);
+    let etag = store
+        .put_if_absent(KEY, Bytes::from_static(b"one"))
+        .await
+        .expect("create")
+        .etag
+        .expect("etag");
+
+    let swapped = store
+        .compare_and_swap(KEY, &etag, Bytes::from_static(b"two"))
+        .await
+        .expect("swap");
+    assert_eq!(swapped.etag.as_deref(), Some("\"swapped\""));
+    assert_eq!(swapped.version.as_deref(), Some("version-2"));
+    assert_eq!(swapped.checksum, Some(Checksum::crc64nvme(b"two")));
+
+    for (key, case) in [(KEY, "a stale ETag"), (BASE_KEY, "a key with no object")] {
+        let error = store
+            .compare_and_swap(key, &etag, Bytes::from_static(b"three"))
+            .await
+            .expect_err(case);
+        assert!(
+            matches!(error, crate::ObjectStoreError::PreconditionFailed { .. }),
+            "{case}: {error:?}"
+        );
+    }
 }
 
 /// The base object as a caller's HEAD reports it to the scripted provider.
@@ -498,6 +603,7 @@ async fn a_direct_completion_over_an_occupied_key_leaves_the_object_and_succeeds
         operations: Arc::default(),
         aborted: Arc::default(),
         objects: Arc::default(),
+        swapped: Arc::default(),
         parts: Arc::default(),
     };
     let store = scripted_store(kind, &provider);
@@ -540,6 +646,7 @@ async fn verified_put_and_assembly_accept_the_same_stored_checksum() {
             operations: Arc::default(),
             aborted: Arc::default(),
             objects: Arc::default(),
+            swapped: Arc::default(),
             parts: Arc::default(),
         };
         let store = scripted_store(kind, &provider);
@@ -595,6 +702,7 @@ async fn small_assemblies_read_each_source_once_and_create_in_one_request() {
                 operations: Arc::default(),
                 aborted: Arc::default(),
                 objects: Arc::default(),
+                swapped: Arc::default(),
                 parts: Arc::default(),
             };
             let signer = scripted_signer(kind, &provider);
@@ -655,6 +763,7 @@ async fn assemblies_verify_copied_bytes_before_accepting_the_object() {
                 operations: Arc::default(),
                 aborted: Arc::default(),
                 objects: Arc::default(),
+                swapped: Arc::default(),
                 parts: Arc::default(),
             };
             let signer = scripted_signer(kind, &provider);
@@ -755,6 +864,7 @@ async fn a_small_assembly_sends_one_put_after_one_head_and_one_get_per_source() 
                 operations: Arc::default(),
                 aborted: Arc::default(),
                 objects: Arc::default(),
+                swapped: Arc::default(),
                 parts: Arc::default(),
             };
             let store = scripted_store(kind, &provider);
@@ -793,6 +903,7 @@ async fn a_multipart_assembly_checks_its_key_once_before_copying() {
         operations: Arc::default(),
         aborted: Arc::default(),
         objects: Arc::default(),
+        swapped: Arc::default(),
         parts: Arc::default(),
     };
     let store = scripted_store(kind, &provider);

@@ -10,7 +10,7 @@ use futures::stream::{BoxStream, StreamExt};
 use loonfs_types::Checksum;
 
 /// The requests a provider adapter signs and sends itself: checksum reads,
-/// checked creates, conditional multipart writes, and assemblies.
+/// checked creates and swaps, conditional multipart writes, and assemblies.
 #[async_trait]
 pub(crate) trait ProviderSigner: Send + Sync {
     /// Reads `key`'s metadata with its stored checksum, or `None` when the
@@ -24,6 +24,18 @@ pub(crate) trait ProviderSigner: Send + Sync {
         key: &str,
         bytes: Bytes,
         checksum: &Checksum,
+    ) -> Result<ObjectMetadata>;
+
+    /// Replaces `key` with `bytes` in one request while the object's compare
+    /// token is `expected`, and sends `checksum` for the provider to verify
+    /// and store. A provider reports a `key` with no object as a failed
+    /// precondition or as `not_found`.
+    async fn compare_and_swap_checked(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        checksum: &Checksum,
+        expected: &str,
     ) -> Result<ObjectMetadata>;
 
     /// Writes `head` and then every part of `rest` to `key` only while `key`

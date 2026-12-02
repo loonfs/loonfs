@@ -123,8 +123,7 @@ impl S3CompatiblePresigner {
     }
 
     /// Signs a create-only PUT whose CRC-64/NVME the provider verifies and
-    /// stores. The checksum header is signed with the create-only header,
-    /// because S3 rejects an `x-amz-` header that is present but unsigned.
+    /// stores.
     pub(crate) async fn presign_create_checked(
         &self,
         key: &str,
@@ -132,8 +131,38 @@ impl S3CompatiblePresigner {
         ttl: Duration,
         now: SystemTime,
     ) -> Result<PresignedUrl> {
+        self.presign_conditional_put(key, checksum, (S3_CREATE_ONLY_HEADER, "*"), ttl, now)
+            .await
+    }
+
+    /// Signs a PUT that replaces the object only while its ETag is
+    /// `expected_etag`, and whose CRC-64/NVME the provider verifies and
+    /// stores.
+    pub(crate) async fn presign_compare_and_swap_checked(
+        &self,
+        key: &str,
+        checksum: &Checksum,
+        expected_etag: &str,
+        ttl: Duration,
+        now: SystemTime,
+    ) -> Result<PresignedUrl> {
+        self.presign_conditional_put(key, checksum, (S3_IF_MATCH_HEADER, expected_etag), ttl, now)
+            .await
+    }
+
+    /// Signs a PUT under one `condition` header, with the object's
+    /// CRC-64/NVME. The checksum header is signed with the condition header,
+    /// because S3 rejects an `x-amz-` header that is present but unsigned.
+    async fn presign_conditional_put(
+        &self,
+        key: &str,
+        checksum: &Checksum,
+        condition: (&str, &str),
+        ttl: Duration,
+        now: SystemTime,
+    ) -> Result<PresignedUrl> {
         let required_headers = BTreeMap::from([
-            (S3_CREATE_ONLY_HEADER.to_owned(), "*".to_owned()),
+            (condition.0.to_owned(), condition.1.to_owned()),
             (
                 S3_CRC64NVME_CHECKSUM_HEADER.to_owned(),
                 base64_crc64nvme(key, checksum)?,
@@ -810,6 +839,42 @@ mod tests {
         assert!(signed
             .url
             .contains("X-Amz-SignedHeaders=host%3Bif-none-match%3Bx-amz-checksum-crc64nvme"));
+    }
+
+    #[tokio::test]
+    async fn a_checked_swap_signs_its_checksum_header_with_the_if_match_header() {
+        let checksum = loonfs_types::Checksum::crc64nvme(b"new bytes");
+        let signed = presigner(Some("tenant-a"), None)
+            .presign_compare_and_swap_checked(
+                CONTENT_KEY,
+                &checksum,
+                "\"etag-1\"",
+                Duration::from_secs(900),
+                UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+            )
+            .await
+            .expect("presign");
+
+        assert_eq!(signed.method, "PUT");
+        assert_eq!(
+            signed.headers.get("if-match").map(String::as_str),
+            Some("\"etag-1\"")
+        );
+        assert!(!signed.headers.contains_key("if-none-match"));
+        assert_eq!(
+            signed
+                .headers
+                .get("x-amz-checksum-crc64nvme")
+                .map(String::as_str),
+            Some(
+                super::base64_crc64nvme("key", &checksum)
+                    .expect("base64")
+                    .as_str()
+            )
+        );
+        assert!(signed
+            .url
+            .contains("X-Amz-SignedHeaders=host%3Bif-match%3Bx-amz-checksum-crc64nvme"));
     }
 
     #[tokio::test]

@@ -46,15 +46,6 @@ pub(crate) fn provider_retry_config() -> RetryConfig {
     }
 }
 
-/// Returns the retry configuration of the provider client that sends each
-/// request once.
-pub(crate) fn one_attempt_retry_config() -> RetryConfig {
-    RetryConfig {
-        max_retries: 0,
-        ..provider_retry_config()
-    }
-}
-
 /// The retry clock of one store, and the warnings its retries log, which a
 /// provider outage would otherwise log once per retry.
 ///
@@ -104,10 +95,10 @@ impl TransportRetry {
     /// or a permission failure) returns at once. When the count or the
     /// deadline runs out, the last error returns as a non-retryable transport
     /// failure, so an outer loop (a verified write around its parts) doesn't
-    /// spend a second budget on the same request. A provider client error is
-    /// retryable only from the client that sends each request once (see
-    /// [`crate::provider_error::map_provider_error`]), so a request
-    /// that the retrying client already retried isn't retried here again.
+    /// spend a second budget on the same request. A failure of the provider
+    /// client isn't retryable (see
+    /// [`crate::provider_error::map_provider_error`]), so a request that the
+    /// client already retried isn't retried here again.
     pub(crate) async fn run<T, F, Fut>(
         &self,
         key: &str,

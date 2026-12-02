@@ -7,6 +7,7 @@ use crate::ObjectStoreExtension as _;
 use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use provider_store::list::PaginatedListResult;
+use provider_store::{PutOptions, PutPayload, PutResult, UpdateVersion};
 use std::time::Duration;
 
 fn memory_store() -> ProviderObjectStore {
@@ -17,14 +18,12 @@ fn memory_store() -> ProviderObjectStore {
 /// signer is a [`TestSigner`] over `provider`.
 fn provider_store(
     provider: Arc<FlakyStore>,
-    one_attempt: Arc<FlakyStore>,
     kind: ConfiguredObjectStoreKind,
     key_prefix: Option<&str>,
 ) -> ProviderObjectStore {
     let key_scope = KeyScope::new(key_prefix).expect("key prefix");
     ProviderObjectStore::new(ProviderParts {
         provider: Arc::clone(&provider),
-        one_attempt,
         signer: Arc::new(TestSigner {
             provider,
             key_scope: key_scope.clone(),
@@ -40,8 +39,23 @@ fn provider_store(
     })
 }
 
-/// Reads stored checksums from the provider double and creates a
-/// multipart payload with one conditional put on the provider double,
+/// Classifies a failure of the provider double as a signed request's failure
+/// is classified: one with no answer from the provider is a retryable
+/// transport failure.
+fn signed_error(key: &str, error: provider_store::Error) -> ObjectStoreError {
+    match error {
+        provider_store::Error::Generic { source, .. } => {
+            match source.downcast::<ObjectStoreError>() {
+                Ok(error) => *error,
+                Err(source) => ObjectStoreError::retryable_transport(key, source.to_string()),
+            }
+        }
+        error => map_provider_error(key, error),
+    }
+}
+
+/// Reads stored checksums from the provider double and sends each
+/// conditional write as one conditional put on the provider double,
 /// standing in for a provider's signed requests.
 struct TestSigner {
     provider: Arc<FlakyStore>,
@@ -50,9 +64,18 @@ struct TestSigner {
 
 impl TestSigner {
     async fn create(&self, key: &str, bytes: Vec<u8>) -> Result<ObjectMetadata> {
+        self.put(key, bytes, provider_store::PutMode::Create).await
+    }
+
+    async fn put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        mode: provider_store::PutMode,
+    ) -> Result<ObjectMetadata> {
         let (size_bytes, checksum) = (bytes.len() as u64, Checksum::crc64nvme(&bytes));
         let options = PutOptions {
-            mode: provider_store::PutMode::Create,
+            mode,
             ..Default::default()
         };
         let path = Path::from(self.key_scope.object_key(key)?);
@@ -63,7 +86,7 @@ impl TestSigner {
             options,
         )
         .await
-        .map_err(|error| map_provider_error(key, error, ProviderClient::OneAttempt))?;
+        .map_err(|error| signed_error(key, error))?;
         Ok(ObjectMetadata {
             etag: result.e_tag,
             version: result.version,
@@ -86,7 +109,7 @@ impl ProviderSigner for TestSigner {
                 let bytes = result
                     .bytes()
                     .await
-                    .map_err(|error| map_provider_error(key, error, ProviderClient::Retrying))?;
+                    .map_err(|error| map_provider_error(key, error))?;
                 Some(ObjectMetadata {
                     etag: meta.e_tag,
                     version: meta.version,
@@ -96,7 +119,7 @@ impl ProviderSigner for TestSigner {
                 })
             }
             Err(error) if provider_not_found(&error) => None,
-            Err(error) => return Err(map_provider_error(key, error, ProviderClient::Retrying)),
+            Err(error) => return Err(map_provider_error(key, error)),
         };
         if provider
             .missing_checksum
@@ -119,6 +142,33 @@ impl ProviderSigner for TestSigner {
         _checksum: &Checksum,
     ) -> Result<ObjectMetadata> {
         self.create(key, bytes.to_vec()).await
+    }
+
+    async fn compare_and_swap_checked(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        _checksum: &Checksum,
+        expected: &str,
+    ) -> Result<ObjectMetadata> {
+        let expected = Some(expected.to_owned());
+        let version = if self.provider.versions_from_etags {
+            UpdateVersion {
+                e_tag: None,
+                version: expected,
+            }
+        } else {
+            UpdateVersion {
+                e_tag: expected,
+                version: None,
+            }
+        };
+        self.put(
+            key,
+            bytes.to_vec(),
+            provider_store::PutMode::Update(version),
+        )
+        .await
     }
 
     async fn put_if_absent(
@@ -231,23 +281,6 @@ fn a_synthesized_epoch_stamp_reads_as_no_timestamp_at_all() {
     );
 }
 
-#[test]
-fn compare_tokens_populate_only_the_matching_provider_field() {
-    for (kind, expected_etag, expected_version) in [
-        (ConfiguredObjectStoreKind::AwsS3, Some("token"), None),
-        (ConfiguredObjectStoreKind::GcpGcs, None, Some("token")),
-    ] {
-        let flaky = Arc::new(FlakyStore::default());
-        let store = provider_store(Arc::clone(&flaky), flaky, kind, None);
-        let provider_store::PutMode::Update(version) = store.update_mode("token".to_owned()) else {
-            panic!("compare-and-swap maps to an update")
-        };
-
-        assert_eq!(version.e_tag.as_deref(), expected_etag);
-        assert_eq!(version.version.as_deref(), expected_version);
-    }
-}
-
 #[tokio::test]
 async fn an_etag_store_sends_the_etag_as_if_none_match() {
     let flaky = Arc::new(FlakyStore::default());
@@ -291,12 +324,7 @@ async fn a_generation_store_reads_in_full_and_compares_the_generation() {
         versions_from_etags: true,
         ..Default::default()
     });
-    let store = provider_store(
-        Arc::clone(&flaky),
-        Arc::clone(&flaky),
-        ConfiguredObjectStoreKind::GcpGcs,
-        None,
-    );
+    let store = provider_store(Arc::clone(&flaky), ConfiguredObjectStoreKind::GcpGcs, None);
     let key = "namespaces/demo/boundary.json";
     store
         .put_if_absent(key, Bytes::from_static(b"one"))
@@ -724,12 +752,7 @@ impl PaginatedListStore for FlakyStore {
 }
 
 fn retrying_store(flaky: Arc<FlakyStore>) -> ProviderObjectStore {
-    provider_store(
-        Arc::clone(&flaky),
-        flaky,
-        ConfiguredObjectStoreKind::LocalFs,
-        Some("tenant-a"),
-    )
+    provider_store(flaky, ConfiguredObjectStoreKind::LocalFs, Some("tenant-a"))
 }
 
 fn script_puts(flaky: &FlakyStore, script: impl IntoIterator<Item = WriteScript>) {
@@ -891,46 +914,6 @@ async fn compare_and_swap_never_retries_transport_failures() {
         store.get(key, None).await.expect("get"),
         Some(Bytes::from_static(b"one"))
     );
-}
-
-#[tokio::test]
-async fn a_compare_and_swap_goes_once_to_the_client_that_never_resends() {
-    let resending = Arc::new(FlakyStore::default());
-    let one_attempt = Arc::new(FlakyStore {
-        inner: resending.inner.clone(),
-        ..FlakyStore::default()
-    });
-    let store = provider_store(
-        Arc::clone(&resending),
-        Arc::clone(&one_attempt),
-        ConfiguredObjectStoreKind::LocalFs,
-        None,
-    );
-    let key = "namespaces/demo/boundary.json";
-    let etag = store
-        .put_if_absent(key, Bytes::from_static(b"one"))
-        .await
-        .expect("the signer creates the object")
-        .etag
-        .expect("etag");
-    assert_eq!(resending.puts.load(Ordering::SeqCst), 1);
-    script_puts(&one_attempt, [WriteScript::WriteThenFail]);
-
-    let error = store
-        .compare_and_swap(key, &etag, Bytes::from_static(b"two"))
-        .await
-        .expect_err("the successful write's lost answer reaches the caller");
-    assert_matches!(error, ObjectStoreError::Transport { .. });
-    assert_eq!(one_attempt.puts.load(Ordering::SeqCst), 1);
-
-    assert_eq!(
-        store.get(key, None).await.expect("get"),
-        Some(Bytes::from_static(b"two"))
-    );
-    assert_eq!(resending.puts.load(Ordering::SeqCst), 1);
-    assert_eq!(resending.gets.load(Ordering::SeqCst), 1);
-    assert_eq!(one_attempt.puts.load(Ordering::SeqCst), 1);
-    assert_eq!(one_attempt.gets.load(Ordering::SeqCst), 0);
 }
 
 /// Checks the ways a retried create settles: a send that the store applied
@@ -1190,6 +1173,16 @@ impl ProviderSigner for CountingSigner {
             last_modified_at_ms: None,
             checksum: Some(checksum.clone()),
         })
+    }
+
+    async fn compare_and_swap_checked(
+        &self,
+        _key: &str,
+        _bytes: Bytes,
+        _checksum: &Checksum,
+        _expected: &str,
+    ) -> Result<ObjectMetadata> {
+        Err(ObjectStoreError::Unsupported("test swap"))
     }
 
     async fn put_if_absent(

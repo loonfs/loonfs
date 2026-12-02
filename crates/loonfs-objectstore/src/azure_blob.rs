@@ -17,12 +17,12 @@ use crate::endpoint::parse_endpoint_url;
 use crate::keyspace::KeyScope;
 use crate::object_store::Result;
 use crate::presign::{percent_encode_path, percent_encode_segment, INTERNAL_REQUEST_TTL};
-use crate::provider_error::{map_provider_error, ProviderClient};
+use crate::provider_error::map_provider_error;
 use crate::provider_limits::{provider_client_options, PROVIDER_MAX_MULTIPART_PARTS};
 use crate::provider_object_store::{
     configuration_error, provider_http, provider_path, ProviderParts,
 };
-use crate::retry::{one_attempt_retry_config, provider_retry_config, TransportRetry};
+use crate::retry::{provider_retry_config, TransportRetry};
 use crate::signed_request::{
     ensure_succeeded, metadata_from_signed_head, send_request, with_body, SignedResponse,
 };
@@ -134,11 +134,6 @@ pub fn azure_blob(config: AzureBlobStoreConfig) -> Result<ProviderObjectStore> {
         .with_allow_http(allow_http);
     let provider = Arc::new(builder.clone().build().map_err(configuration_error)?);
     let credentials = Arc::clone(provider.credentials());
-    let one_attempt = builder
-        .with_retry(one_attempt_retry_config())
-        .with_credentials(Arc::clone(&credentials))
-        .build()
-        .map_err(configuration_error)?;
     let retry = Arc::new(TransportRetry::new(Arc::new(StdMonotonicTimer::default())));
     let signer = Arc::new(AzureRequestSigner {
         provider: Arc::clone(&provider),
@@ -151,7 +146,6 @@ pub fn azure_blob(config: AzureBlobStoreConfig) -> Result<ProviderObjectStore> {
     });
     Ok(ProviderObjectStore::new(ProviderParts {
         provider,
-        one_attempt: Arc::new(one_attempt),
         signer,
         client_multipart: None,
         kind: ConfiguredObjectStoreKind::AzureBlob,
@@ -193,14 +187,40 @@ impl AzureRequestSigner {
             .credentials
             .get_credential()
             .await
-            .map_err(|err| map_provider_error(key, err, ProviderClient::Retrying))?;
+            .map_err(|err| map_provider_error(key, err))?;
         AzureAuthorizer::new(&credential, &self.account_name)
             .try_authorize(&mut request)
-            .map_err(|err| map_provider_error(key, err, ProviderClient::Retrying))?;
+            .map_err(|err| map_provider_error(key, err))?;
         send_request(&self.http, key, request).await
     }
 
     /// Sends one signed request and fails on any provider error.
+    /// Sends one Put Blob under one `condition` header, whose CRC-64/NVME
+    /// the service verifies and that the blob's metadata stores.
+    async fn put_blob(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        checksum: &Checksum,
+        condition: (http::HeaderName, &str),
+    ) -> Result<ObjectMetadata> {
+        let url = self.blob_url(key)?;
+        let size_bytes = bytes.len() as u64;
+        let crc64 = encode_base64_checksum_little_endian(checksum);
+        let response = self
+            .send_checked(
+                key,
+                http::Request::put(&url)
+                    .header(condition.0, condition.1)
+                    .header(BLOB_TYPE_HEADER, "BlockBlob")
+                    .header(CONTENT_CRC64_HEADER, &crc64)
+                    .header(STORED_CRC64_HEADER, &crc64),
+                HttpRequestBody::from(bytes),
+            )
+            .await?;
+        Ok(created_metadata(&response, size_bytes, checksum))
+    }
+
     async fn send_checked(
         &self,
         key: &str,
@@ -263,7 +283,7 @@ impl AzureRequestSigner {
                     .provider
                     .signed_url(http::Method::GET, source_path, INTERNAL_REQUEST_TTL)
                     .await
-                    .map_err(|err| map_provider_error(key, err, ProviderClient::Retrying))?;
+                    .map_err(|err| map_provider_error(key, err))?;
                 self.send_checked(
                     key,
                     http::Request::put(url)
@@ -330,21 +350,19 @@ impl ProviderSigner for AzureRequestSigner {
         bytes: Bytes,
         checksum: &Checksum,
     ) -> Result<ObjectMetadata> {
-        let url = self.blob_url(key)?;
-        let size_bytes = bytes.len() as u64;
-        let crc64 = encode_base64_checksum_little_endian(checksum);
-        let response = self
-            .send_checked(
-                key,
-                http::Request::put(&url)
-                    .header(IF_NONE_MATCH, "*")
-                    .header(BLOB_TYPE_HEADER, "BlockBlob")
-                    .header(CONTENT_CRC64_HEADER, &crc64)
-                    .header(STORED_CRC64_HEADER, &crc64),
-                HttpRequestBody::from(bytes),
-            )
-            .await?;
-        Ok(created_metadata(&response, size_bytes, checksum))
+        self.put_blob(key, bytes, checksum, (IF_NONE_MATCH, "*"))
+            .await
+    }
+
+    async fn compare_and_swap_checked(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        checksum: &Checksum,
+        expected: &str,
+    ) -> Result<ObjectMetadata> {
+        self.put_blob(key, bytes, checksum, (IF_MATCH, expected))
+            .await
     }
 
     async fn put_if_absent(
@@ -675,6 +693,11 @@ mod tests {
                     {
                         return status(409);
                     }
+                    if let Some(expected) = header(headers, "if-match") {
+                        if self.blobs.get(path).map(|blob| blob.etag.as_str()) != Some(expected) {
+                            return status(412);
+                        }
+                    }
                     assert_eq!(header(headers, BLOB_TYPE_HEADER), Some("BlockBlob"));
                     let sent = header(headers, CONTENT_CRC64_HEADER).expect("blob crc");
                     if sent != encode_base64_checksum_little_endian(&Checksum::crc64nvme(body)) {
@@ -827,6 +850,55 @@ mod tests {
         assert_eq!(create.headers[IF_NONE_MATCH], "*");
         assert_eq!(create.headers[BLOB_TYPE_HEADER], "BlockBlob");
         assert_eq!(state.blobs[&format!("{CONTAINER_PATH}/{key}")].bytes, bytes);
+    }
+
+    #[tokio::test]
+    async fn a_swap_replaces_the_blob_only_while_its_etag_matches() {
+        let service = BlobService::default();
+        let signer = test_signer(service.clone());
+        let key = "namespaces/demo/boundary.json";
+        let first = Bytes::from_static(b"one");
+        let etag = signer
+            .create_checked(key, first.clone(), &Checksum::crc64nvme(&first))
+            .await
+            .expect("create")
+            .etag
+            .expect("etag");
+        let second = Bytes::from_static(b"two");
+        let checksum = Checksum::crc64nvme(&second);
+
+        let swapped = signer
+            .compare_and_swap_checked(key, second.clone(), &checksum, &etag)
+            .await
+            .expect("swap");
+        assert_eq!(swapped.checksum, Some(checksum.clone()));
+        assert_ne!(swapped.etag.as_deref(), Some(etag.as_str()));
+
+        let third = Bytes::from_static(b"three");
+        for (key, case) in [(key, "a stale ETag"), ("namespaces/demo/absent", "no blob")] {
+            let error = signer
+                .compare_and_swap_checked(key, third.clone(), &Checksum::crc64nvme(&third), &etag)
+                .await
+                .expect_err(case);
+            assert_matches!(error, ObjectStoreError::PreconditionFailed { .. }, "{case}");
+        }
+
+        let state = service.0.lock().expect("state");
+        let swap = state
+            .requests
+            .iter()
+            .filter(|request| request.method == http::Method::PUT)
+            .nth(1)
+            .expect("swap request");
+        assert_eq!(swap.headers[IF_MATCH], etag);
+        let crc64 = encode_base64_checksum_little_endian(&checksum);
+        assert_eq!(swap.headers[CONTENT_CRC64_HEADER], crc64);
+        assert_eq!(swap.headers[STORED_CRC64_HEADER], crc64);
+        assert_eq!(swap.headers[BLOB_TYPE_HEADER], "BlockBlob");
+        assert_eq!(
+            state.blobs[&format!("{CONTAINER_PATH}/{key}")].bytes,
+            second
+        );
     }
 
     #[tokio::test]
