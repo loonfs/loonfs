@@ -1129,15 +1129,13 @@ A compaction rewrites a contiguous window of a group's runs into one run without
 oldest                                       newest
 [ base run ] [ delta 1 ] [ delta 2 ] [ delta 3 ]
 |<-------- bottom-anchored window --------->|   output: a new base run, can drop rows
-             |<----- window above base ---->|   output: a new delta run, drops nothing
+             |<----- window above base ---->|   output: a new delta run
 ```
 
-| Window | Output run | Can it drop rows? | Sequence stamp |
-| --- | --- | --- | --- |
-| Includes the group's oldest run (bottom-anchored) | `base`, replacing the existing base run | Yes, under the retention rules | The manifest's `head_seq` |
-| Skips the oldest run | `delta` | No | The newest input's sequence |
-
-A compaction above the oldest run can't drop rows because an excluded older run might store rows that a row in the window supersedes (such as an older binding version beneath an unbound marker, or a listed deletion beneath its removal marker). Dropping the newer marker would resurrect the older row.
+| Window | Output run | Sequence stamp |
+| --- | --- | --- |
+| Includes the group's oldest run (bottom-anchored) | `base`, replacing the existing base run | The manifest's `head_seq` |
+| Skips the oldest run | `delta` | The newest input's sequence |
 
 A group has at most one base run. Base runs always sort before delta runs regardless of sequence stamp, and a delta-only compaction stays in the same position in the group. A delta-only compaction MUST rewrite at least two runs, so once a group has a single delta run above a much larger base, the next compaction includes the base.
 
