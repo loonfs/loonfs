@@ -148,8 +148,8 @@ pub use error::{panic_message, ErrorCode, ErrorKind};
 pub use ids::{
     generated_id, generated_id_body_prefixes, next_public_ordinal, BindingVersion,
     BindingVersionValidationError, CommitId, CommitIdValidationError, CommitSeq, ContentId,
-    ExtensionChangeNo, ExtensionName, ExtensionNameValidationError, GeneratedIdValidationError,
-    IndexSegmentId, ManifestNo, MetadataCompactionId, MetadataSegmentId, NameKey,
+    ExtensionChangeNo, ExtensionName, ExtensionNameValidationError, ExtensionSegmentId,
+    GeneratedIdValidationError, ManifestNo, MetadataCompactionId, MetadataSegmentId, NameKey,
     NameKeyValidationError, NamespaceId, NamespaceIdValidationError, PoolId, ProbeId,
     PublicOrdinalRangeError, PublicationId, RevisionNo, RunNo, SnapshotId, SpanObjectId, UploadId,
     WalNo, WriterEpoch, WriterId, WriterIdValidationError, GENERATED_ID_BODY_BYTES,

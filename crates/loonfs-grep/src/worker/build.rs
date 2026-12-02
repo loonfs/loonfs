@@ -163,7 +163,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
             ),
         };
         self.pending().await?.set_entry(
-            GrepEntry::new(status, entry.reorganize().cloned(), runs)
+            GrepEntry::new(status, entry.reorganization().cloned(), runs)
                 .expect("a build step's entry should keep a valid entry valid"),
         );
         Ok(GrepBuildOutcome::Indexed {

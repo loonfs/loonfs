@@ -18,7 +18,7 @@ use loonfs_test_support::ids::{first_page, nonzero_usize};
 use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
 use loonfs_types::format::manifest::ExtensionEntry;
 use loonfs_types::{
-    AbsolutePath, CommitSeq, GrepRequest, GrepResponse, GrepScope, IndexSegmentId, PageRequest,
+    AbsolutePath, CommitSeq, ExtensionSegmentId, GrepRequest, GrepResponse, GrepScope, PageRequest,
     RunNo, MAX_PUBLIC_INTEGER,
 };
 use std::assert_matches;
@@ -452,7 +452,7 @@ async fn assert_fresh_backfill_attempt(store: &SharedObjectStore, namespace_id: 
 async fn grep_segment_ids(
     store: &SharedObjectStore,
     namespace_id: &NamespaceId,
-) -> BTreeSet<IndexSegmentId> {
+) -> BTreeSet<ExtensionSegmentId> {
     crate::common::control::grep_entry(store, namespace_id)
         .await
         .expect("grep entry exists")

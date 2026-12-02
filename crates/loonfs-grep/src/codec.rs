@@ -144,7 +144,7 @@ pub enum IndexGramsCodecError {
     Malformed(String),
     #[error("invalid gram hex: {reason}")]
     InvalidGram { reason: String },
-    #[error("gram postings row first ordinal {declared} does not match its batch's {actual}")]
+    #[error("gram row first ordinal {declared} does not match its batch's {actual}")]
     FirstOrdinalMismatch { declared: u64, actual: u64 },
 }
 
@@ -226,7 +226,7 @@ fn malformed_varint(error: SegmentBlockCodecError) -> IndexGramsCodecError {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum IndexRow {
     /// A batch of the run's value ordinals whose bytes contain one gram.
-    GramPostings(GramPostingsRow),
+    Gram(GramRow),
     /// Records that a grep step examined one content value.
     Text(TextRow),
     /// Indexes one file revision by the content value that it refers to.
@@ -242,7 +242,7 @@ pub enum IndexRow {
 /// whose bytes contain one gram, in ascending order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct GramPostingsRow {
+pub struct GramRow {
     pub gram: Gram,
     /// The batch's first ordinal, repeated from the packed postings so row
     /// keys derive without decoding the batch. [`Self::ordinals`] validates
@@ -251,7 +251,7 @@ pub struct GramPostingsRow {
     pub postings: serde_bytes::ByteBuf,
 }
 
-impl GramPostingsRow {
+impl GramRow {
     /// Unpacks and validates this row's batch, including that the declared
     /// first ordinal matches the batch.
     pub fn ordinals(&self) -> Result<Vec<u64>, IndexGramsCodecError> {
@@ -298,7 +298,7 @@ impl ValueRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FilterRow {
-    pub chunk: u64,
+    pub chunk_index: u64,
     pub payload: serde_bytes::ByteBuf,
 }
 
@@ -343,12 +343,12 @@ impl ContentRevisionRow {
 impl IndexRow {
     /// Packs a run's value ordinals into a row for `gram`. The ordinals must
     /// be non-empty and strictly ascending, as for `encode_gram_postings`.
-    pub fn gram_postings(gram: Gram, ordinals: &[u64]) -> Result<Self, IndexGramsCodecError> {
+    pub fn gram(gram: Gram, ordinals: &[u64]) -> Result<Self, IndexGramsCodecError> {
         let first_ordinal = *ordinals
             .first()
             .ok_or(IndexGramsCodecError::EmptyPostings)?;
         let bytes = encode_gram_postings(ordinals)?;
-        Ok(Self::GramPostings(GramPostingsRow {
+        Ok(Self::Gram(GramRow {
             gram,
             first_ordinal,
             postings: serde_bytes::ByteBuf::from(bytes),
@@ -380,10 +380,10 @@ impl IndexRow {
         })
     }
 
-    /// The revision filter chunk `chunk`, whose payload is `payload`.
-    pub fn filter(chunk: u64, payload: &[u8]) -> Self {
+    /// The revision filter chunk at `chunk_index`, whose payload is `payload`.
+    pub fn filter(chunk_index: u64, payload: &[u8]) -> Self {
         Self::Filter(FilterRow {
-            chunk,
+            chunk_index,
             payload: serde_bytes::ByteBuf::from(payload.to_vec()),
         })
     }
@@ -399,7 +399,7 @@ impl IndexRow {
 
     pub fn row_key(&self) -> String {
         match self {
-            Self::GramPostings(row) => lookup::gram_row_key(row.gram, row.first_ordinal),
+            Self::Gram(row) => lookup::gram_row_key(row.gram, row.first_ordinal),
             Self::Text(row) => lookup::text_row_key(&row.content_id, row.size_bytes),
             Self::ContentRevision(row) => lookup::content_revision_row_key(
                 &row.content_id,
@@ -408,7 +408,7 @@ impl IndexRow {
                 row.revision_no,
             ),
             Self::Value(row) => lookup::value_row_key(row.ordinal),
-            Self::Filter(row) => lookup::filter_row_key(row.chunk),
+            Self::Filter(row) => lookup::filter_row_key(row.chunk_index),
         }
     }
 
@@ -416,7 +416,7 @@ impl IndexRow {
     /// inserted into the segment's bloom filter.
     pub fn filter_key(&self) -> String {
         match self {
-            Self::GramPostings(row) => lookup::gram_probe(row.gram),
+            Self::Gram(row) => lookup::gram_probe(row.gram),
             Self::Text(row) => lookup::text_probe(&row.content_id),
             Self::ContentRevision(row) => {
                 lookup::content_revision_probe(&row.content_id, row.size_bytes)
@@ -430,7 +430,7 @@ impl IndexRow {
 impl HeapBytes for IndexRow {
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::GramPostings(row) => row.heap_bytes(),
+            Self::Gram(row) => row.heap_bytes(),
             Self::Text(row) => row.heap_bytes(),
             Self::ContentRevision(row) => row.heap_bytes(),
             Self::Value(row) => row.heap_bytes(),
@@ -439,7 +439,7 @@ impl HeapBytes for IndexRow {
     }
 }
 
-impl HeapBytes for GramPostingsRow {
+impl HeapBytes for GramRow {
     fn heap_bytes(&self) -> usize {
         self.postings.capacity()
     }
@@ -512,8 +512,8 @@ pub mod lookup {
         format!("{VALUE_ROW_PREFIX}{ordinal:020}")
     }
 
-    pub(crate) fn filter_row_key(chunk: u64) -> String {
-        format!("{FILTER_ROW_PREFIX}{chunk:020}")
+    pub(crate) fn filter_row_key(chunk_index: u64) -> String {
+        format!("{FILTER_ROW_PREFIX}{chunk_index:020}")
     }
 
     pub(crate) fn text_probe(content_id: &ContentId) -> String {
@@ -679,12 +679,12 @@ mod tests {
     #[test]
     fn row_keys_and_filter_keys_pin_their_shapes() {
         let value = content_value(42, 7);
-        let row = IndexRow::gram_postings(Gram(*b"fox"), &[3, 9]).expect("row");
+        let row = IndexRow::gram(Gram(*b"fox"), &[3, 9]).expect("row");
         assert_eq!(row.row_key(), "gram-666f78-00000000000000000003");
         assert_eq!(row.filter_key(), "gram-666f78");
         assert_eq!(lookup::gram_prefix(Gram(*b"fox")), "gram-666f78-");
-        let IndexRow::GramPostings(gram_row) = &row else {
-            panic!("expected a gram postings row");
+        let IndexRow::Gram(gram_row) = &row else {
+            panic!("expected a gram row");
         };
         assert_eq!(gram_row.ordinals().expect("ordinals"), vec![3, 9]);
 
@@ -755,7 +755,7 @@ mod tests {
                 CommitSeq(1),
             ),
             IndexRow::filter(u64::MAX, &[0]),
-            IndexRow::gram_postings(Gram(*b"abc"), &[0]).expect("row"),
+            IndexRow::gram(Gram(*b"abc"), &[0]).expect("row"),
             IndexRow::text(&content_value(1, 1), true),
             IndexRow::value(0, &content_value(1, 1)),
         ];
@@ -766,7 +766,7 @@ mod tests {
 
     #[test]
     fn rows_reject_first_ordinal_mismatch() {
-        let row = GramPostingsRow {
+        let row = GramRow {
             gram: Gram(*b"fox"),
             first_ordinal: 9,
             postings: serde_bytes::ByteBuf::from(encode_gram_postings(&[42]).expect("encode")),

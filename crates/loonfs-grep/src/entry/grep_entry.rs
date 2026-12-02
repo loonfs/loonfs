@@ -7,7 +7,7 @@ use super::status::{GrepIndexStatus, GrepReorganizeState};
 use loonfs_types::format::manifest::{
     ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef, EXTENSION_SEGMENT_FORMAT_VERSION,
 };
-use loonfs_types::{ExtensionName, IndexSegmentId, NamespaceId, RunNo};
+use loonfs_types::{ExtensionName, ExtensionSegmentId, NamespaceId, RunNo};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,7 +27,7 @@ pub fn grep_extension_name() -> ExtensionName {
 struct GrepEntryState {
     status: GrepIndexStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    reorganize: Option<GrepReorganizeState>,
+    reorganization: Option<GrepReorganizeState>,
 }
 
 /// Grep's entry in a namespace manifest: the index's lifecycle, its
@@ -39,7 +39,7 @@ struct GrepEntryState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrepEntry {
     status: GrepIndexStatus,
-    reorganize: Option<GrepReorganizeState>,
+    reorganization: Option<GrepReorganizeState>,
     runs: Vec<ExtensionRunRef>,
 }
 
@@ -50,12 +50,12 @@ impl GrepEntry {
     /// `runs` lists, with each output in the reorganization's run.
     pub fn new(
         status: GrepIndexStatus,
-        reorganize: Option<GrepReorganizeState>,
+        reorganization: Option<GrepReorganizeState>,
         runs: Vec<ExtensionRunRef>,
     ) -> Result<Self, GrepEntryError> {
         let entry = Self {
             status,
-            reorganize,
+            reorganization,
             runs,
         };
         entry.validate()?;
@@ -66,7 +66,7 @@ impl GrepEntry {
     pub(crate) fn disabled() -> Self {
         Self {
             status: GrepIndexStatus::Disabled {},
-            reorganize: None,
+            reorganization: None,
             runs: Vec::new(),
         }
     }
@@ -77,8 +77,8 @@ impl GrepEntry {
     }
 
     /// Returns the in-progress reorganization, if any.
-    pub fn reorganize(&self) -> Option<&GrepReorganizeState> {
-        self.reorganize.as_ref()
+    pub fn reorganization(&self) -> Option<&GrepReorganizeState> {
+        self.reorganization.as_ref()
     }
 
     /// Returns the index's runs, in list order.
@@ -106,7 +106,7 @@ impl GrepEntry {
         .map_err(|error| GrepEntryError::UndecodableState {
             message: error.to_string(),
         })?;
-        Self::new(state.status, state.reorganize, entry.runs.clone())
+        Self::new(state.status, state.reorganization, entry.runs.clone())
     }
 
     /// Checks a change to grep's entry that another process built: `entry`,
@@ -139,7 +139,7 @@ impl GrepEntry {
     pub fn encode_state(&self) -> serde_json::Map<String, serde_json::Value> {
         let state = GrepEntryState {
             status: self.status.clone(),
-            reorganize: self.reorganize.clone(),
+            reorganization: self.reorganization.clone(),
         };
         match serde_json::to_value(state) {
             Ok(serde_json::Value::Object(state)) => Some(state),
@@ -157,9 +157,11 @@ impl GrepEntry {
     /// them. A reorganization takes the union of its inputs, so reorganizing
     /// the inputs of the source's outputs again is harmless.
     pub(crate) fn without_inherited_reorganize(self, namespace_id: &NamespaceId) -> Self {
-        let inherited = self.reorganize.as_ref().is_some_and(|reorganize| {
+        let inherited = self.reorganization.as_ref().is_some_and(|reorganization| {
             self.segments().any(|segment| {
-                reorganize.output_segment_ids.contains(&segment.segment_id)
+                reorganization
+                    .output_segment_ids
+                    .contains(&segment.segment_id)
                     && segment.owner_namespace_id != *namespace_id
             })
         });
@@ -167,7 +169,7 @@ impl GrepEntry {
             return self;
         }
         Self {
-            reorganize: None,
+            reorganization: None,
             ..self
         }
     }
@@ -180,7 +182,11 @@ impl GrepEntry {
             .runs
             .iter()
             .map(|run| run.run_no)
-            .chain(self.reorganize.as_ref().map(|reorganize| reorganize.run_no))
+            .chain(
+                self.reorganization
+                    .as_ref()
+                    .map(|reorganization| reorganization.output_run_no),
+            )
             .max();
         let Some(largest) = largest else {
             return Ok(RunNo(0));
@@ -256,7 +262,7 @@ impl GrepEntry {
             if !self.runs.is_empty() {
                 return Err(GrepEntryError::DisabledHasRuns);
             }
-            if self.reorganize.is_some() {
+            if self.reorganization.is_some() {
                 return Err(GrepEntryError::DisabledHasReorganize);
             }
         }
@@ -273,8 +279,8 @@ impl GrepEntry {
                 format_version: segment.format_version,
             });
         }
-        if let Some(reorganize) = &self.reorganize {
-            let runs_by_segment: BTreeMap<&IndexSegmentId, &ExtensionRunRef> = self
+        if let Some(reorganization) = &self.reorganization {
+            let runs_by_segment: BTreeMap<&ExtensionSegmentId, &ExtensionRunRef> = self
                 .runs
                 .iter()
                 .flat_map(|run| {
@@ -283,7 +289,7 @@ impl GrepEntry {
                         .map(move |segment| (&segment.segment_id, run))
                 })
                 .collect();
-            validate_reorganize(reorganize, &runs_by_segment)?;
+            validate_reorganize(reorganization, &runs_by_segment)?;
         }
         Ok(())
     }
@@ -292,11 +298,11 @@ impl GrepEntry {
 /// Checks a reorganization's segments against `segments`, the run of each
 /// segment that the entry lists.
 fn validate_reorganize(
-    reorganize: &GrepReorganizeState,
-    segments: &BTreeMap<&IndexSegmentId, &ExtensionRunRef>,
+    reorganization: &GrepReorganizeState,
+    segments: &BTreeMap<&ExtensionSegmentId, &ExtensionRunRef>,
 ) -> Result<(), GrepEntryError> {
     let mut input_ids = BTreeSet::new();
-    for segment_id in &reorganize.input_segment_ids {
+    for segment_id in &reorganization.input_segment_ids {
         if !input_ids.insert(segment_id) {
             return Err(GrepEntryError::DuplicateReorganizeSegmentId {
                 segment_id: segment_id.clone(),
@@ -309,7 +315,7 @@ fn validate_reorganize(
         }
     }
     let mut output_ids = BTreeSet::new();
-    for segment_id in &reorganize.output_segment_ids {
+    for segment_id in &reorganization.output_segment_ids {
         if input_ids.contains(segment_id) || !output_ids.insert(segment_id) {
             return Err(GrepEntryError::DuplicateReorganizeSegmentId {
                 segment_id: segment_id.clone(),
@@ -320,7 +326,7 @@ fn validate_reorganize(
                 segment_id: segment_id.clone(),
             });
         };
-        if run.level != reorganize.output_level || run.run_no != reorganize.run_no {
+        if run.level != reorganization.output_level || run.run_no != reorganization.output_run_no {
             return Err(GrepEntryError::ReorganizeOutputDescriptorMismatch {
                 segment_id: segment_id.clone(),
             });

@@ -13,7 +13,7 @@ use loonfs_types::format::segment_blocks::{
     decode_data_block_rows, decode_filter_block, decode_index_block, BlockHandle, DecodedDataBlock,
     SegmentFilter, SegmentIndexEntry,
 };
-use loonfs_types::{Checksum, IndexSegmentId};
+use loonfs_types::{Checksum, ExtensionSegmentId};
 use std::sync::Arc;
 
 /// Largest index segment object fetched whole on first touch, in stored bytes.
@@ -35,7 +35,7 @@ pub(crate) fn index_segment_corrupt(
 }
 
 fn cache_key(
-    segment_id: &IndexSegmentId,
+    segment_id: &ExtensionSegmentId,
     block_kind: SegmentBlockKind,
     handle: &BlockHandle,
 ) -> GrepBlockCacheKey {
@@ -290,7 +290,7 @@ pub(crate) async fn load_data_block<S: ObjectStore + ?Sized>(
     store: &S,
     cache: Option<&GrepBlockCache>,
     object_key: &str,
-    segment_id: &IndexSegmentId,
+    segment_id: &ExtensionSegmentId,
     handle: &BlockHandle,
 ) -> Result<Arc<DecodedDataBlock<IndexRow>>> {
     let load = || async {
@@ -329,7 +329,7 @@ pub(crate) async fn load_data_block_span<S: ObjectStore + ?Sized>(
     store: &S,
     cache: Option<&GrepBlockCache>,
     object_key: &str,
-    segment_id: &IndexSegmentId,
+    segment_id: &ExtensionSegmentId,
     entries: &[SegmentIndexEntry],
 ) -> Result<Vec<Arc<DecodedDataBlock<IndexRow>>>> {
     let key =
@@ -427,7 +427,7 @@ mod tests {
     use loonfs_types::format::segment_blocks::{
         decode_index_block, SegmentBlocksBuilder, DEFAULT_TARGET_BLOCK_BYTES,
     };
-    use loonfs_types::IndexSegmentId;
+    use loonfs_types::ExtensionSegmentId;
     use std::assert_matches;
     use std::mem::size_of;
     use std::num::NonZeroUsize;
@@ -462,8 +462,7 @@ mod tests {
                     ordinal
                 })
                 .collect::<Vec<_>>();
-            let row =
-                IndexRow::gram_postings(Gram([0, 0, gram]), &postings).expect("valid postings");
+            let row = IndexRow::gram(Gram([0, 0, gram]), &postings).expect("valid postings");
             builder
                 .push(&row.row_key(), &row.filter_key(), &row)
                 .expect("append row");
@@ -487,7 +486,7 @@ mod tests {
             .expect("write segment");
 
         let cache = GrepBlockCache::new(DecodedBlockCacheConfig::new(64 << 20));
-        let segment_id = IndexSegmentId::generate();
+        let segment_id = ExtensionSegmentId::generate();
         let blocks = load_data_block_span(&store, Some(&cache), object_key, &segment_id, &entries)
             .await
             .expect("load spans");
@@ -594,7 +593,7 @@ mod tests {
         let store = LocalFsStore::new(temp_dir.path()).expect("store");
         let object_key = "segments/small";
         let mut builder = SegmentBlocksBuilder::new(NonZeroUsize::MIN);
-        let row = IndexRow::gram_postings(Gram(*b"abc"), &[1]).expect("valid postings");
+        let row = IndexRow::gram(Gram(*b"abc"), &[1]).expect("valid postings");
         builder
             .push(&row.row_key(), &row.filter_key(), &row)
             .expect("append row");
@@ -612,7 +611,7 @@ mod tests {
         let cache = GrepBlockCache::new(DecodedBlockCacheConfig::new(1 << 20));
         let mut descriptor = ExtensionSegmentRef {
             owner_namespace_id: loonfs_types::NamespaceId::parse("demo").expect("namespace id"),
-            segment_id: IndexSegmentId::generate(),
+            segment_id: ExtensionSegmentId::generate(),
             checksum: Checksum::compute(store.checksum_algorithm(), b"wrong-bytes"),
             format_version: EXTENSION_SEGMENT_FORMAT_VERSION,
             row_count: built.row_count,
@@ -647,8 +646,8 @@ mod tests {
     fn a_cached_data_block_is_charged_its_heap() {
         let mut builder = SegmentBlocksBuilder::new(DEFAULT_TARGET_BLOCK_BYTES);
         for gram in 0..4 {
-            let row = IndexRow::gram_postings(Gram([b'a', b'b', b'a' + gram]), &[1, 3])
-                .expect("valid postings");
+            let row =
+                IndexRow::gram(Gram([b'a', b'b', b'a' + gram]), &[1, 3]).expect("valid postings");
             builder
                 .push(&row.row_key(), &row.filter_key(), &row)
                 .expect("append row");

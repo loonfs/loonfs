@@ -22,7 +22,9 @@ use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{
     BlockingStore, FailStore, InjectedError, KeyPredicate, OperationSelector, RecordingStore,
 };
-use loonfs_types::{ErrorCode, GrepRequest, GrepScope, IndexSegmentId, ManifestNo, NamespaceId};
+use loonfs_types::{
+    ErrorCode, ExtensionSegmentId, GrepRequest, GrepScope, ManifestNo, NamespaceId,
+};
 use std::assert_matches;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
@@ -143,7 +145,7 @@ async fn the_steps_of_a_run_publish_once_and_a_query_reads_the_published_entry()
 async fn published_segments(
     store: &SharedObjectStore,
     namespace_id: &NamespaceId,
-) -> BTreeSet<IndexSegmentId> {
+) -> BTreeSet<ExtensionSegmentId> {
     control::grep_entry(store, namespace_id)
         .await
         .expect("grep's entry")

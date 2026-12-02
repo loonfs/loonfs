@@ -260,7 +260,7 @@ impl ContentFixture {
             .collect();
         rows.iter()
             .filter_map(|(run_no, row)| match row {
-                IndexRow::GramPostings(row) => Some(
+                IndexRow::Gram(row) => Some(
                     row.ordinals()
                         .expect("ordinals")
                         .into_iter()
@@ -688,7 +688,7 @@ async fn start_a_pruning_base_reorganization(
     let pruning = fixture
         .manifest()
         .await
-        .reorganize()
+        .reorganization()
         .and_then(|reorganize| reorganize.pruning);
     assert!(
         pruning.is_some(),
@@ -744,7 +744,7 @@ async fn the_re_reference_check_abandons_a_reorganization_whose_dropped_value_co
         GrepReorganizeOutcome::Abandoned
     );
     let manifest = fixture.manifest().await;
-    assert!(manifest.reorganize().is_none());
+    assert!(manifest.reorganization().is_none());
     assert!(manifest.runs().iter().all(|run| run.level != 2));
     assert_eq!(
         fixture
@@ -776,6 +776,6 @@ async fn a_reorganization_whose_pruning_falls_below_the_retention_floor_is_aband
         GrepReorganizeOutcome::Abandoned
     );
     let manifest = fixture.manifest().await;
-    assert!(manifest.reorganize().is_none());
+    assert!(manifest.reorganization().is_none());
     assert!(manifest.runs().iter().all(|run| run.level != 2));
 }

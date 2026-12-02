@@ -34,7 +34,7 @@ impl IndexRows {
             ordinals.dedup();
             for batch in ordinals.chunks(GRAM_POSTING_BATCH_TARGET) {
                 rows.push(
-                    IndexRow::gram_postings(gram, batch)
+                    IndexRow::gram(gram, batch)
                         .expect("a non-empty gram postings batch should encode"),
                 );
             }

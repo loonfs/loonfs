@@ -238,7 +238,7 @@ Namespace-scoped objects go under `namespaces/{namespace_id}/`, while shared con
 namespaces/{namespace_id}/
 |-- boundary.json
 |-- manifests/{manifest_no:020}.json.zst
-|-- wal/{wal_no:020}.wal.zst
+|-- wal/{wal_no:020}.cbor.zst
 |-- segments/{segment_id}.sst
 |-- snapshots/{snapshot_id}.json
 \-- extensions/{extension_name}/segments/{segment_id}.sst
@@ -272,11 +272,11 @@ Manifest publications can update layout or control state without creating a comm
 
 ### 2.3 Numbered objects and generated IDs
 
-Manifest numbers (`manifest_no`) and WAL numbers (`wal_no`) are separate 1-based per-namespace counters formatted as 20 zero-padded decimal digits so lexicographic order matches numeric order (e.g. `wal/00000000000000000002.wal.zst`). Every numbered object is created with put-if-absent. Payload namespace ID and object number MUST match the key.
+Manifest numbers (`manifest_no`) and WAL numbers (`wal_no`) are separate 1-based per-namespace counters formatted as 20 zero-padded decimal digits so lexicographic order matches numeric order (e.g. `wal/00000000000000000002.cbor.zst`). Every numbered object is created with put-if-absent. Payload namespace ID and object number MUST match the key.
 
 Generated IDs use a prefix plus 26 lowercase Crockford base 32 characters (`0123456789abcdefghjkmnpqrstvwxyz`, encoding 2 leading zero bits + 128 bits, so the first character is `0`-`7`):
 
-- **Random UUIDv4 (128 bits):** content (`con_`), metadata segment (`seg_`), extension segment (`idx_`), pool (`pool_`), upload (`upl_`), span object (`span_`), and manifest publication (`pub_`).
+- **Random UUIDv4 (128 bits):** content (`con_`), metadata segment (`seg_`), extension segment (`xseg_`), pool (`pool_`), upload (`upl_`), span object (`span_`), and manifest publication (`pub_`).
 - **Inode (`ino_`):** High 64 bits = low 32 bits of creating `committed_seq` + 32-bit create number, low 64 bits = random (root is all zeros, `ino_00000000000000000000000000`).
 - **Snapshot (`snp_`):** High 64 bits = pinned `manifest_no`, low 64 bits = random (e.g. `snp_000000000000nb4mnetqkz2j0x` pins manifest 42).
 
@@ -1744,7 +1744,7 @@ Each [extension entry](#124-extensions) has its `format_version`, its `change_no
 | Field | Meaning |
 | --- | --- |
 | `owner_namespace_id` | Namespace whose prefix stores the segment. |
-| `segment_id` | Immutable generated segment ID (`idx_` prefix). |
+| `segment_id` | Immutable generated segment ID (`xseg_` prefix). |
 | `checksum` | Full-object checksum in the store's algorithm (see [Content references and checksums](#a3-content-references-and-checksums)). |
 | `format_version` | Required unsigned integer segment version covering block layout and row schemas (currently `1`). |
 | `row_count` | Positive number of stored rows. |
@@ -2053,7 +2053,7 @@ These patterns define all core object families. [Storage layout](#21-storage-lay
 
 | Family | Object key pattern |
 | --- | --- |
-| WAL objects | `namespaces/{namespace_id}/wal/{wal_no:020}.wal.zst` |
+| WAL objects | `namespaces/{namespace_id}/wal/{wal_no:020}.cbor.zst` |
 | Namespace manifests | `namespaces/{namespace_id}/manifests/{manifest_no:020}.json.zst` |
 | Snapshot records | `namespaces/{namespace_id}/snapshots/{snapshot_id}.json` |
 | Metadata segments | `namespaces/{owner_namespace_id}/segments/{segment_id}.sst` |
@@ -2329,10 +2329,10 @@ The manifest's `grep` entry has five members:
 | `format_version` | Grep format version (`1`). |
 | `change_no` | The entry's change number, which core sets (see [Extensions](#124-extensions)). |
 | `status` | Lifecycle state and position fields (see [Index lifecycle](#d2-index-lifecycle)). |
-| `reorganize?` | In-progress reorganization state, if any. |
+| `reorganization?` | In-progress reorganization state, if any. |
 | `runs` | Index runs in list order, each with `run_no`, `level`, and `segments` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)). |
 
-Grep validates `status` and `reorganize` strictly and rejects unknown versions, unknown fields, or invalid nested state. Disabling grep overwrites even a corrupt version 1 entry with a disabled entry so the index can be re-enabled, but refuses to overwrite an unknown version so an older binary never discards a newer index format. A namespace without a `grep` entry has no index until grep is enabled.
+Grep validates `status` and `reorganization` strictly and rejects unknown versions, unknown fields, or invalid nested state. Disabling grep overwrites even a corrupt version 1 entry with a disabled entry so the index can be re-enabled, but refuses to overwrite an unknown version so an older binary never discards a newer index format. A namespace without a `grep` entry has no index until grep is enabled.
 
 Indexing progresses in bounded units of work called **steps** (backfill, build, or reorganization steps), executed sequentially in a run of steps for one namespace at a time. Each step starts from the pending entry left by earlier steps in the same run (not the last published manifest, so steps don't re-index unpublished `texts` rows), writes new segments, and updates the pending entry. New runs are numbered one above the highest `run_no` in the pending entry (including any in-progress reorganization), starting at 0 when empty. Run numbers only need to be unique within the current entry and can be reused once old runs disappear.
 
@@ -2369,10 +2369,10 @@ A fork's manifest 1 copies its source's `grep` entry verbatim (see [Forking a na
 
 - **`active`:** Immediately usable in the fork, with the fork's commits as the unindexed tail. If the source's watermark lagged behind the fork point, the step reads the gap `(watermark, fork_point_seq]` through the fork's fork point snapshot without touching the source (see [Reads, deletion, and expiry](#83-reads-deletion-and-expiry)), then continues into the fork's feed. If the source's retention floor was already above the watermark when forked, the step rebootstraps.
 - **`backfilling`:** Continues only if `captured_seq == fork_point_seq`. Otherwise `captured_seq` is below the fork's retention floor, so the step rebootstraps at the fork's head while keeping inherited runs.
-- **Inherited `reorganize`:** Dropped on the fork's first change (identified by its outputs' `owner_namespace_id`) while keeping all listed segments. Because reorganization unions its inputs, reorganizing inherited inputs alongside inherited outputs is harmless.
+- **Inherited `reorganization`:** Dropped on the fork's first change (identified by its outputs' `owner_namespace_id`) while keeping all listed segments. Because reorganization unions its inputs, reorganizing inherited inputs alongside inherited outputs is harmless.
 - **`disabled`:** Stays disabled.
 
-An optional `reorganize` object contains `input_segment_ids`, `output_segment_ids`, inclusive `row_key_cursor`, `output_level`, and `run_no` (plus `pruning` for base-level reorganizations, see [Pruning the index](#d5-pruning-the-index)). Input and output segment IDs MUST be unique, disjoint, and present in `runs`. Every output MUST belong to the run with `run_no` and `output_level`, and all run numbers in `runs` MUST be distinct.
+An optional `reorganization` object contains `input_segment_ids`, `output_segment_ids`, inclusive `cursor_row_key`, `output_level`, and `output_run_no` (plus `pruning` for base-level reorganizations, see [Pruning the index](#d5-pruning-the-index)). Input and output segment IDs MUST be unique, disjoint, and present in `runs`. Every output MUST belong to the run with `output_run_no` and `output_level`, and all run numbers in `runs` MUST be distinct.
 
 Grep organizes runs into three levels instead of core's base/delta tiers:
 
@@ -2380,7 +2380,7 @@ Grep organizes runs into three levels instead of core's base/delta tiers:
 - **Level 1:** intermediate reorganization output.
 - **Level 2:** base run.
 
-Assigning `run_no` and `output_level` when a reorganization starts lets resumed steps keep appending to the same run while ensuring concurrent runs get higher numbers. A reorganization triggers whenever level 0 reaches 8 runs (rewritten into level 1) or level 1 reaches 8 runs (rewritten with level 2 into a new base). (8 is a worker default, not a format constraint.) Within a run of steps, reorganization always takes priority over backfill/build whenever a reorganization is active or a level hits its limit. Otherwise, a continuously busy namespace could accumulate unbounded level-0 runs, driving up `texts` lookups on every build step.
+Assigning `output_run_no` and `output_level` when a reorganization starts lets resumed steps keep appending to the same run while ensuring concurrent runs get higher numbers. A reorganization triggers whenever level 0 reaches 8 runs (rewritten into level 1) or level 1 reaches 8 runs (rewritten with level 2 into a new base). (8 is a worker default, not a format constraint.) Within a run of steps, reorganization always takes priority over backfill/build whenever a reorganization is active or a level hits its limit. Otherwise, a continuously busy namespace could accumulate unbounded level-0 runs, driving up `texts` lookups on every build step.
 
 ### D.3 Tokenization and postings
 
@@ -2390,13 +2390,13 @@ For eligible content, the tokenizer lowercases ASCII letters only (distinct from
 
 Grep indexes **content values** (`(content_id, size_bytes)` pairs), not individual file revisions, because the same content value always maps to identical bytes across a [pool](glossary.md#pool) (see [File contents and ownership](#15-file-contents-and-ownership)). Copies and restores therefore reuse existing index entries without re-reading bytes.
 
-Grep segments use the exact data, filter, and index block framing from Appendix A with five kind-tagged CBOR row families (storing content IDs with their `con_` prefix): postings, value tables, `texts`, `content_revisions`, and base-reorganization revision filters (see [Pruning the index](#d5-pruning-the-index)).
+Grep segments use the exact data, filter, and index block framing from Appendix A with five kind-tagged CBOR row families (storing content IDs with their `con_` prefix): `grams`, `values`, `texts`, `content_revisions`, and `filters` (see [Pruning the index](#d5-pruning-the-index)).
 
 All segments in one run share a **value table** mapping `(content_id, size_bytes)` values (every value with a `texts` row in that run) to dense zero-based **ordinals** sorted by `content_id`, then `size_bytes`. For example, `(con_1..., 12)`, `(con_1..., 40)`, and `(con_7..., 5)` get ordinals 0, 1, and 2. Indexing postings by ordinal instead of 16-byte random content IDs lets each gap compress into about 1 byte while storing each content ID only once per run.
 
 A `value` row has fields `ordinal`, `content_id`, and `size_bytes`, row key `value-{ordinal:020}`, and filter key `value`. Value rows sort after all other families, so readers locate them by segment key range without probing the Bloom filter. A run's value rows MUST cover `0..N` contiguously in content order across the run's segments.
 
-A `gram_postings` row lists value ordinals containing a trigram. Its fields are `gram` (6-char hex), `first_ordinal`, and `postings` (a CBOR byte string of delta-encoded LEB128 ordinals), with row key `gram-{gram_hex}-{first_ordinal:020}` and filter key `gram-{gram_hex}`. Multiple rows can store batches for the same gram across a run, and readers merge them. Each batch stores strictly ascending ordinals:
+A `gram` row lists value ordinals containing a trigram. Its fields are `gram` (6-char hex), `first_ordinal`, and `postings` (a CBOR byte string of delta-encoded LEB128 ordinals), with row key `gram-{gram_hex}-{first_ordinal:020}` and filter key `gram-{gram_hex}`. Multiple rows can store batches for the same gram across a run, and readers merge them. Each batch stores strictly ascending ordinals:
 
 ```text
 posting_count   (unsigned LEB128)
@@ -2431,7 +2431,7 @@ Pruning runs across steps without rescanning the namespace:
 3. Each step translates posting ordinals and drops postings whose value isn't in the output table. Because a run's `n`th `texts` row corresponds to its `n`th table entry, `texts` rows drop in lockstep with postings. (Dropping postings without dropping `texts` would cause future build steps to skip the value permanently.)
 4. Each step drops any `content_revisions` row whose `(inode_id, revision_no)` misses the revision filter.
 
-The revision filter is stored in `filter` rows (`chunk`, `payload` up to 32 KiB each, row key `filter-{chunk:020}`, filter key `filter`) whose concatenated payloads form a standard filter block over keys `{inode_id_body}-{revision_no:020}` (see [Block-segment encoding](#a7-block-segment-encoding)). Reorganizations never copy `filter` rows from input runs. Bloom false positives simply survive until a later reorganization. If the retention floor passes `filter_seq` before completion, the reorganization is abandoned.
+The revision filter is stored in `filter` rows (`chunk_index`, `payload` up to 32 KiB each, row key `filter-{chunk_index:020}`, filter key `filter`) whose concatenated payloads form a standard filter block over keys `{inode_id_body}-{revision_no:020}` (see [Block-segment encoding](#a7-block-segment-encoding)). Reorganizations never copy `filter` rows from input runs. Bloom false positives simply survive until a later reorganization. If the retention floor passes `filter_seq` before completion, the reorganization is abandoned.
 
 Right before finishing, the final step runs a **re-reference check**: it scans the change feed from `filter_seq` to head for any `file_created` or `content_changed` event referencing a content value that an input table contained but pruning dropped. If one appears, a concurrent build step may have skipped indexing that value because the old `texts` row was still visible, so publishing the pruned run would permanently hide the new file. The final step therefore abandons the reorganization, removes its outputs from the pending entry, keeps the inputs, and lets garbage collection reclaim the abandoned outputs.
 

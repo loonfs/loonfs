@@ -26,7 +26,7 @@ use loonfs_types::format::manifest::{ExtensionRunRef, ExtensionSegmentRef};
 use loonfs_types::format::segment_blocks::{
     DecodedDataBlock, SegmentIndexEntry, DEFAULT_MAX_COMPACTION_INPUT_BYTES,
 };
-use loonfs_types::{IndexSegmentId, RunNo};
+use loonfs_types::{ExtensionSegmentId, RunNo};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
@@ -81,7 +81,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
         let mut reorganize = match plan_reorganize(&entry, policy) {
             ReorganizePlan::Continue(reorganize) => reorganize,
             ReorganizePlan::Start(start) => GrepReorganizeState {
-                run_no: entry.next_run_no()?,
+                output_run_no: entry.next_run_no()?,
                 ..start
             },
             ReorganizePlan::NotNeeded {
@@ -119,7 +119,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
         let combined = segments
             .combine_range(
                 &input_runs,
-                &reorganize.row_key_cursor,
+                &reorganize.cursor_row_key,
                 policy.max_decoded_input_rows_per_step.get(),
                 &CombineTables {
                     translations: &translations,
@@ -151,22 +151,25 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
                 .map(|segment| segment.segment_id.clone()),
         );
         let mut runs = entry.runs().to_vec();
-        match runs.iter_mut().find(|run| run.run_no == reorganize.run_no) {
+        match runs
+            .iter_mut()
+            .find(|run| run.run_no == reorganize.output_run_no)
+        {
             Some(output) => output.segments.extend(new_segments),
             None if new_segments.is_empty() => {}
             None => runs.push(ExtensionRunRef {
-                run_no: reorganize.run_no,
+                run_no: reorganize.output_run_no,
                 level: reorganize.output_level,
                 segments: new_segments,
             }),
         }
         let reorganize = if completed {
-            let input_ids: BTreeSet<&IndexSegmentId> =
+            let input_ids: BTreeSet<&ExtensionSegmentId> =
                 reorganize.input_segment_ids.iter().collect();
             without_segments(&mut runs, &input_ids);
             None
         } else {
-            reorganize.row_key_cursor = combined.next_cursor;
+            reorganize.cursor_row_key = combined.next_cursor;
             Some(reorganize)
         };
         self.pending().await?.set_entry(
@@ -189,10 +192,10 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
     /// reorganization would drop leaves the index, and the outputs are left
     /// to the collector.
     async fn abandon_reorganization(&mut self, entry: &GrepEntry) -> Result<()> {
-        let Some(reorganize) = entry.reorganize() else {
+        let Some(reorganize) = entry.reorganization() else {
             return Ok(());
         };
-        let outputs: BTreeSet<&IndexSegmentId> = reorganize.output_segment_ids.iter().collect();
+        let outputs: BTreeSet<&ExtensionSegmentId> = reorganize.output_segment_ids.iter().collect();
         let mut runs = entry.runs().to_vec();
         without_segments(&mut runs, &outputs);
         self.pending().await?.set_entry(
@@ -224,7 +227,7 @@ async fn step_tables<S: ObjectStore>(
 )> {
     let inputs: Vec<ExtensionSegmentRef> = input_runs.values().flatten().cloned().collect();
     let base = reorganize.output_level == INDEX_GRAMS_BASE_LEVEL;
-    let first_step = reorganize.row_key_cursor.is_empty();
+    let first_step = reorganize.cursor_row_key.is_empty();
     if first_step {
         let filters = if base {
             Some(first_step_filters(reads, reorganize, &inputs).await?)
@@ -253,7 +256,7 @@ async fn step_tables<S: ObjectStore>(
             .cloned()
             .collect();
         let translations =
-            read_translations(segments, input_runs, reorganize.run_no, &outputs).await?;
+            read_translations(segments, input_runs, reorganize.output_run_no, &outputs).await?;
         let filters = if base {
             let revisions =
                 run_filter(segments, &outputs)
@@ -261,7 +264,7 @@ async fn step_tables<S: ObjectStore>(
                     .ok_or_else(|| GrepError::IndexCorrupt {
                         message: format!(
                             "the outputs of grep reorganization run {} have no revision filter",
-                            reorganize.run_no
+                            reorganize.output_run_no
                         ),
                     })?;
             Some(RetainedReferences::written(revisions))
@@ -285,7 +288,7 @@ pub(super) fn reorganize_due(entry: &GrepEntry, policy: GramIndexBuildPolicy) ->
 /// Continues the reorganization that `entry` records, or picks the inputs
 /// of a new one when a level has reached its run limit.
 fn plan_reorganize(entry: &GrepEntry, policy: GramIndexBuildPolicy) -> ReorganizePlan {
-    if let Some(reorganize) = entry.reorganize() {
+    if let Some(reorganize) = entry.reorganization() {
         return ReorganizePlan::Continue(reorganize.clone());
     }
     let delta_runs = runs_at_level(entry.runs(), INDEX_GRAMS_DELTA_LEVEL);
@@ -317,10 +320,10 @@ fn plan_reorganize(entry: &GrepEntry, policy: GramIndexBuildPolicy) -> Reorganiz
     ReorganizePlan::Start(GrepReorganizeState {
         input_segment_ids,
         output_segment_ids: Vec::new(),
-        row_key_cursor: String::new(),
+        cursor_row_key: String::new(),
         output_level,
         // The step takes the run's number from the entry.
-        run_no: RunNo(0),
+        output_run_no: RunNo(0),
         pruning: None,
     })
 }
@@ -335,7 +338,7 @@ fn input_runs(
     entry: &GrepEntry,
     reorganize: &GrepReorganizeState,
 ) -> BTreeMap<RunNo, Vec<ExtensionSegmentRef>> {
-    let input_ids: BTreeSet<&IndexSegmentId> = reorganize.input_segment_ids.iter().collect();
+    let input_ids: BTreeSet<&ExtensionSegmentId> = reorganize.input_segment_ids.iter().collect();
     let input_runs: BTreeMap<RunNo, Vec<ExtensionSegmentRef>> = entry
         .runs()
         .iter()
@@ -360,7 +363,7 @@ fn input_runs(
 
 /// Removes the segments in `segment_ids` from `runs`, and the runs that
 /// have no segments left.
-fn without_segments(runs: &mut Vec<ExtensionRunRef>, segment_ids: &BTreeSet<&IndexSegmentId>) {
+fn without_segments(runs: &mut Vec<ExtensionRunRef>, segment_ids: &BTreeSet<&ExtensionSegmentId>) {
     runs.retain_mut(|run| {
         run.segments
             .retain(|segment| !segment_ids.contains(&segment.segment_id));
@@ -512,7 +515,7 @@ impl<S: ObjectStore + ?Sized> GrepSegments<'_, S> {
             .get(&run_no)
             .expect("every input run should have a translation");
         match row {
-            IndexRow::GramPostings(row) => {
+            IndexRow::Gram(row) => {
                 let ordinals = row.ordinals().map_err(|error| GrepError::IndexCorrupt {
                     message: format!(
                         "index segment `{object_key}` carries an unreadable posting batch: {error}"

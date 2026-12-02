@@ -173,7 +173,7 @@ Until the scan completes, both the inputs and the completed outputs stay referen
 
 The row budget can be exceeded for rows with equal keys. All the rows with the same key are processed together before the cursor moves past that key.
 
-Grep's entry records each run's `level` (`0`, `1`, or `2`) and `run_no`. An in-progress reorganization records its `output_level`, its output `run_no` (which grep assigns when the reorganization starts, and which doesn't change after that), its selected inputs, its outputs, and its cursor. A replacement worker resumes from the last entry that was published successfully.
+Grep's entry records each run's `level` (`0`, `1`, or `2`) and `run_no`. An in-progress reorganization records its `output_level`, its `output_run_no` (which grep assigns when the reorganization starts, and which doesn't change after that), its selected inputs, its outputs, and its cursor. A replacement worker resumes from the last entry that was published successfully.
 
 Why can queries see both the inputs and the outputs? A reorganization's output has no posting that its inputs lack, and readers take the union of the batches, so a posting that appears twice doesn't cause a missed candidate. This isn't a general rule for replacing metadata rows that have different retention semantics.
 

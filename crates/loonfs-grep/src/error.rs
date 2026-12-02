@@ -210,7 +210,7 @@ mod tests {
         ] {
             let error = GrepError::StoreUnavailable {
                 object_key:
-                    "namespaces/demo/extensions/grep/segments/idx_00000000000000000000000001.sst"
+                    "namespaces/demo/extensions/grep/segments/xseg_00000000000000000000000001.sst"
                         .to_owned(),
                 message: "provider failure".to_owned(),
                 kind,

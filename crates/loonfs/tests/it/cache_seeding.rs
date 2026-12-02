@@ -403,7 +403,7 @@ fn runtime_wal_tail_cache_skips_oversized_projection() {
         replayed.sort();
         assert_eq!(
             replayed,
-            [1, 2].map(|wal_no| format!("namespaces/{namespace_id}/wal/{wal_no:020}.wal.zst"))
+            [1, 2].map(|wal_no| format!("namespaces/{namespace_id}/wal/{wal_no:020}.cbor.zst"))
         );
     }
     let stats = reader.metadata_cache().stats();

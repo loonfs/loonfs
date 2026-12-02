@@ -16,7 +16,7 @@ use loonfs_types::format::segment_blocks::{
     decode_data_block_rows, decode_index_block, index_blocks_for_key_range,
     string_prefix_upper_bound, BuiltSegmentBlocks, SegmentBlocksBuilder,
 };
-use loonfs_types::{CommitSeq, ContentId, IndexSegmentId, NamespaceId, RunNo};
+use loonfs_types::{CommitSeq, ContentId, ExtensionSegmentId, NamespaceId, RunNo};
 use std::assert_matches;
 use std::sync::Arc;
 use tempfile::tempdir;
@@ -45,8 +45,8 @@ fn many_block_segment() -> (Vec<IndexRow>, BuiltSegmentBlocks) {
         let bytes = gram.to_be_bytes();
         for batch in postings.chunks(256) {
             rows.push(
-                IndexRow::gram_postings(Gram([bytes[1], bytes[2], bytes[3]]), batch)
-                    .expect("valid posting row"),
+                IndexRow::gram(Gram([bytes[1], bytes[2], bytes[3]]), batch)
+                    .expect("valid gram row"),
             );
         }
     }
@@ -99,7 +99,7 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
 
     let mut segments = Vec::new();
     for run in 0..8 {
-        let segment_id = IndexSegmentId::parse(format!("idx_{run:026}")).expect("segment id");
+        let segment_id = ExtensionSegmentId::parse(format!("xseg_{run:026}")).expect("segment id");
         store
             .put(
                 &extension_segment(&namespace_id, &grep_extension_name(), &segment_id),
