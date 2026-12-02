@@ -164,7 +164,7 @@ pub use pagination::{
     decode_cursor, decode_token, decode_token_bytes, encode_cursor, encode_token,
     encode_token_bytes, ChangeFeedPosition, DiffPagePosition, DirectoryPageCursor,
     DirectoryTreeFrame, DirectoryTreePageCursor, EffectiveLimit, FileRevisionsPageCursor,
-    GrepCursorPosition, GrepPageCursor, LimitError, ListPageCursor, NamespaceListPageCursor,
+    GrepCursorPosition, GrepPageCursor, LimitError, ListPageCursor, NamespacesPageCursor,
     OpaqueToken, OpaqueTokenError, Page, PageCursor, PageRequest, PagedResponse, Pager,
     TrashPageCursor, DEFAULT_NAMESPACE_PAGE_LIMIT, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT,
     PAGE_CURSOR_FORMAT_VERSION,

@@ -10,7 +10,7 @@ use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::{ObjectStore as _, PutMode};
 use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{FailStore, InjectedError, KeyPredicate, OperationSelector};
-use loonfs_types::{NamespaceListPageCursor, TrashPageCursor};
+use loonfs_types::{NamespacesPageCursor, TrashPageCursor};
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::sync::Arc;
 use std::time::Duration;
@@ -181,7 +181,7 @@ async fn a_store_page_without_a_namespace_returns_a_cursor_and_no_namespaces() {
 async fn a_cursor_outside_the_namespace_listing_is_rejected() {
     let temp_dir = tempdir().expect("tempdir");
     let fs = open_runtime_async(store(temp_dir.path()), "namespace-list-key").await;
-    let cursor = loonfs_types::encode_cursor(&NamespaceListPageCursor {
+    let cursor = loonfs_types::encode_cursor(&NamespacesPageCursor {
         last_key: "pools/pool_01/".to_owned(),
     })
     .expect("encode cursor");
