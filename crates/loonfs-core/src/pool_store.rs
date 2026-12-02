@@ -24,7 +24,7 @@ pub struct PoolStore<S> {
     pub(crate) timer: Arc<dyn MonotonicTimer>,
     pub(crate) content_writes: Arc<Permits>,
     pub(crate) run_policy: MetadataRunPolicy,
-    pub(crate) inline_tail_limit_bytes: usize,
+    pub(crate) inline_content_tail_limit_bytes: usize,
 }
 
 impl<S> PoolStore<S> {
@@ -43,7 +43,7 @@ impl<S> PoolStore<S> {
         timer: Arc<dyn MonotonicTimer>,
         content_writes: Arc<Permits>,
         run_policy: MetadataRunPolicy,
-        inline_tail_limit_bytes: usize,
+        inline_content_tail_limit_bytes: usize,
     ) -> Self {
         Self {
             store,
@@ -55,7 +55,7 @@ impl<S> PoolStore<S> {
             timer,
             content_writes,
             run_policy,
-            inline_tail_limit_bytes,
+            inline_content_tail_limit_bytes,
         }
     }
 
@@ -72,7 +72,7 @@ impl<S> PoolStore<S> {
             Arc::clone(&self.timer),
             Arc::clone(&self.content_writes),
             self.run_policy,
-            self.inline_tail_limit_bytes,
+            self.inline_content_tail_limit_bytes,
         )
     }
 

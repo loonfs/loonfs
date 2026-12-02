@@ -184,13 +184,13 @@ pub const FOLD_AT_WAL_BYTES: usize = 8 * 1024 * 1024;
 pub const FOLD_AT_WAL_OBJECTS: NonZeroU64 = NonZeroU64::new(256).unwrap();
 
 /// Returns the inline content bytes that make a WAL fold due for a namespace
-/// whose inline tail limit is `inline_tail_limit_bytes`: a quarter of the
+/// whose inline tail limit is `inline_content_tail_limit_bytes`: a quarter of the
 /// limit, so 8 MiB at the default limit.
 ///
 /// Each fold trigger sits well below its write stop, so a fold starts early
 /// and commits reach the stop only when folds fall behind.
-pub const fn fold_at_inline_bytes(inline_tail_limit_bytes: usize) -> usize {
-    inline_tail_limit_bytes / 4
+pub const fn fold_at_inline_bytes(inline_content_tail_limit_bytes: usize) -> usize {
+    inline_content_tail_limit_bytes / 4
 }
 
 /// Unfolded WAL bytes at which the commit engine refuses new commits.
@@ -223,7 +223,7 @@ pub const MAX_UNFOLDED_WAL_OBJECTS: u64 = 1_024;
 /// stop applies to the commits after the tail reaches it. The setting can't
 /// be smaller than the inline bytes of one WAL object
 /// (`MAX_WAL_OBJECT_INLINE_CONTENT_BYTES`, 4 MiB).
-pub const DEFAULT_INLINE_TAIL_LIMIT_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
 const _: () = assert!(FOLD_AT_WAL_BYTES < MAX_UNFOLDED_WAL_BYTES);
 const _: () = assert!(FOLD_AT_WAL_OBJECTS.get() < MAX_UNFOLDED_WAL_OBJECTS);

@@ -37,10 +37,10 @@ pub struct NamespaceStore<S> {
     /// The budgets that folds and compactions run under.
     pub(crate) run_policy: MetadataRunPolicy,
     /// The inline content bytes of an unfolded tail at which publications
-    /// stop (see [`DEFAULT_INLINE_TAIL_LIMIT_BYTES`]).
+    /// stop (see [`DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES`]).
     ///
-    /// [`DEFAULT_INLINE_TAIL_LIMIT_BYTES`]: crate::limits::DEFAULT_INLINE_TAIL_LIMIT_BYTES
-    pub(crate) inline_tail_limit_bytes: usize,
+    /// [`DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES`]: crate::limits::DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES
+    pub(crate) inline_content_tail_limit_bytes: usize,
 }
 
 impl<S> NamespaceStore<S> {
@@ -59,7 +59,7 @@ impl<S> NamespaceStore<S> {
         timer: Arc<dyn MonotonicTimer>,
         content_writes: Arc<Permits>,
         run_policy: MetadataRunPolicy,
-        inline_tail_limit_bytes: usize,
+        inline_content_tail_limit_bytes: usize,
     ) -> Self {
         Self {
             store,
@@ -71,7 +71,7 @@ impl<S> NamespaceStore<S> {
             timer,
             content_writes,
             run_policy,
-            inline_tail_limit_bytes,
+            inline_content_tail_limit_bytes,
         }
     }
 
@@ -88,7 +88,7 @@ impl<S> NamespaceStore<S> {
             timer: Arc::clone(&self.timer),
             content_writes: Arc::clone(&self.content_writes),
             run_policy: self.run_policy,
-            inline_tail_limit_bytes: self.inline_tail_limit_bytes,
+            inline_content_tail_limit_bytes: self.inline_content_tail_limit_bytes,
         }
     }
 

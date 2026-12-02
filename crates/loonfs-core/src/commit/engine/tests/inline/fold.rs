@@ -670,7 +670,7 @@ async fn new_commits_wait_at_the_byte_write_stop_and_the_refusal_names_it() {
 
     let (_directory, _store, mut engine, context) = setup().await;
     // The inline tail limit stays above the byte write stop.
-    engine.namespace.inline_tail_limit_bytes = 2 * MAX_UNFOLDED_WAL_BYTES;
+    engine.namespace.inline_content_tail_limit_bytes = 2 * MAX_UNFOLDED_WAL_BYTES;
     let values_per_commit = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES / MAX_WAL_INLINE_CONTENT_BYTES;
     let mut commits = 0;
     while engine.wal_tail_bytes().unwrap_or(0) < MAX_UNFOLDED_WAL_BYTES {
@@ -716,7 +716,7 @@ async fn new_commits_wait_at_the_byte_write_stop_and_the_refusal_names_it() {
 #[tokio::test]
 async fn new_commits_wait_at_the_inline_tail_limit_until_a_fold() {
     let (_directory, store, mut engine, context) = setup().await;
-    engine.namespace.inline_tail_limit_bytes = 4;
+    engine.namespace.inline_content_tail_limit_bytes = 4;
     publish(
         &mut engine,
         &context,

@@ -332,7 +332,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             position.wal_tail_objects(),
             position.wal_tail_bytes(),
             position.wal_tail_inline_bytes(),
-            self.inline_tail_limit_bytes,
+            self.inline_content_tail_limit_bytes,
         );
         Ok(PublishMetadataView {
             acquired_writer,
