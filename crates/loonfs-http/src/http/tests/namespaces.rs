@@ -970,24 +970,79 @@ async fn a_conditional_close_counts_subject_scoped_handles_and_asks_the_host() {
     );
     drop(handle);
     assert!(namespaces
-        .close_if(&namespace_id, |_| true)
+        .close_if(
+            &namespace_id,
+            &held_entry(&namespaces, &namespace_id),
+            |_| true
+        )
         .await
         .expect("check scoped clone")
         .is_none());
     drop(scoped);
     namespaces.mark_index_dirty(&namespace_id);
     assert!(namespaces
-        .close_if(&namespace_id, |held| !held.index_dirty)
+        .close_if(
+            &namespace_id,
+            &held_entry(&namespaces, &namespace_id),
+            |held| !held.index_dirty
+        )
         .await
         .expect("ask the host under the table lock")
         .is_none());
     let closed = namespaces
-        .close_if(&namespace_id, |_| true)
+        .close_if(
+            &namespace_id,
+            &held_entry(&namespaces, &namespace_id),
+            |_| true,
+        )
         .await
         .expect("close the session")
         .expect("session closed");
     assert_eq!(closed.closed.map(|closed| closed.drained_commits), Some(0));
     assert!(namespaces.held_ids().is_empty());
+}
+
+/// Returns the table's entry for `namespace_id`, as a host's maintenance
+/// reads it before its steps.
+fn held_entry(
+    namespaces: &Namespaces<()>,
+    namespace_id: &NamespaceId,
+) -> Arc<std::sync::Mutex<crate::HeldNamespace<()>>> {
+    namespaces.entry(namespace_id).expect("held entry")
+}
+
+/// Checks that a conditional close closes only the session that its caller
+/// read: after a close and a new open of the namespace, a close with the
+/// first session's entry closes nothing, and the new session stays open.
+#[tokio::test]
+async fn a_conditional_close_keeps_a_session_that_replaced_the_one_it_read() {
+    let directory = tempdir().expect("tempdir");
+    let (_router, state) = test_app(
+        test_options(directory.path(), "conditional-close-host"),
+        TestAppOptions::default(),
+    )
+    .await
+    .expect("app");
+    let namespace_id = namespace_id("replaced-session");
+    create_namespace(&state, &namespace_id).await;
+    let namespaces = Namespaces::<()>::new(state.runtime.clone());
+    drop(namespaces.open(&namespace_id).await.expect("open"));
+    let first = held_entry(&namespaces, &namespace_id);
+    namespaces
+        .close(&namespace_id)
+        .await
+        .expect("close")
+        .expect("the first session closed");
+    drop(namespaces.open(&namespace_id).await.expect("open again"));
+    assert_eq!(
+        namespaces
+            .close_if(&namespace_id, &first, |_| true)
+            .await
+            .expect("conditional close"),
+        None
+    );
+    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
+    state.runtime.shutdown().await.expect("shutdown");
 }
 
 /// Checks that a conditional close keeps a session that another writer
@@ -1028,7 +1083,11 @@ async fn a_conditional_close_keeps_a_session_that_another_writer_fenced() {
     drop(held);
     assert_eq!(
         namespaces
-            .close_if(&namespace_id, |_| true)
+            .close_if(
+                &namespace_id,
+                &held_entry(&namespaces, &namespace_id),
+                |_| true
+            )
             .await
             .expect("conditional close"),
         None
@@ -1076,7 +1135,11 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
         let mut closing = Box::pin(async {
             if conditional {
                 namespaces
-                    .close_if(&namespace_id, |_| true)
+                    .close_if(
+                        &namespace_id,
+                        &held_entry(&namespaces, &namespace_id),
+                        |_| true,
+                    )
                     .await
                     .map(|closed| closed.is_some())
             } else {
@@ -1380,7 +1443,13 @@ async fn a_second_close_during_a_close_of_the_session_shares_that_close() {
             host_with_a_parked_fold(&directory, &namespace_id).await;
         let mut first = Box::pin(async {
             if first_is_conditional {
-                namespaces.close_if(&namespace_id, |_| true).await
+                namespaces
+                    .close_if(
+                        &namespace_id,
+                        &held_entry(&namespaces, &namespace_id),
+                        |_| true,
+                    )
+                    .await
             } else {
                 namespaces.close(&namespace_id).await
             }
@@ -1390,7 +1459,11 @@ async fn a_second_close_during_a_close_of_the_session_shares_that_close() {
         assert!(futures::poll!(joining.as_mut()).is_pending());
         assert_eq!(
             namespaces
-                .close_if(&namespace_id, |_| true)
+                .close_if(
+                    &namespace_id,
+                    &held_entry(&namespaces, &namespace_id),
+                    |_| true
+                )
                 .await
                 .expect("a conditional close during the close"),
             None,

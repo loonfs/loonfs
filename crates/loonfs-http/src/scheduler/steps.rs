@@ -8,7 +8,7 @@ use futures::stream::FuturesUnordered;
 use futures::{FutureExt as _, StreamExt as _};
 use loonfs::{CommitSeq, ErrorCode, MetadataMaintenanceOutcome, NamespaceId};
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::SemaphorePermit;
 use tokio::time::MissedTickBehavior;
@@ -129,7 +129,7 @@ impl Scheduler {
         // The close checks that the table's handle is the only one.
         drop(writer);
         let result = contain(
-            self.close_session(namespace_id, run)
+            self.close_session(namespace_id, &entry, run)
                 .map(|result| result.map_err(|error| CallFailure::error(error.code(), error))),
         )
         .await;
@@ -196,16 +196,22 @@ impl Scheduler {
             && (!self.index_pending(held, run.seq) || self.backoff_at_cap(state.index_retry))
     }
 
-    /// Closes the session if no request has its handle and
+    /// Closes the session of `entry`, the entry that the run's steps ran on,
+    /// if the table still has it, no request has its handle, and
     /// [`Self::close_due`] says that it closes.
-    async fn close_session(&self, namespace_id: &NamespaceId, run: Run) -> loonfs::Result<()> {
+    async fn close_session(
+        &self,
+        namespace_id: &NamespaceId,
+        entry: &Arc<Mutex<HeldNamespace<SchedulerState>>>,
+        run: Run,
+    ) -> loonfs::Result<()> {
         let inner = &self.inner;
         if inner.stop.is_cancelled() {
             return Ok(());
         }
         inner
             .namespaces
-            .close_if(namespace_id, |held| self.close_due(held, run))
+            .close_if(namespace_id, entry, |held| self.close_due(held, run))
             .await
             .map(|_| ())
     }

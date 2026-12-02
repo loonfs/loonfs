@@ -657,21 +657,29 @@ impl<S: HostState> Namespaces<S> {
         open
     }
 
-    /// Closes the held session if no request has its handle and `is_due`
-    /// says that it closes. The table is locked from the two checks to the
-    /// start of the close, so no open comes between them. A fenced session
-    /// never closes here, because it stays in the table until an explicit
-    /// close (see [`WriterSessions::close`]).
+    /// Closes the session of `entry`, an entry that [`Self::entry`] returned
+    /// for `namespace_id`, if the table still has that entry, no request has
+    /// the session's handle, and `is_due` says that it closes. A close and a
+    /// later open replace a namespace's entry, and what a caller found about
+    /// one session says nothing about the next, so a replaced entry closes
+    /// nothing. The table is locked from the checks to the start of the
+    /// close, so no open comes between them. A fenced session never closes
+    /// here, because it stays in the table until an explicit close (see
+    /// [`WriterSessions::close`]).
     pub async fn close_if(
         &self,
         namespace_id: &NamespaceId,
+        entry: &Arc<Mutex<HeldNamespace<S>>>,
         is_due: impl FnOnce(&HeldNamespace<S>) -> bool,
     ) -> loonfs::Result<Option<CloseNamespaceReport>> {
         let closing = {
             let handles = self.lock();
-            let Some(entry) = handles.get(namespace_id) else {
+            if !handles
+                .get(namespace_id)
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
+            {
                 return Ok(None);
-            };
+            }
             let mut held = entry
                 .lock()
                 .expect("a held namespace lock should not be poisoned");
