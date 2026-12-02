@@ -5,7 +5,7 @@
 use super::error::GrepEntryError;
 use super::status::{GrepIndexStatus, GrepReorganizeState};
 use loonfs_types::format::manifest::{
-    ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef, EXTENSION_SEGMENT_ENCODING,
+    ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef, EXTENSION_SEGMENT_FORMAT_VERSION,
 };
 use loonfs_types::{ExtensionName, IndexSegmentId, NamespaceId, RunNo};
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The version of grep's format that this build reads and writes, which
 /// governs grep's entry and the rows of its segments.
-pub const GREP_ENTRY_VERSION: u32 = 1;
+pub const GREP_ENTRY_FORMAT_VERSION: u32 = 1;
 
 /// Returns the name of grep's entry in a namespace manifest, which is also
 /// part of the key of each grep segment.
@@ -95,9 +95,9 @@ impl GrepEntry {
     /// version, members that grep doesn't define, and an entry that breaks
     /// the rules of [`Self::new`].
     pub fn decode(entry: &ExtensionEntry) -> Result<Self, GrepEntryError> {
-        if entry.version != GREP_ENTRY_VERSION {
-            return Err(GrepEntryError::UnsupportedVersion {
-                version: entry.version,
+        if entry.format_version != GREP_ENTRY_FORMAT_VERSION {
+            return Err(GrepEntryError::UnsupportedFormatVersion {
+                format_version: entry.format_version,
             });
         }
         let state: GrepEntryState = serde_json::from_value(serde_json::Value::Object(
@@ -266,11 +266,11 @@ impl GrepEntry {
         }
         if let Some(segment) = self
             .segments()
-            .find(|segment| segment.encoding != EXTENSION_SEGMENT_ENCODING)
+            .find(|segment| segment.format_version != EXTENSION_SEGMENT_FORMAT_VERSION)
         {
-            return Err(GrepEntryError::UnsupportedSegmentEncoding {
+            return Err(GrepEntryError::UnsupportedSegmentFormatVersion {
                 segment_id: segment.segment_id.clone(),
-                encoding: segment.encoding,
+                format_version: segment.format_version,
             });
         }
         if let Some(reorganize) = &self.reorganize {

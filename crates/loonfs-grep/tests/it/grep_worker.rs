@@ -226,7 +226,7 @@ async fn exhausted_run_numbers_fail_as_index_corruption_without_writing_the_mani
     crate::common::publish_grep_entry(
         &host.maintenance,
         &namespace_id,
-        loonfs_grep::entry::GREP_ENTRY_VERSION,
+        loonfs_grep::entry::GREP_ENTRY_FORMAT_VERSION,
         runs,
         current.encode_state(),
     )
@@ -1034,7 +1034,7 @@ async fn publish_edited_entry(
     crate::common::publish_grep_entry(
         &host.maintenance,
         namespace_id,
-        entry.version,
+        entry.format_version,
         entry.runs.clone(),
         entry.state().clone(),
     )
@@ -1044,7 +1044,7 @@ async fn publish_edited_entry(
 /// Publishes grep's entry with a version this build doesn't read.
 async fn publish_entry_of_another_version(host: &GrepHost, namespace_id: &NamespaceId) {
     publish_edited_entry(host, namespace_id, |entry| {
-        entry["version"] = serde_json::Value::from(3);
+        entry["format_version"] = serde_json::Value::from(3);
     })
     .await;
 }

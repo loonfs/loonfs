@@ -251,7 +251,7 @@ mod tests {
         snapshot_record, upload_outcome, upload_session, wal_object, wal_prefix,
     };
     use loonfs_types::format::manifest::{
-        MetadataRowFamily, MetadataSegmentRef, METADATA_SEGMENT_ENCODING,
+        MetadataRowFamily, MetadataSegmentRef, METADATA_SEGMENT_FORMAT_VERSION,
     };
     use loonfs_types::format::segment_blocks::BlockHandle;
     use loonfs_types::{
@@ -452,7 +452,7 @@ mod tests {
             segment_id: metadata_segment_id(),
             checksum: loonfs_types::Checksum::crc64nvme(b""),
             family: MetadataRowFamily::Inodes,
-            encoding: METADATA_SEGMENT_ENCODING,
+            format_version: METADATA_SEGMENT_FORMAT_VERSION,
             row_count: 0,
             min_row_key: String::new(),
             max_row_key: String::new(),
