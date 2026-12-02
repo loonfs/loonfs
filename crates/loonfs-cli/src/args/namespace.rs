@@ -59,9 +59,9 @@ pub(crate) struct NamespaceCreateArgs {
     /// The namespace's retention window, in milliseconds, at least 86400000
     /// (24 hours). An advance under the namespace's window, such as the
     /// server's maintenance round sends, keeps this many milliseconds of the
-    /// namespace's history. Without this option, the
-    /// namespace's window is the server's `retention_window_ms` setting, if
-    /// the server has that setting.
+    /// namespace's history. Without this option, the namespace's window is
+    /// the server's `default_retention_window_ms` setting, if the server has
+    /// that setting.
     /// `loonfs maintenance retention window` can change or clear the window
     /// later.
     #[arg(long)]
@@ -102,12 +102,12 @@ pub(crate) struct MergeArgs {
     #[arg(value_hint = ValueHint::Other)]
     pub namespace_id: NamespaceId,
     /// The fork whose commits to merge. It has to be a fork of the namespace.
-    #[arg(long = "source", value_name = "fork", value_hint = ValueHint::Other)]
+    #[arg(long, value_name = "fork", value_hint = ValueHint::Other)]
     pub source_namespace_id: NamespaceId,
     /// Merge the fork's commits through this sequence instead of the fork's
     /// head when the session starts.
-    #[arg(long = "through", value_name = "seq", value_parser = parse_change_seq)]
-    pub through_seq: Option<CommitSeq>,
+    #[arg(long, value_name = "seq", value_parser = parse_change_seq)]
+    pub source_through_seq: Option<CommitSeq>,
     /// Record file that keeps the session between runs. Defaults to a file
     /// under $XDG_STATE_HOME/loonfs/merges for this profile, namespace, and
     /// fork.
@@ -115,7 +115,7 @@ pub(crate) struct MergeArgs {
     pub record: Option<PathBuf>,
     /// Abandon the failed session that the record keeps, and delete the new
     /// forks that its rebases created.
-    #[arg(long, conflicts_with = "through_seq")]
+    #[arg(long, conflicts_with = "source_through_seq")]
     pub abandon: bool,
 }
 

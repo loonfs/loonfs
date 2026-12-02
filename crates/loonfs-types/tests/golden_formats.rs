@@ -3123,8 +3123,8 @@ fn content_layout_rows_match_golden_bytes_and_lookup_grammar() {
 
 #[test]
 fn inline_commit_wire_bytes_match_golden() {
-    use loonfs_types::{AbsolutePath, CommitRequest, FilesystemOperation};
-    let request = CommitRequest {
+    use loonfs_types::{AbsolutePath, CreateCommitRequest, FilesystemOperation};
+    let request = CreateCommitRequest {
         commit_id: CommitId::parse("inline-wire").expect("commit id"),
         message: None,
         content_tokens: Vec::new(),
@@ -3152,7 +3152,7 @@ fn inline_commit_wire_bytes_match_golden() {
     let bytes = serde_json::to_vec_pretty(&request).expect("wire request");
     assert_matches_golden("commit_inline_content.v1.json", &bytes);
     assert_eq!(
-        serde_json::from_slice::<CommitRequest>(&bytes).expect("decode"),
+        serde_json::from_slice::<CreateCommitRequest>(&bytes).expect("decode"),
         request
     );
 }
@@ -3160,10 +3160,10 @@ fn inline_commit_wire_bytes_match_golden() {
 #[test]
 fn commit_precondition_wire_shapes_match_golden() {
     use loonfs_types::{
-        AbsolutePath, CommitPrecondition, CommitRequest, ErrorDetails, FilesystemOperation,
+        AbsolutePath, CommitPrecondition, CreateCommitRequest, ErrorDetails, FilesystemOperation,
     };
 
-    let request = CommitRequest::single(
+    let request = CreateCommitRequest::single(
         CommitId::parse("preconditions").expect("commit id"),
         None,
         FilesystemOperation::CreateDirectory {
@@ -3215,7 +3215,7 @@ fn commit_precondition_wire_shapes_match_golden() {
     let bytes =
         serde_json::to_vec_pretty(&(request, &with_preconditions, details)).expect("wire shapes");
     assert_matches_golden("commit_preconditions.v1.json", &bytes);
-    let (_, decoded, _): (CommitRequest, CommitRequest, ErrorDetails) =
+    let (_, decoded, _): (CreateCommitRequest, CreateCommitRequest, ErrorDetails) =
         serde_json::from_slice(&bytes).expect("decode wire shapes");
     assert_eq!(decoded, with_preconditions);
 }

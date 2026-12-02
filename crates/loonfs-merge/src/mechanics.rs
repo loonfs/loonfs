@@ -4,8 +4,8 @@
 use loonfs_client::{Client, Result, SnapshotRecordsPager};
 use loonfs_types::options::MergeForkOptions;
 use loonfs_types::{
-    ActorId, Commit, DeleteNamespaceResponse, NamespaceId, NamespaceMetadata,
-    NextMergeRangeResponse, ReplayForkResponse,
+    ActorId, Commit, DeleteNamespaceResponse, NamespaceId, NamespaceMetadata, NextMergeRange,
+    ReplayForkResponse,
 };
 use std::future::Future;
 
@@ -58,7 +58,7 @@ pub trait Mechanics: Send + Sync {
         &self,
         namespace_id: &NamespaceId,
         source_namespace_id: &NamespaceId,
-    ) -> impl Future<Output = Result<NextMergeRangeResponse>> + Send;
+    ) -> impl Future<Output = Result<NextMergeRange>> + Send;
 
     /// Deletes the namespace (see [`Client::delete_namespace`]).
     fn delete_namespace(
@@ -119,7 +119,7 @@ impl Mechanics for Client {
         &self,
         namespace_id: &NamespaceId,
         source_namespace_id: &NamespaceId,
-    ) -> Result<NextMergeRangeResponse> {
+    ) -> Result<NextMergeRange> {
         Client::next_merge_range(self, namespace_id, source_namespace_id).await
     }
 

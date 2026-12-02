@@ -7,7 +7,7 @@ use crate::{Error, ErrorCode, ListNamespacesResponse, LoonFs, Mode, ReadOnly, Re
 use futures::{StreamExt as _, TryStreamExt as _};
 use loonfs_core::CoreError;
 use loonfs_objectstore::layout::{list_namespace_ids, NamespacePageCursor, NAMESPACES_PREFIX};
-use loonfs_types::{EffectiveLimit, NamespaceListPageCursor, PageRequest};
+use loonfs_types::{EffectiveLimit, NamespacesPageCursor, PageRequest};
 
 /// How many namespaces' metadata one page reads at once.
 ///
@@ -45,7 +45,7 @@ impl<M: Mode> LoonFs<M> {
 impl LoonFs<ReadOnly> {
     async fn namespaces_page(
         &self,
-        request: PageRequest<NamespaceListPageCursor>,
+        request: PageRequest<NamespacesPageCursor>,
     ) -> Result<ListNamespacesResponse> {
         trace::in_operation(operation_span!(self.core, "list_namespaces"), async {
             let start_after = request
@@ -64,7 +64,7 @@ impl LoonFs<ReadOnly> {
                     .await
                     .map_err(|error| Error::from(CoreError::store(NAMESPACES_PREFIX, &error)))?
             };
-            let next_cursor = page.next_cursor.map(|cursor| NamespaceListPageCursor {
+            let next_cursor = page.next_cursor.map(|cursor| NamespacesPageCursor {
                 last_key: cursor.into_key(),
             });
             let next_cursor = crate::pagers::encode_next_cursor(next_cursor.as_ref())?;

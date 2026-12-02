@@ -9,7 +9,7 @@ use loonfs_test_support::http::{
 use loonfs_test_support::ids::namespace_id;
 use loonfs_types::ROOT_INODE_ID;
 use loonfs_types::{
-    AbsolutePath, Commit, CommitId, CommitRequest, CommitSeq, CompleteUploadBody, ContentRef,
+    AbsolutePath, Commit, CommitId, CommitSeq, CompleteUploadBody, ContentRef, CreateCommitRequest,
     CreateUploadBody, DestinationBehavior, ErrorCode, ErrorResponse, FilesystemEvent,
     FilesystemOperation, RevisionNo, UploadMode, UploadSession, UploadSessionStatus,
     LIMIT_UPLOAD_COMPLETE_MAX_REQUEST_BODY_BYTES,
@@ -329,7 +329,7 @@ async fn completion_content_token_passes_unchanged_into_http_commit() {
     let completed = stage_uploaded_content(&harness.client, &namespace, file_bytes).await;
     let content_ref = completed.content_ref.clone();
 
-    let put_request = CommitRequest {
+    let put_request = CreateCommitRequest {
         preconditions: Vec::new(),
         commit_id: CommitId::parse("req-phase-2a-create-file").expect("valid commit id"),
         message: Some("upload over http".to_owned()),
@@ -342,7 +342,7 @@ async fn completion_content_token_passes_unchanged_into_http_commit() {
             expected_revision_no: None,
         }],
     };
-    let send_put = |request: &CommitRequest| {
+    let send_put = |request: &CreateCommitRequest| {
         let response = send_commit_json(&harness.server_url, &namespace, request)
             .expect("commit uploaded file");
         serde_json::from_reader::<_, Commit>(response.into_reader())
@@ -522,7 +522,7 @@ async fn http_upload_status_re_mints_and_abort_is_terminal() {
     let commit = send_commit_json(
         &harness.server_url,
         &namespace,
-        &CommitRequest {
+        &CreateCommitRequest {
             preconditions: Vec::new(),
             commit_id: CommitId::parse("re-minted-receipt-put").expect("valid commit id"),
             message: None,

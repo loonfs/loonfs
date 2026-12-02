@@ -643,13 +643,13 @@ impl PageCursor for TrashPageCursor {
 /// a namespace created or deleted between pages doesn't invalidate it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct NamespaceListPageCursor {
+pub struct NamespacesPageCursor {
     /// The object key the previous page's store listing ended on.
     pub last_key: String,
 }
 
-impl PageCursor for NamespaceListPageCursor {
-    const KIND: &'static str = "namespace_list";
+impl PageCursor for NamespacesPageCursor {
+    const KIND: &'static str = "namespaces";
 }
 
 /// A cursor that resumes content search at one position in candidate order,
@@ -1118,21 +1118,21 @@ mod tests {
     }
 
     #[test]
-    fn a_namespace_list_cursor_round_trips_and_decodes_only_as_its_own_kind() {
-        let cursor = NamespaceListPageCursor {
+    fn a_namespaces_cursor_round_trips_and_decodes_only_as_its_own_kind() {
+        let cursor = NamespacesPageCursor {
             last_key: "namespaces/bravo/".to_owned(),
         };
         let encoded = encode_cursor(&cursor).expect("encode cursor");
 
         assert_eq!(
-            decode_cursor::<NamespaceListPageCursor>(&encoded).expect("decode cursor"),
+            decode_cursor::<NamespacesPageCursor>(&encoded).expect("decode cursor"),
             cursor
         );
         assert_eq!(
             decode_cursor::<TrashPageCursor>(&encoded),
             Err(OpaqueTokenError::WrongKind {
                 expected: "trash",
-                actual: "namespace_list".to_owned(),
+                actual: "namespaces".to_owned(),
             })
         );
     }

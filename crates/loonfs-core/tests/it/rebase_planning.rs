@@ -14,7 +14,7 @@ use loonfs_types::options::StatOptions;
 use loonfs_types::{
     Commit, CommitId, CommitSeq, InodeId, Merge, MergeConflict, MergeConflictKind,
     MergeConflictRevision, MergeConflictVersion, MergeTargetConflict, NamespaceId,
-    NamespaceRebasedFrom, NextMergeRangeOutcome, NextMergeRangeResponse, PathEntry, PathEntryKind,
+    NamespaceRebasedFrom, NextMergeRange, NextMergeRangeOutcome, PathEntry, PathEntryKind,
 };
 use std::assert_matches;
 use tempfile::TempDir;
@@ -195,7 +195,7 @@ impl Family {
     }
 
     /// Returns where the fork's next replay commit into the new fork starts.
-    async fn next_range(&self) -> NextMergeRangeResponse {
+    async fn next_range(&self) -> NextMergeRange {
         namespace_engine(&self.store, &self.rebase, &self.writer)
             .next_merge_range(
                 &administrator_of(&self.store, &self.rebase),
@@ -706,7 +706,7 @@ async fn a_rebase_in_two_pieces_continues_into_the_same_new_fork() {
     // `resume_after_seq`, because it has never merged.
     assert_eq!(
         family.next_range().await,
-        NextMergeRangeResponse {
+        NextMergeRange {
             namespace_id: family.rebase.clone(),
             source_namespace_id: family.fork.clone(),
             fork_point_seq: CommitSeq(2),

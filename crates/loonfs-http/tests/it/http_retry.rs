@@ -8,7 +8,7 @@ use loonfs_client::{
 };
 use loonfs_test_support::ids::namespace_id;
 use loonfs_types::{
-    AbsolutePath, ActorId, CommitId, CommitRequest, DestinationBehavior, FilesystemOperation,
+    AbsolutePath, ActorId, CommitId, CreateCommitRequest, DestinationBehavior, FilesystemOperation,
     RevisionNo,
 };
 use tempfile::tempdir;
@@ -114,7 +114,7 @@ async fn http_put_commit_id_is_idempotent_and_conflicts_on_different_bytes() {
         .content_token
         .clone()
         .expect("completion returns a content token");
-    let commit_request = |content_ref, token| CommitRequest {
+    let commit_request = |content_ref, token| CreateCommitRequest {
         preconditions: Vec::new(),
         commit_id: commit_id.clone(),
         message: None,

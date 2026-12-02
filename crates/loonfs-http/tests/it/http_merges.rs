@@ -9,7 +9,7 @@ use loonfs_client::{ClientError, MergeForkOptions, NamespacePath};
 use loonfs_test_support::ids::namespace_id;
 use loonfs_types::{
     Commit, CommitId, CommitSeq, ErrorDetails, MergeConflictKind, NamespaceId, NamespaceMetadata,
-    NamespaceRebasedFrom, NextMergeRangeOutcome, NextMergeRangeResponse, ReplayForkResponse,
+    NamespaceRebasedFrom, NextMergeRange, NextMergeRangeOutcome, ReplayForkResponse,
     FEATURE_MERGES,
 };
 use tempfile::{tempdir, TempDir};
@@ -329,7 +329,7 @@ async fn the_next_range_query_reports_where_the_next_merge_starts() {
         .expect("the range before a merge");
     assert_eq!(
         range,
-        NextMergeRangeResponse {
+        NextMergeRange {
             namespace_id: family.main.clone(),
             source_namespace_id: family.fork.clone(),
             fork_point_seq: fork_point,

@@ -22,7 +22,7 @@ use crate::path::read::LoadedMetadataView;
 use crate::wal::ProjectedWalTail;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::MergeRecord;
-use loonfs_types::options::DiffOptions;
+use loonfs_types::options::ListDiffOptions;
 use loonfs_types::{
     AbsolutePath, AccessRight, CommitSeq, ContentRef, InodeId, InodeKind, MergeConflict,
     MergeConflictKind, MergeConflictVersion, MergeDependencyConflict, MergeTargetConflict, NameKey,
@@ -437,10 +437,10 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
                 .iter()
                 .map(|(index, path)| (name_keys(path), *index))
                 .collect();
-            let mut options = DiffOptions {
+            let mut options = ListDiffOptions {
                 path: AbsolutePath::root(),
                 to_seq: Some(part.to_seq),
-                ..DiffOptions::default()
+                ..ListDiffOptions::default()
             };
             loop {
                 let page = crate::diff::diff_page(part.view, part.from_seq, &options).await?;

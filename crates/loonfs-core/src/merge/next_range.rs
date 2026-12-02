@@ -6,7 +6,7 @@ use super::{ensure_range_start_retained, fork_point, merge_start, rebase_basis, 
 use crate::engine::{Administrator, NamespaceEngine, RuntimeReadContext};
 use crate::error::Result;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::{Merge, NextMergeRangeOutcome, NextMergeRangeResponse};
+use loonfs_types::{Merge, NextMergeRange, NextMergeRangeOutcome};
 
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Returns where the next merge of `fork`, read at `fork_context`, into
@@ -37,7 +37,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         fork: &NamespaceEngine<S, F>,
         fork_administrator: &Administrator,
         fork_context: &RuntimeReadContext,
-    ) -> Result<NextMergeRangeResponse> {
+    ) -> Result<NextMergeRange> {
         administrator.assert_for(&self.namespace.namespace_id);
         fork_administrator.assert_for(&fork.namespace.namespace_id);
         let main = self.namespace.load_metadata_view(context).await?;
@@ -82,7 +82,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                     covered_by_namespace_id: cover.covered_by_namespace_id,
                 },
             };
-        Ok(NextMergeRangeResponse {
+        Ok(NextMergeRange {
             namespace_id: main.head().namespace_id.clone(),
             source_namespace_id: fork_id.clone(),
             fork_point_seq,
