@@ -298,7 +298,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// change is published only while the session has its epoch, it takes
     /// its turn with the session's other manifest publications, and the put
     /// doesn't wait for the session's commits.
-    pub async fn set_retention_window_from(
+    pub async fn set_retention_window_in_turn(
         &self,
         turn: LaneTurn<'_>,
         retention_window_ms: Option<RetentionWindow>,
