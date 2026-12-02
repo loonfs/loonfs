@@ -4,12 +4,17 @@ use super::*;
 use crate::options::PutFileOptions;
 use crate::{AbsolutePath, ActorId, AttributeKey, AttributeValue, ContentId, DisplayName};
 
+/// Checks the commit vectors that other encoders share. A vector keeps each
+/// operation as the request spelled it, so a vector can pin how the preimage
+/// orders what a request sends in another order.
 #[test]
 fn canonical_bytes_and_digests_match_shared_vectors() {
     #[derive(Serialize, serde::Deserialize)]
     struct Vector {
         name: String,
-        operation: FilesystemOperation,
+        operations: Vec<Box<serde_json::value::RawValue>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
         #[serde(default)]
         preconditions: Vec<crate::CommitPrecondition>,
         #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -18,15 +23,19 @@ fn canonical_bytes_and_digests_match_shared_vectors() {
         fingerprint: String,
     }
     let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/golden/commit_fingerprints_v1.json");
+        .join("tests/golden/commit_fingerprints.v1.json");
     let mut vectors: Vec<Vector> = serde_json::from_str(
         &std::fs::read_to_string(&fixture_path).expect("read fingerprint vectors"),
     )
     .expect("fingerprint vectors");
     let update = std::env::var_os("UPDATE_GOLDEN").is_some();
+    let namespace = NamespaceId::parse("demo").expect("namespace");
     for vector in &mut vectors {
-        let namespace = NamespaceId::parse("demo").expect("namespace");
-        let operations = [vector.operation.clone()];
+        let operations: Vec<FilesystemOperation> = vector
+            .operations
+            .iter()
+            .map(|operation| serde_json::from_str(operation.get()).expect("operation"))
+            .collect();
         let identities = vector
             .inline_content_ids
             .iter()
@@ -37,15 +46,15 @@ fn canonical_bytes_and_digests_match_shared_vectors() {
                 )
             })
             .collect();
-        let bytes = CommitFingerprintInput {
+        let input = CommitFingerprintInput {
             namespace_id: &namespace,
-            actor_id: &test_actor(),
-            message: None,
+            committed_by: &test_actor(),
+            message: vector.message.as_deref(),
             operations: &operations,
             preconditions: &vector.preconditions,
             inline_content_identities: &identities,
-        }
-        .canonical_bytes();
+        };
+        let bytes = input.canonical_bytes();
         if update {
             vector.canonical_json = String::from_utf8(bytes.clone()).expect("canonical UTF-8");
             vector.fingerprint = fingerprint_bytes(&bytes).as_str().to_owned();
@@ -56,17 +65,8 @@ fn canonical_bytes_and_digests_match_shared_vectors() {
             "{} canonical bytes",
             vector.name
         );
-        let fingerprint = CommitFingerprintInput {
-            namespace_id: &namespace,
-            actor_id: &test_actor(),
-            message: None,
-            operations: &operations,
-            preconditions: &vector.preconditions,
-            inline_content_identities: &identities,
-        }
-        .fingerprint();
         assert_eq!(
-            fingerprint.as_str(),
+            input.fingerprint().as_str(),
             vector.fingerprint,
             "{} digest",
             vector.name
@@ -78,12 +78,95 @@ fn canonical_bytes_and_digests_match_shared_vectors() {
     }
 }
 
+/// Checks the merge vectors that other encoders share.
+#[test]
+fn merge_canonical_bytes_and_digests_match_shared_vectors() {
+    #[derive(Serialize, serde::Deserialize)]
+    struct Vector {
+        name: String,
+        source_namespace_id: NamespaceId,
+        source_after_seq: CommitSeq,
+        source_through_seq: CommitSeq,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        canonical_json: String,
+        fingerprint: String,
+    }
+    let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/golden/merge_fingerprints.v1.json");
+    let mut vectors: Vec<Vector> = serde_json::from_str(
+        &std::fs::read_to_string(&fixture_path).expect("read merge fingerprint vectors"),
+    )
+    .expect("merge fingerprint vectors");
+    let update = std::env::var_os("UPDATE_GOLDEN").is_some();
+    let namespace = NamespaceId::parse("demo").expect("namespace");
+    for vector in &mut vectors {
+        let merge = MergeRecord {
+            source_namespace_id: vector.source_namespace_id.clone(),
+            source_after_seq: vector.source_after_seq,
+            source_through_seq: vector.source_through_seq,
+            covered_ranges: Vec::new(),
+            conflict_report: Vec::new(),
+        };
+        let input = MergeFingerprintInput {
+            namespace_id: &namespace,
+            committed_by: &test_actor(),
+            merge: &merge,
+            message: vector.message.as_deref(),
+        };
+        let bytes = input.canonical_bytes();
+        if update {
+            vector.canonical_json = String::from_utf8(bytes.clone()).expect("canonical UTF-8");
+            vector.fingerprint = fingerprint_bytes(&bytes).as_str().to_owned();
+        }
+        assert_eq!(
+            bytes,
+            vector.canonical_json.as_bytes(),
+            "{} canonical bytes",
+            vector.name
+        );
+        assert_eq!(
+            input.fingerprint().as_str(),
+            vector.fingerprint,
+            "{} digest",
+            vector.name
+        );
+    }
+    if update {
+        let json = serde_json::to_string_pretty(&vectors).expect("serialize merge vectors");
+        std::fs::write(fixture_path, format!("{json}\n")).expect("write merge vectors");
+    }
+}
+
+/// Pins the example bytes and digest of Appendix B.4.
+#[test]
+fn a_commit_fingerprint_matches_the_spec_example() {
+    let namespace_id = NamespaceId::parse("demo").expect("namespace");
+    let committed_by = ActorId::parse("usr_8f3c").expect("actor");
+    let input = CommitFingerprintInput {
+        namespace_id: &namespace_id,
+        committed_by: &committed_by,
+        message: None,
+        operations: &[create_dir("/reports")],
+        preconditions: &[],
+        inline_content_identities: &BTreeMap::new(),
+    };
+    assert_eq!(
+        String::from_utf8(input.canonical_bytes()).expect("canonical UTF-8"),
+        r#"{"domain":"loonfs.commit.semantic.v1","namespace_id":"demo","committed_by":"usr_8f3c","operations":[{"kind":"create_directory","path":"/reports","parents":false}],"message":null,"preconditions":[]}"#
+    );
+    assert_eq!(
+        input.fingerprint().as_str(),
+        "v1:sha256:f0746ddf062747c059090afe4081676bc749555d1c22d599fe19d6cad4826c8c"
+    );
+}
+
 /// Pins the example bytes and digest of Appendix B's merge section, and
 /// checks that every member of the merge record changes the digest.
 #[test]
 fn a_merge_fingerprint_covers_the_merge_record_and_matches_the_spec_example() {
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let actor_id = ActorId::parse("usr_8f3c").expect("actor");
+    let committed_by = ActorId::parse("usr_8f3c").expect("actor");
     let merge = MergeRecord {
         source_namespace_id: NamespaceId::parse("demo-fork").expect("namespace"),
         source_after_seq: CommitSeq(418),
@@ -93,18 +176,18 @@ fn a_merge_fingerprint_covers_the_merge_record_and_matches_the_spec_example() {
     };
     let input = MergeFingerprintInput {
         namespace_id: &namespace_id,
-        actor_id: &actor_id,
+        committed_by: &committed_by,
         merge: &merge,
         message: None,
     };
     assert_eq!(
         String::from_utf8(input.canonical_bytes()).expect("canonical UTF-8"),
-        r#"{"domain":"loonfs.commit.merge.v1","namespace_id":"demo","actor_id":"usr_8f3c","merge":{"source_namespace_id":"demo-fork","source_after_seq":418,"source_through_seq":425},"message":null}"#
+        r#"{"domain":"loonfs.commit.merge.v1","namespace_id":"demo","committed_by":"usr_8f3c","merge":{"source_namespace_id":"demo-fork","source_after_seq":418,"source_through_seq":425},"message":null}"#
     );
     let fingerprint = input.fingerprint();
     assert_eq!(
         fingerprint.as_str(),
-        "v1:sha256:004b16fd5b647a8003f24e3b558b5f93ff5e6bc836ca42322f93ddff1ffaa365"
+        "v1:sha256:754e6469245f198258100b810b2c6649db74ad44f92e980e638c069c9ce91ef2"
     );
     let other_source = MergeRecord {
         source_namespace_id: NamespaceId::parse("demo-other").expect("namespace"),
@@ -133,7 +216,7 @@ fn a_merge_fingerprint_covers_the_merge_record_and_matches_the_spec_example() {
 #[test]
 fn a_merge_fingerprint_leaves_out_the_conflict_report_and_the_covered_ranges() {
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let actor_id = ActorId::parse("usr_8f3c").expect("actor");
+    let committed_by = ActorId::parse("usr_8f3c").expect("actor");
     let merge = MergeRecord {
         source_namespace_id: NamespaceId::parse("demo-fork").expect("namespace"),
         source_after_seq: CommitSeq(418),
@@ -166,7 +249,7 @@ fn a_merge_fingerprint_leaves_out_the_conflict_report_and_the_covered_ranges() {
     let fingerprint = |merge| {
         MergeFingerprintInput {
             namespace_id: &namespace_id,
-            actor_id: &actor_id,
+            committed_by: &committed_by,
             merge,
             message: None,
         }
@@ -182,7 +265,7 @@ fn inline_fingerprints_keep_the_request_byte_digest_for_both_store_algorithms() 
     let fingerprint = |operation, identities: &BTreeMap<ContentId, InlineContentIdentity>| {
         CommitFingerprintInput {
             namespace_id: &namespace_id,
-            actor_id: &test_actor(),
+            committed_by: &test_actor(),
             message: None,
             operations: &[operation],
             preconditions: &[],
@@ -199,7 +282,7 @@ fn inline_fingerprints_keep_the_request_byte_digest_for_both_store_algorithms() 
     };
     assert_eq!(
         fingerprint(inline, &BTreeMap::new()).as_str(),
-        "v1:sha256:6a8f41b4a71d127a3b9b6b9a5175c66df1128522bfdc48ed7b8bc47be794a22c"
+        "v1:sha256:6f94e02a0eb12c0d2ee8b1c79c9736f5b90027598847acf8845b1c829f2a4c84"
     );
     for algorithm in [
         crate::ChecksumAlgorithm::Crc64nvme,
@@ -211,7 +294,7 @@ fn inline_fingerprints_keep_the_request_byte_digest_for_both_store_algorithms() 
             BTreeMap::from([(content_id, InlineContentIdentity::from_bytes(b"hello"))]);
         assert_eq!(
             fingerprint(put("/file", reference), &identities).as_str(),
-            "v1:sha256:6a8f41b4a71d127a3b9b6b9a5175c66df1128522bfdc48ed7b8bc47be794a22c"
+            "v1:sha256:6f94e02a0eb12c0d2ee8b1c79c9736f5b90027598847acf8845b1c829f2a4c84"
         );
     }
 }
@@ -235,7 +318,7 @@ fn fingerprint(operation: FilesystemOperation) -> String {
 fn operations_fingerprint(operations: &[FilesystemOperation]) -> String {
     CommitFingerprintInput {
         namespace_id: &NamespaceId::parse("demo").expect("valid namespace id"),
-        actor_id: &test_actor(),
+        committed_by: &test_actor(),
         message: None,
         operations,
         preconditions: &[],
@@ -516,7 +599,7 @@ fn changed_actor_id_changes_the_fingerprint() {
     let fingerprint = |actor: &ActorId| {
         CommitFingerprintInput {
             namespace_id: &namespace_id,
-            actor_id: actor,
+            committed_by: actor,
             message: None,
             operations: std::slice::from_ref(&operation),
             preconditions: &[],
@@ -635,7 +718,7 @@ fn put_fingerprint_changes_with_every_request_field() {
         |namespace_id: &NamespaceId, path: &AbsolutePath, options: &PutFileOptions| {
             CommitFingerprintInput {
                 namespace_id,
-                actor_id: &test_actor(),
+                committed_by: &test_actor(),
                 message: options.commit.message.as_deref(),
                 operations: &[FilesystemOperation::PutFile {
                     path: path.clone(),

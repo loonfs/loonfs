@@ -480,7 +480,7 @@ Every commit, upload operation, namespace creation, and namespace fork requires 
 
 LoonFS doesn't authenticate actors or resolve user profiles. The application MUST authenticate users and authorize requests before calling LoonFS, and SHOULD pass a stable internal ID rather than an email address or display name.
 
-`Loonfs-Actor` feeds into the commit fingerprint as `actor_id`, so reusing a `commit_id` with a different actor returns `commit_id_reuse_conflict`. The commit timestamp isn't part of the fingerprint.
+`Loonfs-Actor` feeds into the commit fingerprint as `committed_by`, so reusing a `commit_id` with a different actor returns `commit_id_reuse_conflict`. The commit timestamp isn't part of the fingerprint.
 
 Responses expose attribution through these fields:
 

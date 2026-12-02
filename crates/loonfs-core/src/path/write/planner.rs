@@ -34,7 +34,7 @@ pub(crate) fn commit_fingerprint(
 ) -> CommitFingerprint {
     CommitFingerprintInput {
         namespace_id,
-        actor_id: &request.actor_id,
+        committed_by: &request.actor_id,
         message: request.message.as_deref(),
         operations: &request.operations,
         preconditions: &request.preconditions,
@@ -52,7 +52,7 @@ pub(crate) fn merge_fingerprint(
 ) -> CommitFingerprint {
     MergeFingerprintInput {
         namespace_id,
-        actor_id: &request.actor_id,
+        committed_by: &request.actor_id,
         merge,
         message: request.message.as_deref(),
     }
