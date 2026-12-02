@@ -55,7 +55,7 @@ impl Namespace<ReadOnly> {
             store.load_live_basis(self.core.observation()).await?
         };
         let engine = NamespaceReaderEngine::reader(store);
-        if !engine.metadata_compaction_due(basis.manifest()) {
+        if !engine.compaction_due(basis.manifest()) {
             return Ok(None);
         }
         let _permit = self.core.compaction_permit().await;

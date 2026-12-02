@@ -13,14 +13,14 @@
 //! `max_delta_runs` delta runs.
 
 use super::group_compaction::{run_metadata_compaction, GroupCompactionReport};
-use super::plan::{plan_compaction, select_family_group, MetadataCompactionSpec};
+use super::plan::{plan_compaction, MetadataCompactionSpec};
 use super::publication::{ensure_segments_listed_once, input_segments, InstallRefusal};
 use crate::engine::NamespaceEngine;
 use crate::error::{CoreError, Result};
 use crate::install::InstallTurnOutcome;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
-use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup};
+use crate::segment::runs::MetadataFamilyGroup;
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::ManifestRef;
@@ -70,14 +70,8 @@ pub enum CompactionUnitOutcome {
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Checks `manifest`'s descriptors for a compaction unit that is due
     /// under the namespace's run policy, without reading the store.
-    pub fn metadata_compaction_due(&self, manifest: &LoadedManifest) -> bool {
-        let payload = manifest.envelope.payload();
-        select_family_group(
-            &runs_newest_first(payload),
-            payload,
-            self.namespace.run_policy,
-        )
-        .is_some()
+    pub fn compaction_due(&self, manifest: &LoadedManifest) -> bool {
+        self.namespace.compaction_due(manifest.envelope.payload())
     }
 }
 

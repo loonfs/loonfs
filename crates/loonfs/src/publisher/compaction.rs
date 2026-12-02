@@ -141,10 +141,7 @@ impl NamespacePublisher {
                 async move { namespace.load_publication_basis(&position).await }
             })
             .await?;
-        if !self
-            .compaction_engine()
-            .metadata_compaction_due(screened.manifest())
-        {
+        if !self.compaction_engine().compaction_due(screened.manifest()) {
             return Ok(Some(CompactionUnitOutcome::NotNeeded));
         }
         Ok(None)
