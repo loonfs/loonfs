@@ -6,8 +6,7 @@ use crate::{GrepIndexing, HttpMetrics, RequestLimit, UsageRecorder};
 use futures::future::{BoxFuture, Shared};
 use futures::FutureExt as _;
 use loonfs::{
-    CloseNamespaceReport, CommitSeq, LoonFs, Maintenance, Namespace, NamespaceSessionStatus,
-    Writable,
+    CloseNamespaceReport, CommitSeq, LoonFs, Maintenance, Namespace, SessionEnd, Writable,
 };
 use loonfs_grep::GrepService;
 use loonfs_objectstore::presign::DirectTransferIssuers;
@@ -445,30 +444,14 @@ enum Underway {
     Open(NamespaceOpen),
 }
 
-/// Whether a held session can be used, as [`HeldNamespace::session`]
-/// returns it.
-pub(crate) enum HeldSession {
-    /// The session is open and no close has started, so its handle can be used.
-    Open(Namespace<Writable>),
-    /// Another writer fenced the session, whether or not a close of it has
-    /// started. An open still returns its handle, which returns
-    /// `writer_fenced`.
-    Fenced,
-    /// The session isn't fenced, and a close of it has started, or the session
-    /// was closed by its caller or because it found its namespace deleted.
-    Ending,
-}
-
 impl<S> HeldNamespace<S> {
-    /// Returns whether the session can be used, with a clone of its handle
-    /// when it can.
-    pub(crate) fn session(&self) -> HeldSession {
-        match self.handle.session_status() {
-            NamespaceSessionStatus::Fenced => HeldSession::Fenced,
-            _ if self.closing.is_some() => HeldSession::Ending,
-            NamespaceSessionStatus::Open => HeldSession::Open(self.handle.clone()),
-            NamespaceSessionStatus::Closed => HeldSession::Ending,
-        }
+    /// Returns why the session admits no more work, or `None` while its
+    /// handle can be used. A close that the table began closes the session
+    /// when the close's task first runs, so the session counts as closed
+    /// from the moment the table has the close.
+    pub(crate) fn session_end(&self) -> Option<SessionEnd> {
+        let end = self.handle.session_status().end().cloned();
+        end.or_else(|| self.closing.as_ref().map(|_| SessionEnd::Closed))
     }
 }
 
@@ -540,8 +523,8 @@ impl<S: HostState> Namespaces<S> {
     /// running (see [`Self::begin_close`]), unless the runtime's shutdown has
     /// begun. Then it returns `shutting_down` and starts nothing, because the
     /// runtime's shutdown closes every session (see [`LoonFs::shutdown`]). An
-    /// open, [`WriterSessions::close`] and the scheduler's close of a
-    /// session each close it through this.
+    /// open and the scheduler's close of a session each close it through
+    /// this.
     fn close_unless_shutting_down(
         &self,
         namespace_id: &NamespaceId,
@@ -568,15 +551,18 @@ impl<S: HostState> Namespaces<S> {
                         let mut held = entry
                             .lock()
                             .expect("a held namespace lock should not be poisoned");
-                        match held.session() {
-                            HeldSession::Open(handle) => {
+                        match held.session_end() {
+                            None => {
                                 held.last_opened_at_ms = self.timer.monotonic_now_ms();
-                                return Ok(handle);
+                                return Ok(held.handle.clone());
                             }
-                            HeldSession::Fenced => return Ok(held.handle.clone()),
-                            HeldSession::Ending => Underway::Close(
-                                self.close_unless_shutting_down(namespace_id, entry, &mut held)?,
-                            ),
+                            // The handle returns `writer_fenced`.
+                            Some(SessionEnd::Fenced(_)) => return Ok(held.handle.clone()),
+                            Some(_) => Underway::Close(self.close_unless_shutting_down(
+                                namespace_id,
+                                entry,
+                                &mut held,
+                            )?),
                         }
                     }
                     // The table stays locked until the open is recorded, so
@@ -691,7 +677,7 @@ impl<S: HostState> Namespaces<S> {
                 .expect("a held namespace lock should not be poisoned");
             // A fenced session stays in the table until an explicit close, and a
             // step that ran since the caller looked may have found the fence.
-            if held.handle.session_status() == NamespaceSessionStatus::Fenced
+            if matches!(held.session_end(), Some(SessionEnd::Fenced(_)))
                 || !held.handle.is_exclusively_held()
                 || held.handle.last_published_seq() != expected_seq
                 || !is_quiet(&held)
@@ -712,7 +698,10 @@ impl<S: HostState> Namespaces<S> {
     /// close that's running. An open of the namespace that's under way
     /// claims the namespace, so the close waits for it and closes its
     /// session. So a host never claims a namespace after it answered a close
-    /// of it, unless a later request opens the namespace.
+    /// of it, unless a later request opens the namespace. Once the runtime's
+    /// shutdown has begun, the call returns `shutting_down`, and it starts
+    /// no close and drops no session, because the shutdown closes every
+    /// session (see [`LoonFs::shutdown`]).
     async fn close_held(
         &self,
         namespace_id: &NamespaceId,
@@ -720,12 +709,15 @@ impl<S: HostState> Namespaces<S> {
         loop {
             let wait = {
                 let mut handles = self.lock();
+                if self.runtime.is_shutting_down() {
+                    return Err(loonfs::CoreError::ShuttingDown.into());
+                }
                 match handles.get(namespace_id) {
                     Some(entry) => {
                         let mut held = entry
                             .lock()
                             .expect("a held namespace lock should not be poisoned");
-                        if let HeldSession::Fenced = held.session() {
+                        if let Some(SessionEnd::Fenced(_)) = held.session_end() {
                             // The session wrote nothing since its fence, so
                             // the close has nothing to close, and it drops
                             // the session.
@@ -734,11 +726,7 @@ impl<S: HostState> Namespaces<S> {
                             tracing::warn!(%namespace_id, "host closed a fenced writer session");
                             return Ok(None);
                         }
-                        Underway::Close(self.close_unless_shutting_down(
-                            namespace_id,
-                            entry,
-                            &mut held,
-                        )?)
+                        Underway::Close(self.begin_close(namespace_id, entry, &mut held))
                     }
                     None => match lock_opens(&self.opening).get(namespace_id) {
                         Some(opening) => Underway::Open(opening.clone()),

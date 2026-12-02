@@ -63,7 +63,7 @@ use loonfs_types::{CommitSeq, NamespaceId, WriterId};
 pub(crate) use maintenance::AdmittedMaintenance;
 use queue::{OpenBatch, QueuedRequest, RequestWaiters};
 use registry::RegistryShared;
-pub use registry::{CloseNamespaceReport, ClosedSession, NamespaceSessionStatus};
+pub use registry::{CloseNamespaceReport, ClosedSession, NamespaceSessionStatus, SessionEnd};
 pub(crate) use registry::{MergeReservation, NamespaceSession, PublisherRegistry};
 use session_tasks::{SessionTask, WorkerHandle};
 use std::collections::{HashMap, VecDeque};
@@ -233,19 +233,20 @@ impl Drop for KeptLane<'_> {
     }
 }
 
-/// Admission state for a namespace publisher. A session whose writer status
-/// ended it (a fence, or a deleted namespace) refuses admission whatever this
-/// state is (see [`NamespacePublisher::admitted_session`]).
+/// Whether the runtime admits a session's work. The session's writer status
+/// ends a session too, with a fence, a deleted namespace or a put whose
+/// outcome is unknown, and [`NamespacePublisherState::end`] reads the two
+/// together.
 enum PublisherAdmissionStatus {
     Open,
-    /// Set by the registry's admission close. Later admissions fail with
-    /// `shutting_down`, everything already queued keeps publishing, and
-    /// every close of the session is admitted, so shutdown's close folds
-    /// the tail (see [`NamespaceSession::admit_close`]).
+    /// Set by the registry's admission close. Everything already queued
+    /// keeps publishing, and every close of the session is admitted, so
+    /// shutdown's close folds the tail (see
+    /// [`NamespaceSession::admit_close`]).
+    ShutDown,
+    /// Set by [`NamespaceSession::close`]. Everything already queued keeps
+    /// publishing.
     Closed,
-    /// Set by [`NamespaceSession::close`]. Later admissions fail with
-    /// `writer_session_closed`; everything already queued keeps publishing.
-    SessionClosed,
 }
 
 struct NamespacePublisherState {
@@ -284,19 +285,29 @@ struct NamespacePublisherState {
 }
 
 impl NamespacePublisherState {
-    /// Whether the session is over and nothing it admitted can still
-    /// publish. A session is over once no handle that the caller counts in
-    /// `held` refers to it, or once it was closed.
-    fn has_ended(&self, held: bool) -> bool {
-        let over = !held || matches!(self.admission, PublisherAdmissionStatus::SessionClosed);
-        let worker_running = self.worker.as_ref().is_some_and(WorkerHandle::is_running);
-        let fold_running = self.fold.as_ref().is_some_and(SessionTask::is_running);
-        let compaction_running = self
-            .compaction
-            .as_ref()
-            .is_some_and(SessionTask::is_running);
-        let maintenance_running = *self.maintenance.borrow() > 0;
-        over && !worker_running && !fold_running && !compaction_running && !maintenance_running
+    /// Why the session admits no more work, or `None` while it's open. Every
+    /// reader of the session's lifecycle goes through this one reading of
+    /// the session's writer status, `session`, and the runtime's admission.
+    /// The writer status comes first, so a fenced session that is closed
+    /// stays fenced.
+    fn end(&self, session: &WriterSessionStatus) -> Option<SessionEnd> {
+        SessionEnd::of_writer(session).or(match self.admission {
+            PublisherAdmissionStatus::Open => None,
+            PublisherAdmissionStatus::ShutDown => Some(SessionEnd::ShutDown),
+            PublisherAdmissionStatus::Closed => Some(SessionEnd::Closed),
+        })
+    }
+
+    /// Whether any of the session's work is running: its worker, its fold
+    /// task, its compaction task, or a maintenance call.
+    fn has_running_work(&self) -> bool {
+        self.worker.as_ref().is_some_and(WorkerHandle::is_running)
+            || self.fold.as_ref().is_some_and(SessionTask::is_running)
+            || self
+                .compaction
+                .as_ref()
+                .is_some_and(SessionTask::is_running)
+            || *self.maintenance.borrow() > 0
     }
 }
 
@@ -347,30 +358,18 @@ impl NamespacePublisher {
     pub(super) fn close_admission(&self) {
         let mut state = self.lock_state();
         if matches!(state.admission, PublisherAdmissionStatus::Open) {
-            state.admission = PublisherAdmissionStatus::Closed;
+            state.admission = PublisherAdmissionStatus::ShutDown;
         }
         self.stop.cancel();
     }
 
-    pub(super) fn session_closed(&self) -> bool {
-        matches!(
-            self.lock_state().admission,
-            PublisherAdmissionStatus::SessionClosed
-        )
-    }
-
-    pub(super) fn session_status(&self) -> NamespaceSessionStatus {
-        if !matches!(self.lock_state().admission, PublisherAdmissionStatus::Open) {
-            return NamespaceSessionStatus::Closed;
-        }
-        match *self.lane.session_status().lock() {
-            WriterSessionStatus::Fenced(_) => NamespaceSessionStatus::Fenced,
-            WriterSessionStatus::NamespaceGone | WriterSessionStatus::EpochEnded => {
-                NamespaceSessionStatus::Closed
-            }
-            WriterSessionStatus::Unacquired | WriterSessionStatus::Acquired { .. } => {
-                NamespaceSessionStatus::Open
-            }
+    /// Returns where the session is in its lifecycle.
+    pub(super) fn status(&self) -> NamespaceSessionStatus {
+        let state = self.lock_state();
+        match state.end(&self.lane.session_status().lock()) {
+            None => NamespaceSessionStatus::Open,
+            Some(end) if state.has_running_work() => NamespaceSessionStatus::Closing(end),
+            Some(end) => NamespaceSessionStatus::Ended(end),
         }
     }
 
@@ -416,7 +415,7 @@ impl NamespacePublisher {
     /// admitted is still running. Dropping the last handle, the worker's
     /// exit, the fold's exit, a close, and the end of a maintenance call each
     /// call this, so whichever of them comes last removes the session (see
-    /// [`Self::has_ended_with`]).
+    /// [`Self::is_over`]).
     /// A session the registry has removed never starts a task and never
     /// has queued work. Admission and task starts keep the writer-session
     /// lock through their decision, so fencing prevents both before removal.
@@ -425,13 +424,11 @@ impl NamespacePublisher {
             return;
         };
         let mut registry = shared.lock_state();
-        let handles = match registry.sessions.get(&self.namespace_id) {
-            Some(live) if Arc::ptr_eq(&live.publisher.state, &self.state) => {
-                live.session.strong_count()
-            }
+        let held = match registry.sessions.get(&self.namespace_id) {
+            Some(live) if Arc::ptr_eq(&live.publisher.state, &self.state) => live.is_held(),
             _ => return,
         };
-        if !self.has_ended_with(handles) {
+        if !self.is_over(held) {
             return;
         }
         // Reads stop finding the session once it's removed, so its position
@@ -447,56 +444,54 @@ impl NamespacePublisher {
             .sessions(sessions);
     }
 
-    /// Whether the session, which `handles` handles refer to, is over and
-    /// nothing it admitted can still publish (see
-    /// [`NamespacePublisherState::has_ended`]). A session whose namespace is
-    /// gone, or whose epoch a put with an unknown outcome ended, is over
-    /// even while handles exist. A fenced session is over as an
-    /// open one is, once its last handle is dropped or it was closed, so the
-    /// table still has it for a fold that the runtime starts by itself (see
-    /// [`PublisherRegistry::open_session_for_fold`]).
-    pub(super) fn has_ended_with(&self, handles: usize) -> bool {
-        let over = matches!(
-            *self.lane.session_status().lock(),
-            WriterSessionStatus::NamespaceGone | WriterSessionStatus::EpochEnded
-        );
-        self.lock_state().has_ended(handles > 0 && !over)
+    /// Whether the table drops the session, which a handle refers to when
+    /// `held`. The table keeps a session while any of its work is running.
+    /// It keeps an open session that a handle refers to, because the handle
+    /// can submit work. It keeps a fenced session that a handle refers to,
+    /// so that a fold that the runtime starts by itself finds the fence (see
+    /// [`PublisherRegistry::open_session_for_fold`]). It keeps a session that
+    /// the runtime's shutdown stopped and a handle refers to, so that
+    /// shutdown's close finds the session and folds its tail.
+    pub(super) fn is_over(&self, held: bool) -> bool {
+        let state = self.lock_state();
+        if state.has_running_work() {
+            return false;
+        }
+        match state.end(&self.lane.session_status().lock()) {
+            None | Some(SessionEnd::Fenced(_) | SessionEnd::ShutDown) => !held,
+            Some(SessionEnd::NamespaceGone | SessionEnd::OutcomeUnknown | SessionEnd::Closed) => {
+                true
+            }
+        }
     }
 
+    /// Returns the session's writer status when the session admits work, or
+    /// the refusal of its end (see [`SessionEnd::refusal`]). The status is
+    /// locked so that it can't end the session while the caller decides on
+    /// admission or a task start.
     pub(super) fn admitted_session(
         &self,
         state: &NamespacePublisherState,
     ) -> std::result::Result<LockedWriterSessionStatus<'_>, CoreError> {
-        // A deleted namespace refuses before a closed admission does, so a
-        // caller learns that the namespace is gone.
-        match (&state.admission, self.live_session()) {
-            (_, Err(deleted @ CoreError::NamespaceDeleted { .. })) => Err(deleted),
-            (PublisherAdmissionStatus::Open, session) => session,
-            (PublisherAdmissionStatus::Closed, _) => Err(CoreError::ShuttingDown),
-            (PublisherAdmissionStatus::SessionClosed, _) => Err(CoreError::WriterSessionClosed {
-                namespace_id: self.namespace_id.clone(),
-            }),
+        let session = self.lane.session_status().lock();
+        match state.end(&session) {
+            None => Ok(session),
+            Some(end) => Err(end.refusal(&self.namespace_id)),
         }
     }
 
-    /// Returns the session's status, locked so that the status can't end the
-    /// session while the caller decides on admission or a task start, or
-    /// the refusal of a session that its status ended: `writer_fenced` for a
-    /// fenced session, `namespace_deleted` for a session whose namespace
-    /// is gone, and `writer_session_closed` for a session whose epoch ended.
+    /// Returns the session's writer status, locked as
+    /// [`Self::admitted_session`] returns it, when the session can still
+    /// publish, or the refusal of the end that its writer status records.
+    /// A session that was closed, or that the runtime's shutdown stopped,
+    /// still publishes the work that it admitted.
     pub(super) fn live_session(
         &self,
     ) -> std::result::Result<LockedWriterSessionStatus<'_>, CoreError> {
         let session = self.lane.session_status().lock();
-        match &*session {
-            WriterSessionStatus::Fenced(fence) => Err(CoreError::WriterFenced(fence.clone())),
-            WriterSessionStatus::NamespaceGone => Err(self.namespace_deleted()),
-            // A session claims once, at its open, so the session ends with
-            // its epoch, and the next open claims.
-            WriterSessionStatus::EpochEnded => Err(CoreError::WriterSessionClosed {
-                namespace_id: self.namespace_id.clone(),
-            }),
-            WriterSessionStatus::Unacquired | WriterSessionStatus::Acquired { .. } => Ok(session),
+        match SessionEnd::of_writer(&session) {
+            None => Ok(session),
+            Some(end) => Err(end.refusal(&self.namespace_id)),
         }
     }
 
@@ -504,13 +499,6 @@ impl NamespacePublisher {
         matches!(
             *self.lane.session_status().lock(),
             WriterSessionStatus::Acquired { .. }
-        )
-    }
-
-    pub(super) fn session_is_fenced(&self) -> bool {
-        matches!(
-            *self.lane.session_status().lock(),
-            WriterSessionStatus::Fenced(_)
         )
     }
 
@@ -727,12 +715,6 @@ impl NamespacePublisher {
         self.context
             .runtime_core
             .invalidate_namespace_read_cache(&self.namespace_id);
-    }
-
-    pub(super) fn namespace_deleted(&self) -> CoreError {
-        CoreError::NamespaceDeleted {
-            namespace_id: self.namespace_id.clone(),
-        }
     }
 
     /// Records a panic that the publisher or the core contained, in the log

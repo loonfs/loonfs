@@ -6,7 +6,7 @@
 use crate::writer_position_reads::{fixture, peer, Fixture, Parked};
 use loonfs::engine::ExtensionBuild;
 use loonfs::test_support::writer_position_manifest_no;
-use loonfs::{DeleteNamespaceOptions, ErrorCode, NamespaceSessionStatus};
+use loonfs::{DeleteNamespaceOptions, ErrorCode, NamespaceSessionStatus, SessionEnd};
 use loonfs_objectstore::keys::{metadata_manifest_object, metadata_manifest_prefix};
 use loonfs_test_support::clock::bounded;
 use loonfs_test_support::stores::{request_lines, RecordedOperation};
@@ -88,9 +88,11 @@ async fn a_refusal_of_a_displaced_session_returns_writer_fenced() {
             ErrorCode::WriterFenced,
             "{name}"
         );
-        assert_eq!(
-            fixture.namespace.session_status(),
-            NamespaceSessionStatus::Fenced,
+        assert!(
+            matches!(
+                fixture.namespace.session_status().end(),
+                Some(SessionEnd::Fenced(_))
+            ),
             "{name}"
         );
         peer.shutdown().await.expect("shut down the peer");
@@ -418,10 +420,10 @@ async fn a_refusal_after_the_sessions_own_publication_and_a_claim_returns_writer
         refused.expect_err("the session is displaced").code(),
         ErrorCode::WriterFenced
     );
-    assert_eq!(
-        fixture.namespace.session_status(),
-        NamespaceSessionStatus::Fenced
-    );
+    assert!(matches!(
+        fixture.namespace.session_status().end(),
+        Some(SessionEnd::Fenced(_))
+    ));
     peer.shutdown().await.expect("shut down the peer");
 }
 

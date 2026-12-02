@@ -8,7 +8,7 @@ use crate::common::{
     control, fold_wal_and_advance_retention, page_request, writable_namespace, writer_session,
     GrepHost,
 };
-use loonfs::{LoonFs, NamespaceSessionStatus, SharedObjectStore, Writable};
+use loonfs::{LoonFs, SessionEnd, SharedObjectStore, Writable};
 use loonfs_grep::entry::{grep_extension_name, GrepIndexStatus};
 use loonfs_grep::{
     GramIndexBuildPolicy, GrepBuildOutcome, GrepDisableOutcome, GrepEnableOutcome, GrepError,
@@ -464,7 +464,10 @@ async fn a_run_of_steps_that_another_writer_displaced_ends_fenced() {
         .await
         .expect_err("A's step finds B's manifests above its position");
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
-    assert_eq!(held.session_status(), NamespaceSessionStatus::Fenced);
+    assert!(matches!(
+        held.session_status().end(),
+        Some(SessionEnd::Fenced(_))
+    ));
     assert_eq!(file_count(&segments), before, "the step writes no segment");
     assert_eq!(
         control::metadata_manifest(&base, &namespace_id)

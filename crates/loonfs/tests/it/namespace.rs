@@ -6,7 +6,7 @@ use loonfs::test_support::writer;
 use loonfs::{
     CloseNamespaceReport, ClosedSession, CreateNamespaceOptions, ErrorCode, LoonFs,
     NamespaceDiagnostics, NamespaceId, NamespaceSessionStatus, RetentionWindow, RuntimeConfig,
-    SharedObjectStore, Writable,
+    SessionEnd, SharedObjectStore, Writable,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::bounded;
@@ -868,7 +868,10 @@ async fn fencing_lasts_until_close_and_a_reopened_handle_takes_a_new_epoch() {
             ErrorCode::WriterFenced,
         );
     }
-    assert_eq!(handle_a.session_status(), NamespaceSessionStatus::Fenced);
+    assert!(matches!(
+        handle_a.session_status().end(),
+        Some(SessionEnd::Fenced(_))
+    ));
     let report = handle_a.close().await;
     assert!(report.fenced);
 

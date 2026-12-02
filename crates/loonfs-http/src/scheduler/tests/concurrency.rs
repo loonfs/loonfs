@@ -327,9 +327,9 @@ async fn cancelled_index_work_and_a_lifecycle_change_during_a_build_stay_dirty()
         if cancel {
             assert_eq!(
                 with_held(&server.scheduler.inner.namespaces, &namespace_id, |held| {
-                    held.handle.session_status()
+                    held.handle.session_status().end().cloned()
                 }),
-                Some(loonfs::NamespaceSessionStatus::Closed)
+                Some(Some(loonfs::SessionEnd::OutcomeUnknown))
             );
         } else {
             assert!(
