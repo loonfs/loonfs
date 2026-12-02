@@ -142,17 +142,15 @@ fn a_merge_fingerprint_leaves_out_the_conflict_report_and_the_covered_ranges() {
         conflicts: Vec::new(),
     };
     let reported = MergeRecord {
-        conflicts: vec![crate::MergeConflict {
+        conflicts: vec![crate::MergeConflict::Content(crate::MergeTargetConflict {
             inode_id: crate::ROOT_INODE_ID,
-            kind: crate::MergeConflictKind::Content,
             base: None,
             source: Some(crate::MergeConflictVersion {
                 path: AbsolutePath::parse("/a.txt").expect("path"),
                 revision: None,
             }),
             target: None,
-            dependency: None,
-        }],
+        })],
         ..merge.clone()
     };
     let covering = MergeRecord {

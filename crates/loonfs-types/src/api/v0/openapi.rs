@@ -30,6 +30,7 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     named.tagged::<RunMaintenanceJobRequest>("kind", None);
     named.tagged::<RunMaintenanceJobResponse>("kind", Some("unknown"));
     named.tagged::<RetentionTarget>("kind", None);
+    named.tagged::<MergeConflict>("kind", None);
     named.tagged::<InstallBuild>("kind", None);
     named.tagged::<ExtensionRunChange>("kind", None);
     named.tagged::<ExtensionSegmentChange>("kind", None);

@@ -247,11 +247,8 @@ fn summary(replayed: &ReplayForkResponse) -> Report {
         .iter()
         .map(|conflict| {
             (
-                conflict.kind,
-                conflict
-                    .source
-                    .as_ref()
-                    .map(|version| version.path.to_string()),
+                conflict.kind(),
+                conflict.source().map(|version| version.path.to_string()),
             )
         })
         .collect()
@@ -1012,11 +1009,8 @@ async fn refused_merge(history: &History) -> (u64, (MergeConflictKind, Option<St
         before,
         "the merge applies nothing"
     );
-    let path = conflict
-        .source
-        .as_ref()
-        .map(|version| version.path.to_string());
-    (conflict_count, (conflict.kind, path))
+    let path = conflict.source().map(|version| version.path.to_string());
+    (conflict_count, (conflict.kind(), path))
 }
 
 /// Checks that a merge whose move, content, and attributes all conflict

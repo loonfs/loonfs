@@ -722,7 +722,7 @@ async fn a_merge_that_deletes_a_file_plans_again_after_a_write() {
     assert_matches!(
         error,
         crate::Error::Core(CoreError::MergeConflict { ref conflict, .. })
-            if conflict.kind == MergeConflictKind::Content
+            if conflict.kind() == MergeConflictKind::Content
     );
 }
 
@@ -754,7 +754,7 @@ async fn a_merge_that_deletes_a_directory_plans_again_after_the_head_moves() {
     assert_matches!(
         error,
         crate::Error::Core(CoreError::MergeConflict { ref conflict, .. })
-            if conflict.kind == MergeConflictKind::Subtree
+            if conflict.kind() == MergeConflictKind::Subtree
     );
 }
 
@@ -912,7 +912,7 @@ async fn a_merge_plans_again_after_a_stale_revision() {
     assert_matches!(
         error,
         crate::Error::Core(CoreError::MergeConflict { ref conflict, .. })
-            if conflict.kind == MergeConflictKind::Content
+            if conflict.kind() == MergeConflictKind::Content
     );
 }
 
@@ -940,7 +940,7 @@ async fn a_merge_plans_again_after_another_writer_takes_its_name() {
     assert_matches!(
         error,
         crate::Error::Core(CoreError::MergeConflict { ref conflict, .. })
-            if conflict.kind == MergeConflictKind::Name
+            if conflict.kind() == MergeConflictKind::Name
     );
 }
 
