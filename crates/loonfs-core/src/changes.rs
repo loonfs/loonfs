@@ -408,12 +408,9 @@ pub(crate) fn events_from_wal_deltas_within(
     }
     let mut events = Vec::new();
     let mut heap_bytes = 0_usize;
-    let mut group = Vec::new();
     let mut event_index = first_event_index;
     for deltas in groups {
-        group.clear();
-        group.extend(deltas.iter().map(|delta| &delta.delta));
-        let event = event_from_op_deltas(namespace_id, committed_seq, &group)?;
+        let event = event_from_op_deltas(namespace_id, committed_seq, deltas)?;
         let event_bytes = std::mem::size_of::<FilesystemEvent>() + event.heap_bytes();
         if max_heap_bytes
             .is_some_and(|max| !events.is_empty() && heap_bytes.saturating_add(event_bytes) > max)
@@ -438,18 +435,25 @@ pub(crate) fn events_from_wal_deltas_within(
 fn event_from_op_deltas(
     namespace_id: &NamespaceId,
     committed_seq: CommitSeq,
-    deltas: &[&WalDelta],
+    deltas: &[WalCommitDelta],
 ) -> Result<FilesystemEvent> {
     Ok(match deltas {
-        [WalDelta::CreateInode {
-            inode_id,
-            inode_kind: loonfs_types::InodeKind::Directory,
+        [WalCommitDelta {
+            delta:
+                WalDelta::CreateInode {
+                    inode_id,
+                    inode_kind: loonfs_types::InodeKind::Directory,
+                },
             ..
-        }, WalDelta::BindDirentry {
+        }, WalCommitDelta {
             delta_index,
-            parent_inode_id,
-            display_name,
-            child_inode_id,
+            delta:
+                WalDelta::BindDirentry {
+                    parent_inode_id,
+                    display_name,
+                    child_inode_id,
+                    ..
+                },
             ..
         }] if child_inode_id == inode_id => FilesystemEvent::DirectoryCreated {
             inode_id: *inode_id,
@@ -458,20 +462,31 @@ fn event_from_op_deltas(
             binding_version: binding_version(namespace_id, committed_seq, *delta_index),
         },
         // CreateFile (and copy-file): allocate + bind + first revision.
-        [WalDelta::CreateInode {
-            inode_id,
-            inode_kind: loonfs_types::InodeKind::File,
+        [WalCommitDelta {
+            delta:
+                WalDelta::CreateInode {
+                    inode_id,
+                    inode_kind: loonfs_types::InodeKind::File,
+                },
             ..
-        }, WalDelta::BindDirentry {
+        }, WalCommitDelta {
             delta_index,
-            parent_inode_id,
-            display_name,
-            child_inode_id,
+            delta:
+                WalDelta::BindDirentry {
+                    parent_inode_id,
+                    display_name,
+                    child_inode_id,
+                    ..
+                },
             ..
-        }, WalDelta::AppendFileRevision {
-            inode_id: revision_inode_id,
-            revision_no,
-            content_ref,
+        }, WalCommitDelta {
+            delta:
+                WalDelta::AppendFileRevision {
+                    inode_id: revision_inode_id,
+                    revision_no,
+                    content_ref,
+                    ..
+                },
             ..
         }] if child_inode_id == inode_id && revision_inode_id == inode_id => {
             FilesystemEvent::FileCreated {
@@ -486,11 +501,15 @@ fn event_from_op_deltas(
         // ReplaceFile (a put, a copy, or an append) and RestoreRevision share
         // one delta kind. Only an append's delta records the offset where its
         // bytes begin.
-        [WalDelta::AppendFileRevision {
-            inode_id,
-            revision_no,
-            content_ref,
-            append_offset,
+        [WalCommitDelta {
+            delta:
+                WalDelta::AppendFileRevision {
+                    inode_id,
+                    revision_no,
+                    content_ref,
+                    append_offset,
+                    ..
+                },
             ..
         }] => FilesystemEvent::ContentChanged {
             inode_id: *inode_id,
@@ -499,16 +518,24 @@ fn event_from_op_deltas(
             append_offset: *append_offset,
         },
         // Rename: retire the old binding, publish the new one.
-        [WalDelta::UnbindDirentry {
-            parent_inode_id: source_parent_inode_id,
-            display_name: from_name,
-            child_inode_id,
+        [WalCommitDelta {
+            delta:
+                WalDelta::UnbindDirentry {
+                    parent_inode_id: source_parent_inode_id,
+                    display_name: from_name,
+                    child_inode_id,
+                    ..
+                },
             ..
-        }, WalDelta::BindDirentry {
+        }, WalCommitDelta {
             delta_index,
-            parent_inode_id: destination_parent_inode_id,
-            display_name: to_name,
-            child_inode_id: bound_inode_id,
+            delta:
+                WalDelta::BindDirentry {
+                    parent_inode_id: destination_parent_inode_id,
+                    display_name: to_name,
+                    child_inode_id: bound_inode_id,
+                    ..
+                },
             ..
         }] if child_inode_id == bound_inode_id => FilesystemEvent::Moved {
             inode_id: *child_inode_id,
@@ -519,9 +546,16 @@ fn event_from_op_deltas(
             binding_version: binding_version(namespace_id, committed_seq, *delta_index),
         },
         // DeleteFile / DeleteSubtree: retire the binding, hide the subtree.
-        [WalDelta::UnbindDirentry { child_inode_id, .. }, WalDelta::TombstoneSubtree {
-            root_inode_id,
-            deleted_binding,
+        [WalCommitDelta {
+            delta: WalDelta::UnbindDirentry { child_inode_id, .. },
+            ..
+        }, WalCommitDelta {
+            delta:
+                WalDelta::TombstoneSubtree {
+                    root_inode_id,
+                    deleted_binding,
+                    ..
+                },
             ..
         }] if child_inode_id == root_inode_id => FilesystemEvent::Deleted {
             inode_id: *root_inode_id,
@@ -532,11 +566,18 @@ fn event_from_op_deltas(
             },
         },
         // Restore of a deleted item: revoke the exact deletion position, re-bind the root.
-        [WalDelta::RevokeSubtreeTombstone { root_inode_id, .. }, WalDelta::BindDirentry {
+        [WalCommitDelta {
+            delta: WalDelta::RevokeSubtreeTombstone { root_inode_id, .. },
+            ..
+        }, WalCommitDelta {
             delta_index,
-            parent_inode_id,
-            display_name,
-            child_inode_id,
+            delta:
+                WalDelta::BindDirentry {
+                    parent_inode_id,
+                    display_name,
+                    child_inode_id,
+                    ..
+                },
             ..
         }] if root_inode_id == child_inode_id => FilesystemEvent::Restored {
             inode_id: *root_inode_id,
@@ -547,21 +588,27 @@ fn event_from_op_deltas(
         // UpdateAttributes, including the copy that copies a source's
         // attributes onto the inode it just created. The delta already contains
         // the complete resulting map, so the event does too.
-        [WalDelta::AppendAttributesRevision {
-            inode_id,
-            attributes_revision_no,
-            attributes,
+        [WalCommitDelta {
+            delta:
+                WalDelta::AppendAttributesRevision {
+                    inode_id,
+                    attributes_revision_no,
+                    attributes,
+                },
             ..
         }] => FilesystemEvent::AttributesChanged {
             inode_id: *inode_id,
             attributes_revision_no: *attributes_revision_no,
             attributes: attributes.clone(),
         },
-        [WalDelta::AppendAccessRevision {
-            inode_id,
-            access_revision_no,
-            boundary,
-            grants,
+        [WalCommitDelta {
+            delta:
+                WalDelta::AppendAccessRevision {
+                    inode_id,
+                    access_revision_no,
+                    boundary,
+                    grants,
+                },
             ..
         }] => FilesystemEvent::AccessChanged {
             inode_id: *inode_id,
@@ -604,7 +651,7 @@ mod tests {
     use crate::test_support::WriterAt;
     use crate::{NamespaceEngine, RuntimeReadContext};
     use loonfs_objectstore::local_fs_store::LocalFsStore;
-    use loonfs_types::format::wal::WalDelta;
+    use loonfs_types::format::wal::{WalCommitDelta, WalDelta};
     use loonfs_types::FilesystemEvent;
     use loonfs_types::{
         AttributeKey, AttributeValue, Attributes, AttributesRevisionNo, CommitSeq, EffectiveLimit,
@@ -627,12 +674,15 @@ mod tests {
         .expect("valid attribute map")
     }
 
-    fn append_attributes(delta_index: u32) -> WalDelta {
-        WalDelta::AppendAttributesRevision {
+    fn append_attributes(delta_index: u32) -> WalCommitDelta {
+        WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index,
-            inode_id: InodeId(7),
-            attributes_revision_no: AttributesRevisionNo(3),
-            attributes: attributes(),
+            delta: WalDelta::AppendAttributesRevision {
+                inode_id: InodeId(7),
+                attributes_revision_no: AttributesRevisionNo(3),
+                attributes: attributes(),
+            },
         }
     }
 
@@ -956,7 +1006,7 @@ mod tests {
         let delta = append_attributes(0);
 
         assert_eq!(
-            event_from_op_deltas(&namespace_id(), CommitSeq(7), &[&delta])
+            event_from_op_deltas(&namespace_id(), CommitSeq(7), &[delta])
                 .expect("map the operation"),
             FilesystemEvent::AttributesChanged {
                 inode_id: InodeId(7),
@@ -971,7 +1021,7 @@ mod tests {
         let first = append_attributes(0);
         let second = append_attributes(1);
 
-        let error = event_from_op_deltas(&namespace_id(), CommitSeq(7), &[&first, &second])
+        let error = event_from_op_deltas(&namespace_id(), CommitSeq(7), &[first, second])
             .expect_err("two attribute deltas are not one operation");
         assert_eq!(error.code(), loonfs_types::ErrorCode::NamespaceCorrupt);
     }

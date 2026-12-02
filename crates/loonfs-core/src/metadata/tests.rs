@@ -154,12 +154,10 @@ fn every_provenance_row_copies_the_wal_payload_commit_id() {
     let owning_commit_id = CommitId::parse("c_all_provenance_rows").expect("commit id");
     let deltas = [
         WalDelta::CreateInode {
-            delta_index: 0,
             inode_id: InodeId(7),
             inode_kind: InodeKind::File,
         },
         crate::test_support::file_revision_delta(
-            1,
             InodeId(7),
             RevisionNo(1),
             ContentRef::blob_v1(
@@ -170,19 +168,16 @@ fn every_provenance_row_copies_the_wal_payload_commit_id() {
             None,
         ),
         WalDelta::TombstoneSubtree {
-            delta_index: 2,
             root_inode_id: InodeId(7),
             root_kind: InodeKind::File,
             deleted_binding: deleted_binding(ROOT_INODE_ID, "deleted"),
         },
         WalDelta::AppendAttributesRevision {
-            delta_index: 3,
             inode_id: InodeId(7),
             attributes_revision_no: AttributesRevisionNo(1),
             attributes: Attributes::default(),
         },
         WalDelta::AppendAccessRevision {
-            delta_index: 4,
             inode_id: InodeId(7),
             access_revision_no: AccessRevisionNo(1),
             boundary: false,
@@ -191,9 +186,13 @@ fn every_provenance_row_copies_the_wal_payload_commit_id() {
     ]
     .into_iter()
     .enumerate()
-    .map(|(semantic_operation_index, delta)| WalCommitDelta {
-        semantic_operation_index: u32::try_from(semantic_operation_index).expect("operation index"),
-        delta,
+    .map(|(index, delta)| {
+        let index = u32::try_from(index).expect("operation index");
+        WalCommitDelta {
+            semantic_operation_index: index,
+            delta_index: index,
+            delta,
+        }
     })
     .collect();
     let payload = WalCommitPayload {
@@ -233,17 +232,20 @@ fn bind_direntry_replay_uses_persisted_name_key() {
         &commit_id(1),
         &actor(),
         4_200,
-        &[WalDelta::BindDirentry {
+        &[WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index: 7,
-            parent_inode_id: ROOT_INODE_ID,
-            name_key: NameKey::parse("persisted-key").expect("valid name key"),
-            display_name: loonfs_types::DisplayName::parse("Report.TXT")
-                .expect("valid display name"),
-            child_inode_id: InodeId(2),
-            child_kind: loonfs_types::InodeKind::File,
-            child_created_by: actor(),
-            child_created_at_ms: 4_200,
-            revision: Some(crate::test_support::revision_summary()),
+            delta: WalDelta::BindDirentry {
+                parent_inode_id: ROOT_INODE_ID,
+                name_key: NameKey::parse("persisted-key").expect("valid name key"),
+                display_name: loonfs_types::DisplayName::parse("Report.TXT")
+                    .expect("valid display name"),
+                child_inode_id: InodeId(2),
+                child_kind: loonfs_types::InodeKind::File,
+                child_created_by: actor(),
+                child_created_at_ms: 4_200,
+                revision: Some(crate::test_support::revision_summary()),
+            },
         }],
     );
 
@@ -341,18 +343,21 @@ fn maintained_indexes_track_bind_unbind_rename_and_tombstone() {
         &commit_id(3),
         &actor(),
         4_200,
-        &[WalDelta::UnbindDirentry {
+        &[WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index: 0,
-            parent_inode_id: ROOT_INODE_ID,
-            name_key: NameKey::parse("docs").expect("valid name key"),
-            display_name: loonfs_types::DisplayName::parse("docs").expect("valid display name"),
-            child_inode_id: InodeId(2),
-            child_kind: loonfs_types::InodeKind::Directory,
-            child_created_by: actor(),
-            child_created_at_ms: 4_200,
-            target: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(1),
-                delta_index: 0,
+            delta: WalDelta::UnbindDirentry {
+                parent_inode_id: ROOT_INODE_ID,
+                name_key: NameKey::parse("docs").expect("valid name key"),
+                display_name: loonfs_types::DisplayName::parse("docs").expect("valid display name"),
+                child_inode_id: InodeId(2),
+                child_kind: loonfs_types::InodeKind::Directory,
+                child_created_by: actor(),
+                child_created_at_ms: 4_200,
+                target: loonfs_types::format::manifest::DeltaPosition {
+                    seq: CommitSeq(1),
+                    delta_index: 0,
+                },
             },
         }],
     );
@@ -372,16 +377,20 @@ fn maintained_indexes_track_bind_unbind_rename_and_tombstone() {
         &commit_id(4),
         &actor(),
         4_200,
-        &[WalDelta::BindDirentry {
+        &[WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index: 0,
-            parent_inode_id: ROOT_INODE_ID,
-            name_key: NameKey::parse("renamed").expect("valid name key"),
-            display_name: loonfs_types::DisplayName::parse("renamed").expect("valid display name"),
-            child_inode_id: InodeId(2),
-            child_kind: loonfs_types::InodeKind::Directory,
-            child_created_by: actor(),
-            child_created_at_ms: 4_200,
-            revision: None,
+            delta: WalDelta::BindDirentry {
+                parent_inode_id: ROOT_INODE_ID,
+                name_key: NameKey::parse("renamed").expect("valid name key"),
+                display_name: loonfs_types::DisplayName::parse("renamed")
+                    .expect("valid display name"),
+                child_inode_id: InodeId(2),
+                child_kind: loonfs_types::InodeKind::Directory,
+                child_created_by: actor(),
+                child_created_at_ms: 4_200,
+                revision: None,
+            },
         }],
     );
     assert!(metadata_state
@@ -408,11 +417,14 @@ fn maintained_indexes_track_bind_unbind_rename_and_tombstone() {
         &commit_id(5),
         &actor(),
         4_200,
-        &[WalDelta::TombstoneSubtree {
+        &[WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index: 0,
-            root_inode_id: InodeId(2),
-            root_kind: InodeKind::Directory,
-            deleted_binding: deleted_binding(ROOT_INODE_ID, "renamed"),
+            delta: WalDelta::TombstoneSubtree {
+                root_inode_id: InodeId(2),
+                root_kind: InodeKind::Directory,
+                deleted_binding: deleted_binding(ROOT_INODE_ID, "renamed"),
+            },
         }],
     );
     assert!(metadata_state
@@ -607,12 +619,15 @@ fn append_attributes(
     inode_id: InodeId,
     revision: u64,
     attributes: Attributes,
-) -> WalDelta {
-    WalDelta::AppendAttributesRevision {
+) -> WalCommitDelta {
+    WalCommitDelta {
+        semantic_operation_index: 0,
         delta_index,
-        inode_id,
-        attributes_revision_no: AttributesRevisionNo(revision),
-        attributes,
+        delta: WalDelta::AppendAttributesRevision {
+            inode_id,
+            attributes_revision_no: AttributesRevisionNo(revision),
+            attributes,
+        },
     }
 }
 
@@ -761,10 +776,13 @@ fn churned_binding_state() -> MetadataState {
         &commit_id(0),
         &actor(),
         4_200,
-        &[WalDelta::CreateInode {
+        &[WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index: 0,
-            inode_id: ROOT_INODE_ID,
-            inode_kind: InodeKind::Directory,
+            delta: WalDelta::CreateInode {
+                inode_id: ROOT_INODE_ID,
+                inode_kind: InodeKind::Directory,
+            },
         }],
     );
     state.apply_committed_wal_deltas_mut(
@@ -773,39 +791,51 @@ fn churned_binding_state() -> MetadataState {
         &actor(),
         4_200,
         &[
-            WalDelta::CreateInode {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 0,
-                inode_id: InodeId(2),
-                inode_kind: InodeKind::Directory,
+                delta: WalDelta::CreateInode {
+                    inode_id: InodeId(2),
+                    inode_kind: InodeKind::Directory,
+                },
             },
-            WalDelta::BindDirentry {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 1,
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("contested").expect("valid name key"),
-                display_name: loonfs_types::DisplayName::parse("contested")
-                    .expect("valid display name"),
-                child_inode_id: InodeId(2),
-                child_kind: loonfs_types::InodeKind::Directory,
-                child_created_by: actor(),
-                child_created_at_ms: 4_200,
-                revision: None,
+                delta: WalDelta::BindDirentry {
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("contested").expect("valid name key"),
+                    display_name: loonfs_types::DisplayName::parse("contested")
+                        .expect("valid display name"),
+                    child_inode_id: InodeId(2),
+                    child_kind: loonfs_types::InodeKind::Directory,
+                    child_created_by: actor(),
+                    child_created_at_ms: 4_200,
+                    revision: None,
+                },
             },
-            WalDelta::CreateInode {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 2,
-                inode_id: InodeId(4),
-                inode_kind: InodeKind::Directory,
+                delta: WalDelta::CreateInode {
+                    inode_id: InodeId(4),
+                    inode_kind: InodeKind::Directory,
+                },
             },
-            WalDelta::BindDirentry {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 3,
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("deleted").expect("valid name key"),
-                display_name: loonfs_types::DisplayName::parse("deleted")
-                    .expect("valid display name"),
-                child_inode_id: InodeId(4),
-                child_kind: loonfs_types::InodeKind::Directory,
-                child_created_by: actor(),
-                child_created_at_ms: 4_200,
-                revision: None,
+                delta: WalDelta::BindDirentry {
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("deleted").expect("valid name key"),
+                    display_name: loonfs_types::DisplayName::parse("deleted")
+                        .expect("valid display name"),
+                    child_inode_id: InodeId(4),
+                    child_kind: loonfs_types::InodeKind::Directory,
+                    child_created_by: actor(),
+                    child_created_at_ms: 4_200,
+                    revision: None,
+                },
             },
         ],
     );
@@ -815,46 +845,55 @@ fn churned_binding_state() -> MetadataState {
         &actor(),
         4_200,
         &[
-            WalDelta::UnbindDirentry {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 0,
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("contested").expect("valid name key"),
-                display_name: loonfs_types::DisplayName::parse("contested")
-                    .expect("valid display name"),
-                child_inode_id: InodeId(2),
-                child_kind: loonfs_types::InodeKind::Directory,
-                child_created_by: actor(),
-                child_created_at_ms: 4_200,
-                target: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(1),
-                    delta_index: 1,
+                delta: WalDelta::UnbindDirentry {
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("contested").expect("valid name key"),
+                    display_name: loonfs_types::DisplayName::parse("contested")
+                        .expect("valid display name"),
+                    child_inode_id: InodeId(2),
+                    child_kind: loonfs_types::InodeKind::Directory,
+                    child_created_by: actor(),
+                    child_created_at_ms: 4_200,
+                    target: loonfs_types::format::manifest::DeltaPosition {
+                        seq: CommitSeq(1),
+                        delta_index: 1,
+                    },
                 },
             },
-            WalDelta::BindDirentry {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 1,
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("renamed-away").expect("valid name key"),
-                display_name: loonfs_types::DisplayName::parse("renamed-away")
-                    .expect("valid display name"),
-                child_inode_id: InodeId(2),
-                child_kind: loonfs_types::InodeKind::Directory,
-                child_created_by: actor(),
-                child_created_at_ms: 4_200,
-                revision: None,
+                delta: WalDelta::BindDirentry {
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("renamed-away").expect("valid name key"),
+                    display_name: loonfs_types::DisplayName::parse("renamed-away")
+                        .expect("valid display name"),
+                    child_inode_id: InodeId(2),
+                    child_kind: loonfs_types::InodeKind::Directory,
+                    child_created_by: actor(),
+                    child_created_at_ms: 4_200,
+                    revision: None,
+                },
             },
-            WalDelta::UnbindDirentry {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 2,
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("deleted").expect("valid name key"),
-                display_name: loonfs_types::DisplayName::parse("deleted")
-                    .expect("valid display name"),
-                child_inode_id: InodeId(4),
-                child_kind: loonfs_types::InodeKind::Directory,
-                child_created_by: actor(),
-                child_created_at_ms: 4_200,
-                target: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(1),
-                    delta_index: 3,
+                delta: WalDelta::UnbindDirentry {
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("deleted").expect("valid name key"),
+                    display_name: loonfs_types::DisplayName::parse("deleted")
+                        .expect("valid display name"),
+                    child_inode_id: InodeId(4),
+                    child_kind: loonfs_types::InodeKind::Directory,
+                    child_created_by: actor(),
+                    child_created_at_ms: 4_200,
+                    target: loonfs_types::format::manifest::DeltaPosition {
+                        seq: CommitSeq(1),
+                        delta_index: 3,
+                    },
                 },
             },
         ],
@@ -865,22 +904,28 @@ fn churned_binding_state() -> MetadataState {
         &actor(),
         4_200,
         &[
-            WalDelta::CreateInode {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 0,
-                inode_id: InodeId(3),
-                inode_kind: InodeKind::Directory,
+                delta: WalDelta::CreateInode {
+                    inode_id: InodeId(3),
+                    inode_kind: InodeKind::Directory,
+                },
             },
-            WalDelta::BindDirentry {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 1,
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("contested").expect("valid name key"),
-                display_name: loonfs_types::DisplayName::parse("contested")
-                    .expect("valid display name"),
-                child_inode_id: InodeId(3),
-                child_kind: loonfs_types::InodeKind::Directory,
-                child_created_by: actor(),
-                child_created_at_ms: 4_200,
-                revision: None,
+                delta: WalDelta::BindDirentry {
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("contested").expect("valid name key"),
+                    display_name: loonfs_types::DisplayName::parse("contested")
+                        .expect("valid display name"),
+                    child_inode_id: InodeId(3),
+                    child_kind: loonfs_types::InodeKind::Directory,
+                    child_created_by: actor(),
+                    child_created_at_ms: 4_200,
+                    revision: None,
+                },
             },
         ],
     );
@@ -996,22 +1041,28 @@ async fn view_binding_lookups_match_a_row_scan_at_every_seq() {
         &actor(),
         4_200,
         &[
-            WalDelta::CreateInode {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 0,
-                inode_id: InodeId(5),
-                inode_kind: InodeKind::Directory,
+                delta: WalDelta::CreateInode {
+                    inode_id: InodeId(5),
+                    inode_kind: InodeKind::Directory,
+                },
             },
-            WalDelta::BindDirentry {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 1,
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: name_key("deleted"),
-                display_name: loonfs_types::DisplayName::parse("deleted")
-                    .expect("valid display name"),
-                child_inode_id: InodeId(5),
-                child_kind: InodeKind::Directory,
-                child_created_by: actor(),
-                child_created_at_ms: 4_200,
-                revision: None,
+                delta: WalDelta::BindDirentry {
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: name_key("deleted"),
+                    display_name: loonfs_types::DisplayName::parse("deleted")
+                        .expect("valid display name"),
+                    child_inode_id: InodeId(5),
+                    child_kind: InodeKind::Directory,
+                    child_created_by: actor(),
+                    child_created_at_ms: 4_200,
+                    revision: None,
+                },
             },
         ],
     );

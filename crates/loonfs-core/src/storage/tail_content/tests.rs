@@ -49,8 +49,8 @@ fn piece_commit(reference: &ContentRef, offset: u64, bytes: Vec<u8>, seq: u64) -
         merge: None,
         deltas: vec![WalCommitDelta {
             semantic_operation_index: 0,
+            delta_index: 0,
             delta: crate::test_support::file_revision_delta(
-                0,
                 InodeId(2),
                 RevisionNo(seq),
                 reference.clone(),

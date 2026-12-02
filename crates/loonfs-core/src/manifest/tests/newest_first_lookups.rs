@@ -126,15 +126,13 @@ async fn append_whole_state_revisions<S: ObjectStore + ?Sized>(
     )]))
     .expect("access grants");
     let mut deltas = Vec::new();
-    for (inode_id, delta_index) in inodes.iter().zip((0_u32..).step_by(2)) {
+    for inode_id in inodes {
         deltas.push(WalDelta::AppendAttributesRevision {
-            delta_index,
             inode_id: *inode_id,
             attributes_revision_no: AttributesRevisionNo(revision),
             attributes: owner.clone(),
         });
         deltas.push(WalDelta::AppendAccessRevision {
-            delta_index: delta_index + 1,
             inode_id: *inode_id,
             access_revision_no: AccessRevisionNo(revision),
             boundary: false,

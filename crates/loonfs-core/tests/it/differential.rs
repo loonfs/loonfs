@@ -26,7 +26,7 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_objectstore::ObjectStoreExtension;
 use loonfs_types::format::manifest::{DeletedBinding, DeltaPosition, MetadataRow, RevisionSummary};
 use loonfs_types::format::wal::decode_wal_object_envelope_zstd;
-use loonfs_types::format::wal::WalDelta;
+use loonfs_types::format::wal::{WalCommitDelta, WalDelta};
 use loonfs_types::{
     AbsolutePath, AccessGrants, AccessRevisionNo, ActorId, AttributeKey, AttributeValue,
     Attributes, AttributesRevisionNo, Checksum, CommitId, CommitSeq, ContentId, ContentRef,
@@ -238,12 +238,15 @@ fn create_directory(
     parent_inode_id: InodeId,
     display_name: &str,
     created_in: usize,
-) -> Vec<WalDelta> {
+) -> Vec<WalCommitDelta> {
     vec![
-        WalDelta::CreateInode {
+        WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index,
-            inode_id,
-            inode_kind: InodeKind::Directory,
+            delta: WalDelta::CreateInode {
+                inode_id,
+                inode_kind: InodeKind::Directory,
+            },
         },
         bind(
             delta_index.saturating_add(1),
@@ -263,12 +266,15 @@ fn create_file(
     display_name: &str,
     content_ref: ContentRef,
     created_in: usize,
-) -> Vec<WalDelta> {
+) -> Vec<WalCommitDelta> {
     vec![
-        WalDelta::CreateInode {
+        WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index,
-            inode_id,
-            inode_kind: InodeKind::File,
+            delta: WalDelta::CreateInode {
+                inode_id,
+                inode_kind: InodeKind::File,
+            },
         },
         bind(
             delta_index.saturating_add(1),
@@ -292,7 +298,7 @@ fn append_revision(
     inode_id: InodeId,
     revision_no: RevisionNo,
     content_ref: ContentRef,
-) -> Vec<WalDelta> {
+) -> Vec<WalCommitDelta> {
     vec![revision(delta_index, inode_id, revision_no, content_ref)]
 }
 
@@ -302,21 +308,24 @@ fn revision(
     inode_id: InodeId,
     revision_no: RevisionNo,
     content_ref: ContentRef,
-) -> WalDelta {
+) -> WalCommitDelta {
     let (child_created_by, child_created_at_ms) = commit_attribution(0);
-    WalDelta::AppendFileRevision {
+    WalCommitDelta {
+        semantic_operation_index: 0,
         delta_index,
-        inode_id,
-        parent_inode_id: ROOT_INODE_ID,
-        name_key: name_key("edge-filled-at-replay"),
-        display_name: DisplayName::parse("edge-filled-at-replay").expect("valid display name"),
-        bind_position: position(0, 0),
-        child_created_by,
-        child_created_at_ms,
-        revision_no,
-        content_ref,
-        layout: None,
-        append_offset: None,
+        delta: WalDelta::AppendFileRevision {
+            inode_id,
+            parent_inode_id: ROOT_INODE_ID,
+            name_key: name_key("edge-filled-at-replay"),
+            display_name: DisplayName::parse("edge-filled-at-replay").expect("valid display name"),
+            bind_position: position(0, 0),
+            child_created_by,
+            child_created_at_ms,
+            revision_no,
+            content_ref,
+            layout: None,
+            append_offset: None,
+        },
     }
 }
 
@@ -338,8 +347,8 @@ struct RevisionEdge {
 /// function. Commit `index` is at sequence `index + 1`, as
 /// [`assert_attributed_commits_match_model`] replays it.
 fn with_edges_and_revisions(
-    commits: Vec<(ActorId, u64, Vec<WalDelta>)>,
-) -> Vec<(ActorId, u64, Vec<WalDelta>)> {
+    commits: Vec<(ActorId, u64, Vec<WalCommitDelta>)>,
+) -> Vec<(ActorId, u64, Vec<WalCommitDelta>)> {
     let mut edges: HashMap<InodeId, RevisionEdge> = HashMap::new();
     let mut summaries: HashMap<InodeId, RevisionSummary> = HashMap::new();
     commits
@@ -362,7 +371,7 @@ fn with_edges_and_revisions(
                     revision_no,
                     content_ref,
                     ..
-                } = delta
+                } = &delta.delta
                 {
                     created
                         .entry(*inode_id)
@@ -370,9 +379,8 @@ fn with_edges_and_revisions(
                 }
             }
             for delta in &mut deltas {
-                match delta {
+                match &mut delta.delta {
                     WalDelta::BindDirentry {
-                        delta_index,
                         parent_inode_id,
                         name_key,
                         display_name,
@@ -394,7 +402,7 @@ fn with_edges_and_revisions(
                                 parent_inode_id: *parent_inode_id,
                                 name_key: name_key.clone(),
                                 display_name: display_name.clone(),
-                                bind_position: position(seq, *delta_index),
+                                bind_position: position(seq, delta.delta_index),
                                 child_created_by: child_created_by.clone(),
                                 child_created_at_ms: *child_created_at_ms,
                             },
@@ -442,18 +450,21 @@ fn bind(
     parent_inode_id: InodeId,
     display_name: &str,
     created_in: usize,
-) -> WalDelta {
+) -> WalCommitDelta {
     let (child_created_by, child_created_at_ms) = commit_attribution(created_in);
-    WalDelta::BindDirentry {
+    WalCommitDelta {
+        semantic_operation_index: 0,
         delta_index,
-        parent_inode_id,
-        name_key: name_key(display_name),
-        display_name: DisplayName::parse(display_name).expect("valid display name"),
-        child_inode_id: inode_id,
-        child_kind: kind,
-        child_created_by,
-        child_created_at_ms,
-        revision: None,
+        delta: WalDelta::BindDirentry {
+            parent_inode_id,
+            name_key: name_key(display_name),
+            display_name: DisplayName::parse(display_name).expect("valid display name"),
+            child_inode_id: inode_id,
+            child_kind: kind,
+            child_created_by,
+            child_created_at_ms,
+            revision: None,
+        },
     }
 }
 
@@ -467,18 +478,21 @@ fn unbind(
     display_name: &str,
     bound_at: DeltaPosition,
     created_in: usize,
-) -> WalDelta {
+) -> WalCommitDelta {
     let (child_created_by, child_created_at_ms) = commit_attribution(created_in);
-    WalDelta::UnbindDirentry {
+    WalCommitDelta {
+        semantic_operation_index: 0,
         delta_index,
-        parent_inode_id,
-        name_key: name_key(display_name),
-        display_name: DisplayName::parse(display_name).expect("valid display name"),
-        child_inode_id: inode_id,
-        child_kind: kind,
-        child_created_by,
-        child_created_at_ms,
-        target: bound_at,
+        delta: WalDelta::UnbindDirentry {
+            parent_inode_id,
+            name_key: name_key(display_name),
+            display_name: DisplayName::parse(display_name).expect("valid display name"),
+            child_inode_id: inode_id,
+            child_kind: kind,
+            child_created_by,
+            child_created_at_ms,
+            target: bound_at,
+        },
     }
 }
 
@@ -492,7 +506,7 @@ fn delete(
     display_name: &str,
     bound_at: DeltaPosition,
     created_in: usize,
-) -> Vec<WalDelta> {
+) -> Vec<WalCommitDelta> {
     vec![
         unbind(
             delta_index,
@@ -503,14 +517,17 @@ fn delete(
             bound_at,
             created_in,
         ),
-        WalDelta::TombstoneSubtree {
+        WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index: delta_index.saturating_add(1),
-            root_inode_id: inode_id,
-            root_kind: kind,
-            deleted_binding: DeletedBinding {
-                parent_inode_id,
-                name_key: name_key(display_name),
-                display_name: DisplayName::parse(display_name).expect("valid display name"),
+            delta: WalDelta::TombstoneSubtree {
+                root_inode_id: inode_id,
+                root_kind: kind,
+                deleted_binding: DeletedBinding {
+                    parent_inode_id,
+                    name_key: name_key(display_name),
+                    display_name: DisplayName::parse(display_name).expect("valid display name"),
+                },
             },
         },
     ]
@@ -535,12 +552,15 @@ fn update_attributes(
     inode_id: InodeId,
     revision: u64,
     attributes: Attributes,
-) -> Vec<WalDelta> {
-    vec![WalDelta::AppendAttributesRevision {
+) -> Vec<WalCommitDelta> {
+    vec![WalCommitDelta {
+        semantic_operation_index: 0,
         delta_index,
-        inode_id,
-        attributes_revision_no: AttributesRevisionNo(revision),
-        attributes,
+        delta: WalDelta::AppendAttributesRevision {
+            inode_id,
+            attributes_revision_no: AttributesRevisionNo(revision),
+            attributes,
+        },
     }]
 }
 
@@ -550,13 +570,16 @@ fn update_access(
     revision: u64,
     boundary: bool,
     grants: AccessGrants,
-) -> Vec<WalDelta> {
-    vec![WalDelta::AppendAccessRevision {
+) -> Vec<WalCommitDelta> {
+    vec![WalCommitDelta {
+        semantic_operation_index: 0,
         delta_index,
-        inode_id,
-        access_revision_no: AccessRevisionNo(revision),
-        boundary,
-        grants,
+        delta: WalDelta::AppendAccessRevision {
+            inode_id,
+            access_revision_no: AccessRevisionNo(revision),
+            boundary,
+            grants,
+        },
     }]
 }
 
@@ -570,12 +593,15 @@ fn restore_deleted(
     display_name: &str,
     target: DeltaPosition,
     created_in: usize,
-) -> Vec<WalDelta> {
+) -> Vec<WalCommitDelta> {
     vec![
-        WalDelta::RevokeSubtreeTombstone {
+        WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index,
-            root_inode_id: inode_id,
-            target,
+            delta: WalDelta::RevokeSubtreeTombstone {
+                root_inode_id: inode_id,
+                target,
+            },
         },
         bind(
             delta_index.saturating_add(1),
@@ -1240,11 +1266,7 @@ async fn planned_appends_match_the_model() {
             (
                 record.committed_by.clone(),
                 record.committed_at_ms,
-                record
-                    .deltas
-                    .iter()
-                    .map(|delta| delta.delta.clone())
-                    .collect::<Vec<_>>(),
+                record.deltas.clone(),
             )
         }));
     }
@@ -1343,18 +1365,14 @@ async fn planned_appends_to_a_crc_base_match_the_model() {
             (
                 record.committed_by.clone(),
                 record.committed_at_ms,
-                record
-                    .deltas
-                    .iter()
-                    .map(|delta| delta.delta.clone())
-                    .collect::<Vec<_>>(),
+                record.deltas.clone(),
             )
         }));
     }
     let published: Vec<_> = commits
         .iter()
         .flat_map(|(_, _, deltas)| deltas)
-        .filter_map(|delta| match delta {
+        .filter_map(|delta| match &delta.delta {
             WalDelta::AppendFileRevision { content_ref, .. } => {
                 Some((content_ref.size_bytes, content_ref.checksum.clone()))
             }
@@ -1586,18 +1604,13 @@ async fn assert_head_reads_match_model(
     let mut model =
         loonfs_model::bootstrap_metadata_state(context.read_basis().head().created_at_ms);
     for commit in &commits {
-        let deltas: Vec<_> = commit
-            .deltas
-            .iter()
-            .map(|delta| delta.delta.clone())
-            .collect();
         model = model
             .apply_committed_wal_deltas(
                 commit.committed_seq,
                 &commit.commit_id,
                 &commit.committed_by,
                 commit.committed_at_ms,
-                &deltas,
+                &commit.deltas,
             )
             .expect("the scenario should keep the model's binding rules");
     }
@@ -1759,10 +1772,13 @@ fn core_bootstrap_state() -> CoreMetadataState {
         &loonfs_types::format::control::genesis_commit_id(),
         &ActorId::loonfs(),
         4_000,
-        &[WalDelta::CreateInode {
+        &[WalCommitDelta {
+            semantic_operation_index: 0,
             delta_index: 0,
-            inode_id: ROOT_INODE_ID,
-            inode_kind: InodeKind::Directory,
+            delta: WalDelta::CreateInode {
+                inode_id: ROOT_INODE_ID,
+                inode_kind: InodeKind::Directory,
+            },
         }],
     )
 }
@@ -1771,7 +1787,10 @@ fn model_bootstrap_state() -> ModelMetadataState {
     loonfs_model::bootstrap_metadata_state(4_000)
 }
 
-fn assert_core_matches_model(paths: &[&str], commits: &[Vec<WalDelta>]) -> ModelMetadataState {
+fn assert_core_matches_model(
+    paths: &[&str],
+    commits: &[Vec<WalCommitDelta>],
+) -> ModelMetadataState {
     let commits: Vec<_> = commits
         .iter()
         .enumerate()
@@ -1787,9 +1806,14 @@ fn assert_core_matches_model(paths: &[&str], commits: &[Vec<WalDelta>]) -> Model
 /// answers and their rows, and returns the model's final state.
 fn assert_attributed_commits_match_model(
     paths: &[&str],
-    commits: &[(ActorId, u64, Vec<WalDelta>)],
+    commits: &[(ActorId, u64, Vec<WalCommitDelta>)],
 ) -> ModelMetadataState {
-    let questions = Questions::new(paths, commits.iter().flat_map(|(_, _, deltas)| deltas));
+    let questions = Questions::new(
+        paths,
+        commits
+            .iter()
+            .flat_map(|(_, _, deltas)| deltas.iter().map(|delta| &delta.delta)),
+    );
     let mut core_state = core_bootstrap_state();
     let mut model_state = model_bootstrap_state();
 

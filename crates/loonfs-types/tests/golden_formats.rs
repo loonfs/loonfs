@@ -267,16 +267,16 @@ fn sample_wal_payload() -> WalObjectPayload {
     let deltas = vec![
         WalCommitDelta {
             semantic_operation_index: 0,
+            delta_index: 0,
             delta: WalDelta::CreateInode {
-                delta_index: 0,
                 inode_id: InodeId(7),
                 inode_kind: InodeKind::Directory,
             },
         },
         WalCommitDelta {
             semantic_operation_index: 0,
+            delta_index: 1,
             delta: WalDelta::BindDirentry {
-                delta_index: 1,
                 parent_inode_id: ROOT_INODE_ID,
                 name_key: NameKey::parse("docs").expect("valid name key"),
                 display_name: loonfs_types::DisplayName::parse("Docs").expect("valid display name"),
@@ -289,8 +289,8 @@ fn sample_wal_payload() -> WalObjectPayload {
         },
         WalCommitDelta {
             semantic_operation_index: 1,
+            delta_index: 2,
             delta: WalDelta::UnbindDirentry {
-                delta_index: 2,
                 parent_inode_id: ROOT_INODE_ID,
                 name_key: NameKey::parse("old.txt").expect("valid name key"),
                 display_name: loonfs_types::DisplayName::parse("Old.txt")
@@ -307,8 +307,8 @@ fn sample_wal_payload() -> WalObjectPayload {
         },
         WalCommitDelta {
             semantic_operation_index: 2,
+            delta_index: 3,
             delta: WalDelta::AppendFileRevision {
-                delta_index: 3,
                 inode_id: InodeId(5),
                 parent_inode_id: loonfs_types::ROOT_INODE_ID,
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
@@ -337,8 +337,8 @@ fn sample_wal_payload() -> WalObjectPayload {
         },
         WalCommitDelta {
             semantic_operation_index: 3,
+            delta_index: 4,
             delta: WalDelta::TombstoneSubtree {
-                delta_index: 4,
                 root_inode_id: InodeId(9),
                 root_kind: InodeKind::File,
                 deleted_binding: DeletedBinding {
@@ -351,8 +351,8 @@ fn sample_wal_payload() -> WalObjectPayload {
         },
         WalCommitDelta {
             semantic_operation_index: 4,
+            delta_index: 5,
             delta: WalDelta::AppendAttributesRevision {
-                delta_index: 5,
                 inode_id: InodeId(5),
                 attributes_revision_no: AttributesRevisionNo(2),
                 attributes: sample_attributes(),
@@ -360,8 +360,8 @@ fn sample_wal_payload() -> WalObjectPayload {
         },
         WalCommitDelta {
             semantic_operation_index: 5,
+            delta_index: 6,
             delta: WalDelta::AppendAccessRevision {
-                delta_index: 6,
                 inode_id: InodeId(5),
                 access_revision_no: AccessRevisionNo(1),
                 boundary: true,
@@ -370,8 +370,8 @@ fn sample_wal_payload() -> WalObjectPayload {
         },
         WalCommitDelta {
             semantic_operation_index: 6,
+            delta_index: 7,
             delta: WalDelta::AppendFileRevision {
-                delta_index: 7,
                 inode_id: InodeId(6),
                 parent_inode_id: loonfs_types::ROOT_INODE_ID,
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
@@ -400,8 +400,8 @@ fn sample_wal_payload() -> WalObjectPayload {
         },
         WalCommitDelta {
             semantic_operation_index: 7,
+            delta_index: 8,
             delta: WalDelta::BindDirentry {
-                delta_index: 8,
                 parent_inode_id: ROOT_INODE_ID,
                 name_key: NameKey::parse("report.txt").expect("valid name key"),
                 display_name: loonfs_types::DisplayName::parse("Report.txt")
@@ -477,8 +477,8 @@ fn sample_wal_inline_content_payload() -> WalObjectPayload {
     );
     commits_mut(&mut payload)[0].deltas.push(WalCommitDelta {
         semantic_operation_index: 5,
+        delta_index: 6,
         delta: WalDelta::AppendFileRevision {
-            delta_index: 6,
             inode_id: InodeId(6),
             parent_inode_id: loonfs_types::ROOT_INODE_ID,
             name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
@@ -497,8 +497,8 @@ fn sample_wal_inline_content_payload() -> WalObjectPayload {
     });
     commits_mut(&mut payload)[0].deltas.push(WalCommitDelta {
         semantic_operation_index: 6,
+        delta_index: 7,
         delta: WalDelta::AppendFileRevision {
-            delta_index: 7,
             inode_id: InodeId(7),
             parent_inode_id: loonfs_types::ROOT_INODE_ID,
             name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
@@ -1645,7 +1645,6 @@ fn wal_delta_decode_rejects_invalid_name_key() {
     // downstream re-validates. Encode a valid bind delta, corrupt the key
     // in the CBOR map, and require the decode to fail.
     let valid = WalDelta::BindDirentry {
-        delta_index: 0,
         parent_inode_id: ROOT_INODE_ID,
         name_key: name_key("docs"),
         display_name: loonfs_types::DisplayName::parse("Docs").expect("valid display name"),
@@ -1758,8 +1757,8 @@ fn wal_decode_rejects_unknown_fields_inside_tombstone_deltas() {
     let envelope = wal_payload_with_deltas(vec![
         WalCommitDelta {
             semantic_operation_index: 0,
+            delta_index: 0,
             delta: WalDelta::TombstoneSubtree {
-                delta_index: 0,
                 root_inode_id: InodeId(9),
                 root_kind: InodeKind::File,
                 deleted_binding: DeletedBinding {
@@ -1772,8 +1771,8 @@ fn wal_decode_rejects_unknown_fields_inside_tombstone_deltas() {
         },
         WalCommitDelta {
             semantic_operation_index: 1,
+            delta_index: 1,
             delta: WalDelta::RevokeSubtreeTombstone {
-                delta_index: 1,
                 root_inode_id: InodeId(9),
                 target: DeltaPosition {
                     seq: CommitSeq(1),
@@ -1816,8 +1815,8 @@ fn wal_decode_rejects_unknown_fields_inside_a_merge_record() {
 fn wal_decode_rejects_a_tombstone_delta_without_the_root_kind() {
     let envelope = wal_payload_with_deltas(vec![WalCommitDelta {
         semantic_operation_index: 0,
+        delta_index: 0,
         delta: WalDelta::TombstoneSubtree {
-            delta_index: 0,
             root_inode_id: InodeId(9),
             root_kind: InodeKind::File,
             deleted_binding: DeletedBinding {
@@ -2024,7 +2023,6 @@ fn wal_delta_wire_tags_match_spec_names() {
     let cases = [
         (
             serde_json::to_value(WalDelta::CreateInode {
-                delta_index: 0,
                 inode_id: ROOT_INODE_ID,
                 inode_kind: InodeKind::Directory,
             }),
@@ -2032,7 +2030,6 @@ fn wal_delta_wire_tags_match_spec_names() {
         ),
         (
             serde_json::to_value(WalDelta::BindDirentry {
-                delta_index: 0,
                 parent_inode_id: ROOT_INODE_ID,
                 name_key: NameKey::parse("a").expect("valid name key"),
                 display_name: loonfs_types::DisplayName::parse("a").expect("valid display name"),
@@ -2046,7 +2043,6 @@ fn wal_delta_wire_tags_match_spec_names() {
         ),
         (
             serde_json::to_value(WalDelta::UnbindDirentry {
-                delta_index: 0,
                 parent_inode_id: ROOT_INODE_ID,
                 name_key: NameKey::parse("a").expect("valid name key"),
                 display_name: loonfs_types::DisplayName::parse("a").expect("valid display name"),
@@ -2063,7 +2059,6 @@ fn wal_delta_wire_tags_match_spec_names() {
         ),
         (
             serde_json::to_value(WalDelta::AppendFileRevision {
-                delta_index: 0,
                 inode_id: InodeId(2),
                 parent_inode_id: loonfs_types::ROOT_INODE_ID,
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
@@ -2083,7 +2078,6 @@ fn wal_delta_wire_tags_match_spec_names() {
         ),
         (
             serde_json::to_value(WalDelta::TombstoneSubtree {
-                delta_index: 0,
                 root_inode_id: InodeId(2),
                 root_kind: InodeKind::File,
                 deleted_binding: DeletedBinding {
@@ -2097,7 +2091,6 @@ fn wal_delta_wire_tags_match_spec_names() {
         ),
         (
             serde_json::to_value(WalDelta::RevokeSubtreeTombstone {
-                delta_index: 0,
                 root_inode_id: InodeId(2),
                 target: DeltaPosition {
                     seq: CommitSeq(1),
@@ -2108,7 +2101,6 @@ fn wal_delta_wire_tags_match_spec_names() {
         ),
         (
             serde_json::to_value(WalDelta::AppendAttributesRevision {
-                delta_index: 0,
                 inode_id: InodeId(2),
                 attributes_revision_no: AttributesRevisionNo(1),
                 attributes: Attributes::default(),
@@ -2117,7 +2109,6 @@ fn wal_delta_wire_tags_match_spec_names() {
         ),
         (
             serde_json::to_value(WalDelta::AppendAccessRevision {
-                delta_index: 0,
                 inode_id: InodeId(2),
                 access_revision_no: AccessRevisionNo(1),
                 boundary: false,
@@ -2315,16 +2306,16 @@ fn sample_commit_row() -> MetadataRow {
         deltas: vec![
             WalCommitDelta {
                 semantic_operation_index: 0,
+                delta_index: 0,
                 delta: WalDelta::CreateInode {
-                    delta_index: 0,
                     inode_id: InodeId(2),
                     inode_kind: InodeKind::Directory,
                 },
             },
             WalCommitDelta {
                 semantic_operation_index: 0,
+                delta_index: 1,
                 delta: WalDelta::BindDirentry {
-                    delta_index: 1,
                     parent_inode_id: ROOT_INODE_ID,
                     name_key: name_key("reports"),
                     display_name: loonfs_types::DisplayName::parse("Reports")

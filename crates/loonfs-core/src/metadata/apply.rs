@@ -7,7 +7,7 @@ use super::{
     TombstoneRowAction,
 };
 use loonfs_types::format::manifest::{DeltaPosition, DirentryBindingState, RevisionSummary};
-use loonfs_types::format::wal::{WalCommitPayload, WalDelta};
+use loonfs_types::format::wal::{WalCommitDelta, WalCommitPayload, WalDelta};
 use loonfs_types::{ActorId, CommitId, CommitSeq, InodeKind};
 
 impl MetadataState {
@@ -17,7 +17,7 @@ impl MetadataState {
         commit_id: &CommitId,
         actor: &ActorId,
         committed_at_ms: u64,
-        deltas: &[WalDelta],
+        deltas: &[WalCommitDelta],
     ) -> MetadataState {
         let mut metadata_state = self.clone();
         metadata_state.apply_committed_wal_deltas_mut(
@@ -36,7 +36,7 @@ impl MetadataState {
         commit_id: &CommitId,
         actor: &ActorId,
         committed_at_ms: u64,
-        deltas: &[WalDelta],
+        deltas: &[WalCommitDelta],
     ) {
         for delta in deltas {
             self.apply_committed_wal_delta_mut(
@@ -63,11 +63,11 @@ impl MetadataState {
         commit_id: &CommitId,
         actor: &ActorId,
         committed_at_ms: u64,
-        delta: &WalDelta,
+        delta: &WalCommitDelta,
     ) {
-        match delta {
+        let delta_index = delta.delta_index;
+        match &delta.delta {
             WalDelta::CreateInode {
-                delta_index: _,
                 inode_id,
                 inode_kind,
             } => {
@@ -81,7 +81,6 @@ impl MetadataState {
                 });
             }
             WalDelta::BindDirentry {
-                delta_index,
                 parent_inode_id,
                 name_key,
                 display_name,
@@ -99,13 +98,13 @@ impl MetadataState {
                     child_created_by: child_created_by.clone(),
                     child_created_at_ms: *child_created_at_ms,
                     committed_seq,
-                    delta_index: *delta_index,
+                    delta_index,
                     commit_id: commit_id.clone(),
                     committed_by: actor.clone(),
                     committed_at_ms,
                     bind_position: DeltaPosition {
                         seq: committed_seq,
-                        delta_index: *delta_index,
+                        delta_index,
                     },
                     state: DirentryBindingState::Bound {
                         display_name: display_name.clone(),
@@ -114,7 +113,6 @@ impl MetadataState {
                 });
             }
             WalDelta::UnbindDirentry {
-                delta_index,
                 parent_inode_id,
                 name_key,
                 child_inode_id,
@@ -132,7 +130,7 @@ impl MetadataState {
                     child_created_by: child_created_by.clone(),
                     child_created_at_ms: *child_created_at_ms,
                     committed_seq,
-                    delta_index: *delta_index,
+                    delta_index,
                     commit_id: commit_id.clone(),
                     committed_by: actor.clone(),
                     committed_at_ms,
@@ -141,7 +139,6 @@ impl MetadataState {
                 });
             }
             WalDelta::AppendFileRevision {
-                delta_index,
                 inode_id,
                 parent_inode_id,
                 name_key,
@@ -169,7 +166,7 @@ impl MetadataState {
                     commit_id: commit_id.clone(),
                     committed_at_ms,
                     committed_by: actor.clone(),
-                    delta_index: *delta_index,
+                    delta_index,
                     content_ref: content_ref.clone(),
                 });
                 // The summary row of the file's edge, which the slot index
@@ -182,7 +179,7 @@ impl MetadataState {
                     child_created_by: child_created_by.clone(),
                     child_created_at_ms: *child_created_at_ms,
                     committed_seq,
-                    delta_index: *delta_index,
+                    delta_index,
                     commit_id: commit_id.clone(),
                     committed_by: actor.clone(),
                     committed_at_ms,
@@ -199,7 +196,6 @@ impl MetadataState {
                 });
             }
             WalDelta::TombstoneSubtree {
-                delta_index,
                 root_inode_id,
                 root_kind,
                 deleted_binding,
@@ -207,7 +203,7 @@ impl MetadataState {
                 self.push_subtree_tombstone_record(SubtreeTombstoneRecord {
                     root_inode_id: *root_inode_id,
                     committed_seq,
-                    delta_index: *delta_index,
+                    delta_index,
                     commit_id: commit_id.clone(),
                     committed_at_ms,
                     committed_by: actor.clone(),
@@ -218,14 +214,13 @@ impl MetadataState {
                 });
             }
             WalDelta::RevokeSubtreeTombstone {
-                delta_index,
                 root_inode_id,
                 target,
             } => {
                 self.push_subtree_tombstone_record(SubtreeTombstoneRecord {
                     root_inode_id: *root_inode_id,
                     committed_seq,
-                    delta_index: *delta_index,
+                    delta_index,
                     commit_id: commit_id.clone(),
                     committed_at_ms,
                     committed_by: actor.clone(),
@@ -233,7 +228,6 @@ impl MetadataState {
                 });
             }
             WalDelta::AppendAttributesRevision {
-                delta_index,
                 inode_id,
                 attributes_revision_no,
                 attributes,
@@ -243,14 +237,13 @@ impl MetadataState {
                     attributes_revision_no: *attributes_revision_no,
                     committed_seq,
                     commit_id: commit_id.clone(),
-                    delta_index: *delta_index,
+                    delta_index,
                     committed_by: actor.clone(),
                     committed_at_ms,
                     attributes: attributes.clone(),
                 });
             }
             WalDelta::AppendAccessRevision {
-                delta_index,
                 inode_id,
                 access_revision_no,
                 boundary,
@@ -261,7 +254,7 @@ impl MetadataState {
                     access_revision_no: *access_revision_no,
                     committed_seq,
                     commit_id: commit_id.clone(),
-                    delta_index: *delta_index,
+                    delta_index,
                     committed_by: actor.clone(),
                     committed_at_ms,
                     boundary: *boundary,
@@ -278,7 +271,7 @@ impl MetadataState {
                 &record.commit_id,
                 &record.committed_by,
                 record.committed_at_ms,
-                &delta.delta,
+                delta,
             );
         }
         self.push_commit_record(WalCommitPayload {
