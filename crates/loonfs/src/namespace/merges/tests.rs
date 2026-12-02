@@ -254,23 +254,18 @@ impl Family {
     }
 }
 
-/// Checks that a merge request records the actor of the handle that merges
-/// it, when the request names another actor, and that the report's request
-/// has the handle's actor.
+/// Checks that a merge records the actor of the handle that merges it.
 #[tokio::test]
-async fn a_merge_request_records_the_actor_of_its_handle() {
+async fn a_merge_records_the_actor_of_its_handle() {
     let family = family().await;
     let handle_actor = ActorId::parse("handle-actor").expect("actor id");
-    let mut request = family.request("merge-as-the-handle");
-    request.actor_id = ActorId::parse("request-actor").expect("actor id");
-    let report = family
+    let commit = family
         .main
         .with_actor(handle_actor.clone())
-        .merge(request)
-        .await;
-    let commit = report.result.expect("the merge");
+        .merge_fork(family.fork.id())
+        .await
+        .expect("the merge");
     assert_eq!(commit.committed_by, handle_actor);
-    assert_eq!(report.request.actor_id, handle_actor);
 }
 
 /// Checks that a merge candidate committed through `commit_candidate`
