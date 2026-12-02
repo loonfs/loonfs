@@ -168,7 +168,7 @@ impl Fixture {
     async fn compact(&self) {
         let compacted = self
             .service
-            .maintain_metadata_while_due(&MaintenanceCancellation::new())
+            .maintain_metadata(&MaintenanceCancellation::new())
             .await
             .expect("compact");
         assert!(compacted.compaction_units > 0, "{compacted:?}");

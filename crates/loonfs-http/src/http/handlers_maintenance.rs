@@ -123,7 +123,7 @@ pub(super) async fn run_maintenance_job(
                 Context::Service,
                 |namespace| async move {
                     namespace
-                        .maintain_metadata_while_due_with_options(
+                        .maintain_metadata_with_options(
                             &loonfs::MaintenanceCancellation::new(),
                             options,
                         )

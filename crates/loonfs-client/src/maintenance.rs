@@ -158,16 +158,13 @@ impl Client {
     /// Folds the WAL tail when it's due, and compacts metadata until nothing
     /// is due or the job reaches its work limit.
     ///
-    /// See [`Self::maintain_metadata_while_due_with_options`].
-    pub async fn maintain_metadata_while_due(
+    /// See [`Self::maintain_metadata_with_options`].
+    pub async fn maintain_metadata(
         &self,
         namespace_id: &NamespaceId,
     ) -> Result<MetadataMaintenanceResponse> {
-        self.maintain_metadata_while_due_with_options(
-            namespace_id,
-            &MetadataMaintenanceRequest::default(),
-        )
-        .await
+        self.maintain_metadata_with_options(namespace_id, &MetadataMaintenanceRequest::default())
+            .await
     }
 
     /// Folds the WAL tail when it reaches the length that `options` sets, and
@@ -180,7 +177,7 @@ impl Client {
     /// The runtime's options for this job include a compaction policy that
     /// the wire request has no field for, so this method takes the request
     /// body. Retrying this request starts a distinct attempt.
-    pub async fn maintain_metadata_while_due_with_options(
+    pub async fn maintain_metadata_with_options(
         &self,
         namespace_id: &NamespaceId,
         options: &MetadataMaintenanceRequest,

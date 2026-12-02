@@ -167,7 +167,7 @@ pub(crate) fn metadata_options(max_wal_tail_objects: u64) -> MaintainMetadataOpt
 pub(crate) async fn compact_until_done(namespace: &Namespace<Writable>) {
     for _ in 0..2 {
         let report = namespace
-            .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+            .maintain_metadata(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("compact metadata");
         // A tail below the fold thresholds leaves the outcome `due_at` the
@@ -504,10 +504,7 @@ impl TestRuntime {
     ) -> loonfs::Result<MetadataMaintenanceResponse> {
         block_on(
             block_on(self.namespace_writer(namespace_id))?
-                .maintain_metadata_while_due_with_options(
-                    &loonfs::MaintenanceCancellation::new(),
-                    &options,
-                ),
+                .maintain_metadata_with_options(&loonfs::MaintenanceCancellation::new(), &options),
         )
     }
 

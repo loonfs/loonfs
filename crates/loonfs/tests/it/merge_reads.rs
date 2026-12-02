@@ -94,7 +94,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
             .open_namespace(&fork)
             .await
             .expect("open namespace")
-            .maintain_metadata_while_due(&MaintenanceCancellation::new())
+            .maintain_metadata(&MaintenanceCancellation::new())
             .await
             .expect("compact");
         if report.outcome == MetadataMaintenanceOutcome::CaughtUp {

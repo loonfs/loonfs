@@ -281,7 +281,7 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
         .open_namespace(&namespace_id)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due(&MaintenanceCancellation::new())
+        .maintain_metadata(&MaintenanceCancellation::new())
         .await
         .expect("compact");
     assert!(report.compaction_units > 0);

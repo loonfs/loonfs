@@ -48,7 +48,7 @@ impl Scheduler {
         let inner = &self.inner;
         let result = contain(
             writer
-                .maintain_metadata_while_due(&inner.stop)
+                .maintain_metadata(&inner.stop)
                 .map(|result| result.map_err(|error| CallFailure::error(error.code(), error))),
         )
         .await;

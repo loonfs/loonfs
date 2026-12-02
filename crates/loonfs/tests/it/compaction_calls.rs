@@ -108,7 +108,7 @@ async fn a_close_waits_for_a_hosts_compaction_and_cancels_its_unit() {
         .open_namespace(backlog.held.id())
         .await
         .expect("open namespace");
-    let call = handle.maintain_metadata_while_due(&cancellation);
+    let call = handle.maintain_metadata(&cancellation);
     tokio::pin!(call);
     tokio::select! {
         _ = &mut call => panic!("the call finished without reading a segment"),
@@ -146,7 +146,7 @@ async fn a_hosts_call_whose_session_is_fenced_during_its_unit_returns_writer_fen
         .open_namespace(backlog.held.id())
         .await
         .expect("open namespace");
-    let call = handle.maintain_metadata_while_due(&cancellation);
+    let call = handle.maintain_metadata(&cancellation);
     tokio::pin!(call);
     tokio::select! {
         _ = &mut call => panic!("the call finished without reading a segment"),
@@ -199,7 +199,7 @@ async fn a_sessions_fold_runs_while_a_hosts_metadata_call_compacts() {
         .open_namespace(backlog.held.id())
         .await
         .expect("open namespace");
-    let call = namespace_2.maintain_metadata_while_due(&cancellation);
+    let call = namespace_2.maintain_metadata(&cancellation);
     tokio::pin!(call);
     tokio::select! {
         _ = &mut call => panic!("the call finished without reading a segment"),
@@ -256,7 +256,7 @@ async fn two_metadata_calls_plan_their_units_from_each_others_manifests() {
         .open_namespace(namespace_id)
         .await
         .expect("open namespace");
-    let first = namespace_3.maintain_metadata_while_due(&cancellation);
+    let first = namespace_3.maintain_metadata(&cancellation);
     tokio::pin!(first);
     tokio::select! {
         _ = &mut first => panic!("the first call finished without reading a segment"),
@@ -266,7 +266,7 @@ async fn two_metadata_calls_plan_their_units_from_each_others_manifests() {
         .open_namespace(namespace_id)
         .await
         .expect("open namespace");
-    let second = namespace_4.maintain_metadata_while_due(&cancellation);
+    let second = namespace_4.maintain_metadata(&cancellation);
     let release = async {
         for _ in 0..100 {
             tokio::task::yield_now().await;

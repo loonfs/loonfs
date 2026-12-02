@@ -153,7 +153,7 @@ impl GatedRuntime {
                 .open_namespace(&namespace_id)
                 .await
                 .expect("open namespace")
-                .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+                .maintain_metadata(&crate::MaintenanceCancellation::new())
                 .await
                 .expect("compact the delta runs");
         })

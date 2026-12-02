@@ -100,7 +100,7 @@ async fn maintain_metadata(
         .profile
         .target
         .client
-        .maintain_metadata_while_due_with_options(context.namespace(), options)
+        .maintain_metadata_with_options(context.namespace(), options)
         .await
         .map_err(|error| context.fail(error))?;
     Ok(maintenance_ran(

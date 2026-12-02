@@ -63,7 +63,7 @@ async fn read_during_compaction_and_collection(
             .namespace_writer(&namespace)
             .await
             .expect("open namespace")
-            .maintain_metadata_while_due_with_options(
+            .maintain_metadata_with_options(
                 &loonfs::MaintenanceCancellation::new(),
                 &metadata_options(1),
             )
@@ -161,7 +161,7 @@ async fn read_during_compaction_and_collection(
             .namespace_writer(&namespace)
             .await
             .expect("open namespace")
-            .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+            .maintain_metadata(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("compact");
         assert_eq!(
@@ -848,7 +848,7 @@ async fn a_view_at_an_earlier_sequence_reads_that_sequence_until_the_floor_passe
         .namespace_writer(&namespace_id)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due_with_options(
+        .maintain_metadata_with_options(
             &loonfs::MaintenanceCancellation::new(),
             &metadata_options(1),
         )
@@ -894,7 +894,7 @@ async fn a_view_lists_every_retained_revision_with_its_wal_tail() {
         .namespace_writer(&namespace_id)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due_with_options(
+        .maintain_metadata_with_options(
             &loonfs::MaintenanceCancellation::new(),
             &metadata_options(1),
         )
@@ -992,7 +992,7 @@ async fn a_view_below_the_manifest_head_lists_full_pages_of_retained_revisions()
         .namespace_writer(&namespace_id)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due_with_options(
+        .maintain_metadata_with_options(
             &loonfs::MaintenanceCancellation::new(),
             &metadata_options(1),
         )

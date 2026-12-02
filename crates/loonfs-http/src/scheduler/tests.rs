@@ -1240,7 +1240,7 @@ impl SchedulerServer {
             .open_namespace(namespace_id)
             .await
             .expect("open namespace")
-            .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+            .maintain_metadata(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("the metadata call")
             .outcome
