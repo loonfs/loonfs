@@ -15,7 +15,7 @@ The target belongs to the [family group](../specs/glossary.md#family-group) that
 A target row is computable when every field it needs is in a source row at the same or an earlier position that the basis keeps. A field copied from another entity also has to meet rule 5. These kinds of change are computable:
 
 - A new query index. For example, commits keyed by actor (`committed_by`) and then sequence are computed from the `commits` rows, which record both fields.
-- The same rows under a re-spelled key. For example, `revisions` with its counters spelled in hexadecimal is computed from `revisions`, because every key component is a field of the row.
+- The same rows under a re-spelled key. For example, `file_revisions` with its counters spelled in hexadecimal is computed from `file_revisions`, because every key component is a field of the row.
 - A copy added to a family's rows. For example, binding rows that also copy the ID of the commit that created the child are computed by joining the binding families with `inodes` on the child's inode ID. That commit ID can't change, and `inodes` keeps an inode's row for as long as the inode exists (rule 6).
 
 In the last two kinds, the target replaces a source. A backfill can't compute history below the floor that no family kept, such as a file's revisions older than its newest revision at or below the floor. It also can't compute a fact that the planner checked at commit time but no row recorded, such as a request's preconditions (see [Preconditions](../specs/format.md#b3-preconditions)).
