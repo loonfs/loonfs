@@ -693,7 +693,7 @@ async fn an_enable_that_doesnt_build_marks_no_index_work() {
     let (status, body) = send(&router, "POST", &uri, "").await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let entry = sessions.entry(&namespace).expect("the enable's session");
-    assert!(!entry.lock().expect("entry").index_dirty);
+    assert_eq!(entry.lock().expect("entry").index_marks, 0);
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 

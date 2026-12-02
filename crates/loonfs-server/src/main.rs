@@ -148,22 +148,21 @@ async fn serve(config_path: &Path) -> Result<(), Box<dyn Error>> {
     let grep_service = Arc::new(GrepService::new(Arc::new(GrepBlockCache::new(
         DecodedBlockCacheConfig::new(DEFAULT_GREP_BLOCK_CACHE_DECODED_BYTES),
     ))));
-    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
+    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(
+        runtime,
+        Some(grep_indexing),
+    ));
     let scheduler = Scheduler::new(
         SchedulerConfig::default(),
         Arc::clone(&namespaces),
-        Some(grep_indexing.clone()),
         metrics.recorder().as_ref(),
     );
     let state = HttpState::new(
         HttpConfig::new(config.content_token_secret, auth_policy),
         HttpHandles {
-            maintenance: runtime.maintenance(),
-            runtime,
             namespaces,
             direct_transfers,
             grep_service: Some(grep_service),
-            grep_indexing: Some(grep_indexing),
             metrics,
             usage_recorder: None,
         },

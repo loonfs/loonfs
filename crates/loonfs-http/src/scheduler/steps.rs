@@ -153,13 +153,14 @@ impl Scheduler {
     /// Whether index work is pending for a held session at `seq`: this
     /// host builds the grep index, its runtime's writer sessions build (see
     /// [`LoonFs::writer_builds`](loonfs::LoonFs::writer_builds)), and the
-    /// index is marked dirty or the scheduler last brought it up to date at
-    /// another seq.
+    /// scheduler last brought the index up to date at another seq or at
+    /// another count of index marks.
     fn index_pending(&self, held: &HeldNamespace<SchedulerState>, seq: Option<CommitSeq>) -> bool {
         let inner = &self.inner;
         inner.grep.is_some()
             && inner.namespaces.runtime().writer_builds()
-            && (held.index_dirty || held.host_state.indexed_seq != seq)
+            && (held.host_state.indexed_seq != seq
+                || held.host_state.indexed_marks != held.index_marks)
     }
 
     /// Whether the scheduler closes a held session, which the table asks

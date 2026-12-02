@@ -217,11 +217,10 @@ async fn host(
         .build()
         .await
         .map_err(config_error)?;
-    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
+    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime, None));
     let scheduler = Scheduler::new(
         SchedulerConfig::default(),
         Arc::clone(&namespaces),
-        None,
         metrics.recorder().as_ref(),
     );
     let state = HttpState::new(
@@ -233,12 +232,9 @@ async fn host(
             )
         },
         HttpHandles {
-            maintenance: runtime.maintenance(),
-            runtime,
             namespaces,
             direct_transfers: Some(direct_transfers),
             grep_service: None,
-            grep_indexing: None,
             metrics,
             usage_recorder: None,
         },

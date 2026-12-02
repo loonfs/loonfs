@@ -956,7 +956,7 @@ async fn a_conditional_close_counts_subject_scoped_handles_and_asks_the_host() {
     .expect("app");
     let namespace_id = namespace_id("conditional-close-checks");
     create_namespace(&state, &namespace_id).await;
-    let namespaces = Namespaces::<()>::new(state.runtime.clone());
+    let namespaces = Namespaces::<()>::new(state.runtime.clone(), None);
     let handle = namespaces.open(&namespace_id).await.expect("open");
     handle.put_file("/first", b"first").await.expect("publish");
     let scoped = handle.with_context(
@@ -984,7 +984,7 @@ async fn a_conditional_close_counts_subject_scoped_handles_and_asks_the_host() {
         .close_if(
             &namespace_id,
             &held_entry(&namespaces, &namespace_id),
-            |held| !held.index_dirty
+            |held| held.index_marks == 0
         )
         .await
         .expect("ask the host under the table lock")
@@ -1025,7 +1025,7 @@ async fn a_conditional_close_keeps_a_session_that_replaced_the_one_it_read() {
     .expect("app");
     let namespace_id = namespace_id("replaced-session");
     create_namespace(&state, &namespace_id).await;
-    let namespaces = Namespaces::<()>::new(state.runtime.clone());
+    let namespaces = Namespaces::<()>::new(state.runtime.clone(), None);
     drop(namespaces.open(&namespace_id).await.expect("open"));
     let first = held_entry(&namespaces, &namespace_id);
     namespaces
