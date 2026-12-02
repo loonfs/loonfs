@@ -83,7 +83,7 @@ Each binding row (`direntry_binding`) records its own position (`committed_seq`,
 
 Binding rows are indexed from both sides:
 
-- `direntry_bindings` (the "slot index"): ordered by `(parent, name_key, child)` for path lookups and directory listings. Its segment filter also adds a per-parent probe `direntry-bind-{parent_inode_id_body}` ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)) so directory listings skip runs that contain no rows for that parent.
+- `direntry_bindings` (the "slot index"): ordered by `(parent, name_key, child)` for path lookups and directory listings. Its segment filter also adds a per-parent probe `direntry-binding-{parent_inode_id_body}` ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)) so directory listings skip runs that contain no rows for that parent.
 - `direntry_bindings_by_child` (the "child index"): ordered by `(child, parent, name_key)` for parent lookups.
 
 Both indexes sort an edge's rows newest first. At sequence `N`, an edge's state is its first row with `committed_seq <= N` (if one commit changes an edge multiple times, the last change wins). A slot's state is the newest across its edges. If unbound or absent, the slot is free.
@@ -1873,17 +1873,17 @@ Every row key starts with its family prefix followed by hyphen-separated compone
 | Family | Row key |
 | --- | --- |
 | `inodes` | `inode-{inode_id_body}` |
-| `direntry_bindings` | `direntry-bind-{parent_inode_id_body}-{name_key_hex}-{child_inode_id_body}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
-| `direntry_bindings_by_child` | `direntry-child-bind-{child_inode_id_body}-{parent_inode_id_body}-{name_key_hex}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
-| `file_revisions` | `revision-{inode_id_body}-{u64::MAX - revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `direntry_bindings` | `direntry-binding-{parent_inode_id_body}-{name_key_hex}-{child_inode_id_body}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `direntry_bindings_by_child` | `direntry-binding-by-child-{child_inode_id_body}-{parent_inode_id_body}-{name_key_hex}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `file_revisions` | `file-revision-{inode_id_body}-{u64::MAX - revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 | `tombstones` | `tombstone-{root_inode_id_body}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 | `trash` | `trash-{deletion_seq:020}-{root_inode_id_body}-{sort_rank:010}` |
 | `commit_receipts` | `commit-receipt-{commit_id_hex}-{committed_seq:020}` |
 | `commits` | `commit-{committed_seq:020}` |
 | `merges` | `merge-{source_namespace_id_hex}-{u64::MAX - committed_seq:020}` |
 | `content_layouts` | `content-layout-{content_id_body}-{u64::MAX - size_bytes:020}-{u64::MAX - committed_seq:020}` |
-| `attributes_revisions` | `attribute-{inode_id_body}-{u64::MAX - attributes_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
-| `access_revisions` | `access-{inode_id_body}-{u64::MAX - access_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `attributes_revisions` | `attributes-revision-{inode_id_body}-{u64::MAX - attributes_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `access_revisions` | `access-revision-{inode_id_body}-{u64::MAX - access_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 
 In `trash`, `sort_rank` is `0` for `removed` and `1` for `listed` (still padded to 10 digits).
 
@@ -1896,17 +1896,17 @@ Segment Bloom filters hash these keys (often prefixes rather than full row keys)
 | Family | Filter key |
 | --- | --- |
 | `inodes` | The complete row key |
-| `direntry_bindings` | `direntry-bind-{parent_inode_id_body}-{name_key_hex}` for each row (for slot lookups), plus `direntry-bind-{parent_inode_id_body}` once per consecutive run of rows sharing a parent (for directory listings) |
-| `direntry_bindings_by_child` | `direntry-child-bind-{child_inode_id_body}` |
-| `file_revisions` | `revision-{inode_id_body}` |
+| `direntry_bindings` | `direntry-binding-{parent_inode_id_body}-{name_key_hex}` for each row (for slot lookups), plus `direntry-binding-{parent_inode_id_body}` once per consecutive run of rows sharing a parent (for directory listings) |
+| `direntry_bindings_by_child` | `direntry-binding-by-child-{child_inode_id_body}` |
+| `file_revisions` | `file-revision-{inode_id_body}` |
 | `tombstones` | `tombstone-{root_inode_id_body}` |
 | `trash` | `trash-{deletion_seq:020}-{root_inode_id_body}` |
 | `commit_receipts` | `commit-receipt-{commit_id_hex}` |
 | `commits` | The complete row key |
 | `merges` | `merge-{source_namespace_id_hex}` |
 | `content_layouts` | `content-layout-{content_id_body}` |
-| `attributes_revisions` | `attribute-{inode_id_body}` |
-| `access_revisions` | `access-{inode_id_body}` |
+| `attributes_revisions` | `attributes-revision-{inode_id_body}` |
+| `access_revisions` | `access-revision-{inode_id_body}` |
 
 #### Content layouts
 

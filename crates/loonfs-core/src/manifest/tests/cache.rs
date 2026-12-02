@@ -56,8 +56,8 @@ async fn a_byte_budgeted_cache_admits_wide_scans_and_holds_to_its_budget() {
     let revisions = segments
         .scan_range(
             ApiMetadataRowFamily::FileRevisions,
-            "revision-",
-            string_prefix_upper_bound("revision-").as_deref(),
+            "file-revision-",
+            string_prefix_upper_bound("file-revision-").as_deref(),
             usize::MAX,
             None,
             scan::BlocksPerRefill::One,
@@ -85,8 +85,8 @@ async fn a_byte_budgeted_cache_admits_wide_scans_and_holds_to_its_budget() {
     let repeated = fresh_segments
         .scan_range(
             ApiMetadataRowFamily::FileRevisions,
-            "revision-",
-            string_prefix_upper_bound("revision-").as_deref(),
+            "file-revision-",
+            string_prefix_upper_bound("file-revision-").as_deref(),
             usize::MAX,
             None,
             scan::BlocksPerRefill::One,
@@ -220,8 +220,8 @@ async fn concurrent_scans_share_one_fetch_per_segment() {
     let solo = solo_segments
         .scan_range(
             ApiMetadataRowFamily::FileRevisions,
-            "revision-",
-            string_prefix_upper_bound("revision-").as_deref(),
+            "file-revision-",
+            string_prefix_upper_bound("file-revision-").as_deref(),
             usize::MAX,
             None,
             scan::BlocksPerRefill::One,
@@ -252,11 +252,11 @@ async fn concurrent_scans_share_one_fetch_per_segment() {
     .await
     .expect("load second segments");
     store.reset();
-    let upper_bound = string_prefix_upper_bound("revision-");
+    let upper_bound = string_prefix_upper_bound("file-revision-");
     let (first, second) = tokio::join!(
         first_segments.scan_range(
             ApiMetadataRowFamily::FileRevisions,
-            "revision-",
+            "file-revision-",
             upper_bound.as_deref(),
             usize::MAX,
             None,
@@ -264,7 +264,7 @@ async fn concurrent_scans_share_one_fetch_per_segment() {
         ),
         second_segments.scan_range(
             ApiMetadataRowFamily::FileRevisions,
-            "revision-",
+            "file-revision-",
             upper_bound.as_deref(),
             usize::MAX,
             None,
@@ -295,8 +295,8 @@ async fn scan_between_manifest_loads(
     segments
         .scan_range(
             ApiMetadataRowFamily::FileRevisions,
-            "revision-",
-            string_prefix_upper_bound("revision-").as_deref(),
+            "file-revision-",
+            string_prefix_upper_bound("file-revision-").as_deref(),
             usize::MAX,
             None,
             scan::BlocksPerRefill::One,

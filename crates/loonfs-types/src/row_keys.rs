@@ -11,16 +11,16 @@ impl MetadataRowFamily {
     pub const fn row_key_prefix(self) -> &'static str {
         match self {
             Self::Inodes => lookup_keys::INODE_ROW_PREFIX,
-            Self::DirentryBindings => lookup_keys::DIRENTRY_BIND_ROW_PREFIX,
-            Self::DirentryBindingsByChild => lookup_keys::DIRENTRY_CHILD_BIND_ROW_PREFIX,
-            Self::FileRevisions => lookup_keys::REVISION_ROW_PREFIX,
+            Self::DirentryBindings => lookup_keys::DIRENTRY_BINDING_ROW_PREFIX,
+            Self::DirentryBindingsByChild => lookup_keys::DIRENTRY_BINDING_BY_CHILD_ROW_PREFIX,
+            Self::FileRevisions => lookup_keys::FILE_REVISION_ROW_PREFIX,
             Self::Tombstones => lookup_keys::TOMBSTONE_ROW_PREFIX,
             Self::Trash => lookup_keys::TRASH_ROW_PREFIX,
             Self::CommitReceipts => lookup_keys::COMMIT_RECEIPT_ROW_PREFIX,
             Self::Commits => lookup_keys::COMMIT_ROW_PREFIX,
             Self::ContentLayouts => lookup_keys::CONTENT_LAYOUT_ROW_PREFIX,
-            Self::AttributesRevisions => lookup_keys::ATTRIBUTE_ROW_PREFIX,
-            Self::AccessRevisions => lookup_keys::ACCESS_ROW_PREFIX,
+            Self::AttributesRevisions => lookup_keys::ATTRIBUTES_REVISION_ROW_PREFIX,
+            Self::AccessRevisions => lookup_keys::ACCESS_REVISION_ROW_PREFIX,
             Self::Merges => lookup_keys::MERGE_ROW_PREFIX,
         }
     }
@@ -220,19 +220,19 @@ pub mod lookup_keys {
     /// Prefix for inode row keys.
     pub const INODE_ROW_PREFIX: &str = "inode-";
 
-    /// Prefix for revision row keys.
-    pub const REVISION_ROW_PREFIX: &str = "revision-";
+    /// Prefix for file revision row keys.
+    pub const FILE_REVISION_ROW_PREFIX: &str = "file-revision-";
 
     /// Prefix for commit row keys.
     pub const COMMIT_ROW_PREFIX: &str = "commit-";
 
-    pub(super) const DIRENTRY_BIND_ROW_PREFIX: &str = "direntry-bind-";
-    pub(super) const DIRENTRY_CHILD_BIND_ROW_PREFIX: &str = "direntry-child-bind-";
+    pub(super) const DIRENTRY_BINDING_ROW_PREFIX: &str = "direntry-binding-";
+    pub(super) const DIRENTRY_BINDING_BY_CHILD_ROW_PREFIX: &str = "direntry-binding-by-child-";
     pub(super) const TOMBSTONE_ROW_PREFIX: &str = "tombstone-";
     pub(super) const CONTENT_LAYOUT_ROW_PREFIX: &str = "content-layout-";
     pub(super) const COMMIT_RECEIPT_ROW_PREFIX: &str = "commit-receipt-";
-    pub(super) const ATTRIBUTE_ROW_PREFIX: &str = "attribute-";
-    pub(super) const ACCESS_ROW_PREFIX: &str = "access-";
+    pub(super) const ATTRIBUTES_REVISION_ROW_PREFIX: &str = "attributes-revision-";
+    pub(super) const ACCESS_REVISION_ROW_PREFIX: &str = "access-revision-";
     pub(super) const MERGE_ROW_PREFIX: &str = "merge-";
 
     /// Builds the exclusive lower bound after `row_key`.
@@ -257,7 +257,7 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for every binding under one parent.
     pub fn direntry_parent_probe(parent_inode_id: InodeId) -> String {
-        format!("{DIRENTRY_BIND_ROW_PREFIX}{}", parent_inode_id.body())
+        format!("{DIRENTRY_BINDING_ROW_PREFIX}{}", parent_inode_id.body())
     }
 
     /// Builds the prefix for directory bindings under one parent.
@@ -312,7 +312,10 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for bindings to one child inode.
     pub fn direntry_child_probe(child_inode_id: InodeId) -> String {
-        format!("{DIRENTRY_CHILD_BIND_ROW_PREFIX}{}", child_inode_id.body())
+        format!(
+            "{DIRENTRY_BINDING_BY_CHILD_ROW_PREFIX}{}",
+            child_inode_id.body()
+        )
     }
 
     /// Builds the reverse-index prefix for bindings to one child inode.
@@ -505,7 +508,7 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for an inode's revisions.
     pub fn revision_probe(inode_id: InodeId) -> String {
-        format!("{REVISION_ROW_PREFIX}{}", inode_id.body())
+        format!("{FILE_REVISION_ROW_PREFIX}{}", inode_id.body())
     }
 
     /// Builds the prefix for an inode's newest-first revisions.
@@ -539,7 +542,7 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for an inode's attribute revisions.
     pub fn attributes_probe(inode_id: InodeId) -> String {
-        format!("{ATTRIBUTE_ROW_PREFIX}{}", inode_id.body())
+        format!("{ATTRIBUTES_REVISION_ROW_PREFIX}{}", inode_id.body())
     }
 
     /// Builds the prefix for an inode's newest-first attribute revisions.
@@ -565,7 +568,7 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for an inode's access revisions.
     pub fn access_probe(inode_id: InodeId) -> String {
-        format!("{ACCESS_ROW_PREFIX}{}", inode_id.body())
+        format!("{ACCESS_REVISION_ROW_PREFIX}{}", inode_id.body())
     }
 
     /// Builds the prefix for an inode's newest-first access revisions.
@@ -685,15 +688,15 @@ mod tests {
 
         assert_eq!(
             row.row_key_for_family(MetadataRowFamily::DirentryBindings),
-            "direntry-bind-00000000000000000000000009-7265706f72742e747874-0000000000000000000000001a-18446744073709551598-4294967292"
+            "direntry-binding-00000000000000000000000009-7265706f72742e747874-0000000000000000000000001a-18446744073709551598-4294967292"
         );
         assert_eq!(
             row.row_key_for_family(MetadataRowFamily::DirentryBindingsByChild),
-            "direntry-child-bind-0000000000000000000000001a-00000000000000000000000009-7265706f72742e747874-18446744073709551598-4294967292"
+            "direntry-binding-by-child-0000000000000000000000001a-00000000000000000000000009-7265706f72742e747874-18446744073709551598-4294967292"
         );
         assert_eq!(
             row.parent_filter_key_for_family(MetadataRowFamily::DirentryBindings),
-            Some("direntry-bind-00000000000000000000000009".to_owned())
+            Some("direntry-binding-00000000000000000000000009".to_owned())
         );
         assert_eq!(
             row.parent_filter_key_for_family(MetadataRowFamily::DirentryBindingsByChild),
@@ -809,7 +812,7 @@ mod tests {
 
         assert_eq!(
             newest.row_key_for_family(MetadataRowFamily::AttributesRevisions),
-            "attribute-0000000000000000000000001a-18446744073709551612-18446744073709551603-4294967294"
+            "attributes-revision-0000000000000000000000001a-18446744073709551612-18446744073709551603-4294967294"
         );
         assert_eq!(
             newest.row_key(),
@@ -850,7 +853,7 @@ mod tests {
         let older = access_row(2, 11, 0);
         assert_eq!(
             newest.row_key(),
-            "access-0000000000000000000000001a-18446744073709551612-18446744073709551603-4294967294"
+            "access-revision-0000000000000000000000001a-18446744073709551612-18446744073709551603-4294967294"
         );
         assert!(newest.row_key() < older.row_key());
         assert_eq!(

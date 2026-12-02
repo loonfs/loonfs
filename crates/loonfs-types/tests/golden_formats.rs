@@ -2422,7 +2422,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
         // writes, and the listing it removes.
         sample_trash_removed_row(),
         sample_trash_listed_row(),
-        // `attribute-` sorts ahead of every other family prefix here, so the
+        // `attributes-revision-` sorts ahead of every other family prefix here, so the
         // attribute rows open the segment. The cleared state goes on the
         // lower inode so it is the smaller row that opens the family, and
         // pinning the empty map's encoding is the point of carrying two.
@@ -2644,7 +2644,7 @@ fn sst_block_data_inode_rows_match_golden_bytes() {
 #[test]
 fn sst_block_data_revision_rows_match_golden_bytes() {
     assert_rows_match_single_block_golden(
-        "sst_block_data_revisions.v1.bin",
+        "sst_block_data_file_revisions.v1.bin",
         &sample_revision_rows(),
     );
 }
@@ -2652,7 +2652,7 @@ fn sst_block_data_revision_rows_match_golden_bytes() {
 #[test]
 fn sst_block_data_attribute_rows_match_golden_bytes() {
     assert_rows_match_single_block_golden(
-        "sst_block_data_attributes.v1.bin",
+        "sst_block_data_attributes_revisions.v1.bin",
         &[
             sample_cleared_attributes_row(),
             sample_populated_attributes_row(),
@@ -2663,7 +2663,7 @@ fn sst_block_data_attribute_rows_match_golden_bytes() {
 #[test]
 fn sst_block_data_access_rows_match_golden_bytes() {
     assert_rows_match_single_block_golden(
-        "sst_block_data_access.v1.bin",
+        "sst_block_data_access_revisions.v1.bin",
         &[sample_cleared_access_row(), sample_populated_access_row()],
     );
 }

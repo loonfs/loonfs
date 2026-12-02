@@ -77,7 +77,7 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
     ) -> Result<RetainedRevisionsPage> {
         let lower_bound = match request.cursor {
             Some(cursor) => lookup_keys::after_row_key(&cursor.after_row_key),
-            None => lookup_keys::REVISION_ROW_PREFIX.to_owned(),
+            None => lookup_keys::FILE_REVISION_ROW_PREFIX.to_owned(),
         };
         let mut rows = self
             .metadata_view()
