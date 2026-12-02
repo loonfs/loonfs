@@ -400,7 +400,7 @@ impl<S: ObjectStore + Clone> GrepWorker<S> {
                 .map_or(loonfs_types::GrepIndexStatus::Disabled, |entry| {
                     loonfs_types::GrepIndexStatus::from(entry.status())
                 }),
-            reorganize_pending: entry.is_some_and(|entry| entry.reorganize().is_some()),
+            reorganize_pending: entry.is_some_and(|entry| entry.reorganization().is_some()),
         })
     }
 }
@@ -422,7 +422,7 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
         let pending = self.pending().await?;
         let (reorganize, runs) = pending.entry.as_ref().map_or_else(
             || (None, Vec::new()),
-            |entry| (entry.reorganize().cloned(), entry.runs().to_vec()),
+            |entry| (entry.reorganization().cloned(), entry.runs().to_vec()),
         );
         pending.set_entry(
             GrepEntry::new(backfill_status(captured_seq), reorganize, runs)

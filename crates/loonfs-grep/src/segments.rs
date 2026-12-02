@@ -29,7 +29,7 @@ use loonfs_types::format::segment_blocks::{
     decode_filter_block, index_blocks_for_key_range, key_range_may_intersect, DecodedDataBlock,
     SegmentBlocksBuilder, SegmentFilter, SegmentIndexEntry, DEFAULT_TARGET_SEGMENT_BYTES,
 };
-use loonfs_types::{Checksum, ChecksumAlgorithm, IndexSegmentId, NamespaceId};
+use loonfs_types::{Checksum, ChecksumAlgorithm, ExtensionSegmentId, NamespaceId};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroUsize;
@@ -230,7 +230,7 @@ fn prepare_segment(
     let filter_inline = built.inline_filter_hex();
     let descriptor = ExtensionSegmentRef {
         owner_namespace_id: owner.clone(),
-        segment_id: IndexSegmentId::generate(),
+        segment_id: ExtensionSegmentId::generate(),
         checksum: Checksum::compute(algorithm, &built.bytes),
         format_version: EXTENSION_SEGMENT_FORMAT_VERSION,
         row_count: built.row_count,

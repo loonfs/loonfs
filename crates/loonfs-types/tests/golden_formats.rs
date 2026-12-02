@@ -40,7 +40,7 @@ use loonfs_types::{
     sha256_digest, AccessGrants, AccessRevisionNo, AccessRight, ActorId, AttributeKey,
     AttributeValue, Attributes, AttributesRevisionNo, Checksum, ChecksumAlgorithm, ChecksumHex,
     CommitFingerprint, CommitId, CommitSeq, ContentId, ContentRef, ContentRefKind,
-    ExtensionChangeNo, ExtensionName, IndexSegmentId, InodeId, InodeKind, ManifestNo,
+    ExtensionChangeNo, ExtensionName, ExtensionSegmentId, InodeId, InodeKind, ManifestNo,
     MetadataSegmentId, NameKey, NamespaceId, PayloadDigest, PrincipalId, RevisionNo, RunNo,
     SnapshotId, UploadId, WalNo, WriterEpoch,
 };
@@ -725,8 +725,8 @@ fn sample_extensions_manifest() -> NamespaceManifestPayload {
     .expect("a JSON object literal is an object");
     let segment = ExtensionSegmentRef {
         owner_namespace_id: namespace_id(),
-        segment_id: IndexSegmentId::parse("idx_014d2pf2dbsqqg28t5cy4tqkfg")
-            .expect("valid index segment id"),
+        segment_id: ExtensionSegmentId::parse("xseg_014d2pf2dbsqqg28t5cy4tqkfg")
+            .expect("valid extension segment id"),
         checksum: Checksum::compute(ChecksumAlgorithm::Crc64nvme, b"extension-segment"),
         format_version: loonfs_types::format::manifest::EXTENSION_SEGMENT_FORMAT_VERSION,
         row_count: 12,
@@ -3307,15 +3307,15 @@ fn namespace_manifest_lifecycle_variants_match_golden_bytes() {
 #[test]
 fn an_extension_entry_keeps_the_members_core_does_not_interpret() {
     let encoded = control_document_with_payload_edit("manifest.extensions.v1.json", |payload| {
-        payload["extensions"]["grep"]["reorganize"] = serde_json::json!({"run_no": 3});
+        payload["extensions"]["grep"]["reorganization"] = serde_json::json!({"output_run_no": 3});
     });
     let decoded = decode_namespace_manifest_json(&rezstd(&encoded))
         .expect("an entry's own members decode")
         .into_payload();
     let entry = &decoded.extensions[&ExtensionName::parse("grep").expect("valid name")];
     assert_eq!(
-        entry.state()["reorganize"],
-        serde_json::json!({"run_no": 3})
+        entry.state()["reorganization"],
+        serde_json::json!({"output_run_no": 3})
     );
     assert_eq!(
         entry.runs,

@@ -27,7 +27,7 @@ use loonfs_types::format::segment_blocks::{
     decode_data_block_rows, decode_index_block, BlockHandle, BuiltSegmentBlocks, DecodedDataBlock,
     SegmentBlocksBuilder, SegmentFilter, SegmentFilterBuilder,
 };
-use loonfs_types::{CommitSeq, ContentId, IndexSegmentId, InodeId, RevisionNo, RunNo};
+use loonfs_types::{CommitSeq, ContentId, ExtensionSegmentId, InodeId, RevisionNo, RunNo};
 use std::path::{Path, PathBuf};
 
 /// The entry of an active index reorganizing a set of segments.
@@ -38,8 +38,8 @@ pub(crate) const BACKFILLING_ENTRY_FIXTURE: &str = "grep_entry.backfilling.v1.js
 /// The entry of a disabled index, which lists neither segments nor a
 /// reorganization.
 pub(crate) const DISABLED_ENTRY_FIXTURE: &str = "grep_entry.disabled.v1.json";
-/// One data block of `gram_postings` rows.
-const GRAM_POSTINGS_BLOCK_FIXTURE: &str = "grep_segment_gram_postings.v1.bin";
+/// One data block of `gram` rows.
+const GRAMS_BLOCK_FIXTURE: &str = "grep_segment_grams.v1.bin";
 /// One data block of `text` rows.
 const TEXTS_BLOCK_FIXTURE: &str = "grep_segment_texts.v1.bin";
 /// One data block of `content_revision` rows.
@@ -91,9 +91,9 @@ pub(crate) fn sample_active_entry(
     let reorganize = GrepReorganizeState {
         input_segment_ids: vec![segment_id(1), segment_id(2)],
         output_segment_ids: vec![segment_id(3)],
-        row_key_cursor: "gram-6d6e6f-00000000000000000026".to_owned(),
+        cursor_row_key: "gram-6d6e6f-00000000000000000026".to_owned(),
         output_level: 2,
-        run_no: RunNo(3),
+        output_run_no: RunNo(3),
         pruning: Some(GrepPruning {
             filter_seq: CommitSeq(9),
             retention_floor_seq: CommitSeq(4),
@@ -174,8 +174,8 @@ pub(crate) fn segment_ref(number: u8) -> ExtensionSegmentRef {
     }
 }
 
-pub(crate) fn segment_id(number: u8) -> IndexSegmentId {
-    IndexSegmentId::parse(format!("idx_{number:026}")).expect("valid segment id")
+pub(crate) fn segment_id(number: u8) -> ExtensionSegmentId {
+    ExtensionSegmentId::parse(format!("xseg_{number:026}")).expect("valid segment id")
 }
 
 fn content_id(value: u128) -> ContentId {
@@ -189,11 +189,11 @@ fn content_value(content: u128, size_bytes: u64) -> ContentValue {
 /// The rows one gram-index data block holds. Two rows carry the same gram,
 /// which the format permits and readers union, and the first batch has a
 /// gap that needs more than one varint byte.
-fn sample_gram_postings_rows() -> Vec<IndexRow> {
+fn sample_gram_rows() -> Vec<IndexRow> {
     vec![
-        IndexRow::gram_postings(Gram(*b"abc"), &[0, 1, 300]).expect("valid gram postings row"),
-        IndexRow::gram_postings(Gram(*b"abc"), &[900, 901]).expect("valid gram postings row"),
-        IndexRow::gram_postings(Gram(*b"fox"), &[7]).expect("valid gram postings row"),
+        IndexRow::gram(Gram(*b"abc"), &[0, 1, 300]).expect("valid gram row"),
+        IndexRow::gram(Gram(*b"abc"), &[900, 901]).expect("valid gram row"),
+        IndexRow::gram(Gram(*b"fox"), &[7]).expect("valid gram row"),
     ]
 }
 
@@ -368,17 +368,15 @@ fn assert_rows_golden_decodes(fixture: &str, rows: &[IndexRow]) {
 }
 
 #[test]
-fn grep_segment_gram_postings_matches_golden_bytes() {
-    assert_rows_match_golden(GRAM_POSTINGS_BLOCK_FIXTURE, &sample_gram_postings_rows());
+fn grep_segment_grams_matches_golden_bytes() {
+    assert_rows_match_golden(GRAMS_BLOCK_FIXTURE, &sample_gram_rows());
 }
 
 #[test]
-fn grep_segment_gram_postings_golden_decodes_to_sample_rows() {
-    assert_rows_golden_decodes(GRAM_POSTINGS_BLOCK_FIXTURE, &sample_gram_postings_rows());
-    let IndexRow::GramPostings(row) =
-        &decode_golden_data_block(GRAM_POSTINGS_BLOCK_FIXTURE).rows[0]
-    else {
-        panic!("the first row should be a gram postings row");
+fn grep_segment_grams_golden_decodes_to_sample_rows() {
+    assert_rows_golden_decodes(GRAMS_BLOCK_FIXTURE, &sample_gram_rows());
+    let IndexRow::Gram(row) = &decode_golden_data_block(GRAMS_BLOCK_FIXTURE).rows[0] else {
+        panic!("the first row should be a gram row");
     };
     assert_eq!(row.ordinals().expect("unpack the first batch"), [0, 1, 300]);
 }

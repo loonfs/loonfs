@@ -534,9 +534,9 @@ string_id! {
 }
 
 string_id! {
-    /// Durable id for one derived-index segment file.
-    IndexSegmentId,
-    prefix = "idx"
+    /// Durable id for one extension segment file.
+    ExtensionSegmentId,
+    prefix = "xseg"
 }
 
 /// Most bytes one extension name may contain.

@@ -30,7 +30,7 @@ use loonfs_types::options::RestoreDeletedDestination;
 use loonfs_types::{
     AbsolutePath, AccessGrants, ActorId, AttributeKey, AttributeValue, Attributes, BindingVersion,
     Checksum, ChecksumHex, CommitFingerprint, CommitId, CommitPrecondition, CommitSeq, ContentId,
-    ContentRef, DisplayName, ExtensionName, FileContent, IndexSegmentId, InodeId,
+    ContentRef, DisplayName, ExtensionName, ExtensionSegmentId, FileContent, InodeId,
     MetadataSegmentId, NameKey, NamespaceId, PathComponent, PayloadDigest, PoolId, PrincipalId,
     PublicationId, SnapshotId, SpanObjectId, Subject, UploadId, WriterId,
 };
@@ -174,7 +174,7 @@ text_heap_bytes!(
     DisplayName,
     ChecksumHex,
     ExtensionName,
-    IndexSegmentId,
+    ExtensionSegmentId,
     MetadataSegmentId,
     NameKey,
     NamespaceId,

@@ -15,7 +15,7 @@ use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::stores::{MetadataMapStore, StoreCounts};
 use loonfs_types::format::manifest::{ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef};
 use loonfs_types::format::segment_blocks::BlockHandle;
-use loonfs_types::{ExtensionName, ExtensionRunChange, ExtensionSegmentChange, IndexSegmentId};
+use loonfs_types::{ExtensionName, ExtensionRunChange, ExtensionSegmentChange, ExtensionSegmentId};
 
 fn grep() -> ExtensionName {
     ExtensionName::parse("grep").expect("extension name")
@@ -30,7 +30,8 @@ fn grep() -> ExtensionName {
 pub(crate) fn extension_segment(namespace_id: &NamespaceId, number: u64) -> ExtensionSegmentRef {
     ExtensionSegmentRef {
         owner_namespace_id: namespace_id.clone(),
-        segment_id: IndexSegmentId::parse(format!("idx_{number:026}")).expect("index segment id"),
+        segment_id: ExtensionSegmentId::parse(format!("xseg_{number:026}"))
+            .expect("extension segment id"),
         checksum: loonfs_types::Checksum::compute(
             loonfs_types::ChecksumAlgorithm::Crc64nvme,
             &segment_bytes(number),

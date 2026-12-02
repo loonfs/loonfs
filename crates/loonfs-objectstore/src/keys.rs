@@ -4,8 +4,8 @@
 
 use loonfs_types::format::manifest::{ExtensionSegmentRef, MetadataSegmentRef};
 use loonfs_types::{
-    ContentId, ExtensionName, IndexSegmentId, ManifestNo, MetadataSegmentId, NamespaceId, PoolId,
-    ProbeId, SnapshotId, SpanObjectId, UploadId, WalNo,
+    ContentId, ExtensionName, ExtensionSegmentId, ManifestNo, MetadataSegmentId, NamespaceId,
+    PoolId, ProbeId, SnapshotId, SpanObjectId, UploadId, WalNo,
 };
 
 /// Prefix for objects created by store probes.
@@ -17,7 +17,7 @@ pub(crate) const MEMBERS_DIRECTORY: &str = "members";
 pub(crate) const MEMBER_ENTRY_SUFFIX: &str = ".json";
 pub(crate) const BOUNDARY_NAME: &str = "boundary.json";
 pub(crate) const WAL_DIRECTORY: &str = "wal";
-pub(crate) const WAL_SUFFIX: &str = ".wal.zst";
+pub(crate) const WAL_SUFFIX: &str = ".cbor.zst";
 pub(crate) const MANIFEST_DIRECTORY: &str = "manifests";
 pub(crate) const MANIFEST_SUFFIX: &str = ".json.zst";
 pub(crate) const SEGMENT_DIRECTORY: &str = "segments";
@@ -60,7 +60,7 @@ pub fn extension_segment_prefix(namespace_id: &NamespaceId, name: &ExtensionName
 pub fn extension_segment(
     namespace_id: &NamespaceId,
     name: &ExtensionName,
-    segment_id: &IndexSegmentId,
+    segment_id: &ExtensionSegmentId,
 ) -> String {
     format!(
         "{}{segment_id}{SEGMENT_SUFFIX}",
@@ -255,7 +255,7 @@ mod tests {
     };
     use loonfs_types::format::segment_blocks::BlockHandle;
     use loonfs_types::{
-        ContentId, ExtensionName, IndexSegmentId, ManifestNo, MetadataSegmentId, NamespaceId,
+        ContentId, ExtensionName, ExtensionSegmentId, ManifestNo, MetadataSegmentId, NamespaceId,
         PoolId, ProbeId, SnapshotId, SpanObjectId, UploadId, WalNo,
     };
 
@@ -338,7 +338,7 @@ mod tests {
         // its own prefix.
         let substitute = |family: &str, pattern: &str| -> String {
             let segment_id = if family == "Extension segments" {
-                "idx_00000000000000000000000001"
+                "xseg_00000000000000000000000001"
             } else {
                 "seg_00000000000000000000000001"
             };
@@ -375,8 +375,8 @@ mod tests {
                 extension_segment(
                     &owner_namespace_id(),
                     &ExtensionName::parse("grep").expect("valid extension name"),
-                    &IndexSegmentId::parse("idx_00000000000000000000000001")
-                        .expect("valid index segment id"),
+                    &ExtensionSegmentId::parse("xseg_00000000000000000000000001")
+                        .expect("valid extension segment id"),
                 ),
             ),
             ("Upload sessions", upload_session(&pool_id(), &upload_id())),

@@ -5,7 +5,7 @@ use crate::control::ManifestRef;
 use crate::manifest::{ExtensionSegmentRef, MetadataSegmentRef, RunTier};
 use crate::metadata_rows::MetadataFamilyGroup;
 use crate::{
-    CommitSeq, ErrorCode, ExtensionChangeNo, ExtensionName, IndexSegmentId, ManifestNo,
+    CommitSeq, ErrorCode, ExtensionChangeNo, ExtensionName, ExtensionSegmentId, ManifestNo,
     NamespaceId, RetentionWindow, RunNo,
 };
 use serde::{Deserialize, Serialize};
@@ -273,7 +273,7 @@ pub enum ExtensionSegmentChange {
     /// A segment that the starting entry's run of the same number lists, by its ID.
     Kept {
         /// The segment's ID in the starting entry's run.
-        segment_id: IndexSegmentId,
+        segment_id: ExtensionSegmentId,
     },
     /// A segment that the change adds to the run, which the build wrote with a fresh ID and
     /// whose descriptor records the namespace as its owner.
@@ -1048,11 +1048,11 @@ mod tests {
             "runs": [
                 {"kind": "kept", "run_no": 2},
                 {"kind": "listed", "run_no": 3, "level": 0, "segments": [
-                    {"kind": "kept", "segment_id": "idx_0abyddpw169d8tkf93hd8tcxzr"},
+                    {"kind": "kept", "segment_id": "xseg_0abyddpw169d8tkf93hd8tcxzr"},
                     {
                         "kind": "added",
                         "owner_namespace_id": "demo",
-                        "segment_id": "idx_3s0drmj8em84yb4mnetqkz2j0x",
+                        "segment_id": "xseg_3s0drmj8em84yb4mnetqkz2j0x",
                         "checksum": {"algorithm": "crc64nvme", "value": "11c3e7e0ee02a4d1"},
                         "format_version": 1,
                         "row_count": 16,

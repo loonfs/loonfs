@@ -1921,7 +1921,7 @@
             "type": "integer"
           },
           "segment_id": {
-            "$ref": "#/components/schemas/IndexSegmentId",
+            "$ref": "#/components/schemas/ExtensionSegmentId",
             "description": "The immutable segment ID used in the durable object key."
           }
         },
@@ -1949,7 +1949,7 @@
             "type": "string"
           },
           "segment_id": {
-            "$ref": "#/components/schemas/IndexSegmentId",
+            "$ref": "#/components/schemas/ExtensionSegmentId",
             "description": "The segment's ID in the starting entry's run."
           }
         },
@@ -1958,6 +1958,10 @@
           "kind"
         ],
         "type": "object"
+      },
+      "ExtensionSegmentId": {
+        "description": "Durable id for one extension segment file.",
+        "type": "string"
       },
       "FileRevision": {
         "description": "One immutable revision of a file.",
@@ -3432,10 +3436,6 @@
           "matches"
         ],
         "type": "object"
-      },
-      "IndexSegmentId": {
-        "description": "Durable id for one derived-index segment file.",
-        "type": "string"
       },
       "InodeId": {
         "description": "The stable ID of one inode within a namespace. An inode's ID doesn't change.",

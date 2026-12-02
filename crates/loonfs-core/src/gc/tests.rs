@@ -1109,10 +1109,13 @@ async fn gc_retains_unrecognized_wal_keys() {
     let foreign_objects = [
         (format!("{prefix}notes.txt"), b"foreign key".as_slice()),
         (
-            format!("{prefix}00000000000000000000.wal.zst"),
+            format!("{prefix}00000000000000000000.cbor.zst"),
             b"WAL number zero".as_slice(),
         ),
-        (format!("{prefix}1.wal.zst"), b"short WAL number".as_slice()),
+        (
+            format!("{prefix}1.cbor.zst"),
+            b"short WAL number".as_slice(),
+        ),
     ];
     for (key, bytes) in &foreign_objects {
         store

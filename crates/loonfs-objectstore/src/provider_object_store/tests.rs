@@ -406,7 +406,7 @@ async fn child_prefix_pages_resume_after_whole_children_inside_the_key_prefix() 
         "namespaces/a/boundary.json",
         "namespaces/a1",
         "namespaces/b/boundary.json",
-        "namespaces/b/wal/00000000000000000001.wal.zst",
+        "namespaces/b/wal/00000000000000000001.cbor.zst",
         "namespaces/b0/boundary.json",
         "namespaces/c/boundary.json",
     ] {
