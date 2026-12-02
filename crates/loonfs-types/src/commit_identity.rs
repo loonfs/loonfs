@@ -9,7 +9,7 @@
 //! The commit ID is not part of the fingerprint input. The commit ID selects
 //! a receipt, which identifies the commit row containing the fingerprint.
 
-use crate::digest::{is_sha256_hex, sha256_digest, PayloadDigest};
+use crate::digest::is_sha256_hex;
 use crate::id_macros::{string_id, validation_error};
 use crate::options::RestoreDeletedDestination;
 use crate::wal::MergeRecord;
@@ -333,7 +333,7 @@ enum ContentRefFingerprintInput<'a> {
         size_bytes: u64,
     },
     InlineV1 {
-        content_digest: PayloadDigest,
+        content_digest: String,
         size_bytes: u64,
     },
 }
@@ -341,7 +341,7 @@ enum ContentRefFingerprintInput<'a> {
 /// Request-byte identity retained after inline content is staged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineContentIdentity {
-    content_digest: PayloadDigest,
+    sha256: [u8; 32],
     size_bytes: u64,
 }
 
@@ -349,14 +349,14 @@ impl InlineContentIdentity {
     /// Hashes request bytes independently of the store's checksum algorithm.
     pub fn from_bytes(bytes: &[u8]) -> Self {
         Self {
-            content_digest: sha256_digest(bytes),
+            sha256: Sha256::digest(bytes).into(),
             size_bytes: bytes.len() as u64,
         }
     }
 
     fn preimage(&self) -> ContentRefFingerprintInput<'static> {
         ContentRefFingerprintInput::InlineV1 {
-            content_digest: self.content_digest.clone(),
+            content_digest: format!("sha256:{}", crate::hex::hex_encode_bytes(&self.sha256)),
             size_bytes: self.size_bytes,
         }
     }
