@@ -4,7 +4,7 @@
 use crate::trace::TraceMode;
 use crate::RetentionWindow;
 use loonfs_core::limits::{
-    DEFAULT_INLINE_TAIL_LIMIT_BYTES, MAX_TAIL_COMMIT_AGE_MS, READ_REVALIDATION_BOUND_MS,
+    DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES, MAX_TAIL_COMMIT_AGE_MS, READ_REVALIDATION_BOUND_MS,
 };
 use loonfs_types::config::ConfigFieldError;
 use serde::{Deserialize, Serialize};
@@ -100,7 +100,7 @@ pub struct InlineContentPolicy {
     /// WAL bytes or WAL objects. A fold is due once the tail has a quarter of
     /// the limit (see
     /// [`fold_at_inline_bytes`](loonfs_core::limits::fold_at_inline_bytes)).
-    /// Defaults to [`DEFAULT_INLINE_TAIL_LIMIT_BYTES`], 32 MiB, and can't be
+    /// Defaults to [`DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES`], 32 MiB, and can't be
     /// smaller than the inline bytes of one WAL object, 4 MiB.
     pub inline_content_tail_limit_bytes: usize,
 }
@@ -110,7 +110,7 @@ impl Default for InlineContentPolicy {
         Self {
             inline_content_threshold_bytes: 64 * 1024,
             inline_content_wal_object_budget_bytes: 1024 * 1024,
-            inline_content_tail_limit_bytes: DEFAULT_INLINE_TAIL_LIMIT_BYTES,
+            inline_content_tail_limit_bytes: DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
         }
     }
 }
