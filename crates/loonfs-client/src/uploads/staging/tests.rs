@@ -680,6 +680,35 @@ async fn an_unknown_length_payload_past_the_proxy_cap_takes_direct_put() {
     );
 }
 
+/// Checks that a source whose reported length no upload transport accepts
+/// is refused after the capability document, before a session opens or a
+/// byte of the source is read.
+#[tokio::test]
+async fn a_source_whose_length_fits_no_transport_is_refused_before_it_is_read() {
+    let payload = payload(2_000);
+    let (mut source, retention) = watched_source(&payload, 512);
+    source.size_bytes = Some(payload.len() as u64);
+    let transport = scripted_transport::script(vec![capabilities_for(Advertised {
+        proxy_max_bytes: Some(1_024),
+        ..Advertised::default()
+    })]);
+
+    let error = client(&transport)
+        .put_file_stream(&spec(), source)
+        .await
+        .expect_err("no transport accepts the source's length");
+
+    assert_matches!(
+        error,
+        ClientError::UploadTooLarge {
+            size_bytes: 2_000,
+            ..
+        }
+    );
+    assert_eq!(transport.attempts(), 1);
+    assert_eq!(retention.total_bytes(), 0);
+}
+
 #[tokio::test]
 async fn an_unknown_length_payload_takes_direct_put_without_a_preflight_read() {
     let payload = payload(1_000);
