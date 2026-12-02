@@ -401,12 +401,11 @@ impl PutFileJournal for RecordingJournal {
     }
 }
 
-/// The conversation a resumed upload has: no `begin` (it rejoins the
-/// session it was given), and signing plus uploads only for the parts still
-/// missing.
+/// The conversation a resumed upload has: no capability document and no
+/// `begin` (it rejoins the session that its record describes), and signing
+/// plus uploads only for the parts still missing.
 fn resumed_script(missing: &[u32], uploaded: ContentRef) -> Vec<Outcome> {
-    let mut script = vec![capabilities(true)];
-    script.extend(window_script(missing));
+    let mut script = window_script(missing);
     script.push(completed(uploaded));
     script.push(commit_succeeded());
     script
@@ -483,9 +482,9 @@ async fn a_resumed_multipart_put_uploads_only_the_parts_that_are_missing() {
         TEST_PAYLOAD_BYTES as u64,
         "every byte is still folded into the whole-object checksum"
     );
-    // capabilities + one signing request + one PUT per missing part +
-    // completion + commit, and no `begin`: the session was rejoined.
-    assert_eq!(transport.attempts(), 1 + 1 + missing.len() + 2);
+    // One signing request + one PUT per missing part + completion + commit,
+    // and no capability document or `begin`: the session was rejoined.
+    assert_eq!(transport.attempts(), 1 + missing.len() + 2);
 }
 
 #[tokio::test]
@@ -526,13 +525,46 @@ async fn a_resumed_multipart_put_uses_the_recorded_checksum_algorithm() {
         .into_iter()
         .all(|algorithm| algorithm == ChecksumAlgorithm::Crc32c));
     assert_eq!(retention.total_bytes(), TEST_PAYLOAD_BYTES as u64);
-    // capabilities + a signing request for the first window and one for
-    // each part after it + one PUT per part + completion + commit, and no
-    // `begin`: the session was rejoined.
+    // A signing request for the first window and one for each part after
+    // it + one PUT per part + completion + commit, and no capability
+    // document or `begin`: the session was rejoined.
     assert_eq!(
         transport.attempts(),
-        1 + (1 + missing.len() - DIRECT_MULTIPART_PARTS_IN_FLIGHT) + missing.len() + 2
+        (1 + missing.len() - DIRECT_MULTIPART_PARTS_IN_FLIGHT) + missing.len() + 2
     );
+}
+
+/// Checks that a resumed upload whose record has a part refuses an empty
+/// source: it sends no request, so the saved session stays open, and it
+/// commits nothing.
+#[tokio::test]
+async fn a_resumed_multipart_put_refuses_an_empty_source() {
+    let transport = scripted_transport::script(Vec::new());
+    let resume = MultipartUploadResume {
+        upload_id: upload_id(),
+        part_size_bytes: TEST_PART_BYTES,
+        checksum_algorithm: ChecksumAlgorithm::Crc64nvme,
+        parts: vec![CompletedUploadPart {
+            part_number: 1,
+            etag: "etag-1".to_owned(),
+            checksum: Checksum::crc64nvme(&payload(loonfs_types::usize_from_u64(TEST_PART_BYTES))),
+        }],
+    };
+    let journal = RecordingJournal::default();
+
+    let error = client(&transport)
+        .put_file_stream_resumable(
+            &spec(),
+            PayloadSource::stream(futures::stream::empty().boxed()),
+            &PutFileOptions::default(),
+            &journal,
+            Some(&resume),
+        )
+        .await
+        .expect_err("an empty source isn't the source that the upload began with");
+
+    assert_matches!(error, ClientError::Io(message) if message.contains("original source"));
+    assert_eq!(transport.attempts(), 0);
 }
 
 #[tokio::test]
