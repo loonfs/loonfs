@@ -326,7 +326,8 @@ fn normalized_commit_id(commit_id: Option<&CommitId>) -> CommitId {
 impl<S: ObjectStore> NamespaceStore<S> {
     /// Publishes `deltas` and `inline_content` as one commit in the next WAL
     /// object, without planning, so a test controls the exact deltas and
-    /// pieces. A test hook.
+    /// pieces. Each delta is its own operation, and its position in `deltas`
+    /// is both its operation index and its delta index. A test hook.
     #[allow(
         clippy::disallowed_methods,
         reason = "a test writes the next numbered WAL object directly"
@@ -359,8 +360,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
                     merge: None,
                     deltas: (0_u32..)
                         .zip(deltas)
-                        .map(|(semantic_operation_index, delta)| WalCommitDelta {
-                            semantic_operation_index,
+                        .map(|(index, delta)| WalCommitDelta {
+                            semantic_operation_index: index,
+                            delta_index: index,
                             delta,
                         })
                         .collect(),

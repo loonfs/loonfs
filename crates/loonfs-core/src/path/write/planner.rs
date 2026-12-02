@@ -613,12 +613,13 @@ mod tests {
             [
                 WalCommitDelta {
                     semantic_operation_index: 0,
-                    delta: WalDelta::CreateInode { delta_index: 0, inode_id: directory, .. },
+                    delta_index: 0,
+                    delta: WalDelta::CreateInode { inode_id: directory, .. },
                 },
                 WalCommitDelta {
                     semantic_operation_index: 0,
+                    delta_index: 1,
                     delta: WalDelta::BindDirentry {
-                        delta_index: 1,
                         parent_inode_id: ROOT_INODE_ID,
                         child_inode_id: bound_directory,
                         ..
@@ -626,12 +627,13 @@ mod tests {
                 },
                 WalCommitDelta {
                     semantic_operation_index: 1,
-                    delta: WalDelta::CreateInode { delta_index: 2, inode_id: file, .. },
+                    delta_index: 2,
+                    delta: WalDelta::CreateInode { inode_id: file, .. },
                 },
                 WalCommitDelta {
                     semantic_operation_index: 1,
+                    delta_index: 3,
                     delta: WalDelta::BindDirentry {
-                        delta_index: 3,
                         parent_inode_id: file_parent,
                         child_inode_id: bound_file,
                         display_name,
@@ -640,8 +642,8 @@ mod tests {
                 },
                 WalCommitDelta {
                     semantic_operation_index: 1,
+                    delta_index: 4,
                     delta: WalDelta::AppendFileRevision {
-                        delta_index: 4,
                         inode_id: revised_file,
                         ..
                     },
@@ -1170,7 +1172,6 @@ mod tests {
         crate::test_support::namespace_store(&store, &namespace_id)
             .append_wal_commit(
                 vec![crate::test_support::file_revision_delta(
-                    0,
                     file,
                     maximum,
                     content_ref,
@@ -1362,7 +1363,6 @@ mod tests {
         crate::test_support::namespace_store(&deleted.store, &deleted.namespace_id)
             .append_wal_commit(
                 vec![WalDelta::BindDirentry {
-                    delta_index: 0,
                     parent_inode_id: ROOT_INODE_ID,
                     name_key: NameKey::for_display_name(&other),
                     display_name: other,

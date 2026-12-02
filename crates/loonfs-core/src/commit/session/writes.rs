@@ -59,38 +59,44 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
             delta_index: self.numbering.reserve_delta_index()?,
         };
         let mut deltas = vec![
-            WalDelta::CreateInode {
-                delta_index: create_index,
-                inode_id: child_inode_id,
-                inode_kind,
-            },
-            WalDelta::BindDirentry {
-                delta_index: bind_position.delta_index,
-                parent_inode_id,
-                name_key: name_key.clone(),
-                display_name: name.display_name().clone(),
-                child_inode_id,
-                child_kind: inode_kind,
-                child_created_by: self.actor_id.clone(),
-                child_created_at_ms: self.committed_at_ms,
-                revision,
-            },
+            (
+                create_index,
+                WalDelta::CreateInode {
+                    inode_id: child_inode_id,
+                    inode_kind,
+                },
+            ),
+            (
+                bind_position.delta_index,
+                WalDelta::BindDirentry {
+                    parent_inode_id,
+                    name_key: name_key.clone(),
+                    display_name: name.display_name().clone(),
+                    child_inode_id,
+                    child_kind: inode_kind,
+                    child_created_by: self.actor_id.clone(),
+                    child_created_at_ms: self.committed_at_ms,
+                    revision,
+                },
+            ),
         ];
         if let NewChild::File(content_ref) = child {
-            deltas.push(WalDelta::AppendFileRevision {
-                delta_index: self.numbering.reserve_delta_index()?,
-                inode_id: child_inode_id,
-                parent_inode_id,
-                name_key,
-                display_name: name.display_name().clone(),
-                bind_position,
-                child_created_by: self.actor_id.clone(),
-                child_created_at_ms: self.committed_at_ms,
-                revision_no: RevisionNo(1),
-                content_ref,
-                layout: None,
-                append_offset: None,
-            });
+            deltas.push((
+                self.numbering.reserve_delta_index()?,
+                WalDelta::AppendFileRevision {
+                    inode_id: child_inode_id,
+                    parent_inode_id,
+                    name_key,
+                    display_name: name.display_name().clone(),
+                    bind_position,
+                    child_created_by: self.actor_id.clone(),
+                    child_created_at_ms: self.committed_at_ms,
+                    revision_no: RevisionNo(1),
+                    content_ref,
+                    layout: None,
+                    append_offset: None,
+                },
+            ));
         }
         self.record_operation(op_index, deltas);
         Ok(())
@@ -152,16 +158,18 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
         let op_index = self.numbering.reserve_op_index()?;
         let deltas = vec![
             unbind_delta(&mut self.numbering, &binding)?,
-            WalDelta::TombstoneSubtree {
-                delta_index: self.numbering.reserve_delta_index()?,
-                root_inode_id: binding.child_inode_id(),
-                root_kind: binding.child_kind(),
-                deleted_binding: DeletedBinding {
-                    parent_inode_id: binding.parent_inode_id(),
-                    name_key: binding.name_key().clone(),
-                    display_name: binding.display_name().clone(),
+            (
+                self.numbering.reserve_delta_index()?,
+                WalDelta::TombstoneSubtree {
+                    root_inode_id: binding.child_inode_id(),
+                    root_kind: binding.child_kind(),
+                    deleted_binding: DeletedBinding {
+                        parent_inode_id: binding.parent_inode_id(),
+                        name_key: binding.name_key().clone(),
+                        display_name: binding.display_name().clone(),
+                    },
                 },
-            },
+            ),
         ];
         self.record_operation(op_index, deltas);
         Ok(())
@@ -184,17 +192,19 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
         let revision = self.resolve_revision_summary(inode_id, inode_kind).await?;
         let deltas = vec![
             unbind_delta(&mut self.numbering, &source_binding)?,
-            WalDelta::BindDirentry {
-                delta_index: self.numbering.reserve_delta_index()?,
-                parent_inode_id: new_parent_inode_id,
-                name_key: destination.name_key(),
-                display_name: destination.display_name().clone(),
-                child_inode_id: inode_id,
-                child_kind: inode_kind,
-                child_created_by: source_binding.child_created_by().clone(),
-                child_created_at_ms: source_binding.child_created_at_ms(),
-                revision,
-            },
+            (
+                self.numbering.reserve_delta_index()?,
+                WalDelta::BindDirentry {
+                    parent_inode_id: new_parent_inode_id,
+                    name_key: destination.name_key(),
+                    display_name: destination.display_name().clone(),
+                    child_inode_id: inode_id,
+                    child_kind: inode_kind,
+                    child_created_by: source_binding.child_created_by().clone(),
+                    child_created_at_ms: source_binding.child_created_at_ms(),
+                    revision,
+                },
+            ),
         ];
         self.record_operation(op_index, deltas);
         Ok(())
@@ -221,22 +231,26 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
             .resolve_revision_summary(inode_id, inode.inode_kind)
             .await?;
         let deltas = vec![
-            WalDelta::RevokeSubtreeTombstone {
-                delta_index: self.numbering.reserve_delta_index()?,
-                root_inode_id: inode_id,
-                target: deletion.position(),
-            },
-            WalDelta::BindDirentry {
-                delta_index: self.numbering.reserve_delta_index()?,
-                parent_inode_id: destination.parent_inode_id(),
-                name_key: destination.name_key(),
-                display_name: destination.display_name().clone(),
-                child_inode_id: inode_id,
-                child_kind: inode.inode_kind,
-                child_created_by: inode.committed_by,
-                child_created_at_ms: inode.committed_at_ms,
-                revision,
-            },
+            (
+                self.numbering.reserve_delta_index()?,
+                WalDelta::RevokeSubtreeTombstone {
+                    root_inode_id: inode_id,
+                    target: deletion.position(),
+                },
+            ),
+            (
+                self.numbering.reserve_delta_index()?,
+                WalDelta::BindDirentry {
+                    parent_inode_id: destination.parent_inode_id(),
+                    name_key: destination.name_key(),
+                    display_name: destination.display_name().clone(),
+                    child_inode_id: inode_id,
+                    child_kind: inode.inode_kind,
+                    child_created_by: inode.committed_by,
+                    child_created_at_ms: inode.committed_at_ms,
+                    revision,
+                },
+            ),
         ];
         self.record_operation(op_index, deltas);
         Ok(())
@@ -258,12 +272,14 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
             .attributes_revision_no;
         let attributes_revision_no =
             next_attributes_revision_no(inode_id, current_attributes_revision_no)?;
-        let delta = WalDelta::AppendAttributesRevision {
-            delta_index: self.numbering.reserve_delta_index()?,
-            inode_id,
-            attributes_revision_no,
-            attributes: attributes.clone(),
-        };
+        let delta = (
+            self.numbering.reserve_delta_index()?,
+            WalDelta::AppendAttributesRevision {
+                inode_id,
+                attributes_revision_no,
+                attributes: attributes.clone(),
+            },
+        );
         self.record_operation(op_index, vec![delta]);
         Ok(())
     }
@@ -280,21 +296,23 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
         let current_access_revision_no =
             access_revision_no(self.view().latest_access_revision(inode_id).await?.as_ref());
         let access_revision_no = next_access_revision_no(inode_id, current_access_revision_no)?;
-        let delta = WalDelta::AppendAccessRevision {
-            delta_index: self.numbering.reserve_delta_index()?,
-            inode_id,
-            access_revision_no,
-            boundary,
-            grants: grants.clone(),
-        };
+        let delta = (
+            self.numbering.reserve_delta_index()?,
+            WalDelta::AppendAccessRevision {
+                inode_id,
+                access_revision_no,
+                boundary,
+                grants: grants.clone(),
+            },
+        );
         self.record_operation(op_index, vec![delta]);
         Ok(())
     }
 }
 
-/// The delta of a file's next revision. The delta includes the file's
-/// current binding, and replay writes the revision's summary row under that
-/// binding
+/// The delta index and the delta of a file's next revision. The delta
+/// includes the file's current binding, and replay writes the revision's
+/// summary row under that binding
 /// ([format section 1.3](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#13-directory-bindings)).
 fn revision_delta(
     numbering: &mut CommitNumbering,
@@ -302,38 +320,44 @@ fn revision_delta(
     revision_no: RevisionNo,
     content_ref: ContentRef,
     append_offset: Option<u64>,
-) -> std::result::Result<WalDelta, CommitValidationError> {
-    Ok(WalDelta::AppendFileRevision {
-        delta_index: numbering.reserve_delta_index()?,
-        inode_id: binding.child_inode_id(),
-        parent_inode_id: binding.parent_inode_id(),
-        name_key: binding.name_key().clone(),
-        display_name: binding.display_name().clone(),
-        bind_position: binding.bind_position(),
-        child_created_by: binding.child_created_by().clone(),
-        child_created_at_ms: binding.child_created_at_ms(),
-        revision_no,
-        content_ref,
-        layout: None,
-        append_offset,
-    })
+) -> std::result::Result<(u32, WalDelta), CommitValidationError> {
+    let delta_index = numbering.reserve_delta_index()?;
+    Ok((
+        delta_index,
+        WalDelta::AppendFileRevision {
+            inode_id: binding.child_inode_id(),
+            parent_inode_id: binding.parent_inode_id(),
+            name_key: binding.name_key().clone(),
+            display_name: binding.display_name().clone(),
+            bind_position: binding.bind_position(),
+            child_created_by: binding.child_created_by().clone(),
+            child_created_at_ms: binding.child_created_at_ms(),
+            revision_no,
+            content_ref,
+            layout: None,
+            append_offset,
+        },
+    ))
 }
 
 fn unbind_delta(
     numbering: &mut CommitNumbering,
     binding: &ResolvedBinding,
-) -> std::result::Result<WalDelta, CommitValidationError> {
-    Ok(WalDelta::UnbindDirentry {
-        delta_index: numbering.reserve_delta_index()?,
-        parent_inode_id: binding.parent_inode_id(),
-        name_key: binding.name_key().clone(),
-        display_name: binding.display_name().clone(),
-        child_inode_id: binding.child_inode_id(),
-        child_kind: binding.child_kind(),
-        child_created_by: binding.child_created_by().clone(),
-        child_created_at_ms: binding.child_created_at_ms(),
-        target: binding.bind_position(),
-    })
+) -> std::result::Result<(u32, WalDelta), CommitValidationError> {
+    let delta_index = numbering.reserve_delta_index()?;
+    Ok((
+        delta_index,
+        WalDelta::UnbindDirentry {
+            parent_inode_id: binding.parent_inode_id(),
+            name_key: binding.name_key().clone(),
+            display_name: binding.display_name().clone(),
+            child_inode_id: binding.child_inode_id(),
+            child_kind: binding.child_kind(),
+            child_created_by: binding.child_created_by().clone(),
+            child_created_at_ms: binding.child_created_at_ms(),
+            target: binding.bind_position(),
+        },
+    ))
 }
 
 fn next_access_revision_no(

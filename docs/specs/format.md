@@ -746,7 +746,7 @@ Every append's `append_file_revision` delta records `append_offset` (equal to th
 
 #### WAL delta kinds
 
-The WAL stores eight resulting delta types (each with `delta_index` and `semantic_operation_index`, with actor and timestamp stored once per commit and copied on fold, full schemas in [Appendix A](#appendix-a-durable-records-and-byte-encodings)):
+The WAL stores eight resulting delta types (each in a wrapper with `semantic_operation_index` and `delta_index`, with actor and timestamp stored once per commit and copied on fold, full schemas in [Appendix A](#appendix-a-durable-records-and-byte-encodings)):
 
 | Delta | Records |
 | --- | --- |
@@ -1771,18 +1771,18 @@ There are two kinds of WAL object:
 
 #### Commit records and deltas
 
-Each commit record in `records` contains `committed_seq`, `commit_id`, `committed_by`, `semantic_commit_fingerprint`, `committed_at_ms`, optional `message`, optional `merge`, `deltas`, and optional `inline_content`. Each element of `deltas` wraps `semantic_operation_index` and a kind-tagged `delta`:
+Each commit record in `records` contains `committed_seq`, `commit_id`, `committed_by`, `semantic_commit_fingerprint`, `committed_at_ms`, optional `message`, optional `merge`, `deltas`, and optional `inline_content`. Each element of `deltas` wraps `semantic_operation_index`, `delta_index`, and a kind-tagged `delta`:
 
 | Delta kind | Fields after `kind` |
 | --- | --- |
-| `create_inode` | `delta_index`, `inode_id`, `inode_kind` |
-| `bind_direntry` | `delta_index`, `parent_inode_id`, `name_key`, `display_name`, `child_inode_id`, `child_kind`, `child_created_by`, `child_created_at_ms`, `revision?` |
-| `unbind_direntry` | `delta_index`, `parent_inode_id`, `name_key`, `display_name`, `child_inode_id`, `child_kind`, `child_created_by`, `child_created_at_ms`, `target` |
-| `append_file_revision` | `delta_index`, `inode_id`, `parent_inode_id`, `name_key`, `display_name`, `bind_position`, `child_created_by`, `child_created_at_ms`, `revision_no`, `content_ref`, `layout?`, `append_offset?` |
-| `tombstone_subtree` | `delta_index`, `root_inode_id`, `root_kind`, `deleted_binding` |
-| `revoke_subtree_tombstone` | `delta_index`, `root_inode_id`, `target` |
-| `append_attributes_revision` | `delta_index`, `inode_id`, `attributes_revision_no`, `attributes` |
-| `append_access_revision` | `delta_index`, `inode_id`, `access_revision_no`, `boundary`, `grants` |
+| `create_inode` | `inode_id`, `inode_kind` |
+| `bind_direntry` | `parent_inode_id`, `name_key`, `display_name`, `child_inode_id`, `child_kind`, `child_created_by`, `child_created_at_ms`, `revision?` |
+| `unbind_direntry` | `parent_inode_id`, `name_key`, `display_name`, `child_inode_id`, `child_kind`, `child_created_by`, `child_created_at_ms`, `target` |
+| `append_file_revision` | `inode_id`, `parent_inode_id`, `name_key`, `display_name`, `bind_position`, `child_created_by`, `child_created_at_ms`, `revision_no`, `content_ref`, `layout?`, `append_offset?` |
+| `tombstone_subtree` | `root_inode_id`, `root_kind`, `deleted_binding` |
+| `revoke_subtree_tombstone` | `root_inode_id`, `target` |
+| `append_attributes_revision` | `inode_id`, `attributes_revision_no`, `attributes` |
+| `append_access_revision` | `inode_id`, `access_revision_no`, `boundary`, `grants` |
 
 Delta field details:
 

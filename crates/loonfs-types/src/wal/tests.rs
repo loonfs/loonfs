@@ -75,8 +75,8 @@ fn inline_wal_object(lengths: &[usize]) -> WalObjectPayload {
                 merge: None,
                 deltas: vec![WalCommitDelta {
                     semantic_operation_index: 0,
+                    delta_index: 0,
                     delta: WalDelta::AppendFileRevision {
-                        delta_index: 0,
                         inode_id: InodeId(2),
                         parent_inode_id: crate::ROOT_INODE_ID,
                         name_key: NameKey::parse("file.txt").expect("name key"),
@@ -243,14 +243,13 @@ fn inline_content_must_end_at_the_longest_reference() {
     let mut payload = inline_wal_object(&[3]);
     let mut other_reference = commits_mut(&mut payload)[0].deltas[0].clone();
     other_reference.semantic_operation_index = 1;
+    other_reference.delta_index = 1;
     match &mut other_reference.delta {
         WalDelta::AppendFileRevision {
-            delta_index,
             revision_no,
             content_ref,
             ..
         } => {
-            *delta_index = 1;
             *revision_no = RevisionNo(2);
             content_ref.size_bytes += 1;
         }
@@ -625,8 +624,8 @@ fn a_bind_includes_a_revision_summary_exactly_when_its_child_is_a_file() {
         record.inline_content.clear();
         record.deltas = vec![WalCommitDelta {
             semantic_operation_index: 0,
+            delta_index: 0,
             delta: WalDelta::BindDirentry {
-                delta_index: 0,
                 parent_inode_id: crate::ROOT_INODE_ID,
                 name_key: NameKey::parse("child").expect("name key"),
                 display_name: DisplayName::parse("child").expect("display name"),
@@ -678,8 +677,8 @@ fn tiny_commit_object() -> WalObjectPayload {
                 merge: None,
                 deltas: vec![WalCommitDelta {
                     semantic_operation_index: 0,
+                    delta_index: 0,
                     delta: WalDelta::CreateInode {
-                        delta_index: 0,
                         inode_id: InodeId(2),
                         inode_kind: InodeKind::File,
                     },

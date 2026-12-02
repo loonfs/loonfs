@@ -498,7 +498,6 @@ async fn appends_reject_a_base_in_another_store_algorithm() {
         crate::test_support::namespace_store(&store, &namespace_id)
             .append_wal_commit(
                 vec![crate::test_support::file_revision_delta(
-                    0,
                     inode_id,
                     RevisionNo(revision_no),
                     ContentRef {

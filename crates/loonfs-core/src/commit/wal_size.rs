@@ -201,12 +201,10 @@ const REVOKE_BYTES: usize = delta_bytes(
 const fn delta_bytes(kind: &str, fields: &[(&str, usize)]) -> usize {
     cbor_map_bytes(&[
         ("semantic_operation_index", INDEX_BYTES),
+        ("delta_index", INDEX_BYTES),
         (
             "delta",
-            cbor_map_bytes(&[
-                ("kind", cbor_string_bytes(kind.len())),
-                ("delta_index", INDEX_BYTES),
-            ]),
+            cbor_map_bytes(&[("kind", cbor_string_bytes(kind.len()))]),
         ),
     ]) + cbor_map_bytes(fields)
         - 9

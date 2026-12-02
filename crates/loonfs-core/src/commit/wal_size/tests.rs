@@ -81,123 +81,147 @@ async fn maximum_requests_encode_within_the_admitted_estimate() {
         &actor,
         0,
         &[
-            WalDelta::CreateInode {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 0,
-                inode_id: ROOT_INODE_ID,
-                inode_kind: InodeKind::Directory,
+                delta: WalDelta::CreateInode {
+                    inode_id: ROOT_INODE_ID,
+                    inode_kind: InodeKind::Directory,
+                },
             },
-            WalDelta::CreateInode {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 1,
-                inode_id: InodeId(2),
-                inode_kind: InodeKind::File,
+                delta: WalDelta::CreateInode {
+                    inode_id: InodeId(2),
+                    inode_kind: InodeKind::File,
+                },
             },
-            WalDelta::BindDirentry {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 2,
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("source").expect("key"),
-                display_name: DisplayName::parse("source").expect("name"),
-                child_inode_id: InodeId(2),
-                child_kind: loonfs_types::InodeKind::File,
-                child_created_by: actor.clone(),
-                child_created_at_ms: 0,
-                revision: Some(RevisionSummary {
+                delta: WalDelta::BindDirentry {
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("source").expect("key"),
+                    display_name: DisplayName::parse("source").expect("name"),
+                    child_inode_id: InodeId(2),
+                    child_kind: loonfs_types::InodeKind::File,
+                    child_created_by: actor.clone(),
+                    child_created_at_ms: 0,
+                    revision: Some(RevisionSummary {
+                        revision_no: RevisionNo(MAX_PUBLIC_INTEGER - 1),
+                        content_ref: content_ref.clone(),
+                        revision_committed_by: actor.clone(),
+                        revision_committed_at_ms: 0,
+                    }),
+                },
+            },
+            WalCommitDelta {
+                semantic_operation_index: 0,
+                delta_index: 3,
+                delta: WalDelta::AppendFileRevision {
+                    inode_id: InodeId(2),
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("source").expect("key"),
+                    display_name: DisplayName::parse("source").expect("name"),
+                    bind_position: DeltaPosition {
+                        seq: head.seq,
+                        delta_index: 2,
+                    },
+                    child_created_by: actor.clone(),
+                    child_created_at_ms: 0,
                     revision_no: RevisionNo(MAX_PUBLIC_INTEGER - 1),
                     content_ref: content_ref.clone(),
-                    revision_committed_by: actor.clone(),
-                    revision_committed_at_ms: 0,
-                }),
-            },
-            WalDelta::AppendFileRevision {
-                delta_index: 3,
-                inode_id: InodeId(2),
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("source").expect("key"),
-                display_name: DisplayName::parse("source").expect("name"),
-                bind_position: DeltaPosition {
-                    seq: head.seq,
-                    delta_index: 2,
+                    layout: Some(loonfs_types::ContentLayout {
+                        creator_namespace_id: namespace_id.clone(),
+                        // Span objects, whose extents are the longest that a
+                        // layout records.
+                        extents: (0..16)
+                            .map(|index| {
+                                let length = if index == 0 { u64::MAX - 15 } else { 1 };
+                                loonfs_types::ContentExtent {
+                                    content_id: content_ref.content_id.clone(),
+                                    object: loonfs_types::ExtentObject::Span {
+                                        object_id: loonfs_types::SpanObjectId::generate(),
+                                    },
+                                    object_bytes: length,
+                                    object_checksum: Checksum::crc64nvme(b"extent"),
+                                    offset: 0,
+                                    length,
+                                }
+                            })
+                            .collect(),
+                    }),
+                    append_offset: None,
                 },
-                child_created_by: actor.clone(),
-                child_created_at_ms: 0,
-                revision_no: RevisionNo(MAX_PUBLIC_INTEGER - 1),
-                content_ref: content_ref.clone(),
-                layout: Some(loonfs_types::ContentLayout {
-                    creator_namespace_id: namespace_id.clone(),
-                    // Span objects, whose extents are the longest that a
-                    // layout records.
-                    extents: (0..16)
-                        .map(|index| {
-                            let length = if index == 0 { u64::MAX - 15 } else { 1 };
-                            loonfs_types::ContentExtent {
-                                content_id: content_ref.content_id.clone(),
-                                object: loonfs_types::ExtentObject::Span {
-                                    object_id: loonfs_types::SpanObjectId::generate(),
-                                },
-                                object_bytes: length,
-                                object_checksum: Checksum::crc64nvme(b"extent"),
-                                offset: 0,
-                                length,
-                            }
-                        })
-                        .collect(),
-                }),
-                append_offset: None,
             },
-            WalDelta::AppendAttributesRevision {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 4,
-                inode_id: InodeId(2),
-                attributes_revision_no: AttributesRevisionNo(
-                    MAX_PUBLIC_INTEGER - MAX_COMMIT_OPERATIONS as u64,
-                ),
-                attributes: full_attributes(),
+                delta: WalDelta::AppendAttributesRevision {
+                    inode_id: InodeId(2),
+                    attributes_revision_no: AttributesRevisionNo(
+                        MAX_PUBLIC_INTEGER - MAX_COMMIT_OPERATIONS as u64,
+                    ),
+                    attributes: full_attributes(),
+                },
             },
-            WalDelta::CreateInode {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 5,
-                inode_id: InodeId(3),
-                inode_kind: InodeKind::File,
+                delta: WalDelta::CreateInode {
+                    inode_id: InodeId(3),
+                    inode_kind: InodeKind::File,
+                },
             },
-            WalDelta::BindDirentry {
+            WalCommitDelta {
+                semantic_operation_index: 0,
                 delta_index: 6,
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("log").expect("key"),
-                display_name: DisplayName::parse("log").expect("name"),
-                child_inode_id: InodeId(3),
-                child_kind: loonfs_types::InodeKind::File,
-                child_created_by: actor.clone(),
-                child_created_at_ms: 0,
-                revision: Some(RevisionSummary {
+                delta: WalDelta::BindDirentry {
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("log").expect("key"),
+                    display_name: DisplayName::parse("log").expect("name"),
+                    child_inode_id: InodeId(3),
+                    child_kind: loonfs_types::InodeKind::File,
+                    child_created_by: actor.clone(),
+                    child_created_at_ms: 0,
+                    revision: Some(RevisionSummary {
+                        revision_no: RevisionNo(MAX_PUBLIC_INTEGER - MAX_COMMIT_OPERATIONS as u64),
+                        content_ref: log_ref.clone(),
+                        revision_committed_by: actor.clone(),
+                        revision_committed_at_ms: 0,
+                    }),
+                },
+            },
+            WalCommitDelta {
+                semantic_operation_index: 0,
+                delta_index: 7,
+                delta: WalDelta::AppendFileRevision {
+                    inode_id: InodeId(3),
+                    parent_inode_id: ROOT_INODE_ID,
+                    name_key: NameKey::parse("log").expect("key"),
+                    display_name: DisplayName::parse("log").expect("name"),
+                    bind_position: DeltaPosition {
+                        seq: head.seq,
+                        delta_index: 6,
+                    },
+                    child_created_by: actor.clone(),
+                    child_created_at_ms: 0,
                     revision_no: RevisionNo(MAX_PUBLIC_INTEGER - MAX_COMMIT_OPERATIONS as u64),
                     content_ref: log_ref.clone(),
-                    revision_committed_by: actor.clone(),
-                    revision_committed_at_ms: 0,
-                }),
-            },
-            WalDelta::AppendFileRevision {
-                delta_index: 7,
-                inode_id: InodeId(3),
-                parent_inode_id: ROOT_INODE_ID,
-                name_key: NameKey::parse("log").expect("key"),
-                display_name: DisplayName::parse("log").expect("name"),
-                bind_position: DeltaPosition {
-                    seq: head.seq,
-                    delta_index: 6,
+                    layout: Some(loonfs_types::ContentLayout {
+                        creator_namespace_id: namespace_id.clone(),
+                        extents: vec![loonfs_types::ContentExtent {
+                            content_id: log_ref.content_id.clone(),
+                            object: loonfs_types::ExtentObject::Whole {},
+                            object_bytes: log_ref.size_bytes,
+                            object_checksum: log_ref.checksum.clone(),
+                            offset: 0,
+                            length: log_ref.size_bytes,
+                        }],
+                    }),
+                    append_offset: None,
                 },
-                child_created_by: actor.clone(),
-                child_created_at_ms: 0,
-                revision_no: RevisionNo(MAX_PUBLIC_INTEGER - MAX_COMMIT_OPERATIONS as u64),
-                content_ref: log_ref.clone(),
-                layout: Some(loonfs_types::ContentLayout {
-                    creator_namespace_id: namespace_id.clone(),
-                    extents: vec![loonfs_types::ContentExtent {
-                        content_id: log_ref.content_id.clone(),
-                        object: loonfs_types::ExtentObject::Whole {},
-                        object_bytes: log_ref.size_bytes,
-                        object_checksum: log_ref.checksum.clone(),
-                        offset: 0,
-                        length: log_ref.size_bytes,
-                    }],
-                }),
-                append_offset: None,
             },
         ],
     );

@@ -87,37 +87,41 @@ impl<'a, S: ObjectStore + ?Sized> CommitSession<'a, S> {
         std::mem::take(&mut self.appended)
     }
 
-    /// Records `deltas` under `op_index`, the index that the write reserved.
+    /// Records `deltas`, each with its delta index, under `op_index`, the
+    /// index that the write reserved.
     ///
     /// It sets the layout of each revision that the deltas write, applies the
     /// deltas to the overlay so that later reads see them, and records them
     /// with the index.
-    pub(super) fn record_operation(&mut self, op_index: OperationIndex, mut deltas: Vec<WalDelta>) {
-        let op_index = op_index.into_u32();
-        for delta in &mut deltas {
+    pub(super) fn record_operation(
+        &mut self,
+        op_index: OperationIndex,
+        deltas: Vec<(u32, WalDelta)>,
+    ) {
+        let semantic_operation_index = op_index.into_u32();
+        for (delta_index, mut delta) in deltas {
             if let WalDelta::AppendFileRevision {
                 content_ref,
                 layout,
                 ..
-            } = delta
+            } = &mut delta
             {
                 *layout = self.revision_layout(content_ref);
             }
-        }
-        for delta in &deltas {
+            let delta = WalCommitDelta {
+                semantic_operation_index,
+                delta_index,
+                delta,
+            };
             self.overlay.apply_committed_wal_delta_mut(
                 self.committed_seq,
                 self.commit_id,
                 self.actor_id,
                 self.committed_at_ms,
-                delta,
+                &delta,
             );
+            self.deltas.push(delta);
         }
-        self.deltas
-            .extend(deltas.into_iter().map(|delta| WalCommitDelta {
-                semantic_operation_index: op_index,
-                delta,
-            }));
     }
 
     /// Returns the layout that a revision of `content_ref` includes: the

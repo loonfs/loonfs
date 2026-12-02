@@ -492,8 +492,8 @@ mod tests {
             merge: None,
             deltas: vec![WalCommitDelta {
                 semantic_operation_index: 0,
+                delta_index: 0,
                 delta: crate::test_support::file_revision_delta(
-                    0,
                     InodeId(2),
                     RevisionNo(seq),
                     ContentRef::blob_v1(

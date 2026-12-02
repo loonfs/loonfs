@@ -11,7 +11,7 @@
 //! actor or timestamp because it is not stored as a revision.
 
 use crate::Result;
-use loonfs_types::format::wal::WalDelta;
+use loonfs_types::format::wal::{WalCommitDelta, WalDelta};
 use loonfs_types::{ActorId, CommitId, CommitSeq, ContentRef, InodeId, InodeKind, RevisionNo};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -173,14 +173,14 @@ impl MetadataState {
         commit_id: &CommitId,
         actor: &ActorId,
         committed_at_ms: u64,
-        deltas: &[WalDelta],
+        deltas: &[WalCommitDelta],
     ) -> Result<MetadataState> {
         let mut metadata_state = self.clone();
 
         for delta in deltas {
-            match delta {
+            let delta_index = delta.delta_index;
+            match &delta.delta {
                 WalDelta::CreateInode {
-                    delta_index: _,
                     inode_id,
                     inode_kind,
                 } => {
@@ -194,7 +194,6 @@ impl MetadataState {
                     });
                 }
                 WalDelta::BindDirentry {
-                    delta_index,
                     parent_inode_id,
                     name_key,
                     display_name,
@@ -206,14 +205,13 @@ impl MetadataState {
                         name_key: name_key.clone(),
                         child_inode_id: *child_inode_id,
                         committed_seq,
-                        delta_index: *delta_index,
+                        delta_index,
                         state: DirentryBindingState::Bound {
                             display_name: display_name.clone(),
                         },
                     });
                 }
                 WalDelta::UnbindDirentry {
-                    delta_index,
                     parent_inode_id,
                     name_key,
                     child_inode_id,
@@ -224,12 +222,11 @@ impl MetadataState {
                         name_key: name_key.clone(),
                         child_inode_id: *child_inode_id,
                         committed_seq,
-                        delta_index: *delta_index,
+                        delta_index,
                         state: DirentryBindingState::Unbound {},
                     });
                 }
                 WalDelta::AppendFileRevision {
-                    delta_index,
                     inode_id,
                     revision_no,
                     content_ref,
@@ -251,12 +248,11 @@ impl MetadataState {
                         commit_id: commit_id.clone(),
                         committed_at_ms,
                         committed_by: actor.clone(),
-                        revision_delta_index: *delta_index,
+                        revision_delta_index: delta_index,
                         content_ref: content_ref.clone(),
                     });
                 }
                 WalDelta::TombstoneSubtree {
-                    delta_index,
                     root_inode_id,
                     root_kind,
                     deleted_binding,
@@ -266,7 +262,7 @@ impl MetadataState {
                         .push(SubtreeTombstoneRecord {
                             root_inode_id: *root_inode_id,
                             committed_seq,
-                            delta_index: *delta_index,
+                            delta_index,
                             commit_id: commit_id.clone(),
                             committed_at_ms,
                             committed_by: actor.clone(),
@@ -281,7 +277,6 @@ impl MetadataState {
                         });
                 }
                 WalDelta::RevokeSubtreeTombstone {
-                    delta_index,
                     root_inode_id,
                     target,
                 } => {
@@ -290,7 +285,7 @@ impl MetadataState {
                         .push(SubtreeTombstoneRecord {
                             root_inode_id: *root_inode_id,
                             committed_seq,
-                            delta_index: *delta_index,
+                            delta_index,
                             commit_id: commit_id.clone(),
                             committed_at_ms,
                             committed_by: actor.clone(),
@@ -303,7 +298,6 @@ impl MetadataState {
                         });
                 }
                 WalDelta::AppendAttributesRevision {
-                    delta_index,
                     inode_id,
                     attributes_revision_no,
                     attributes,
@@ -315,7 +309,7 @@ impl MetadataState {
                             revision_no: attributes_revision_no.0,
                             committed_seq,
                             commit_id: commit_id.clone(),
-                            delta_index: *delta_index,
+                            delta_index,
                             committed_by: actor.clone(),
                             committed_at_ms,
                             entries: attributes
@@ -328,7 +322,6 @@ impl MetadataState {
                         });
                 }
                 WalDelta::AppendAccessRevision {
-                    delta_index,
                     inode_id,
                     access_revision_no,
                     boundary,
@@ -339,7 +332,7 @@ impl MetadataState {
                         revision_no: access_revision_no.0,
                         committed_seq,
                         commit_id: commit_id.clone(),
-                        delta_index: *delta_index,
+                        delta_index,
                         committed_by: actor.clone(),
                         committed_at_ms,
                         boundary: *boundary,
@@ -415,27 +408,30 @@ mod tests {
                 &commit_id(),
                 &ActorId::loonfs(),
                 4_200,
-                &[WalDelta::BindDirentry {
+                &[WalCommitDelta {
+                    semantic_operation_index: 0,
                     delta_index: 7,
-                    parent_inode_id: ROOT_INODE_ID,
-                    name_key: NameKey::parse("persisted-key").expect("valid name key"),
-                    display_name: loonfs_types::DisplayName::parse("Report.TXT")
-                        .expect("valid display name"),
-                    child_inode_id: InodeId(2),
-                    child_kind: loonfs_types::InodeKind::File,
-                    child_created_by: loonfs_types::ActorId::loonfs(),
-                    child_created_at_ms: 4_200,
-                    revision: Some(loonfs_types::format::manifest::RevisionSummary {
-                        revision_no: RevisionNo(1),
-                        content_ref: loonfs_types::ContentRef::blob_v1(
-                            loonfs_types::ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff")
-                                .expect("valid content id"),
-                            b"",
-                            loonfs_types::ChecksumAlgorithm::Crc64nvme,
-                        ),
-                        revision_committed_by: loonfs_types::ActorId::loonfs(),
-                        revision_committed_at_ms: 4_200,
-                    }),
+                    delta: WalDelta::BindDirentry {
+                        parent_inode_id: ROOT_INODE_ID,
+                        name_key: NameKey::parse("persisted-key").expect("valid name key"),
+                        display_name: loonfs_types::DisplayName::parse("Report.TXT")
+                            .expect("valid display name"),
+                        child_inode_id: InodeId(2),
+                        child_kind: loonfs_types::InodeKind::File,
+                        child_created_by: loonfs_types::ActorId::loonfs(),
+                        child_created_at_ms: 4_200,
+                        revision: Some(loonfs_types::format::manifest::RevisionSummary {
+                            revision_no: RevisionNo(1),
+                            content_ref: loonfs_types::ContentRef::blob_v1(
+                                loonfs_types::ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff")
+                                    .expect("valid content id"),
+                                b"",
+                                loonfs_types::ChecksumAlgorithm::Crc64nvme,
+                            ),
+                            revision_committed_by: loonfs_types::ActorId::loonfs(),
+                            revision_committed_at_ms: 4_200,
+                        }),
+                    },
                 }],
             )
             .expect("a single bind should keep the bindings consistent");
@@ -453,23 +449,29 @@ mod tests {
                 &ActorId::loonfs(),
                 4_200,
                 &[
-                    WalDelta::TombstoneSubtree {
+                    WalCommitDelta {
+                        semantic_operation_index: 0,
                         delta_index: 1,
-                        root_inode_id: InodeId(2),
-                        root_kind: InodeKind::File,
-                        deleted_binding: loonfs_types::format::manifest::DeletedBinding {
-                            parent_inode_id: ROOT_INODE_ID,
-                            name_key: NameKey::parse("report.txt").expect("valid name key"),
-                            display_name: loonfs_types::DisplayName::parse("Report.TXT")
-                                .expect("valid display name"),
+                        delta: WalDelta::TombstoneSubtree {
+                            root_inode_id: InodeId(2),
+                            root_kind: InodeKind::File,
+                            deleted_binding: loonfs_types::format::manifest::DeletedBinding {
+                                parent_inode_id: ROOT_INODE_ID,
+                                name_key: NameKey::parse("report.txt").expect("valid name key"),
+                                display_name: loonfs_types::DisplayName::parse("Report.TXT")
+                                    .expect("valid display name"),
+                            },
                         },
                     },
-                    WalDelta::RevokeSubtreeTombstone {
+                    WalCommitDelta {
+                        semantic_operation_index: 0,
                         delta_index: 2,
-                        root_inode_id: InodeId(2),
-                        target: DeltaPosition {
-                            seq: CommitSeq(4),
-                            delta_index: 3,
+                        delta: WalDelta::RevokeSubtreeTombstone {
+                            root_inode_id: InodeId(2),
+                            target: DeltaPosition {
+                                seq: CommitSeq(4),
+                                delta_index: 3,
+                            },
                         },
                     },
                 ],
