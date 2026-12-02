@@ -103,7 +103,7 @@ impl MetadataState {
                     committed_by: actor.clone(),
                     committed_at_ms,
                     bind_position: DeltaPosition {
-                        seq: committed_seq,
+                        committed_seq,
                         delta_index,
                     },
                     state: DirentryBindingState::Bound {

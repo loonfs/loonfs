@@ -295,7 +295,7 @@ impl MetadataState {
                             committed_by: actor.clone(),
                             action: SubtreeTombstoneAction::Revoke {
                                 target: DeltaPosition {
-                                    seq: target.seq,
+                                    seq: target.committed_seq,
                                     delta_index: target.delta_index,
                                 },
                             },
@@ -476,7 +476,7 @@ mod tests {
                         delta: WalDelta::RevokeSubtreeTombstone {
                             root_inode_id: InodeId(2),
                             target: DeltaPosition {
-                                seq: CommitSeq(4),
+                                committed_seq: CommitSeq(4),
                                 delta_index: 3,
                             },
                         },

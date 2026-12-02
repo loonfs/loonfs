@@ -215,7 +215,10 @@ impl TrashScan {
                 let identity = (deletion.deletion_seq, deletion.root_inode_id);
                 match deletion.action {
                     TrashRowAction::Removed { .. } => self.removed = Some(identity),
-                    TrashRowAction::Listed { inode_kind, .. } if self.removed != Some(identity) => {
+                    TrashRowAction::Listed {
+                        root_kind: inode_kind,
+                        ..
+                    } if self.removed != Some(identity) => {
                         return Ok(ControlFlow::Continue(Some((
                             deletion.root_inode_id,
                             inode_kind,

@@ -256,7 +256,7 @@ fn sample_binding_row(
         committed_by: actor(),
         committed_at_ms: 1_000 * committed_seq,
         bind_position: loonfs_types::format::manifest::DeltaPosition {
-            seq: CommitSeq(bind_position.0),
+            committed_seq: CommitSeq(bind_position.0),
             delta_index: bind_position.1,
         },
         state,
@@ -300,7 +300,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 child_created_by: actor(),
                 child_created_at_ms: 4_000,
                 target: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: 0,
                 },
             },
@@ -314,7 +314,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
                 display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: loonfs_types::CommitSeq(1),
+                    committed_seq: loonfs_types::CommitSeq(1),
                     delta_index: 0,
                 },
                 child_created_by: loonfs_types::ActorId::loonfs(),
@@ -377,7 +377,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
                 display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: loonfs_types::CommitSeq(1),
+                    committed_seq: loonfs_types::CommitSeq(1),
                     delta_index: 0,
                 },
                 child_created_by: loonfs_types::ActorId::loonfs(),
@@ -484,7 +484,7 @@ fn sample_wal_inline_content_payload() -> WalObjectPayload {
             name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
             display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: loonfs_types::CommitSeq(1),
+                committed_seq: loonfs_types::CommitSeq(1),
                 delta_index: 0,
             },
             child_created_by: loonfs_types::ActorId::loonfs(),
@@ -504,7 +504,7 @@ fn sample_wal_inline_content_payload() -> WalObjectPayload {
             name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
             display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: loonfs_types::CommitSeq(1),
+                committed_seq: loonfs_types::CommitSeq(1),
                 delta_index: 0,
             },
             child_created_by: loonfs_types::ActorId::loonfs(),
@@ -1138,7 +1138,7 @@ fn control_objects_match_golden_bytes() {
             namespace_id: namespace_id(),
             upload_id: UploadId::parse("upl_014d2pf2dbsqqg28t5cy4tqkff").expect("valid upload id"),
             content_id: content_id("con_014d2pf2dbsqqg28t5cy4tqkff"),
-            actor_id: actor(),
+            created_by: actor(),
             mode: UploadSessionMode::ServiceProxied {},
             expires_at_ms: 87_400_000,
         },
@@ -1150,7 +1150,7 @@ fn control_objects_match_golden_bytes() {
             namespace_id: namespace_id(),
             upload_id: UploadId::parse("upl_5bsqqg28t5cy4tqkff04hmasw9").expect("valid upload id"),
             content_id: content_id("con_014d2pf2dbsqqg28t5cy4tqkff"),
-            actor_id: actor(),
+            created_by: actor(),
             mode: UploadSessionMode::DirectPut {
                 checksum_algorithm: ChecksumAlgorithm::Crc64nvme,
             },
@@ -1168,7 +1168,7 @@ fn control_objects_match_golden_bytes() {
             namespace_id: namespace_id(),
             upload_id: UploadId::parse("upl_1248h248h248h248h248h248h2").expect("valid upload id"),
             content_id: content_id("con_1248h248h248h248h248h248h2"),
-            actor_id: actor(),
+            created_by: actor(),
             mode: UploadSessionMode::DirectMultipart {
                 provider_upload_id: "provider-upload-id".to_owned(),
                 part_size_bytes: NonZeroU64::new(8 * 1024 * 1024).expect("part size"),
@@ -1526,14 +1526,14 @@ fn metadata_row_family_wire_tags_are_pinned() {
             "\"inodes\"",
             "\"direntry_bindings\"",
             "\"direntry_bindings_by_child\"",
-            "\"revisions\"",
+            "\"file_revisions\"",
             "\"tombstones\"",
             "\"trash\"",
             "\"commit_receipts\"",
             "\"commits\"",
             "\"content_layouts\"",
-            "\"attributes\"",
-            "\"access\"",
+            "\"attributes_revisions\"",
+            "\"access_revisions\"",
             "\"merges\"",
         ],
         "family tags are durable bytes in every manifest descriptor"
@@ -1773,7 +1773,7 @@ fn wal_decode_rejects_unknown_fields_inside_tombstone_deltas() {
             delta: WalDelta::RevokeSubtreeTombstone {
                 root_inode_id: InodeId(9),
                 target: DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: 0,
                 },
             },
@@ -2049,7 +2049,7 @@ fn wal_delta_wire_tags_match_spec_names() {
                 child_created_by: actor(),
                 child_created_at_ms: 4_000,
                 target: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: 0,
                 },
             }),
@@ -2062,7 +2062,7 @@ fn wal_delta_wire_tags_match_spec_names() {
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
                 display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: loonfs_types::CommitSeq(1),
+                    committed_seq: loonfs_types::CommitSeq(1),
                     delta_index: 0,
                 },
                 child_created_by: loonfs_types::ActorId::loonfs(),
@@ -2091,7 +2091,7 @@ fn wal_delta_wire_tags_match_spec_names() {
             serde_json::to_value(WalDelta::RevokeSubtreeTombstone {
                 root_inode_id: InodeId(2),
                 target: DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: 1,
                 },
             }),
@@ -2151,7 +2151,7 @@ fn sample_tombstone_revoke_row() -> MetadataRow {
         commit_id: commit_id(),
         action: TombstoneRowAction::Revoke {
             target: DeltaPosition {
-                seq: CommitSeq(8),
+                committed_seq: CommitSeq(8),
                 delta_index: 0,
             },
         },
@@ -2198,7 +2198,7 @@ fn sample_trash_listed_row() -> MetadataRow {
         root_inode_id: InodeId(5),
         deletion_seq: CommitSeq(8),
         action: TrashRowAction::Listed {
-            inode_kind: loonfs_types::InodeKind::Directory,
+            root_kind: loonfs_types::InodeKind::Directory,
             deleted_at_ms: 4_000,
             deleted_by: actor(),
             deleted_binding: DeletedBinding {
@@ -2446,7 +2446,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
             committed_by: actor(),
             committed_at_ms: 3_000,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(3),
+                committed_seq: CommitSeq(3),
                 delta_index: 0,
             },
         }),
@@ -2468,7 +2468,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
             committed_by: actor(),
             committed_at_ms: 6_000,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(6),
+                committed_seq: CommitSeq(6),
                 delta_index: 0,
             },
         }),
@@ -2485,7 +2485,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
             committed_by: actor(),
             committed_at_ms: 8_000,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(6),
+                committed_seq: CommitSeq(6),
                 delta_index: 0,
             },
             state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},
@@ -2825,10 +2825,10 @@ fn tombstone_rows_reject_flat_binding_fields() {
 fn trash_rows_reject_missing_kind_or_binding() {
     let mut row = row_cbor(&sample_trash_listed_row());
     cbor_map_of(cbor_entry(&mut row, "action"))
-        .retain(|(key, _)| key.as_text() != Some("inode_kind"));
-    let refusal = assert_row_is_corrupt(&row, "a listed action requires its inode kind");
+        .retain(|(key, _)| key.as_text() != Some("root_kind"));
+    let refusal = assert_row_is_corrupt(&row, "a listed action requires its root kind");
     assert!(
-        refusal.contains("missing field `inode_kind`"),
+        refusal.contains("missing field `root_kind`"),
         "unexpected refusal: {refusal}"
     );
 

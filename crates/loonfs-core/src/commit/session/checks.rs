@@ -30,7 +30,7 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
         deletion_seq: CommitSeq,
     ) -> Result<()> {
         let inode_id = deletion.root_inode_id();
-        let deletion_committed_seq = deletion.position().seq;
+        let deletion_committed_seq = deletion.position().committed_seq;
         if deletion_seq <= self.view().retention_floor_seq() {
             return Err(CommitValidationError::RestoreDeletedTargetNotDeleted { inode_id }.into());
         }

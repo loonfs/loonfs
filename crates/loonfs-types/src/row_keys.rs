@@ -673,7 +673,7 @@ mod tests {
             committed_by: crate::ActorId::loonfs(),
             committed_at_ms: 4_200,
             bind_position: crate::metadata_rows::DeltaPosition {
-                seq: CommitSeq(17),
+                committed_seq: CommitSeq(17),
                 delta_index: 3,
             },
         }
@@ -767,7 +767,7 @@ mod tests {
             })
         };
         let listed = row(TrashRowAction::Listed {
-            inode_kind: crate::InodeKind::File,
+            root_kind: crate::InodeKind::File,
             deleted_at_ms: 12_000,
             deleted_by: crate::ActorId::loonfs(),
             deleted_binding: deleted_binding(),
@@ -1102,7 +1102,7 @@ mod tests {
                         root_inode_id: InodeId(42),
                         deletion_seq: CommitSeq(12),
                         action: TrashRowAction::Listed {
-                            inode_kind: crate::InodeKind::File,
+                            root_kind: crate::InodeKind::File,
                             deleted_at_ms: 12_000,
                             deleted_by: actor.clone(),
                             deleted_binding: deleted_binding(),

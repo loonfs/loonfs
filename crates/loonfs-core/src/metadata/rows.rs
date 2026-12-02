@@ -98,7 +98,7 @@ pub(crate) fn trash_record_from_tombstone(tombstone: &SubtreeTombstoneRecord) ->
             root_inode_id: tombstone.root_inode_id,
             deletion_seq: tombstone.committed_seq,
             action: TrashRowAction::Listed {
-                inode_kind: *root_kind,
+                root_kind: *root_kind,
                 deleted_at_ms: tombstone.committed_at_ms,
                 deleted_by: tombstone.committed_by.clone(),
                 deleted_binding: deleted_binding.clone(),
@@ -106,7 +106,7 @@ pub(crate) fn trash_record_from_tombstone(tombstone: &SubtreeTombstoneRecord) ->
         },
         TombstoneRowAction::Revoke { target } => TrashRecord {
             root_inode_id: tombstone.root_inode_id,
-            deletion_seq: target.seq,
+            deletion_seq: target.committed_seq,
             action: TrashRowAction::Removed {
                 removed_seq: tombstone.committed_seq,
             },
@@ -117,7 +117,7 @@ pub(crate) fn trash_record_from_tombstone(tombstone: &SubtreeTombstoneRecord) ->
 pub(crate) fn listed_trash_entry_from_record(record: TrashRecord) -> Option<ListedTrashEntry> {
     match record.action {
         TrashRowAction::Listed {
-            inode_kind,
+            root_kind: inode_kind,
             deleted_at_ms,
             deleted_by,
             deleted_binding,

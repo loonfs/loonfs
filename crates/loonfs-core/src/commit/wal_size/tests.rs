@@ -125,7 +125,7 @@ async fn maximum_requests_encode_within_the_admitted_estimate() {
                     name_key: NameKey::parse("source").expect("key"),
                     display_name: DisplayName::parse("source").expect("name"),
                     bind_position: DeltaPosition {
-                        seq: head.seq,
+                        committed_seq: head.seq,
                         delta_index: 2,
                     },
                     child_created_by: actor.clone(),
@@ -202,7 +202,7 @@ async fn maximum_requests_encode_within_the_admitted_estimate() {
                     name_key: NameKey::parse("log").expect("key"),
                     display_name: DisplayName::parse("log").expect("name"),
                     bind_position: DeltaPosition {
-                        seq: head.seq,
+                        committed_seq: head.seq,
                         delta_index: 6,
                     },
                     child_created_by: actor.clone(),

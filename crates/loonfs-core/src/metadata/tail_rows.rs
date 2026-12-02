@@ -441,7 +441,7 @@ pub(super) mod tests {
             let action = if seq % 2 == 0 {
                 TombstoneRowAction::Revoke {
                     target: DeltaPosition {
-                        seq: CommitSeq(1),
+                        committed_seq: CommitSeq(1),
                         delta_index: 0,
                     },
                 }

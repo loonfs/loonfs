@@ -69,7 +69,7 @@ fn bound(
         committed_by: loonfs_types::ActorId::loonfs(),
         committed_at_ms: 0,
         bind_position: loonfs_types::format::manifest::DeltaPosition {
-            seq: CommitSeq(seq),
+            committed_seq: CommitSeq(seq),
             delta_index,
         },
     }
@@ -355,7 +355,7 @@ fn maintained_indexes_track_bind_unbind_rename_and_tombstone() {
                 child_created_by: actor(),
                 child_created_at_ms: 4_200,
                 target: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: 0,
                 },
             },
@@ -858,7 +858,7 @@ fn churned_binding_state() -> MetadataState {
                     child_created_by: actor(),
                     child_created_at_ms: 4_200,
                     target: loonfs_types::format::manifest::DeltaPosition {
-                        seq: CommitSeq(1),
+                        committed_seq: CommitSeq(1),
                         delta_index: 1,
                     },
                 },
@@ -891,7 +891,7 @@ fn churned_binding_state() -> MetadataState {
                     child_created_by: actor(),
                     child_created_at_ms: 4_200,
                     target: loonfs_types::format::manifest::DeltaPosition {
-                        seq: CommitSeq(1),
+                        committed_seq: CommitSeq(1),
                         delta_index: 3,
                     },
                 },

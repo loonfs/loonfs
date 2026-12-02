@@ -1481,7 +1481,7 @@ mod tests {
                     delta: WalDelta::BindDirentry { .. },
                     ..
                 },
-            ] if target.seq == deleted.deletion_seqs[0]
+            ] if target.committed_seq == deleted.deletion_seqs[0]
         );
     }
 }

@@ -162,7 +162,7 @@ One difference is plain. Such systems often let any node append to a namespace's
 
 ## Costs
 
-- A move of a namespace between nodes costs a claim, which takes about 0.25 s after a close that folded and about 0.6 s after a death with a tail of 102 to 254 WAL objects (estimates from the medians in `box-session-20261129`). Each claim leaves a fence of at most 535 bytes that no collection deletes, and a higher epoch.
+- A move of a namespace between nodes costs a claim, which takes about 0.25 s after a close that folded and about 0.6 s after a death with a tail of 102 to 254 WAL objects (estimates from the medians in `box-session-20261129`). Each claim leaves a fence of at most 533 bytes that no collection deletes, and a higher epoch.
 - A rolling restart costs each active namespace two claims and two close folds, about 0.5 s added to its first commits and two folds of about 156 ms (estimates), when the deployment closes the session of each namespace that moves back.
 - Shutdown takes longer, because it folds each open session's tail, and the shutdown deadline bounds it. A close that the deadline cuts short leaves its tail, as a death does.
 - A deployment runs a router, a job scheduler, and one collection pass. A deployment without a job scheduler advances no floor, and a namespace that no request reaches keeps a dead tail unfolded and its due compaction units unrun.
