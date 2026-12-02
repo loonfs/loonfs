@@ -53,17 +53,16 @@ impl NamespacePublisher {
             // its position follows, so its floor is the position's floor,
             // read without a request.
             let reached = match &*self.lane.session_status().lock() {
-                WriterSessionStatus::Acquired { writer, published } => {
+                WriterSessionStatus::Acquired { published, .. } => {
                     let retention_floor_seq = published.manifest().retention_floor_seq();
-                    (retention_floor_seq >= target)
-                        .then_some((retention_floor_seq, writer.writer_epoch))
+                    (retention_floor_seq >= target).then_some(retention_floor_seq)
                 }
                 _ => None,
             };
-            if let Some((retention_floor_seq, writer_epoch)) = reached {
+            if let Some(retention_floor_seq) = reached {
                 return Ok(UnitReport {
                     value: Ok(retention_floor_seq),
-                    basis: UnitBasis::Session { writer_epoch },
+                    basis: UnitBasis::Session,
                 });
             }
             namespace.verify_planned_segments(planned).await?;

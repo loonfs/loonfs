@@ -340,10 +340,10 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     ///
     /// The value is the floor of the session's newest published manifest. A
     /// step that publishes nothing, because nothing arrived and the floor is
-    /// already at or above `target`, is computed from the session's own state, under
-    /// the session's writer epoch ([`UnitBasis::Session`]), so the session
-    /// confirms its position before it returns the floor. A `target` above
-    /// the position's head returns `invalid_request` and writes nothing.
+    /// already at or above `target`, is computed from the session's own
+    /// state ([`UnitBasis::Session`]), so the session confirms its position
+    /// before it returns the floor. A `target` above the position's head
+    /// returns `invalid_request` and writes nothing.
     pub async fn raise_retention_floor(
         &mut self,
         lane: &mut LaneGuard<'_>,

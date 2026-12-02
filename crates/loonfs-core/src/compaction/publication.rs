@@ -231,8 +231,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// A basis that fails a check, an output that is too old immediately
     /// before the put, and a replacement that a reader would refuse publish
     /// nothing and return the refusal (see [`InstallRefusal`]). A refusal
-    /// puts nothing, so its report's basis is `UnitBasis::Session` with the
-    /// turn's writer epoch.
+    /// puts nothing, so its report's basis is `UnitBasis::Session`.
     pub(crate) async fn install_compaction_in_turn(
         &self,
         turn: LaneTurn<'_>,
@@ -240,10 +239,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ) -> Result<UnitReport<std::result::Result<Held<LoadedManifest>, InstallRefusal>>> {
         let publication = self.start_clock();
         let VerifiedCompactionBuild { build, added } = verified;
-        let writer_epoch = turn.writer_epoch();
         let refused = |refusal| UnitReport {
             value: Err(refusal),
-            basis: UnitBasis::Session { writer_epoch },
+            basis: UnitBasis::Session,
         };
         let basis = turn.basis().manifest().payload();
         let runs = runs_newest_first(basis);

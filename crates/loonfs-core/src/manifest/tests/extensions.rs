@@ -324,10 +324,7 @@ async fn an_extension_install_whose_entry_the_session_replaced_is_refused() {
         lost.value,
         crate::InstallTurnOutcome::Refused(InstallRefusal::InputsGone)
     );
-    assert!(matches!(
-        lost.basis,
-        crate::publish::UnitBasis::Session { .. }
-    ));
+    assert!(matches!(lost.basis, crate::publish::UnitBasis::Session));
     assert_eq!(
         current_manifest(&store, &namespace_id).await.manifest(),
         winner.manifest()

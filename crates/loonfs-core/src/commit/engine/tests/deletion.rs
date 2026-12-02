@@ -157,7 +157,7 @@ async fn rejected_deletion_writes_nothing_before_folding_inline_content() {
     );
     // The refusal is computed from the session's kept position without a
     // put, so the session confirms the position before it returns it.
-    assert_matches!(refused.basis, crate::publish::UnitBasis::Session { .. });
+    assert_matches!(refused.basis, crate::publish::UnitBasis::Session);
     assert_eq!(
         engine.writer_position().as_ref(),
         Some(&position),

@@ -877,7 +877,7 @@ async fn a_window_advance_uses_the_namespace_window_and_keeps_the_floor_without_
                 .await
                 .expect("set the same window")
                 .basis,
-            crate::publish::UnitBasis::Session { .. },
+            crate::publish::UnitBasis::Session,
             "setting the window that the namespace has publishes nothing"
         );
         assert_eq!(current_manifest_no(&store, &namespace_id).await, before);

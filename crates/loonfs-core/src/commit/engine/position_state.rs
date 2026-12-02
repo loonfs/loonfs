@@ -101,7 +101,6 @@ impl PositionState {
         } = loaded;
         let wal_tail_discovered = publish_view.tail_discovered;
         let writer = publish_view.acquired_writer.clone();
-        let writer_epoch = writer.writer_epoch;
         let epoch = SessionEpoch::new(self.current.session_status(), namespace);
         let published = crate::commit::batch::publish_namespace_commits_batch_against_publish_view(
             candidates,
@@ -128,9 +127,7 @@ impl PositionState {
             }
         }
         let basis = match published.effect {
-            PublishViewEffect::Unchanged if !wal_tail_discovered => {
-                UnitBasis::Session { writer_epoch }
-            }
+            PublishViewEffect::Unchanged if !wal_tail_discovered => UnitBasis::Session,
             _ => UnitBasis::Store,
         };
         let update = self.update_publish_tail_projection(
