@@ -83,16 +83,18 @@ impl NamespacePublisher {
     /// finds the other writer's claim here.
     ///
     /// The check confirms the position that the session has when the check
-    /// runs, so the value is returned only when the confirmed position has
-    /// the writer epoch that the unit computed its value under, which the
-    /// unit reports with its basis. Otherwise `run` runs once more, for
-    /// example when the session dropped its position while `run` computed.
+    /// runs. A session has one writer epoch from its claim to its end, and
+    /// the table of sessions keeps a session while a unit of it runs, in its
+    /// worker or as admitted maintenance, so that position is the session's
+    /// own, under the epoch that the unit computed its value under. When the
+    /// check confirms no position, `run` runs once more, for example when
+    /// the session dropped its position while `run` computed.
     /// The second run's value rests on the store when its start loads
     /// a position, and a session that the check found fenced returns
     /// `writer_fenced`. A second value that the unit computed from the
-    /// session's own state again is confirmed by the same check, under the
-    /// epoch in its own basis, and when the check doesn't confirm it either,
-    /// the call returns `store_contention`, so the caller tries again.
+    /// session's own state again is confirmed by the same check, and when
+    /// the check doesn't confirm it either, the call returns
+    /// `store_contention`, so the caller tries again.
     ///
     /// A unit that returns an error isn't confirmed. Every such error comes
     /// from the store or from the session's own status, not from the kept
@@ -129,26 +131,19 @@ impl NamespacePublisher {
 
     /// Returns whether a unit's value with `basis` can be returned: a value
     /// from the store can, and a value from the session's own state can when
-    /// the session's check confirms a position with the writer epoch that
-    /// the unit computed its value under.
+    /// the session's check confirms the session's position.
     pub(super) async fn confirms(&self, basis: UnitBasis) -> std::result::Result<bool, CoreError> {
-        let UnitBasis::Session {
-            writer_epoch: epoch,
-        } = basis
-        else {
-            return Ok(true);
-        };
-        let checked = self
-            .context
-            .runtime_core
-            .checked_writer_position(&self.namespace_id, None)
-            .await?;
-        Ok(match checked {
-            CheckedPosition::Confirmed(position) => {
-                epoch == position.read_basis().head().writer_epoch
+        match basis {
+            UnitBasis::Store => Ok(true),
+            UnitBasis::Session => {
+                let checked = self
+                    .context
+                    .runtime_core
+                    .checked_writer_position(&self.namespace_id, None)
+                    .await?;
+                Ok(matches!(checked, CheckedPosition::Confirmed(_)))
             }
-            CheckedPosition::Absent | CheckedPosition::Unconfirmed => false,
-        })
+        }
     }
 
     /// Runs `run`, the writes of a fold or a compaction unit before its put,

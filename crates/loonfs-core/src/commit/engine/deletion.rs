@@ -24,9 +24,9 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// Recording the tombstone sets the session's status to
     /// `NamespaceGone`, so the session has no writer epoch. A deletion whose
     /// expected head doesn't match the session's kept position sends no put,
-    /// so its report rests on the session's own state alone, under the
-    /// position's writer epoch ([`UnitBasis::Session`]), and the session
-    /// confirms its position before it returns the refusal.
+    /// so its report rests on the session's own state alone
+    /// ([`UnitBasis::Session`]), and the session confirms its position
+    /// before it returns the refusal.
     ///
     /// An initializing namespace has no writer session, because a session's
     /// claim returns `namespace_not_found` for it. Its
@@ -65,9 +65,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
                 return UnitReport {
                     value: Err(CoreError::StaleHeadPrecondition { expected, actual }),
                     basis: if kept {
-                        UnitBasis::Session {
-                            writer_epoch: position.read_basis().head.writer_epoch,
-                        }
+                        UnitBasis::Session
                     } else {
                         UnitBasis::Store
                     },

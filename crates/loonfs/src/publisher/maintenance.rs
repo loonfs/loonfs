@@ -262,12 +262,11 @@ impl AdmittedMaintenance<'_> {
             .run_confirmed(move || async move {
                 publisher
                     .run_from_position(|position| {
-                        let writer_epoch = position.read_basis().head().writer_epoch;
                         let value = from_position(position);
                         async move {
                             Ok(UnitReport {
                                 value: value.await?,
-                                basis: UnitBasis::Session { writer_epoch },
+                                basis: UnitBasis::Session,
                             })
                         }
                     })

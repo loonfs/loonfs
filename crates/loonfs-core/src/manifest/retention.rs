@@ -253,9 +253,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// floor is already at or above `target`. The report's value is the floor
     /// of the session's newest published manifest after the call. The report's
     /// basis is `UnitBasis::Store` when the call put a manifest, and otherwise
-    /// `UnitBasis::Session` with the turn's writer epoch. A `target` above the
-    /// position's head returns `invalid_request` and writes nothing, because
-    /// readers refuse a manifest whose floor is above its head.
+    /// `UnitBasis::Session`. A `target` above the position's head returns
+    /// `invalid_request` and writes nothing, because readers refuse a
+    /// manifest whose floor is above its head.
     pub(crate) async fn raise_retention_floor(
         &self,
         position: &WriterPosition,
@@ -280,9 +280,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             value: turn.basis().manifest().retention_floor_seq(),
             basis: match published {
                 Some(_) => UnitBasis::Store,
-                None => UnitBasis::Session {
-                    writer_epoch: turn.writer_epoch(),
-                },
+                None => UnitBasis::Session,
             },
         })
     }
@@ -295,8 +293,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ///
     /// The manifest is put once (see [`Self::publish_manifest_in_turn`]).
     /// If the basis already has the requested window, the call publishes
-    /// nothing, and the report's basis is `UnitBasis::Session` with the turn's
-    /// writer epoch.
+    /// nothing, and the report's basis is `UnitBasis::Session`.
     /// Only a publication of the session's lane can call this, so the
     /// change is published only while the session has its epoch, it takes
     /// its turn with the session's other manifest publications, and the put
@@ -316,9 +313,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         if payload.retention_window_ms == retention_window_ms {
             return Ok(UnitReport {
                 value: response,
-                basis: UnitBasis::Session {
-                    writer_epoch: turn.writer_epoch(),
-                },
+                basis: UnitBasis::Session,
             });
         }
         payload.retention_window_ms = retention_window_ms;

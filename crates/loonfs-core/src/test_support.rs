@@ -799,7 +799,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .turn()
             .expect("a fold publishes in the lane of a session with its epoch");
         assert_eq!(
-            turn.writer_epoch(),
+            turn.writer().writer_epoch,
             position.read_basis().head.writer_epoch,
             "a fold publishes in the lane of the session that its position belongs to"
         );
@@ -1234,7 +1234,7 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
             .turn()
             .expect("a compaction unit publishes in the lane of a session with its epoch");
         assert_eq!(
-            turn.writer_epoch(),
+            turn.writer().writer_epoch,
             position.read_basis().head.writer_epoch,
             "a compaction unit publishes in the lane of the session that its position belongs to"
         );

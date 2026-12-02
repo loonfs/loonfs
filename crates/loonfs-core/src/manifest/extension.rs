@@ -479,9 +479,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// basis. An output that is too old immediately before the put, and a
     /// manifest that a reader would refuse, are refused too (see
     /// [`InstallRefusal`]). A refused install puts nothing, so its report's
-    /// basis is `UnitBasis::Session` with the turn's writer epoch. The put
-    /// doesn't wait for the session's commits, and it records the published
-    /// manifest as the session's newest published manifest, as a fold does.
+    /// basis is `UnitBasis::Session`. The put doesn't wait for the session's
+    /// commits, and it records the published manifest as the session's
+    /// newest published manifest, as a fold does.
     pub(crate) async fn install_extension_in_turn(
         &self,
         turn: LaneTurn<'_>,
@@ -489,10 +489,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ) -> Result<UnitReport<std::result::Result<Held<LoadedManifest>, InstallRefusal>>> {
         let publication = self.start_clock();
         let VerifiedExtensionBuild { build, added } = verified;
-        let writer_epoch = turn.writer_epoch();
         let refused = |refusal| UnitReport {
             value: Err(refusal),
-            basis: UnitBasis::Session { writer_epoch },
+            basis: UnitBasis::Session,
         };
         let mut payload = turn.basis().manifest().payload().clone();
         let Some(entry) = build.entry_after(payload.extensions.get(&build.name))? else {
