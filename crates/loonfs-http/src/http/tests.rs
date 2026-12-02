@@ -105,7 +105,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "committed_by",
     "committed_fingerprint",
     "committed_seq",
-    "complete_upload_prepared",
+    "complete_upload",
     "completed_at_ms",
     "content_changed",
     "content_objects",

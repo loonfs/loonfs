@@ -6,7 +6,7 @@ Terms used across the LoonFS specs, grouped by topic. See [Storage format](forma
 
 ### Namespace
 
-One directory tree with its own history under `namespaces/{namespace_id}/`, including its own manifests, WAL, and retention floor. Every namespace belongs to one [pool](#pool), which stores its content objects and upload records. A namespace whose newest manifest has status `initializing` is still being created or forked and is treated as absent except by create, fork, or delete calls for that ID. See [Namespaces and identity](format.md#11-namespaces-and-identity).
+One directory tree with its own history under `namespaces/{namespace_id}/`, including its own manifests, WAL, and retention floor. Every namespace belongs to one [pool](#pool), which stores its content objects and upload records. A namespace whose newest manifest has status `initializing` is still being created or forked and is treated as absent except by create, fork, or delete calls for that ID and by garbage collection. See [Namespaces and identity](format.md#11-namespaces-and-identity).
 
 ### Manifest
 
@@ -285,7 +285,7 @@ The maintenance snapshot inventory lists both kinds. See [Snapshots](format.md#8
 
 ### Fork
 
-A new namespace created as a zero-copy clone of another namespace at a point in history. A fork joins its source's [pool](#pool), writes an `initializing` manifest 1, installs its fork snapshots and pool [member entry](#member-entry), folds any source WAL tail into an initializing manifest of its own (folding the source first only if a tail commit exceeds `MAX_TAIL_COMMIT_AGE_MS`), and publishes its `active` manifest. Later commits stay separate unless applied via [merge](#merge). See [Forking a namespace](format.md#92-forking-a-namespace).
+A new namespace created as a zero-copy clone of another namespace at a point in history. A fork joins its source's [pool](#pool), writes an `initializing` manifest 1, folds any source WAL tail into an initializing manifest of its own (folding the source first only if a tail commit exceeds `MAX_TAIL_COMMIT_AGE_MS`), installs its fork snapshots and pool [member entry](#member-entry), and publishes its `active` manifest. Later commits stay separate unless applied via [merge](#merge). See [Forking a namespace](format.md#92-forking-a-namespace).
 
 ### Source
 
@@ -359,7 +359,7 @@ A process's active right to write a namespace's WAL and publish its manifests, i
 
 ### Publication lane
 
-The second serial queue of a [writer session](#writer-session), beside the queue that sends its WAL puts, through which every manifest publication of the session other than a claim goes: a fold, a compaction result, an extension entry, a retention window change, a deletion's manifests, and a snapshot's record put with its verification. The lane sends one manifest put at a time, and each publication builds on the manifest that the one before it published, so two publications of one session never put at the same manifest number, and a commit's WAL put doesn't wait for a manifest put. A claim keeps the lane and the queue of WAL puts while it runs, so it waits for the publication in flight. See [Publishing a manifest](format.md#72-publishing-a-manifest).
+The second serial queue of a [writer session](#writer-session), beside the queue that sends its WAL puts, through which every manifest publication of the session other than a claim goes: a fold, a compaction result, an extension entry, a retention window change, a retention floor advance, a deletion's manifests, and a snapshot's record put with its verification. The lane sends one manifest put at a time, and each publication builds on the manifest that the one before it published, so two publications of one session never put at the same manifest number, and a commit's WAL put doesn't wait for a manifest put. A claim keeps the lane and the queue of WAL puts while it runs, so it waits for the publication in flight. See [Publishing a manifest](format.md#72-publishing-a-manifest).
 
 ### Writer epoch
 
