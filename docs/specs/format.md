@@ -712,7 +712,7 @@ Within a group-commit batch, a validation failure caused by an earlier tentative
 
 ### 6.5 Commit identity and retries
 
-Every WAL commit and `commits` row stores a `semantic_commit_fingerprint` hashing `(namespace_id, actor_id, ordered operations with inline preconditions, request-level preconditions, optional message)` while excluding publication details like writer epoch and timestamp ([Appendix B](#appendix-b-semantic-commit-fingerprints)). For [merges](glossary.md#merge), the fingerprint hashes the merge record (`source_namespace_id`, `source_after_seq`, `source_through_seq`) instead of planned operations so planner changes never alter retry identity ([Merge commits](#b5-merge-commits)).
+Every WAL commit and `commits` row stores a `semantic_commit_fingerprint` hashing `(namespace_id, committed_by, ordered operations with inline preconditions, request-level preconditions, optional message)` while excluding publication details like writer epoch and timestamp ([Appendix B](#appendix-b-semantic-commit-fingerprints)). For [merges](glossary.md#merge), the fingerprint hashes the merge record (`source_namespace_id`, `source_after_seq`, `source_through_seq`) instead of planned operations so planner changes never alter retry identity ([Merge commits](#b5-merge-commits)).
 
 Each `commit_receipts` row maps `commit_id` to `committed_seq`, pointing into `commits` (compacted together with `merges` in one family group). While a receipt is retained:
 
@@ -2074,14 +2074,14 @@ A commit fingerprint has the format `v1:sha256:<64 lowercase hex>`, where `v1` i
 {
   "domain": "loonfs.commit.semantic.v1",
   "namespace_id": <namespace string>,
-  "actor_id": <actor ID string>,
+  "committed_by": <actor ID string>,
   "operations": <ordered canonical operations>,
   "message": <string or null>,
   "preconditions": <ordered canonical preconditions>
 }
 ```
 
-Every field is always present (`preconditions` is `[]` when empty, `message` is `null` when absent). Changing `actor_id` produces a different fingerprint even if the same application is retrying. Commit ID, writer epoch, and commit timestamp are excluded. Merge commits use a separate preimage (see [Merge commits](#b5-merge-commits)).
+Every field is always present (`preconditions` is `[]` when empty, `message` is `null` when absent). Changing `committed_by` produces a different fingerprint even if the same application is retrying. Commit ID, writer epoch, and commit timestamp are excluded. Merge commits use a separate preimage (see [Merge commits](#b5-merge-commits)).
 
 ### B.1 Operation fields
 
@@ -2110,7 +2110,7 @@ Each canonical operation starts with `kind` followed by every field below in exa
 | `update_access` | `path`, `boundary`, `grants`, `expected_inode_id`, `expected_access_revision_no` |
 | `update_access_by_inode` | `inode_id`, `boundary`, `grants`, `expected_access_revision_no` |
 
-Paths use canonical absolute form, and display names are single validated components. Inode IDs use their 26-character body without `ino_`. Sequences and revisions are JSON integers, and binding versions remain opaque strings. Attribute `set` keys are sorted in UTF-8 byte order, `remove` is sorted and deduplicated, and operations keep request order.
+Paths use canonical absolute form, and display names are single validated components. Inode IDs use their 26-character body without `ino_`. Sequences and revisions are JSON integers, and binding versions remain opaque strings. Attribute `set` keys are sorted in UTF-8 byte order, `remove` is sorted and deduplicated, and operations keep request order. In `update_access` and `update_access_by_inode`, `grants` lists its principals sorted by ID in byte order, and it lists each principal's rights in the order of the [Access rows](#18-access-rows) table, whatever order the request used.
 
 ### B.2 Content in a fingerprint
 
@@ -2122,19 +2122,13 @@ A blob content reference canonicalizes to three fields in order (omitting `check
 
 Uploading identical bytes twice produces different content IDs and fingerprints, so retries MUST reuse the original reference.
 
-Inline content has no pre-assigned object, so `content_ref` hashes the complete bytes (lowercase SHA-256) instead of a content ID:
+Inline content has no pre-assigned object, so the inline form hashes the complete bytes (SHA-256) instead of a content ID:
 
 ```json
-{"kind":"inline_v1","sha256":"<64 lowercase hex>","size_bytes":15}
+{"kind":"inline_v1","content_digest":"sha256:<64 lowercase hex>","size_bytes":15}
 ```
 
-The form reflects how the request sent the content: inline content uses `inline_v1`, and uploaded content uses `blob_v1`.
-
-Appended bytes in `append_file` and `append_file_by_inode` use a third form hashing only the appended bytes and their length:
-
-```json
-{"kind":"append_v1","sha256":"<64 lowercase hex>","size_bytes":6}
-```
+The form reflects how the request sent the content. A put's inline content in `content_ref` and an append's bytes in `inline_content` (in `append_file` and `append_file_by_inode`) both use `inline_v1`, and uploaded content uses `blob_v1`.
 
 ### B.3 Preconditions
 
@@ -2155,21 +2149,21 @@ Preconditions affect request identity and validation but produce no WAL fields o
 
 ### B.4 Strings, integers, and example bytes
 
-Non-ASCII characters are emitted as raw UTF-8. Quotes, backslashes, and control characters are JSON-escaped, while `/` is unescaped. Integers use decimal digits with no leading zeros. Field ordering follows the tables above rather than alphabetical sorting.
+Strings escape a quote as `\"` and a backslash as `\\`. Backspace, tab, newline, form feed, and carriage return (U+0008, U+0009, U+000A, U+000C, and U+000D) take the two-character escapes `\b`, `\t`, `\n`, `\f`, and `\r`. Every other character from U+0000 to U+001F takes a `\u00XX` escape with lowercase hex digits, such as `\u0001` and `\u001f`. A slash, U+007F, and every non-ASCII character are written raw as UTF-8, with no escape. The `unicode_and_json_escaping` vector shows each of these. Integers use decimal digits with no leading zeros. Field ordering follows the tables above rather than alphabetical sorting.
 
 Example preimage for creating `/reports` (no trailing newline):
 
 ```json
-{"domain":"loonfs.commit.semantic.v1","namespace_id":"demo","actor_id":"usr_8f3c","operations":[{"kind":"create_directory","path":"/reports","parents":false}],"message":null,"preconditions":[]}
+{"domain":"loonfs.commit.semantic.v1","namespace_id":"demo","committed_by":"usr_8f3c","operations":[{"kind":"create_directory","path":"/reports","parents":false}],"message":null,"preconditions":[]}
 ```
 
 Fingerprint:
 
 ```text
-v1:sha256:a64ec097a98f4c881c3770868ad31e77efd8ec9fedb6101672de2091311666ba
+v1:sha256:f0746ddf062747c059090afe4081676bc749555d1c22d599fe19d6cad4826c8c
 ```
 
-Single-operation convenience endpoints and single-element commits produce identical preimages (raw request JSON isn't hashed because omitted defaults must be materialized). Shared test vectors in [commit_fingerprints_v1.json][fingerprint-vectors] cover every operation and precondition variant, and encoders MUST match those exact bytes and digests.
+Single-operation convenience endpoints and single-element commits produce identical preimages (raw request JSON isn't hashed because omitted defaults must be materialized). Shared test vectors in [commit_fingerprints.v1.json][fingerprint-vectors] cover every operation and precondition variant, and encoders MUST match those exact bytes and digests.
 
 ### B.5 Merge commits
 
@@ -2179,7 +2173,7 @@ A [merge](glossary.md#merge) fingerprint hashes its merge metadata instead of op
 {
   "domain": "loonfs.commit.merge.v1",
   "namespace_id": <namespace string>,
-  "actor_id": <actor ID string>,
+  "committed_by": <actor ID string>,
   "merge": {
     "source_namespace_id": <namespace string>,
     "source_after_seq": <integer>,
@@ -2196,14 +2190,16 @@ The preimage includes the merge's own range only. A merge's `covered_ranges` and
 Example preimage for merging `demo-fork` commits `(418, 425]` into `demo` (no trailing newline):
 
 ```json
-{"domain":"loonfs.commit.merge.v1","namespace_id":"demo","actor_id":"usr_8f3c","merge":{"source_namespace_id":"demo-fork","source_after_seq":418,"source_through_seq":425},"message":null}
+{"domain":"loonfs.commit.merge.v1","namespace_id":"demo","committed_by":"usr_8f3c","merge":{"source_namespace_id":"demo-fork","source_after_seq":418,"source_through_seq":425},"message":null}
 ```
 
 Fingerprint:
 
 ```text
-v1:sha256:004b16fd5b647a8003f24e3b558b5f93ff5e6bc836ca42322f93ddff1ffaa365
+v1:sha256:754e6469245f198258100b810b2c6649db74ad44f92e980e638c069c9ce91ef2
 ```
+
+Shared test vectors in [merge_fingerprints.v1.json][merge-fingerprint-vectors] cover a merge with a message and a merge without one, and encoders MUST match those exact bytes and digests.
 
 ## Appendix C. Timing and size reference
 
@@ -2459,5 +2455,6 @@ Core garbage collection reclaims unreferenced grep segments under the normal seg
 [api-spec]: api.md
 [provider-spec]: object-storage-providers.md
 [limits-source]: ../../crates/loonfs-core/src/limits.rs
-[fingerprint-vectors]: ../../crates/loonfs-types/tests/golden/commit_fingerprints_v1.json
+[fingerprint-vectors]: ../../crates/loonfs-types/tests/golden/commit_fingerprints.v1.json
+[merge-fingerprint-vectors]: ../../crates/loonfs-types/tests/golden/merge_fingerprints.v1.json
 [name-vectors]: ../../crates/loonfs-types/tests/golden/name_folding.v1.json

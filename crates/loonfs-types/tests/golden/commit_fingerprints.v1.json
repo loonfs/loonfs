@@ -1,0 +1,846 @@
+[
+  {
+    "name": "create_directory_0",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:9e4c4cbdee6df3a43532b3dc889fab97e0c4b83bc874547ae007853529c657b7"
+  },
+  {
+    "name": "put_file_1",
+    "operations": [
+      {
+        "kind": "put_file",
+        "path": "/docs/report.txt",
+        "content_ref": {
+          "kind": "blob_v1",
+          "content_id": "con_014d2pf2dbsqqg28t5cy4tqkff",
+          "size_bytes": 16,
+          "checksum": {
+            "algorithm": "crc64nvme",
+            "value": "6f9464cad3b52574"
+          }
+        },
+        "behavior": "no_replace"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"put_file\",\"path\":\"/docs/report.txt\",\"behavior\":\"no_replace\",\"content_ref\":{\"kind\":\"blob_v1\",\"content_id\":\"con_014d2pf2dbsqqg28t5cy4tqkff\",\"size_bytes\":16},\"expected_inode_id\":null,\"expected_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:cadc8e23260aef2cc81cf12496857841c5286e197c76983043336673a652515b"
+  },
+  {
+    "name": "create_directory_by_inode_2",
+    "operations": [
+      {
+        "kind": "create_directory_by_inode",
+        "parent_inode_id": "ino_00000000000000000000000007",
+        "display_name": "docs"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory_by_inode\",\"parent_inode_id\":\"00000000000000000000000007\",\"display_name\":\"docs\"}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:2f390532a30b83a9fc582e00a2bdf214e5c1bcf8be18caca7bcb066ed08cd408"
+  },
+  {
+    "name": "create_file_by_inode_3",
+    "operations": [
+      {
+        "kind": "create_file_by_inode",
+        "parent_inode_id": "ino_00000000000000000000000007",
+        "display_name": "report.txt",
+        "content_ref": {
+          "kind": "blob_v1",
+          "content_id": "con_014d2pf2dbsqqg28t5cy4tqkff",
+          "size_bytes": 16,
+          "checksum": {
+            "algorithm": "crc64nvme",
+            "value": "6f9464cad3b52574"
+          }
+        }
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_file_by_inode\",\"parent_inode_id\":\"00000000000000000000000007\",\"display_name\":\"report.txt\",\"content_ref\":{\"kind\":\"blob_v1\",\"content_id\":\"con_014d2pf2dbsqqg28t5cy4tqkff\",\"size_bytes\":16}}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:f6095c70bbb46edc969e67ebd700bf61eec015105765adf1e90c6756dd7f9b60"
+  },
+  {
+    "name": "put_file_revision_by_inode_4",
+    "operations": [
+      {
+        "kind": "put_file_revision_by_inode",
+        "inode_id": "ino_0000000000000000000000001a",
+        "content_ref": {
+          "kind": "blob_v1",
+          "content_id": "con_014d2pf2dbsqqg28t5cy4tqkff",
+          "size_bytes": 16,
+          "checksum": {
+            "algorithm": "crc64nvme",
+            "value": "6f9464cad3b52574"
+          }
+        },
+        "expected_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"put_file_revision_by_inode\",\"inode_id\":\"0000000000000000000000001a\",\"content_ref\":{\"kind\":\"blob_v1\",\"content_id\":\"con_014d2pf2dbsqqg28t5cy4tqkff\",\"size_bytes\":16},\"expected_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:2cd2e6962a080f0ec490425927cfdaa77f4117067098e65a1bb073d13af4b03a"
+  },
+  {
+    "name": "move_by_inode_5",
+    "operations": [
+      {
+        "kind": "move_by_inode",
+        "inode_id": "ino_0000000000000000000000001a",
+        "expected_binding_version": "aaaa",
+        "destination_parent_inode_id": "ino_00000000000000000000000007",
+        "destination_display_name": "report.txt",
+        "behavior": "no_replace"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"move_by_inode\",\"inode_id\":\"0000000000000000000000001a\",\"expected_binding_version\":\"aaaa\",\"destination_parent_inode_id\":\"00000000000000000000000007\",\"destination_display_name\":\"report.txt\",\"behavior\":\"no_replace\",\"expected_destination_inode_id\":null,\"expected_destination_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:96b4fd5db3ef0f708bbdb52817836a640619cde3e285475a0d4b46a169c8a9e9"
+  },
+  {
+    "name": "delete_by_inode_6",
+    "operations": [
+      {
+        "kind": "delete_by_inode",
+        "inode_id": "ino_0000000000000000000000001a",
+        "expected_binding_version": "aaaa",
+        "behavior": "non_recursive"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"delete_by_inode\",\"inode_id\":\"0000000000000000000000001a\",\"expected_binding_version\":\"aaaa\",\"behavior\":\"non_recursive\"}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:089cfaf50a18953769cb1e877b9a326a9c776b8dd3d6dc67dcc0ccd457ec2c24"
+  },
+  {
+    "name": "delete_path_7",
+    "operations": [
+      {
+        "kind": "delete_path",
+        "path": "/docs",
+        "behavior": "non_recursive",
+        "expected_inode_id": "ino_0000000000000000000000001a"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"delete_path\",\"path\":\"/docs\",\"behavior\":\"non_recursive\",\"expected_inode_id\":\"0000000000000000000000001a\"}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:aadfbf06eb3eaa213b6adb2e9cd03875be886283572c538dc3c9925906c254d2"
+  },
+  {
+    "name": "move_path_8",
+    "operations": [
+      {
+        "kind": "move_path",
+        "source_path": "/docs/a",
+        "destination_path": "/docs/b",
+        "behavior": "no_replace"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"move_path\",\"source_path\":\"/docs/a\",\"destination_path\":\"/docs/b\",\"behavior\":\"no_replace\",\"expected_destination_inode_id\":null,\"expected_destination_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:eb57e5a50214b333513bef067c80ff30423aa94e5eca02602e5ae296a9b940f3"
+  },
+  {
+    "name": "copy_path_9",
+    "operations": [
+      {
+        "kind": "copy_path",
+        "source_path": "/docs/a",
+        "destination_path": "/docs/b",
+        "behavior": "no_replace"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"copy_path\",\"source_path\":\"/docs/a\",\"destination_path\":\"/docs/b\",\"behavior\":\"no_replace\",\"expected_destination_inode_id\":null,\"expected_destination_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:9e5b340de11cd19edff5b9d40941e5735e7d476aca5c45741d7b4423056663e3"
+  },
+  {
+    "name": "restore_revision_10",
+    "operations": [
+      {
+        "kind": "restore_revision",
+        "path": "/docs/report.txt",
+        "source_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"restore_revision\",\"path\":\"/docs/report.txt\",\"source_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:8473c8556d663c1f6ff342b9599bd8212c077b283e6874bb2151905bc1276de1"
+  },
+  {
+    "name": "restore_deleted_11",
+    "operations": [
+      {
+        "kind": "restore_deleted",
+        "inode_id": "ino_0000000000000000000000001a",
+        "deletion_seq": 17,
+        "destination_path": "/docs/report.txt"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"restore_deleted\",\"inode_id\":\"0000000000000000000000001a\",\"deletion_seq\":17,\"destination_path\":\"/docs/report.txt\",\"destination_parent_inode_id\":null,\"destination_display_name\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:a10afe75444d8d85422356b1424f0d026837691fd11f5ce8aed29852e8ca193c"
+  },
+  {
+    "name": "restore_deleted_12",
+    "operations": [
+      {
+        "kind": "restore_deleted",
+        "inode_id": "ino_0000000000000000000000001a",
+        "deletion_seq": 17
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"restore_deleted\",\"inode_id\":\"0000000000000000000000001a\",\"deletion_seq\":17,\"destination_path\":null,\"destination_parent_inode_id\":null,\"destination_display_name\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:4c9e79472f000d33c2c6245632491a3225969a472b54f02d58a8735d219e77f4"
+  },
+  {
+    "name": "update_attributes_13",
+    "operations": [
+      {
+        "kind": "update_attributes",
+        "path": "/docs/report.txt",
+        "set": {
+          "owner": "ada",
+          "tags": "a,b"
+        },
+        "remove": [
+          "draft",
+          "draft"
+        ],
+        "expected_inode_id": "ino_0000000000000000000000001a",
+        "expected_attributes_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"update_attributes\",\"path\":\"/docs/report.txt\",\"set\":{\"owner\":\"ada\",\"tags\":\"a,b\"},\"remove\":[\"draft\"],\"expected_inode_id\":\"0000000000000000000000001a\",\"expected_attributes_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:e924356606120115012da54799c7e04f683a692185186b5e97ac893e53750f9a"
+  },
+  {
+    "name": "put_file_14",
+    "operations": [
+      {
+        "kind": "put_file",
+        "path": "/docs/report.txt",
+        "content_ref": {
+          "kind": "blob_v1",
+          "content_id": "con_014d2pf2dbsqqg28t5cy4tqkff",
+          "size_bytes": 16,
+          "checksum": {
+            "algorithm": "crc64nvme",
+            "value": "6f9464cad3b52574"
+          }
+        },
+        "behavior": "replace",
+        "expected_inode_id": "ino_0000000000000000000000001a",
+        "expected_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"put_file\",\"path\":\"/docs/report.txt\",\"behavior\":\"replace\",\"content_ref\":{\"kind\":\"blob_v1\",\"content_id\":\"con_014d2pf2dbsqqg28t5cy4tqkff\",\"size_bytes\":16},\"expected_inode_id\":\"0000000000000000000000001a\",\"expected_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:09eb271805238b0b8716f7ba7bedf2216ba519084977e9369af2fd3ac5560617"
+  },
+  {
+    "name": "move_by_inode_15",
+    "operations": [
+      {
+        "kind": "move_by_inode",
+        "inode_id": "ino_0000000000000000000000001a",
+        "expected_binding_version": "aaaa",
+        "destination_parent_inode_id": "ino_00000000000000000000000007",
+        "destination_display_name": "report.txt",
+        "behavior": "replace",
+        "expected_destination_inode_id": "ino_0000000000000000000000001a",
+        "expected_destination_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"move_by_inode\",\"inode_id\":\"0000000000000000000000001a\",\"expected_binding_version\":\"aaaa\",\"destination_parent_inode_id\":\"00000000000000000000000007\",\"destination_display_name\":\"report.txt\",\"behavior\":\"replace\",\"expected_destination_inode_id\":\"0000000000000000000000001a\",\"expected_destination_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:32a8518a376dce271aa006b047d72e954321e3209d663e7cf8c93869b3746efa"
+  },
+  {
+    "name": "move_path_16",
+    "operations": [
+      {
+        "kind": "move_path",
+        "source_path": "/docs/a",
+        "destination_path": "/docs/b",
+        "behavior": "replace",
+        "expected_destination_inode_id": "ino_0000000000000000000000001a",
+        "expected_destination_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"move_path\",\"source_path\":\"/docs/a\",\"destination_path\":\"/docs/b\",\"behavior\":\"replace\",\"expected_destination_inode_id\":\"0000000000000000000000001a\",\"expected_destination_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:adc52a34a1cb9d304b9cac23744af23076268f74b65221b0cd04a4489ce21c22"
+  },
+  {
+    "name": "copy_path_17",
+    "operations": [
+      {
+        "kind": "copy_path",
+        "source_path": "/docs/a",
+        "destination_path": "/docs/b",
+        "behavior": "replace",
+        "expected_destination_inode_id": "ino_0000000000000000000000001a",
+        "expected_destination_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"copy_path\",\"source_path\":\"/docs/a\",\"destination_path\":\"/docs/b\",\"behavior\":\"replace\",\"expected_destination_inode_id\":\"0000000000000000000000001a\",\"expected_destination_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:203eb7a94cec8409ff59c07792ff55a21c4a19b16b2cc1cdd9659719fbf2cdee"
+  },
+  {
+    "name": "unicode_and_json_escaping",
+    "operations": [
+      {
+        "kind": "update_attributes",
+        "path": "/café/report.txt",
+        "set": {
+          "a": "résumé 🍵",
+          "z": "line\n\"two\"",
+          "m": "tab\t newline\n return\r backspace\b form feed\f U+0001\u0001 U+001F\u001f U+007F quote\" backslash\\ slash/ é",
+          "controls": "\u0000\u0001\u0002\u0003\u0004\u0005\u0006\u0007\b\t\n\u000b\f\r\u000e\u000f\u0010\u0011\u0012\u0013\u0014\u0015\u0016\u0017\u0018\u0019\u001a\u001b\u001c\u001d\u001e\u001f"
+        }
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"update_attributes\",\"path\":\"/café/report.txt\",\"set\":{\"a\":\"résumé 🍵\",\"controls\":\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000b\\f\\r\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\",\"m\":\"tab\\t newline\\n return\\r backspace\\b form feed\\f U+0001\\u0001 U+001F\\u001f U+007F quote\\\" backslash\\\\ slash/ é\",\"z\":\"line\\n\\\"two\\\"\"},\"remove\":[],\"expected_inode_id\":null,\"expected_attributes_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:2f97536d6997568c480de3c9628bc2e2268ae68d4074151f5f9ab7afe4401f60"
+  },
+  {
+    "name": "namespace_head_preconditions",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "namespace_head",
+        "expected_head_seq": 1
+      },
+      {
+        "kind": "namespace_head",
+        "expected_head_seq": 2
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[{\"kind\":\"namespace_head\",\"expected_head_seq\":1},{\"kind\":\"namespace_head\",\"expected_head_seq\":2}]}",
+    "fingerprint": "v1:sha256:4a26e6a055be501d557db2a285505ce635004da9111b0201f3b5e84ea8e9e674"
+  },
+  {
+    "name": "namespace_head_preconditions_reversed",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "namespace_head",
+        "expected_head_seq": 2
+      },
+      {
+        "kind": "namespace_head",
+        "expected_head_seq": 1
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[{\"kind\":\"namespace_head\",\"expected_head_seq\":2},{\"kind\":\"namespace_head\",\"expected_head_seq\":1}]}",
+    "fingerprint": "v1:sha256:45142280fde26db2bbc1468bebe807720b99fef81822f647d6c47ed2e7d13836"
+  },
+  {
+    "name": "file_revision_precondition",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "file_revision",
+        "inode_id": "ino_0000000000000000000000001a",
+        "expected_revision_no": 3
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[{\"kind\":\"file_revision\",\"inode_id\":\"0000000000000000000000001a\",\"expected_revision_no\":3}]}",
+    "fingerprint": "v1:sha256:01c60a8b5309031f55c6f26578fe72754710eaa2be1ff7aef7129a02088b5f48"
+  },
+  {
+    "name": "path_binding_with_version",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "path_binding",
+        "path": "/docs/input",
+        "expected_inode_id": "ino_0000000000000000000000001a",
+        "expected_binding_version": "aaaa"
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[{\"kind\":\"path_binding\",\"path\":\"/docs/input\",\"expected_inode_id\":\"0000000000000000000000001a\",\"expected_binding_version\":\"aaaa\"}]}",
+    "fingerprint": "v1:sha256:c96c1341943cc583b6425042cd1615a12ff2abc3e50b82c57a12575280337bc5"
+  },
+  {
+    "name": "attributes_revision_precondition",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "attributes_revision",
+        "inode_id": "ino_0000000000000000000000001a",
+        "expected_attributes_revision_no": 2
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[{\"kind\":\"attributes_revision\",\"inode_id\":\"0000000000000000000000001a\",\"expected_attributes_revision_no\":2}]}",
+    "fingerprint": "v1:sha256:3179a6205922941d2b4f55d5e802b49bbd98890e406ac0fc33f2307817274a58"
+  },
+  {
+    "name": "path_absence",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "path_absence",
+        "path": "/docs"
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[{\"kind\":\"path_absence\",\"path\":\"/docs\"}]}",
+    "fingerprint": "v1:sha256:fc6c64734bfeb0ab280f178ec4b975fb61206a11d2dc9a692cf29036fd79fa43"
+  },
+  {
+    "name": "path_binding_without_version",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "path_binding",
+        "path": "/docs/input",
+        "expected_inode_id": "ino_0000000000000000000000001a"
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[{\"kind\":\"path_binding\",\"path\":\"/docs/input\",\"expected_inode_id\":\"0000000000000000000000001a\",\"expected_binding_version\":null}]}",
+    "fingerprint": "v1:sha256:e0d36e90c9996ffb8f00038d69df7abd1737e3d3267146c7dc2338f78717465a"
+  },
+  {
+    "name": "update_access_root",
+    "operations": [
+      {
+        "kind": "update_access",
+        "path": "/",
+        "boundary": false,
+        "grants": {
+          "prn_root": [
+            "admin"
+          ],
+          "prn_team": [
+            "read",
+            "write"
+          ]
+        }
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"update_access\",\"path\":\"/\",\"boundary\":false,\"grants\":{\"prn_root\":[\"admin\"],\"prn_team\":[\"read\",\"write\"]},\"expected_inode_id\":null,\"expected_access_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:6f5bb969ddb2c62df3707d3903cf29d3e58b123d6994dc88910bea7a0047c785"
+  },
+  {
+    "name": "update_access_boundary",
+    "operations": [
+      {
+        "kind": "update_access",
+        "path": "/docs/secret",
+        "boundary": true,
+        "grants": {
+          "prn_finance": [
+            "read"
+          ]
+        },
+        "expected_inode_id": "ino_00000000000000000000000009",
+        "expected_access_revision_no": 2
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"update_access\",\"path\":\"/docs/secret\",\"boundary\":true,\"grants\":{\"prn_finance\":[\"read\"]},\"expected_inode_id\":\"00000000000000000000000009\",\"expected_access_revision_no\":2}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:b6d53fbac63ded15086c0007613c9a21c02af8cefe6154b0561bd07f7df1c5e2"
+  },
+  {
+    "name": "access_revision_precondition",
+    "operations": [
+      {
+        "kind": "put_file",
+        "path": "/docs/report.txt",
+        "content_ref": {
+          "kind": "blob_v1",
+          "content_id": "con_014d2pf2dbsqqg28t5cy4tqkff",
+          "size_bytes": 16,
+          "checksum": {
+            "algorithm": "crc64nvme",
+            "value": "6f9464cad3b52574"
+          }
+        },
+        "behavior": "no_replace"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "access_revision",
+        "inode_id": "ino_0000000000000000000000001a",
+        "expected_access_revision_no": 2
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"put_file\",\"path\":\"/docs/report.txt\",\"behavior\":\"no_replace\",\"content_ref\":{\"kind\":\"blob_v1\",\"content_id\":\"con_014d2pf2dbsqqg28t5cy4tqkff\",\"size_bytes\":16},\"expected_inode_id\":null,\"expected_revision_no\":null}],\"message\":null,\"preconditions\":[{\"kind\":\"access_revision\",\"inode_id\":\"0000000000000000000000001a\",\"expected_access_revision_no\":2}]}",
+    "fingerprint": "v1:sha256:c25c44ab5ea0955d0889cbb5ed445a1914c3d5780bdb9518eb9feb707fd6aa1a"
+  },
+  {
+    "name": "put_file_inline",
+    "operations": [
+      {
+        "kind": "put_file",
+        "path": "/docs/report.txt",
+        "content_ref": {
+          "kind": "blob_v1",
+          "content_id": "con_014d2pf2dbsqqg28t5cy4tqkff",
+          "size_bytes": 16,
+          "checksum": {
+            "algorithm": "crc64nvme",
+            "value": "6f9464cad3b52574"
+          }
+        },
+        "behavior": "no_replace"
+      }
+    ],
+    "preconditions": [],
+    "inline_content_ids": [
+      "con_014d2pf2dbsqqg28t5cy4tqkff"
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"put_file\",\"path\":\"/docs/report.txt\",\"behavior\":\"no_replace\",\"content_ref\":{\"kind\":\"inline_v1\",\"content_digest\":\"sha256:b5c5dd0bead81381b55289cceba3a219d6b21d5a1ea0fb4d6302a6de6a22d5b6\",\"size_bytes\":16},\"expected_inode_id\":null,\"expected_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:fd9199c85a726e7a98fb4463b998d4f01b85beac2b07b64c410c46731881b116"
+  },
+  {
+    "name": "create_file_by_inode_inline",
+    "operations": [
+      {
+        "kind": "create_file_by_inode",
+        "parent_inode_id": "ino_00000000000000000000000007",
+        "display_name": "report.txt",
+        "content_ref": {
+          "kind": "blob_v1",
+          "content_id": "con_014d2pf2dbsqqg28t5cy4tqkff",
+          "size_bytes": 16,
+          "checksum": {
+            "algorithm": "crc64nvme",
+            "value": "6f9464cad3b52574"
+          }
+        }
+      }
+    ],
+    "preconditions": [],
+    "inline_content_ids": [
+      "con_014d2pf2dbsqqg28t5cy4tqkff"
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_file_by_inode\",\"parent_inode_id\":\"00000000000000000000000007\",\"display_name\":\"report.txt\",\"content_ref\":{\"kind\":\"inline_v1\",\"content_digest\":\"sha256:b5c5dd0bead81381b55289cceba3a219d6b21d5a1ea0fb4d6302a6de6a22d5b6\",\"size_bytes\":16}}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:d1546c404750c94dcbc991cc71548f6ea212bf40078a9c4b6678ea7531145b5b"
+  },
+  {
+    "name": "put_file_revision_by_inode_inline",
+    "operations": [
+      {
+        "kind": "put_file_revision_by_inode",
+        "inode_id": "ino_0000000000000000000000001a",
+        "content_ref": {
+          "kind": "blob_v1",
+          "content_id": "con_014d2pf2dbsqqg28t5cy4tqkff",
+          "size_bytes": 16,
+          "checksum": {
+            "algorithm": "crc64nvme",
+            "value": "6f9464cad3b52574"
+          }
+        },
+        "expected_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "inline_content_ids": [
+      "con_014d2pf2dbsqqg28t5cy4tqkff"
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"put_file_revision_by_inode\",\"inode_id\":\"0000000000000000000000001a\",\"content_ref\":{\"kind\":\"inline_v1\",\"content_digest\":\"sha256:b5c5dd0bead81381b55289cceba3a219d6b21d5a1ea0fb4d6302a6de6a22d5b6\",\"size_bytes\":16},\"expected_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:7faa9ffd8f51f19b9b3f3c9a2f61a1dd77426a986eba6877606dd72fbd3a49ea"
+  },
+  {
+    "name": "copy_by_inode",
+    "operations": [
+      {
+        "kind": "copy_by_inode",
+        "inode_id": "ino_0000000000000000000000001a",
+        "destination_parent_inode_id": "ino_00000000000000000000000007",
+        "destination_display_name": "copy.txt",
+        "behavior": "no_replace"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"copy_by_inode\",\"inode_id\":\"0000000000000000000000001a\",\"destination_parent_inode_id\":\"00000000000000000000000007\",\"destination_display_name\":\"copy.txt\",\"behavior\":\"no_replace\",\"expected_destination_inode_id\":null,\"expected_destination_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:dec40f5ed1e65b7e32f19113a2136cd74db9d88b40103d1e4103c42883ed83f9"
+  },
+  {
+    "name": "copy_by_inode_replacing",
+    "operations": [
+      {
+        "kind": "copy_by_inode",
+        "inode_id": "ino_0000000000000000000000001a",
+        "destination_parent_inode_id": "ino_00000000000000000000000007",
+        "destination_display_name": "copy.txt",
+        "behavior": "replace",
+        "expected_destination_inode_id": "ino_00000000000000000000000009",
+        "expected_destination_revision_no": 2
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"copy_by_inode\",\"inode_id\":\"0000000000000000000000001a\",\"destination_parent_inode_id\":\"00000000000000000000000007\",\"destination_display_name\":\"copy.txt\",\"behavior\":\"replace\",\"expected_destination_inode_id\":\"00000000000000000000000009\",\"expected_destination_revision_no\":2}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:2e80d024a2cd7ac8443d2d782b0dd0a8fcd39bf70568c1b07ea7992ae02977d3"
+  },
+  {
+    "name": "restore_revision_by_inode",
+    "operations": [
+      {
+        "kind": "restore_revision_by_inode",
+        "inode_id": "ino_0000000000000000000000001a",
+        "source_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"restore_revision_by_inode\",\"inode_id\":\"0000000000000000000000001a\",\"source_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:7b35835d158ad28c4d145f10b1ab446b201a33ade0708d14e38d8da93cd00948"
+  },
+  {
+    "name": "restore_deleted_under_parent_inode",
+    "operations": [
+      {
+        "kind": "restore_deleted",
+        "inode_id": "ino_0000000000000000000000001a",
+        "deletion_seq": 17,
+        "destination_parent_inode_id": "ino_00000000000000000000000007",
+        "destination_display_name": "report.txt"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"restore_deleted\",\"inode_id\":\"0000000000000000000000001a\",\"deletion_seq\":17,\"destination_path\":null,\"destination_parent_inode_id\":\"00000000000000000000000007\",\"destination_display_name\":\"report.txt\"}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:b13107fa392d0b988602c4491245629fa1412bf28fde21cfb7a78decbf505f08"
+  },
+  {
+    "name": "update_attributes_by_inode",
+    "operations": [
+      {
+        "kind": "update_attributes_by_inode",
+        "inode_id": "ino_0000000000000000000000001a",
+        "set": {
+          "owner": "ada"
+        },
+        "remove": [
+          "draft"
+        ],
+        "expected_attributes_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"update_attributes_by_inode\",\"inode_id\":\"0000000000000000000000001a\",\"set\":{\"owner\":\"ada\"},\"remove\":[\"draft\"],\"expected_attributes_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:14be4682f62298f516bc619034c1ce5a6e722cd8da498d01a8f3d04f2eb97f30"
+  },
+  {
+    "name": "update_access_by_inode",
+    "operations": [
+      {
+        "kind": "update_access_by_inode",
+        "inode_id": "ino_00000000000000000000000009",
+        "boundary": true,
+        "grants": {
+          "prn_team": [
+            "read",
+            "write"
+          ]
+        },
+        "expected_access_revision_no": 2
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"update_access_by_inode\",\"inode_id\":\"00000000000000000000000009\",\"boundary\":true,\"grants\":{\"prn_team\":[\"read\",\"write\"]},\"expected_access_revision_no\":2}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:4e8032d4b0e1da395d1f0ece9e9355aecbf11afbbdd902481db93c63341005a9"
+  },
+  {
+    "name": "inode_binding_precondition",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "inode_binding",
+        "inode_id": "ino_0000000000000000000000001a",
+        "expected_binding_version": "aaaa"
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[{\"kind\":\"inode_binding\",\"inode_id\":\"0000000000000000000000001a\",\"expected_binding_version\":\"aaaa\"}]}",
+    "fingerprint": "v1:sha256:2f8677103e8c348e7916937e413ed46dd70aac41563f7a28e181d1a44ea61b7c"
+  },
+  {
+    "name": "name_absence_precondition",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "name_absence",
+        "parent_inode_id": "ino_00000000000000000000000007",
+        "display_name": "report.txt"
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":null,\"preconditions\":[{\"kind\":\"name_absence\",\"parent_inode_id\":\"00000000000000000000000007\",\"display_name\":\"report.txt\"}]}",
+    "fingerprint": "v1:sha256:aef0114bb144da593c11172b440f3bdb12747bc9e2c61f4009e2be65681aa6b6"
+  },
+  {
+    "name": "append_file",
+    "operations": [
+      {
+        "kind": "append_file",
+        "path": "/logs/app.log",
+        "inline_content": "aGVsbG8K"
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"append_file\",\"path\":\"/logs/app.log\",\"inline_content\":{\"kind\":\"inline_v1\",\"content_digest\":\"sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\",\"size_bytes\":6},\"expected_inode_id\":null,\"expected_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:55b198561c146698c5c46b1e4ced1fb55f0b92fc64761ce75dd8acbdcd6e95f2"
+  },
+  {
+    "name": "append_file_guarded",
+    "operations": [
+      {
+        "kind": "append_file",
+        "path": "/logs/app.log",
+        "inline_content": "aGVsbG8K",
+        "expected_inode_id": "ino_00000000000000000000000007",
+        "expected_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"append_file\",\"path\":\"/logs/app.log\",\"inline_content\":{\"kind\":\"inline_v1\",\"content_digest\":\"sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\",\"size_bytes\":6},\"expected_inode_id\":\"00000000000000000000000007\",\"expected_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:c840726ec0f20f8cef0d6a4d73ee4f4ed195acac99b2864c63acf0632f906483"
+  },
+  {
+    "name": "append_file_by_inode",
+    "operations": [
+      {
+        "kind": "append_file_by_inode",
+        "inode_id": "ino_00000000000000000000000007",
+        "inline_content": "aGVsbG8K",
+        "expected_revision_no": 3
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"append_file_by_inode\",\"inode_id\":\"00000000000000000000000007\",\"inline_content\":{\"kind\":\"inline_v1\",\"content_digest\":\"sha256:5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03\",\"size_bytes\":6},\"expected_revision_no\":3}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:d1940eb778d17628b371b0e9b1e1792ad0151812a1ae71164ed6049967776305"
+  },
+  {
+    "name": "with_message",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      }
+    ],
+    "message": "Nightly report",
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false}],\"message\":\"Nightly report\",\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:87763b3fb85d119e87dd45cf8e0704edc449d201fe0caf844023d7e9731f0f9f"
+  },
+  {
+    "name": "two_operations_two_preconditions",
+    "operations": [
+      {
+        "kind": "create_directory",
+        "path": "/docs"
+      },
+      {
+        "kind": "put_file",
+        "path": "/docs/report.txt",
+        "content_ref": {
+          "kind": "blob_v1",
+          "content_id": "con_014d2pf2dbsqqg28t5cy4tqkff",
+          "size_bytes": 16,
+          "checksum": {
+            "algorithm": "crc64nvme",
+            "value": "6f9464cad3b52574"
+          }
+        },
+        "behavior": "no_replace"
+      }
+    ],
+    "preconditions": [
+      {
+        "kind": "path_absence",
+        "path": "/docs"
+      },
+      {
+        "kind": "namespace_head",
+        "expected_head_seq": 7
+      }
+    ],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"create_directory\",\"path\":\"/docs\",\"parents\":false},{\"kind\":\"put_file\",\"path\":\"/docs/report.txt\",\"behavior\":\"no_replace\",\"content_ref\":{\"kind\":\"blob_v1\",\"content_id\":\"con_014d2pf2dbsqqg28t5cy4tqkff\",\"size_bytes\":16},\"expected_inode_id\":null,\"expected_revision_no\":null}],\"message\":null,\"preconditions\":[{\"kind\":\"path_absence\",\"path\":\"/docs\"},{\"kind\":\"namespace_head\",\"expected_head_seq\":7}]}",
+    "fingerprint": "v1:sha256:7e75aa315fd096f93679fde6c432e025ea2e567504f725c2318b0c0d244ef2e1"
+  },
+  {
+    "name": "update_access_grant_order",
+    "operations": [
+      {
+        "kind": "update_access",
+        "path": "/docs",
+        "boundary": true,
+        "grants": {
+          "prn_zed": [
+            "share",
+            "write",
+            "read"
+          ],
+          "prn_Ada": [
+            "manage",
+            "history",
+            "read"
+          ]
+        }
+      }
+    ],
+    "preconditions": [],
+    "canonical_json": "{\"domain\":\"loonfs.commit.semantic.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"operations\":[{\"kind\":\"update_access\",\"path\":\"/docs\",\"boundary\":true,\"grants\":{\"prn_Ada\":[\"read\",\"history\",\"manage\"],\"prn_zed\":[\"read\",\"write\",\"share\"]},\"expected_inode_id\":null,\"expected_access_revision_no\":null}],\"message\":null,\"preconditions\":[]}",
+    "fingerprint": "v1:sha256:2e3d992a9887b34ba7ca56c4f550eaf86447cf7a99b47bf5a6ee8d2e008eec18"
+  }
+]

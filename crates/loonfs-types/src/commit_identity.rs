@@ -122,13 +122,13 @@ enum OperationFingerprintInput<'a> {
     },
     AppendFile {
         path: &'a str,
-        inline_content: AppendedContentFingerprintInput,
+        inline_content: ContentRefFingerprintInput<'a>,
         expected_inode_id: Option<InodeId>,
         expected_revision_no: Option<RevisionNo>,
     },
     AppendFileByInode {
         inode_id: InodeId,
-        inline_content: AppendedContentFingerprintInput,
+        inline_content: ContentRefFingerprintInput<'a>,
         expected_revision_no: Option<RevisionNo>,
     },
     MoveByInode {
@@ -320,8 +320,10 @@ fn precondition_fingerprint_input(
     }
 }
 
-/// Canonical preimage for the content a put attaches: the reference form for
-/// an uploaded object, or the inline form for bytes the request includes
+/// Canonical preimage for the content a put attaches or an append adds: the
+/// reference form for an uploaded object, or the inline form for bytes the
+/// request includes. An append's bytes always take the inline form, because
+/// planning determines which content object receives them
 /// ([Content in a fingerprint](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#b2-content-in-a-fingerprint)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -331,26 +333,9 @@ enum ContentRefFingerprintInput<'a> {
         size_bytes: u64,
     },
     InlineV1 {
-        sha256: String,
+        content_digest: String,
         size_bytes: u64,
     },
-}
-
-/// Canonical preimage for the bytes an append adds. Planning determines which
-/// content object receives them, so the bytes are their only identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum AppendedContentFingerprintInput {
-    AppendV1 { sha256: String, size_bytes: u64 },
-}
-
-impl AppendedContentFingerprintInput {
-    fn of(bytes: &[u8]) -> Self {
-        Self::AppendV1 {
-            sha256: crate::hex::hex_encode_bytes(&Sha256::digest(bytes)),
-            size_bytes: bytes.len() as u64,
-        }
-    }
 }
 
 /// Request-byte identity retained after inline content is staged.
@@ -371,7 +356,7 @@ impl InlineContentIdentity {
 
     fn preimage(&self) -> ContentRefFingerprintInput<'static> {
         ContentRefFingerprintInput::InlineV1 {
-            sha256: crate::hex::hex_encode_bytes(&self.sha256),
+            content_digest: format!("sha256:{}", crate::hex::hex_encode_bytes(&self.sha256)),
             size_bytes: self.size_bytes,
         }
     }
@@ -464,7 +449,7 @@ fn operation_fingerprint_input<'a>(
             expected_revision_no,
         } => OperationFingerprintInput::AppendFile {
             path: path.as_str(),
-            inline_content: AppendedContentFingerprintInput::of(inline_content),
+            inline_content: InlineContentIdentity::from_bytes(inline_content).preimage(),
             expected_inode_id: *expected_inode_id,
             expected_revision_no: *expected_revision_no,
         },
@@ -474,7 +459,7 @@ fn operation_fingerprint_input<'a>(
             expected_revision_no,
         } => OperationFingerprintInput::AppendFileByInode {
             inode_id: *inode_id,
-            inline_content: AppendedContentFingerprintInput::of(inline_content),
+            inline_content: InlineContentIdentity::from_bytes(inline_content).preimage(),
             expected_revision_no: *expected_revision_no,
         },
         FilesystemOperation::MoveByInode {
@@ -674,7 +659,7 @@ pub struct CommitFingerprintInput<'a> {
     /// The namespace that the request commits to.
     pub namespace_id: &'a NamespaceId,
     /// The actor responsible for the request.
-    pub actor_id: &'a ActorId,
+    pub committed_by: &'a ActorId,
     /// The request's commit message.
     pub message: Option<&'a str>,
     /// The request's operations, in order.
@@ -697,7 +682,7 @@ impl CommitFingerprintInput<'_> {
         struct CanonicalCommit<'a> {
             domain: &'static str,
             namespace_id: &'a str,
-            actor_id: &'a str,
+            committed_by: &'a str,
             operations: Vec<OperationFingerprintInput<'a>>,
             message: Option<&'a str>,
             preconditions: Vec<PreconditionFingerprintInput<'a>>,
@@ -706,7 +691,7 @@ impl CommitFingerprintInput<'_> {
         serde_json::to_vec(&CanonicalCommit {
             domain: COMMIT_FINGERPRINT_DOMAIN,
             namespace_id: self.namespace_id.as_str(),
-            actor_id: self.actor_id.as_str(),
+            committed_by: self.committed_by.as_str(),
             operations: self
                 .operations
                 .iter()
@@ -739,7 +724,7 @@ pub struct MergeFingerprintInput<'a> {
     /// The namespace that the merge commits to.
     pub namespace_id: &'a NamespaceId,
     /// The actor responsible for the merge.
-    pub actor_id: &'a ActorId,
+    pub committed_by: &'a ActorId,
     /// The fork and the range of its commits that the merge applies.
     pub merge: &'a MergeRecord,
     /// The merge's commit message.
@@ -758,7 +743,7 @@ impl MergeFingerprintInput<'_> {
         struct CanonicalMerge<'a> {
             domain: &'static str,
             namespace_id: &'a str,
-            actor_id: &'a str,
+            committed_by: &'a str,
             merge: CanonicalMergeRange<'a>,
             message: Option<&'a str>,
         }
@@ -774,7 +759,7 @@ impl MergeFingerprintInput<'_> {
         serde_json::to_vec(&CanonicalMerge {
             domain: MERGE_FINGERPRINT_DOMAIN,
             namespace_id: self.namespace_id.as_str(),
-            actor_id: self.actor_id.as_str(),
+            committed_by: self.committed_by.as_str(),
             merge: CanonicalMergeRange {
                 source_namespace_id: self.merge.source_namespace_id.as_str(),
                 source_after_seq: self.merge.source_after_seq.0,

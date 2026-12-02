@@ -1,0 +1,19 @@
+[
+  {
+    "name": "merge_without_message",
+    "source_namespace_id": "demo-fork",
+    "source_after_seq": 418,
+    "source_through_seq": 425,
+    "canonical_json": "{\"domain\":\"loonfs.commit.merge.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"merge\":{\"source_namespace_id\":\"demo-fork\",\"source_after_seq\":418,\"source_through_seq\":425},\"message\":null}",
+    "fingerprint": "v1:sha256:8bd2a994daa44187a4a6fb58c05124e079bd6e2ca55605ad9fa08a368857d1ed"
+  },
+  {
+    "name": "merge_with_message",
+    "source_namespace_id": "demo-fork",
+    "source_after_seq": 0,
+    "source_through_seq": 3,
+    "message": "Merge the March edits",
+    "canonical_json": "{\"domain\":\"loonfs.commit.merge.v1\",\"namespace_id\":\"demo\",\"committed_by\":\"test-actor\",\"merge\":{\"source_namespace_id\":\"demo-fork\",\"source_after_seq\":0,\"source_through_seq\":3},\"message\":\"Merge the March edits\"}",
+    "fingerprint": "v1:sha256:c19c75e76f6a0f2871d9352327fc81448576eb80c7b0ecf244bc9a1516b62e38"
+  }
+]

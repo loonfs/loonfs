@@ -149,7 +149,7 @@ fn the_write_convenience_matches_a_hand_built_one_operation_commit() {
     );
     let explicit_fingerprint = loonfs_types::CommitFingerprintInput {
         namespace_id: &namespace_id,
-        actor_id: &explicit.actor_id,
+        committed_by: &explicit.actor_id,
         message: explicit.message.as_deref(),
         operations: &explicit.operations,
         preconditions: &[],
@@ -188,7 +188,7 @@ fn the_write_convenience_matches_a_hand_built_one_operation_commit() {
     assert_ne!(
         loonfs_types::CommitFingerprintInput {
             namespace_id: &namespace_id,
-            actor_id: &different.actor_id,
+            committed_by: &different.actor_id,
             message: different.message.as_deref(),
             operations: &different.operations,
             preconditions: &[],
