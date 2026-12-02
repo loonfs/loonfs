@@ -318,7 +318,7 @@ async fn cancelled_index_work_and_a_lifecycle_change_during_a_build_stay_dirty()
         }
         assert_eq!(
             with_held(&server.scheduler.inner.namespaces, &namespace_id, |held| {
-                held.index_dirty
+                held.index_marks != held.host_state.indexed_marks
             }),
             Some(true)
         );

@@ -984,7 +984,7 @@ async fn a_conditional_close_counts_subject_scoped_handles_and_asks_the_host() {
         .close_if(
             &namespace_id,
             &held_entry(&namespaces, &namespace_id),
-            |held| !held.index_dirty
+            |held| held.index_marks == 0
         )
         .await
         .expect("ask the host under the table lock")

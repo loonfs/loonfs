@@ -426,10 +426,13 @@ pub struct HeldNamespace<S> {
     pub handle: Namespace<Writable>,
     last_opened_at_ms: u64,
     closing: Option<NamespaceClose>,
-    /// Whether the grep index has work that the host's maintenance hasn't
-    /// built. The grep enable and disable routes set this flag, and a
-    /// runtime whose writer sessions don't build never sets it.
-    pub index_dirty: bool,
+    /// How many times the host was told that the grep index has work for its
+    /// maintenance to build. The grep enable and disable routes raise the
+    /// count, and a runtime whose writer sessions don't build never raises
+    /// it. Nothing lowers it. A host's maintenance records the count that it
+    /// read before a build that brought the index up to date, and the index
+    /// has work while the two counts differ.
+    pub index_marks: u64,
     /// The host's state for the session, which [`HostState::new`] creates
     /// when the table opens the session.
     pub host_state: S,
@@ -610,7 +613,7 @@ impl<S: HostState> Namespaces<S> {
                 handle,
                 last_opened_at_ms: now_ms,
                 closing: None,
-                index_dirty: false,
+                index_marks: 0,
                 host_state: S::new(),
             }))
         });
@@ -847,7 +850,7 @@ impl<S: HostState> WriterSessions for Namespaces<S> {
             entry
                 .lock()
                 .expect("a held namespace lock should not be poisoned")
-                .index_dirty = true;
+                .index_marks += 1;
         }
     }
 }
