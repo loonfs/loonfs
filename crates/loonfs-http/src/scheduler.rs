@@ -315,8 +315,15 @@ struct SchedulerInner {
     metrics: SchedulerMetrics,
 }
 
-/// The grep worker of a host that builds the grep index of the namespaces
+/// The grep worker of a host that maintains the grep index of the namespaces
 /// that it writes, and the build policy of its steps.
+///
+/// A host that serves the grep index routes or installs index builds has
+/// one, whether or not it builds the index itself. The runtime's
+/// `writer_builds` setting says where the builds run (see
+/// [`LoonFs::writer_builds`](loonfs::LoonFs::writer_builds)). With it on,
+/// the scheduler's index steps build. With it off, a builder builds, and
+/// the host installs the builder's result.
 ///
 /// The host passes one `GrepIndexing` value to its table of sessions (see
 /// [`Namespaces::new`]). Its [`Scheduler`] and its HTTP API both read the
@@ -364,8 +371,9 @@ impl Scheduler {
     /// store and the monotonic timer of the runtime that `namespaces` was
     /// built from, and it runs maintenance through that runtime too, on the
     /// writable handles of the table's sessions. Its index steps run with
-    /// the table's grep indexing, and a table without one gets no index
-    /// step. The scheduler registers its metrics with `recorder`.
+    /// the table's grep indexing when the runtime's writer sessions build,
+    /// and a table without one gets no index step. The scheduler registers
+    /// its metrics with `recorder`.
     pub fn new(
         config: SchedulerConfig,
         namespaces: Arc<Namespaces<SchedulerState>>,

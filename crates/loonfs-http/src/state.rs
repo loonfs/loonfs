@@ -133,7 +133,8 @@ pub struct HttpHandles {
     /// that the maintenance routes read with and that the collection jobs
     /// run with, when [`HttpConfig::serves_maintenance`] is set. The table's
     /// [`GrepIndexing`] is the worker that the grep index routes run on and
-    /// the policy that the due report checks index work under.
+    /// the policy that the due report checks index work under, and a host
+    /// without one refuses the install of a grep index build.
     pub namespaces: Arc<dyn WriterSessions>,
     /// The issuers that presign direct uploads and downloads, or `None` when
     /// the store can't presign them. Without an issuer, the capability
@@ -280,9 +281,9 @@ pub trait WriterSessions: Send + Sync {
     /// Returns the runtime that the sessions are sessions of.
     fn runtime(&self) -> &LoonFs<Writable>;
 
-    /// Returns the worker and build policy with which the host builds the
-    /// grep index of each namespace as the namespace's writer, or `None` for
-    /// a host that builds no index.
+    /// Returns the worker and build policy with which the host maintains
+    /// the grep index of each namespace as the namespace's writer, or `None`
+    /// for a host that serves no grep index (see [`GrepIndexing`]).
     fn grep_indexing(&self) -> Option<&GrepIndexing>;
 
     /// Drops the handle of a deleted namespace.
@@ -467,10 +468,13 @@ impl<S> HeldNamespace<S> {
 impl<S: HostState> Namespaces<S> {
     /// Builds an empty table of `runtime`'s sessions, which measures idle
     /// ages on the runtime's monotonic timer. `grep_indexing` is the worker
-    /// and build policy of a host that builds the grep index of the
-    /// namespaces that it writes, and `None` otherwise. The host's HTTP API
-    /// and its scheduler both take the runtime and the indexing from the
-    /// table (see [`HttpHandles::namespaces`]).
+    /// and build policy of a host that maintains the grep index of the
+    /// namespaces that it writes, and `None` for a host that serves no grep
+    /// index. A host whose builds run in a builder passes it too, because
+    /// the host serves the grep index routes and installs the builder's
+    /// results (see [`GrepIndexing`]). The host's HTTP API and its scheduler
+    /// both take the runtime and the indexing from the table (see
+    /// [`HttpHandles::namespaces`]).
     pub fn new(runtime: LoonFs<Writable>, grep_indexing: Option<GrepIndexing>) -> Self {
         Self {
             timer: runtime.monotonic_timer(),
