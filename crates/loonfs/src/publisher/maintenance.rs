@@ -215,7 +215,7 @@ impl AdmittedMaintenance<'_> {
     }
 
     /// Sets the namespace's retention window (see
-    /// [`NamespaceStore::set_retention_window_from`](loonfs_core::NamespaceStore::set_retention_window_from))
+    /// [`NamespaceStore::set_retention_window_in_turn`](loonfs_core::NamespaceStore::set_retention_window_in_turn))
     /// as a publication of the session's lane. The change puts its manifest
     /// without the engine, so no commit waits for it, and a change that the
     /// session's newest published manifest already has is confirmed first
@@ -233,7 +233,7 @@ impl AdmittedMaintenance<'_> {
                 let mut lane = publisher.lock_lane().await;
                 let turn = publisher.lane_turn(&mut lane)?;
                 Ok(namespace
-                    .set_retention_window_from(turn, retention_window_ms)
+                    .set_retention_window_in_turn(turn, retention_window_ms)
                     .await?)
             })
             .await

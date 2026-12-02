@@ -820,7 +820,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .expect("a window change publishes in the lane of a session with its epoch");
         let window = next_retention_window(turn.basis().manifest().payload());
         let changed = self
-            .set_retention_window_from(turn, window)
+            .set_retention_window_in_turn(turn, window)
             .await
             .expect("change the retention window");
         assert_eq!(

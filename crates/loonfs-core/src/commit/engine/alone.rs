@@ -189,7 +189,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     }
 
     /// Sets the retention window as one publication of this session's lane
-    /// (see [`NamespaceStore::set_retention_window_from`](crate::namespace::store::NamespaceStore::set_retention_window_from)).
+    /// (see [`NamespaceStore::set_retention_window_in_turn`](crate::namespace::store::NamespaceStore::set_retention_window_in_turn)).
     pub async fn set_retention_window(
         &mut self,
         retention_window_ms: Option<loonfs_types::RetentionWindow>,
@@ -199,7 +199,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         let turn = self.lane_turn(&mut guard).await?;
         let report = self
             .namespace
-            .set_retention_window_from(turn, retention_window_ms)
+            .set_retention_window_in_turn(turn, retention_window_ms)
             .await?;
         drop(guard);
         self.follow_alone();
