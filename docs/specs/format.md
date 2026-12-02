@@ -83,19 +83,19 @@ Each binding row (`direntry_binding`) records its own position (`committed_seq`,
 
 Binding rows are indexed from both sides:
 
-- `direntry_binds` (the "slot index"): ordered by `(parent, name_key, child)` for path lookups and directory listings. Its segment filter also adds a per-parent probe `direntry-bind-{parent_inode_id_body}` ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)) so directory listings skip runs that contain no rows for that parent.
-- `direntry_child_binds` (the "child index"): ordered by `(child, parent, name_key)` for parent lookups.
+- `direntry_bindings` (the "slot index"): ordered by `(parent, name_key, child)` for path lookups and directory listings. Its segment filter also adds a per-parent probe `direntry-bind-{parent_inode_id_body}` ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)) so directory listings skip runs that contain no rows for that parent.
+- `direntry_bindings_by_child` (the "child index"): ordered by `(child, parent, name_key)` for parent lookups.
 
 Both indexes sort an edge's rows newest first. At sequence `N`, an edge's state is its first row with `committed_seq <= N` (if one commit changes an edge multiple times, the last change wins). A slot's state is the newest across its edges. If unbound or absent, the slot is free.
 
 Two deltas write binding rows:
 
 1. **Binding events (`bind_direntry`, `unbind_direntry`).** Write bound or unbound rows to both indexes. A file bind includes the file's current revision summary. An unbind references the exact bind position being removed (verified by validation) and acts as a tombstone for older rows of that edge ([Row retention during a base compaction](#103-row-retention-during-a-base-compaction)).
-2. **File revisions (`append_file_revision`).** Write a revision row to `revisions` and a "summary row" (a bound row with the revision delta's position and the existing edge's `bind_position`, display name, creation attribution, and new revision summary) to `direntry_binds` only. Revisions on unbound files are rejected. When one commit both binds a file and appends a revision, both write the same summary and the later delta wins.
+2. **File revisions (`append_file_revision`).** Write a revision row to `file_revisions` and a "summary row" (a bound row with the revision delta's position and the existing edge's `bind_position`, display name, creation attribution, and new revision summary) to `direntry_bindings` only. Revisions on unbound files are rejected. When one commit both binds a file and appends a revision, both write the same summary and the later delta wins.
 
 Validation enforces at most one child per slot and at most one parent per child (a bind MUST target an unbound child unless the same operation unbinds it first), keeping both indexes consistent at every sequence.
 
-Directory listings scan the parent prefix in `direntry_binds` once in `name_key` order, taking each edge's first row at or below `N`, emitting bound entries and skipping unbound ones without reading inode or revision rows (a bound file row missing a revision summary is corrupt). For example, if `/docs/a.txt` is bound at seq 10 and rewritten at seq 12 and 15, and `/docs/b.txt` is bound at seq 11 and unbound at seq 14, a listing at seq 13 returns `a.txt` (seq 12 summary) and `b.txt` (seq 11 bind), while a head listing returns only `a.txt` (seq 15 summary).
+Directory listings scan the parent prefix in `direntry_bindings` once in `name_key` order, taking each edge's first row at or below `N`, emitting bound entries and skipping unbound ones without reading inode or revision rows (a bound file row missing a revision summary is corrupt). For example, if `/docs/a.txt` is bound at seq 10 and rewritten at seq 12 and 15, and `/docs/b.txt` is bound at seq 11 and unbound at seq 14, a listing at seq 13 returns `a.txt` (seq 12 summary) and `b.txt` (seq 11 bind), while a head listing returns only `a.txt` (seq 15 summary).
 
 ### 1.4 Names and paths
 
@@ -208,20 +208,20 @@ Metadata is stored across twelve "row families" (one family per [metadata segmen
 Every family falls into one of three categories:
 
 - **Entity header.** One immutable row per entity (`inodes`, `commits`), keyed by entity ID.
-- **History family.** Mutable per-entity versions sorted newest first so a read at sequence `N` stops at the first row at or below `N` (especially important in `direntry_binds` when a file has thousands of rewrites). Keyed by entity ID, optional revision number, and `(committed_seq, delta_index)` (binding families key by edge). Every history row records `committed_seq`, `commit_id`, `committed_by`, and `committed_at_ms`.
+- **History family.** Mutable per-entity versions sorted newest first so a read at sequence `N` stops at the first row at or below `N` (especially important in `direntry_bindings` when a file has thousands of rewrites). Keyed by entity ID, optional revision number, and `(committed_seq, delta_index)` (binding families key by edge). Every history row records `committed_seq`, `commit_id`, `committed_by`, and `committed_at_ms`.
 - **Query index.** Alternate lookup key over facts stored elsewhere (`commit_receipts`, `trash`, `content_layouts`, `merges`), recording the target commit sequence (and copying actor/timestamp only where needed).
 
-Denormalized copies (child kind/attribution in bindings, file revision summary in `direntry_binds`, deletion metadata in `trash`) are permitted only for immutable fields or fields written in the same delta that mutates them, and are never repaired on read. Families sharing the same deltas and retention rules compact together in one [family group](glossary.md#family-group) (the two binding families together, and `commits`, `commit_receipts`, and `merges` together) so one index can never drop rows another still exposes.
+Denormalized copies (child kind/attribution in bindings, file revision summary in `direntry_bindings`, deletion metadata in `trash`) are permitted only for immutable fields or fields written in the same delta that mutates them, and are never repaired on read. Families sharing the same deltas and retention rules compact together in one [family group](glossary.md#family-group) (the two binding families together, and `commits`, `commit_receipts`, and `merges` together) so one index can never drop rows another still exposes.
 
 | Family | Kind | Key starts with | Retention ([10.3](#103-row-retention-during-a-base-compaction)) |
 | --- | --- | --- | --- |
 | `inodes` | Entity header | Inode ID | Inode lifetime |
 | `commits` | Entity header | Commit sequence | Floor commit and later |
-| `revisions` | History family | Inode ID | Floor state and later |
-| `attributes` | History family | Inode ID | Floor state and later |
-| `access` | History family | Inode ID | Floor state and later |
-| `direntry_binds` | History family | Parent inode ID | Floor state and later |
-| `direntry_child_binds` | History family | Child inode ID | Floor state and later |
+| `file_revisions` | History family | Inode ID | Floor state and later |
+| `attributes_revisions` | History family | Inode ID | Floor state and later |
+| `access_revisions` | History family | Inode ID | Floor state and later |
+| `direntry_bindings` | History family | Parent inode ID | Floor state and later |
+| `direntry_bindings_by_child` | History family | Child inode ID | Floor state and later |
 | `tombstones` | History family | Root inode ID | Floor state and later |
 | `commit_receipts` | Query index | Commit ID | Floor commit and later |
 | `trash` | Query index | Deletion sequence | Until restored or expired |
@@ -778,7 +778,7 @@ Invariants:
 - A non-empty manifest MUST have a non-empty run at `head_seq`, and no run may exceed `head_seq`. Every segment contains at least one row.
 - No duplicate `run_no` and no `run_no >= next_run_no` (extension runs have independent numbering, [Extensions](#124-extensions)).
 - Within a run, each family's segments are in ascending non-overlapping key order with no duplicate logical keys.
-- In every run, `direntry_binds` row count `>=` `direntry_child_binds` row count (binding events agree row-for-row during compaction, while the slot index adds summary rows), and `commits` row count `==` `commit_receipts` row count.
+- In every run, `direntry_bindings` row count `>=` `direntry_bindings_by_child` row count (binding events agree row-for-row during compaction, while the slot index adds summary rows), and `commits` row count `==` `commit_receipts` row count.
 
 ### 7.2 Publishing a manifest
 
@@ -1121,7 +1121,7 @@ For example, suppose the floor is 5, and a writer session at tip 30 commits a re
 
 ### 10.2 Compaction windows
 
-Metadata is compacted by family group. `direntry_binds` and `direntry_child_binds` form one group because they MUST stay consistent. `commits`, `commit_receipts`, and `merges` form a second group, and the other seven families each form a group of one (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)).
+Metadata is compacted by family group. `direntry_bindings` and `direntry_bindings_by_child` form one group because they MUST stay consistent. `commits`, `commit_receipts`, and `merges` form a second group, and the other seven families each form a group of one (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)).
 
 A compaction rewrites a contiguous window of a group's runs into one run without skipping any run in the middle.
 
@@ -1164,26 +1164,26 @@ These retention rules apply only when the compaction window includes the group's
 | Family | Rows kept or removed |
 | --- | --- |
 | `inodes` | Keep every inode row except inodes hidden by an expired deletion. |
-| `direntry_binds`, `direntry_child_binds` | For each edge (parent, name key, child) and row kind (binding events and slot-index summary rows), keep every row above the floor and the newest row at or below it. If the edge's newest binding event at or below the floor is unbound, drop all rows of both kinds for that edge at or below the floor. Remove every row whose parent is hidden by an expired deletion. |
-| `revisions` | For each file, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of a file hidden by an expired deletion. |
+| `direntry_bindings`, `direntry_bindings_by_child` | For each edge (parent, name key, child) and row kind (binding events and slot-index summary rows), keep every row above the floor and the newest row at or below it. If the edge's newest binding event at or below the floor is unbound, drop all rows of both kinds for that edge at or below the floor. Remove every row whose parent is hidden by an expired deletion. |
+| `file_revisions` | For each file, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of a file hidden by an expired deletion. |
 | `tombstones` | For each root inode, keep every event above the floor and the newest event at or below it, and drop earlier ones. Remove every event of an inode hidden by an expired deletion. |
 | `trash` | Drop a cancelled `listed` and `removed` pair together, and drop the `listed` row of any deletion at or below the floor. Keep the `listed` row of any deletion above the floor. |
 | `commits`, `commit_receipts`, `merges` | Drop rows strictly below the floor. Keep the row at the floor (the change feed never replays it, and in a fork it's the source's commit at the fork point). |
 | `content_layouts` | Keep the first row for each content ID (longest layout, then newest commit). Drop chains absent from the basis's revision filter. |
-| `attributes` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
-| `access` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
+| `attributes_revisions` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
+| `access_revisions` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
 
 #### Pruning layouts and expired subtrees
 
-A bottom-anchored compaction of `content_layouts` drops chains referenced by no `revisions` row in its basis. Before rewriting layouts, it scans the basis's revisions once and builds a Bloom filter sized per [Filter sizes](#filter-sizes) up to `MAX_BLOOM_FILTER_BYTES` (64 MiB), using two xxh64 hashes seeded by the output run number and an expected count equal to the sum of the revision segments' `row_count`. At the 64 MiB cap, the filter uses fewer bits per ID and fewer hash probes, erring only toward keeping extra rows for a later compaction to drop.
+A bottom-anchored compaction of `content_layouts` drops chains referenced by no `file_revisions` row in its basis. Before rewriting layouts, it scans the basis's revisions once and builds a Bloom filter sized per [Filter sizes](#filter-sizes) up to `MAX_BLOOM_FILTER_BYTES` (64 MiB), using two xxh64 hashes seeded by the output run number and an expected count equal to the sum of the revision segments' `row_count`. At the 64 MiB cap, the filter uses fewer bits per ID and fewer hash probes, erring only toward keeping extra rows for a later compaction to drop.
 
-A deletion is expired in a compaction's [metadata basis](#41-resolving-the-metadata-basis) when its deletion sequence is at or below the basis manifest's `retention_floor_seq`. By the invariant in [Advancing the retention floor](#101-advancing-the-retention-floor), no folded or unfolded commit can restore it. If its latest tombstone event in the basis is `set`, a bottom-anchored compaction of `inodes`, `revisions`, `attributes`, `access`, `tombstones`, or `bindings` drops every row of the deleted root and all its descendants.
+A deletion is expired in a compaction's [metadata basis](#41-resolving-the-metadata-basis) when its deletion sequence is at or below the basis manifest's `retention_floor_seq`. By the invariant in [Advancing the retention floor](#101-advancing-the-retention-floor), no folded or unfolded commit can restore it. If its latest tombstone event in the basis is `set`, a bottom-anchored compaction of `inodes`, `file_revisions`, `attributes_revisions`, `access_revisions`, `tombstones`, or `bindings` drops every row of the deleted root and all its descendants.
 
 Because LoonFS never commits changes to a hidden inode, all of a hidden inode's rows are at or below the floor and invisible at every retained sequence. Family groups compact independently, and reads below the deletion are refused whichever groups have compacted, because the walk skips the deletion's tombstone and the deleted root has no binding ([Paths, listings, and revision reads](#44-paths-listings-and-revision-reads)). Binding rows are tested by the edge's parent, dropping every version of edges under hidden parents, while the root's own edge has a visible parent and is dropped by the normal unbound-binding rule. `trash` removes the root's `listed` row, and the revision filter later drops the orphaned layout chains.
 
 To find hidden inodes without writing a per-descendant flag on delete or loading the whole tree into memory, the compaction builds a **kept inode filter** (a Bloom filter of every inode in the basis that's visible or inside a trash deletion):
 
-1. Walk the basis's directory tree depth first from the root inode, keeping one cursor for the active directory and one for each ancestor with unread entries. Read children from `direntry_binds`, inserting and descending into each edge whose newest row is bound.
+1. Walk the basis's directory tree depth first from the root inode, keeping one cursor for the active directory and one for each ancestor with unread entries. Read children from `direntry_bindings`, inserting and descending into each edge whose newest row is bound.
 2. Walk the subtree of every active deletion in the trash the same way, starting from `listed` rows in `trash` that have no `removed` row and whose `deletion_seq` is above the floor.
 
 Deleting an item unbinds it, and an expired deletion starts no walk, so hidden subtrees are never reached. Because a nested deletion is always older than an enclosing one (see [File and subtree deletion](#16-file-and-subtree-deletion)), no active trash deletion sits inside an expired deletion, and the walks also cover every ancestor needed to evaluate rights inside the trash.
@@ -1192,7 +1192,7 @@ The compaction drops any row whose inode isn't in the filter and applies the tab
 
 The walk stops if it exceeds `MAX_KEPT_INODE_WALK_DEPTH` (4,096) concurrent cursors. (A cursor is released before descending into a directory's last child once the directory's last row is read, so deep narrow chains fitting in a single 64-row scan use only one cursor.) If the walk hits that limit, the compaction skips expired-row filtering, logs the decision, and reports `expired_row_removal_walk_limit` in the `metadata` job result (see [Jobs and outcomes](api.md#jobs-and-outcomes)). Delta-only compactions, and base compactions at `retention_floor_seq == 0`, skip the filter entirely because no deletion has expired.
 
-For example, suppose `/old` contains `a.txt`, `/old` is deleted at sequence 40, and the basis manifest's floor is 50. Neither walk reaches `/old` because it's unbound and expired. Base compaction of `revisions` drops every revision of `a.txt`, base compaction of `bindings` drops the `/old -> a.txt` edge and the root's unbound edge to `old`, and base compaction of `tombstones` drops the `set` event.
+For example, suppose `/old` contains `a.txt`, `/old` is deleted at sequence 40, and the basis manifest's floor is 50. Neither walk reaches `/old` because it's unbound and expired. Base compaction of `file_revisions` drops every revision of `a.txt`, base compaction of `bindings` drops the `/old -> a.txt` edge and the root's unbound edge to `old`, and base compaction of `tombstones` drops the `set` event.
 
 #### Preservation and consistency checks
 
@@ -1873,17 +1873,17 @@ Every row key starts with its family prefix followed by hyphen-separated compone
 | Family | Row key |
 | --- | --- |
 | `inodes` | `inode-{inode_id_body}` |
-| `direntry_binds` | `direntry-bind-{parent_inode_id_body}-{name_key_hex}-{child_inode_id_body}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
-| `direntry_child_binds` | `direntry-child-bind-{child_inode_id_body}-{parent_inode_id_body}-{name_key_hex}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
-| `revisions` | `revision-{inode_id_body}-{u64::MAX - revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `direntry_bindings` | `direntry-bind-{parent_inode_id_body}-{name_key_hex}-{child_inode_id_body}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `direntry_bindings_by_child` | `direntry-child-bind-{child_inode_id_body}-{parent_inode_id_body}-{name_key_hex}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `file_revisions` | `revision-{inode_id_body}-{u64::MAX - revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 | `tombstones` | `tombstone-{root_inode_id_body}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 | `trash` | `trash-{deletion_seq:020}-{root_inode_id_body}-{sort_rank:010}` |
 | `commit_receipts` | `commit-receipt-{commit_id_hex}-{committed_seq:020}` |
 | `commits` | `commit-{committed_seq:020}` |
 | `merges` | `merge-{source_namespace_id_hex}-{u64::MAX - committed_seq:020}` |
 | `content_layouts` | `content-layout-{content_id_body}-{u64::MAX - size_bytes:020}-{u64::MAX - committed_seq:020}` |
-| `attributes` | `attribute-{inode_id_body}-{u64::MAX - attributes_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
-| `access` | `access-{inode_id_body}-{u64::MAX - access_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `attributes_revisions` | `attribute-{inode_id_body}-{u64::MAX - attributes_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `access_revisions` | `access-{inode_id_body}-{u64::MAX - access_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 
 In `trash`, `sort_rank` is `0` for `removed` and `1` for `listed` (still padded to 10 digits).
 
@@ -1896,17 +1896,17 @@ Segment Bloom filters hash these keys (often prefixes rather than full row keys)
 | Family | Filter key |
 | --- | --- |
 | `inodes` | The complete row key |
-| `direntry_binds` | `direntry-bind-{parent_inode_id_body}-{name_key_hex}` for each row (for slot lookups), plus `direntry-bind-{parent_inode_id_body}` once per consecutive run of rows sharing a parent (for directory listings) |
-| `direntry_child_binds` | `direntry-child-bind-{child_inode_id_body}` |
-| `revisions` | `revision-{inode_id_body}` |
+| `direntry_bindings` | `direntry-bind-{parent_inode_id_body}-{name_key_hex}` for each row (for slot lookups), plus `direntry-bind-{parent_inode_id_body}` once per consecutive run of rows sharing a parent (for directory listings) |
+| `direntry_bindings_by_child` | `direntry-child-bind-{child_inode_id_body}` |
+| `file_revisions` | `revision-{inode_id_body}` |
 | `tombstones` | `tombstone-{root_inode_id_body}` |
 | `trash` | `trash-{deletion_seq:020}-{root_inode_id_body}` |
 | `commit_receipts` | `commit-receipt-{commit_id_hex}` |
 | `commits` | The complete row key |
 | `merges` | `merge-{source_namespace_id_hex}` |
 | `content_layouts` | `content-layout-{content_id_body}` |
-| `attributes` | `attribute-{inode_id_body}` |
-| `access` | `access-{inode_id_body}` |
+| `attributes_revisions` | `attribute-{inode_id_body}` |
+| `access_revisions` | `access-{inode_id_body}` |
 
 #### Content layouts
 
@@ -1928,15 +1928,15 @@ Shared prefixes can slice a span extent without rewriting the span object, and r
 
 | Group | Members |
 | --- | --- |
-| `bindings` | `direntry_binds`, `direntry_child_binds` |
-| `revisions` | `revisions` |
+| `bindings` | `direntry_bindings`, `direntry_bindings_by_child` |
+| `file_revisions` | `file_revisions` |
 | `inodes` | `inodes` |
 | `tombstones` | `tombstones` |
 | `trash` | `trash` |
 | `commits` | `commits`, `commit_receipts`, `merges` |
 | `content_layouts` | `content_layouts` |
-| `attributes` | `attributes` |
-| `access` | `access` |
+| `attributes_revisions` | `attributes_revisions` |
+| `access_revisions` | `access_revisions` |
 
 ### A.7 Block-segment encoding
 

@@ -1008,7 +1008,7 @@ mod tests {
             "owner_namespace_id": "demo",
             "segment_id": segment_id,
             "checksum": {"algorithm": "crc64nvme", "value": "11c3e7e0ee02a4d1"},
-            "family": "revisions",
+            "family": "file_revisions",
             "format_version": 1,
             "row_count": 16,
             "min_row_key": "a",
@@ -1032,7 +1032,7 @@ mod tests {
         let compaction = serde_json::json!({"kind": "install", "build": {
             "kind": "compaction",
             "planned_from": planned_from,
-            "group": "revisions",
+            "group": "file_revisions",
             "planned_tier": "delta",
             "input_runs": [7, 8],
             "input_segments": [descriptor("seg_0abyddpw169d8tkf93hd8tcxzr")],

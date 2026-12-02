@@ -205,7 +205,7 @@ The set of metadata segments produced together by one fold or compaction, identi
 
 ### Row family
 
-A set of metadata rows sharing one key grammar (such as `revisions` or `direntry_binds`). Every family is an [entity header](#entity-header), a [history family](#history-family), or a [query index](#query-index). See [Row families](format.md#19-row-families).
+A set of metadata rows sharing one key grammar (such as `file_revisions` or `direntry_bindings`). Every family is an [entity header](#entity-header), a [history family](#history-family), or a [query index](#query-index). See [Row families](format.md#19-row-families).
 
 ### Entity header
 

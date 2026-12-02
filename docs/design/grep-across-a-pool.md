@@ -52,7 +52,7 @@ Why is an ordinal local to its run? If the index assigned each content value one
 
 ## The content-to-revisions index
 
-A query that finds a content value needs the revisions that reference the value in the namespace that the query searches, and no core row family is keyed that way. The `revisions` family is keyed by inode, and `content_layouts` is keyed by content ID but stores extents, not inodes. So the index has a third row family, `content_revisions`, which is stored in the index's segments beside postings and `texts`, with one row for each file revision:
+A query that finds a content value needs the revisions that reference the value in the namespace that the query searches, and no core row family is keyed that way. The `file_revisions` family is keyed by inode, and `content_layouts` is keyed by content ID but stores extents, not inodes. So the index has a third row family, `content_revisions`, which is stored in the index's segments beside postings and `texts`, with one row for each file revision:
 
 ```text
 content-revision-{content_id_body}-{size_bytes:020}-{inode_id_body}-{u64::MAX - revision_no:020}
@@ -130,7 +130,7 @@ Reorganization keeps its shape: three levels, bounded steps, a recorded input se
 A query plans its grams and intersects posting batches, and the candidates are content values. For each candidate value, the query:
 
 1. Reads the index's `content_revisions` prefix for the value, which yields the `(inode_id, revision_no)` pairs that reference the value, grouped by inode, with each inode's newest pair first.
-2. Keeps each inode's newest pair whose `committed_seq` is at or below the query's "cut", and checks in the `revisions` family that the pair is the inode's current revision at the sequence the query reads at (the "read sequence"). The cut is the read sequence, or, when `allow_stale` applies because the unindexed tail is larger than one query scans, the lesser of the read sequence and the watermark, as the next paragraphs describe.
+2. Keeps each inode's newest pair whose `committed_seq` is at or below the query's "cut", and checks in the `file_revisions` family that the pair is the inode's current revision at the sequence the query reads at (the "read sequence"). The cut is the read sequence, or, when `allow_stale` applies because the unindexed tail is larger than one query scans, the lesser of the read sequence and the watermark, as the next paragraphs describe.
 3. Checks visibility, scope, and the subject's rights on each inode that passed.
 4. Reads and verifies the value's bytes once, through a revision read of the first file that passed, and reports the matches for each file that passed. (A read of content by its reference alone requires an administrator, so the query reads through a file that the subject can read.)
 
