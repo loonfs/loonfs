@@ -132,7 +132,7 @@ impl MetadataState {
 mod tests {
     use crate::metadata::DeltaPosition;
     use crate::{bootstrap_metadata_state, ModelError};
-    use loonfs_types::format::wal::WalDelta;
+    use loonfs_types::format::wal::{WalCommitDelta, WalDelta};
     use loonfs_types::{ActorId, CommitId, CommitSeq, DisplayName, InodeId, InodeKind, NameKey};
 
     fn position(seq: u64, delta_index: u32) -> DeltaPosition {
@@ -142,30 +142,38 @@ mod tests {
         }
     }
 
-    fn bind(delta_index: u32, child: u128, kind: InodeKind, parent: u128, name: &str) -> WalDelta {
-        WalDelta::BindDirentry {
+    fn bind(
+        delta_index: u32,
+        child: u128,
+        kind: InodeKind,
+        parent: u128,
+        name: &str,
+    ) -> WalCommitDelta {
+        delta(
             delta_index,
-            parent_inode_id: InodeId(parent),
-            name_key: NameKey::parse(name).expect("valid name key"),
-            display_name: DisplayName::parse(name).expect("valid display name"),
-            child_inode_id: InodeId(child),
-            child_kind: kind,
-            child_created_by: ActorId::loonfs(),
-            child_created_at_ms: 0,
-            revision: (kind == InodeKind::File).then(|| {
-                loonfs_types::format::manifest::RevisionSummary {
-                    revision_no: loonfs_types::RevisionNo(1),
-                    content_ref: loonfs_types::ContentRef::blob_v1(
-                        loonfs_types::ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff")
-                            .expect("valid content id"),
-                        b"",
-                        loonfs_types::ChecksumAlgorithm::Crc64nvme,
-                    ),
-                    revision_committed_by: ActorId::loonfs(),
-                    revision_committed_at_ms: 0,
-                }
-            }),
-        }
+            WalDelta::BindDirentry {
+                parent_inode_id: InodeId(parent),
+                name_key: NameKey::parse(name).expect("valid name key"),
+                display_name: DisplayName::parse(name).expect("valid display name"),
+                child_inode_id: InodeId(child),
+                child_kind: kind,
+                child_created_by: ActorId::loonfs(),
+                child_created_at_ms: 0,
+                revision: (kind == InodeKind::File).then(|| {
+                    loonfs_types::format::manifest::RevisionSummary {
+                        revision_no: loonfs_types::RevisionNo(1),
+                        content_ref: loonfs_types::ContentRef::blob_v1(
+                            loonfs_types::ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff")
+                                .expect("valid content id"),
+                            b"",
+                            loonfs_types::ChecksumAlgorithm::Crc64nvme,
+                        ),
+                        revision_committed_by: ActorId::loonfs(),
+                        revision_committed_at_ms: 0,
+                    }
+                }),
+            },
+        )
     }
 
     fn unbind(
@@ -175,35 +183,47 @@ mod tests {
         parent: u128,
         name: &str,
         bound_at: DeltaPosition,
-    ) -> WalDelta {
-        WalDelta::UnbindDirentry {
+    ) -> WalCommitDelta {
+        delta(
             delta_index,
-            parent_inode_id: InodeId(parent),
-            name_key: NameKey::parse(name).expect("valid name key"),
-            display_name: DisplayName::parse(name).expect("valid display name"),
-            child_inode_id: InodeId(child),
-            child_kind: kind,
-            child_created_by: ActorId::loonfs(),
-            child_created_at_ms: 0,
-            target: loonfs_types::format::manifest::DeltaPosition {
-                seq: bound_at.seq,
-                delta_index: bound_at.delta_index,
+            WalDelta::UnbindDirentry {
+                parent_inode_id: InodeId(parent),
+                name_key: NameKey::parse(name).expect("valid name key"),
+                display_name: DisplayName::parse(name).expect("valid display name"),
+                child_inode_id: InodeId(child),
+                child_kind: kind,
+                child_created_by: ActorId::loonfs(),
+                child_created_at_ms: 0,
+                target: loonfs_types::format::manifest::DeltaPosition {
+                    seq: bound_at.seq,
+                    delta_index: bound_at.delta_index,
+                },
             },
+        )
+    }
+
+    fn delta(delta_index: u32, delta: WalDelta) -> WalCommitDelta {
+        WalCommitDelta {
+            semantic_operation_index: 0,
+            delta_index,
+            delta,
         }
     }
 
-    fn create(inode_id: u128, kind: InodeKind, parent: u128, name: &str) -> Vec<WalDelta> {
+    fn create(inode_id: u128, kind: InodeKind, parent: u128, name: &str) -> Vec<WalCommitDelta> {
         vec![
-            WalDelta::CreateInode {
-                delta_index: 0,
-                inode_id: InodeId(inode_id),
-                inode_kind: kind,
-            },
+            delta(
+                0,
+                WalDelta::CreateInode {
+                    inode_id: InodeId(inode_id),
+                    inode_kind: kind,
+                },
+            ),
             bind(1, inode_id, kind, parent, name),
         ]
     }
 
-    fn first_violation(commits: &[Vec<WalDelta>]) -> Option<ModelError> {
+    fn first_violation(commits: &[Vec<WalCommitDelta>]) -> Option<ModelError> {
         let commit_id = CommitId::parse("c_model_bindings").expect("valid commit id");
         let mut state = bootstrap_metadata_state(0);
         for (seq, deltas) in (1..).zip(commits) {

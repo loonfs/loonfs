@@ -106,14 +106,12 @@ pub(crate) fn binding_row(
 /// file `inode_id`, with the placeholder binding of `file.txt` under the root.
 #[cfg(test)]
 pub(crate) fn file_revision_delta(
-    delta_index: u32,
     inode_id: loonfs_types::InodeId,
     revision_no: loonfs_types::RevisionNo,
     content_ref: loonfs_types::ContentRef,
     layout: Option<loonfs_types::ContentLayout>,
 ) -> loonfs_types::format::wal::WalDelta {
     loonfs_types::format::wal::WalDelta::AppendFileRevision {
-        delta_index,
         inode_id,
         parent_inode_id: loonfs_types::ROOT_INODE_ID,
         name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),

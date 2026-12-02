@@ -184,8 +184,6 @@ impl WalEnvelopeKind {
 pub enum WalDelta {
     /// Introduces an inode whose identity and kind remain fixed for its lifetime.
     CreateInode {
-        /// Stable position of this delta within its commit, used in row ordering and identity.
-        delta_index: u32,
         /// The new inode's generated ID.
         inode_id: InodeId,
         /// File-or-directory classification established at creation.
@@ -193,8 +191,6 @@ pub enum WalDelta {
     },
     /// Makes a child reachable under one canonical name in a directory.
     BindDirentry {
-        /// Stable position of this delta within its commit, used to identify the binding.
-        delta_index: u32,
         /// Directory receiving the new name binding.
         parent_inode_id: InodeId,
         /// Policy-derived lookup key on which directory uniqueness is enforced.
@@ -217,8 +213,6 @@ pub enum WalDelta {
     },
     /// Removes one exact historical directory binding without affecting a later rebind.
     UnbindDirentry {
-        /// Stable position of this unbind within its commit.
-        delta_index: u32,
         /// Directory from which the binding is removed.
         parent_inode_id: InodeId,
         /// Canonical lookup key of the binding being removed.
@@ -239,8 +233,6 @@ pub enum WalDelta {
     },
     /// Publishes the next immutable content revision of a file inode.
     AppendFileRevision {
-        /// Stable position of this revision delta within its commit.
-        delta_index: u32,
         /// File inode receiving the revision.
         inode_id: InodeId,
         /// Directory of the file's current edge, under which replay writes
@@ -279,8 +271,6 @@ pub enum WalDelta {
     },
     /// Hides a rooted subtree from snapshots at this delta's sequence or later.
     TombstoneSubtree {
-        /// Stable position that identifies this tombstone within its commit.
-        delta_index: u32,
         /// Inode at the root of the newly hidden subtree.
         root_inode_id: InodeId,
         /// Classification copied from the root's inode, which the
@@ -295,8 +285,6 @@ pub enum WalDelta {
     /// immutable compensating event, not an in-place row deletion: a later
     /// `TombstoneSubtree` for the same root supersedes the revoke.
     RevokeSubtreeTombstone {
-        /// Stable position of this compensating delta within its commit.
-        delta_index: u32,
         /// Root inode whose selected tombstone is being revoked.
         root_inode_id: InodeId,
         /// The exact tombstone position this delta compensates.
@@ -309,8 +297,6 @@ pub enum WalDelta {
     /// attributes an inode has. An empty map is a real revision: it is the cleared
     /// state, and it hides every earlier map.
     AppendAttributesRevision {
-        /// Stable position of this attribute delta within its commit.
-        delta_index: u32,
         /// Inode whose attributes this revision replaces.
         inode_id: InodeId,
         /// Monotonic per-inode attribute revision, exactly one past the
@@ -325,8 +311,6 @@ pub enum WalDelta {
     /// state. A row with no boundary and no grants is a real revision: it is
     /// the cleared state, and it hides every earlier row.
     AppendAccessRevision {
-        /// Stable position of this access delta within its commit.
-        delta_index: u32,
         /// Inode whose access state this revision replaces.
         inode_id: InodeId,
         /// Monotonic per-inode access revision, exactly one past the
@@ -348,6 +332,9 @@ pub struct WalCommitDelta {
     /// Internal operation position within this commit. Convenience requests can
     /// expand into several operations; each operation's deltas are contiguous.
     pub semantic_operation_index: u32,
+    /// Stable position of this delta within its commit, used in row ordering
+    /// and identity.
+    pub delta_index: u32,
     /// Replay mutation produced for that semantic operation.
     pub delta: WalDelta,
 }

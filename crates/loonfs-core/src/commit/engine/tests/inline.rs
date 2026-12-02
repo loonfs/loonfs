@@ -187,7 +187,6 @@ async fn commit_piece(
     crate::test_support::namespace_store(store, namespace_id)
         .append_wal_commit(
             vec![WalDelta::AppendFileRevision {
-                delta_index: 0,
                 inode_id: file.0,
                 parent_inode_id: loonfs_types::ROOT_INODE_ID,
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
