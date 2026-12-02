@@ -154,9 +154,15 @@ struct Advertised {
     proxy_max_bytes: Option<u64>,
     /// The provider's single-request ceiling, when it advertises one.
     direct_put_max_bytes: Option<u64>,
+    /// The inline content limit, when the deployment takes inline content.
+    inline_max_bytes: Option<u64>,
 }
 
 fn capabilities_for(advertised: Advertised) -> Outcome {
+    json(&capability_document(advertised))
+}
+
+fn capability_document(advertised: Advertised) -> CapabilityDocument {
     let mut features = std::collections::BTreeMap::from([(
         FEATURE_UPLOADS_DIRECT_MULTIPART.to_owned(),
         advertised.direct_multipart,
@@ -174,12 +180,19 @@ fn capabilities_for(advertised: Advertised) -> Outcome {
     if let Some(cap) = advertised.direct_put_max_bytes {
         limits.insert(LIMIT_UPLOAD_DIRECT_PUT_MAX_CONTENT_BYTES.to_owned(), cap);
     }
-    json(&CapabilityDocument {
+    if let Some(cap) = advertised.inline_max_bytes {
+        features.insert(loonfs_types::FEATURE_COMMIT_INLINE_CONTENT.to_owned(), true);
+        limits.insert(
+            loonfs_types::LIMIT_COMMIT_MAX_INLINE_CONTENT_BYTES_PER_OPERATION.to_owned(),
+            cap,
+        );
+    }
+    CapabilityDocument {
         protocol_version: PROTOCOL_VERSION.to_owned(),
         api_groups: vec![API_GROUP_FILESYSTEM_V0.to_owned()],
         features,
         limits,
-    })
+    }
 }
 
 fn create_direct_put_upload(checksum_algorithm: ChecksumAlgorithm) -> Outcome {
@@ -654,6 +667,7 @@ async fn an_unknown_length_payload_past_the_proxy_cap_takes_direct_put() {
             direct_multipart: false,
             proxy_max_bytes: Some(1_024),
             direct_put_max_bytes: Some(5 * 1024 * 1024 * 1024 * 1024),
+            inline_max_bytes: None,
         }),
         create_direct_put_upload(ChecksumAlgorithm::Crc32c),
         Outcome::Success(Vec::new()),
@@ -680,6 +694,61 @@ async fn an_unknown_length_payload_past_the_proxy_cap_takes_direct_put() {
     );
 }
 
+/// Checks that a source whose reported length no upload transport accepts
+/// is refused after the capability document, before a session opens or a
+/// byte of the source is read, though the deployment takes inline content
+/// of a smaller length.
+#[tokio::test]
+async fn a_source_whose_length_fits_no_transport_is_refused_before_it_is_read() {
+    let payload = payload(2_000);
+    let (mut source, retention) = watched_source(&payload, 512);
+    source.size_bytes = Some(payload.len() as u64);
+    let transport = scripted_transport::script(vec![capabilities_for(Advertised {
+        proxy_max_bytes: Some(1_024),
+        inline_max_bytes: Some(256),
+        ..Advertised::default()
+    })]);
+
+    let error = client(&transport)
+        .put_file_stream(&spec(), source)
+        .await
+        .expect_err("no transport accepts the source's length");
+
+    assert_matches!(
+        error,
+        ClientError::UploadTooLarge {
+            size_bytes: 2_000,
+            ..
+        }
+    );
+    assert_eq!(transport.attempts(), 1);
+    assert_eq!(retention.total_bytes(), 0);
+}
+
+/// Checks that a payload below the size at which cutting pays is cut into
+/// parts when no single request takes it, and refused only when the
+/// deployment takes no parts either.
+#[test]
+fn a_payload_that_no_single_request_takes_is_cut_into_parts() {
+    let size_bytes = Some(2 * 1024 * 1024);
+    let advertised = Advertised {
+        proxy_max_bytes: Some(1024 * 1024),
+        ..Advertised::default()
+    };
+    let with_parts = capability_document(Advertised {
+        direct_multipart: true,
+        ..advertised
+    });
+    assert_eq!(
+        Client::transport_for(&with_parts, size_bytes).expect("multipart takes the payload"),
+        UploadTransport::Multipart
+    );
+    assert_matches!(
+        Client::transport_for(&capability_document(advertised), size_bytes),
+        Err(ClientError::UploadTooLarge { .. })
+    );
+}
+
 #[tokio::test]
 async fn an_unknown_length_payload_takes_direct_put_without_a_preflight_read() {
     let payload = payload(1_000);
@@ -693,6 +762,7 @@ async fn an_unknown_length_payload_takes_direct_put_without_a_preflight_read() {
             direct_multipart: false,
             proxy_max_bytes: Some(4_096),
             direct_put_max_bytes: Some(5 * 1024 * 1024 * 1024 * 1024),
+            inline_max_bytes: None,
         }),
         create_direct_put_upload(ChecksumAlgorithm::Crc32c),
         Outcome::Success(Vec::new()),

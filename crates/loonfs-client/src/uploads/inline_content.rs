@@ -31,11 +31,19 @@ impl Client {
         // streaming standard input keeps its bytes.
         self.mutation_actor()?;
         // A resumed upload rejoins the session that its record describes, so
-        // it stays staged and needs no capability document.
+        // it stays staged and needs no capability document. A source that
+        // reports a length above the inline limit is staged without a read
+        // here, so a length that no transport accepts is refused before the
+        // source is read.
         let inline_limit = match continuity.resume {
             Some(_) => None,
             None => self.inline_content_limit().await?,
-        };
+        }
+        .filter(|limit| {
+            source
+                .size_bytes()
+                .is_none_or(|size| usize::try_from(size).is_ok_and(|size| size <= *limit))
+        });
         if let Some(limit) = inline_limit {
             let (mut stream, size_bytes) = source.into_stream();
             let mut buffered = BytesMut::new();

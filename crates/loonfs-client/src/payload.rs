@@ -28,7 +28,8 @@ pub type PayloadStream = BoxStream<'static, io::Result<Bytes>>;
 /// The length is a hint and never a promise: a source that reports the length lets the
 /// put pick the cheaper transport and declare a `Content-Length`, and a
 /// source that can't report the length (such as a pipe, a socket, or standard input) takes
-/// exactly the same path and discovers the length as it goes.
+/// exactly the same path and discovers the length as it goes. A put refuses a
+/// reported length that no upload transport accepts, before it reads the source.
 pub struct PayloadSource {
     pub(crate) stream: PayloadStream,
     pub(crate) size_bytes: Option<u64>,

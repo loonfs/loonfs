@@ -126,14 +126,6 @@ enum UploadTransport {
     Proxied,
 }
 
-/// No advertised transport accepts the measured payload size.
-struct NoTransportFits {
-    /// Description of the relevant limits.
-    reason: String,
-    /// Whether direct PUT is supported.
-    direct_put_supported: bool,
-}
-
 /// Payload for a direct whole-object upload.
 enum DirectPutBody<'a> {
     /// Bytes the caller already has.
@@ -252,8 +244,7 @@ impl Client {
         namespace_id: &NamespaceId,
         bytes: &[u8],
     ) -> Result<PreparedContent> {
-        // The exact size is known, so transport limits can reject it now.
-        match self.transport_for_measured(bytes.len() as u64).await? {
+        match self.choose_transport(Some(bytes.len() as u64)).await? {
             UploadTransport::Multipart => {
                 self.stage_via_multipart(
                     namespace_id,
@@ -280,12 +271,12 @@ impl Client {
         continuity: UploadContinuity<'_>,
     ) -> Result<PreparedContent> {
         // A resumed upload rejoins its multipart session, so its transport
-        // is the one that its record names. For a new upload, a declared
-        // length is only a routing hint. Rejection requires a size measured
-        // while reading the payload.
+        // is the one that its record names. A new upload's transport comes
+        // from the size that its source declares, which the transfer checks
+        // against the bytes it reads.
         let transport = match continuity.resume {
             Some(_) => UploadTransport::Multipart,
-            None => self.provisional_transport(source.size_bytes()).await?,
+            None => self.choose_transport(source.size_bytes()).await?,
         };
         match transport {
             UploadTransport::Multipart => {
@@ -306,44 +297,29 @@ impl Client {
         }
     }
 
-    /// Selects an initial transport from an optional size hint.
+    /// Selects a transport for a payload of `size_bytes`, the length of held
+    /// bytes or the size that a source declares, or of unknown size.
     ///
-    /// Size hints do not cause local rejection. The server checks the final
-    /// size for direct PUT and proxied uploads.
-    async fn provisional_transport(&self, size_hint: Option<u64>) -> Result<UploadTransport> {
+    /// Returns `UploadTooLarge` before any transfer when no transport accepts
+    /// the size. A payload of unknown size always gets a transport, and the
+    /// server checks its final size.
+    async fn choose_transport(&self, size_bytes: Option<u64>) -> Result<UploadTransport> {
         let capabilities = self.get_capabilities().await?;
-        Ok(match Self::transport_for(&capabilities, size_hint) {
-            Ok(transport) => transport,
-            Err(no_fit) if no_fit.direct_put_supported => UploadTransport::DirectPut,
-            Err(_) => UploadTransport::Proxied,
-        })
-    }
-
-    /// Selects a transport for a measured payload size.
-    ///
-    /// Returns `UploadTooLarge` before transfer when no transport accepts the
-    /// measured size.
-    async fn transport_for_measured(&self, size_bytes: u64) -> Result<UploadTransport> {
-        let capabilities = self.get_capabilities().await?;
-        Self::transport_for(&capabilities, Some(size_bytes)).map_err(|no_fit| {
-            ClientError::UploadTooLarge {
-                size_bytes,
-                reason: no_fit.reason,
-            }
-        })
+        Self::transport_for(&capabilities, size_bytes)
     }
 
     /// Selects a transport from the deployment's advertised capabilities.
     ///
     /// Multipart is preferred for payloads large enough to split. Direct PUT
     /// is next when available and within its limit. Other payloads use the
-    /// proxied server path.
+    /// proxied server path. A smaller payload that no single request takes
+    /// is cut into parts when multipart is advertised.
     ///
     /// All limits come from the cached capability document.
     fn transport_for(
         capabilities: &CapabilityDocument,
         size_bytes: Option<u64>,
-    ) -> std::result::Result<UploadTransport, NoTransportFits> {
+    ) -> Result<UploadTransport> {
         // Small known payloads do not benefit from multipart. Unknown sizes
         // remain eligible because they may exceed one part.
         let worth_cutting = size_bytes.is_none_or(|size| size >= MIN_STREAMING_PUT_BYTES);
@@ -375,9 +351,13 @@ impl Client {
         if fits_proxy {
             return Ok(UploadTransport::Proxied);
         }
+        if capabilities.supports(FEATURE_UPLOADS_DIRECT_MULTIPART) {
+            return Ok(UploadTransport::Multipart);
+        }
         // Only a deployment that advertises a proxy cap reaches here.
         let proxy_cap = proxy_cap.unwrap_or(size_bytes);
-        Err(NoTransportFits {
+        Err(ClientError::UploadTooLarge {
+            size_bytes,
             reason: match direct_put_cap {
                 Some(cap) => format!(
                     "the service takes at most {proxy_cap} bytes \
@@ -392,7 +372,6 @@ impl Client {
                      advertised"
                 ),
             },
-            direct_put_supported,
         })
     }
 
