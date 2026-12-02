@@ -1025,7 +1025,7 @@ async fn a_conditional_close_keeps_a_session_that_replaced_the_one_it_read() {
     .expect("app");
     let namespace_id = namespace_id("replaced-session");
     create_namespace(&state, &namespace_id).await;
-    let namespaces = Namespaces::<()>::new(state.runtime.clone());
+    let namespaces = Namespaces::<()>::new(state.runtime.clone(), None);
     drop(namespaces.open(&namespace_id).await.expect("open"));
     let first = held_entry(&namespaces, &namespace_id);
     namespaces
