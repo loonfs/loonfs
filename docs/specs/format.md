@@ -1709,7 +1709,7 @@ A namespace manifest contains these fields:
 | `namespace_id` | The namespace described by this manifest. |
 | `created_at_ms` | Creation timestamp. |
 | `created_by` | Application-supplied actor that created or forked the namespace. |
-| `retention_window_ms?` | Optional retention window in milliseconds, at least `GC_GRACE_WINDOW_MS` (see [Advancing the retention floor](#101-advancing-the-retention-floor)). Can be changed by a successor manifest. |
+| `retention_window_ms?` | Optional retention window in milliseconds, at least `GC_GRACE_WINDOW_MS` (see [Advancing the retention floor](#101-advancing-the-retention-floor)). A manifest with a shorter window doesn't decode. Can be changed by a successor manifest. |
 | `fork_basis?` | Immutable fork provenance: source manifest reference, `fork_point_seq`, `source_snapshot_id`, `forked_from_snapshot_id`, `fork_point_snapshot_id`, and (for rebased forks) `rebased_from` (`source_namespace_id`, `resume_after_seq`, see [Merges](#merges)). |
 | `pool_id` | Immutable [pool](glossary.md#pool) ID whose prefix stores the namespace's content objects and upload records (see [File contents and ownership](#15-file-contents-and-ownership)). Generated on create, copied on fork. |
 | `status` | `initializing`, `active`, or `deleted`. |
@@ -1979,7 +1979,7 @@ row_len               unsigned LEB128
 row                    row_len CBOR bytes
 ```
 
-A row's key is reconstructed from the first `shared_prefix_len` bytes of the previous key plus `key_suffix`. The shared prefix MUST end on a valid UTF-8 boundary, and keys are strictly non-decreasing. (The block format allows duplicate adjacent keys, though metadata producers enforce uniqueness per run.)
+A data block has at least one entry. `row` is exactly one CBOR value, and bytes after that value inside `row_len` are malformed. A row's key is reconstructed from the first `shared_prefix_len` bytes of the previous key plus `key_suffix`. The shared prefix MUST end on a valid UTF-8 boundary, and keys are strictly non-decreasing. (The block format allows duplicate adjacent keys, though metadata producers enforce uniqueness per run.)
 
 The first entry and every 16th entry afterward starts a restart point with `shared_prefix_len == 0` (encoding the full key). The restart array lists each restart point's byte offset from the start of the entry region as a little-endian `u32`, followed by the restart count as a little-endian `u32`. Readers verify every restart offset and reject missing or unused entries. The entire block (entries, restart offsets, and count) is compressed as one zstd section. Metadata and grep segments share this exact block layout.
 
@@ -1995,7 +1995,7 @@ bit_len               u64, little-endian
 bits                  ceil(bit_len / 8) bytes
 ```
 
-Version 1 requires `n_hashes == 7` and `bit_len >= 64`. Readers reject other header values before probing, and `bits` MUST be exactly `ceil(bit_len / 8)` bytes. The reference producer sizes filters per [Filter sizes](#filter-sizes), counting repeated filter keys as separate insertions.
+Version 1 requires `n_hashes == 7` and `bit_len >= 64`. Readers reject other header values before probing, and `bits` MUST be exactly `ceil(bit_len / 8)` bytes. When `bit_len` isn't a multiple of 8, the bits of the last byte at or past `bit_len` MUST be zero. The reference producer sizes filters per [Filter sizes](#filter-sizes), counting repeated filter keys as separate insertions.
 
 Filter keys (UTF-8 bytes) are hashed with XXH64 using two constant seeds:
 
@@ -2042,7 +2042,7 @@ Only garbage collection reads extent filters (see [Content roots](#119-content-r
 
 #### Index block
 
-The index block is a zstd-compressed CBOR list of `{last_row_key, block}` entries ordered by `last_row_key`, where `block` is the data-block handle.
+The index block is a zstd-compressed CBOR list of `{last_row_key, block}` entries ordered by `last_row_key`, where `block` is the data-block handle. The list has at least one entry, and it's the only CBOR value in the section (bytes after it are malformed).
 
 Data blocks MUST occupy contiguous, non-overflowing byte ranges starting at offset 0. Immediately after the data region come the optional extent filter (for `content_layouts`), the Bloom filter, and finally the index block at the end of the segment object. The manifest descriptor's handles MUST match this exact layout.
 
@@ -2376,6 +2376,8 @@ Grep organizes runs into three levels instead of core's base/delta tiers:
 - **Level 0:** delta output from backfill and build steps.
 - **Level 1:** intermediate reorganization output.
 - **Level 2:** base run.
+
+An entry with a run above level 2 is invalid. A reorganization's `output_level` is 1 or 2, and only a reorganization into level 2 has `pruning`. A reorganization into level 2 has `pruning` exactly when its `cursor_row_key` isn't empty, because its first step records `pruning` and moves the cursor.
 
 Assigning `output_run_no` and `output_level` when a reorganization starts lets resumed steps keep appending to the same run while ensuring concurrent runs get higher numbers. A reorganization triggers whenever level 0 reaches 8 runs (rewritten into level 1) or level 1 reaches 8 runs (rewritten with level 2 into a new base). (8 is a worker default, not a format constraint.) Within a run of steps, reorganization always takes priority over backfill/build whenever a reorganization is active or a level hits its limit. Otherwise, a continuously busy namespace could accumulate unbounded level-0 runs, driving up `texts` lookups on every build step.
 

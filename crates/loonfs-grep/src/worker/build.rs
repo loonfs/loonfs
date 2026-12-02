@@ -3,7 +3,6 @@
 //! publishing the result.
 
 use super::index_rows::IndexRows;
-use super::reorganize::INDEX_GRAMS_DELTA_LEVEL;
 use super::{
     below_retention_floor, GramIndexBuildPolicy, GrepBuildOutcome, GrepSteps,
     GREP_WORKER_REQUESTS_IN_FLIGHT,
@@ -12,6 +11,7 @@ use crate::codec::{
     extract_grams, is_indexable_text_content, ContentValue, Gram, IndexRow,
     MAX_INDEX_GRAMS_FILE_BYTES,
 };
+use crate::entry::INDEX_GRAMS_DELTA_LEVEL;
 use crate::entry::{ChangeFeedResume, GrepEntry, GrepIndexStatus};
 use crate::reads::{page_limit, published_revision, NamespaceReads};
 use crate::segments::GrepSegments;

@@ -15,7 +15,6 @@ use crate::{ExtensionName, ExtensionSegmentId, PublicationId, WalNo, WriterEpoch
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::num::NonZeroU64;
 
 /// Version 1 is a zstd-compressed JSON envelope document that contains the
 /// payload as a raw JSON fragment.
@@ -334,8 +333,9 @@ pub struct NamespaceManifestPayload {
     /// retention advance uses. A namespace without a window isn't advanced
     /// on a schedule. A successor can change it (see [Advancing the retention
     /// floor](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#101-advancing-the-retention-floor)).
+    /// A manifest with a window shorter than the grace window doesn't decode.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retention_window_ms: Option<NonZeroU64>,
+    pub retention_window_ms: Option<crate::RetentionWindow>,
     /// Fork provenance and source snapshot identity for this namespace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_basis: Option<ForkBasis>,
@@ -897,10 +897,15 @@ mod tests {
         // The retention window is a setting, not identity, so a successor
         // can set it, change it, and clear it.
         let mut predecessor = initial.clone();
-        for window_ms in [Some(60_000), Some(1), None] {
+        for window_ms in [
+            Some(2 * crate::limits::GC_GRACE_WINDOW_MS),
+            Some(crate::limits::GC_GRACE_WINDOW_MS),
+            None,
+        ] {
             let mut successor = predecessor.clone();
             successor.manifest_no = ManifestNo(predecessor.manifest_no.0 + 1);
-            successor.retention_window_ms = window_ms.and_then(std::num::NonZeroU64::new);
+            successor.retention_window_ms =
+                window_ms.and_then(|window_ms| crate::RetentionWindow::new(window_ms).ok());
             predecessor
                 .ensure_successor(&successor)
                 .expect("a successor can change the retention window");
@@ -1080,7 +1085,8 @@ mod tests {
                 ..manifest_2.clone()
             },
             NamespaceManifestPayload {
-                retention_window_ms: std::num::NonZeroU64::new(60_000),
+                retention_window_ms: crate::RetentionWindow::new(crate::limits::GC_GRACE_WINDOW_MS)
+                    .ok(),
                 ..manifest_2.clone()
             },
         ] {

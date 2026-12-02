@@ -595,11 +595,11 @@ fn decoding_rejects_out_of_order_index_entries() {
             "key order",
         ),
         (
-            [index_entry("a", 10, 1), index_entry("b", 5, 1)],
+            [index_entry("a", 0, 10), index_entry("b", 5, 1)],
             "does not start where",
         ),
         (
-            [index_entry("a", 10, 5), index_entry("b", 14, 1)],
+            [index_entry("a", 0, 5), index_entry("b", 4, 1)],
             "does not start where",
         ),
         (
@@ -607,11 +607,8 @@ fn decoding_rejects_out_of_order_index_entries() {
             "does not start where",
         ),
         (
-            [
-                index_entry("a", u64::MAX - 110, 100),
-                index_entry("b", u64::MAX - 10, 100),
-            ],
-            "byte range overflows",
+            [index_entry("a", 10, 5), index_entry("b", 15, 1)],
+            "does not start at offset 0",
         ),
     ] {
         let (bytes, handle) = encode_index(&entries);
@@ -622,5 +619,96 @@ fn decoding_rejects_out_of_order_index_entries() {
             SegmentBlockCodecError::Malformed(message) if message.contains(expected),
             "unexpected error: {error}"
         );
+    }
+}
+
+/// Checks that an index block with no entry is refused, because a segment
+/// has at least one row and so at least one data block.
+#[test]
+fn decoding_rejects_an_index_with_no_data_block() {
+    let (bytes, handle) = encode_index(&[]);
+
+    assert_eq!(
+        decode_index_block(&bytes, &handle).expect_err("empty index"),
+        SegmentBlockCodecError::Malformed("index block lists no data block".to_owned())
+    );
+}
+
+/// Checks that bytes after the one CBOR value of an index block or of a row
+/// are refused.
+#[test]
+fn decoding_rejects_bytes_after_a_cbor_value() {
+    let mut payload = Vec::new();
+    ciborium::ser::into_writer(&[index_entry("a", 0, 1)], &mut payload).expect("encode index");
+    payload.push(0);
+    let mut bytes = Vec::new();
+    let handle = append_section(&mut bytes, &payload, true).expect("index section");
+    assert_eq!(
+        decode_index_block(&bytes, &handle).expect_err("index with a trailing byte"),
+        SegmentBlockCodecError::Malformed("index block has bytes after its value".to_owned())
+    );
+
+    // One entry with key `a` whose row is the CBOR integer 0 and then one
+    // more byte, both inside the row's declared length.
+    let payload = [0, 1, b'a', 2, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+    let mut bytes = Vec::new();
+    let handle = append_section(&mut bytes, &payload, true).expect("data section");
+    assert_eq!(
+        decode_data_block_rows::<u8>(&bytes, &handle).expect_err("row with a trailing byte"),
+        SegmentBlockCodecError::Malformed("row has bytes after its value".to_owned())
+    );
+}
+
+/// Checks that a data block that holds only its restart count is refused.
+#[test]
+fn decoding_rejects_a_data_block_with_no_row() {
+    let payload = 0u32.to_le_bytes();
+    let mut bytes = Vec::new();
+    let handle = append_section(&mut bytes, &payload, true).expect("data section");
+
+    assert_eq!(
+        decode_data_block_rows::<u8>(&bytes, &handle).expect_err("empty data block"),
+        SegmentBlockCodecError::Malformed("data block has no row".to_owned())
+    );
+}
+
+/// Checks that a varint with a zero last byte after another byte is refused,
+/// and that the one-byte zero is read.
+#[test]
+fn varints_reject_an_encoding_that_is_not_the_shortest() {
+    for bytes in [&[0x80, 0x00][..], &[0x81, 0x80, 0x00][..]] {
+        assert_eq!(
+            read_varint(bytes, &mut 0).expect_err("padded varint"),
+            SegmentBlockCodecError::Malformed("varint is not in its shortest form".to_owned())
+        );
+    }
+    assert_eq!(read_varint(&[0x00], &mut 0).expect("zero"), 0);
+    assert_eq!(read_varint(&[0x80, 0x01], &mut 0).expect("128"), 128);
+}
+
+/// Checks that a filter whose last byte sets a bit at or past `bit_len` is
+/// refused, and that the same filter without that bit decodes.
+#[test]
+fn filters_reject_a_set_bit_past_the_bit_length() {
+    let bit_len = 70u64;
+    for (last_byte, accepted) in [(0b0011_1111u8, true), (0b0100_0000u8, false)] {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&FILTER_HASH_COUNT.to_le_bytes());
+        payload.extend_from_slice(&bit_len.to_le_bytes());
+        payload.extend_from_slice(&[0xff; 8]);
+        payload.push(last_byte);
+        let mut bytes = Vec::new();
+        let handle = append_section(&mut bytes, &payload, false).expect("filter section");
+        let decoded = decode_filter_block(&bytes, &handle);
+        if accepted {
+            decoded.expect("every set bit is below the bit length");
+        } else {
+            assert_eq!(
+                decoded.expect_err("a bit past the bit length"),
+                SegmentBlockCodecError::Malformed(
+                    "filter sets a bit past its bit length".to_owned()
+                )
+            );
+        }
     }
 }

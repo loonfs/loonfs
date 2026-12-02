@@ -1508,7 +1508,7 @@ async fn a_create_losing_to_a_foreign_head_reports_the_id_as_taken() {
     // Another create's manifest 1 for the same ID, with another retention
     // window, already durable.
     let foreign = loonfs_types::format::manifest::NamespaceManifestPayload {
-        retention_window_ms: std::num::NonZeroU64::new(7 * 24 * 60 * 60 * 1_000),
+        retention_window_ms: loonfs_types::RetentionWindow::new(7 * 24 * 60 * 60 * 1_000).ok(),
         ..loonfs_types::format::manifest::NamespaceManifestPayload::initial(
             namespace_id.clone(),
             loonfs_types::PoolId::generate(),

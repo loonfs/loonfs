@@ -68,7 +68,7 @@ async fn current_window(store: &SharedObjectStore, namespace_id: &NamespaceId) -
         .expect("current manifest")
         .payload()
         .retention_window_ms
-        .map(std::num::NonZeroU64::get)
+        .map(loonfs::RetentionWindow::get)
 }
 
 /// Checks that a handle kept past the runtime's shutdown can't change the

@@ -15,6 +15,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// governs grep's entry and the rows of its segments.
 pub const GREP_ENTRY_FORMAT_VERSION: u32 = 1;
 
+/// The level of a run that a backfill or build step writes.
+pub(crate) const INDEX_GRAMS_DELTA_LEVEL: u32 = 0;
+/// The level of a run that a reorganization of delta runs writes.
+pub(crate) const INDEX_GRAMS_MID_LEVEL: u32 = 1;
+/// The level of the base run, which is the highest level.
+pub(crate) const INDEX_GRAMS_BASE_LEVEL: u32 = 2;
+
 /// Returns the name of grep's entry in a namespace manifest, which is also
 /// part of the key of each grep segment.
 pub fn grep_extension_name() -> ExtensionName {
@@ -270,6 +277,16 @@ impl GrepEntry {
         if let Some(run) = self.runs.iter().find(|run| !run_nos.insert(run.run_no)) {
             return Err(GrepEntryError::DuplicateRunNo { run_no: run.run_no });
         }
+        if let Some(run) = self
+            .runs
+            .iter()
+            .find(|run| run.level > INDEX_GRAMS_BASE_LEVEL)
+        {
+            return Err(GrepEntryError::UnknownRunLevel {
+                run_no: run.run_no,
+                level: run.level,
+            });
+        }
         if let Some(segment) = self
             .segments()
             .find(|segment| segment.format_version != EXTENSION_SEGMENT_FORMAT_VERSION)
@@ -301,6 +318,23 @@ fn validate_reorganize(
     reorganization: &GrepReorganizeState,
     segments: &BTreeMap<&ExtensionSegmentId, &ExtensionRunRef>,
 ) -> Result<(), GrepEntryError> {
+    let output_level = reorganization.output_level;
+    if output_level != INDEX_GRAMS_MID_LEVEL && output_level != INDEX_GRAMS_BASE_LEVEL {
+        return Err(GrepEntryError::UnknownReorganizeOutputLevel { output_level });
+    }
+    let base = output_level == INDEX_GRAMS_BASE_LEVEL;
+    let first_step_ran = !reorganization.cursor_row_key.is_empty();
+    if reorganization.pruning.is_some() && !base {
+        return Err(GrepEntryError::PruningBelowBaseLevel { output_level });
+    }
+    // The last step's re-reference check reads `pruning`, so a
+    // reorganization into the base level without it would publish unchecked.
+    if base && first_step_ran && reorganization.pruning.is_none() {
+        return Err(GrepEntryError::MissingPruning);
+    }
+    if reorganization.pruning.is_some() && !first_step_ran {
+        return Err(GrepEntryError::PruningBeforeFirstStep);
+    }
     let mut input_ids = BTreeSet::new();
     for segment_id in &reorganization.input_segment_ids {
         if !input_ids.insert(segment_id) {

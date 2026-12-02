@@ -607,7 +607,7 @@ async fn a_step_and_the_sessions_window_change_take_their_turns_in_the_lane() {
     );
     assert_eq!(
         current.payload().retention_window_ms,
-        std::num::NonZeroU64::new(window_ms),
+        loonfs::RetentionWindow::new(window_ms).ok(),
         "the window change is published over the step's manifest"
     );
     assert_eq!(

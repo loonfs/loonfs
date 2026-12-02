@@ -118,7 +118,10 @@ async fn a_publication_refuses_a_turn_of_another_namespaces_lane() {
         .expect("the source's session claims");
     let basis = current_basis(&source).await;
     let payload = NamespaceManifestPayload {
-        retention_window_ms: std::num::NonZeroU64::new(2 * crate::limits::GC_GRACE_WINDOW_MS),
+        retention_window_ms: loonfs_types::RetentionWindow::new(
+            2 * crate::limits::GC_GRACE_WINDOW_MS,
+        )
+        .ok(),
         ..basis.manifest().payload().clone()
     };
     let lane = source.engine.publication_lane();

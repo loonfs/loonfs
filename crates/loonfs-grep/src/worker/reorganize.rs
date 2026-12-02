@@ -13,7 +13,10 @@ use super::tables::{
 };
 use super::{GramIndexBuildPolicy, GrepReorganizeOutcome, GrepSteps};
 use crate::codec::{lookup, IndexRow, TextRow};
-use crate::entry::{GrepEntry, GrepReorganizeState};
+use crate::entry::{
+    GrepEntry, GrepReorganizeState, INDEX_GRAMS_BASE_LEVEL, INDEX_GRAMS_DELTA_LEVEL,
+    INDEX_GRAMS_MID_LEVEL,
+};
 use crate::reads::NamespaceReads;
 use crate::segments::{GrepSegments, RunWriter};
 use crate::{GrepError, Result};
@@ -31,10 +34,6 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-
-pub(super) const INDEX_GRAMS_DELTA_LEVEL: u32 = 0;
-const INDEX_GRAMS_MID_LEVEL: u32 = 1;
-pub(super) const INDEX_GRAMS_BASE_LEVEL: u32 = 2;
 
 /// The reorganization one step continues or starts, or the run counts that
 /// call for none.

@@ -13,7 +13,6 @@ use loonfs_types::{
     ActorId, CommitSeq, ManifestNo, NamespaceForkBasis, NamespaceId, NamespaceMetadata,
     NamespaceRebasedFrom,
 };
-use std::num::NonZeroU64;
 use std::sync::Arc;
 
 /// Decoded WAL tail usage for test assertions.
@@ -116,7 +115,9 @@ fn namespace_metadata(
         namespace_id: head.namespace_id,
         head_seq: head.seq,
         retention_floor_seq: manifest.retention_floor_seq,
-        retention_window_ms: manifest.retention_window_ms.map(NonZeroU64::get),
+        retention_window_ms: manifest
+            .retention_window_ms
+            .map(loonfs_types::RetentionWindow::get),
     }
 }
 

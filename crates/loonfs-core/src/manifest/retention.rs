@@ -15,7 +15,6 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::{
     CommitSeq, RetentionAdvanceDue, RetentionTarget, RetentionWindow, SetRetentionWindowResponse,
 };
-use std::num::NonZeroU64;
 
 /// What a retention advance does, planned from one manifest, and when an
 /// advance toward [`RetentionTarget::Window`] next moves the floor.
@@ -66,11 +65,10 @@ pub enum RetentionTail {
 
 /// Returns when an advance toward [`RetentionTarget::Window`] under
 /// `retention_window_ms` can pass a folded commit committed at
-/// `committed_at_ms`: once the commit is older than both the window and the
-/// grace window ([`GC_GRACE_WINDOW_MS`]), because the advance's cutoff is the
-/// earlier of the two cutoffs.
-fn window_advance_due_at_ms(retention_window_ms: NonZeroU64, committed_at_ms: u64) -> u64 {
-    committed_at_ms.saturating_add(retention_window_ms.get().max(GC_GRACE_WINDOW_MS))
+/// `committed_at_ms`: once the commit is as old as the window, which is at
+/// least the grace window.
+fn window_advance_due_at_ms(retention_window_ms: RetentionWindow, committed_at_ms: u64) -> u64 {
+    committed_at_ms.saturating_add(retention_window_ms.get())
 }
 
 impl<S: ObjectStore> NamespaceStore<S> {
@@ -303,12 +301,11 @@ impl<S: ObjectStore> NamespaceStore<S> {
         turn: LaneTurn<'_>,
         retention_window_ms: Option<RetentionWindow>,
     ) -> Result<UnitReport<SetRetentionWindowResponse>> {
-        let retention_window_ms = retention_window_ms.map(NonZeroU64::from);
         let clock = self.start_clock();
         let mut payload = turn.basis().manifest().payload().clone();
         let response = SetRetentionWindowResponse {
             namespace_id: self.namespace_id.clone(),
-            retention_window_ms: retention_window_ms.map(NonZeroU64::get),
+            retention_window_ms: retention_window_ms.map(RetentionWindow::get),
         };
         if payload.retention_window_ms == retention_window_ms {
             return Ok(UnitReport {

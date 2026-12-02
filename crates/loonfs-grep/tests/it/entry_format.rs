@@ -124,6 +124,61 @@ fn the_constructor_rejects_a_reorganization_whose_segments_the_entry_does_not_li
     );
 }
 
+/// Checks that an entry with a run above the base level doesn't decode, and
+/// that a reorganization doesn't either when its output level is the delta
+/// level or above the base level, or when it records pruning below the base
+/// level.
+#[test]
+fn the_decoder_rejects_levels_that_grep_does_not_define() {
+    let decoded = decode_edited(ACTIVE_ENTRY_FIXTURE, |entry| {
+        entry["runs"][0]["level"] = 3.into();
+    });
+    assert_matches!(
+        decoded,
+        Err(GrepEntryError::UnknownRunLevel {
+            run_no: RunNo(1),
+            level: 3
+        })
+    );
+    for output_level in [0, 3] {
+        let decoded = decode_edited(ACTIVE_ENTRY_FIXTURE, |entry| {
+            entry["reorganization"]["output_level"] = output_level.into();
+        });
+        assert_matches!(
+            decoded,
+            Err(GrepEntryError::UnknownReorganizeOutputLevel { output_level: level })
+                if level == output_level
+        );
+    }
+    let decoded = decode_edited(ACTIVE_ENTRY_FIXTURE, |entry| {
+        entry["reorganization"]["output_level"] = 1.into();
+        entry["reorganization"]["pruning"] =
+            serde_json::json!({"filter_seq": 7, "retention_floor_seq": 3});
+    });
+    assert_matches!(
+        decoded,
+        Err(GrepEntryError::PruningBelowBaseLevel { output_level: 1 })
+    );
+}
+
+/// A reorganization into the base level records pruning in its first step,
+/// which also moves the cursor, so an entry with one and not the other is
+/// refused.
+#[test]
+fn the_decoder_rejects_pruning_that_disagrees_with_the_cursor() {
+    let decoded = decode_edited(ACTIVE_ENTRY_FIXTURE, |entry| {
+        entry["reorganization"]
+            .as_object_mut()
+            .expect("the fixture should record a reorganization")
+            .remove("pruning");
+    });
+    assert_matches!(decoded, Err(GrepEntryError::MissingPruning));
+    let decoded = decode_edited(ACTIVE_ENTRY_FIXTURE, |entry| {
+        entry["reorganization"]["cursor_row_key"] = "".into();
+    });
+    assert_matches!(decoded, Err(GrepEntryError::PruningBeforeFirstStep));
+}
+
 #[test]
 fn a_disabled_entry_lists_no_segments() {
     assert_matches!(

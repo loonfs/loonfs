@@ -132,7 +132,7 @@ async fn a_lost_manifest_put_returns_writer_fenced_with_the_newer_writer() {
                     .await
                     .expect("the session's claim manifest");
                 let mut payload = basis.manifest().payload().clone();
-                payload.retention_window_ms = retention_window(1).map(Into::into);
+                payload.retention_window_ms = retention_window(1);
                 other
                     .publish_manifest_from(
                         payload,
