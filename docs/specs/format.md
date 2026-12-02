@@ -1486,6 +1486,15 @@ Field name suffixes follow these conventions:
 | `_no` | A counter scoped to its resource. |
 | `_index` | A zero-based position in a collection. |
 | `_number` | A one-based position defined by a provider or tool. |
+| `_at_ms` | A time, in milliseconds since the Unix epoch. |
+| `_ms` | A duration in milliseconds. |
+| `_bytes` | A size in bytes. |
+| `_count` | A number of items. |
+| `_by` | The actor that did what the field's verb says, such as `committed_by`. |
+| `_digest` | A SHA-256 of bytes, written as `sha256:` and 64 lowercase hexadecimal characters. |
+| `_checksum` | A checksum object in the store's algorithm (see [Envelopes and checksums](#122-envelopes-and-checksums)). |
+
+A stored version is named `format_version`, in an envelope, a segment descriptor, and an extension entry.
 
 Absent optional fields are omitted when written. Required fields are always written, even when zero, false, or empty. Fingerprint preimages aren't ordinary durable records and follow their own rules (see [Appendix B](#appendix-b-semantic-commit-fingerprints)).
 
@@ -1520,7 +1529,7 @@ Versioning rules work by layer:
 - The owning envelope's `format_version` governs its entire payload, including nested objects and collection semantics. Payloads don't add a separate version field.
 - A metadata segment is its own object, versioned by its descriptor's `format_version` field, which covers both block layout ([Block-segment encoding](#a7-block-segment-encoding)) and row schemas ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). A manifest can mix segments of different format versions, and compaction migrates rewritten rows to the current output version. (The manifest's `format_version` governs the descriptor itself.)
 - Because a `commit` row embeds its WAL commit deltas, the `commits` family's segment version bumps whenever the WAL delta vocabulary changes.
-- Extension segments are interpreted under their extension entry's `format_version` (see [Extensions](#124-extensions)).
+- An extension segment's block layout is versioned by its descriptor's `format_version`, and its rows are interpreted under the extension entry's `format_version` (see [Extensions](#124-extensions)).
 - Strategy tags like `blob_v1` identify a closed content strategy and don't override the owning family's version.
 
 Once the stable format ships, any change to a field's name, presence, type, tag, encoding, or meaning (including adding a field) requires a new family version. Older binaries already reject unknown fields, and bumping the version lets them fail cleanly at the version check while telling newer binaries which shape to decode. Before the stable format ships, changes keep version 1 so newer binaries reject objects written by older pre-release builds (for example, manifests missing segment `checksum` fields).
@@ -1607,7 +1616,7 @@ The five control object kinds are `snapshot`, `upload_session`, `upload_outcome`
 | Member entry | `pool_member` | Uncompressed JSON | 1 |
 | Manifest boundary | `boundary` | Uncompressed JSON | 1 |
 | Content object | No envelope | Immutable extent bytes | Not versioned. A layout lists the whole and span objects for a `blob_v1` chain prefix. |
-| Grep segment | No envelope | Block sections with grep rows | 1, given by the grep entry's `format_version` |
+| Grep segment | No envelope | Block sections with grep rows | Block layout 1, given by the segment descriptor's `format_version`. Rows 1, given by the grep entry's `format_version`. |
 
 ### A.2 Envelope layout
 
@@ -1641,9 +1650,9 @@ A `blob_v1` reference contains all four fields:
 | `kind` | `blob_v1`. |
 | `content_id` | `con_` followed by 26 lowercase Crockford base 32 characters encoding a random UUIDv4. |
 | `size_bytes` | File length in bytes, identifying the prefix of the chain. |
-| `checksum` | Algorithm and digest of those bytes. |
+| `checksum` | Algorithm and value of the checksum of those bytes. |
 
-For example, here is a reference to the 15 UTF-8 bytes `Hello, LoonFS!\n` (illustrative ID, real size and CRC-64/NVME digest):
+For example, here is a reference to the 15 UTF-8 bytes `Hello, LoonFS!\n` (illustrative ID, real size and CRC-64/NVME value):
 
 ```json
 {
