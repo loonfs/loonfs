@@ -10,18 +10,20 @@ use crate::state::run_as_writer;
 use axum::extract::State;
 use axum::Json;
 use futures::FutureExt;
-use loonfs::publish::{MergeReport, MergeRequest};
-use loonfs::{Consistency, CreateNamespaceOptions, DeleteNamespaceOptions, Namespace, Writable};
+use loonfs::{
+    Consistency, CreateNamespaceOptions, DeleteNamespaceOptions, MergeForkOptions, Namespace,
+    Writable,
+};
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
-    CapabilityDocument, Commit, CommitSeq, Context, CreateNamespaceRequest, EffectiveLimit,
-    ForkNamespaceForRebaseRequest, ForkNamespaceRequest, ListNamespacesResponse, MergeForkRequest,
-    NamespaceId, NextMergeRange, ReplayForkRequest, ReplayForkResponse, API_GROUP_FILESYSTEM_V0,
-    API_GROUP_MAINTENANCE_V0, API_GROUP_QUERY_V0, FEATURE_DOWNLOADS_DIRECT_GET,
-    FEATURE_MAINTENANCE_GREP_INDEX, FEATURE_QUERY_GREP, FEATURE_UPLOADS_DIRECT_MULTIPART,
-    FEATURE_UPLOADS_DIRECT_PUT, LIMIT_COMMIT_MAX_REQUEST_BODY_BYTES,
-    LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS,
+    ActorId, CapabilityDocument, Commit, CommitId, CommitSeq, Context, CreateNamespaceRequest,
+    EffectiveLimit, ForkNamespaceForRebaseRequest, ForkNamespaceRequest, ListNamespacesResponse,
+    MergeForkRequest, NamespaceId, NextMergeRange, ReplayForkRequest, ReplayForkResponse,
+    API_GROUP_FILESYSTEM_V0, API_GROUP_MAINTENANCE_V0, API_GROUP_QUERY_V0,
+    FEATURE_DOWNLOADS_DIRECT_GET, FEATURE_MAINTENANCE_GREP_INDEX, FEATURE_QUERY_GREP,
+    FEATURE_UPLOADS_DIRECT_MULTIPART, FEATURE_UPLOADS_DIRECT_PUT,
+    LIMIT_COMMIT_MAX_REQUEST_BODY_BYTES, LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS,
     LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES, LIMIT_QUERY_GREP_SCAN_BUDGET_FILES,
     LIMIT_QUERY_GREP_TAIL_BUDGET_FILES, LIMIT_UPLOAD_COMPLETE_MAX_REQUEST_BODY_BYTES,
     LIMIT_UPLOAD_DIRECT_PUT_MAX_CONTENT_BYTES,
@@ -572,20 +574,22 @@ pub(super) async fn merge_fork(
         commit_id,
         message,
     } = request;
-    let request = MergeRequest {
-        source_namespace_id,
-        through_seq: source_through_seq,
-        after_seq: None,
-        commit_id,
-        actor_id,
+    let options = MergeForkOptions {
+        commit_id: Some(commit_id.clone()),
         message,
+        through_seq: source_through_seq,
     };
     let response = run_merge_as_writer(
         &state,
         &namespace_id,
         context,
-        request,
-        |namespace, request| async move { namespace.merge(request).await },
+        actor_id,
+        &commit_id,
+        |namespace| async move {
+            namespace
+                .merge_fork_with_options(&source_namespace_id, &options)
+                .await
+        },
     )
     .await?;
     Ok(Json(response))
@@ -755,49 +759,50 @@ pub(super) async fn replay_fork(
         commit_id,
         message,
     } = request;
-    let request = MergeRequest {
-        source_namespace_id,
-        through_seq: source_through_seq,
-        after_seq: None,
-        commit_id,
-        actor_id,
+    let options = MergeForkOptions {
+        commit_id: Some(commit_id.clone()),
         message,
+        through_seq: source_through_seq,
     };
     let response = run_merge_as_writer(
         &state,
         &namespace_id,
         context,
-        request,
-        |new_fork, request| async move { new_fork.replay(request).await },
+        actor_id,
+        &commit_id,
+        |new_fork| async move {
+            new_fork
+                .replay_fork_with_options(&source_namespace_id, &options)
+                .await
+        },
     )
     .await?;
     Ok(Json(response))
 }
 
-/// Runs a merge or a replay commit of `request` through
-/// [`run_as_writer`].
+/// Runs `merge`, a merge or a replay commit with the commit ID `commit_id`,
+/// through [`run_as_writer`], on a handle whose actor is `actor_id`.
 async fn run_merge_as_writer<T, F>(
     state: &HttpState,
     namespace_id: &NamespaceId,
     context: Context,
-    request: MergeRequest,
-    merge: impl FnOnce(Namespace<Writable>, MergeRequest) -> F,
+    actor_id: ActorId,
+    commit_id: &CommitId,
+    merge: impl FnOnce(Namespace<Writable>) -> F,
 ) -> Result<T, ApiResponseError>
 where
-    F: std::future::Future<Output = MergeReport<T>> + Send,
+    F: std::future::Future<Output = loonfs::Result<T>> + Send,
 {
-    let commit_id = request.commit_id.clone();
     run_as_writer(&state.namespaces, namespace_id, context, |namespace| {
         // Boxed so the router's `Send` check doesn't recurse through
         // every engine future that the merge awaits.
-        let namespace = namespace.with_actor(request.actor_id.clone());
-        let merge = merge(namespace, request).boxed();
+        let merge = merge(namespace.with_actor(actor_id)).boxed();
         async move {
-            merge.await.result.map_err(|error| {
+            merge.await.map_err(|error| {
                 ApiResponseError::runtime(error).with_body_field_params(MERGE_BODY_FIELDS)
             })
         }
     })
     .await
-    .map_err(|error| error.with_commit_id(&commit_id))
+    .map_err(|error| error.with_commit_id(commit_id))
 }

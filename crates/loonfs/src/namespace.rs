@@ -24,8 +24,6 @@ mod uploads;
 mod writes;
 mod writes_by_inode;
 
-pub use merges::MergeReport;
-
 /// One namespace.
 ///
 /// Every mode reads it, runs its uploads, and extends and deletes its
