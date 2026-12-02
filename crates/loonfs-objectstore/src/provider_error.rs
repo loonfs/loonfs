@@ -11,7 +11,7 @@ pub(crate) enum ProviderClient {
     /// The client that retries each request it sends, under
     /// [`crate::retry::provider_retry_config`].
     Retrying,
-    /// The client that sends each request once, for conditional puts.
+    /// The client that sends each request once, for compare-and-swap puts.
     OneAttempt,
 }
 

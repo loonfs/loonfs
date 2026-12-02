@@ -380,9 +380,7 @@ async fn a_failing_request_is_attempted_under_one_retry_budget() {
         // it doesn't mark DELETE idempotent, so LoonFS resends it.
         ("delete", RequestFault::Timeout, timed_out, failed),
         ("delete", RequestFault::FirstTimeout, 2, None),
-        // The client that sends a conditional put once reports a 400 as
-        // the same opaque error as a 503, so LoonFS retries both.
-        ("put", RequestFault::Status(400), retried, failed),
+        ("put", RequestFault::Status(400), 1, failed),
         ("put", RequestFault::Status(503), retried, failed),
         ("put", RequestFault::Timeout, timed_out, failed),
         ("head", RequestFault::Status(400), 1, failed),
