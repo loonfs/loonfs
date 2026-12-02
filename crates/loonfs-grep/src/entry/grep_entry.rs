@@ -322,8 +322,18 @@ fn validate_reorganize(
     if output_level != INDEX_GRAMS_MID_LEVEL && output_level != INDEX_GRAMS_BASE_LEVEL {
         return Err(GrepEntryError::UnknownReorganizeOutputLevel { output_level });
     }
-    if reorganization.pruning.is_some() && output_level != INDEX_GRAMS_BASE_LEVEL {
+    let base = output_level == INDEX_GRAMS_BASE_LEVEL;
+    let first_step_ran = !reorganization.cursor_row_key.is_empty();
+    if reorganization.pruning.is_some() && !base {
         return Err(GrepEntryError::PruningBelowBaseLevel { output_level });
+    }
+    // The last step's re-reference check reads `pruning`, so a
+    // reorganization into the base level without it would publish unchecked.
+    if base && first_step_ran && reorganization.pruning.is_none() {
+        return Err(GrepEntryError::MissingPruning);
+    }
+    if reorganization.pruning.is_some() && !first_step_ran {
+        return Err(GrepEntryError::PruningBeforeFirstStep);
     }
     let mut input_ids = BTreeSet::new();
     for segment_id in &reorganization.input_segment_ids {

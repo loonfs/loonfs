@@ -161,6 +161,24 @@ fn the_decoder_rejects_levels_that_grep_does_not_define() {
     );
 }
 
+/// A reorganization into the base level records pruning in its first step,
+/// which also moves the cursor, so an entry with one and not the other is
+/// refused.
+#[test]
+fn the_decoder_rejects_pruning_that_disagrees_with_the_cursor() {
+    let decoded = decode_edited(ACTIVE_ENTRY_FIXTURE, |entry| {
+        entry["reorganization"]
+            .as_object_mut()
+            .expect("the fixture should record a reorganization")
+            .remove("pruning");
+    });
+    assert_matches!(decoded, Err(GrepEntryError::MissingPruning));
+    let decoded = decode_edited(ACTIVE_ENTRY_FIXTURE, |entry| {
+        entry["reorganization"]["cursor_row_key"] = "".into();
+    });
+    assert_matches!(decoded, Err(GrepEntryError::PruningBeforeFirstStep));
+}
+
 #[test]
 fn a_disabled_entry_lists_no_segments() {
     assert_matches!(
