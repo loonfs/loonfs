@@ -3,7 +3,7 @@
 //! The entries these tests start from are the golden fixtures that the
 //! `golden_formats` module pins, so no rejection probe has its own copy of a
 //! durable encoding. A probe that needs an entry no encoder writes edits a
-//! fixture. Core decodes the entry's `version` and `runs`, and grep decodes
+//! fixture. Core decodes the entry's `format_version`, `change_no` and `runs`, and grep decodes
 //! the rest.
 
 use crate::golden_formats::{

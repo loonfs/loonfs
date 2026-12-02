@@ -2549,7 +2549,7 @@ async fn listed_revisions_follow_moves_writes_and_restores_across_a_fold() {
         .iter()
         .flat_map(|run| &run.segments)
         .filter(|segment| {
-            segment.family == loonfs_types::format::manifest::MetadataRowFamily::Revisions
+            segment.family == loonfs_types::format::manifest::MetadataRowFamily::FileRevisions
         })
         .map(loonfs_objectstore::keys::metadata_segment_object_key)
         .collect();

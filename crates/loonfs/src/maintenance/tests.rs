@@ -228,12 +228,12 @@ fn attribute_base(manifest: &NamespaceManifestPayload) -> (Vec<RunNo>, BTreeSet<
         .filter(|run| {
             run.segments
                 .iter()
-                .any(|segment| segment.family == MetadataRowFamily::Attributes)
+                .any(|segment| segment.family == MetadataRowFamily::AttributesRevisions)
         });
     let run_nos = base_runs.clone().map(|run| run.run_no).collect();
     let keys = base_runs
         .flat_map(|run| &run.segments)
-        .filter(|segment| segment.family == MetadataRowFamily::Attributes)
+        .filter(|segment| segment.family == MetadataRowFamily::AttributesRevisions)
         .map(|segment| {
             loonfs_objectstore::keys::metadata_segment(
                 &segment.owner_namespace_id,
@@ -296,7 +296,7 @@ async fn the_compaction_loop_compacts_a_tier_of_deltas_without_reading_a_larger_
             .filter(|run| {
                 run.segments
                     .iter()
-                    .any(|segment| segment.family == MetadataRowFamily::Attributes)
+                    .any(|segment| segment.family == MetadataRowFamily::AttributesRevisions)
             })
             .count()
     };
@@ -1332,7 +1332,7 @@ async fn write_a_large_batch_and_fold<S: ObjectStore + ?Sized>(
     let revisions = folded
         .segments
         .iter()
-        .find(|segment| segment.family == MetadataRowFamily::Revisions)
+        .find(|segment| segment.family == MetadataRowFamily::FileRevisions)
         .expect("the fold writes revisions");
     let stored = revisions.index_block.offset + u64::from(revisions.index_block.stored_bytes);
     assert!(

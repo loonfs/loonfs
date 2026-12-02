@@ -216,7 +216,7 @@ fn content_ref(seed: &str) -> ContentRef {
 
 fn position(seq: u64, delta_index: u32) -> DeltaPosition {
     DeltaPosition {
-        seq: CommitSeq(seq),
+        committed_seq: CommitSeq(seq),
         delta_index,
     }
 }
@@ -1950,7 +1950,7 @@ fn core_listing(
     seq: CommitSeq,
 ) -> Vec<ListingEntry> {
     let name_keys: BTreeSet<&NameKey> = core
-        .direntry_binds()
+        .direntry_bindings()
         .iter()
         .filter(|row| row.parent_inode_id == parent_inode_id)
         .map(|row| &row.name_key)
@@ -2119,7 +2119,7 @@ fn model_binding(direntry: &ModelBindingRecord) -> NormalizedDirectoryBinding {
         name_key: direntry.name_key.clone(),
         child_inode_id: direntry.child_inode_id,
         position: DeltaPosition {
-            seq: direntry.committed_seq,
+            committed_seq: direntry.committed_seq,
             delta_index: direntry.delta_index,
         },
         display_name: match &direntry.state {
@@ -2133,7 +2133,7 @@ fn normalize_core(state: &CoreMetadataState) -> NormalizedMetadata {
     (
         state.inodes().iter().map(core_inode).collect(),
         state
-            .direntry_binds()
+            .direntry_bindings()
             .iter()
             .filter(|row| row.is_binding_event())
             .map(core_binding)
@@ -2175,7 +2175,7 @@ fn normalize_core(state: &CoreMetadataState) -> NormalizedMetadata {
                         },
                     },
                     CoreTombstoneAction::Revoke { target } => NormalizedTombstoneAction::Revoke {
-                        target_seq: target.seq.0,
+                        target_seq: target.committed_seq.0,
                         target_delta_index: target.delta_index,
                     },
                 },
@@ -2232,7 +2232,7 @@ fn normalize_core(state: &CoreMetadataState) -> NormalizedMetadata {
 fn normalize_model(state: &ModelMetadataState) -> NormalizedMetadata {
     let ModelMetadataState {
         inodes,
-        direntry_binds,
+        direntry_bindings,
         revisions,
         subtree_tombstones,
         attribute_revisions,
@@ -2240,7 +2240,7 @@ fn normalize_model(state: &ModelMetadataState) -> NormalizedMetadata {
     } = state;
     (
         inodes.iter().map(model_inode).collect(),
-        direntry_binds.iter().map(model_binding).collect(),
+        direntry_bindings.iter().map(model_binding).collect(),
         revisions
             .iter()
             .map(|revision| NormalizedRevision {

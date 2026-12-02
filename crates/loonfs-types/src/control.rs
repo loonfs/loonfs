@@ -6,7 +6,7 @@ use crate::envelope::EnvelopeCodecError;
 use crate::WriterId;
 use crate::{
     ActorId, ChecksumAlgorithm, CommitId, CommitSeq, ContentId, ContentRef, ManifestNo,
-    NamespaceId, PayloadChecksum, PoolId, SnapshotId, UploadId,
+    NamespaceId, PayloadDigest, PoolId, SnapshotId, UploadId,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -126,8 +126,8 @@ pub struct ManifestRef {
     /// The referenced manifest's folded head, a sequence of the owner namespace.
     pub head_seq: CommitSeq,
     /// The checksum of the referenced manifest's payload, which equals
-    /// `payload_checksum` in that manifest's envelope.
-    pub payload_checksum: PayloadChecksum,
+    /// `payload_digest` in that manifest's envelope.
+    pub payload_digest: PayloadDigest,
 }
 
 /// Durable owner and expiry policy of a snapshot.
@@ -188,7 +188,7 @@ pub struct SnapshotPayload {
     /// Greatest sequence in the snapshot's manifest.
     pub head_seq: CommitSeq,
     /// Verifies the referenced manifest payload.
-    pub payload_checksum: PayloadChecksum,
+    pub payload_digest: PayloadDigest,
     /// Creation time used by collection grace.
     pub created_at_ms: u64,
     /// Determines when collection may delete this record.
@@ -202,7 +202,7 @@ impl SnapshotPayload {
             owner_namespace_id: self.namespace_id.clone(),
             manifest_no: self.snapshot_id.manifest_no(),
             head_seq: self.head_seq,
-            payload_checksum: self.payload_checksum.clone(),
+            payload_digest: self.payload_digest.clone(),
         }
     }
 }
@@ -394,7 +394,7 @@ pub struct UploadSessionPayload {
     pub content_id: ContentId,
     /// The actor that opened the session, the only actor whose requests can
     /// use it.
-    pub actor_id: ActorId,
+    pub created_by: ActorId,
     /// How the bytes reach object storage, settled when the session opened.
     pub mode: UploadSessionMode,
     /// Unix-millisecond instant at which an open session stops accepting

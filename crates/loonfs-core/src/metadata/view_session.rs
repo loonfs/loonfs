@@ -551,7 +551,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataViewSession<'a, 'store, S> {
         } else {
             let bindings = self
                 .base
-                .direntry_binds_for_child(child_inode_id, self.blocks_per_refill)
+                .direntry_bindings_for_child(child_inode_id, self.blocks_per_refill)
                 .await?;
             super::view::latest_visible_binding(bindings.iter(), self.base.visible_seq())
         };

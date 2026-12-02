@@ -597,7 +597,7 @@ fn multipart_validation_uses_the_algorithm_frozen_in_the_session() {
         namespace_id: NamespaceId::parse("demo").expect("namespace id"),
         upload_id: UploadId::parse("upl_00000000000000000000000001").expect("upload id"),
         content_id: ContentId::parse("con_00000000000000000000000001").expect("content id"),
-        actor_id: loonfs_test_support::test_actor(),
+        created_by: loonfs_test_support::test_actor(),
         mode: UploadSessionMode::DirectMultipart {
             provider_upload_id: "provider-upload".to_owned(),
             part_size_bytes: NonZeroU64::new(8 * 1024 * 1024).expect("part size"),

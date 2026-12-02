@@ -83,19 +83,19 @@ Each binding row (`direntry_binding`) records its own position (`committed_seq`,
 
 Binding rows are indexed from both sides:
 
-- `direntry_binds` (the "slot index"): ordered by `(parent, name_key, child)` for path lookups and directory listings. Its segment filter also adds a per-parent probe `direntry-bind-{parent_inode_id_body}` ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)) so directory listings skip runs that contain no rows for that parent.
-- `direntry_child_binds` (the "child index"): ordered by `(child, parent, name_key)` for parent lookups.
+- `direntry_bindings` (the "slot index"): ordered by `(parent, name_key, child)` for path lookups and directory listings. Its segment filter also adds a per-parent probe `direntry-binding-{parent_inode_id_body}` ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)) so directory listings skip runs that contain no rows for that parent.
+- `direntry_bindings_by_child` (the "child index"): ordered by `(child, parent, name_key)` for parent lookups.
 
 Both indexes sort an edge's rows newest first. At sequence `N`, an edge's state is its first row with `committed_seq <= N` (if one commit changes an edge multiple times, the last change wins). A slot's state is the newest across its edges. If unbound or absent, the slot is free.
 
 Two deltas write binding rows:
 
 1. **Binding events (`bind_direntry`, `unbind_direntry`).** Write bound or unbound rows to both indexes. A file bind includes the file's current revision summary. An unbind references the exact bind position being removed (verified by validation) and acts as a tombstone for older rows of that edge ([Row retention during a base compaction](#103-row-retention-during-a-base-compaction)).
-2. **File revisions (`append_file_revision`).** Write a revision row to `revisions` and a "summary row" (a bound row with the revision delta's position and the existing edge's `bind_position`, display name, creation attribution, and new revision summary) to `direntry_binds` only. Revisions on unbound files are rejected. When one commit both binds a file and appends a revision, both write the same summary and the later delta wins.
+2. **File revisions (`append_file_revision`).** Write a revision row to `file_revisions` and a "summary row" (a bound row with the revision delta's position and the existing edge's `bind_position`, display name, creation attribution, and new revision summary) to `direntry_bindings` only. Revisions on unbound files are rejected. When one commit both binds a file and appends a revision, both write the same summary and the later delta wins.
 
 Validation enforces at most one child per slot and at most one parent per child (a bind MUST target an unbound child unless the same operation unbinds it first), keeping both indexes consistent at every sequence.
 
-Directory listings scan the parent prefix in `direntry_binds` once in `name_key` order, taking each edge's first row at or below `N`, emitting bound entries and skipping unbound ones without reading inode or revision rows (a bound file row missing a revision summary is corrupt). For example, if `/docs/a.txt` is bound at seq 10 and rewritten at seq 12 and 15, and `/docs/b.txt` is bound at seq 11 and unbound at seq 14, a listing at seq 13 returns `a.txt` (seq 12 summary) and `b.txt` (seq 11 bind), while a head listing returns only `a.txt` (seq 15 summary).
+Directory listings scan the parent prefix in `direntry_bindings` once in `name_key` order, taking each edge's first row at or below `N`, emitting bound entries and skipping unbound ones without reading inode or revision rows (a bound file row missing a revision summary is corrupt). For example, if `/docs/a.txt` is bound at seq 10 and rewritten at seq 12 and 15, and `/docs/b.txt` is bound at seq 11 and unbound at seq 14, a listing at seq 13 returns `a.txt` (seq 12 summary) and `b.txt` (seq 11 bind), while a head listing returns only `a.txt` (seq 15 summary).
 
 ### 1.4 Names and paths
 
@@ -143,7 +143,7 @@ Deleting an item removes its directory binding and writes a "tombstone" for the 
 Tombstones are sequences of position-ordered events (`committed_seq`, `delta_index`):
 
 - **`set`.** Starts a deletion, storing `root_kind` and `deleted_binding` (`parent_inode_id`, `name_key`, `display_name`) so restoration works even after old bindings compact away.
-- **`revoke`.** Committed by a restore. Cancels one `set` event identified by `DeltaPosition` (`{seq, delta_index}`) and MUST NOT include `deleted_binding`. A restore commits `revoke` alongside a new binding for the item. A later `set` on the same inode begins a new deletion.
+- **`revoke`.** Committed by a restore. Cancels one `set` event identified by `DeltaPosition` (`{committed_seq, delta_index}`) and MUST NOT include `deleted_binding`. A restore commits `revoke` alongside a new binding for the item. A later `set` on the same inode begins a new deletion.
 
 A deletion's `deletion_seq` is the sequence of its `set` commit. Relative to a view's [retention floor](glossary.md#retention-floor), which is the `retention_floor_seq` of the view's manifest ([Advancing the retention floor](#101-advancing-the-retention-floor)):
 
@@ -208,20 +208,20 @@ Metadata is stored across twelve "row families" (one family per [metadata segmen
 Every family falls into one of three categories:
 
 - **Entity header.** One immutable row per entity (`inodes`, `commits`), keyed by entity ID.
-- **History family.** Mutable per-entity versions sorted newest first so a read at sequence `N` stops at the first row at or below `N` (especially important in `direntry_binds` when a file has thousands of rewrites). Keyed by entity ID, optional revision number, and `(committed_seq, delta_index)` (binding families key by edge). Every history row records `committed_seq`, `commit_id`, `committed_by`, and `committed_at_ms`.
+- **History family.** Mutable per-entity versions sorted newest first so a read at sequence `N` stops at the first row at or below `N` (especially important in `direntry_bindings` when a file has thousands of rewrites). Keyed by entity ID, optional revision number, and `(committed_seq, delta_index)` (binding families key by edge). Every history row records `committed_seq`, `commit_id`, `committed_by`, and `committed_at_ms`.
 - **Query index.** Alternate lookup key over facts stored elsewhere (`commit_receipts`, `trash`, `content_layouts`, `merges`), recording the target commit sequence (and copying actor/timestamp only where needed).
 
-Denormalized copies (child kind/attribution in bindings, file revision summary in `direntry_binds`, deletion metadata in `trash`) are permitted only for immutable fields or fields written in the same delta that mutates them, and are never repaired on read. Families sharing the same deltas and retention rules compact together in one [family group](glossary.md#family-group) (the two binding families together, and `commits`, `commit_receipts`, and `merges` together) so one index can never drop rows another still exposes.
+Denormalized copies (child kind/attribution in bindings, file revision summary in `direntry_bindings`, deletion metadata in `trash`) are permitted only for immutable fields or fields written in the same delta that mutates them, and are never repaired on read. Families sharing the same deltas and retention rules compact together in one [family group](glossary.md#family-group) (the two binding families together, and `commits`, `commit_receipts`, and `merges` together) so one index can never drop rows another still exposes.
 
 | Family | Kind | Key starts with | Retention ([10.3](#103-row-retention-during-a-base-compaction)) |
 | --- | --- | --- | --- |
 | `inodes` | Entity header | Inode ID | Inode lifetime |
 | `commits` | Entity header | Commit sequence | Floor commit and later |
-| `revisions` | History family | Inode ID | Floor state and later |
-| `attributes` | History family | Inode ID | Floor state and later |
-| `access` | History family | Inode ID | Floor state and later |
-| `direntry_binds` | History family | Parent inode ID | Floor state and later |
-| `direntry_child_binds` | History family | Child inode ID | Floor state and later |
+| `file_revisions` | History family | Inode ID | Floor state and later |
+| `attributes_revisions` | History family | Inode ID | Floor state and later |
+| `access_revisions` | History family | Inode ID | Floor state and later |
+| `direntry_bindings` | History family | Parent inode ID | Floor state and later |
+| `direntry_bindings_by_child` | History family | Child inode ID | Floor state and later |
 | `tombstones` | History family | Root inode ID | Floor state and later |
 | `commit_receipts` | Query index | Commit ID | Floor commit and later |
 | `trash` | Query index | Deletion sequence | Until restored or expired |
@@ -304,7 +304,7 @@ Durable manifest references contain:
 | `owner_namespace_id` | Namespace storing the manifest. |
 | `manifest_no` | Manifest number (determines the key). |
 | `head_seq` | Manifest's folded head sequence. |
-| `payload_checksum` | Digest that MUST match the manifest payload. |
+| `payload_digest` | Digest that MUST match the manifest payload. |
 
 Snapshots reference manifests in their own namespace (`namespace_id` as owner), and a fork basis references a source manifest plus both fork snapshot IDs. Segment descriptors store `owner_namespace_id` and the provider's stored whole-object checksum, and layout extents store the content object's stored checksum, so each reference verifies independently without extra lookups. Any missing or mismatched required object is an error, never a fallback.
 
@@ -528,7 +528,7 @@ An upload session tracks one content object that a client uploads, and the sessi
 
 A session uses two write-once put-if-absent records rather than one mutated record (avoiding rapid same-key overwrites that hit 1 write/s provider caps, [Alternatives considered](#13-alternatives-considered)):
 
-- **Session record (`uploads/{upload_id}.json`).** Written at creation with `namespace_id`, `upload_id`, `content_id`, `actor_id` (only that actor may use the session), tagged `mode`, and `expires_at_ms`.
+- **Session record (`uploads/{upload_id}.json`).** Written at creation with `namespace_id`, `upload_id`, `content_id`, `created_by` (only that actor may use the session), tagged `mode`, and `expires_at_ms`.
 - **Outcome record (`uploads/{upload_id}.outcome.json`).** Written once on completion or abort.
 
 | Status | Records present | Meaning |
@@ -778,7 +778,7 @@ Invariants:
 - A non-empty manifest MUST have a non-empty run at `head_seq`, and no run may exceed `head_seq`. Every segment contains at least one row.
 - No duplicate `run_no` and no `run_no >= next_run_no` (extension runs have independent numbering, [Extensions](#124-extensions)).
 - Within a run, each family's segments are in ascending non-overlapping key order with no duplicate logical keys.
-- In every run, `direntry_binds` row count `>=` `direntry_child_binds` row count (binding events agree row-for-row during compaction, while the slot index adds summary rows), and `commits` row count `==` `commit_receipts` row count.
+- In every run, `direntry_bindings` row count `>=` `direntry_bindings_by_child` row count (binding events agree row-for-row during compaction, while the slot index adds summary rows), and `commits` row count `==` `commit_receipts` row count.
 
 ### 7.2 Publishing a manifest
 
@@ -891,7 +891,7 @@ A "snapshot" pins one manifest and all of its listed segments so GC keeps that v
 
 ### 8.1 Records and owners
 
-Stored at `snapshots/{snapshot_id}.json` (high 64 bits of ID = `manifest_no`, low 64 bits = random, so repeated snapshots on one manifest get unique IDs). Each record stores `namespace_id`, `snapshot_id`, `head_seq`, `payload_checksum`, `created_at_ms`, and owner fields (no lifecycle status field, since creating the record creates the snapshot and deleting it removes it):
+Stored at `snapshots/{snapshot_id}.json` (high 64 bits of ID = `manifest_no`, low 64 bits = random, so repeated snapshots on one manifest get unique IDs). Each record stores `namespace_id`, `snapshot_id`, `head_seq`, `payload_digest`, `created_at_ms`, and owner fields (no lifecycle status field, since creating the record creates the snapshot and deleting it removes it):
 
 | Owner | Owner fields | Readability | Removal |
 | --- | --- | --- | --- |
@@ -984,7 +984,7 @@ Because every object written after manifest 1 has a deterministic key recorded i
 
 A lost manifest put (or one written at or below `boundary.json`) never overwrites the winner. After a transport-level unknown outcome, the publisher reads back the manifest at that number (returning `outcome_unknown` if still absent), then reads `boundary.json` (if `<= boundary`, treats the put as lost and re-discovers):
 
-- A manifest with the candidate's [manifest reference](#25-manifest-references) (the same number, head, and payload checksum): the put succeeded.
+- A manifest with the candidate's [manifest reference](#25-manifest-references) (the same number, head, and payload digest): the put succeeded.
 - Any other manifest: the put was lost, and the publisher treats that manifest as the winner of a collision. (A create or fork whose manifest 1 put was lost continues as described in [Finishing an initializing namespace](#finishing-an-initializing-namespace).)
 
 A publisher MUST generate a new `publication_id` for each manifest put, including a put of content that an earlier put already tried. Another publisher that builds the same manifest content then stores different bytes, so only this put can store the candidate's manifest reference. For example, if two calls that finish one fork build the same activation at manifest 3, and the first call's put loses its response, the first call reads back manifest 3. If its own put was written, the manifest there has its own `publication_id`, and the first call published the activation. If the second call's put was written first, the manifest there has the second call's `publication_id`, and the first call returns the namespace that the second call activated.
@@ -1122,7 +1122,7 @@ For example, suppose the floor is 5, and a writer session at tip 30 commits a re
 
 ### 10.2 Compaction windows
 
-Metadata is compacted by family group. `direntry_binds` and `direntry_child_binds` form one group because they MUST stay consistent. `commits`, `commit_receipts`, and `merges` form a second group, and the other seven families each form a group of one (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)).
+Metadata is compacted by family group. `direntry_bindings` and `direntry_bindings_by_child` form one group because they MUST stay consistent. `commits`, `commit_receipts`, and `merges` form a second group, and the other seven families each form a group of one (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)).
 
 A compaction rewrites a contiguous window of a group's runs into one run without skipping any run in the middle.
 
@@ -1165,26 +1165,26 @@ These retention rules apply only when the compaction window includes the group's
 | Family | Rows kept or removed |
 | --- | --- |
 | `inodes` | Keep every inode row except inodes hidden by an expired deletion. |
-| `direntry_binds`, `direntry_child_binds` | For each edge (parent, name key, child) and row kind (binding events and slot-index summary rows), keep every row above the floor and the newest row at or below it. If the edge's newest binding event at or below the floor is unbound, drop all rows of both kinds for that edge at or below the floor. Remove every row whose parent is hidden by an expired deletion. |
-| `revisions` | For each file, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of a file hidden by an expired deletion. |
+| `direntry_bindings`, `direntry_bindings_by_child` | For each edge (parent, name key, child) and row kind (binding events and slot-index summary rows), keep every row above the floor and the newest row at or below it. If the edge's newest binding event at or below the floor is unbound, drop all rows of both kinds for that edge at or below the floor. Remove every row whose parent is hidden by an expired deletion. |
+| `file_revisions` | For each file, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of a file hidden by an expired deletion. |
 | `tombstones` | For each root inode, keep every event above the floor and the newest event at or below it, and drop earlier ones. Remove every event of an inode hidden by an expired deletion. |
 | `trash` | Drop a cancelled `listed` and `removed` pair together, and drop the `listed` row of any deletion at or below the floor. Keep the `listed` row of any deletion above the floor. |
 | `commits`, `commit_receipts`, `merges` | Drop rows strictly below the floor. Keep the row at the floor (the change feed never replays it, and in a fork it's the source's commit at the fork point). |
 | `content_layouts` | Keep the first row for each content ID (longest layout, then newest commit). Drop chains absent from the basis's revision filter. |
-| `attributes` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
-| `access` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
+| `attributes_revisions` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
+| `access_revisions` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
 
 #### Pruning layouts and expired subtrees
 
-A bottom-anchored compaction of `content_layouts` drops chains referenced by no `revisions` row in its basis. Before rewriting layouts, it scans the basis's revisions once and builds a Bloom filter sized per [Filter sizes](#filter-sizes) up to `MAX_BLOOM_FILTER_BYTES` (64 MiB), using two xxh64 hashes seeded by the planned manifest's `next_run_no` and an expected count equal to the sum of the revision segments' `row_count`. At the 64 MiB cap, the filter uses fewer bits per ID and fewer hash probes, erring only toward keeping extra rows for a later compaction to drop.
+A bottom-anchored compaction of `content_layouts` drops chains referenced by no `file_revisions` row in its basis. Before rewriting layouts, it scans the basis's revisions once and builds a Bloom filter sized per [Filter sizes](#filter-sizes) up to `MAX_BLOOM_FILTER_BYTES` (64 MiB), using two xxh64 hashes seeded by the planned manifest's `next_run_no` and an expected count equal to the sum of the revision segments' `row_count`. At the 64 MiB cap, the filter uses fewer bits per ID and fewer hash probes, erring only toward keeping extra rows for a later compaction to drop.
 
-A deletion is expired in a compaction's [metadata basis](#41-resolving-the-metadata-basis) when its deletion sequence is at or below the basis manifest's `retention_floor_seq`. By the invariant in [Advancing the retention floor](#101-advancing-the-retention-floor), no folded or unfolded commit can restore it. If its latest tombstone event in the basis is `set`, a bottom-anchored compaction of `inodes`, `revisions`, `attributes`, `access`, `tombstones`, or `bindings` drops every row of the deleted root and all its descendants.
+A deletion is expired in a compaction's [metadata basis](#41-resolving-the-metadata-basis) when its deletion sequence is at or below the basis manifest's `retention_floor_seq`. By the invariant in [Advancing the retention floor](#101-advancing-the-retention-floor), no folded or unfolded commit can restore it. If its latest tombstone event in the basis is `set`, a bottom-anchored compaction of `inodes`, `file_revisions`, `attributes_revisions`, `access_revisions`, `tombstones`, or `bindings` drops every row of the deleted root and all its descendants.
 
 Because LoonFS never commits changes to a hidden inode, all of a hidden inode's rows are at or below the floor and invisible at every retained sequence. Family groups compact independently, and reads below the deletion are refused whichever groups have compacted, because the walk skips the deletion's tombstone and the deleted root has no binding ([Paths, listings, and revision reads](#44-paths-listings-and-revision-reads)). Binding rows are tested by the edge's parent, dropping every version of edges under hidden parents, while the root's own edge has a visible parent and is dropped by the normal unbound-binding rule. `trash` removes the root's `listed` row, and the revision filter later drops the orphaned layout chains.
 
 To find hidden inodes without writing a per-descendant flag on delete or loading the whole tree into memory, the compaction builds a **kept inode filter** (a Bloom filter of every inode in the basis that's visible or inside a trash deletion):
 
-1. Walk the basis's directory tree depth first from the root inode, keeping one cursor for the active directory and one for each ancestor with unread entries. Read children from `direntry_binds`, inserting and descending into each edge whose newest row is bound.
+1. Walk the basis's directory tree depth first from the root inode, keeping one cursor for the active directory and one for each ancestor with unread entries. Read children from `direntry_bindings`, inserting and descending into each edge whose newest row is bound.
 2. Walk the subtree of every active deletion in the trash the same way, starting from `listed` rows in `trash` that have no `removed` row and whose `deletion_seq` is above the floor.
 
 Deleting an item unbinds it, and an expired deletion starts no walk, so hidden subtrees are never reached. Because a nested deletion is always older than an enclosing one (see [File and subtree deletion](#16-file-and-subtree-deletion)), no active trash deletion sits inside an expired deletion, and the walks also cover every ancestor needed to evaluate rights inside the trash.
@@ -1193,7 +1193,7 @@ The compaction drops any row whose inode isn't in the filter and applies the tab
 
 The walk stops if it exceeds `MAX_KEPT_INODE_WALK_DEPTH` (4,096) concurrent cursors. (A cursor is released before descending into a directory's last child once the directory's last row is read, so deep narrow chains fitting in a single 64-row scan use only one cursor.) If the walk hits that limit, the compaction skips expired-row filtering, logs the decision, and reports `expired_row_removal_walk_limit` in the `metadata` job result (see [Jobs and outcomes](api.md#jobs-and-outcomes)). Delta-only compactions, and base compactions at `retention_floor_seq == 0`, skip the filter entirely because no deletion has expired.
 
-For example, suppose `/old` contains `a.txt`, `/old` is deleted at sequence 40, and the basis manifest's floor is 50. Neither walk reaches `/old` because it's unbound and expired. Base compaction of `revisions` drops every revision of `a.txt`, base compaction of `bindings` drops the `/old -> a.txt` edge and the root's unbound edge to `old`, and base compaction of `tombstones` drops the `set` event.
+For example, suppose `/old` contains `a.txt`, `/old` is deleted at sequence 40, and the basis manifest's floor is 50. Neither walk reaches `/old` because it's unbound and expired. Base compaction of `file_revisions` drops every revision of `a.txt`, base compaction of `bindings` drops the `/old -> a.txt` edge and the root's unbound edge to `old`, and base compaction of `tombstones` drops the `set` event.
 
 #### Preservation and consistency checks
 
@@ -1308,7 +1308,7 @@ The manifest boundary and the current manifest of a non-retired namespace are ne
 
 For example, if a collector finds manifest 10 as newest and no snapshot keeps 8 or 9, it keeps manifest 10, all higher numbers, and all segments listed by manifest 10 or any snapshot. Manifests 8 and 9 are deleted once their provider age reaches `T`. A segment listed only by 8 or 9 becomes a candidate immediately, and is deleted once its provider age reaches `T`.
 
-Collections distinguish fences from data WAL objects using object size from the listing alone, avoiding a GET per small WAL object on every pass. Any WAL object of at most `MAX_FENCE_BYTES` (535 bytes) is a fence and is always kept. Larger ones are data WAL objects (writers pad small data WAL objects above 535 bytes, see [WAL records](#a5-wal-records)). For example, if folded WAL objects 1 through 30 include fences 12 and 25 (300 bytes or less) alongside 28 data objects (over 535 bytes), the collector keeps 12 and 25 and deletes the other 28 without reading any of them.
+Collections distinguish fences from data WAL objects using object size from the listing alone, avoiding a GET per small WAL object on every pass. Any WAL object of at most `MAX_FENCE_BYTES` (533 bytes) is a fence and is always kept. Larger ones are data WAL objects (writers pad small data WAL objects above 533 bytes, see [WAL records](#a5-wal-records)). For example, if folded WAL objects 1 through 30 include fences 12 and 25 (300 bytes or less) alongside 28 data objects (over 533 bytes), the collector keeps 12 and 25 and deletes the other 28 without reading any of them.
 
 ### 11.4 Clock and operation assumptions
 
@@ -1493,11 +1493,11 @@ CBOR records store an inode ID as a 16-byte big-endian byte string, while JSON d
 
 ### 12.2 Envelopes and checksums
 
-Structured control records, manifests, and WAL objects use an envelope with `kind`, `format_version`, `payload_checksum`, and `payload`. Content objects store raw file bytes, and block segments use the sectioned layout in [Block-segment encoding](#a7-block-segment-encoding) instead of an envelope.
+Structured control records, manifests, and WAL objects use an envelope with `kind`, `format_version`, `payload_digest`, and `payload`. Content objects store raw file bytes, and block segments use the sectioned layout in [Block-segment encoding](#a7-block-segment-encoding) instead of an envelope.
 
-[Envelope layout](#a2-envelope-layout) defines how each envelope wraps its payload, which families use zstd compression, and which bytes `payload_checksum` hashes (the exact payload bytes in the document, never a re-serialized copy).
+[Envelope layout](#a2-envelope-layout) defines how each envelope wraps its payload, which families use zstd compression, and which bytes `payload_digest` hashes (the exact payload bytes in the document, never a re-serialized copy).
 
-Decoders check `kind` and `format_version` first, then verify `payload_checksum` before decoding payload fields. Unknown kinds, unsupported versions, malformed payloads, and checksum mismatches are always hard errors, never reasons to fall back to another object.
+Decoders check `kind` and `format_version` first, then verify `payload_digest` before decoding payload fields. Unknown kinds, unsupported versions, malformed payloads, and checksum mismatches are always hard errors, never reasons to fall back to another object.
 
 Checksums use three encodings depending on context:
 
@@ -1518,8 +1518,8 @@ API request bodies also reject unknown fields (including nested ones) so a missp
 Versioning rules work by layer:
 
 - The owning envelope's `format_version` governs its entire payload, including nested objects and collection semantics. Payloads don't add a separate version field.
-- A metadata segment is its own object, versioned by its descriptor's `format_version` field, which covers both block layout ([Block-segment encoding](#a7-block-segment-encoding)) and row schemas ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). A manifest can mix segments of different encodings, and compaction migrates rewritten rows to the current output encoding. (The manifest's `format_version` governs the descriptor itself.)
-- Because a `commit` row embeds its WAL commit deltas, the `commits` family's encoding bumps whenever the WAL delta vocabulary changes.
+- A metadata segment is its own object, versioned by its descriptor's `format_version` field, which covers both block layout ([Block-segment encoding](#a7-block-segment-encoding)) and row schemas ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). A manifest can mix segments of different format versions, and compaction migrates rewritten rows to the current output version. (The manifest's `format_version` governs the descriptor itself.)
+- Because a `commit` row embeds its WAL commit deltas, the `commits` family's segment version bumps whenever the WAL delta vocabulary changes.
 - Extension segments are interpreted under their extension entry's `format_version` (see [Extensions](#124-extensions)).
 - Strategy tags like `blob_v1` identify a closed content strategy and don't override the owning family's version.
 
@@ -1527,7 +1527,7 @@ Once the stable format ships, any change to a field's name, presence, type, tag,
 
 A change to the garbage collection protocol can also require a version bump even when most fields stay unchanged. An implementation MUST NOT operate on a newer protocol just because it can deserialize some fields. Every role that mutates durable state (manifest/WAL publication, compaction, snapshots, retention advances, garbage collection, and extensions) loads the current manifest before acting and refuses unsupported versions on load. A role that acts on a manifest it loaded earlier stops at its next load of a manifest, such as the load after a lost put or a check for a newer manifest, because it can't decode a manifest whose version it doesn't support.
 
-A reader supports a set of versions per family and a set of metadata segment encodings. It rejects any unsupported envelope version before verifying checksums or decoding payloads (see [Envelopes and checksums](#122-envelopes-and-checksums)), and rejects any unsupported segment encoding in a manifest before opening segments, reporting the encountered version in the error. After the stable format ships, readers will support every version from the first stable release through the newest version they write, since snapshots and forks pin old manifests by checksum. Writers emit the lowest version that can represent an object so older binaries remain compatible until a newer feature is used. Until the stable format ships, all families are version 1 and metadata segments are encoding 1.
+A reader supports a set of versions per family and a set of metadata segment format versions. It rejects any unsupported envelope version before verifying checksums or decoding payloads (see [Envelopes and checksums](#122-envelopes-and-checksums)), and rejects any unsupported segment format version in a manifest before opening segments, reporting the encountered version in the error. After the stable format ships, readers will support every version from the first stable release through the newest version they write, since snapshots and forks pin old manifests by checksum. Writers emit the lowest version that can represent an object so older binaries remain compatible until a newer feature is used. Until the stable format ships, all families are version 1 and metadata segments are encoding 1.
 
 Golden fixtures in `crates/loonfs-types/tests/golden_formats.rs`, grep fixtures, and fingerprint vectors pin exact reference bytes. The [compatibility table](../../RELEASING.md#format-compatibility) in `RELEASING.md` lists what each release reads and writes. [Family versions](#a1-family-versions) summarizes current versions. Rolling back a binary is safe only if the older binary supports every stored version and protocol (before the stable format, that means only the release that wrote the store), and downgrading never converts stored data.
 
@@ -1617,20 +1617,20 @@ Every enveloped object contains these top-level fields:
 | --- | --- |
 | `kind` | The family's discriminator string. |
 | `format_version` | The family's version as an unsigned integer. |
-| `payload_checksum` | `sha256:` followed by 64 lowercase hexadecimal characters. |
+| `payload_digest` | `sha256:` followed by 64 lowercase hexadecimal characters. |
 | `payload` | A raw JSON sub-document for JSON families, or a CBOR byte string of encoded payload bytes for WAL objects. |
 | `padding` | WAL only, optional: a CBOR byte string keeping data WAL objects larger than fences (see [WAL records](#a5-wal-records)). |
 
 To encode an enveloped object, a writer:
 
 1. Serializes the payload (JSON for JSON families, CBOR for WAL objects).
-2. Computes `payload_checksum` as the SHA-256 of those exact payload bytes.
+2. Computes `payload_digest` as the SHA-256 of those exact payload bytes.
 3. Wraps those payload bytes in the envelope (as an inline JSON fragment or a CBOR byte string).
 4. Compresses the entire document with zstd if it's a manifest or WAL object. Control objects are under 1 KiB and stay uncompressed, whereas manifests and WAL objects grow with the namespace (for example, 193 KiB of manifest JSON compresses to 36 KiB).
 
-`payload_checksum` hashes the exact payload bytes in the document (including JSON whitespace and key spelling), not the outer envelope or compressed bytes, and neither writer nor reader re-serializes to check it.
+`payload_digest` hashes the exact payload bytes in the document (including JSON whitespace and key spelling), not the outer envelope or compressed bytes, and neither writer nor reader re-serializes to check it.
 
-Readers unconditionally zstd-decompress every manifest and WAL object (accepting any zstd level, with level 3 used by the reference writer) and reject any decompressed document exceeding `MAX_NAMESPACE_MANIFEST_BYTES` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)) or `MAX_WAL_OBJECT_BYTES` (see [WAL records](#a5-wal-records)). After verifying `kind`, `format_version`, and `payload_checksum`, readers decode and validate all field and protocol invariants.
+Readers unconditionally zstd-decompress every manifest and WAL object (accepting any zstd level, with level 3 used by the reference writer) and reject any decompressed document exceeding `MAX_NAMESPACE_MANIFEST_BYTES` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)) or `MAX_WAL_OBJECT_BYTES` (see [WAL records](#a5-wal-records)). After verifying `kind`, `format_version`, and `payload_digest`, readers decode and validate all field and protocol invariants.
 
 ### A.3 Content references and checksums
 
@@ -1677,9 +1677,9 @@ A content reference's checksum covers the prefix it identifies, and a multipart 
 | Writer block | `writer_id`, `acquired_at_ms` |
 | Fork basis | `manifest`, `fork_point_seq`, `source_snapshot_id`, `forked_from_snapshot_id`, `fork_point_snapshot_id`, optional `rebased_from` |
 | Rebased from | `source_namespace_id`, `resume_after_seq` |
-| Manifest reference | `owner_namespace_id`, `manifest_no`, `head_seq`, `payload_checksum` |
-| Snapshot record | `namespace_id`, `snapshot_id`, `head_seq`, `payload_checksum`, `created_at_ms`, `owner` |
-| Upload session record | `namespace_id`, `upload_id`, `content_id`, `actor_id`, `mode`, `expires_at_ms` |
+| Manifest reference | `owner_namespace_id`, `manifest_no`, `head_seq`, `payload_digest` |
+| Snapshot record | `namespace_id`, `snapshot_id`, `head_seq`, `payload_digest`, `created_at_ms`, `owner` |
+| Upload session record | `namespace_id`, `upload_id`, `content_id`, `created_by`, `mode`, `expires_at_ms` |
 | Upload outcome record | `namespace_id`, `upload_id`, `outcome` |
 | Member entry | `pool_id`, `namespace_id` |
 | Manifest boundary | `namespace_id`, `boundary` |
@@ -1716,7 +1716,7 @@ A namespace manifest contains these fields:
 | `writer?` | Diagnostic writer block (`writer_id`, `acquired_at_ms`) of the claim that took `writer_epoch`. Present whenever `writer_epoch` is above 0, because a claim writes it and every later manifest copies it. A reader refuses a manifest whose `writer_epoch` is above 0 without one as corrupt. |
 | `folded_wal_no` | Highest local WAL number folded into this manifest's runs. |
 | `manifest_no` | Positive manifest number matching the object key. |
-| `publication_id` | A random [publication ID](glossary.md#publication-id) (`pub_` prefix) that each manifest put generates, even a put of content that an earlier put already tried. LoonFS never interprets it, and the rules that a manifest keeps against its basis don't read it. Because each put has its own ID, no two puts store the same payload checksum, so a publisher can tell its own put from another publication's (see [Conflicting and unknown installations](#93-conflicting-and-unknown-installations)). |
+| `publication_id` | A random [publication ID](glossary.md#publication-id) (`pub_` prefix) that each manifest put generates, even a put of content that an earlier put already tried. LoonFS never interprets it, and the rules that a manifest keeps against its basis don't read it. Because each put has its own ID, no two puts store the same payload digest, so a publisher can tell its own put from another publication's (see [Conflicting and unknown installations](#93-conflicting-and-unknown-installations)). |
 | `head_seq` | Folded head sequence (final sequence on a deleted manifest). |
 | `activity` | Required cumulative activity counters (see [Statistics](#74-statistics)). |
 | `writer_epoch` | Current writer authority. |
@@ -1768,7 +1768,7 @@ There are two kinds of WAL object:
 - **Data WAL object:** `records` is non-empty, `prior_head_seq` is derived via checked subtraction from the first record's sequence (sequence 0 is invalid), and `records` spans `(prior_head_seq, head_seq]` with no gaps.
 - **Fence:** `records` is empty, and `prior_head_seq` equals `head_seq`. Fences participate in WAL numbering and epoch checks without adding logical state. Like every WAL object's, a fence's `writer_epoch` is at least the epoch of the WAL object before it, and it may be equal.
 
-`MAX_FENCE_BYTES` is 535 bytes, which is zstd's compression bound for the longest possible empty-record WAL document (471 bytes uncompressed: envelope fields, a 128-byte `namespace_id`, three 9-byte integers, and an empty record list). Every fence therefore stores in at most 535 bytes, while every data WAL object stores in strictly more than 535 bytes. If a compressed data WAL object would be 535 bytes or smaller, the writer adds a deterministic `padding` byte string to the envelope (generated from successive SHA-256 digests of `payload_checksum` plus a 4-byte big-endian counter starting at 0, truncated to the needed length) and re-compresses until the result exceeds 535 bytes. Fences never include `padding`, `payload_checksum` doesn't cover `padding`, and readers ignore `padding`. Garbage collection uses this 535-byte threshold to distinguish data WAL objects from fences without reading them (see [Candidate and age rules](#113-candidate-and-age-rules)).
+`MAX_FENCE_BYTES` is 533 bytes, which is zstd's compression bound for the longest possible empty-record WAL document (469 bytes uncompressed: envelope fields, a 128-byte `namespace_id`, three 9-byte integers, and an empty record list). Every fence therefore stores in at most 533 bytes, while every data WAL object stores in strictly more than 533 bytes. If a compressed data WAL object would be 533 bytes or smaller, the writer adds a deterministic `padding` byte string to the envelope (generated from successive SHA-256 digests of `payload_digest` plus a 4-byte big-endian counter starting at 0, truncated to the needed length) and re-compresses until the result exceeds 533 bytes. Fences never include `padding`, `payload_digest` doesn't cover `padding`, and readers ignore `padding`. Garbage collection uses this 533-byte threshold to distinguish data WAL objects from fences without reading them (see [Candidate and age rules](#113-candidate-and-age-rules)).
 
 #### Commit records and deltas
 
@@ -1788,7 +1788,7 @@ Each commit record in `records` contains `committed_seq`, `commit_id`, `committe
 Delta field details:
 
 - Every delta inherits `committed_seq` from its enclosing commit.
-- `target` in unbind and revoke deltas is `{seq, delta_index}`, pointing to the exact event being undone.
+- `target` in unbind and revoke deltas is `{committed_seq, delta_index}`, pointing to the exact event being undone.
 - `bind_direntry.revision` is `{revision_no, content_ref, revision_committed_by, revision_committed_at_ms}`. It MUST be present when `child_kind` is `file` and absent when `child_kind` is `directory` (violations fail with `InvalidWalBind`).
 - `append_file_revision` includes the file's current binding fields (`parent_inode_id`, `name_key`, `display_name`, `bind_position`, `child_created_by`, `child_created_at_ms`), which replay copies into the slot index's summary row (see [Directory bindings](#13-directory-bindings)).
 - `tombstone_subtree` includes `root_kind` and `deleted_binding` (`{parent_inode_id, name_key, display_name}`).
@@ -1834,7 +1834,7 @@ Encoding and decoding enforce five local rules on `inline_content`:
 4. At most one piece per `(content_id, offset)` per commit.
 5. Each piece is at most `MAX_WAL_INLINE_CONTENT_BYTES` (256 KiB, 262,144 bytes), and all pieces in one WAL object total at most `MAX_WAL_OBJECT_INLINE_CONTENT_BYTES` (4 MiB, 4,194,304 bytes).
 
-Writer thresholds may sit below these hard reader limits, and `MAX_WAL_OBJECT_BYTES` still caps the full decompressed WAL document. Replay trusts the envelope's `payload_checksum` rather than re-hashing inline pieces against `content_ref.checksum`, and any read or fold that finds a referenced layout object missing reports corruption. Replay applies normalized WAL records strictly in sequence and delta order without re-running request preconditions or re-planning under newer rules.
+Writer thresholds may sit below these hard reader limits, and `MAX_WAL_OBJECT_BYTES` still caps the full decompressed WAL document. Replay trusts the envelope's `payload_digest` rather than re-hashing inline pieces against `content_ref.checksum`, and any read or fold that finds a referenced layout object missing reports corruption. Replay applies normalized WAL records strictly in sequence and delta order without re-running request preconditions or re-planning under newer rules.
 
 ### A.6 Metadata rows and row keys
 
@@ -1858,9 +1858,9 @@ Row field notes:
 
 - A `commit` row matches the WAL commit record in [WAL records](#a5-wal-records) minus `inline_content` (including `inline_content` is invalid).
 - A `merge` row indexes one range of a fork's commits that a merge commit covers, by the fork's `source_namespace_id`. `covered_by_namespace_id` is the merge's own source (see [Merges](#merges)). A merge commit has one row for its own range and one for each of its `covered_ranges`, so scanning a fork's prefix returns the ranges of that fork that merges covered, newest first.
-- In `direntry_binding`, `state` is `{"kind":"bound","display_name":...,"revision"?:...}` (with `revision` present for files and absent for directories) or `{"kind":"unbound"}`, and `bind_position` is `{seq, delta_index}`. Both binding families store full rows. Parity checks compare binding events only, skipping slot-index summary rows (see [Directory bindings](#13-directory-bindings)). Unbound rows are always binding events.
-- In `tombstone`, `committed_seq` and `delta_index` are the row's own position, `action` is `{"kind":"set","root_kind":...,"deleted_binding":...}` or `{"kind":"revoke","target":{seq, delta_index}}`.
-- In `trash`, `action` is nested (not top-level): `listed` contains required `inode_kind` (the `root_kind` of the `set` event), `deleted_at_ms`, `deleted_by`, and `deleted_binding`, while `removed` contains `removed_seq`.
+- In `direntry_binding`, `state` is `{"kind":"bound","display_name":...,"revision"?:...}` (with `revision` present for files and absent for directories) or `{"kind":"unbound"}`, and `bind_position` is `{committed_seq, delta_index}`. Both binding families store full rows. Parity checks compare binding events only, skipping slot-index summary rows (see [Directory bindings](#13-directory-bindings)). Unbound rows are always binding events.
+- In `tombstone`, `committed_seq` and `delta_index` are the row's own position, `action` is `{"kind":"set","root_kind":...,"deleted_binding":...}` or `{"kind":"revoke","target":{committed_seq, delta_index}}`.
+- In `trash`, `action` is nested (not top-level): `listed` contains required `root_kind` (the `root_kind` of the `set` event), `deleted_at_ms`, `deleted_by`, and `deleted_binding`, while `removed` contains `removed_seq`.
 
 #### Row key grammar
 
@@ -1874,17 +1874,17 @@ Every row key starts with its family prefix followed by hyphen-separated compone
 | Family | Row key |
 | --- | --- |
 | `inodes` | `inode-{inode_id_body}` |
-| `direntry_binds` | `direntry-bind-{parent_inode_id_body}-{name_key_hex}-{child_inode_id_body}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
-| `direntry_child_binds` | `direntry-child-bind-{child_inode_id_body}-{parent_inode_id_body}-{name_key_hex}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
-| `revisions` | `revision-{inode_id_body}-{u64::MAX - revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `direntry_bindings` | `direntry-binding-{parent_inode_id_body}-{name_key_hex}-{child_inode_id_body}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `direntry_bindings_by_child` | `direntry-binding-by-child-{child_inode_id_body}-{parent_inode_id_body}-{name_key_hex}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `file_revisions` | `file-revision-{inode_id_body}-{u64::MAX - revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 | `tombstones` | `tombstone-{root_inode_id_body}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 | `trash` | `trash-{deletion_seq:020}-{root_inode_id_body}-{sort_rank:010}` |
 | `commit_receipts` | `commit-receipt-{commit_id_hex}-{committed_seq:020}` |
 | `commits` | `commit-{committed_seq:020}` |
 | `merges` | `merge-{source_namespace_id_hex}-{u64::MAX - committed_seq:020}` |
 | `content_layouts` | `content-layout-{content_id_body}-{u64::MAX - size_bytes:020}-{u64::MAX - committed_seq:020}` |
-| `attributes` | `attribute-{inode_id_body}-{u64::MAX - attributes_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
-| `access` | `access-{inode_id_body}-{u64::MAX - access_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `attributes_revisions` | `attributes-revision-{inode_id_body}-{u64::MAX - attributes_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
+| `access_revisions` | `access-revision-{inode_id_body}-{u64::MAX - access_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 
 In `trash`, `sort_rank` is `0` for `removed` and `1` for `listed` (still padded to 10 digits).
 
@@ -1897,17 +1897,17 @@ Segment Bloom filters hash these keys (often prefixes rather than full row keys)
 | Family | Filter key |
 | --- | --- |
 | `inodes` | The complete row key |
-| `direntry_binds` | `direntry-bind-{parent_inode_id_body}-{name_key_hex}` for each row (for slot lookups), plus `direntry-bind-{parent_inode_id_body}` once per consecutive run of rows sharing a parent (for directory listings) |
-| `direntry_child_binds` | `direntry-child-bind-{child_inode_id_body}` |
-| `revisions` | `revision-{inode_id_body}` |
+| `direntry_bindings` | `direntry-binding-{parent_inode_id_body}-{name_key_hex}` for each row (for slot lookups), plus `direntry-binding-{parent_inode_id_body}` once per consecutive run of rows sharing a parent (for directory listings) |
+| `direntry_bindings_by_child` | `direntry-binding-by-child-{child_inode_id_body}` |
+| `file_revisions` | `file-revision-{inode_id_body}` |
 | `tombstones` | `tombstone-{root_inode_id_body}` |
 | `trash` | `trash-{deletion_seq:020}-{root_inode_id_body}` |
 | `commit_receipts` | `commit-receipt-{commit_id_hex}` |
 | `commits` | The complete row key |
 | `merges` | `merge-{source_namespace_id_hex}` |
 | `content_layouts` | `content-layout-{content_id_body}` |
-| `attributes` | `attribute-{inode_id_body}` |
-| `access` | `access-{inode_id_body}` |
+| `attributes_revisions` | `attributes-revision-{inode_id_body}` |
+| `access_revisions` | `access-revision-{inode_id_body}` |
 
 #### Content layouts
 
@@ -1929,15 +1929,15 @@ Shared prefixes can slice a span extent without rewriting the span object, and r
 
 | Group | Members |
 | --- | --- |
-| `bindings` | `direntry_binds`, `direntry_child_binds` |
-| `revisions` | `revisions` |
+| `bindings` | `direntry_bindings`, `direntry_bindings_by_child` |
+| `file_revisions` | `file_revisions` |
 | `inodes` | `inodes` |
 | `tombstones` | `tombstones` |
 | `trash` | `trash` |
 | `commits` | `commits`, `commit_receipts`, `merges` |
 | `content_layouts` | `content_layouts` |
-| `attributes` | `attributes` |
-| `access` | `access` |
+| `attributes_revisions` | `attributes_revisions` |
+| `access_revisions` | `access_revisions` |
 
 ### A.7 Block-segment encoding
 
@@ -2423,7 +2423,7 @@ Two helper families let build steps skip already-examined content and let querie
 
 A reorganization into the base level (level 2) drops postings, `texts` rows, and `content_revisions` rows for content values and revisions that the namespace no longer retains. Its first step records `pruning` with two sequences: `filter_seq` (the current head) and `retention_floor_seq` (the namespace's retention floor at that time, at or below `filter_seq`).
 
-The reorganization keeps every file revision at or below `filter_seq` that's above `retention_floor_seq`, plus each file's newest revision at or below `retention_floor_seq` (including deleted files). Applying the floor rule excludes revisions already replaced at or below the floor even if core `revisions` compaction hasn't dropped them yet.
+The reorganization keeps every file revision at or below `filter_seq` that's above `retention_floor_seq`, plus each file's newest revision at or below `retention_floor_seq` (including deleted files). Applying the floor rule excludes revisions already replaced at or below the floor even if core `file_revisions` compaction hasn't dropped them yet.
 
 Pruning runs across steps without rescanning the namespace:
 

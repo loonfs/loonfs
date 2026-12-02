@@ -82,7 +82,7 @@ fn inline_wal_object(lengths: &[usize]) -> WalObjectPayload {
                         name_key: NameKey::parse("file.txt").expect("name key"),
                         display_name: DisplayName::parse("file.txt").expect("display name"),
                         bind_position: DeltaPosition {
-                            seq: CommitSeq(1),
+                            committed_seq: CommitSeq(1),
                             delta_index: 0,
                         },
                         child_created_by: crate::ActorId::parse("test").expect("actor"),
@@ -130,7 +130,7 @@ fn unchecked_wal_object_bytes(payload: &WalObjectPayload) -> Vec<u8> {
     let document = WalObjectDocument {
         kind: WalEnvelopeKind::WalObject.as_str().to_owned(),
         format_version: WAL_FORMAT_VERSION,
-        payload_checksum: sha256_digest(&payload_bytes),
+        payload_digest: sha256_digest(&payload_bytes),
         payload: payload_bytes,
         padding: None,
     };
@@ -716,8 +716,8 @@ fn stored_document(bytes: &[u8]) -> WalObjectDocument {
 
 #[test]
 fn the_fence_bound_is_zstds_bound_for_the_longest_recordless_document() {
-    assert_eq!(RECORDLESS_WAL_DOCUMENT_BYTES, 471);
-    assert_eq!(MAX_FENCE_BYTES, 535);
+    assert_eq!(RECORDLESS_WAL_DOCUMENT_BYTES, 469);
+    assert_eq!(MAX_FENCE_BYTES, 533);
     assert_eq!(
         MAX_FENCE_BYTES,
         zstd::zstd_safe::compress_bound(RECORDLESS_WAL_DOCUMENT_BYTES),
@@ -764,7 +764,7 @@ fn a_small_commit_object_is_padded_above_the_bound() {
     assert!(encoded.document_bytes() <= WAL_OBJECT_OVERHEAD_BYTES);
     let document = stored_document(encoded.as_bytes());
     assert!(document.padding.is_some());
-    assert_eq!(document.payload_checksum, sha256_digest(&document.payload));
+    assert_eq!(document.payload_digest, sha256_digest(&document.payload));
 
     let again = encode_wal_object_envelope_zstd(payload.clone()).expect("encode again");
     assert_eq!(again.as_bytes(), encoded.as_bytes());
@@ -790,7 +790,7 @@ fn the_decoder_ignores_the_content_of_padding() {
     let document = WalObjectDocument {
         kind: WalEnvelopeKind::WalObject.as_str().to_owned(),
         format_version: WAL_FORMAT_VERSION,
-        payload_checksum: sha256_digest(&payload_bytes),
+        payload_digest: sha256_digest(&payload_bytes),
         payload: payload_bytes,
         padding: Some(vec![7; 3]),
     };

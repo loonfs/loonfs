@@ -196,7 +196,7 @@ async fn manifest_round_trip_preserves_unbound_values() {
     assert_eq!(
         before
             .metadata_state
-            .direntry_binds()
+            .direntry_bindings()
             .iter()
             .filter(|binding| !binding.is_bound())
             .count(),
@@ -214,8 +214,8 @@ async fn manifest_round_trip_preserves_unbound_values() {
         .expect("materialization after");
 
     assert_eq!(
-        after.metadata_state.direntry_binds(),
-        before.metadata_state.direntry_binds()
+        after.metadata_state.direntry_bindings(),
+        before.metadata_state.direntry_bindings()
     );
     assert!(metadata_states_equivalent(
         &before.metadata_state,
@@ -727,13 +727,13 @@ async fn manifest_base_run_segments_have_sorted_segment_coverage() {
     let base = base_tier(&materialized.manifest);
     let revisions = base
         .iter()
-        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::Revisions)
+        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::FileRevisions)
         .expect("revision segments");
     assert!(revisions.segments.len() >= 3);
 
     let direntries = base
         .iter()
-        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::DirentryBinds)
+        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::DirentryBindings)
         .expect("direntry segments");
     assert!(
         direntries.segments.len() >= 3,
@@ -795,7 +795,7 @@ async fn create_snapshot_keeps_a_current_basis_without_building_a_new_manifest()
     else {
         panic!("the manifest is published");
     };
-    let manifest_checksum = published.manifest().envelope.payload_checksum().to_owned();
+    let manifest_checksum = published.manifest().envelope.payload_digest().to_owned();
 
     let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
         &store,
@@ -816,5 +816,5 @@ async fn create_snapshot_keeps_a_current_basis_without_building_a_new_manifest()
         .expect("record exists")
         .state;
     assert_eq!(record.snapshot_id.manifest_no(), covering_manifest_no);
-    assert_eq!(record.payload_checksum, manifest_checksum);
+    assert_eq!(record.payload_digest, manifest_checksum);
 }

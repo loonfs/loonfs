@@ -152,6 +152,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "fences",
     "file_created",
     "file_revision",
+    "file_revisions",
     "fork_point_below_floor",
     "head_drift",
     "head_seq",

@@ -75,7 +75,7 @@ pub(crate) async fn commits_after_page<S: ObjectStore + ?Sized>(
         .collect()
 }
 
-/// One page of a directory's `direntry_binds` rows from `lower_bound`, with
+/// One page of a directory's `direntry_bindings` rows from `lower_bound`, with
 /// each row's stored key.
 ///
 /// The scan probes each segment's filter with the parent's probe, so it
@@ -83,7 +83,7 @@ pub(crate) async fn commits_after_page<S: ObjectStore + ?Sized>(
 /// refills read ahead past the parent's last row, because a recursive
 /// listing scans the tree's next directories right after this one (see
 /// [`BlocksPerRefill::ReadAhead`]).
-pub(crate) async fn direntry_binds_page<S: ObjectStore + ?Sized>(
+pub(crate) async fn direntry_bindings_page<S: ObjectStore + ?Sized>(
     segments: &VerifiedMetadataSegments<'_, S>,
     parent_inode_id: InodeId,
     lower_bound: &str,
@@ -93,7 +93,7 @@ pub(crate) async fn direntry_binds_page<S: ObjectStore + ?Sized>(
         string_prefix_upper_bound(&lookup_keys::direntry_parent_prefix(parent_inode_id));
     segments
         .scan_range(
-            MetadataRowFamily::DirentryBinds,
+            MetadataRowFamily::DirentryBindings,
             lower_bound,
             upper_bound.as_deref(),
             limit,
@@ -108,7 +108,7 @@ pub(crate) async fn direntry_binds_page<S: ObjectStore + ?Sized>(
 
 /// The first row at or below `visible_seq` of each edge of one directory
 /// slot, which the slot's value at that sequence is among.
-pub(super) async fn direntry_binds_for_parent_name<S: ObjectStore + ?Sized>(
+pub(super) async fn direntry_bindings_for_parent_name<S: ObjectStore + ?Sized>(
     segments: &VerifiedMetadataSegments<'_, S>,
     parent_inode_id: InodeId,
     name_key: &NameKey,
@@ -116,7 +116,7 @@ pub(super) async fn direntry_binds_for_parent_name<S: ObjectStore + ?Sized>(
 ) -> Result<Vec<DirentryBindingRecord>> {
     newest_edge_rows(
         segments,
-        MetadataRowFamily::DirentryBinds,
+        MetadataRowFamily::DirentryBindings,
         &lookup_keys::direntry_bind_prefix(parent_inode_id, name_key),
         &lookup_keys::direntry_bind_probe(parent_inode_id, name_key),
         slot_edge_end,
@@ -128,7 +128,7 @@ pub(super) async fn direntry_binds_for_parent_name<S: ObjectStore + ?Sized>(
 
 /// The first binding event at or below `visible_seq` of each edge of one
 /// child, which the child's binding at that sequence is among.
-pub(super) async fn direntry_binds_for_child<S: ObjectStore + ?Sized>(
+pub(super) async fn direntry_bindings_for_child<S: ObjectStore + ?Sized>(
     segments: &VerifiedMetadataSegments<'_, S>,
     child_inode_id: InodeId,
     visible_seq: CommitSeq,
@@ -136,7 +136,7 @@ pub(super) async fn direntry_binds_for_child<S: ObjectStore + ?Sized>(
 ) -> Result<Vec<DirentryBindingRecord>> {
     newest_edge_rows(
         segments,
-        MetadataRowFamily::DirentryChildBinds,
+        MetadataRowFamily::DirentryBindingsByChild,
         &lookup_keys::direntry_child_prefix(child_inode_id),
         &lookup_keys::direntry_child_probe(child_inode_id),
         child_edge_end,
@@ -273,7 +273,7 @@ pub(super) async fn latest_revision_by_inode<S: ObjectStore + ?Sized>(
 ) -> Result<Option<RevisionRecord>> {
     newest_row_under_prefix(
         segments,
-        MetadataRowFamily::Revisions,
+        MetadataRowFamily::FileRevisions,
         lookup_keys::revision_prefix(inode_id),
         lookup_keys::revision_probe(inode_id),
         visible_seq,
@@ -296,7 +296,7 @@ pub(super) async fn revision_by_inode_no<S: ObjectStore + ?Sized>(
     let filter_probe = lookup_keys::revision_probe(inode_id);
     Ok(segments
         .scan_range(
-            MetadataRowFamily::Revisions,
+            MetadataRowFamily::FileRevisions,
             &exact_prefix,
             string_prefix_upper_bound(&exact_prefix).as_deref(),
             1,
@@ -324,7 +324,7 @@ pub(super) async fn revisions_page<S: ObjectStore + ?Sized>(
         Some(inode_id) => {
             segments
                 .scan_range(
-                    MetadataRowFamily::Revisions,
+                    MetadataRowFamily::FileRevisions,
                     lower_bound,
                     string_prefix_upper_bound(&lookup_keys::revision_prefix(inode_id)).as_deref(),
                     limit,
@@ -336,9 +336,9 @@ pub(super) async fn revisions_page<S: ObjectStore + ?Sized>(
         None => {
             segments
                 .scan_range(
-                    MetadataRowFamily::Revisions,
+                    MetadataRowFamily::FileRevisions,
                     lower_bound,
-                    string_prefix_upper_bound(lookup_keys::REVISION_ROW_PREFIX).as_deref(),
+                    string_prefix_upper_bound(lookup_keys::FILE_REVISION_ROW_PREFIX).as_deref(),
                     limit,
                     None,
                     BlocksPerRefill::KeyRange,
@@ -488,7 +488,7 @@ pub(super) async fn attributes_by_inode<S: ObjectStore + ?Sized>(
 ) -> Result<Option<AttributesRevisionRecord>> {
     newest_row_under_prefix(
         segments,
-        MetadataRowFamily::Attributes,
+        MetadataRowFamily::AttributesRevisions,
         lookup_keys::attributes_prefix(inode_id),
         lookup_keys::attributes_probe(inode_id),
         visible_seq,
@@ -507,7 +507,7 @@ pub(super) async fn access_by_inode<S: ObjectStore + ?Sized>(
 ) -> Result<Option<AccessRevisionRecord>> {
     newest_row_under_prefix(
         segments,
-        MetadataRowFamily::Access,
+        MetadataRowFamily::AccessRevisions,
         lookup_keys::access_prefix(inode_id),
         lookup_keys::access_probe(inode_id),
         visible_seq,

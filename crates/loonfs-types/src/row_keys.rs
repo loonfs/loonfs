@@ -11,16 +11,16 @@ impl MetadataRowFamily {
     pub const fn row_key_prefix(self) -> &'static str {
         match self {
             Self::Inodes => lookup_keys::INODE_ROW_PREFIX,
-            Self::DirentryBinds => lookup_keys::DIRENTRY_BIND_ROW_PREFIX,
-            Self::DirentryChildBinds => lookup_keys::DIRENTRY_CHILD_BIND_ROW_PREFIX,
-            Self::Revisions => lookup_keys::REVISION_ROW_PREFIX,
+            Self::DirentryBindings => lookup_keys::DIRENTRY_BINDING_ROW_PREFIX,
+            Self::DirentryBindingsByChild => lookup_keys::DIRENTRY_BINDING_BY_CHILD_ROW_PREFIX,
+            Self::FileRevisions => lookup_keys::FILE_REVISION_ROW_PREFIX,
             Self::Tombstones => lookup_keys::TOMBSTONE_ROW_PREFIX,
             Self::Trash => lookup_keys::TRASH_ROW_PREFIX,
             Self::CommitReceipts => lookup_keys::COMMIT_RECEIPT_ROW_PREFIX,
             Self::Commits => lookup_keys::COMMIT_ROW_PREFIX,
             Self::ContentLayouts => lookup_keys::CONTENT_LAYOUT_ROW_PREFIX,
-            Self::Attributes => lookup_keys::ATTRIBUTE_ROW_PREFIX,
-            Self::Access => lookup_keys::ACCESS_ROW_PREFIX,
+            Self::AttributesRevisions => lookup_keys::ATTRIBUTES_REVISION_ROW_PREFIX,
+            Self::AccessRevisions => lookup_keys::ACCESS_REVISION_ROW_PREFIX,
             Self::Merges => lookup_keys::MERGE_ROW_PREFIX,
         }
     }
@@ -55,16 +55,16 @@ impl MetadataRow {
     pub fn row_key(&self) -> String {
         self.row_key_for_family(match self {
             Self::Inode(_) => MetadataRowFamily::Inodes,
-            Self::DirentryBinding(_) => MetadataRowFamily::DirentryBinds,
-            Self::FileRevision(_) => MetadataRowFamily::Revisions,
+            Self::DirentryBinding(_) => MetadataRowFamily::DirentryBindings,
+            Self::FileRevision(_) => MetadataRowFamily::FileRevisions,
             Self::Tombstone(_) => MetadataRowFamily::Tombstones,
             Self::Trash(_) => MetadataRowFamily::Trash,
             Self::CommitReceipt(_) => MetadataRowFamily::CommitReceipts,
             Self::Commit(_) => MetadataRowFamily::Commits,
             Self::Merge(_) => MetadataRowFamily::Merges,
             Self::ContentLayout(_) => MetadataRowFamily::ContentLayouts,
-            Self::AttributesRevision(_) => MetadataRowFamily::Attributes,
-            Self::AccessRevision(_) => MetadataRowFamily::Access,
+            Self::AttributesRevision(_) => MetadataRowFamily::AttributesRevisions,
+            Self::AccessRevision(_) => MetadataRowFamily::AccessRevisions,
         })
     }
 
@@ -75,14 +75,14 @@ impl MetadataRow {
         match self {
             Self::Inode(record) => lookup_keys::inode_key(record.inode_id),
             Self::DirentryBinding(record) => match family {
-                MetadataRowFamily::DirentryBinds => Some(lookup_keys::direntry_bind_row_key(
+                MetadataRowFamily::DirentryBindings => Some(lookup_keys::direntry_bind_row_key(
                     record.parent_inode_id,
                     &record.name_key,
                     record.child_inode_id,
                     record.committed_seq,
                     record.delta_index,
                 )),
-                MetadataRowFamily::DirentryChildBinds => {
+                MetadataRowFamily::DirentryBindingsByChild => {
                     Some(lookup_keys::direntry_child_bind_row_key(
                         record.child_inode_id,
                         record.parent_inode_id,
@@ -92,14 +92,14 @@ impl MetadataRow {
                     ))
                 }
                 MetadataRowFamily::Inodes
-                | MetadataRowFamily::Revisions
+                | MetadataRowFamily::FileRevisions
                 | MetadataRowFamily::Tombstones
                 | MetadataRowFamily::Trash
                 | MetadataRowFamily::CommitReceipts
                 | MetadataRowFamily::Commits
                 | MetadataRowFamily::ContentLayouts
-                | MetadataRowFamily::Attributes
-                | MetadataRowFamily::Access
+                | MetadataRowFamily::AttributesRevisions
+                | MetadataRowFamily::AccessRevisions
                 | MetadataRowFamily::Merges => None,
             }
             .expect("a binding row should use a binding family"),
@@ -151,22 +151,22 @@ impl MetadataRow {
         match self {
             Self::Inode(_) => self.row_key_for_family(family),
             Self::DirentryBinding(record) => match family {
-                MetadataRowFamily::DirentryBinds => Some(lookup_keys::direntry_bind_probe(
+                MetadataRowFamily::DirentryBindings => Some(lookup_keys::direntry_bind_probe(
                     record.parent_inode_id,
                     &record.name_key,
                 )),
-                MetadataRowFamily::DirentryChildBinds => {
+                MetadataRowFamily::DirentryBindingsByChild => {
                     Some(lookup_keys::direntry_child_probe(record.child_inode_id))
                 }
                 MetadataRowFamily::Inodes
-                | MetadataRowFamily::Revisions
+                | MetadataRowFamily::FileRevisions
                 | MetadataRowFamily::Tombstones
                 | MetadataRowFamily::Trash
                 | MetadataRowFamily::CommitReceipts
                 | MetadataRowFamily::Commits
                 | MetadataRowFamily::ContentLayouts
-                | MetadataRowFamily::Attributes
-                | MetadataRowFamily::Access
+                | MetadataRowFamily::AttributesRevisions
+                | MetadataRowFamily::AccessRevisions
                 | MetadataRowFamily::Merges => None,
             }
             .expect("a binding row should use a binding family"),
@@ -184,7 +184,7 @@ impl MetadataRow {
         }
     }
 
-    /// Returns the second Bloom filter key that a `direntry_binds` row adds,
+    /// Returns the second Bloom filter key that a `direntry_bindings` row adds,
     /// which a directory listing probes for the parent's rows, or `None` for
     /// every other family.
     ///
@@ -192,7 +192,7 @@ impl MetadataRow {
     /// once per run of those rows.
     pub fn parent_filter_key_for_family(&self, family: MetadataRowFamily) -> Option<String> {
         match (self, family) {
-            (Self::DirentryBinding(record), MetadataRowFamily::DirentryBinds) => {
+            (Self::DirentryBinding(record), MetadataRowFamily::DirentryBindings) => {
                 Some(lookup_keys::direntry_parent_probe(record.parent_inode_id))
             }
             _ => None,
@@ -220,19 +220,19 @@ pub mod lookup_keys {
     /// Prefix for inode row keys.
     pub const INODE_ROW_PREFIX: &str = "inode-";
 
-    /// Prefix for revision row keys.
-    pub const REVISION_ROW_PREFIX: &str = "revision-";
+    /// Prefix for file revision row keys.
+    pub const FILE_REVISION_ROW_PREFIX: &str = "file-revision-";
 
     /// Prefix for commit row keys.
     pub const COMMIT_ROW_PREFIX: &str = "commit-";
 
-    pub(super) const DIRENTRY_BIND_ROW_PREFIX: &str = "direntry-bind-";
-    pub(super) const DIRENTRY_CHILD_BIND_ROW_PREFIX: &str = "direntry-child-bind-";
+    pub(super) const DIRENTRY_BINDING_ROW_PREFIX: &str = "direntry-binding-";
+    pub(super) const DIRENTRY_BINDING_BY_CHILD_ROW_PREFIX: &str = "direntry-binding-by-child-";
     pub(super) const TOMBSTONE_ROW_PREFIX: &str = "tombstone-";
     pub(super) const CONTENT_LAYOUT_ROW_PREFIX: &str = "content-layout-";
     pub(super) const COMMIT_RECEIPT_ROW_PREFIX: &str = "commit-receipt-";
-    pub(super) const ATTRIBUTE_ROW_PREFIX: &str = "attribute-";
-    pub(super) const ACCESS_ROW_PREFIX: &str = "access-";
+    pub(super) const ATTRIBUTES_REVISION_ROW_PREFIX: &str = "attributes-revision-";
+    pub(super) const ACCESS_REVISION_ROW_PREFIX: &str = "access-revision-";
     pub(super) const MERGE_ROW_PREFIX: &str = "merge-";
 
     /// Builds the exclusive lower bound after `row_key`.
@@ -257,7 +257,7 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for every binding under one parent.
     pub fn direntry_parent_probe(parent_inode_id: InodeId) -> String {
-        format!("{DIRENTRY_BIND_ROW_PREFIX}{}", parent_inode_id.body())
+        format!("{DIRENTRY_BINDING_ROW_PREFIX}{}", parent_inode_id.body())
     }
 
     /// Builds the prefix for directory bindings under one parent.
@@ -312,7 +312,10 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for bindings to one child inode.
     pub fn direntry_child_probe(child_inode_id: InodeId) -> String {
-        format!("{DIRENTRY_CHILD_BIND_ROW_PREFIX}{}", child_inode_id.body())
+        format!(
+            "{DIRENTRY_BINDING_BY_CHILD_ROW_PREFIX}{}",
+            child_inode_id.body()
+        )
     }
 
     /// Builds the reverse-index prefix for bindings to one child inode.
@@ -505,7 +508,7 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for an inode's revisions.
     pub fn revision_probe(inode_id: InodeId) -> String {
-        format!("{REVISION_ROW_PREFIX}{}", inode_id.body())
+        format!("{FILE_REVISION_ROW_PREFIX}{}", inode_id.body())
     }
 
     /// Builds the prefix for an inode's newest-first revisions.
@@ -539,7 +542,7 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for an inode's attribute revisions.
     pub fn attributes_probe(inode_id: InodeId) -> String {
-        format!("{ATTRIBUTE_ROW_PREFIX}{}", inode_id.body())
+        format!("{ATTRIBUTES_REVISION_ROW_PREFIX}{}", inode_id.body())
     }
 
     /// Builds the prefix for an inode's newest-first attribute revisions.
@@ -565,7 +568,7 @@ pub mod lookup_keys {
 
     /// Builds the Bloom filter probe for an inode's access revisions.
     pub fn access_probe(inode_id: InodeId) -> String {
-        format!("{ACCESS_ROW_PREFIX}{}", inode_id.body())
+        format!("{ACCESS_REVISION_ROW_PREFIX}{}", inode_id.body())
     }
 
     /// Builds the prefix for an inode's newest-first access revisions.
@@ -673,7 +676,7 @@ mod tests {
             committed_by: crate::ActorId::loonfs(),
             committed_at_ms: 4_200,
             bind_position: crate::metadata_rows::DeltaPosition {
-                seq: CommitSeq(17),
+                committed_seq: CommitSeq(17),
                 delta_index: 3,
             },
         }
@@ -684,19 +687,19 @@ mod tests {
         let row = MetadataRow::DirentryBinding(binding_record("report.txt", "Report.txt"));
 
         assert_eq!(
-            row.row_key_for_family(MetadataRowFamily::DirentryBinds),
-            "direntry-bind-00000000000000000000000009-7265706f72742e747874-0000000000000000000000001a-18446744073709551598-4294967292"
+            row.row_key_for_family(MetadataRowFamily::DirentryBindings),
+            "direntry-binding-00000000000000000000000009-7265706f72742e747874-0000000000000000000000001a-18446744073709551598-4294967292"
         );
         assert_eq!(
-            row.row_key_for_family(MetadataRowFamily::DirentryChildBinds),
-            "direntry-child-bind-0000000000000000000000001a-00000000000000000000000009-7265706f72742e747874-18446744073709551598-4294967292"
+            row.row_key_for_family(MetadataRowFamily::DirentryBindingsByChild),
+            "direntry-binding-by-child-0000000000000000000000001a-00000000000000000000000009-7265706f72742e747874-18446744073709551598-4294967292"
         );
         assert_eq!(
-            row.parent_filter_key_for_family(MetadataRowFamily::DirentryBinds),
-            Some("direntry-bind-00000000000000000000000009".to_owned())
+            row.parent_filter_key_for_family(MetadataRowFamily::DirentryBindings),
+            Some("direntry-binding-00000000000000000000000009".to_owned())
         );
         assert_eq!(
-            row.parent_filter_key_for_family(MetadataRowFamily::DirentryChildBinds),
+            row.parent_filter_key_for_family(MetadataRowFamily::DirentryBindingsByChild),
             None
         );
     }
@@ -726,8 +729,8 @@ mod tests {
             })
         };
         for family in [
-            MetadataRowFamily::DirentryBinds,
-            MetadataRowFamily::DirentryChildBinds,
+            MetadataRowFamily::DirentryBindings,
+            MetadataRowFamily::DirentryBindingsByChild,
         ] {
             let keys = [at(12, 1), at(12, 0), at(11, 4)].map(|row| row.row_key_for_family(family));
             assert!(
@@ -753,7 +756,7 @@ mod tests {
             InodeId(42),
         );
         assert!(at(12, 1)
-            .row_key_for_family(MetadataRowFamily::DirentryBinds)
+            .row_key_for_family(MetadataRowFamily::DirentryBindings)
             .starts_with(&edge));
     }
 
@@ -767,7 +770,7 @@ mod tests {
             })
         };
         let listed = row(TrashRowAction::Listed {
-            inode_kind: crate::InodeKind::File,
+            root_kind: crate::InodeKind::File,
             deleted_at_ms: 12_000,
             deleted_by: crate::ActorId::loonfs(),
             deleted_binding: deleted_binding(),
@@ -808,12 +811,12 @@ mod tests {
         let older = row_of(2, 11, 0);
 
         assert_eq!(
-            newest.row_key_for_family(MetadataRowFamily::Attributes),
-            "attribute-0000000000000000000000001a-18446744073709551612-18446744073709551603-4294967294"
+            newest.row_key_for_family(MetadataRowFamily::AttributesRevisions),
+            "attributes-revision-0000000000000000000000001a-18446744073709551612-18446744073709551603-4294967294"
         );
         assert_eq!(
             newest.row_key(),
-            newest.row_key_for_family(MetadataRowFamily::Attributes)
+            newest.row_key_for_family(MetadataRowFamily::AttributesRevisions)
         );
         assert!(
             newest.row_key() < older.row_key(),
@@ -825,7 +828,7 @@ mod tests {
         // A point lookup probes the filter with the inode's shared key, and
         // the writer stores exactly that key.
         assert_eq!(
-            newest.filter_key_for_family(MetadataRowFamily::Attributes),
+            newest.filter_key_for_family(MetadataRowFamily::AttributesRevisions),
             lookup_keys::attributes_probe(InodeId(42))
         );
         // Another inode's rows sort outside the prefix.
@@ -850,11 +853,11 @@ mod tests {
         let older = access_row(2, 11, 0);
         assert_eq!(
             newest.row_key(),
-            "access-0000000000000000000000001a-18446744073709551612-18446744073709551603-4294967294"
+            "access-revision-0000000000000000000000001a-18446744073709551612-18446744073709551603-4294967294"
         );
         assert!(newest.row_key() < older.row_key());
         assert_eq!(
-            newest.filter_key_for_family(MetadataRowFamily::Access),
+            newest.filter_key_for_family(MetadataRowFamily::AccessRevisions),
             lookup_keys::access_probe(InodeId(42))
         );
     }
@@ -940,9 +943,9 @@ mod tests {
                     committed_at_ms: 3_000,
                 }),
             ),
-            (MetadataRowFamily::DirentryBinds, bind.clone()),
-            (MetadataRowFamily::DirentryChildBinds, bind),
-            (MetadataRowFamily::Revisions, revision),
+            (MetadataRowFamily::DirentryBindings, bind.clone()),
+            (MetadataRowFamily::DirentryBindingsByChild, bind),
+            (MetadataRowFamily::FileRevisions, revision),
             (
                 MetadataRowFamily::ContentLayouts,
                 MetadataRow::ContentLayout(ContentLayoutRecord {
@@ -998,7 +1001,7 @@ mod tests {
                 }),
             ),
             (
-                MetadataRowFamily::Attributes,
+                MetadataRowFamily::AttributesRevisions,
                 MetadataRow::AttributesRevision(AttributesRevisionRecord {
                     inode_id: InodeId(42),
                     attributes_revision_no: crate::AttributesRevisionNo(3),
@@ -1045,11 +1048,11 @@ mod tests {
             }
             vec![
                 (
-                    MetadataRowFamily::DirentryBinds,
+                    MetadataRowFamily::DirentryBindings,
                     MetadataRow::DirentryBinding(binding.clone()),
                 ),
                 (
-                    MetadataRowFamily::DirentryChildBinds,
+                    MetadataRowFamily::DirentryBindingsByChild,
                     MetadataRow::DirentryBinding(binding),
                 ),
                 (
@@ -1064,7 +1067,7 @@ mod tests {
                     }),
                 ),
                 (
-                    MetadataRowFamily::Revisions,
+                    MetadataRowFamily::FileRevisions,
                     MetadataRow::FileRevision(RevisionRecord {
                         inode_id: InodeId(42),
                         revision_no: crate::RevisionNo(7),
@@ -1102,7 +1105,7 @@ mod tests {
                         root_inode_id: InodeId(42),
                         deletion_seq: CommitSeq(12),
                         action: TrashRowAction::Listed {
-                            inode_kind: crate::InodeKind::File,
+                            root_kind: crate::InodeKind::File,
                             deleted_at_ms: 12_000,
                             deleted_by: actor.clone(),
                             deleted_binding: deleted_binding(),
@@ -1110,7 +1113,7 @@ mod tests {
                     }),
                 ),
                 (
-                    MetadataRowFamily::Attributes,
+                    MetadataRowFamily::AttributesRevisions,
                     MetadataRow::AttributesRevision(AttributesRevisionRecord {
                         inode_id: InodeId(42),
                         attributes_revision_no: crate::AttributesRevisionNo(2),

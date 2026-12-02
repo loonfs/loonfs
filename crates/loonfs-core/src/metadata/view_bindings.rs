@@ -37,7 +37,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             return Ok(None);
         }
         let bindings = self
-            .direntry_binds_for_child(child_inode_id, BlocksPerRefill::One)
+            .direntry_bindings_for_child(child_inode_id, BlocksPerRefill::One)
             .await?;
         let latest = latest_visible_binding(bindings.iter(), self.visible_seq());
         Ok(latest)
@@ -58,7 +58,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         name_key: &NameKey,
     ) -> Result<Option<DirentryBindingRecord>> {
         let bindings = self
-            .direntry_binds_for_parent_name(parent_inode_id, name_key)
+            .direntry_bindings_for_parent_name(parent_inode_id, name_key)
             .await?;
         let latest = latest_visible_binding(bindings.iter(), self.visible_seq());
         Ok(latest)
@@ -109,7 +109,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             .filter(|tombstone| tombstone.committed_seq > retention_floor_seq))
     }
 
-    pub(super) async fn direntry_binds_for_parent_name(
+    pub(super) async fn direntry_bindings_for_parent_name(
         &self,
         parent_inode_id: InodeId,
         name_key: &NameKey,
@@ -122,13 +122,13 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         self.shared_rows(
             |inner| &mut inner.binds_for_parent_name,
             cache_key,
-            Box::pin(manifest_index::direntry_binds_for_parent_name(
+            Box::pin(manifest_index::direntry_bindings_for_parent_name(
                 self.manifest_segments(),
                 parent_inode_id,
                 name_key,
                 self.visible_seq(),
             )),
-            MetadataState::direntry_binds,
+            MetadataState::direntry_bindings,
             |direntry| {
                 direntry.parent_inode_id == parent_inode_id && direntry.name_key == *name_key
             },
@@ -137,7 +137,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         .await
     }
 
-    pub(super) async fn direntry_binds_for_child(
+    pub(super) async fn direntry_bindings_for_child(
         &self,
         child_inode_id: InodeId,
         blocks_per_refill: BlocksPerRefill,
@@ -145,13 +145,13 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         self.shared_rows(
             |inner| &mut inner.binds_for_child,
             child_inode_id,
-            Box::pin(manifest_index::direntry_binds_for_child(
+            Box::pin(manifest_index::direntry_bindings_for_child(
                 self.manifest_segments(),
                 child_inode_id,
                 self.visible_seq(),
                 blocks_per_refill,
             )),
-            MetadataState::direntry_binds,
+            MetadataState::direntry_bindings,
             |direntry| direntry.child_inode_id == child_inode_id && direntry.is_binding_event(),
             |state| state.indexes.latest_binding_for_child(child_inode_id),
         )

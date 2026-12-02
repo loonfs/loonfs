@@ -17,7 +17,7 @@ use loonfs_types::{ActorId, CommitId, CommitSeq, ContentRef, InodeId, InodeKind,
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MetadataState {
     pub inodes: Vec<InodeRecord>,
-    pub direntry_binds: Vec<DirentryBindingRecord>,
+    pub direntry_bindings: Vec<DirentryBindingRecord>,
     pub revisions: Vec<RevisionRecord>,
     pub content_layouts: Vec<ContentLayoutRecord>,
     pub subtree_tombstones: Vec<SubtreeTombstoneRecord>,
@@ -200,16 +200,18 @@ impl MetadataState {
                     child_inode_id,
                     ..
                 } => {
-                    metadata_state.direntry_binds.push(DirentryBindingRecord {
-                        parent_inode_id: *parent_inode_id,
-                        name_key: name_key.clone(),
-                        child_inode_id: *child_inode_id,
-                        committed_seq,
-                        delta_index,
-                        state: DirentryBindingState::Bound {
-                            display_name: display_name.clone(),
-                        },
-                    });
+                    metadata_state
+                        .direntry_bindings
+                        .push(DirentryBindingRecord {
+                            parent_inode_id: *parent_inode_id,
+                            name_key: name_key.clone(),
+                            child_inode_id: *child_inode_id,
+                            committed_seq,
+                            delta_index,
+                            state: DirentryBindingState::Bound {
+                                display_name: display_name.clone(),
+                            },
+                        });
                 }
                 WalDelta::UnbindDirentry {
                     parent_inode_id,
@@ -217,14 +219,16 @@ impl MetadataState {
                     child_inode_id,
                     ..
                 } => {
-                    metadata_state.direntry_binds.push(DirentryBindingRecord {
-                        parent_inode_id: *parent_inode_id,
-                        name_key: name_key.clone(),
-                        child_inode_id: *child_inode_id,
-                        committed_seq,
-                        delta_index,
-                        state: DirentryBindingState::Unbound {},
-                    });
+                    metadata_state
+                        .direntry_bindings
+                        .push(DirentryBindingRecord {
+                            parent_inode_id: *parent_inode_id,
+                            name_key: name_key.clone(),
+                            child_inode_id: *child_inode_id,
+                            committed_seq,
+                            delta_index,
+                            state: DirentryBindingState::Unbound {},
+                        });
                 }
                 WalDelta::AppendFileRevision {
                     inode_id,
@@ -291,7 +295,7 @@ impl MetadataState {
                             committed_by: actor.clone(),
                             action: SubtreeTombstoneAction::Revoke {
                                 target: DeltaPosition {
-                                    seq: target.seq,
+                                    seq: target.committed_seq,
                                     delta_index: target.delta_index,
                                 },
                             },
@@ -436,8 +440,11 @@ mod tests {
             )
             .expect("a single bind should keep the bindings consistent");
 
-        assert_eq!(applied.direntry_binds.len(), 1);
-        assert_eq!(applied.direntry_binds[0].name_key.as_str(), "persisted-key");
+        assert_eq!(applied.direntry_bindings.len(), 1);
+        assert_eq!(
+            applied.direntry_bindings[0].name_key.as_str(),
+            "persisted-key"
+        );
     }
 
     #[test]
@@ -469,7 +476,7 @@ mod tests {
                         delta: WalDelta::RevokeSubtreeTombstone {
                             root_inode_id: InodeId(2),
                             target: DeltaPosition {
-                                seq: CommitSeq(4),
+                                committed_seq: CommitSeq(4),
                                 delta_index: 3,
                             },
                         },

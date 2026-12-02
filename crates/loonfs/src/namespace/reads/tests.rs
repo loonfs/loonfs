@@ -191,9 +191,10 @@ async fn a_compacted_directory_page_reads_no_revision_segment() {
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(temporary.path()).expect("store"));
     let namespace_id = namespace_id("compacted-directory-page");
     create_compacted_directory(&store, &namespace_id, None).await;
-    let (_, revision_keys) = family_keys(&store, &namespace_id, MetadataRowFamily::Revisions).await;
+    let (_, revision_keys) =
+        family_keys(&store, &namespace_id, MetadataRowFamily::FileRevisions).await;
     let (_, binding_keys) =
-        family_keys(&store, &namespace_id, MetadataRowFamily::DirentryBinds).await;
+        family_keys(&store, &namespace_id, MetadataRowFamily::DirentryBindings).await;
     assert!(revision_keys.len() >= 8, "{} segments", revision_keys.len());
     let recording = Arc::new(RecordingStore::metadata_segments(store));
     let reader = LoonFs::builder_with_store(recording.clone(), crate::Context::Service)
@@ -232,7 +233,7 @@ async fn compacted_directory_page_overlaps_access_segment_reads() {
     // The delay keeps each read in flight long enough for the page's reads
     // to overlap.
     compacted_directory_page_overlaps_segment_reads(
-        MetadataRowFamily::Access,
+        MetadataRowFamily::AccessRevisions,
         Some(subject),
         Duration::from_millis(250),
     )

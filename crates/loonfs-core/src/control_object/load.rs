@@ -336,7 +336,7 @@ mod tests {
         let (_, bytes) = encoded_boundary(&namespace_id);
         let mut document: Value = serde_json::from_slice(&bytes).expect("envelope json");
         let recorded = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
-        document["payload_checksum"] = Value::String(recorded.to_owned());
+        document["payload_digest"] = Value::String(recorded.to_owned());
         write_bytes(
             &store,
             &object_key,

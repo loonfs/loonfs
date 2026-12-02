@@ -74,7 +74,7 @@ pub enum WalCodecError {
 /// Version 1: a zstd-compressed CBOR envelope document that contains the payload as
 /// an opaque CBOR byte string.
 ///
-/// `payload_checksum` covers exactly those bytes, and delta and precondition
+/// `payload_digest` covers exactly those bytes, and delta and precondition
 /// tags use the snake_case names in
 /// [Operations and WAL deltas](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#66-operations-and-wal-deltas)
 /// and [Preconditions](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#b3-preconditions).
@@ -102,7 +102,7 @@ const RECORDLESS_WAL_DOCUMENT_BYTES: usize = cbor_map_bytes(&[
         cbor_string_bytes(WalEnvelopeKind::WalObject.as_str().len()),
     ),
     ("format_version", 5),
-    ("payload_checksum", cbor_string_bytes(SHA256_DIGEST_BYTES)),
+    ("payload_digest", cbor_string_bytes(SHA256_DIGEST_BYTES)),
     ("payload", 9),
 ]) + cbor_map_bytes(&[
     ("namespace_id", cbor_string_bytes(crate::ids::MAX_ID_BYTES)),
@@ -632,7 +632,7 @@ pub type WalObjectEnvelope = crate::envelope::VerifiedEnvelope<WalObjectPayload>
 
 /// Durable layout of a WAL object (before zstd compression): the
 /// envelope fields plus the payload as an opaque CBOR byte string.
-/// `payload_checksum` covers exactly those bytes, so integrity verification
+/// `payload_digest` covers exactly those bytes, so integrity verification
 /// never depends on re-encoding the payload with this build's schema. Unknown
 /// payload fields are rejected after checksum verification.
 #[derive(Serialize, Deserialize)]
@@ -640,12 +640,12 @@ pub type WalObjectEnvelope = crate::envelope::VerifiedEnvelope<WalObjectPayload>
 struct WalObjectDocument {
     kind: String,
     format_version: u32,
-    payload_checksum: crate::PayloadChecksum,
+    payload_digest: crate::PayloadDigest,
     #[serde(with = "serde_bytes")]
     payload: Vec<u8>,
     /// Bytes that keep a commit object's stored size above
     /// [`MAX_FENCE_BYTES`], left out when the object is
-    /// larger without them. `payload_checksum` doesn't cover them, and
+    /// larger without them. `payload_digest` doesn't cover them, and
     /// readers ignore their content.
     #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
     padding: Option<Vec<u8>>,
@@ -669,11 +669,11 @@ pub fn encode_wal_object_envelope_zstd(
     payload: WalObjectPayload,
 ) -> Result<crate::envelope::EncodedEnvelope<WalObjectPayload>, WalCodecError> {
     let payload_bytes = encode_wal_payload_cbor(&payload)?;
-    let payload_checksum = sha256_digest(&payload_bytes);
+    let payload_digest = sha256_digest(&payload_bytes);
     let mut document = WalObjectDocument {
         kind: WalEnvelopeKind::WalObject.as_str().to_owned(),
         format_version: WAL_FORMAT_VERSION,
-        payload_checksum: payload_checksum.clone(),
+        payload_digest: payload_digest.clone(),
         payload: payload_bytes,
         padding: None,
     };
@@ -692,7 +692,7 @@ pub fn encode_wal_object_envelope_zstd(
         {
             return Ok(crate::envelope::EncodedEnvelope {
                 envelope: crate::envelope::VerifiedEnvelope {
-                    payload_checksum,
+                    payload_digest,
                     payload,
                     document_bytes: encoded.len(),
                 },
@@ -701,19 +701,19 @@ pub fn encode_wal_object_envelope_zstd(
         }
         let padding_bytes =
             (padding_bytes + MAX_FENCE_BYTES + 1 - bytes.len()).min(MAX_FENCE_BYTES + 1);
-        document.padding = Some(wal_object_padding(&payload_checksum, padding_bytes));
+        document.padding = Some(wal_object_padding(&payload_digest, padding_bytes));
     }
 }
 
 /// Returns `length` bytes of padding: successive SHA-256 digests of the
-/// payload checksum and a counter, so the same payload gets the same padding.
-fn wal_object_padding(payload_checksum: &crate::PayloadChecksum, length: usize) -> Vec<u8> {
+/// payload digest and a counter, so the same payload gets the same padding.
+fn wal_object_padding(payload_digest: &crate::PayloadDigest, length: usize) -> Vec<u8> {
     use sha2::{Digest, Sha256};
     let mut padding = Vec::with_capacity(length);
     let mut counter: u32 = 0;
     while padding.len() < length {
         let digest = Sha256::new()
-            .chain_update(payload_checksum.as_str().as_bytes())
+            .chain_update(payload_digest.as_str().as_bytes())
             .chain_update(counter.to_be_bytes())
             .finalize();
         padding.extend_from_slice(&digest);
@@ -751,14 +751,14 @@ fn decode_wal_object_envelope_zstd_with_limit(
 
     let document: WalObjectDocument = from_reader(decompressed.as_slice())
         .map_err(|err| EnvelopeCodecError::EnvelopeDecode(err.to_string()))?;
-    envelope::verify_payload_checksum(&document.payload_checksum, &document.payload)?;
+    envelope::verify_payload_digest(&document.payload_digest, &document.payload)?;
     let payload_document: WalPayloadDocument = from_reader(document.payload.as_slice())
         .map_err(|err| EnvelopeCodecError::PayloadDecode(err.to_string()))?;
     let payload = WalObjectPayload::from(payload_document);
     validate_wal_payload(&payload)?;
 
     Ok(WalObjectEnvelope {
-        payload_checksum: document.payload_checksum,
+        payload_digest: document.payload_digest,
         payload,
         document_bytes: decompressed.len(),
     })

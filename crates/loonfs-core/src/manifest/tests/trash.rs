@@ -20,7 +20,7 @@ use std::assert_matches;
 
 fn position(seq: u64) -> DeltaPosition {
     DeltaPosition {
-        seq: CommitSeq(seq),
+        committed_seq: CommitSeq(seq),
         delta_index: 0,
     }
 }

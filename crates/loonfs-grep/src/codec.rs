@@ -1,7 +1,7 @@
 //! Gram tokenizer and durable segment codecs for LoonFS grep.
 //!
 //! The frozen tokenizer, the posting batch, and the row grammar of the
-//! index's three row families are specified in
+//! index's five row families are specified in
 //! [`docs/specs/format.md` Appendix D](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#appendix-d-grep-extension-format).
 
 use loonfs::engine::HeapBytes;

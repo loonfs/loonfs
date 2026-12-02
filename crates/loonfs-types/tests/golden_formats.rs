@@ -41,7 +41,7 @@ use loonfs_types::{
     AttributeValue, Attributes, AttributesRevisionNo, Checksum, ChecksumAlgorithm, ChecksumHex,
     CommitFingerprint, CommitId, CommitSeq, ContentId, ContentRef, ContentRefKind,
     ExtensionChangeNo, ExtensionName, IndexSegmentId, InodeId, InodeKind, ManifestNo,
-    MetadataSegmentId, NameKey, NamespaceId, PayloadChecksum, PrincipalId, RevisionNo, RunNo,
+    MetadataSegmentId, NameKey, NamespaceId, PayloadDigest, PrincipalId, RevisionNo, RunNo,
     SnapshotId, UploadId, WalNo, WriterEpoch,
 };
 use serde::de::DeserializeOwned;
@@ -256,7 +256,7 @@ fn sample_binding_row(
         committed_by: actor(),
         committed_at_ms: 1_000 * committed_seq,
         bind_position: loonfs_types::format::manifest::DeltaPosition {
-            seq: CommitSeq(bind_position.0),
+            committed_seq: CommitSeq(bind_position.0),
             delta_index: bind_position.1,
         },
         state,
@@ -300,7 +300,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 child_created_by: actor(),
                 child_created_at_ms: 4_000,
                 target: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: 0,
                 },
             },
@@ -314,7 +314,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
                 display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: loonfs_types::CommitSeq(1),
+                    committed_seq: loonfs_types::CommitSeq(1),
                     delta_index: 0,
                 },
                 child_created_by: loonfs_types::ActorId::loonfs(),
@@ -377,7 +377,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
                 display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: loonfs_types::CommitSeq(1),
+                    committed_seq: loonfs_types::CommitSeq(1),
                     delta_index: 0,
                 },
                 child_created_by: loonfs_types::ActorId::loonfs(),
@@ -484,7 +484,7 @@ fn sample_wal_inline_content_payload() -> WalObjectPayload {
             name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
             display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: loonfs_types::CommitSeq(1),
+                committed_seq: loonfs_types::CommitSeq(1),
                 delta_index: 0,
             },
             child_created_by: loonfs_types::ActorId::loonfs(),
@@ -504,7 +504,7 @@ fn sample_wal_inline_content_payload() -> WalObjectPayload {
             name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
             display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: loonfs_types::CommitSeq(1),
+                committed_seq: loonfs_types::CommitSeq(1),
                 delta_index: 0,
             },
             child_created_by: loonfs_types::ActorId::loonfs(),
@@ -573,7 +573,7 @@ fn sample_wal_merge_payload() -> WalObjectPayload {
 }
 
 /// A commit object small enough to be padded: one commit with one delta and
-/// no message. The golden pins the padding bytes, which the payload checksum
+/// no message. The golden pins the padding bytes, which the payload digest
 /// doesn't cover.
 fn sample_wal_padded_payload() -> WalObjectPayload {
     let mut payload = sample_wal_payload();
@@ -677,11 +677,9 @@ fn sample_manifest_payload() -> NamespaceManifestPayload {
 }
 
 /// Returns a manifest reference owned by the sample namespace.
-fn payload_checksum() -> PayloadChecksum {
-    PayloadChecksum::parse(
-        "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
-    )
-    .expect("valid payload checksum")
+fn payload_digest() -> PayloadDigest {
+    PayloadDigest::parse("sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        .expect("valid payload digest")
 }
 
 fn sample_manifest_ref(number: u64) -> ManifestRef {
@@ -690,7 +688,7 @@ fn sample_manifest_ref(number: u64) -> ManifestRef {
         manifest_no: ManifestNo(number),
 
         head_seq: CommitSeq(number),
-        payload_checksum: payload_checksum(),
+        payload_digest: payload_digest(),
     }
 }
 
@@ -780,7 +778,7 @@ fn sample_fork_manifest() -> NamespaceManifestPayload {
                 manifest_no: ManifestNo(2),
 
                 head_seq: CommitSeq(2),
-                payload_checksum: payload_checksum(),
+                payload_digest: payload_digest(),
             },
             fork_point_seq: CommitSeq(2),
             source_snapshot_id: snapshot_id("snp_00000000000010000000000002"),
@@ -936,11 +934,11 @@ fn control_document_with_payload_edit(
         serde_json::from_slice(&read_golden(fixture)).expect("decode control fixture");
     edit(&mut document["payload"]);
     let payload = serde_json::to_string(&document["payload"]).expect("encode edited payload");
-    document["payload_checksum"] =
+    document["payload_digest"] =
         serde_json::Value::from(sha256_digest(payload.as_bytes()).as_str());
     format!(
-        "{{\"kind\":{},\"format_version\":{},\"payload_checksum\":{},\"payload\":{}}}",
-        document["kind"], document["format_version"], document["payload_checksum"], payload,
+        "{{\"kind\":{},\"format_version\":{},\"payload_digest\":{},\"payload\":{}}}",
+        document["kind"], document["format_version"], document["payload_digest"], payload,
     )
     .into_bytes()
 }
@@ -1094,7 +1092,7 @@ fn control_objects_match_golden_bytes() {
             snapshot_id: snapshot_id("snp_00000000000010000000000002"),
             namespace_id: namespace_id(),
             head_seq: (sample_manifest_ref(2)).head_seq,
-            payload_checksum: (sample_manifest_ref(2)).payload_checksum.clone(),
+            payload_digest: (sample_manifest_ref(2)).payload_digest.clone(),
             created_at_ms: 3_000,
             owner: SnapshotOwner::User {
                 name: Some("nightly".to_owned()),
@@ -1110,7 +1108,7 @@ fn control_objects_match_golden_bytes() {
             snapshot_id: snapshot_id("snp_0000000000001g000000000003"),
             namespace_id: namespace_id(),
             head_seq: (sample_manifest_ref(3)).head_seq,
-            payload_checksum: (sample_manifest_ref(3)).payload_checksum.clone(),
+            payload_digest: (sample_manifest_ref(3)).payload_digest.clone(),
             created_at_ms: 3_000,
             owner: SnapshotOwner::User {
                 name: None,
@@ -1126,7 +1124,7 @@ fn control_objects_match_golden_bytes() {
             snapshot_id: snapshot_id("snp_00000000000020000000000004"),
             namespace_id: namespace_id(),
             head_seq: (sample_manifest_ref(4)).head_seq,
-            payload_checksum: (sample_manifest_ref(4)).payload_checksum.clone(),
+            payload_digest: (sample_manifest_ref(4)).payload_digest.clone(),
             created_at_ms: 3_000,
             owner: SnapshotOwner::Fork {
                 target_namespace_id: NamespaceId::parse("clone").expect("valid namespace id"),
@@ -1140,7 +1138,7 @@ fn control_objects_match_golden_bytes() {
             namespace_id: namespace_id(),
             upload_id: UploadId::parse("upl_014d2pf2dbsqqg28t5cy4tqkff").expect("valid upload id"),
             content_id: content_id("con_014d2pf2dbsqqg28t5cy4tqkff"),
-            actor_id: actor(),
+            created_by: actor(),
             mode: UploadSessionMode::ServiceProxied {},
             expires_at_ms: 87_400_000,
         },
@@ -1152,7 +1150,7 @@ fn control_objects_match_golden_bytes() {
             namespace_id: namespace_id(),
             upload_id: UploadId::parse("upl_5bsqqg28t5cy4tqkff04hmasw9").expect("valid upload id"),
             content_id: content_id("con_014d2pf2dbsqqg28t5cy4tqkff"),
-            actor_id: actor(),
+            created_by: actor(),
             mode: UploadSessionMode::DirectPut {
                 checksum_algorithm: ChecksumAlgorithm::Crc64nvme,
             },
@@ -1170,7 +1168,7 @@ fn control_objects_match_golden_bytes() {
             namespace_id: namespace_id(),
             upload_id: UploadId::parse("upl_1248h248h248h248h248h248h2").expect("valid upload id"),
             content_id: content_id("con_1248h248h248h248h248h248h2"),
-            actor_id: actor(),
+            created_by: actor(),
             mode: UploadSessionMode::DirectMultipart {
                 provider_upload_id: "provider-upload-id".to_owned(),
                 part_size_bytes: NonZeroU64::new(8 * 1024 * 1024).expect("part size"),
@@ -1526,16 +1524,16 @@ fn metadata_row_family_wire_tags_are_pinned() {
         tags,
         [
             "\"inodes\"",
-            "\"direntry_binds\"",
-            "\"direntry_child_binds\"",
-            "\"revisions\"",
+            "\"direntry_bindings\"",
+            "\"direntry_bindings_by_child\"",
+            "\"file_revisions\"",
             "\"tombstones\"",
             "\"trash\"",
             "\"commit_receipts\"",
             "\"commits\"",
             "\"content_layouts\"",
-            "\"attributes\"",
-            "\"access\"",
+            "\"attributes_revisions\"",
+            "\"access_revisions\"",
             "\"merges\"",
         ],
         "family tags are durable bytes in every manifest descriptor"
@@ -1571,7 +1569,7 @@ fn wal_document_with_payload_edit(
     let with_payload = with_cbor_document_entry(&document, "payload", |value| {
         *value = ciborium::Value::Bytes(edited.clone());
     });
-    let restated = with_cbor_document_entry(&with_payload, "payload_checksum", |value| {
+    let restated = with_cbor_document_entry(&with_payload, "payload_digest", |value| {
         *value = ciborium::Value::from(sha256_digest(&edited).as_str());
     });
     rezstd(&restated)
@@ -1775,7 +1773,7 @@ fn wal_decode_rejects_unknown_fields_inside_tombstone_deltas() {
             delta: WalDelta::RevokeSubtreeTombstone {
                 root_inode_id: InodeId(9),
                 target: DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: 0,
                 },
             },
@@ -1969,7 +1967,7 @@ fn namespace_manifest_decode_rejects_unknown_fields_at_every_level() {
         let payload = serde_json::to_string(&document["payload"]).expect("payload");
         let checksum = serde_json::to_string(&sha256_digest(payload.as_bytes())).expect("checksum");
         let future_document = format!(
-            "{{\"kind\":{},\"format_version\":{},\"payload_checksum\":{},\"payload\":{}}}",
+            "{{\"kind\":{},\"format_version\":{},\"payload_digest\":{},\"payload\":{}}}",
             document["kind"], document["format_version"], checksum, payload,
         );
         let error = decode_namespace_manifest_json(&rezstd(future_document.as_bytes()))
@@ -2051,7 +2049,7 @@ fn wal_delta_wire_tags_match_spec_names() {
                 child_created_by: actor(),
                 child_created_at_ms: 4_000,
                 target: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: 0,
                 },
             }),
@@ -2064,7 +2062,7 @@ fn wal_delta_wire_tags_match_spec_names() {
                 name_key: loonfs_types::NameKey::parse("file.txt").expect("name key"),
                 display_name: loonfs_types::DisplayName::parse("file.txt").expect("display name"),
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: loonfs_types::CommitSeq(1),
+                    committed_seq: loonfs_types::CommitSeq(1),
                     delta_index: 0,
                 },
                 child_created_by: loonfs_types::ActorId::loonfs(),
@@ -2093,7 +2091,7 @@ fn wal_delta_wire_tags_match_spec_names() {
             serde_json::to_value(WalDelta::RevokeSubtreeTombstone {
                 root_inode_id: InodeId(2),
                 target: DeltaPosition {
-                    seq: CommitSeq(1),
+                    committed_seq: CommitSeq(1),
                     delta_index: 1,
                 },
             }),
@@ -2153,7 +2151,7 @@ fn sample_tombstone_revoke_row() -> MetadataRow {
         commit_id: commit_id(),
         action: TombstoneRowAction::Revoke {
             target: DeltaPosition {
-                seq: CommitSeq(8),
+                committed_seq: CommitSeq(8),
                 delta_index: 0,
             },
         },
@@ -2200,7 +2198,7 @@ fn sample_trash_listed_row() -> MetadataRow {
         root_inode_id: InodeId(5),
         deletion_seq: CommitSeq(8),
         action: TrashRowAction::Listed {
-            inode_kind: loonfs_types::InodeKind::Directory,
+            root_kind: loonfs_types::InodeKind::Directory,
             deleted_at_ms: 4_000,
             deleted_by: actor(),
             deleted_binding: DeletedBinding {
@@ -2424,7 +2422,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
         // writes, and the listing it removes.
         sample_trash_removed_row(),
         sample_trash_listed_row(),
-        // `attribute-` sorts ahead of every other family prefix here, so the
+        // `attributes-revision-` sorts ahead of every other family prefix here, so the
         // attribute rows open the segment. The cleared state goes on the
         // lower inode so it is the smaller row that opens the family, and
         // pinning the empty map's encoding is the point of carrying two.
@@ -2448,7 +2446,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
             committed_by: actor(),
             committed_at_ms: 3_000,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(3),
+                committed_seq: CommitSeq(3),
                 delta_index: 0,
             },
         }),
@@ -2470,7 +2468,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
             committed_by: actor(),
             committed_at_ms: 6_000,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(6),
+                committed_seq: CommitSeq(6),
                 delta_index: 0,
             },
         }),
@@ -2487,7 +2485,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
             committed_by: actor(),
             committed_at_ms: 8_000,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(6),
+                committed_seq: CommitSeq(6),
                 delta_index: 0,
             },
             state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},
@@ -2646,7 +2644,7 @@ fn sst_block_data_inode_rows_match_golden_bytes() {
 #[test]
 fn sst_block_data_revision_rows_match_golden_bytes() {
     assert_rows_match_single_block_golden(
-        "sst_block_data_revisions.v1.bin",
+        "sst_block_data_file_revisions.v1.bin",
         &sample_revision_rows(),
     );
 }
@@ -2654,7 +2652,7 @@ fn sst_block_data_revision_rows_match_golden_bytes() {
 #[test]
 fn sst_block_data_attribute_rows_match_golden_bytes() {
     assert_rows_match_single_block_golden(
-        "sst_block_data_attributes.v1.bin",
+        "sst_block_data_attributes_revisions.v1.bin",
         &[
             sample_cleared_attributes_row(),
             sample_populated_attributes_row(),
@@ -2665,7 +2663,7 @@ fn sst_block_data_attribute_rows_match_golden_bytes() {
 #[test]
 fn sst_block_data_access_rows_match_golden_bytes() {
     assert_rows_match_single_block_golden(
-        "sst_block_data_access.v1.bin",
+        "sst_block_data_access_revisions.v1.bin",
         &[sample_cleared_access_row(), sample_populated_access_row()],
     );
 }
@@ -2827,10 +2825,10 @@ fn tombstone_rows_reject_flat_binding_fields() {
 fn trash_rows_reject_missing_kind_or_binding() {
     let mut row = row_cbor(&sample_trash_listed_row());
     cbor_map_of(cbor_entry(&mut row, "action"))
-        .retain(|(key, _)| key.as_text() != Some("inode_kind"));
-    let refusal = assert_row_is_corrupt(&row, "a listed action requires its inode kind");
+        .retain(|(key, _)| key.as_text() != Some("root_kind"));
+    let refusal = assert_row_is_corrupt(&row, "a listed action requires its root kind");
     assert!(
-        refusal.contains("missing field `inode_kind`"),
+        refusal.contains("missing field `root_kind`"),
         "unexpected refusal: {refusal}"
     );
 
@@ -3403,18 +3401,18 @@ fn binding_index_blocks_pin_both_slot_values_and_key_orders() {
     use loonfs_types::format::segment_blocks::SegmentBlocksBuilder;
     for (family, fixture) in [
         (
-            MetadataRowFamily::DirentryBinds,
-            "sst_block_data_direntry_binds.v1.bin",
+            MetadataRowFamily::DirentryBindings,
+            "sst_block_data_direntry_bindings.v1.bin",
         ),
         (
-            MetadataRowFamily::DirentryChildBinds,
-            "sst_block_data_direntry_child_binds.v1.bin",
+            MetadataRowFamily::DirentryBindingsByChild,
+            "sst_block_data_direntry_bindings_by_child.v1.bin",
         ),
     ] {
         let mut rows: Vec<MetadataRow> = sample_binding_rows()
             .into_iter()
             .filter(|row| {
-                family == MetadataRowFamily::DirentryBinds
+                family == MetadataRowFamily::DirentryBindings
                     || matches!(row, MetadataRow::DirentryBinding(binding) if binding.is_binding_event())
             })
             .collect();

@@ -58,11 +58,11 @@ impl TailFamily for DirentryBindingRecord {
     type Stored = Self;
 
     fn rows(state: &MetadataState) -> &[Self] {
-        state.direntry_binds()
+        state.direntry_bindings()
     }
 
     fn order(orders: &RowOrders) -> &[u32] {
-        &orders.direntry_binds
+        &orders.direntry_bindings
     }
 
     fn row_key(row: &Self) -> String {
@@ -144,7 +144,7 @@ impl TailFamily for TrashRecord {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct RowOrders {
     inodes: Box<[u32]>,
-    direntry_binds: Box<[u32]>,
+    direntry_bindings: Box<[u32]>,
     revisions: Box<[u32]>,
     trash: Box<[u32]>,
 }
@@ -153,14 +153,14 @@ impl RowOrders {
     pub(crate) fn new(state: &MetadataState) -> Self {
         Self {
             inodes: sorted_positions::<InodeRecord>(state).into(),
-            direntry_binds: sorted_positions::<DirentryBindingRecord>(state).into(),
+            direntry_bindings: sorted_positions::<DirentryBindingRecord>(state).into(),
             revisions: sorted_positions::<RevisionRecord>(state).into(),
             trash: sorted_positions::<TrashRecord>(state).into(),
         }
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
-        (self.inodes.len() + self.direntry_binds.len() + self.revisions.len() + self.trash.len())
+        (self.inodes.len() + self.direntry_bindings.len() + self.revisions.len() + self.trash.len())
             * size_of::<u32>()
     }
 }
@@ -441,7 +441,7 @@ pub(super) mod tests {
             let action = if seq % 2 == 0 {
                 TombstoneRowAction::Revoke {
                     target: DeltaPosition {
-                        seq: CommitSeq(1),
+                        committed_seq: CommitSeq(1),
                         delta_index: 0,
                     },
                 }
@@ -469,7 +469,7 @@ pub(super) mod tests {
         let tail = ProjectedWalTail::from_rows(builder.build());
         let chunk = &tail.chunks()[0];
         assert_sorted::<InodeRecord>(&chunk.rows, &chunk.orders.inodes);
-        assert_sorted::<DirentryBindingRecord>(&chunk.rows, &chunk.orders.direntry_binds);
+        assert_sorted::<DirentryBindingRecord>(&chunk.rows, &chunk.orders.direntry_bindings);
         assert_sorted::<RevisionRecord>(&chunk.rows, &chunk.orders.revisions);
         assert_sorted::<TrashRecord>(&chunk.rows, &chunk.orders.trash);
         assert_eq!(chunk.orders.heap_bytes(), 4 * 5 * size_of::<u32>());

@@ -10,8 +10,8 @@ A directory binding row (`direntry_binding`) contains the parent's inode ID (`pa
 
 | Family | Order | Filter keys |
 | --- | --- | --- |
-| `direntry_binds` | Parent, name, child, position newest first | Parent and name, and parent |
-| `direntry_child_binds` | Child, parent, name, position newest first | Child |
+| `direntry_bindings` | Parent, name, child, position newest first | Parent and name, and parent |
+| `direntry_bindings_by_child` | Child, parent, name, position newest first | Child |
 
 An "edge" is a parent, a name, and a child. A bind writes a bound row to both indexes, and an unbind writes an unbound row to both. These rows are the binding events, and both indexes store the same ones. A revision of a file writes one more bound row, a "summary row", to the slot index alone, under the file's current edge. The summary row copies the edge's name and attribution, keeps its `bind_position`, and stores the new revision's summary, so the slot index has the file's current revision next to its name. The unbind delta in the WAL identifies the exact bind it removes, and an unbound row's `bind_position` is that bind's position.
 
@@ -23,7 +23,7 @@ At sequence `N`, an edge's value is its first row in key order whose `committed_
 
 LoonFS checks two rules when it validates a commit: a slot has at most one child, and a child has at most one parent. A commit fails validation if it binds into a slot that already has another child, or binds a child that already has a binding, unless the same operation unbinds that binding first. A move unbinds the old slot before it binds the new one, and a restore binds a deletion root, which has no binding. So the two indexes agree at every readable sequence.
 
-A path lookup reads the slot index once for each path component. A listing scans the parent's prefix of the slot index once, takes each edge's value, and includes the bound children that no tombstone hides. A file's entry reports its revision number, size, content reference, and revision attribution from the summary in its row, so the listing reads no revision row and no inode row. The parent probe in each `direntry_binds` filter lets the listing skip a run that has no row under the parent. Snapshots read through their own manifests, at their captured sequences, and the first row at or below the captured sequence has the summary as of that sequence.
+A path lookup reads the slot index once for each path component. A listing scans the parent's prefix of the slot index once, takes each edge's value, and includes the bound children that no tombstone hides. A file's entry reports its revision number, size, content reference, and revision attribution from the summary in its row, so the listing reads no revision row and no inode row. The parent probe in each `direntry_bindings` filter lets the listing skip a run that has no row under the parent. Snapshots read through their own manifests, at their captured sequences, and the first row at or below the captured sequence has the summary as of that sequence.
 
 ## Retention
 
@@ -75,7 +75,7 @@ Each bound file row stores the file's content reference, so a listing reports th
 | --- | --- |
 | Collect removal identities before compacting the child index | Path reads, listings, and retention still need joins, and memory grows with the input. |
 | Keep unbound floor values during bottom-anchored compactions | Abandoned slots are kept, and after a move, the two indexes contain different sets of events. |
-| Read each file's current revision from `revisions` during a listing | A listing makes one lookup for each file, keyed by the file's inode ID, in rows stored far from the directory's bindings. |
+| Read each file's current revision from `file_revisions` during a listing | A listing makes one lookup for each file, keyed by the file's inode ID, in rows stored far from the directory's bindings. |
 | Store the revision summaries in a family of their own, ordered like the slot index | A listing scans two families and joins them by edge, and each family needs its own retention rule. |
 | Remove the child index | Parent lookups, deletion checks, and inode-addressed moves need slot scans. |
 

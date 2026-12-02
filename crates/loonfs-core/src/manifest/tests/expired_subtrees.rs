@@ -53,7 +53,7 @@ fn binding(parent: InodeId, child: InodeId, name: &str, seq: u64) -> DirentryBin
         committed_by: loonfs_types::ActorId::loonfs(),
         committed_at_ms: 0,
         bind_position: loonfs_types::format::manifest::DeltaPosition {
-            seq: CommitSeq(seq),
+            committed_seq: CommitSeq(seq),
             delta_index: 0,
         },
     }

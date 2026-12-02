@@ -235,18 +235,18 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
         let expected_ids = self
             .basis_runs
             .iter()
-            .flat_map(|run| group_run_descriptors(run, MetadataFamilyGroup::Revisions))
+            .flat_map(|run| group_run_descriptors(run, MetadataFamilyGroup::FileRevisions))
             .fold(0_u64, |count, segment| {
                 count.saturating_add(segment.row_count)
             });
         let mut filter = BloomFilter::new(expected_ids, self.output_run_no.0);
         let loader = MetadataSegmentBlockLoader::new(self.basis);
         for run in self.basis_runs {
-            let segments = group_run_descriptors(run, MetadataFamilyGroup::Revisions)
+            let segments = group_run_descriptors(run, MetadataFamilyGroup::FileRevisions)
                 .cloned()
                 .collect();
             let mut iterator = [MetadataSegmentRowIterator::metadata(
-                MetadataRowFamily::Revisions,
+                MetadataRowFamily::FileRevisions,
                 run.run_seq,
                 segments,
             )];
@@ -560,17 +560,17 @@ impl RowDigest {
 fn index_pair(group: MetadataFamilyGroup) -> Option<(MetadataRowFamily, MetadataRowFamily)> {
     match group {
         MetadataFamilyGroup::Bindings => Some((
-            MetadataRowFamily::DirentryBinds,
-            MetadataRowFamily::DirentryChildBinds,
+            MetadataRowFamily::DirentryBindings,
+            MetadataRowFamily::DirentryBindingsByChild,
         )),
-        MetadataFamilyGroup::Revisions
+        MetadataFamilyGroup::FileRevisions
         | MetadataFamilyGroup::Inodes
         | MetadataFamilyGroup::Tombstones
         | MetadataFamilyGroup::Trash
         | MetadataFamilyGroup::Commits
         | MetadataFamilyGroup::ContentLayouts
-        | MetadataFamilyGroup::Attributes
-        | MetadataFamilyGroup::Access => None,
+        | MetadataFamilyGroup::AttributesRevisions
+        | MetadataFamilyGroup::AccessRevisions => None,
     }
 }
 
@@ -621,7 +621,7 @@ mod tests {
             committed_by: loonfs_types::ActorId::loonfs(),
             committed_at_ms: 0,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(bind_seq),
+                committed_seq: CommitSeq(bind_seq),
                 delta_index: 0,
             },
         })
@@ -641,7 +641,7 @@ mod tests {
             committed_by: loonfs_types::ActorId::loonfs(),
             committed_at_ms: 0,
             bind_position: loonfs_types::format::manifest::DeltaPosition {
-                seq: CommitSeq(bind_seq + 1),
+                committed_seq: CommitSeq(bind_seq + 1),
                 delta_index: 0,
             },
             state: loonfs_types::format::manifest::DirentryBindingState::Unbound {},

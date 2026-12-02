@@ -11,7 +11,7 @@ use loonfs_test_support::stores::{replace_object, ConcurrencyWatchStore};
 use loonfs_types::ROOT_INODE_ID;
 use std::sync::Mutex;
 
-const FAMILY: ApiMetadataRowFamily = ApiMetadataRowFamily::DirentryBinds;
+const FAMILY: ApiMetadataRowFamily = ApiMetadataRowFamily::DirentryBindings;
 
 pub(super) fn rows(start: usize, count: usize, sequence: u64) -> Vec<MetadataRow> {
     (start..start + count)
@@ -45,7 +45,7 @@ pub(super) fn rows(start: usize, count: usize, sequence: u64) -> Vec<MetadataRow
                 committed_by: loonfs_types::ActorId::loonfs(),
                 committed_at_ms: 0,
                 bind_position: loonfs_types::format::manifest::DeltaPosition {
-                    seq: CommitSeq(sequence),
+                    committed_seq: CommitSeq(sequence),
                     delta_index: 0,
                 },
             })
@@ -217,7 +217,7 @@ async fn paged_revisions<S: ObjectStore + ?Sized>(
 
     let mut lower_bound = match inode_id {
         Some(inode_id) => lookup_keys::revision_prefix(inode_id),
-        None => lookup_keys::REVISION_ROW_PREFIX.to_owned(),
+        None => lookup_keys::FILE_REVISION_ROW_PREFIX.to_owned(),
     };
     let mut read = Vec::new();
     loop {
@@ -917,7 +917,7 @@ async fn directory_pages_list_each_child_once_when_the_tail_has_more_rows_than_a
     let tail_bindings: usize = loaded
         .wal_tail
         .row_states(loaded.visible_seq())
-        .map(|state| state.direntry_binds().len())
+        .map(|state| state.direntry_bindings().len())
         .sum();
     // Three unbinds, a bind and a revision summary for each of the five new
     // files and the rebound name, and one summary for each new version.

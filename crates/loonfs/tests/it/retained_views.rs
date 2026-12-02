@@ -252,7 +252,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
                         && run
                             .segments
                             .iter()
-                            .any(|segment| segment.family == MetadataRowFamily::DirentryBinds)
+                            .any(|segment| segment.family == MetadataRowFamily::DirentryBindings)
                 }));
             }
             "gc" => {
@@ -469,7 +469,7 @@ async fn retained_views_keep_their_meaning_across_maintenance() {
                     .runs
                     .iter()
                     .flat_map(|run| &run.segments)
-                    .filter(|segment| segment.family == MetadataRowFamily::Access)
+                    .filter(|segment| segment.family == MetadataRowFamily::AccessRevisions)
                 {
                     let key = metadata_segment_object_key(segment);
                     let handle = segment.index_block;

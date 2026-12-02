@@ -166,7 +166,7 @@ async fn load_section<S: ObjectStore + ?Sized>(
             return Err(GrepError::IndexCorrupt {
                 message: format!(
                     "index segment `{object_key}` uses unsupported format version `{}`; this build reads \
-                     encoding `{EXTENSION_SEGMENT_FORMAT_VERSION}`",
+                     format version `{EXTENSION_SEGMENT_FORMAT_VERSION}`",
                     descriptor.format_version
                 ),
             });
@@ -631,7 +631,7 @@ mod tests {
         descriptor.format_version = EXTENSION_SEGMENT_FORMAT_VERSION + 1;
         let error = load_index_block(&store, Some(&cache), object_key, &descriptor)
             .await
-            .expect_err("unsupported segment encoding should fail");
+            .expect_err("unsupported segment format version should fail");
         assert_matches!(error, GrepError::IndexCorrupt { .. });
 
         descriptor.format_version = EXTENSION_SEGMENT_FORMAT_VERSION;

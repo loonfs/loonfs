@@ -91,7 +91,7 @@ async fn create_upload_session_record<S: ObjectStore + ?Sized>(
         namespace_id: head.namespace_id.clone(),
         upload_id: upload_id.clone(),
         content_id: session.content_id,
-        actor_id,
+        created_by: actor_id,
         mode: session.mode,
         expires_at_ms: clock
             .request_at_ms()
@@ -117,7 +117,7 @@ pub(crate) fn ensure_session_actor(
     session: &UploadSessionPayload,
     actor_id: &ActorId,
 ) -> Result<()> {
-    if &session.actor_id == actor_id {
+    if &session.created_by == actor_id {
         Ok(())
     } else {
         Err(CoreError::UploadNotFound {
