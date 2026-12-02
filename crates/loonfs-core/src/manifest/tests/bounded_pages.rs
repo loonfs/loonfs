@@ -217,7 +217,7 @@ async fn paged_revisions<S: ObjectStore + ?Sized>(
 
     let mut lower_bound = match inode_id {
         Some(inode_id) => lookup_keys::revision_prefix(inode_id),
-        None => lookup_keys::REVISION_ROW_PREFIX.to_owned(),
+        None => lookup_keys::FILE_REVISION_ROW_PREFIX.to_owned(),
     };
     let mut read = Vec::new();
     loop {

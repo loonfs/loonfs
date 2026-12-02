@@ -338,7 +338,7 @@ pub(super) async fn revisions_page<S: ObjectStore + ?Sized>(
                 .scan_range(
                     MetadataRowFamily::FileRevisions,
                     lower_bound,
-                    string_prefix_upper_bound(lookup_keys::REVISION_ROW_PREFIX).as_deref(),
+                    string_prefix_upper_bound(lookup_keys::FILE_REVISION_ROW_PREFIX).as_deref(),
                     limit,
                     None,
                     BlocksPerRefill::KeyRange,
