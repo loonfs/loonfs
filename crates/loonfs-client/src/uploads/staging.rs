@@ -312,7 +312,8 @@ impl Client {
     ///
     /// Multipart is preferred for payloads large enough to split. Direct PUT
     /// is next when available and within its limit. Other payloads use the
-    /// proxied server path.
+    /// proxied server path. A smaller payload that no single request takes
+    /// is cut into parts when multipart is advertised.
     ///
     /// All limits come from the cached capability document.
     fn transport_for(
@@ -349,6 +350,9 @@ impl Client {
         }
         if fits_proxy {
             return Ok(UploadTransport::Proxied);
+        }
+        if capabilities.supports(FEATURE_UPLOADS_DIRECT_MULTIPART) {
+            return Ok(UploadTransport::Multipart);
         }
         // Only a deployment that advertises a proxy cap reaches here.
         let proxy_cap = proxy_cap.unwrap_or(size_bytes);
