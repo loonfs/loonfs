@@ -19,7 +19,7 @@ impl Scheduler {
     ///
     /// The round reads the report's two parts on their own, because it acts
     /// on each item on its own. The fold, compaction and retention items come
-    /// from [`Maintenance::due_maintenance`](loonfs::Maintenance::due_maintenance),
+    /// from [`Maintenance::due`](loonfs::Maintenance::due),
     /// whose failure is a failed `metadata` call that ends those jobs,
     /// and the index item comes from [`GrepIndexing::index_due`](super::GrepIndexing::index_due),
     /// whose failure is a failed `grep_index` call that ends only the index
@@ -104,7 +104,7 @@ impl Scheduler {
         let due = contain(
             self.inner
                 .maintenance
-                .due_maintenance(namespace_id)
+                .due(namespace_id)
                 .boxed()
                 .map(|result| result.map_err(|error| CallFailure::error(error.code(), error))),
         )

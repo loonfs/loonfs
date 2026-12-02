@@ -143,38 +143,35 @@ impl Maintenance {
     /// The check writes nothing and claims nothing. It returns
     /// `namespace_not_found` for a missing or initializing namespace and
     /// `namespace_deleted` for a deleted one.
-    pub async fn due_maintenance(&self, namespace_id: &NamespaceId) -> Result<DueMaintenance> {
-        trace::in_operation(
-            operation_span!(self.core, "due_maintenance", namespace_id),
-            async {
-                let _permit = self.core.read_permit().await;
-                let namespace = self.core.namespace_store(namespace_id);
-                let anchor = namespace
-                    .load_live_read_anchor(self.core.observation())
-                    .await?;
-                let fold = fold_due(
-                    &self.core,
-                    MaintainMetadataOptions::default()
-                        .max_wal_tail_objects
-                        .get(),
-                    &WalTailState::from(&anchor),
-                    self.core.now_ms(),
-                );
-                let current = anchor.current_manifest();
-                let compaction_due = self.engine(namespace_id).metadata_compaction_due(current);
-                let retention_advance = namespace
-                    .retention_advance_due(
-                        current,
-                        NamespaceStorageDiagnostics::from(&anchor).wal_tail_oldest_commit_at_ms,
-                    )
-                    .await?;
-                Ok(DueMaintenance {
-                    fold,
-                    compaction_due,
-                    retention_advance,
-                })
-            },
-        )
+    pub async fn due(&self, namespace_id: &NamespaceId) -> Result<DueMaintenance> {
+        trace::in_operation(operation_span!(self.core, "due", namespace_id), async {
+            let _permit = self.core.read_permit().await;
+            let namespace = self.core.namespace_store(namespace_id);
+            let anchor = namespace
+                .load_live_read_anchor(self.core.observation())
+                .await?;
+            let fold = fold_due(
+                &self.core,
+                MaintainMetadataOptions::default()
+                    .max_wal_tail_objects
+                    .get(),
+                &WalTailState::from(&anchor),
+                self.core.now_ms(),
+            );
+            let current = anchor.current_manifest();
+            let compaction_due = self.engine(namespace_id).metadata_compaction_due(current);
+            let retention_advance = namespace
+                .retention_advance_due(
+                    current,
+                    NamespaceStorageDiagnostics::from(&anchor).wal_tail_oldest_commit_at_ms,
+                )
+                .await?;
+            Ok(DueMaintenance {
+                fold,
+                compaction_due,
+                retention_advance,
+            })
+        })
         .await
     }
 
