@@ -3014,7 +3014,7 @@ async fn a_metadata_call_with_nothing_to_fold_takes_no_fold_permit() {
             .open_namespace(&namespace_id)
             .await
             .expect("open namespace")
-            .maintain_metadata_while_due(&crate::MaintenanceCancellation::new()),
+            .maintain_metadata(&crate::MaintenanceCancellation::new()),
     )
     .await
     .expect("the call doesn't wait for a fold permit")

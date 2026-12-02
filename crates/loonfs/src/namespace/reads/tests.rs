@@ -176,7 +176,7 @@ async fn create_compacted_directory(
         namespace.fold_wal().await.expect("fold file batch");
     }
     let report = namespace
-        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+        .maintain_metadata(&crate::MaintenanceCancellation::new())
         .await
         .expect("compact metadata");
     assert_eq!(report.outcome, crate::MetadataMaintenanceOutcome::CaughtUp);

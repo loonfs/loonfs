@@ -1190,7 +1190,7 @@ async fn position_on_a_collected_manifest(
         rival_session.fold_wal().await.expect("the rival folds");
     }
     rival_session
-        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::default())
+        .maintain_metadata(&loonfs::MaintenanceCancellation::default())
         .await
         .expect("the rival compacts");
     rival.drain().await.expect("drain the rival");
@@ -1418,7 +1418,7 @@ async fn a_maintenance_fold_and_a_snapshot_from_a_position_on_a_collected_manife
         } else {
             fixture
                 .namespace
-                .maintain_metadata_while_due_with_options(
+                .maintain_metadata_with_options(
                     &loonfs::MaintenanceCancellation::new(),
                     &loonfs::MaintainMetadataOptions {
                         max_wal_tail_objects: std::num::NonZeroU64::MIN,
@@ -1545,7 +1545,7 @@ async fn a_next_merge_range_from_a_fork_position_on_a_collected_manifest_succeed
         rival_fork.fold_wal().await.expect("the rival folds");
     }
     rival_fork
-        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::default())
+        .maintain_metadata(&loonfs::MaintenanceCancellation::default())
         .await
         .expect("the rival compacts");
     rival.drain().await.expect("drain the rival");
@@ -1811,7 +1811,7 @@ async fn a_strong_read_from_a_collected_manifest_reads_the_newest_manifest() {
     }
     fixture
         .namespace
-        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::default())
+        .maintain_metadata(&loonfs::MaintenanceCancellation::default())
         .await
         .expect("compact");
     fixture.writer.drain().await.expect("drain");

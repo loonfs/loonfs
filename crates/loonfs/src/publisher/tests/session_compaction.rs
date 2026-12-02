@@ -502,7 +502,7 @@ async fn a_session_that_doesnt_build_folds_and_leaves_its_compaction_unit_due() 
 
     store.reset();
     let response = namespace
-        .maintain_metadata_while_due(&crate::MaintenanceCancellation::new())
+        .maintain_metadata(&crate::MaintenanceCancellation::new())
         .await
         .expect("the metadata call");
     assert_eq!(
@@ -567,7 +567,7 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
             .expect("put a file");
         let before = current_manifest(store.as_ref(), &namespace_id).await;
         let response = namespace
-            .maintain_metadata_while_due_with_options(&cancellation, &every_object)
+            .maintain_metadata_with_options(&cancellation, &every_object)
             .await
             .expect("the metadata call");
         assert_eq!(
@@ -594,7 +594,7 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
         .await
         .expect("put a file");
     let response = namespace
-        .maintain_metadata_while_due(&cancellation)
+        .maintain_metadata(&cancellation)
         .await
         .expect("the metadata call");
     assert!(
@@ -634,7 +634,7 @@ async fn a_metadata_call_that_doesnt_build_returns_the_refusal_of_a_closing_sess
     let caller = namespace.clone();
     let call = tokio::spawn(async move {
         caller
-            .maintain_metadata_while_due_with_options(
+            .maintain_metadata_with_options(
                 &crate::MaintenanceCancellation::new(),
                 &crate::MaintainMetadataOptions {
                     max_wal_tail_objects: NonZeroU64::MIN,
@@ -822,7 +822,7 @@ async fn a_cancelled_unit_waiting_for_the_lane_returns_without_its_turn() {
 
     // The unit builds, checks each output, and waits for the lane.
     let cancellation = crate::MaintenanceCancellation::new();
-    let maintained = namespace.maintain_metadata_while_due(&cancellation);
+    let maintained = namespace.maintain_metadata(&cancellation);
     tokio::pin!(maintained);
     bounded(Duration::from_secs(30), async {
         loop {

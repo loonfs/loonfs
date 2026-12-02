@@ -92,7 +92,7 @@ async fn a_handle_kept_after_shutdown_publishes_nothing() {
     let error = kept.fold_wal().await.expect_err("a fold after shutdown");
     assert_eq!(error.code(), ErrorCode::ShuttingDown);
     let error = kept
-        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+        .maintain_metadata(&loonfs::MaintenanceCancellation::new())
         .await
         .expect_err("a compaction after shutdown");
     assert_eq!(error.code(), ErrorCode::ShuttingDown);
@@ -376,7 +376,7 @@ async fn a_close_during_a_hosts_fold_waits_for_its_put_and_the_fold_is_published
     gated.gate.block_next();
     let call = gated
         .handle
-        .maintain_metadata_while_due_with_options(&cancellation, &options);
+        .maintain_metadata_with_options(&cancellation, &options);
     tokio::pin!(call);
     tokio::select! {
         ended = &mut call => panic!("the call ended before its fold's put: {ended:?}"),

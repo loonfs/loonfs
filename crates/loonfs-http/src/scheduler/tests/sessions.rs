@@ -1178,7 +1178,7 @@ async fn a_steps_handle_on_a_session_that_the_table_closed_publishes_nothing() {
         Some(_)
     );
     let error = steps_handle
-        .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+        .maintain_metadata(&loonfs::MaintenanceCancellation::new())
         .await
         .expect_err("the closed session's handle");
     assert_eq!(error.code(), loonfs::ErrorCode::WriterSessionClosed);

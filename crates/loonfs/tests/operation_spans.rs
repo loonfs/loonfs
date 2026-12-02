@@ -75,7 +75,7 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
             .open_namespace(&namespace_id)
             .await
             .expect("open the namespace")
-            .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+            .maintain_metadata(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("maintain metadata");
     });
@@ -87,7 +87,7 @@ fn every_handle_emits_an_operation_span_with_its_namespace() {
         "loonfs.stat",
         "loonfs.metadata",
         "loonfs.diagnostics",
-        "loonfs.maintain_metadata_while_due",
+        "loonfs.maintain_metadata",
     ] {
         let operation = span_name.trim_start_matches("loonfs.");
         assert!(
@@ -129,7 +129,7 @@ fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
         }
         let _setup_log = take_log(&captured);
         let report = namespace
-            .maintain_metadata_while_due(&loonfs::MaintenanceCancellation::new())
+            .maintain_metadata(&loonfs::MaintenanceCancellation::new())
             .await
             .expect("maintain metadata");
         (report, take_log(&captured))

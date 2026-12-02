@@ -176,7 +176,7 @@ async fn planless_scan_returns_exact_materialized_and_wal_boundary_revisions_onc
         .open_namespace(&fixture.namespace_id)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due_with_options(
+        .maintain_metadata_with_options(
             &loonfs::MaintenanceCancellation::new(),
             &MaintainMetadataOptions {
                 max_wal_tail_objects: std::num::NonZeroU64::MIN,
@@ -251,7 +251,7 @@ async fn planless_scan_deduplicates_an_inode_revised_across_materialization() {
         .open_namespace(&fixture.namespace_id)
         .await
         .expect("open namespace")
-        .maintain_metadata_while_due_with_options(
+        .maintain_metadata_with_options(
             &loonfs::MaintenanceCancellation::new(),
             &MaintainMetadataOptions {
                 max_wal_tail_objects: std::num::NonZeroU64::MIN,

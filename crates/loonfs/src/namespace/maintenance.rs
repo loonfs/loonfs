@@ -20,17 +20,14 @@ use loonfs_core::{ExtensionBasis, PlannedFloor, RetentionTail};
 use loonfs_types::CommitSeq;
 
 impl Namespace<Writable> {
-    /// Runs [`Self::maintain_metadata_while_due_with_options`] with the
+    /// Runs [`Self::maintain_metadata_with_options`] with the
     /// default thresholds.
-    pub async fn maintain_metadata_while_due(
+    pub async fn maintain_metadata(
         &self,
         cancellation: &MaintenanceCancellation,
     ) -> Result<MetadataMaintenanceResponse> {
-        self.maintain_metadata_while_due_with_options(
-            cancellation,
-            &MaintainMetadataOptions::default(),
-        )
-        .await
+        self.maintain_metadata_with_options(cancellation, &MaintainMetadataOptions::default())
+            .await
     }
 
     /// Folds the WAL tail when a fold is due, and then runs size-tiered
@@ -100,7 +97,7 @@ impl Namespace<Writable> {
     /// clock at which the tail's oldest commit reaches the fold age, its
     /// `committed_at_ms` plus
     /// [`RuntimeConfig::fold_age_ms`](crate::RuntimeConfig::fold_age_ms).
-    pub async fn maintain_metadata_while_due_with_options(
+    pub async fn maintain_metadata_with_options(
         &self,
         cancellation: &MaintenanceCancellation,
         options: &MaintainMetadataOptions,
@@ -134,7 +131,7 @@ impl Namespace<Writable> {
         // that awaits this call inside its own scheduling futures exceeds
         // rustc's type-recursion depth.
         Box::pin(trace::in_operation(
-            operation_span!(self.core, "maintain_metadata_while_due", self.namespace_id),
+            operation_span!(self.core, "maintain_metadata", self.namespace_id),
             maintained,
         ))
         .await
@@ -147,7 +144,7 @@ impl Namespace<Writable> {
     /// [`FoldWalOutcome::AlreadyCurrent`](crate::FoldWalOutcome::AlreadyCurrent)
     /// and publishes nothing. The fold waits for a fold permit from the
     /// runtime's execution budget. This runs no compaction, and
-    /// [`Self::maintain_metadata_while_due`] folds and then runs compaction
+    /// [`Self::maintain_metadata`] folds and then runs compaction
     /// units while one is due.
     ///
     /// The runtime runs one fold of a namespace at a time, so this fold waits
@@ -261,7 +258,7 @@ impl Namespace<Writable> {
     /// can report a time that isn't in the future on every call. A time that
     /// isn't in the future means the window advance is due now, and when
     /// that advance moved nothing, the commit above the floor is still in the
-    /// WAL tail, so the caller runs [`Self::maintain_metadata_while_due`],
+    /// WAL tail, so the caller runs [`Self::maintain_metadata`],
     /// whose fold publishes it, before the next advance. Without a time, the
     /// caller advances again only after the namespace has new commits or a
     /// window.
