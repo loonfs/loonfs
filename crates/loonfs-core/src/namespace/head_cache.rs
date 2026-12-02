@@ -498,7 +498,7 @@ mod tests {
                 owner_namespace_id: namespace_id,
                 manifest_no: ManifestNo(manifest_no),
                 head_seq: CommitSeq(0),
-                payload_checksum: loonfs_types::sha256_digest(b"checksum"),
+                payload_digest: loonfs_types::sha256_digest(b"checksum"),
             }),
         };
         CachedHead::new(

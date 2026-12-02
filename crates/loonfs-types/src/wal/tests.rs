@@ -130,7 +130,7 @@ fn unchecked_wal_object_bytes(payload: &WalObjectPayload) -> Vec<u8> {
     let document = WalObjectDocument {
         kind: WalEnvelopeKind::WalObject.as_str().to_owned(),
         format_version: WAL_FORMAT_VERSION,
-        payload_checksum: sha256_digest(&payload_bytes),
+        payload_digest: sha256_digest(&payload_bytes),
         payload: payload_bytes,
         padding: None,
     };
@@ -745,7 +745,7 @@ fn a_small_commit_object_is_padded_above_the_bound() {
     assert!(encoded.document_bytes() <= WAL_OBJECT_OVERHEAD_BYTES);
     let document = stored_document(encoded.as_bytes());
     assert!(document.padding.is_some());
-    assert_eq!(document.payload_checksum, sha256_digest(&document.payload));
+    assert_eq!(document.payload_digest, sha256_digest(&document.payload));
 
     let again = encode_wal_object_envelope_zstd(payload.clone()).expect("encode again");
     assert_eq!(again.as_bytes(), encoded.as_bytes());
@@ -771,7 +771,7 @@ fn the_decoder_ignores_the_content_of_padding() {
     let document = WalObjectDocument {
         kind: WalEnvelopeKind::WalObject.as_str().to_owned(),
         format_version: WAL_FORMAT_VERSION,
-        payload_checksum: sha256_digest(&payload_bytes),
+        payload_digest: sha256_digest(&payload_bytes),
         payload: payload_bytes,
         padding: Some(vec![7; 3]),
     };

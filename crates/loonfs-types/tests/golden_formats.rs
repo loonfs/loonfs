@@ -41,7 +41,7 @@ use loonfs_types::{
     AttributeValue, Attributes, AttributesRevisionNo, Checksum, ChecksumAlgorithm, ChecksumHex,
     CommitFingerprint, CommitId, CommitSeq, ContentId, ContentRef, ContentRefKind,
     ExtensionChangeNo, ExtensionName, IndexSegmentId, InodeId, InodeKind, ManifestNo,
-    MetadataSegmentId, NameKey, NamespaceId, PayloadChecksum, PrincipalId, RevisionNo, RunNo,
+    MetadataSegmentId, NameKey, NamespaceId, PayloadDigest, PrincipalId, RevisionNo, RunNo,
     SnapshotId, UploadId, WalNo, WriterEpoch,
 };
 use serde::de::DeserializeOwned;
@@ -573,7 +573,7 @@ fn sample_wal_merge_payload() -> WalObjectPayload {
 }
 
 /// A commit object small enough to be padded: one commit with one delta and
-/// no message. The golden pins the padding bytes, which the payload checksum
+/// no message. The golden pins the padding bytes, which the payload digest
 /// doesn't cover.
 fn sample_wal_padded_payload() -> WalObjectPayload {
     let mut payload = sample_wal_payload();
@@ -677,11 +677,9 @@ fn sample_manifest_payload() -> NamespaceManifestPayload {
 }
 
 /// Returns a manifest reference owned by the sample namespace.
-fn payload_checksum() -> PayloadChecksum {
-    PayloadChecksum::parse(
-        "sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
-    )
-    .expect("valid payload checksum")
+fn payload_digest() -> PayloadDigest {
+    PayloadDigest::parse("sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+        .expect("valid payload digest")
 }
 
 fn sample_manifest_ref(number: u64) -> ManifestRef {
@@ -690,7 +688,7 @@ fn sample_manifest_ref(number: u64) -> ManifestRef {
         manifest_no: ManifestNo(number),
 
         head_seq: CommitSeq(number),
-        payload_checksum: payload_checksum(),
+        payload_digest: payload_digest(),
     }
 }
 
@@ -780,7 +778,7 @@ fn sample_fork_manifest() -> NamespaceManifestPayload {
                 manifest_no: ManifestNo(2),
 
                 head_seq: CommitSeq(2),
-                payload_checksum: payload_checksum(),
+                payload_digest: payload_digest(),
             },
             fork_point_seq: CommitSeq(2),
             source_snapshot_id: snapshot_id("snp_00000000000010000000000002"),
@@ -936,11 +934,11 @@ fn control_document_with_payload_edit(
         serde_json::from_slice(&read_golden(fixture)).expect("decode control fixture");
     edit(&mut document["payload"]);
     let payload = serde_json::to_string(&document["payload"]).expect("encode edited payload");
-    document["payload_checksum"] =
+    document["payload_digest"] =
         serde_json::Value::from(sha256_digest(payload.as_bytes()).as_str());
     format!(
-        "{{\"kind\":{},\"format_version\":{},\"payload_checksum\":{},\"payload\":{}}}",
-        document["kind"], document["format_version"], document["payload_checksum"], payload,
+        "{{\"kind\":{},\"format_version\":{},\"payload_digest\":{},\"payload\":{}}}",
+        document["kind"], document["format_version"], document["payload_digest"], payload,
     )
     .into_bytes()
 }
@@ -1094,7 +1092,7 @@ fn control_objects_match_golden_bytes() {
             snapshot_id: snapshot_id("snp_00000000000010000000000002"),
             namespace_id: namespace_id(),
             head_seq: (sample_manifest_ref(2)).head_seq,
-            payload_checksum: (sample_manifest_ref(2)).payload_checksum.clone(),
+            payload_digest: (sample_manifest_ref(2)).payload_digest.clone(),
             created_at_ms: 3_000,
             owner: SnapshotOwner::User {
                 name: Some("nightly".to_owned()),
@@ -1110,7 +1108,7 @@ fn control_objects_match_golden_bytes() {
             snapshot_id: snapshot_id("snp_0000000000001g000000000003"),
             namespace_id: namespace_id(),
             head_seq: (sample_manifest_ref(3)).head_seq,
-            payload_checksum: (sample_manifest_ref(3)).payload_checksum.clone(),
+            payload_digest: (sample_manifest_ref(3)).payload_digest.clone(),
             created_at_ms: 3_000,
             owner: SnapshotOwner::User {
                 name: None,
@@ -1126,7 +1124,7 @@ fn control_objects_match_golden_bytes() {
             snapshot_id: snapshot_id("snp_00000000000020000000000004"),
             namespace_id: namespace_id(),
             head_seq: (sample_manifest_ref(4)).head_seq,
-            payload_checksum: (sample_manifest_ref(4)).payload_checksum.clone(),
+            payload_digest: (sample_manifest_ref(4)).payload_digest.clone(),
             created_at_ms: 3_000,
             owner: SnapshotOwner::Fork {
                 target_namespace_id: NamespaceId::parse("clone").expect("valid namespace id"),
@@ -1571,7 +1569,7 @@ fn wal_document_with_payload_edit(
     let with_payload = with_cbor_document_entry(&document, "payload", |value| {
         *value = ciborium::Value::Bytes(edited.clone());
     });
-    let restated = with_cbor_document_entry(&with_payload, "payload_checksum", |value| {
+    let restated = with_cbor_document_entry(&with_payload, "payload_digest", |value| {
         *value = ciborium::Value::from(sha256_digest(&edited).as_str());
     });
     rezstd(&restated)
@@ -1969,7 +1967,7 @@ fn namespace_manifest_decode_rejects_unknown_fields_at_every_level() {
         let payload = serde_json::to_string(&document["payload"]).expect("payload");
         let checksum = serde_json::to_string(&sha256_digest(payload.as_bytes())).expect("checksum");
         let future_document = format!(
-            "{{\"kind\":{},\"format_version\":{},\"payload_checksum\":{},\"payload\":{}}}",
+            "{{\"kind\":{},\"format_version\":{},\"payload_digest\":{},\"payload\":{}}}",
             document["kind"], document["format_version"], checksum, payload,
         );
         let error = decode_namespace_manifest_json(&rezstd(future_document.as_bytes()))

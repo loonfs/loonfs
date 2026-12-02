@@ -304,7 +304,7 @@ Durable manifest references contain:
 | `owner_namespace_id` | Namespace storing the manifest. |
 | `manifest_no` | Manifest number (determines the key). |
 | `head_seq` | Manifest's folded head sequence. |
-| `payload_checksum` | Digest that MUST match the manifest payload. |
+| `payload_digest` | Digest that MUST match the manifest payload. |
 
 Snapshots reference manifests in their own namespace (`namespace_id` as owner), and a fork basis references a source manifest plus both fork snapshot IDs. Segment descriptors store `owner_namespace_id` and the provider's stored whole-object checksum, and layout extents store the content object's stored checksum, so each reference verifies independently without extra lookups. Any missing or mismatched required object is an error, never a fallback.
 
@@ -891,7 +891,7 @@ A "snapshot" pins one manifest and all of its listed segments so GC keeps that v
 
 ### 8.1 Records and owners
 
-Stored at `snapshots/{snapshot_id}.json` (high 64 bits of ID = `manifest_no`, low 64 bits = random, so repeated snapshots on one manifest get unique IDs). Each record stores `namespace_id`, `head_seq`, `payload_checksum`, `created_at_ms`, and owner fields (no lifecycle status field, since creating the record creates the snapshot and deleting it removes it):
+Stored at `snapshots/{snapshot_id}.json` (high 64 bits of ID = `manifest_no`, low 64 bits = random, so repeated snapshots on one manifest get unique IDs). Each record stores `namespace_id`, `head_seq`, `payload_digest`, `created_at_ms`, and owner fields (no lifecycle status field, since creating the record creates the snapshot and deleting it removes it):
 
 | Owner | Owner fields | Readability | Removal |
 | --- | --- | --- | --- |
@@ -984,7 +984,7 @@ Because every object written after manifest 1 has a deterministic key recorded i
 
 A lost manifest put (or one written at or below `boundary.json`) never overwrites the winner. After a transport-level unknown outcome, the publisher reads back the manifest at that number (returning `outcome_unknown` if still absent), then reads `boundary.json` (if `<= boundary`, treats the put as lost and re-discovers):
 
-- A manifest with the candidate's [manifest reference](#25-manifest-references) (the same number, head, and payload checksum): the put succeeded.
+- A manifest with the candidate's [manifest reference](#25-manifest-references) (the same number, head, and payload digest): the put succeeded.
 - Any other manifest: the put was lost, and the publisher treats that manifest as the winner of a collision. (A create or fork whose manifest 1 put was lost continues as described in [Finishing an initializing namespace](#finishing-an-initializing-namespace).)
 
 A publisher MUST generate a new `publication_id` for each manifest put, including a put of content that an earlier put already tried. Another publisher that builds the same manifest content then stores different bytes, so only this put can store the candidate's manifest reference. For example, if two calls that finish one fork build the same activation at manifest 3, and the first call's put loses its response, the first call reads back manifest 3. If its own put was written, the manifest there has its own `publication_id`, and the first call published the activation. If the second call's put was written first, the manifest there has the second call's `publication_id`, and the first call returns the namespace that the second call activated.
@@ -1492,11 +1492,11 @@ CBOR records store an inode ID as a 16-byte big-endian byte string, while JSON d
 
 ### 12.2 Envelopes and checksums
 
-Structured control records, manifests, and WAL objects use an envelope with `kind`, `format_version`, `payload_checksum`, and `payload`. Content objects store raw file bytes, and block segments use the sectioned layout in [Block-segment encoding](#a7-block-segment-encoding) instead of an envelope.
+Structured control records, manifests, and WAL objects use an envelope with `kind`, `format_version`, `payload_digest`, and `payload`. Content objects store raw file bytes, and block segments use the sectioned layout in [Block-segment encoding](#a7-block-segment-encoding) instead of an envelope.
 
-[Envelope layout](#a2-envelope-layout) defines how each envelope wraps its payload, which families use zstd compression, and which bytes `payload_checksum` hashes (the exact payload bytes in the document, never a re-serialized copy).
+[Envelope layout](#a2-envelope-layout) defines how each envelope wraps its payload, which families use zstd compression, and which bytes `payload_digest` hashes (the exact payload bytes in the document, never a re-serialized copy).
 
-Decoders check `kind` and `format_version` first, then verify `payload_checksum` before decoding payload fields. Unknown kinds, unsupported versions, malformed payloads, and checksum mismatches are always hard errors, never reasons to fall back to another object.
+Decoders check `kind` and `format_version` first, then verify `payload_digest` before decoding payload fields. Unknown kinds, unsupported versions, malformed payloads, and checksum mismatches are always hard errors, never reasons to fall back to another object.
 
 Checksums use three encodings depending on context:
 
@@ -1616,20 +1616,20 @@ Every enveloped object contains these top-level fields:
 | --- | --- |
 | `kind` | The family's discriminator string. |
 | `format_version` | The family's version as an unsigned integer. |
-| `payload_checksum` | `sha256:` followed by 64 lowercase hexadecimal characters. |
+| `payload_digest` | `sha256:` followed by 64 lowercase hexadecimal characters. |
 | `payload` | A raw JSON sub-document for JSON families, or a CBOR byte string of encoded payload bytes for WAL objects. |
 | `padding` | WAL only, optional: a CBOR byte string keeping data WAL objects larger than fences (see [WAL records](#a5-wal-records)). |
 
 To encode an enveloped object, a writer:
 
 1. Serializes the payload (JSON for JSON families, CBOR for WAL objects).
-2. Computes `payload_checksum` as the SHA-256 of those exact payload bytes.
+2. Computes `payload_digest` as the SHA-256 of those exact payload bytes.
 3. Wraps those payload bytes in the envelope (as an inline JSON fragment or a CBOR byte string).
 4. Compresses the entire document with zstd if it's a manifest or WAL object. Control objects are under 1 KiB and stay uncompressed, whereas manifests and WAL objects grow with the namespace (for example, 193 KiB of manifest JSON compresses to 36 KiB).
 
-`payload_checksum` hashes the exact payload bytes in the document (including JSON whitespace and key spelling), not the outer envelope or compressed bytes, and neither writer nor reader re-serializes to check it.
+`payload_digest` hashes the exact payload bytes in the document (including JSON whitespace and key spelling), not the outer envelope or compressed bytes, and neither writer nor reader re-serializes to check it.
 
-Readers unconditionally zstd-decompress every manifest and WAL object (accepting any zstd level, with level 3 used by the reference writer) and reject any decompressed document exceeding `MAX_NAMESPACE_MANIFEST_BYTES` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)) or `MAX_WAL_OBJECT_BYTES` (see [WAL records](#a5-wal-records)). After verifying `kind`, `format_version`, and `payload_checksum`, readers decode and validate all field and protocol invariants.
+Readers unconditionally zstd-decompress every manifest and WAL object (accepting any zstd level, with level 3 used by the reference writer) and reject any decompressed document exceeding `MAX_NAMESPACE_MANIFEST_BYTES` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)) or `MAX_WAL_OBJECT_BYTES` (see [WAL records](#a5-wal-records)). After verifying `kind`, `format_version`, and `payload_digest`, readers decode and validate all field and protocol invariants.
 
 ### A.3 Content references and checksums
 
@@ -1676,8 +1676,8 @@ A content reference's checksum covers the prefix it identifies, and a multipart 
 | Writer block | `writer_id`, `acquired_at_ms` |
 | Fork basis | `manifest`, `fork_point_seq`, `source_snapshot_id`, `forked_from_snapshot_id`, `fork_point_snapshot_id`, optional `rebased_from` |
 | Rebased from | `source_namespace_id`, `resume_after_seq` |
-| Manifest reference | `owner_namespace_id`, `manifest_no`, `head_seq`, `payload_checksum` |
-| Snapshot record | `namespace_id`, `snapshot_id`, `head_seq`, `payload_checksum`, `created_at_ms`, `owner` |
+| Manifest reference | `owner_namespace_id`, `manifest_no`, `head_seq`, `payload_digest` |
+| Snapshot record | `namespace_id`, `snapshot_id`, `head_seq`, `payload_digest`, `created_at_ms`, `owner` |
 | Upload session record | `namespace_id`, `upload_id`, `content_id`, `actor_id`, `mode`, `expires_at_ms` |
 | Upload outcome record | `namespace_id`, `upload_id`, `outcome` |
 | Member entry | `pool_id`, `namespace_id` |
@@ -1715,7 +1715,7 @@ A namespace manifest contains these fields:
 | `writer?` | Diagnostic writer block (`writer_id`, `acquired_at_ms`) of the claim that took `writer_epoch`. Present whenever `writer_epoch` is above 0, because a claim writes it and every later manifest copies it. A reader refuses a manifest whose `writer_epoch` is above 0 without one as corrupt. |
 | `folded_wal_no` | Highest local WAL number folded into this manifest's runs. |
 | `manifest_no` | Positive manifest number matching the object key. |
-| `publication_id` | A random [publication ID](glossary.md#publication-id) (`pub_` prefix) that each manifest put generates, even a put of content that an earlier put already tried. LoonFS never interprets it, and the rules that a manifest keeps against its basis don't read it. Because each put has its own ID, no two puts store the same payload checksum, so a publisher can tell its own put from another publication's (see [Conflicting and unknown installations](#93-conflicting-and-unknown-installations)). |
+| `publication_id` | A random [publication ID](glossary.md#publication-id) (`pub_` prefix) that each manifest put generates, even a put of content that an earlier put already tried. LoonFS never interprets it, and the rules that a manifest keeps against its basis don't read it. Because each put has its own ID, no two puts store the same payload digest, so a publisher can tell its own put from another publication's (see [Conflicting and unknown installations](#93-conflicting-and-unknown-installations)). |
 | `head_seq` | Folded head sequence (final sequence on a deleted manifest). |
 | `activity` | Required cumulative activity counters (see [Statistics](#74-statistics)). |
 | `writer_epoch` | Current writer authority. |
@@ -1767,7 +1767,7 @@ There are two kinds of WAL object:
 - **Data WAL object:** `records` is non-empty, `prior_head_seq` is derived via checked subtraction from the first record's sequence (sequence 0 is invalid), and `records` spans `(prior_head_seq, head_seq]` with no gaps.
 - **Fence:** `records` is empty, and `prior_head_seq` equals `head_seq`. Fences participate in WAL numbering and epoch checks without adding logical state. Like every WAL object's, a fence's `writer_epoch` is at least the epoch of the WAL object before it, and it may be equal.
 
-`MAX_FENCE_BYTES` is 535 bytes, which is zstd's compression bound for the longest possible empty-record WAL document (471 bytes uncompressed: envelope fields, a 128-byte `namespace_id`, four 9-byte integers, and an empty record list). Every fence therefore stores in at most 535 bytes, while every data WAL object stores in strictly more than 535 bytes. If a compressed data WAL object would be 535 bytes or smaller, the writer adds a deterministic `padding` byte string to the envelope (generated from successive SHA-256 digests of `payload_checksum` plus a 4-byte big-endian counter starting at 0, truncated to the needed length) and re-compresses until the result exceeds 535 bytes. Fences never include `padding`, `payload_checksum` doesn't cover `padding`, and readers ignore `padding`. Garbage collection uses this 535-byte threshold to distinguish data WAL objects from fences without reading them (see [Candidate and age rules](#113-candidate-and-age-rules)).
+`MAX_FENCE_BYTES` is 535 bytes, which is zstd's compression bound for the longest possible empty-record WAL document (471 bytes uncompressed: envelope fields, a 128-byte `namespace_id`, four 9-byte integers, and an empty record list). Every fence therefore stores in at most 535 bytes, while every data WAL object stores in strictly more than 535 bytes. If a compressed data WAL object would be 535 bytes or smaller, the writer adds a deterministic `padding` byte string to the envelope (generated from successive SHA-256 digests of `payload_digest` plus a 4-byte big-endian counter starting at 0, truncated to the needed length) and re-compresses until the result exceeds 535 bytes. Fences never include `padding`, `payload_digest` doesn't cover `padding`, and readers ignore `padding`. Garbage collection uses this 535-byte threshold to distinguish data WAL objects from fences without reading them (see [Candidate and age rules](#113-candidate-and-age-rules)).
 
 #### Commit records and deltas
 
@@ -1833,7 +1833,7 @@ Encoding and decoding enforce five local rules on `inline_content`:
 4. At most one piece per `(content_id, offset)` per commit.
 5. Each piece is at most `MAX_WAL_INLINE_CONTENT_BYTES` (256 KiB, 262,144 bytes), and all pieces in one WAL object total at most `MAX_WAL_OBJECT_INLINE_CONTENT_BYTES` (4 MiB, 4,194,304 bytes).
 
-Writer thresholds may sit below these hard reader limits, and `MAX_WAL_OBJECT_BYTES` still caps the full decompressed WAL document. Replay trusts the envelope's `payload_checksum` rather than re-hashing inline pieces against `content_ref.checksum`, and any read or fold that finds a referenced layout object missing reports corruption. Replay applies normalized WAL records strictly in sequence and delta order without re-running request preconditions or re-planning under newer rules.
+Writer thresholds may sit below these hard reader limits, and `MAX_WAL_OBJECT_BYTES` still caps the full decompressed WAL document. Replay trusts the envelope's `payload_digest` rather than re-hashing inline pieces against `content_ref.checksum`, and any read or fold that finds a referenced layout object missing reports corruption. Replay applies normalized WAL records strictly in sequence and delta order without re-running request preconditions or re-planning under newer rules.
 
 ### A.6 Metadata rows and row keys
 

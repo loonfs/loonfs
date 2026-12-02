@@ -674,6 +674,6 @@ pub(crate) fn manifest_ref_for(manifest: &NamespaceManifestEnvelope) -> Manifest
         owner_namespace_id: manifest.payload().namespace_id.clone(),
         manifest_no: manifest.payload().manifest_no,
         head_seq: manifest.payload().head_seq,
-        payload_checksum: manifest.payload_checksum().to_owned(),
+        payload_digest: manifest.payload_digest().to_owned(),
     }
 }

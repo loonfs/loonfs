@@ -230,7 +230,7 @@ mod tests {
             snapshot_id,
             namespace_id: namespace_id.clone(),
             head_seq: CommitSeq(1),
-            payload_checksum: loonfs_types::sha256_digest(b"test"),
+            payload_digest: loonfs_types::sha256_digest(b"test"),
             created_at_ms: 1,
             owner: SnapshotOwner::User {
                 name: Some("test".to_owned()),

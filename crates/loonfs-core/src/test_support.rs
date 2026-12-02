@@ -610,7 +610,7 @@ pub(crate) async fn write_fork_snapshot<S: ObjectStore>(
             snapshot_id: basis.source_snapshot_id.clone(),
             namespace_id: basis.manifest.owner_namespace_id.clone(),
             head_seq: basis.manifest.head_seq,
-            payload_checksum: basis.manifest.payload_checksum.clone(),
+            payload_digest: basis.manifest.payload_digest.clone(),
             created_at_ms: manifest_1.created_at_ms,
             owner: SnapshotOwner::Fork {
                 target_namespace_id: manifest_1.namespace_id.clone(),
