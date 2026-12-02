@@ -6,5 +6,5 @@ mod grep_entry;
 mod status;
 
 pub use error::GrepEntryError;
-pub use grep_entry::{grep_extension_name, GrepEntry, GREP_ENTRY_VERSION};
+pub use grep_entry::{grep_extension_name, GrepEntry, GREP_ENTRY_FORMAT_VERSION};
 pub use status::{ChangeFeedResume, GrepIndexStatus, GrepPruning, GrepReorganizeState};

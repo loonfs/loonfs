@@ -112,7 +112,7 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
             owner_namespace_id: namespace_id.clone(),
             segment_id,
             checksum: loonfs_types::Checksum::compute(store.checksum_algorithm(), &built.bytes),
-            encoding: loonfs_types::format::manifest::EXTENSION_SEGMENT_ENCODING,
+            format_version: loonfs_types::format::manifest::EXTENSION_SEGMENT_FORMAT_VERSION,
             row_count: built.row_count,
             min_row_key: built.min_row_key.clone(),
             max_row_key: built.max_row_key.clone(),
@@ -147,7 +147,7 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
     crate::common::publish_grep_entry(
         &host.maintenance,
         &namespace_id,
-        loonfs_grep::entry::GREP_ENTRY_VERSION,
+        loonfs_grep::entry::GREP_ENTRY_FORMAT_VERSION,
         entry.runs().to_vec(),
         entry.encode_state(),
     )

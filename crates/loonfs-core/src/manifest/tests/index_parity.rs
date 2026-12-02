@@ -997,9 +997,9 @@ async fn manifest_validation_rejects_unsupported_segment_encoding() {
         .expect("valid manifest");
     let mut payload = manifest.payload().clone();
     let descriptor = &mut payload.runs[0].segments[0];
-    descriptor.encoding = loonfs_types::format::manifest::METADATA_SEGMENT_ENCODING + 1;
+    descriptor.format_version = loonfs_types::format::manifest::METADATA_SEGMENT_FORMAT_VERSION + 1;
     let segment_id = descriptor.segment_id.clone();
-    let encoding = descriptor.encoding;
+    let encoding = descriptor.format_version;
     let manifest_no = payload.manifest_no;
     let manifest_key = metadata_manifest_object(&namespace_id, &manifest_no);
     let (_, bytes) = encode_namespace_manifest_json(payload)
@@ -1017,7 +1017,7 @@ async fn manifest_validation_rejects_unsupported_segment_encoding() {
             assert_eq!(
                 message,
                 format!(
-                    "metadata segment `{segment_id}` uses unsupported encoding `{encoding}`; a newer binary is required"
+                    "metadata segment `{segment_id}` uses unsupported format version `{encoding}`; a newer binary is required"
                 )
             );
         }

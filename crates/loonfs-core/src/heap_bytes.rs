@@ -920,7 +920,7 @@ mod tests {
                 segment_id: MetadataSegmentId::generate(),
                 checksum,
                 family: MetadataRowFamily::Inodes,
-                encoding: 1,
+                format_version: 1,
                 row_count: 1,
                 min_row_key: String::new(),
                 max_row_key: String::new(),

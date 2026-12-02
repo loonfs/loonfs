@@ -1518,9 +1518,9 @@ API request bodies also reject unknown fields (including nested ones) so a missp
 Versioning rules work by layer:
 
 - The owning envelope's `format_version` governs its entire payload, including nested objects and collection semantics. Payloads don't add a separate version field.
-- A metadata segment is its own object, versioned by its descriptor's `encoding` field, which covers both block layout ([Block-segment encoding](#a7-block-segment-encoding)) and row schemas ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). A manifest can mix segments of different encodings, and compaction migrates rewritten rows to the current output encoding. (The manifest's `format_version` governs the descriptor itself.)
+- A metadata segment is its own object, versioned by its descriptor's `format_version` field, which covers both block layout ([Block-segment encoding](#a7-block-segment-encoding)) and row schemas ([Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). A manifest can mix segments of different encodings, and compaction migrates rewritten rows to the current output encoding. (The manifest's `format_version` governs the descriptor itself.)
 - Because a `commit` row embeds its WAL commit deltas, the `commits` family's encoding bumps whenever the WAL delta vocabulary changes.
-- Extension segments are interpreted under their extension entry's `version` (see [Extensions](#124-extensions)).
+- Extension segments are interpreted under their extension entry's `format_version` (see [Extensions](#124-extensions)).
 - Strategy tags like `blob_v1` identify a closed content strategy and don't override the owning family's version.
 
 Once the stable format ships, any change to a field's name, presence, type, tag, encoding, or meaning (including adding a field) requires a new family version. Older binaries already reject unknown fields, and bumping the version lets them fail cleanly at the version check while telling newer binaries which shape to decode. Before the stable format ships, changes keep version 1 so newer binaries reject objects written by older pre-release builds (for example, manifests missing segment `checksum` fields).
@@ -1537,7 +1537,7 @@ An extension is an optional subsystem that maintains derived state from a namesp
 
 The manifest's `extensions` map keys each extension by name (1 to 64 lowercase ASCII letters, digits, or underscores, starting with a letter, such as `grep`). Each entry is a JSON object with three core-managed fields:
 
-- `version`: the extension format version governing the entry's remaining fields and segment rows.
+- `format_version`: the extension format version governing the entry's remaining fields and segment rows.
 - `change_no`: the entry's change number, a positive integer that counts the changes of the entry. An extension's first entry has change number 1, and each install of a change publishes the entry with the number one higher than the entry that it replaces. Every other publication copies the number with the entry, so two entries of one extension with the same change number in a namespace's manifests are the same entry (a tombstone keeps the number and empties the runs, and nothing builds on a tombstone). The field is required, so a manifest with an extension entry that an earlier pre-release build wrote without it doesn't decode (see [Strict decoding and evolution](#123-strict-decoding-and-evolution)), and this build can't read any of that namespace, its file metadata included. (That isn't the case of a missing extension, below: a build that doesn't have an extension still reads the core fields of its entry.)
 - `runs`: the extension's runs, each with `run_no`, `level`, and `segments` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)). No two runs of an entry have the same `run_no`, because a change keeps a run by its number. Core doesn't interpret `level` or the order of run numbers.
 
@@ -1553,7 +1553,7 @@ Core handles extension entries in three ways:
 - **Validation.** Core checks that run numbers and segment IDs within an entry are unique and that each descriptor has positive row counts, valid key ranges, and valid block handles. Core never opens extension segments.
 - **Collection.** Garbage collection deletes unreferenced extension segments under the segment rule in [Candidate and age rules](#113-candidate-and-age-rules) and leaves unrecognized keys under an extension's prefix alone.
 
-An extension's build result is a change of the entry, stated against the change number of the entry that the build started from. The result records the extension's name, the manifest that the build read (`planned_from`), that change number (absent when that manifest has no entry), and the entry after the change without its change number: its `version`, its other members, and its runs in list order. Each run is either kept, by its `run_no` alone, when the starting entry lists the run unchanged, or listed, when the run is new or its level or segments changed. A listed run has its `run_no`, its `level`, and its segments in list order, each either kept, by its `segment_id` alone, from the starting entry's run with the same `run_no`, or added, with its whole descriptor. A run of the starting entry that the result doesn't mention is removed. So the starting entry and the result determine the entry after the change, and the result's size follows the segments that the change adds and the runs that it touches, not the entry. For example, a change that adds one segment to the last of 40 runs of 100 segments each keeps 39 runs by their numbers, and lists the last run with 100 segment IDs and one descriptor. The result's outputs are its added segments, so the HEADs that check them need no manifest. The install takes the same checks as a compaction unit's (see [Streaming compaction](#104-streaming-compaction)). To install a result, the writer:
+An extension's build result is a change of the entry, stated against the change number of the entry that the build started from. The result records the extension's name, the manifest that the build read (`planned_from`), that change number (absent when that manifest has no entry), and the entry after the change without its change number: its `format_version`, its other members, and its runs in list order. Each run is either kept, by its `run_no` alone, when the starting entry lists the run unchanged, or listed, when the run is new or its level or segments changed. A listed run has its `run_no`, its `level`, and its segments in list order, each either kept, by its `segment_id` alone, from the starting entry's run with the same `run_no`, or added, with its whole descriptor. A run of the starting entry that the result doesn't mention is removed. So the starting entry and the result determine the entry after the change, and the result's size follows the segments that the change adds and the runs that it touches, not the entry. For example, a change that adds one segment to the last of 40 runs of 100 segments each keeps 39 runs by their numbers, and lists the last run with 100 segment IDs and one descriptor. The result's outputs are its added segments, so the HEADs that check them need no manifest. The install takes the same checks as a compaction unit's (see [Streaming compaction](#104-streaming-compaction)). To install a result, the writer:
 
 1. Sends one HEAD for each output, before the install takes its turn in the writer session's [publication lane](glossary.md#publication-lane). Each output's descriptor MUST record the namespace as the segment's owner, and the HEAD MUST find the segment with the stored checksum that the descriptor records and with a modification time. A kept segment gets no HEAD, because the manifest that the install builds on lists it, and a change that adds no segment (such as an enable or a disable) sends none.
 2. In its turn, checks the session's newest published manifest, which the install builds on. That manifest's entry MUST have the change number that the build started from (including both lacking an entry), and it MUST list every run that the result keeps and, in the run with the same `run_no`, every segment that the result keeps. The writer builds each listed run from that entry's descriptors of the kept segments and the result's descriptors of the added ones. Folds, compactions, and window changes copy the entry verbatim, so only another change of the entry fails the first check, and only a malformed result fails the second.
@@ -1600,14 +1600,14 @@ The five control object kinds are `snapshot`, `upload_session`, `upload_outcome`
 | --- | --- | --- | --- |
 | WAL object | `wal_object` | zstd-compressed CBOR envelope with CBOR payload bytes | 1 |
 | Namespace manifest | `manifest` | zstd-compressed JSON envelope with an inline JSON payload | 1 |
-| Metadata segment | No envelope | Block sections (see [A.7](#a7-block-segment-encoding)), containing the rows in [A.6](#a6-metadata-rows-and-row-keys) | 1, given by the segment descriptor's `encoding` |
+| Metadata segment | No envelope | Block sections (see [A.7](#a7-block-segment-encoding)), containing the rows in [A.6](#a6-metadata-rows-and-row-keys) | 1, given by the segment descriptor's `format_version` |
 | Snapshot record | `snapshot` | Uncompressed JSON | 1 |
 | Upload session record | `upload_session` | Uncompressed JSON | 1 |
 | Upload outcome record | `upload_outcome` | Uncompressed JSON | 1 |
 | Member entry | `pool_member` | Uncompressed JSON | 1 |
 | Manifest boundary | `boundary` | Uncompressed JSON | 1 |
 | Content object | No envelope | Immutable extent bytes | Not versioned. A layout lists the whole and span objects for a `blob_v1` chain prefix. |
-| Grep segment | No envelope | Block sections with grep rows | 1, given by the grep entry's `version` |
+| Grep segment | No envelope | Block sections with grep rows | 1, given by the grep entry's `format_version` |
 
 ### A.2 Envelope layout
 
@@ -1733,21 +1733,21 @@ Each metadata run has `run_no`, `run_seq`, `tier` (`delta` or `base`), and `segm
 | `segment_id` | Immutable generated segment ID. |
 | `checksum` | Full-object checksum in the store's algorithm (see [Content references and checksums](#a3-content-references-and-checksums)). |
 | `family` | Metadata row family. |
-| `encoding` | Required unsigned integer segment version covering block layout and row schemas (currently `1`). |
+| `format_version` | Required unsigned integer segment version covering block layout and row schemas (currently `1`). |
 | `row_count` | Positive number of stored rows. |
 | `min_row_key`, `max_row_key` | Inclusive key range. |
 | `index_block`, `filter_block` | Index and Bloom filter block handles. |
 | `filter_inline?` | Exact stored filter bytes encoded as lowercase hex. |
 | `extent_filter_block?` | Extent filter handle, present if and only if `family` is `content_layouts` (see [Block-segment encoding](#a7-block-segment-encoding)). |
 
-Each [extension entry](#124-extensions) has its `version`, its `change_no`, and its `runs` in order (`run_no`, `level`, and `segments`, with no `run_no` twice). Each extension segment descriptor contains:
+Each [extension entry](#124-extensions) has its `format_version`, its `change_no`, and its `runs` in order (`run_no`, `level`, and `segments`, with no `run_no` twice). Each extension segment descriptor contains:
 
 | Field | Meaning |
 | --- | --- |
 | `owner_namespace_id` | Namespace whose prefix stores the segment. |
 | `segment_id` | Immutable generated segment ID (`idx_` prefix). |
 | `checksum` | Full-object checksum in the store's algorithm (see [Content references and checksums](#a3-content-references-and-checksums)). |
-| `encoding` | Required unsigned integer segment version covering block layout (currently `1`). |
+| `format_version` | Required unsigned integer segment version covering block layout (currently `1`). |
 | `row_count` | Positive number of stored rows. |
 | `min_row_key`, `max_row_key` | Inclusive key range. |
 | `index_block`, `filter_block` | Index and Bloom filter block handles. |
@@ -2327,7 +2327,7 @@ The manifest's `grep` entry has five members:
 
 | Member | Meaning |
 | --- | --- |
-| `version` | Grep format version (`1`). |
+| `format_version` | Grep format version (`1`). |
 | `change_no` | The entry's change number, which core sets (see [Extensions](#124-extensions)). |
 | `status` | Lifecycle state and position fields (see [Index lifecycle](#d2-index-lifecycle)). |
 | `reorganize?` | In-progress reorganization state, if any. |

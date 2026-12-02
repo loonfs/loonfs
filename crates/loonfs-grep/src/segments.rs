@@ -24,7 +24,7 @@ use loonfs::MAX_PENDING_SEGMENT_BYTES;
 use loonfs_objectstore::keys::extension_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::hex::hex_decode_bytes;
-use loonfs_types::format::manifest::{ExtensionSegmentRef, EXTENSION_SEGMENT_ENCODING};
+use loonfs_types::format::manifest::{ExtensionSegmentRef, EXTENSION_SEGMENT_FORMAT_VERSION};
 use loonfs_types::format::segment_blocks::{
     decode_filter_block, index_blocks_for_key_range, key_range_may_intersect, DecodedDataBlock,
     SegmentBlocksBuilder, SegmentFilter, SegmentIndexEntry, DEFAULT_TARGET_SEGMENT_BYTES,
@@ -232,7 +232,7 @@ fn prepare_segment(
         owner_namespace_id: owner.clone(),
         segment_id: IndexSegmentId::generate(),
         checksum: Checksum::compute(algorithm, &built.bytes),
-        encoding: EXTENSION_SEGMENT_ENCODING,
+        format_version: EXTENSION_SEGMENT_FORMAT_VERSION,
         row_count: built.row_count,
         min_row_key: built.min_row_key,
         max_row_key: built.max_row_key,

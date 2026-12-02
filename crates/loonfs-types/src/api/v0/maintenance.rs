@@ -217,8 +217,8 @@ pub enum InstallBuild {
         #[cfg_attr(feature = "openapi", schema(nullable = false))]
         started_from_change_no: Option<ExtensionChangeNo>,
         /// The version of the extension's format of the entry after the change.
-        version: u32,
-        /// The entry's members after the change other than `version`, `change_no` and `runs`,
+        format_version: u32,
+        /// The entry's members after the change other than `format_version`, `change_no` and `runs`,
         /// which only the extension interprets.
         #[cfg_attr(feature = "openapi", schema(value_type = Object))]
         state: serde_json::Map<String, serde_json::Value>,
@@ -1009,7 +1009,7 @@ mod tests {
             "segment_id": segment_id,
             "checksum": {"algorithm": "crc64nvme", "value": "11c3e7e0ee02a4d1"},
             "family": "revisions",
-            "encoding": 1,
+            "format_version": 1,
             "row_count": 16,
             "min_row_key": "a",
             "max_row_key": "b",
@@ -1043,7 +1043,7 @@ mod tests {
             "planned_from": planned_from,
             "name": "grep",
             "started_from_change_no": 4,
-            "version": 1,
+            "format_version": 1,
             "state": {"status": "backfilling"},
             "runs": [
                 {"kind": "kept", "run_no": 2},
@@ -1054,7 +1054,7 @@ mod tests {
                         "owner_namespace_id": "demo",
                         "segment_id": "idx_3s0drmj8em84yb4mnetqkz2j0x",
                         "checksum": {"algorithm": "crc64nvme", "value": "11c3e7e0ee02a4d1"},
-                        "encoding": 1,
+                        "format_version": 1,
                         "row_count": 16,
                         "min_row_key": "a",
                         "max_row_key": "b",
@@ -1072,7 +1072,7 @@ mod tests {
             "kind": "extension",
             "planned_from": planned_from,
             "name": "grep",
-            "version": 1,
+            "format_version": 1,
             "state": {},
             "runs": []
         }});
