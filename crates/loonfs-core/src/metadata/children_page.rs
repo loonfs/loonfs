@@ -28,7 +28,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataViewSession<'a, 'store, S> {
     /// Lists up to `limit` visible children of `parent_inode_id` after
     /// `start_after_name_key`, in name-key order.
     ///
-    /// The scan reads the parent's `direntry_binds` rows in key order. Each
+    /// The scan reads the parent's `direntry_bindings` rows in key order. Each
     /// edge's rows run newest first, so the scan takes an edge's first row at
     /// or below the session's sequence as the edge's value, and then seeks
     /// past the edge's older rows. A bound value is a child, and an unbound
@@ -95,7 +95,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataViewSession<'a, 'store, S> {
         let mut refill = |lower_bound: String| {
             counters.scan_range_page_calls = counters.scan_range_page_calls.saturating_add(1);
             async move {
-                let rows = manifest_index::direntry_binds_page(
+                let rows = manifest_index::direntry_bindings_page(
                     segments,
                     parent_inode_id,
                     &lower_bound,

@@ -133,7 +133,7 @@ impl MetadataState {
         name_key: &NameKey,
         base_seq: CommitSeq,
     ) -> Option<DirentryBindingRecord> {
-        self.direntry_binds
+        self.direntry_bindings
             .iter()
             .filter(|direntry| {
                 direntry.parent_inode_id == parent_inode_id
@@ -217,7 +217,7 @@ impl MetadataState {
         child_inode_id: InodeId,
         base_seq: CommitSeq,
     ) -> Option<DirentryBindingRecord> {
-        self.direntry_binds
+        self.direntry_bindings
             .iter()
             .filter(|direntry| {
                 direntry.child_inode_id == child_inode_id

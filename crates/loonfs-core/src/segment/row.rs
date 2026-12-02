@@ -25,22 +25,22 @@ pub(crate) fn manifest_rows_for_family(
             .cloned()
             .map(MetadataRow::Inode)
             .collect::<Vec<_>>(),
-        MetadataRowFamily::DirentryBinds => metadata_state
-            .direntry_binds()
+        MetadataRowFamily::DirentryBindings => metadata_state
+            .direntry_bindings()
             .iter()
             .cloned()
             .map(MetadataRow::DirentryBinding)
             .collect::<Vec<_>>(),
         // The child index stores the binding events, without the slot
         // index's summary rows.
-        MetadataRowFamily::DirentryChildBinds => metadata_state
-            .direntry_binds()
+        MetadataRowFamily::DirentryBindingsByChild => metadata_state
+            .direntry_bindings()
             .iter()
             .filter(|binding| binding.is_binding_event())
             .cloned()
             .map(MetadataRow::DirentryBinding)
             .collect::<Vec<_>>(),
-        MetadataRowFamily::Revisions => metadata_state
+        MetadataRowFamily::FileRevisions => metadata_state
             .revisions()
             .iter()
             .cloned()
@@ -82,13 +82,13 @@ pub(crate) fn manifest_rows_for_family(
             .flat_map(MergeIndexRecord::from_commit)
             .map(MetadataRow::Merge)
             .collect::<Vec<_>>(),
-        MetadataRowFamily::Attributes => metadata_state
+        MetadataRowFamily::AttributesRevisions => metadata_state
             .attributes_revisions()
             .iter()
             .cloned()
             .map(MetadataRow::AttributesRevision)
             .collect::<Vec<_>>(),
-        MetadataRowFamily::Access => metadata_state
+        MetadataRowFamily::AccessRevisions => metadata_state
             .access_revisions()
             .iter()
             .cloned()

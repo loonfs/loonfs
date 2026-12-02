@@ -112,7 +112,7 @@ async fn a_cold_diff_reads_a_revisions_segment_in_a_few_data_gets() {
             .runs
             .iter()
             .flat_map(|run| &run.segments)
-            .filter(|segment| segment.family == MetadataRowFamily::Revisions)
+            .filter(|segment| segment.family == MetadataRowFamily::FileRevisions)
             .map(|segment| {
                 (
                     metadata_segment_object_key(segment),

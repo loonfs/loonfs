@@ -1118,7 +1118,7 @@ async fn fork_namespace_reads_inherited_content_and_isolates_metadata() {
         match report {
             loonfs_core::CompactionUnitOutcome::NotNeeded => break,
             loonfs_core::CompactionUnitOutcome::Published { group, .. } => {
-                revisions_compacted |= group == loonfs_types::MetadataFamilyGroup::Revisions;
+                revisions_compacted |= group == loonfs_types::MetadataFamilyGroup::FileRevisions;
             }
             other => panic!("expected bounded compaction, got {other:?}"),
         }
@@ -1442,7 +1442,7 @@ async fn fork_namespace_rejects_corrupt_source_manifest_descriptors() {
     // child-index rows.
     manifest.runs.iter_mut().for_each(|run| {
         run.segments
-            .retain(|descriptor| descriptor.family != MetadataRowFamily::DirentryBinds);
+            .retain(|descriptor| descriptor.family != MetadataRowFamily::DirentryBindings);
     });
     let manifest = loonfs_types::format::manifest::encode_namespace_manifest_json(manifest)
         .expect("rebuild manifest checksum")

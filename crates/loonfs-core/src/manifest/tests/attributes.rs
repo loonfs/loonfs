@@ -50,8 +50,8 @@ fn state_from_attributes(records: Vec<AttributesRevisionRecord>) -> MetadataStat
 
 fn attribute_rows(state: &MetadataState) -> BTreeMap<ApiMetadataRowFamily, Vec<MetadataRow>> {
     BTreeMap::from([(
-        ApiMetadataRowFamily::Attributes,
-        manifest_rows_for_family(state, ApiMetadataRowFamily::Attributes),
+        ApiMetadataRowFamily::AttributesRevisions,
+        manifest_rows_for_family(state, ApiMetadataRowFamily::AttributesRevisions),
     )])
 }
 
@@ -59,7 +59,7 @@ fn kept_revisions(
     rows_by_family: &BTreeMap<ApiMetadataRowFamily, Vec<MetadataRow>>,
 ) -> Vec<(u128, u64)> {
     rows_by_family
-        .get(&ApiMetadataRowFamily::Attributes)
+        .get(&ApiMetadataRowFamily::AttributesRevisions)
         .expect("family rows")
         .iter()
         .map(|row| match row {
@@ -98,7 +98,7 @@ fn the_compaction_keeps_every_revision_above_the_floor_and_the_newest_at_it() {
     let mut rows_by_family = attribute_rows(&state);
 
     compact_rows_with_retention(
-        MetadataFamilyGroup::Attributes,
+        MetadataFamilyGroup::AttributesRevisions,
         &mut rows_by_family,
         CommitSeq(6),
     )
@@ -130,14 +130,14 @@ fn the_compaction_keeps_a_latest_empty_revision() {
     let mut rows_by_family = attribute_rows(&state);
 
     compact_rows_with_retention(
-        MetadataFamilyGroup::Attributes,
+        MetadataFamilyGroup::AttributesRevisions,
         &mut rows_by_family,
         CommitSeq(9),
     )
     .expect("compact attributes");
 
     let kept = rows_by_family
-        .remove(&ApiMetadataRowFamily::Attributes)
+        .remove(&ApiMetadataRowFamily::AttributesRevisions)
         .expect("family rows");
     assert_matches!(
         kept.as_slice(),
@@ -173,7 +173,7 @@ async fn a_published_segment_answers_at_the_sequence_the_read_asks_for() {
     .expect("build segments");
     let attribute_segments = segments
         .iter()
-        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::Attributes)
+        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::AttributesRevisions)
         .expect("the fold writes the attribute family")
         .segments
         .clone();
@@ -249,7 +249,7 @@ async fn wide_attribute_rows_roll_segments_by_bytes_and_preserve_every_row() {
             .map(|inode| attributes_record(InodeId(inode), 1, 1, &entries))
             .collect(),
     );
-    let expected = manifest_rows_for_family(&state, ApiMetadataRowFamily::Attributes);
+    let expected = manifest_rows_for_family(&state, ApiMetadataRowFamily::AttributesRevisions);
 
     for target_bytes in [1, 128 * 1024] {
         let policy = MetadataRunPolicy {
@@ -265,7 +265,7 @@ async fn wide_attribute_rows_roll_segments_by_bytes_and_preserve_every_row() {
         .expect("write byte-bounded segments");
         let family = families
             .iter()
-            .find(|family| family.family == ApiMetadataRowFamily::Attributes)
+            .find(|family| family.family == ApiMetadataRowFamily::AttributesRevisions)
             .expect("attribute family");
         assert!(
             family.segments.len() >= 10,

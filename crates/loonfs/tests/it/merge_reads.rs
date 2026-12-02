@@ -17,7 +17,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 /// Checks that a cold merge reads a fork's `inodes` and
-/// `direntry_child_binds` segments in refills of many blocks.
+/// `direntry_bindings_by_child` segments in refills of many blocks.
 ///
 /// The fork creates 20,000 directories in path order, 500 directories in
 /// each commit. After compaction, most of the directories' inode rows fill one
@@ -126,7 +126,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
         .filter(|segment| {
             matches!(
                 segment.family,
-                MetadataRowFamily::Inodes | MetadataRowFamily::DirentryChildBinds
+                MetadataRowFamily::Inodes | MetadataRowFamily::DirentryBindingsByChild
             )
         })
         .map(|segment| {
@@ -145,7 +145,7 @@ async fn a_cold_merge_reads_a_forks_inode_and_binding_segments_in_a_few_data_get
             .collect::<BTreeSet<_>>(),
         BTreeSet::from([
             MetadataRowFamily::Inodes,
-            MetadataRowFamily::DirentryChildBinds
+            MetadataRowFamily::DirentryBindingsByChild
         ]),
         "each family has a segment too large to fetch whole: {large_segments:?}"
     );

@@ -310,16 +310,16 @@ async fn forks_start_activity_at_zero_and_inherit_the_selected_snapshot_footprin
         layout.segments_by_family,
         BTreeMap::from([
             (MetadataRowFamily::Inodes, 1),
-            (MetadataRowFamily::DirentryBinds, 2),
-            (MetadataRowFamily::DirentryChildBinds, 1),
-            (MetadataRowFamily::Revisions, 2),
+            (MetadataRowFamily::DirentryBindings, 2),
+            (MetadataRowFamily::DirentryBindingsByChild, 1),
+            (MetadataRowFamily::FileRevisions, 2),
             (MetadataRowFamily::Tombstones, 0),
             (MetadataRowFamily::Trash, 0),
             (MetadataRowFamily::CommitReceipts, 2),
             (MetadataRowFamily::Commits, 2),
             (MetadataRowFamily::ContentLayouts, 2),
-            (MetadataRowFamily::Attributes, 0),
-            (MetadataRowFamily::Access, 0),
+            (MetadataRowFamily::AttributesRevisions, 0),
+            (MetadataRowFamily::AccessRevisions, 0),
             (MetadataRowFamily::Merges, 0),
         ])
     );

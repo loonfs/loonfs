@@ -202,7 +202,7 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
                 && run
                     .segments
                     .iter()
-                    .any(|descriptor| descriptor.family == MetadataRowFamily::DirentryBinds)
+                    .any(|descriptor| descriptor.family == MetadataRowFamily::DirentryBindings)
         })
         .map(|run| run.run_seq)
         .collect();
@@ -340,12 +340,12 @@ async fn cold_stat_pays_no_per_run_filter_fetches() {
         let name_key = NameKey::for_display_name(&DisplayName::parse(name).expect("name"));
         segments_admitting(
             &batches[binding_run + 1..],
-            MetadataRowFamily::DirentryBinds,
+            MetadataRowFamily::DirentryBindings,
             &lookup_keys::direntry_bind_prefix(directory, &name_key),
             &lookup_keys::direntry_bind_probe(directory, &name_key),
         ) + segments_admitting(
             &batches[revision_run + 1..],
-            MetadataRowFamily::Revisions,
+            MetadataRowFamily::FileRevisions,
             &lookup_keys::revision_prefix(inode_id),
             &lookup_keys::revision_probe(inode_id),
         )

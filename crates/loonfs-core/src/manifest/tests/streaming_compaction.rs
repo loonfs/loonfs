@@ -689,7 +689,7 @@ async fn a_unit_and_its_split_pieces_reach_the_same_rows() {
     // The format gives every binding event exactly one reverse row, and the
     // slot index's summary rows have none. The two families are decided in
     // different passes here, so this is what says they stayed in lockstep.
-    let binding_events = compacted[&ApiMetadataRowFamily::DirentryBinds]
+    let binding_events = compacted[&ApiMetadataRowFamily::DirentryBindings]
         .iter()
         .filter(|row| {
             matches!(row, MetadataRow::DirentryBinding(binding) if binding.is_binding_event())
@@ -697,7 +697,7 @@ async fn a_unit_and_its_split_pieces_reach_the_same_rows() {
         .count();
     assert_eq!(
         binding_events,
-        compacted[&ApiMetadataRowFamily::DirentryChildBinds].len(),
+        compacted[&ApiMetadataRowFamily::DirentryBindingsByChild].len(),
     );
     assert_eq!(
         result.rows_written,
@@ -908,7 +908,7 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
     }
 
     for group in [
-        MetadataFamilyGroup::Revisions,
+        MetadataFamilyGroup::FileRevisions,
         MetadataFamilyGroup::ContentLayouts,
     ] {
         let before = group_rows_of_current_manifest(&store, &namespace_id, group).await;
@@ -938,10 +938,10 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
             let revisions = group_rows_of_current_manifest(
                 &store,
                 &namespace_id,
-                MetadataFamilyGroup::Revisions,
+                MetadataFamilyGroup::FileRevisions,
             )
             .await;
-            for revision in &revisions[&ApiMetadataRowFamily::Revisions] {
+            for revision in &revisions[&ApiMetadataRowFamily::FileRevisions] {
                 let MetadataRow::FileRevision(revision) = revision else {
                     panic!("revision")
                 };
@@ -952,7 +952,7 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
             assert!(result.rows_written <= result.rows_read);
             continue;
         }
-        let kept: Vec<(InodeId, u64)> = after[&ApiMetadataRowFamily::Revisions]
+        let kept: Vec<(InodeId, u64)> = after[&ApiMetadataRowFamily::FileRevisions]
             .iter()
             .map(|row| match row {
                 MetadataRow::FileRevision(revision) => (revision.inode_id, revision.revision_no.0),
@@ -970,9 +970,9 @@ async fn compaction_keeps_retained_revisions_and_their_layouts() {
              and the file in the trash keeps its newest"
         );
         assert!(
-            after[&ApiMetadataRowFamily::Revisions]
+            after[&ApiMetadataRowFamily::FileRevisions]
                 .iter()
-                .all(|row| before[&ApiMetadataRowFamily::Revisions].contains(row)),
+                .all(|row| before[&ApiMetadataRowFamily::FileRevisions].contains(row)),
             "kept rows are input rows, unchanged"
         );
         assert_eq!((result.rows_read, result.rows_written), (8, 4));
@@ -1034,7 +1034,7 @@ async fn a_repeated_revision_row_key_is_refused() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let context = test_context();
     seed_bindings_workload(&store, &namespace_id).await;
-    let group = MetadataFamilyGroup::Revisions;
+    let group = MetadataFamilyGroup::FileRevisions;
 
     // Compact everything into one base run, then repeat one revision.
     crate::test_support::NamespaceFixture::new(
@@ -1052,12 +1052,12 @@ async fn a_repeated_revision_row_key_is_refused() {
         .manifest()
         .clone();
     let rows = group_rows_of_current_manifest(&store, &namespace_id, group).await;
-    let repeated = rows[&ApiMetadataRowFamily::Revisions]
+    let repeated = rows[&ApiMetadataRowFamily::FileRevisions]
         .first()
         .expect("the namespace has revisions")
         .clone();
-    let duplicated_key = repeated.row_key_for_family(ApiMetadataRowFamily::Revisions);
-    let family = ApiMetadataRowFamily::Revisions;
+    let duplicated_key = repeated.row_key_for_family(ApiMetadataRowFamily::FileRevisions);
+    let family = ApiMetadataRowFamily::FileRevisions;
     let mut family_rows = rows[&family].clone();
     family_rows.push(repeated);
     rewrite_base_segment(&store, &namespace_id, &mut manifest, family, family_rows).await;
@@ -1334,11 +1334,11 @@ async fn install_synthetic_bindings_base(
     let base_run_no = base_run.run_no;
     let mut rows_by_family = BTreeMap::from([
         (
-            ApiMetadataRowFamily::DirentryBinds,
+            ApiMetadataRowFamily::DirentryBindings,
             [binds.clone(), unbinds.clone()].concat(),
         ),
         (
-            ApiMetadataRowFamily::DirentryChildBinds,
+            ApiMetadataRowFamily::DirentryBindingsByChild,
             [binds, unbinds].concat(),
         ),
     ]);
@@ -1681,7 +1681,7 @@ async fn attribute_compaction_inputs(
             ..crate::test_support::namespace_store(store, namespace_id)
         }
         .build_manifest_segments_from_rows(|family| {
-            if family == ApiMetadataRowFamily::Attributes {
+            if family == ApiMetadataRowFamily::AttributesRevisions {
                 rows.take().expect("one attributes family")
             } else {
                 Vec::new()
@@ -1700,7 +1700,7 @@ async fn attribute_compaction_inputs(
             segments,
         });
     }
-    sequential.sort_by_key(|row| row.row_key_for_family(ApiMetadataRowFamily::Attributes));
+    sequential.sort_by_key(|row| row.row_key_for_family(ApiMetadataRowFamily::AttributesRevisions));
     (runs, sequential)
 }
 
@@ -1714,7 +1714,7 @@ async fn a_compaction_reads_byte_sized_spans_concurrently_within_its_configured_
     let directory = tempdir().expect("directory");
     let local = LocalFsStore::new(directory.path()).expect("store");
     let namespace_id = NamespaceId::parse("byte-compaction").expect("namespace");
-    let group = MetadataFamilyGroup::Attributes;
+    let group = MetadataFamilyGroup::AttributesRevisions;
     let (runs, sequential) = attribute_compaction_inputs(&local, &namespace_id, 3, 2_400).await;
     let mut indexes = BTreeMap::new();
     let mut expected_gets = 0;
@@ -1808,7 +1808,7 @@ async fn a_compaction_reads_byte_sized_spans_concurrently_within_its_configured_
     let mut iterators: Vec<_> = (0..64)
         .map(|_| {
             MetadataSegmentRowIterator::metadata(
-                ApiMetadataRowFamily::Attributes,
+                ApiMetadataRowFamily::AttributesRevisions,
                 CommitSeq(3),
                 vec![descriptor.clone()],
             )
@@ -1853,7 +1853,7 @@ async fn a_compaction_reads_each_small_input_segment_whole_in_one_get() {
     let directory = tempdir().expect("directory");
     let local = LocalFsStore::new(directory.path()).expect("store");
     let namespace_id = NamespaceId::parse("small-segments").expect("namespace");
-    let group = MetadataFamilyGroup::Attributes;
+    let group = MetadataFamilyGroup::AttributesRevisions;
     let (runs, sequential) = attribute_compaction_inputs(&local, &namespace_id, 3, 20).await;
     let object_bytes: BTreeMap<String, u64> = runs
         .iter()
@@ -1911,7 +1911,7 @@ async fn a_compaction_reads_a_large_input_segment_index_then_data() {
     let directory = tempdir().expect("directory");
     let local = LocalFsStore::new(directory.path()).expect("store");
     let namespace_id = NamespaceId::parse("large-segment").expect("namespace");
-    let group = MetadataFamilyGroup::Attributes;
+    let group = MetadataFamilyGroup::AttributesRevisions;
     let (runs, sequential) = attribute_compaction_inputs(&local, &namespace_id, 1, 100).await;
     let descriptors: Vec<_> = group_run_descriptors(&runs[0], group).cloned().collect();
     let [descriptor] = descriptors.as_slice() else {
@@ -2044,7 +2044,7 @@ async fn one_wide_directory_streams_a_row_at_a_time() {
     // How many rows the widest directory holds, so the test covers a
     // directory that spans several small segments.
     let mut rows_per_parent = BTreeMap::<InodeId, usize>::new();
-    for row in &before[&ApiMetadataRowFamily::DirentryBinds] {
+    for row in &before[&ApiMetadataRowFamily::DirentryBindings] {
         if let MetadataRow::DirentryBinding(binding) = row {
             *rows_per_parent.entry(binding.parent_inode_id).or_default() += 1;
         }
@@ -3201,7 +3201,7 @@ async fn layout_compactions_prune_absent_chains_only_at_the_base_even_past_the_f
     let mut basis = VerifiedMetadataSegments::from_runs(&store, &cache, runs.clone());
     basis.manifest = Arc::new(manifest);
     let revision_key = metadata_segment_object_key(
-        group_run_descriptors(&runs[0], MetadataFamilyGroup::Revisions)
+        group_run_descriptors(&runs[0], MetadataFamilyGroup::FileRevisions)
             .next()
             .expect("revision segment"),
     );
@@ -3213,7 +3213,7 @@ async fn layout_compactions_prune_absent_chains_only_at_the_base_even_past_the_f
                 for family in &mut run.segments {
                     // 200 million IDs take the whole 64 MiB at about
                     // 2.7 bits per ID.
-                    if family.family == ApiMetadataRowFamily::Revisions {
+                    if family.family == ApiMetadataRowFamily::FileRevisions {
                         family.segments[0].row_count = 200_000_000;
                     }
                 }

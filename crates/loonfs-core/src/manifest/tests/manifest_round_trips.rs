@@ -196,7 +196,7 @@ async fn manifest_round_trip_preserves_unbound_values() {
     assert_eq!(
         before
             .metadata_state
-            .direntry_binds()
+            .direntry_bindings()
             .iter()
             .filter(|binding| !binding.is_bound())
             .count(),
@@ -214,8 +214,8 @@ async fn manifest_round_trip_preserves_unbound_values() {
         .expect("materialization after");
 
     assert_eq!(
-        after.metadata_state.direntry_binds(),
-        before.metadata_state.direntry_binds()
+        after.metadata_state.direntry_bindings(),
+        before.metadata_state.direntry_bindings()
     );
     assert!(metadata_states_equivalent(
         &before.metadata_state,
@@ -727,13 +727,13 @@ async fn manifest_base_run_segments_have_sorted_segment_coverage() {
     let base = base_tier(&materialized.manifest);
     let revisions = base
         .iter()
-        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::Revisions)
+        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::FileRevisions)
         .expect("revision segments");
     assert!(revisions.segments.len() >= 3);
 
     let direntries = base
         .iter()
-        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::DirentryBinds)
+        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::DirentryBindings)
         .expect("direntry segments");
     assert!(
         direntries.segments.len() >= 3,

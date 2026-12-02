@@ -17,7 +17,7 @@ use super::step::{CompactionUnitOutcome, MaintenanceCancellation};
 use crate::bloom_filter::BloomFilter;
 use crate::error::{CoreError, Result};
 use crate::limits::{DIRECTORY_PAGE_RAW_SCAN_LIMIT, MAX_KEPT_INODE_WALK_DEPTH};
-use crate::metadata::manifest_index::{direntry_binds_page, slot_edge_end, trash_rows_page};
+use crate::metadata::manifest_index::{direntry_bindings_page, slot_edge_end, trash_rows_page};
 use crate::metadata::{DirentryBindingRecord, TrashRecord};
 use crate::segment::runs::MetadataFamilyGroup;
 use crate::segment::scan::VerifiedMetadataSegments;
@@ -84,9 +84,9 @@ fn filter_key(inode_id: InodeId) -> [u8; 16] {
 fn removes_hidden_rows(group: MetadataFamilyGroup) -> bool {
     match group {
         MetadataFamilyGroup::Inodes
-        | MetadataFamilyGroup::Revisions
-        | MetadataFamilyGroup::Attributes
-        | MetadataFamilyGroup::Access
+        | MetadataFamilyGroup::FileRevisions
+        | MetadataFamilyGroup::AttributesRevisions
+        | MetadataFamilyGroup::AccessRevisions
         | MetadataFamilyGroup::Tombstones
         | MetadataFamilyGroup::Bindings => true,
         MetadataFamilyGroup::Trash
@@ -409,7 +409,7 @@ impl<S: ObjectStore + ?Sized> KeptInodeWalk<'_, '_, S> {
         lower_bound: &str,
     ) -> Result<(VecDeque<(String, DirentryBindingRecord)>, Option<String>)> {
         let rows =
-            direntry_binds_page(&self.segments, directory, lower_bound, KEPT_INODE_SCAN_ROWS)
+            direntry_bindings_page(&self.segments, directory, lower_bound, KEPT_INODE_SCAN_ROWS)
                 .await?;
         let resume_at = rows
             .last()

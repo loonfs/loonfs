@@ -77,7 +77,7 @@ pub(super) async fn rewrite_manifest_segment(
 fn assert_child_index_mismatch<T>(result: Result<T, ManifestLoadError>) {
     match result {
         Err(ManifestLoadError::SegmentDescriptorMismatch { message, .. }) => {
-            assert!(message.contains("direntry_child_binds index"));
+            assert!(message.contains("direntry_bindings_by_child index"));
         }
         Err(other) => panic!("expected child index mismatch, got {other:?}"),
         Ok(_) => panic!("expected child index mismatch"),
@@ -323,7 +323,7 @@ async fn a_base_rebuild_drops_what_the_floor_covers_and_keeps_what_it_does_not()
 
     let revisions = manifest_rows_for_family(
         &materialized.metadata_state,
-        ApiMetadataRowFamily::Revisions,
+        ApiMetadataRowFamily::FileRevisions,
     );
     let kept = |body: &[u8]| {
         let checksum = Checksum::crc64nvme(body);
@@ -349,7 +349,7 @@ async fn a_base_rebuild_drops_what_the_floor_covers_and_keeps_what_it_does_not()
 
     let binds = manifest_rows_for_family(
         &materialized.metadata_state,
-        ApiMetadataRowFamily::DirentryBinds,
+        ApiMetadataRowFamily::DirentryBindings,
     );
     assert!(!binds.iter().any(|row| matches!(
         row,
@@ -357,7 +357,7 @@ async fn a_base_rebuild_drops_what_the_floor_covers_and_keeps_what_it_does_not()
     )));
     assert!(materialized
         .metadata_state
-        .direntry_binds()
+        .direntry_bindings()
         .iter()
         .all(|binding| binding.is_bound()));
 
@@ -422,19 +422,22 @@ fn drop_pass_keeps_the_floor_visible_binding_across_a_later_rename() {
     // bind at seq 1 is visible at the floor (1); the rename that supersedes
     // it happens above the floor, so bind, unbind, and replacement all stay.
     rows.insert(
-        ApiMetadataRowFamily::DirentryBinds,
+        ApiMetadataRowFamily::DirentryBindings,
         vec![bind(1, 0), unbind(2), bind(2, 1)],
     );
     rows.insert(
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
         vec![bind(1, 0), unbind(2), bind(2, 1)],
     );
 
     compact_rows_with_retention(MetadataFamilyGroup::Bindings, &mut rows, CommitSeq(1))
         .expect("drop");
 
-    assert_eq!(rows[&ApiMetadataRowFamily::DirentryBinds].len(), 3);
-    assert_eq!(rows[&ApiMetadataRowFamily::DirentryChildBinds].len(), 3);
+    assert_eq!(rows[&ApiMetadataRowFamily::DirentryBindings].len(), 3);
+    assert_eq!(
+        rows[&ApiMetadataRowFamily::DirentryBindingsByChild].len(),
+        3
+    );
 }
 
 #[test]
@@ -483,11 +486,11 @@ fn drop_pass_resolves_same_seq_rebinds_by_delta_index() {
     });
     let mut rows = BTreeMap::new();
     rows.insert(
-        ApiMetadataRowFamily::DirentryBinds,
+        ApiMetadataRowFamily::DirentryBindings,
         vec![bind(0), unbind.clone(), bind(2)],
     );
     rows.insert(
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
         vec![bind(0), unbind.clone(), bind(2)],
     );
 
@@ -497,8 +500,8 @@ fn drop_pass_resolves_same_seq_rebinds_by_delta_index() {
     // Only the delta-2 rebind (the slot's latest) survives; the superseded
     // delta-0 bind and its spent unbind marker are gone from both families.
     for family in [
-        ApiMetadataRowFamily::DirentryBinds,
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::DirentryBindings,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
     ] {
         let kept = &rows[&family];
         assert_eq!(kept.len(), 1);
@@ -551,10 +554,10 @@ async fn manifest_load_rejects_a_child_index_with_more_rows_than_the_slot_index(
             .map(|descriptor| descriptor.row_count)
             .sum::<u64>()
     };
-    let slot_rows = rows_of(&payload, ApiMetadataRowFamily::DirentryBinds);
+    let slot_rows = rows_of(&payload, ApiMetadataRowFamily::DirentryBindings);
     assert_eq!(
         slot_rows,
-        rows_of(&payload, ApiMetadataRowFamily::DirentryChildBinds) + 1
+        rows_of(&payload, ApiMetadataRowFamily::DirentryBindingsByChild) + 1
     );
 
     // Tamper only the descriptor's row_count for the child-bind index
@@ -563,7 +566,7 @@ async fn manifest_load_rejects_a_child_index_with_more_rows_than_the_slot_index(
         .runs
         .iter_mut()
         .flat_map(|run| &mut run.segments)
-        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryChildBinds)
+        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBindingsByChild)
         .expect("child-bind index descriptor");
     descriptor.row_count += 2;
     let manifest_number = payload.manifest_no;
@@ -670,7 +673,7 @@ async fn manifest_rejects_segment_whose_index_fails_its_descriptor_checksum() {
         .iter_mut()
         .filter(|run| run.tier == RunTier::Base)
         .flat_map(|run| &mut run.segments)
-        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::Revisions)
+        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::FileRevisions)
         .expect("revision metadata file");
     // The descriptor is the only description of a segment; its index CRC
     // is what binds the manifest to the object's exact bytes.
@@ -823,12 +826,12 @@ async fn manifest_rejects_child_bind_index_that_diverges_from_canonical_binds() 
     let manifest = materialized.manifest;
     let mut child_index_rows = manifest_rows_for_family(
         &materialized.metadata_state,
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
     );
     assert!(child_index_rows.len() >= 2);
     child_index_rows[0] = child_index_rows[1].clone();
     child_index_rows
-        .sort_by_key(|row| row.row_key_for_family(ApiMetadataRowFamily::DirentryChildBinds));
+        .sort_by_key(|row| row.row_key_for_family(ApiMetadataRowFamily::DirentryBindingsByChild));
 
     let mut payload = manifest.payload().clone();
     let child_descriptor = payload
@@ -836,13 +839,13 @@ async fn manifest_rejects_child_bind_index_that_diverges_from_canonical_binds() 
         .iter_mut()
         .filter(|run| run.tier == RunTier::Base)
         .flat_map(|run| &mut run.segments)
-        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryChildBinds)
+        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBindingsByChild)
         .expect("child bind metadata file");
     rewrite_manifest_segment(
         &store,
         &namespace_id,
         payload.head_seq,
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
         child_descriptor,
         child_index_rows,
         default_target_block_bytes(),

@@ -55,7 +55,7 @@ async fn a_byte_budgeted_cache_admits_wide_scans_and_holds_to_its_budget() {
 
     let revisions = segments
         .scan_range(
-            ApiMetadataRowFamily::Revisions,
+            ApiMetadataRowFamily::FileRevisions,
             "revision-",
             string_prefix_upper_bound("revision-").as_deref(),
             usize::MAX,
@@ -84,7 +84,7 @@ async fn a_byte_budgeted_cache_admits_wide_scans_and_holds_to_its_budget() {
     store.reset();
     let repeated = fresh_segments
         .scan_range(
-            ApiMetadataRowFamily::Revisions,
+            ApiMetadataRowFamily::FileRevisions,
             "revision-",
             string_prefix_upper_bound("revision-").as_deref(),
             usize::MAX,
@@ -110,7 +110,7 @@ async fn a_byte_budgeted_cache_admits_wide_scans_and_holds_to_its_budget() {
     let before_range = cache.stats();
     let page = segments
         .scan_range(
-            ApiMetadataRowFamily::DirentryBinds,
+            ApiMetadataRowFamily::DirentryBindings,
             &lower_bound,
             upper_bound.as_deref(),
             8,
@@ -136,7 +136,7 @@ async fn a_byte_budgeted_cache_admits_wide_scans_and_holds_to_its_budget() {
     store.reset();
     let repeated_page = fresh_segments
         .scan_range(
-            ApiMetadataRowFamily::DirentryBinds,
+            ApiMetadataRowFamily::DirentryBindings,
             &lower_bound,
             upper_bound.as_deref(),
             8,
@@ -219,7 +219,7 @@ async fn concurrent_scans_share_one_fetch_per_segment() {
     store.reset();
     let solo = solo_segments
         .scan_range(
-            ApiMetadataRowFamily::Revisions,
+            ApiMetadataRowFamily::FileRevisions,
             "revision-",
             string_prefix_upper_bound("revision-").as_deref(),
             usize::MAX,
@@ -255,7 +255,7 @@ async fn concurrent_scans_share_one_fetch_per_segment() {
     let upper_bound = string_prefix_upper_bound("revision-");
     let (first, second) = tokio::join!(
         first_segments.scan_range(
-            ApiMetadataRowFamily::Revisions,
+            ApiMetadataRowFamily::FileRevisions,
             "revision-",
             upper_bound.as_deref(),
             usize::MAX,
@@ -263,7 +263,7 @@ async fn concurrent_scans_share_one_fetch_per_segment() {
             scan::BlocksPerRefill::One
         ),
         second_segments.scan_range(
-            ApiMetadataRowFamily::Revisions,
+            ApiMetadataRowFamily::FileRevisions,
             "revision-",
             upper_bound.as_deref(),
             usize::MAX,
@@ -294,7 +294,7 @@ async fn scan_between_manifest_loads(
             .expect("load segments");
     segments
         .scan_range(
-            ApiMetadataRowFamily::Revisions,
+            ApiMetadataRowFamily::FileRevisions,
             "revision-",
             string_prefix_upper_bound("revision-").as_deref(),
             usize::MAX,
@@ -482,7 +482,7 @@ async fn segment_range_page_merges_base_and_delta_in_row_key_order() {
     // Each put writes its file's bind and its first revision's summary row.
     let page = segments
         .scan_range(
-            ApiMetadataRowFamily::DirentryBinds,
+            ApiMetadataRowFamily::DirentryBindings,
             &lower_bound,
             upper_bound.as_deref(),
             4,
@@ -566,7 +566,7 @@ async fn a_listing_skips_a_run_without_the_directorys_rows_by_its_parent_probe()
                 .expect("the second snapshot's run")
                 .segments
                 .iter()
-                .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBinds)
+                .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBindings)
                 .expect("the second snapshot's bind segment")
                 .clone();
             let young_filter =
@@ -590,7 +590,7 @@ async fn a_listing_skips_a_run_without_the_directorys_rows_by_its_parent_probe()
 
     let before = cache.filter_stats();
     let rows =
-        crate::metadata::manifest_index::direntry_binds_page(&segments, docs, &docs_prefix, 64)
+        crate::metadata::manifest_index::direntry_bindings_page(&segments, docs, &docs_prefix, 64)
             .await
             .expect("list `/docs`");
     assert_eq!(rows.len(), 2, "the file's bind and its summary row");
@@ -598,7 +598,7 @@ async fn a_listing_skips_a_run_without_the_directorys_rows_by_its_parent_probe()
 
     assert!(young_filter.may_contain(&lookup_keys::direntry_parent_probe(later)));
     let before = cache.filter_stats();
-    let rows = crate::metadata::manifest_index::direntry_binds_page(
+    let rows = crate::metadata::manifest_index::direntry_bindings_page(
         &segments,
         later,
         &lookup_keys::direntry_parent_prefix(later),
@@ -805,7 +805,7 @@ async fn point_lookups_skip_inline_filtered_runs_without_fetches() {
         .runs
         .iter()
         .flat_map(|run| &run.segments)
-        .filter(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBinds)
+        .filter(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBindings)
         .collect();
     assert!(direntry_descriptors.len() >= 3);
     assert!(
@@ -824,7 +824,7 @@ async fn point_lookups_skip_inline_filtered_runs_without_fetches() {
     .expect("materialize manifest");
     let binding = materialized
         .metadata_state
-        .direntry_binds()
+        .direntry_bindings()
         .iter()
         .find(|binding| binding.name_key.as_str() == "x.txt")
         .expect("binding for x.txt")
@@ -849,7 +849,7 @@ async fn point_lookups_skip_inline_filtered_runs_without_fetches() {
     store.reset();
     let rows = segments
         .scan_range(
-            ApiMetadataRowFamily::DirentryBinds,
+            ApiMetadataRowFamily::DirentryBindings,
             &prefix,
             string_prefix_upper_bound(&prefix).as_deref(),
             usize::MAX,
@@ -900,7 +900,7 @@ async fn point_lookups_skip_inline_filtered_runs_without_fetches() {
     store.reset();
     let stripped_rows = stripped_segments
         .scan_range(
-            ApiMetadataRowFamily::DirentryBinds,
+            ApiMetadataRowFamily::DirentryBindings,
             &prefix,
             string_prefix_upper_bound(&prefix).as_deref(),
             usize::MAX,
@@ -948,7 +948,7 @@ async fn corrupt_inline_filter_fails_the_lookup() {
         .iter()
         .flat_map(|run| &run.segments)
         .find(|descriptor| {
-            descriptor.family == ApiMetadataRowFamily::DirentryBinds
+            descriptor.family == ApiMetadataRowFamily::DirentryBindings
                 && descriptor.filter_inline.is_some()
         })
         .expect("inline-filtered direntry segment")
@@ -1019,7 +1019,7 @@ async fn direntry_segment_after_snapshot() -> (
         .runs
         .iter()
         .flat_map(|run| &run.segments)
-        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBinds)
+        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBindings)
         .expect("a direntry segment")
         .clone();
     descriptor.filter_inline = None;
@@ -1097,7 +1097,7 @@ async fn multi_block_direntry_segment() -> (
         .runs
         .iter()
         .flat_map(|run| &run.segments)
-        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBinds)
+        .find(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBindings)
         .expect("a direntry segment")
         .clone();
     descriptor.filter_inline = None;
@@ -1545,7 +1545,7 @@ async fn direntry_rows<S: ObjectStore + ?Sized>(
     view: &scan::VerifiedMetadataSegments<'_, S>,
 ) -> Vec<(String, MetadataRow)> {
     view.scan_range(
-        ApiMetadataRowFamily::DirentryBinds,
+        ApiMetadataRowFamily::DirentryBindings,
         "",
         None,
         usize::MAX,

@@ -338,7 +338,7 @@ impl BindingRetention {
             let same_slot =
                 *parent_inode_id == binding.parent_inode_id && *name_key == binding.name_key;
             let same_child = *child_inode_id == binding.child_inode_id;
-            if family == MetadataRowFamily::DirentryBinds && same_slot {
+            if family == MetadataRowFamily::DirentryBindings && same_slot {
                 return Err(CoreError::NamespaceCorrupt(format!(
                     "parent `{parent_inode_id}` binds name `{name_key}` to children \
                      `{child_inode_id}` and `{}` at or below the retention floor; refusing to \
@@ -346,7 +346,7 @@ impl BindingRetention {
                     binding.child_inode_id
                 )));
             }
-            if family == MetadataRowFamily::DirentryChildBinds && same_child {
+            if family == MetadataRowFamily::DirentryBindingsByChild && same_child {
                 return Err(CoreError::NamespaceCorrupt(format!(
                     "child `{child_inode_id}` is bound as `{name_key}` under parent \
                      `{parent_inode_id}` and as `{}` under parent `{}` at or below the retention \
@@ -381,12 +381,12 @@ pub(crate) struct RetentionCluster {
 // positions run newest first within one edge.
 const BINDINGS_CLUSTERS: [RetentionCluster; 2] = [
     RetentionCluster {
-        families: &[MetadataRowFamily::DirentryBinds],
+        families: &[MetadataRowFamily::DirentryBindings],
         locality: LocalityGrouping::LeadingKeyComponents(3),
         rule: RetentionRule::Bindings,
     },
     RetentionCluster {
-        families: &[MetadataRowFamily::DirentryChildBinds],
+        families: &[MetadataRowFamily::DirentryBindingsByChild],
         locality: LocalityGrouping::LeadingKeyComponents(3),
         rule: RetentionRule::Bindings,
     },
@@ -435,17 +435,17 @@ const TRASH_CLUSTERS: [RetentionCluster; 1] = [RetentionCluster {
     rule: RetentionRule::Trash,
 }];
 const REVISION_CLUSTERS: [RetentionCluster; 1] = [RetentionCluster {
-    families: &[MetadataRowFamily::Revisions],
+    families: &[MetadataRowFamily::FileRevisions],
     locality: LocalityGrouping::LeadingKeyComponents(1),
     rule: RetentionRule::WholeState,
 }];
 const ATTRIBUTE_CLUSTERS: [RetentionCluster; 1] = [RetentionCluster {
-    families: &[MetadataRowFamily::Attributes],
+    families: &[MetadataRowFamily::AttributesRevisions],
     locality: LocalityGrouping::LeadingKeyComponents(1),
     rule: RetentionRule::WholeState,
 }];
 const ACCESS_CLUSTERS: [RetentionCluster; 1] = [RetentionCluster {
-    families: &[MetadataRowFamily::Access],
+    families: &[MetadataRowFamily::AccessRevisions],
     locality: LocalityGrouping::LeadingKeyComponents(1),
     rule: RetentionRule::WholeState,
 }];
@@ -453,14 +453,14 @@ const ACCESS_CLUSTERS: [RetentionCluster; 1] = [RetentionCluster {
 pub(crate) fn retention_clusters(group: MetadataFamilyGroup) -> &'static [RetentionCluster] {
     match group {
         MetadataFamilyGroup::Bindings => &BINDINGS_CLUSTERS,
-        MetadataFamilyGroup::Revisions => &REVISION_CLUSTERS,
+        MetadataFamilyGroup::FileRevisions => &REVISION_CLUSTERS,
         MetadataFamilyGroup::Inodes => &INODE_CLUSTERS,
         MetadataFamilyGroup::Tombstones => &TOMBSTONE_CLUSTERS,
         MetadataFamilyGroup::Trash => &TRASH_CLUSTERS,
         MetadataFamilyGroup::Commits => &COMMIT_CLUSTERS,
         MetadataFamilyGroup::ContentLayouts => &LAYOUT_CLUSTERS,
-        MetadataFamilyGroup::Attributes => &ATTRIBUTE_CLUSTERS,
-        MetadataFamilyGroup::Access => &ACCESS_CLUSTERS,
+        MetadataFamilyGroup::AttributesRevisions => &ATTRIBUTE_CLUSTERS,
+        MetadataFamilyGroup::AccessRevisions => &ACCESS_CLUSTERS,
     }
 }
 
@@ -528,9 +528,9 @@ mod tests {
     }
 
     const WHOLE_STATE_FAMILIES: [MetadataRowFamily; 3] = [
-        MetadataRowFamily::Revisions,
-        MetadataRowFamily::Attributes,
-        MetadataRowFamily::Access,
+        MetadataRowFamily::FileRevisions,
+        MetadataRowFamily::AttributesRevisions,
+        MetadataRowFamily::AccessRevisions,
     ];
 
     fn floor() -> CommitSeq {
@@ -546,7 +546,7 @@ mod tests {
         let commit_id =
             loonfs_types::CommitId::parse(format!("c_row_{committed_seq}")).expect("commit id");
         match family {
-            MetadataRowFamily::Access => {
+            MetadataRowFamily::AccessRevisions => {
                 MetadataRow::AccessRevision(crate::metadata::AccessRevisionRecord {
                     inode_id: InodeId(u128::from(inode)),
                     access_revision_no: AccessRevisionNo(revision),
@@ -559,7 +559,7 @@ mod tests {
                     grants: Default::default(),
                 })
             }
-            MetadataRowFamily::Revisions => {
+            MetadataRowFamily::FileRevisions => {
                 MetadataRow::FileRevision(crate::metadata::RevisionRecord {
                     inode_id: InodeId(u128::from(inode)),
                     revision_no: RevisionNo(revision),
@@ -627,7 +627,7 @@ mod tests {
         mut rows: Vec<MetadataRow>,
     ) -> Vec<MetadataRow> {
         use super::super::run_iterator::locality_of;
-        if family == MetadataRowFamily::DirentryChildBinds {
+        if family == MetadataRowFamily::DirentryBindingsByChild {
             rows.retain(|row| {
                 matches!(row, MetadataRow::DirentryBinding(binding) if binding.is_binding_event())
             });
@@ -795,8 +795,8 @@ mod tests {
             bind_row(7, "a.txt", 42, 120),
         ];
         for family in [
-            MetadataRowFamily::DirentryBinds,
-            MetadataRowFamily::DirentryChildBinds,
+            MetadataRowFamily::DirentryBindings,
+            MetadataRowFamily::DirentryBindingsByChild,
         ] {
             assert_eq!(
                 retained(MetadataFamilyGroup::Bindings, family, edge.clone()),
@@ -879,7 +879,7 @@ mod tests {
         assert_eq!(
             retained(
                 MetadataFamilyGroup::Bindings,
-                MetadataRowFamily::DirentryBinds,
+                MetadataRowFamily::DirentryBindings,
                 edge.clone()
             ),
             vec![
@@ -891,7 +891,7 @@ mod tests {
         assert_eq!(
             retained(
                 MetadataFamilyGroup::Bindings,
-                MetadataRowFamily::DirentryChildBinds,
+                MetadataRowFamily::DirentryBindingsByChild,
                 edge
             ),
             vec![bind_row(7, "a.txt", 42, 20)]
@@ -911,11 +911,11 @@ mod tests {
             summary_row(42, 120, 110),
         ];
         for family in [
-            MetadataRowFamily::DirentryBinds,
-            MetadataRowFamily::DirentryChildBinds,
+            MetadataRowFamily::DirentryBindings,
+            MetadataRowFamily::DirentryBindingsByChild,
         ] {
             let mut expected = vec![summary_row(42, 120, 110), bind_row(7, "a.txt", 42, 110)];
-            if family == MetadataRowFamily::DirentryChildBinds {
+            if family == MetadataRowFamily::DirentryBindingsByChild {
                 expected.remove(0);
             }
             assert_eq!(
@@ -931,7 +931,7 @@ mod tests {
         let mut operator = RetentionRule::Bindings.operator();
         assert!(operator
             .push(
-                MetadataRowFamily::DirentryBinds,
+                MetadataRowFamily::DirentryBindings,
                 bind_row(7, "a.txt", 2, 20),
                 floor(),
             )
@@ -940,7 +940,7 @@ mod tests {
         operator.close_group();
         let error = operator
             .push(
-                MetadataRowFamily::DirentryBinds,
+                MetadataRowFamily::DirentryBindings,
                 bind_row(7, "a.txt", 3, 10),
                 floor(),
             )
@@ -961,7 +961,7 @@ mod tests {
             assert!(
                 operator
                     .push(
-                        MetadataRowFamily::DirentryChildBinds,
+                        MetadataRowFamily::DirentryBindingsByChild,
                         bind_row(parent, name, child, 20),
                         floor(),
                     )
@@ -973,7 +973,7 @@ mod tests {
         }
         let error = operator
             .push(
-                MetadataRowFamily::DirentryChildBinds,
+                MetadataRowFamily::DirentryBindingsByChild,
                 bind_row(8, "b.txt", 42, 10),
                 floor(),
             )

@@ -1018,8 +1018,8 @@ async fn revision_content_ids(
     basis
         .segments
         .scan_range(
-            MetadataRowFamily::Revisions,
-            MetadataRowFamily::Revisions.row_key_prefix(),
+            MetadataRowFamily::FileRevisions,
+            MetadataRowFamily::FileRevisions.row_key_prefix(),
             None,
             32,
             None,

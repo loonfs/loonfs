@@ -474,40 +474,61 @@ mod tests {
     fn changes_to_one_slot_and_child_share_a_locality_group() {
         let bound = bind(7, "report.txt", 11);
         let retired = unbind(7, "report.txt", 11);
-        let bind_key = bound.row_key_for_family(MetadataRowFamily::DirentryBinds);
-        let unbind_key = retired.row_key_for_family(MetadataRowFamily::DirentryBinds);
+        let bind_key = bound.row_key_for_family(MetadataRowFamily::DirentryBindings);
+        let unbind_key = retired.row_key_for_family(MetadataRowFamily::DirentryBindings);
 
         assert_eq!(
-            locality_of(MetadataRowFamily::DirentryBinds, &bind_key, SLOT_AND_CHILD),
             locality_of(
-                MetadataRowFamily::DirentryBinds,
+                MetadataRowFamily::DirentryBindings,
+                &bind_key,
+                SLOT_AND_CHILD
+            ),
+            locality_of(
+                MetadataRowFamily::DirentryBindings,
                 &unbind_key,
                 SLOT_AND_CHILD
             ),
         );
         let regenerated =
-            bind(7, "report.txt", 12).row_key_for_family(MetadataRowFamily::DirentryBinds);
+            bind(7, "report.txt", 12).row_key_for_family(MetadataRowFamily::DirentryBindings);
         assert_eq!(
-            locality_of(MetadataRowFamily::DirentryBinds, &bind_key, SLOT_AND_CHILD),
             locality_of(
-                MetadataRowFamily::DirentryBinds,
+                MetadataRowFamily::DirentryBindings,
+                &bind_key,
+                SLOT_AND_CHILD
+            ),
+            locality_of(
+                MetadataRowFamily::DirentryBindings,
                 &regenerated,
                 SLOT_AND_CHILD
             ),
         );
         // Another name under the same parent is a different group: the rules
         // read one binding, not one directory.
-        let other = bind(7, "other.txt", 11).row_key_for_family(MetadataRowFamily::DirentryBinds);
+        let other =
+            bind(7, "other.txt", 11).row_key_for_family(MetadataRowFamily::DirentryBindings);
         assert_ne!(
-            locality_of(MetadataRowFamily::DirentryBinds, &bind_key, SLOT_AND_CHILD),
-            locality_of(MetadataRowFamily::DirentryBinds, &other, SLOT_AND_CHILD),
+            locality_of(
+                MetadataRowFamily::DirentryBindings,
+                &bind_key,
+                SLOT_AND_CHILD
+            ),
+            locality_of(MetadataRowFamily::DirentryBindings, &other, SLOT_AND_CHILD),
         );
         // And so is the same name under another parent.
         let elsewhere =
-            bind(8, "report.txt", 11).row_key_for_family(MetadataRowFamily::DirentryBinds);
+            bind(8, "report.txt", 11).row_key_for_family(MetadataRowFamily::DirentryBindings);
         assert_ne!(
-            locality_of(MetadataRowFamily::DirentryBinds, &bind_key, SLOT_AND_CHILD),
-            locality_of(MetadataRowFamily::DirentryBinds, &elsewhere, SLOT_AND_CHILD),
+            locality_of(
+                MetadataRowFamily::DirentryBindings,
+                &bind_key,
+                SLOT_AND_CHILD
+            ),
+            locality_of(
+                MetadataRowFamily::DirentryBindings,
+                &elsewhere,
+                SLOT_AND_CHILD
+            ),
         );
     }
 
@@ -517,7 +538,7 @@ mod tests {
             .into_iter()
             .flat_map(|name| {
                 [11u64, 12].map(|seq| {
-                    bind(7, name, seq).row_key_for_family(MetadataRowFamily::DirentryBinds)
+                    bind(7, name, seq).row_key_for_family(MetadataRowFamily::DirentryBindings)
                 })
             })
             .collect();
@@ -525,7 +546,7 @@ mod tests {
 
         let localities: Vec<&str> = keys
             .iter()
-            .map(|key| locality_of(MetadataRowFamily::DirentryBinds, key, SLOT_AND_CHILD))
+            .map(|key| locality_of(MetadataRowFamily::DirentryBindings, key, SLOT_AND_CHILD))
             .collect();
         let mut runs = localities.clone();
         runs.dedup();

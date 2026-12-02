@@ -126,7 +126,7 @@ async fn a_cold_snapshot_files_page_bounds_its_parent_binding_reads() {
         .runs
         .iter()
         .flat_map(|run| &run.segments)
-        .filter(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryChildBinds)
+        .filter(|descriptor| descriptor.family == ApiMetadataRowFamily::DirentryBindingsByChild)
         .map(metadata_segment_object_key)
         .collect();
     assert!(binding_segments.len() >= files, "{binding_segments:?}");
@@ -309,11 +309,13 @@ async fn slot_versions_preserve_moves_name_reuse_and_snapshot_reads() {
     let rebuilt = load_manifest_state_for_inspection(&store, &namespace_id, manifest_no)
         .await
         .expect("index row counts and digests agree");
-    let forward =
-        manifest_rows_for_family(&rebuilt.metadata_state, ApiMetadataRowFamily::DirentryBinds);
+    let forward = manifest_rows_for_family(
+        &rebuilt.metadata_state,
+        ApiMetadataRowFamily::DirentryBindings,
+    );
     let reverse = manifest_rows_for_family(
         &rebuilt.metadata_state,
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
     );
     assert_eq!(forward, reverse);
     assert_eq!(forward.len(), 1);
@@ -454,11 +456,13 @@ async fn a_lower_numbered_child_reusing_a_slot_survives_a_base_compaction() {
     let rebuilt = load_manifest_state_for_inspection(&store, &namespace_id, manifest_no)
         .await
         .expect("index row counts and digests agree");
-    let forward =
-        manifest_rows_for_family(&rebuilt.metadata_state, ApiMetadataRowFamily::DirentryBinds);
+    let forward = manifest_rows_for_family(
+        &rebuilt.metadata_state,
+        ApiMetadataRowFamily::DirentryBindings,
+    );
     let reverse = manifest_rows_for_family(
         &rebuilt.metadata_state,
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
     );
     assert_eq!(forward, reverse);
     assert_eq!(forward.len(), 1, "{forward:?}");
@@ -583,8 +587,10 @@ async fn a_child_moved_through_several_parents_keeps_its_current_edge_after_a_ba
     let rebuilt = load_manifest_state_for_inspection(&store, &namespace_id, manifest_no)
         .await
         .expect("index row counts and digests agree");
-    let forward =
-        manifest_rows_for_family(&rebuilt.metadata_state, ApiMetadataRowFamily::DirentryBinds);
+    let forward = manifest_rows_for_family(
+        &rebuilt.metadata_state,
+        ApiMetadataRowFamily::DirentryBindings,
+    );
     assert_eq!(
         forward.len(),
         4,
@@ -678,15 +684,15 @@ async fn a_listing_reads_only_the_slot_binding_family() {
     let reads = store.take_gets();
     assert!(reads
         .iter()
-        .any(|(key, _)| families[key] == ApiMetadataRowFamily::DirentryBinds));
+        .any(|(key, _)| families[key] == ApiMetadataRowFamily::DirentryBindings));
     assert!(reads
         .iter()
-        .all(|(key, _)| families[key] != ApiMetadataRowFamily::DirentryChildBinds));
+        .all(|(key, _)| families[key] != ApiMetadataRowFamily::DirentryBindingsByChild));
     assert_eq!(
         MetadataFamilyGroup::Bindings.families(),
         &[
-            ApiMetadataRowFamily::DirentryBinds,
-            ApiMetadataRowFamily::DirentryChildBinds
+            ApiMetadataRowFamily::DirentryBindings,
+            ApiMetadataRowFamily::DirentryBindingsByChild
         ]
     );
 }
