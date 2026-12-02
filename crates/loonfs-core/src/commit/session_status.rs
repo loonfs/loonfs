@@ -137,8 +137,8 @@ impl SharedWriterSessionStatus {
     /// Returns whether the session still has its epoch.
     ///
     /// The status is the one that the put was sent under, or that an
-    /// earlier unknown outcome left, because an acquisition waits until neither of
-    /// the session's queues has a put in flight.
+    /// earlier unknown outcome left, because a session acquires its epoch
+    /// once, before its first put.
     pub(crate) fn settle_put(&self, known: bool) -> bool {
         let mut status = self.lock();
         if !known && matches!(*status, WriterSessionStatus::Acquired { .. }) {

@@ -342,11 +342,10 @@ impl NamespacePublisher {
     /// from (see
     /// [`NamespaceStore::publish_fold_in_turn`](loonfs_core::NamespaceStore::publish_fold_in_turn)).
     /// So the fold keeps the lane only for its put and the boundary read
-    /// after it, and an acquisition waits for that turn alone. The lane comes after
-    /// the fold lock and the fold permit, and before the engine, which the
-    /// fold locks only to load a position that the session doesn't keep. A
-    /// fold that has its permit runs to its end, so the session's stop
-    /// doesn't end its wait for the lane.
+    /// after it. The lane comes after the fold lock and the fold permit, and
+    /// before the engine, which the fold locks only to load a position that
+    /// the session doesn't keep. A fold that has its permit runs to its end,
+    /// so the session's stop doesn't end its wait for the lane.
     ///
     /// Under [`FoldWhen::PositionHasCommit`], the fold starts only from the
     /// position that the session keeps, and returns the session's refusal of
