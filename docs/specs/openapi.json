@@ -3465,13 +3465,13 @@
         "discriminator": {
           "mapping": {
             "inputs_gone": "#/components/schemas/InstallRefusalInputsGone",
-            "invalid_candidate": "#/components/schemas/InstallRefusalInvalidCandidate",
+            "invalid_manifest": "#/components/schemas/InstallRefusalInvalidManifest",
             "older_run_below_base": "#/components/schemas/InstallRefusalOlderRunBelowBase",
             "output_checksum_mismatch": "#/components/schemas/InstallRefusalOutputChecksumMismatch",
             "output_missing": "#/components/schemas/InstallRefusalOutputMissing",
+            "output_no_provider_timestamp": "#/components/schemas/InstallRefusalOutputNoProviderTimestamp",
             "output_of_another_namespace": "#/components/schemas/InstallRefusalOutputOfAnotherNamespace",
             "output_too_old": "#/components/schemas/InstallRefusalOutputTooOld",
-            "output_without_timestamp": "#/components/schemas/InstallRefusalOutputWithoutTimestamp",
             "planned_ahead_of_basis": "#/components/schemas/InstallRefusalPlannedAheadOfBasis"
           },
           "propertyName": "kind"
@@ -3496,13 +3496,13 @@
             "$ref": "#/components/schemas/InstallRefusalOutputChecksumMismatch"
           },
           {
-            "$ref": "#/components/schemas/InstallRefusalOutputWithoutTimestamp"
+            "$ref": "#/components/schemas/InstallRefusalOutputNoProviderTimestamp"
           },
           {
             "$ref": "#/components/schemas/InstallRefusalOutputTooOld"
           },
           {
-            "$ref": "#/components/schemas/InstallRefusalInvalidCandidate"
+            "$ref": "#/components/schemas/InstallRefusalInvalidManifest"
           }
         ]
       },
@@ -3521,12 +3521,12 @@
         ],
         "type": "object"
       },
-      "InstallRefusalInvalidCandidate": {
+      "InstallRefusalInvalidManifest": {
         "description": "The replacement manifest fails the validation that a reader applies when it decodes a\nmanifest.",
         "properties": {
           "kind": {
             "enum": [
-              "invalid_candidate"
+              "invalid_manifest"
             ],
             "type": "string"
           },
@@ -3596,6 +3596,26 @@
         ],
         "type": "object"
       },
+      "InstallRefusalOutputNoProviderTimestamp": {
+        "description": "An output's HEAD returned no modification time, so nothing shows that a collection can't\nhave deleted the output.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "output_no_provider_timestamp"
+            ],
+            "type": "string"
+          },
+          "object_key": {
+            "description": "The output's object key.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object_key",
+          "kind"
+        ],
+        "type": "object"
+      },
       "InstallRefusalOutputOfAnotherNamespace": {
         "description": "An output's descriptor records another namespace as the segment's owner.",
         "properties": {
@@ -3641,26 +3661,6 @@
         "required": [
           "oldest_written_at_ms",
           "now_ms",
-          "kind"
-        ],
-        "type": "object"
-      },
-      "InstallRefusalOutputWithoutTimestamp": {
-        "description": "An output's HEAD returned no modification time, so nothing shows that a collection can't\nhave deleted the output.",
-        "properties": {
-          "kind": {
-            "enum": [
-              "output_without_timestamp"
-            ],
-            "type": "string"
-          },
-          "object_key": {
-            "description": "The output's object key.",
-            "type": "string"
-          }
-        },
-        "required": [
-          "object_key",
           "kind"
         ],
         "type": "object"

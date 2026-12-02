@@ -362,7 +362,7 @@ pub enum InstallRefusal {
     },
     /// An output's HEAD returned no modification time, so nothing shows that a collection can't
     /// have deleted the output.
-    OutputWithoutTimestamp {
+    OutputNoProviderTimestamp {
         /// The output's object key.
         object_key: String,
     },
@@ -376,7 +376,7 @@ pub enum InstallRefusal {
     },
     /// The replacement manifest fails the validation that a reader applies when it decodes a
     /// manifest.
-    InvalidCandidate {
+    InvalidManifest {
         /// The reader's error.
         message: String,
     },

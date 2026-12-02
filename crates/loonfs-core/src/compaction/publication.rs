@@ -44,7 +44,7 @@ pub(crate) fn refusal_from_publication_error(error: CoreError) -> Result<Install
             now_ms,
         }),
         CoreError::InvalidManifestCandidate { message, .. } => {
-            Ok(InstallRefusal::InvalidCandidate { message })
+            Ok(InstallRefusal::InvalidManifest { message })
         }
         error => Err(error),
     }
@@ -211,7 +211,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         }
         Ok(head
             .last_modified_at_ms
-            .ok_or(InstallRefusal::OutputWithoutTimestamp { object_key }))
+            .ok_or(InstallRefusal::OutputNoProviderTimestamp { object_key }))
     }
 
     /// Publishes the run that `verified`'s outputs make up in place of the

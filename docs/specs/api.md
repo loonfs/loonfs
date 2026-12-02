@@ -890,10 +890,10 @@ The response's `outcome` has a `kind` (clients MUST tolerate unknown values). It
 | `older_run_below_base` | None | The build planned its output as the group's base, and the manifest that the install publishes over has an older run of the group below the result's inputs. A base's build drops rows that an older run's rows need, so the install doesn't place the output as a delta. | Has a bug, because a planner chooses a base only for a window that includes the group's oldest run, and a run joins below a window only by replacing its inputs. |
 | `output_missing` | `object_key` | An output's HEAD found no segment. | Builds again. |
 | `output_checksum_mismatch` | `object_key` | An output's stored checksum differs from its descriptor's. | Builds again. |
-| `output_without_timestamp` | `object_key` | An output's HEAD returned no modification time. | Builds again. |
+| `output_no_provider_timestamp` | `object_key` | An output's HEAD returned no modification time. | Builds again. |
 | `output_too_old` | `oldest_written_at_ms`, `now_ms` | The oldest output is more than 11 hours and 55 minutes old by the writer's clock immediately before the put. | Builds again. |
 | `output_of_another_namespace` | `object_key` | An output's descriptor records another namespace as the segment's owner. | Has a bug, because a build writes its outputs under its own namespace. |
-| `invalid_candidate` | `message` | A reader would refuse the replacement manifest. | Has a bug, because a correct build's outputs make a manifest that readers accept. |
+| `invalid_manifest` | `message` | A reader would refuse the replacement manifest. | Has a bug, because a correct build's outputs make a manifest that readers accept. |
 
 ```json
 {"kind":"install","namespace_id":"demo","outcome":{"kind":"installed","manifest_no":45,"compaction_due":false}}
