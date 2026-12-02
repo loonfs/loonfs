@@ -153,7 +153,7 @@ func (c *Client) UploadPrepared(ctx context.Context, in PreparedUploadInput, opt
 	if behavior == "" {
 		behavior = loonfs.DestinationBehaviorNoReplace
 	}
-	committed, err := commitsClient.Create(ctx, &loonfs.CommitRequest{
+	committed, err := commitsClient.Create(ctx, &loonfs.CreateCommitRequest{
 		NamespaceID:   string(in.NamespaceID),
 		CommitID:      commitID,
 		ContentTokens: contentTokens,
@@ -190,7 +190,7 @@ func (c *Client) Append(ctx context.Context, in AppendInput, opts ...core.Reques
 	}
 	ctx, cancel := transferContext(ctx)
 	defer cancel()
-	committed, err := commits.NewClient(c.options).Create(ctx, &loonfs.CommitRequest{
+	committed, err := commits.NewClient(c.options).Create(ctx, &loonfs.CreateCommitRequest{
 		NamespaceID: string(in.NamespaceID),
 		CommitID:    commitID,
 		Message:     in.Message,

@@ -363,7 +363,7 @@ func runCommitReplay(t *testing.T, h *harness, testCase conformanceCase) {
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
-	_, err = h.client.Commits.Create(context.Background(), &loonfs.CommitRequest{
+	_, err = h.client.Commits.Create(context.Background(), &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID, CommitID: "prepared-rename",
 		Operations: []*loonfs.FilesystemOperation{{MovePath: &loonfs.FilesystemOperationMovePath{SourcePath: input.Path, DestinationPath: "/renamed"}}},
 	}, option.WithHTTPHeader(http.Header{"Loonfs-Actor": []string{string(request.ActorID)}}))
@@ -856,7 +856,7 @@ func runReadConsistency(t *testing.T, h *harness, testCase conformanceCase) {
 		}
 	}
 	nonRecursive := loonfs.DeleteDirectoryBehaviorNonRecursive
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID(request.CommitIDs.Delete),
 		Operations: []*loonfs.FilesystemOperation{
@@ -1090,7 +1090,7 @@ func runAppend(t *testing.T, h *harness, testCase conformanceCase) {
 	}, actor); err == nil {
 		t.Fatal("the append helper accepted empty content")
 	}
-	_, err = h.client.Commits.Create(ctx, &loonfs.CommitRequest{
+	_, err = h.client.Commits.Create(ctx, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID(request.CommitIDs.EmptyAppend),
 		Operations:  []*loonfs.FilesystemOperation{{AppendFile: &loonfs.FilesystemOperationAppendFile{Path: path}}},
@@ -1230,7 +1230,7 @@ func runEndToEnd(t *testing.T, h *harness, testCase conformanceCase) {
 	}
 
 	noReplace := loonfs.DestinationBehaviorNoReplace
-	moved := applyCommit(t, h.client, &loonfs.CommitRequest{
+	moved := applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID(request.CommitIDs.Move),
 		Operations: []*loonfs.FilesystemOperation{
@@ -1270,7 +1270,7 @@ func runEndToEnd(t *testing.T, h *harness, testCase conformanceCase) {
 		t.Errorf("change count before remove = %d, want %d", len(changesBeforeRemove.Changes), expected.ChangeCount-1)
 	}
 	nonRecursive := loonfs.DeleteDirectoryBehaviorNonRecursive
-	removed := applyCommit(t, h.client, &loonfs.CommitRequest{
+	removed := applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID(request.CommitIDs.Remove),
 		Operations: []*loonfs.FilesystemOperation{
@@ -1432,7 +1432,7 @@ func runChildrenByInode(t *testing.T, h *harness, testCase conformanceCase) {
 		}
 		if pageCount == request.RenameAfterPage {
 			noReplace := loonfs.DestinationBehaviorNoReplace
-			renamed := applyCommit(t, h.client, &loonfs.CommitRequest{
+			renamed := applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 				NamespaceID: request.NamespaceID,
 				CommitID:    loonfs.CommitID(request.RenameCommitID),
 				Operations: []*loonfs.FilesystemOperation{
@@ -1574,7 +1574,7 @@ func runInodeMutations(t *testing.T, h *harness, testCase conformanceCase) {
 	}
 
 	parentInodeID := identityOf(statPath(t, h.client, request.NamespaceID, request.Directory)).inodeID
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-inode-mutations-inode-directory"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -1587,7 +1587,7 @@ func runInodeMutations(t *testing.T, h *harness, testCase conformanceCase) {
 		},
 	}, request.ActorID)
 	contentRef, contentToken := stageContent(t, h.client, request.NamespaceID, []byte(request.ContentUTF8))
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID:   request.NamespaceID,
 		CommitID:      loonfs.CommitID("conf-inode-mutations-inode-file"),
 		ContentTokens: contentTokens(contentToken),
@@ -1642,7 +1642,7 @@ func runInodeMutations(t *testing.T, h *harness, testCase conformanceCase) {
 	}
 
 	contentRef, contentToken = stageContent(t, h.client, request.NamespaceID, []byte(request.RevisedContentUTF8))
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID:   request.NamespaceID,
 		CommitID:      loonfs.CommitID("conf-inode-mutations-revision"),
 		ContentTokens: contentTokens(contentToken),
@@ -1670,7 +1670,7 @@ func runInodeMutations(t *testing.T, h *harness, testCase conformanceCase) {
 	staleVersion := optionalString(revised.BindingVersion)
 
 	noReplace := loonfs.DestinationBehaviorNoReplace
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-inode-mutations-rename"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -1683,8 +1683,8 @@ func runInodeMutations(t *testing.T, h *harness, testCase conformanceCase) {
 			},
 		},
 	}, request.ActorID)
-	moveByInode := func(commitID string, version string) *loonfs.CommitRequest {
-		return &loonfs.CommitRequest{
+	moveByInode := func(commitID string, version string) *loonfs.CreateCommitRequest {
+		return &loonfs.CreateCommitRequest{
 			NamespaceID: request.NamespaceID,
 			CommitID:    loonfs.CommitID(commitID),
 			Operations: []*loonfs.FilesystemOperation{
@@ -1777,7 +1777,7 @@ func runInodeMutations(t *testing.T, h *harness, testCase conformanceCase) {
 	}
 
 	nonRecursive := loonfs.DeleteDirectoryBehaviorNonRecursive
-	deleted := applyCommit(t, h.client, &loonfs.CommitRequest{
+	deleted := applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-inode-mutations-delete"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -1854,7 +1854,7 @@ func runInodeAddressing(t *testing.T, h *harness, testCase conformanceCase) {
 	}
 	parentInodeID := identityOf(statPath(t, h.client, request.NamespaceID, request.Directory)).inodeID
 	source := identityOf(statPath(t, h.client, request.NamespaceID, childPath(request.SourceFileName)))
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-inode-addressing-rename"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -1902,8 +1902,8 @@ func runInodeAddressing(t *testing.T, h *harness, testCase conformanceCase) {
 	}
 	assertContentRefEqual(t, grant.ContentRef, renamed.ContentRef)
 
-	copyByInode := func(commitID string, preconditions []*loonfs.CommitPrecondition) *loonfs.CommitRequest {
-		return &loonfs.CommitRequest{
+	copyByInode := func(commitID string, preconditions []*loonfs.CommitPrecondition) *loonfs.CreateCommitRequest {
+		return &loonfs.CreateCommitRequest{
 			NamespaceID:   request.NamespaceID,
 			CommitID:      loonfs.CommitID(commitID),
 			Preconditions: preconditions,
@@ -1976,7 +1976,7 @@ func runInodeAddressing(t *testing.T, h *harness, testCase conformanceCase) {
 		t.Error("copy by inode reused the source inode")
 	}
 
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-inode-addressing-restore"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -2001,7 +2001,7 @@ func runInodeAddressing(t *testing.T, h *harness, testCase conformanceCase) {
 	}
 
 	unchanged := int64(0)
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-inode-addressing-attributes"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -2032,7 +2032,7 @@ func runInodeAddressing(t *testing.T, h *harness, testCase conformanceCase) {
 	}
 
 	nonRecursive := loonfs.DeleteDirectoryBehaviorNonRecursive
-	deletion := applyCommit(t, h.client, &loonfs.CommitRequest{
+	deletion := applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-inode-addressing-delete-copy"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -2045,7 +2045,7 @@ func runInodeAddressing(t *testing.T, h *harness, testCase conformanceCase) {
 		},
 	}, request.ActorID)
 	restoredName := request.RestoredFileName
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-inode-addressing-restore-deleted"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -2064,7 +2064,7 @@ func runInodeAddressing(t *testing.T, h *harness, testCase conformanceCase) {
 		t.Errorf("restored inode_id = %q, want %q", restoredDeleted.inodeID, copyEntry.inodeID)
 	}
 
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-inode-addressing-delete-source"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -2238,7 +2238,7 @@ func runSnapshots(t *testing.T, h *harness, testCase conformanceCase) {
 		t.Fatalf("add file after snapshot: %v", err)
 	}
 	nonRecursive := loonfs.DeleteDirectoryBehaviorNonRecursive
-	applyCommit(t, h.client, &loonfs.CommitRequest{
+	applyCommit(t, h.client, &loonfs.CreateCommitRequest{
 		NamespaceID: request.NamespaceID,
 		CommitID:    loonfs.CommitID("conf-snapshots-delete-file"),
 		Operations: []*loonfs.FilesystemOperation{
@@ -3088,7 +3088,7 @@ func proxyCommitCompletedFile(
 	if contentToken != nil {
 		contentTokens = []*loonfs.ContentToken{contentToken}
 	}
-	return proxyCreateCommit(t, httpClient, namespaceBaseURL, &loonfs.CommitRequest{
+	return proxyCreateCommit(t, httpClient, namespaceBaseURL, &loonfs.CreateCommitRequest{
 		NamespaceID:   namespaceID,
 		CommitID:      loonfs.CommitID(commitID),
 		ContentTokens: contentTokens,
@@ -3108,7 +3108,7 @@ func proxyCreateCommit(
 	t *testing.T,
 	httpClient *http.Client,
 	namespaceBaseURL string,
-	request *loonfs.CommitRequest,
+	request *loonfs.CreateCommitRequest,
 	actor loonfs.ActorID,
 	headers ...http.Header,
 ) *loonfs.Commit {
@@ -3676,7 +3676,7 @@ func commitCompletedFile(
 ) *loonfs.Commit {
 	t.Helper()
 	noReplace := loonfs.DestinationBehaviorNoReplace
-	return applyCommit(t, sdk, &loonfs.CommitRequest{
+	return applyCommit(t, sdk, &loonfs.CreateCommitRequest{
 		NamespaceID:   namespaceID,
 		CommitID:      loonfs.CommitID(commitID),
 		ContentTokens: contentTokens(contentToken),
@@ -3692,7 +3692,7 @@ func commitCompletedFile(
 	}, actor)
 }
 
-func applyCommit(t *testing.T, sdk *server.Client, request *loonfs.CommitRequest, actor loonfs.ActorID) *loonfs.Commit {
+func applyCommit(t *testing.T, sdk *server.Client, request *loonfs.CreateCommitRequest, actor loonfs.ActorID) *loonfs.Commit {
 	t.Helper()
 	response, err := sdk.Commits.Create(context.Background(), request, option.WithHTTPHeader(http.Header{"Loonfs-Actor": []string{string(actor)}}))
 	if err != nil {
@@ -3795,9 +3795,9 @@ func applyCreateDirectory(
 	}
 }
 
-func createDirectoryCommit(namespaceID string, commitID string, path string, message *string) *loonfs.CommitRequest {
+func createDirectoryCommit(namespaceID string, commitID string, path string, message *string) *loonfs.CreateCommitRequest {
 	parents := false
-	return &loonfs.CommitRequest{
+	return &loonfs.CreateCommitRequest{
 		NamespaceID: namespaceID,
 		CommitID:    loonfs.CommitID(commitID),
 		Message:     message,
