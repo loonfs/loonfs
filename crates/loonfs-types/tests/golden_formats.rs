@@ -695,7 +695,7 @@ fn sample_manifest_ref(number: u64) -> ManifestRef {
 /// A namespace with its own 30-day retention window.
 fn sample_retention_window_manifest() -> NamespaceManifestPayload {
     NamespaceManifestPayload {
-        retention_window_ms: std::num::NonZeroU64::new(2_592_000_000),
+        retention_window_ms: loonfs_types::RetentionWindow::new(2_592_000_000).ok(),
         ..sample_manifest_payload()
     }
 }
@@ -3363,16 +3363,27 @@ fn an_extension_entry_keeps_the_members_core_does_not_interpret() {
     }
 }
 
+/// Checks that a manifest whose retention window is zero or shorter than the
+/// grace window doesn't decode.
 #[test]
-fn namespace_manifest_rejects_a_zero_retention_window() {
-    let encoded =
-        control_document_with_payload_edit("manifest.retention_window.v1.json", |payload| {
-            payload["retention_window_ms"] = serde_json::Value::from(0);
-        });
-    assert_matches!(
-        decode_namespace_manifest_json(&rezstd(&encoded)),
-        Err(EnvelopeCodecError::PayloadDecode(message)) if message.contains("nonzero")
-    );
+fn namespace_manifest_rejects_a_retention_window_shorter_than_the_grace_window() {
+    for (window_ms, expected) in [
+        (0, "nonzero"),
+        (
+            loonfs_types::limits::GC_GRACE_WINDOW_MS - 1,
+            "shorter than the grace window",
+        ),
+    ] {
+        let encoded =
+            control_document_with_payload_edit("manifest.retention_window.v1.json", |payload| {
+                payload["retention_window_ms"] = serde_json::Value::from(window_ms);
+            });
+        assert_matches!(
+            decode_namespace_manifest_json(&rezstd(&encoded)),
+            Err(EnvelopeCodecError::PayloadDecode(message)) if message.contains(expected),
+            "{window_ms}"
+        );
+    }
 }
 
 /// The rows of one edge: the file's bind at sequence 3, the summary row that

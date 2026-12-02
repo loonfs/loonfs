@@ -960,7 +960,7 @@ async fn a_window_change_from_a_collected_position_after_a_claim_returns_writer_
         .expect("the current manifest")
         .payload()
         .retention_window_ms
-        .map(std::num::NonZeroU64::get);
+        .map(loonfs::RetentionWindow::get);
     assert_eq!(window, Some(3 * loonfs::GC_GRACE_WINDOW_MS));
 }
 

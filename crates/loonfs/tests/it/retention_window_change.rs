@@ -119,7 +119,7 @@ async fn fixture(name: &str, a_caches_manifests: bool, snapshot: bool) -> Fixtur
         position
             .payload()
             .retention_window_ms
-            .map(std::num::NonZeroU64::get),
+            .map(loonfs::RetentionWindow::get),
         Some(DAY_MS)
     );
     assert_eq!(position.payload().head_seq, CommitSeq(COMMITS));

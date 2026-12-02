@@ -439,15 +439,26 @@ pub fn decode_index_block(
     handle: &BlockHandle,
 ) -> Result<Vec<SegmentIndexEntry>, SegmentBlockCodecError> {
     let payload = decode_section(stored, handle, true)?;
-    let entries: Vec<SegmentIndexEntry> = ciborium::de::from_reader(payload.as_slice())
-        .map_err(|error| SegmentBlockCodecError::Codec(error.to_string()))?;
+    let entries: Vec<SegmentIndexEntry> = decode_one_cbor_value(&payload, "index block")?;
+    if entries.is_empty() {
+        return Err(SegmentBlockCodecError::Malformed(
+            "index block lists no data block".to_owned(),
+        ));
+    }
     // Index keys must be sorted, and block ranges must tile their region:
-    // every range fits in `u64`, and each block starts exactly where its
-    // predecessor ends, because the builder writes blocks back to back. Range
-    // lookup relies on key order; span loading and its bulk-read budget
-    // rely on contiguous, overflow-free ranges.
+    // the first block starts at offset 0, every range fits in `u64`, and
+    // each block starts exactly where its predecessor ends, because the
+    // builder writes blocks back to back. Range lookup relies on key order;
+    // span loading and its bulk-read budget rely on contiguous,
+    // overflow-free ranges.
     let mut previous: Option<(&String, u64)> = None;
     for entry in &entries {
+        if previous.is_none() && entry.block.offset != 0 {
+            return Err(SegmentBlockCodecError::Malformed(format!(
+                "index block `{}` does not start at offset 0",
+                entry.last_row_key
+            )));
+        }
         let end = entry
             .block
             .offset
@@ -550,8 +561,7 @@ pub fn decode_data_block_rows<R: serde::de::DeserializeOwned>(
         key.push_str(suffix);
         let row_len = read_entry_length(entries, &mut cursor)?;
         let row_bytes = take_slice(entries, &mut cursor, row_len)?;
-        let row: R = ciborium::de::from_reader(row_bytes)
-            .map_err(|error| SegmentBlockCodecError::Codec(error.to_string()))?;
+        let row: R = decode_one_cbor_value(row_bytes, "row")?;
         // Ascending row-key order is a format requirement; readers
         // binary-search on it, so an out-of-order block is malformed.
         if key.as_str() < previous_key.as_str() {
@@ -567,6 +577,11 @@ pub fn decode_data_block_rows<R: serde::de::DeserializeOwned>(
     if restarts.next().is_some() {
         return Err(SegmentBlockCodecError::Malformed(
             "restart array contains unused offsets".to_owned(),
+        ));
+    }
+    if rows.is_empty() {
+        return Err(SegmentBlockCodecError::Malformed(
+            "data block has no row".to_owned(),
         ));
     }
     // Growth by doubling reserves up to twice the slots a block fills, and
@@ -616,6 +631,18 @@ impl SegmentFilter {
         if bit_len.div_ceil(8) != bits.len() as u64 {
             return Err(SegmentBlockCodecError::Malformed(
                 "filter bit length disagrees with its bytes".to_owned(),
+            ));
+        }
+        // No probe reads a bit at or past `bit_len`, so a set bit there is
+        // not a filter that any producer writes.
+        let used_bits_in_last_byte = bit_len % 8;
+        if used_bits_in_last_byte != 0
+            && bits
+                .last()
+                .is_some_and(|last| last >> used_bits_in_last_byte != 0)
+        {
+            return Err(SegmentBlockCodecError::Malformed(
+                "filter sets a bit past its bit length".to_owned(),
             ));
         }
         Ok(SegmentFilter {
@@ -873,7 +900,8 @@ pub fn write_varint(bytes: &mut Vec<u8>, mut value: u64) {
     }
 }
 
-/// Reads the LEB128 varint at `cursor` and advances `cursor` past it.
+/// Reads the LEB128 varint at `cursor` and advances `cursor` past it. A
+/// varint that isn't in its shortest form is refused.
 pub fn read_varint(bytes: &[u8], cursor: &mut usize) -> Result<u64, SegmentBlockCodecError> {
     let mut value = 0u64;
     let mut shift = 0u32;
@@ -889,10 +917,34 @@ pub fn read_varint(bytes: &[u8], cursor: &mut usize) -> Result<u64, SegmentBlock
         }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
+            // A last byte of zero after another byte adds no bits, so the
+            // same value has a shorter encoding.
+            if byte == 0 && shift != 0 {
+                return Err(SegmentBlockCodecError::Malformed(
+                    "varint is not in its shortest form".to_owned(),
+                ));
+            }
             return Ok(value);
         }
         shift += 7;
     }
+}
+
+/// Decodes the one CBOR value that fills `bytes`. Bytes after the value are
+/// refused, because no producer writes them.
+fn decode_one_cbor_value<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    what: &str,
+) -> Result<T, SegmentBlockCodecError> {
+    let mut reader = bytes;
+    let value = ciborium::de::from_reader(&mut reader)
+        .map_err(|error| SegmentBlockCodecError::Codec(error.to_string()))?;
+    if !reader.is_empty() {
+        return Err(SegmentBlockCodecError::Malformed(format!(
+            "{what} has bytes after its value"
+        )));
+    }
+    Ok(value)
 }
 
 fn read_entry_length(bytes: &[u8], cursor: &mut usize) -> Result<usize, SegmentBlockCodecError> {

@@ -13,9 +13,8 @@ use thiserror::Error;
 /// its window says (format spec, "Advancing the retention floor"). Every
 /// request body and configuration setting that sets a window decodes to this
 /// type, and every function that records a requested window takes it. A
-/// manifest's `retention_window_ms` stays a plain number, so a manifest that
-/// already records a shorter window still loads, and an advance under that
-/// window stops at the grace window.
+/// manifest's `retention_window_ms` decodes to this type too, so a manifest
+/// that records a shorter window is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "NonZeroU64", into = "NonZeroU64")]
 pub struct RetentionWindow(NonZeroU64);
