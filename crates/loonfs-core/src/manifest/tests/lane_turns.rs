@@ -32,7 +32,7 @@ impl Writer {
             self.commit(&format!("file-{index}"), Vec::new(), &[&path])
                 .await;
             let folded = self.engine.fold().await.expect("fold");
-            if engine.metadata_compaction_due(folded.current.manifest()) {
+            if engine.compaction_due(folded.current.manifest()) {
                 return self
                     .engine
                     .load_position_alone()

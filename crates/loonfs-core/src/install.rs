@@ -275,8 +275,8 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 
     /// Returns whether `manifest` has a compaction unit due under the
-    /// namespace's run policy.
-    fn compaction_due(&self, manifest: &NamespaceManifestPayload) -> bool {
+    /// namespace's run policy, from its descriptors without a request.
+    pub(crate) fn compaction_due(&self, manifest: &NamespaceManifestPayload) -> bool {
         select_family_group(&runs_newest_first(manifest), manifest, self.run_policy).is_some()
     }
 }
