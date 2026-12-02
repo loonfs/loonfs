@@ -8,10 +8,9 @@ use loonfs::{DestinationBehavior, PutFileOptions, SharedObjectStore};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::{namespace_id, writer_id};
-use loonfs_types::{
-    CommitSeq, DiffEntryKind, ErrorCode, ErrorResponse, ListDiffResponse, RevisionNo,
-};
+use loonfs_types::{CommitSeq, DiffEntry, ErrorCode, ErrorResponse, ListDiffResponse, RevisionNo};
 use serde_json::Value;
+use std::assert_matches;
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -122,8 +121,13 @@ async fn the_route_serves_pages_that_a_client_follows_to_the_end() {
     let second: ListDiffResponse = serde_json::from_slice(&body).expect("page");
     assert_eq!((second.to_seq, second.next_after_seq), (first.to_seq, None));
     assert_eq!(second.entries.len(), 1);
-    assert_eq!(second.entries[0].kind, DiffEntryKind::Changed);
-    assert_eq!(second.entries[0].revision_no, Some(RevisionNo(2)));
+    assert_matches!(
+        &second.entries[0],
+        DiffEntry::Changed {
+            revision_no: Some(RevisionNo(2)),
+            ..
+        }
+    );
 
     for (query, param) in [
         (format!("&to_seq={}", first.to_seq.0 + 1), "to_seq"),

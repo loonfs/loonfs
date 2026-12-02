@@ -25,6 +25,7 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     named.tagged::<RetentionAdvanceDue>("due", Some("unknown"));
     named.tagged::<CommitPrecondition>("kind", None);
     named.tagged::<FilesystemEvent>("kind", Some("unknown"));
+    named.tagged::<DiffEntry>("kind", Some("unknown"));
     named.tagged::<FilesystemOperation>("kind", None);
     named.tagged::<ObjectTransfer>("kind", Some("unknown"));
     named.tagged::<RunMaintenanceJobRequest>("kind", None);
@@ -49,7 +50,6 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
         "outcome",
         Some("unknown"),
     );
-    named.plain::<DiffEntryKind>("unknown");
     named.plain::<ErrorCause>("unknown");
     named.plain::<MergeBound>("unknown");
     named.plain::<GcSkippedWork>("unknown");

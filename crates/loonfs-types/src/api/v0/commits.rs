@@ -279,81 +279,198 @@ pub struct ListDiffResponse {
 
 /// One inode whose visible state at the end of a diff differs from its state at the start.
 ///
-/// `kind` says how the state differs, and which other fields are present depends on it. Each
-/// revision field reports the value at `to_seq`.
+/// `kind` says how the state differs, and each kind has its own fields. A newer server can return
+/// a kind that isn't listed here, and clients should skip an entry whose kind they don't
+/// recognize.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-pub struct DiffEntry {
-    /// The inode whose state differs.
-    #[serde(with = "crate::inode_id::public")]
-    pub inode_id: InodeId,
-    /// Whether the inode is a file or a directory. A newer server can return another kind.
-    #[cfg_attr(feature = "openapi", schema(value_type = crate::InodeKind))]
-    pub inode_kind: EntryInodeKind,
-    /// How the inode's state at `to_seq` differs from its state at `from_seq`.
-    pub kind: DiffEntryKind,
-    /// The inode's path at `to_seq`. It's absent for `deleted`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::path::deserialize_optional_derived_path"
-    )]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub path: Option<AbsolutePath>,
-    /// The inode's path at `from_seq`. It's present for `moved` and `deleted`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::path::deserialize_optional_derived_path"
-    )]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub previous_path: Option<AbsolutePath>,
-    /// The opaque ID of the inode's binding at `to_seq`. It's absent for `deleted` and for the
-    /// namespace root.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub binding_version: Option<BindingVersion>,
-    /// The file's revision at `to_seq`. A `created` or `restored` file has it, and a `changed` or
-    /// `moved` file has it when its revision differs between the two sequences.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub revision_no: Option<RevisionNo>,
-    /// The inode's attribute revision at `to_seq`, on a `changed` or `moved` entry whose
-    /// attribute revision differs between the two sequences.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub attributes_revision_no: Option<AttributesRevisionNo>,
-    /// The inode's access revision at `to_seq`, on a `changed` or `moved` entry whose access
-    /// revision differs between the two sequences.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub access_revision_no: Option<AccessRevisionNo>,
-}
-
-/// How an inode's visible state at the end of a diff differs from its state at the start.
-///
-/// A newer server can return a kind that isn't listed here. Clients should skip an entry whose
-/// kind they don't recognize.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum DiffEntryKind {
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DiffEntry {
     /// The inode didn't exist at `from_seq`, and it's visible at `to_seq`.
-    Created,
+    Created {
+        /// The inode whose state differs.
+        #[serde(with = "crate::inode_id::public")]
+        inode_id: InodeId,
+        /// Whether the inode is a file or a directory. A newer server can return another kind.
+        #[cfg_attr(feature = "openapi", schema(value_type = crate::InodeKind))]
+        inode_kind: EntryInodeKind,
+        /// The inode's path at `to_seq`.
+        #[serde(deserialize_with = "crate::path::deserialize_derived_path")]
+        path: AbsolutePath,
+        /// The opaque ID of the inode's binding at `to_seq`. It's absent for the namespace root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        binding_version: Option<BindingVersion>,
+        /// The file's revision at `to_seq`. A directory has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        revision_no: Option<RevisionNo>,
+    },
     /// A deletion hid the inode at `from_seq`, and it's visible at `to_seq`. The visible
     /// descendants of a restored directory come back with it, and they aren't entries.
-    Restored,
+    Restored {
+        /// The inode whose state differs.
+        #[serde(with = "crate::inode_id::public")]
+        inode_id: InodeId,
+        /// Whether the inode is a file or a directory. A newer server can return another kind.
+        #[cfg_attr(feature = "openapi", schema(value_type = crate::InodeKind))]
+        inode_kind: EntryInodeKind,
+        /// The inode's path at `to_seq`.
+        #[serde(deserialize_with = "crate::path::deserialize_derived_path")]
+        path: AbsolutePath,
+        /// The opaque ID of the inode's binding at `to_seq`. It's absent for the namespace root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        binding_version: Option<BindingVersion>,
+        /// The file's revision at `to_seq`. A directory has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        revision_no: Option<RevisionNo>,
+    },
     /// The inode was visible at `from_seq`, and a deletion hides it at `to_seq`. A deleted
     /// directory deletes everything below it.
-    Deleted,
+    Deleted {
+        /// The inode whose state differs.
+        #[serde(with = "crate::inode_id::public")]
+        inode_id: InodeId,
+        /// Whether the inode is a file or a directory. A newer server can return another kind.
+        #[cfg_attr(feature = "openapi", schema(value_type = crate::InodeKind))]
+        inode_kind: EntryInodeKind,
+        /// The inode's path at `from_seq`.
+        #[serde(deserialize_with = "crate::path::deserialize_derived_path")]
+        previous_path: AbsolutePath,
+    },
     /// The inode is visible at both sequences, under a different parent or name. A moved directory
     /// moves everything below it, and its descendants aren't entries for the move.
-    Moved,
+    Moved {
+        /// The inode whose state differs.
+        #[serde(with = "crate::inode_id::public")]
+        inode_id: InodeId,
+        /// Whether the inode is a file or a directory. A newer server can return another kind.
+        #[cfg_attr(feature = "openapi", schema(value_type = crate::InodeKind))]
+        inode_kind: EntryInodeKind,
+        /// The inode's path at `to_seq`.
+        #[serde(deserialize_with = "crate::path::deserialize_derived_path")]
+        path: AbsolutePath,
+        /// The inode's path at `from_seq`.
+        #[serde(deserialize_with = "crate::path::deserialize_derived_path")]
+        previous_path: AbsolutePath,
+        /// The opaque ID of the inode's binding at `to_seq`. It's absent for the namespace root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        binding_version: Option<BindingVersion>,
+        /// The file's revision at `to_seq`, when it differs between the two sequences.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        revision_no: Option<RevisionNo>,
+        /// The inode's attribute revision at `to_seq`, when it differs between the two sequences.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        attributes_revision_no: Option<AttributesRevisionNo>,
+        /// The inode's access revision at `to_seq`, when it differs between the two sequences.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        access_revision_no: Option<AccessRevisionNo>,
+    },
     /// The inode is visible at both sequences under the same parent and name, with a different
     /// content, attribute, or access revision.
-    Changed,
-    /// A kind from a newer server. It serializes as `unknown`.
+    Changed {
+        /// The inode whose state differs.
+        #[serde(with = "crate::inode_id::public")]
+        inode_id: InodeId,
+        /// Whether the inode is a file or a directory. A newer server can return another kind.
+        #[cfg_attr(feature = "openapi", schema(value_type = crate::InodeKind))]
+        inode_kind: EntryInodeKind,
+        /// The inode's path at `to_seq`.
+        #[serde(deserialize_with = "crate::path::deserialize_derived_path")]
+        path: AbsolutePath,
+        /// The opaque ID of the inode's binding at `to_seq`. It's absent for the namespace root.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        binding_version: Option<BindingVersion>,
+        /// The file's revision at `to_seq`, when it differs between the two sequences.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        revision_no: Option<RevisionNo>,
+        /// The inode's attribute revision at `to_seq`, when it differs between the two sequences.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        attributes_revision_no: Option<AttributesRevisionNo>,
+        /// The inode's access revision at `to_seq`, when it differs between the two sequences.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(nullable = false))]
+        access_revision_no: Option<AccessRevisionNo>,
+    },
+    /// A kind from a newer server. This variant doesn't include the entry's own fields.
     #[serde(other)]
+    Unknown,
+}
+
+impl DiffEntry {
+    /// Returns how the inode's state at `to_seq` differs from its state at `from_seq`.
+    pub fn kind(&self) -> DiffEntryKind {
+        match self {
+            Self::Created { .. } => DiffEntryKind::Created,
+            Self::Restored { .. } => DiffEntryKind::Restored,
+            Self::Deleted { .. } => DiffEntryKind::Deleted,
+            Self::Moved { .. } => DiffEntryKind::Moved,
+            Self::Changed { .. } => DiffEntryKind::Changed,
+            Self::Unknown => DiffEntryKind::Unknown,
+        }
+    }
+
+    /// Returns the inode whose state differs, or `None` for a kind from a newer server.
+    pub fn inode_id(&self) -> Option<InodeId> {
+        match self {
+            Self::Created { inode_id, .. }
+            | Self::Restored { inode_id, .. }
+            | Self::Deleted { inode_id, .. }
+            | Self::Moved { inode_id, .. }
+            | Self::Changed { inode_id, .. } => Some(*inode_id),
+            Self::Unknown => None,
+        }
+    }
+
+    /// Returns the inode's path at `to_seq`, or `None` for an inode that isn't visible there.
+    pub fn path(&self) -> Option<&AbsolutePath> {
+        match self {
+            Self::Created { path, .. }
+            | Self::Restored { path, .. }
+            | Self::Moved { path, .. }
+            | Self::Changed { path, .. } => Some(path),
+            Self::Deleted { .. } | Self::Unknown => None,
+        }
+    }
+
+    /// Returns the inode's path at `from_seq`, for a `moved` or `deleted` entry.
+    pub fn previous_path(&self) -> Option<&AbsolutePath> {
+        match self {
+            Self::Deleted { previous_path, .. } | Self::Moved { previous_path, .. } => {
+                Some(previous_path)
+            }
+            Self::Created { .. } | Self::Restored { .. } | Self::Changed { .. } | Self::Unknown => {
+                None
+            }
+        }
+    }
+}
+
+/// How an inode's visible state at the end of a diff differs from its state at the start, as
+/// [`DiffEntry::kind`] returns it. Each value is the `kind` of the [`DiffEntry`] variant with
+/// the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DiffEntryKind {
+    /// See [`DiffEntry::Created`].
+    Created,
+    /// See [`DiffEntry::Restored`].
+    Restored,
+    /// See [`DiffEntry::Deleted`].
+    Deleted,
+    /// See [`DiffEntry::Moved`].
+    Moved,
+    /// See [`DiffEntry::Changed`].
+    Changed,
+    /// See [`DiffEntry::Unknown`].
     Unknown,
 }
 
@@ -507,7 +624,8 @@ impl CreateCommitRequest {
 #[cfg(test)]
 mod tests {
     use super::{
-        Commit, CommitPrecondition, CreateCommitRequest, FilesystemEvent, FilesystemOperation,
+        Commit, CommitPrecondition, CreateCommitRequest, DiffEntry, DiffEntryKind, FilesystemEvent,
+        FilesystemOperation,
     };
     use crate::{AccessRevisionNo, ContentId, ContentRef, InodeId, RevisionNo};
     use std::assert_matches;
@@ -913,5 +1031,111 @@ mod tests {
                 "an unknown field in {level} decoded instead of failing the request"
             ));
         }
+    }
+
+    /// Checks that a diff entry is tagged with `kind` beside the fields of its kind, that each
+    /// kind round-trips, that an entry without a field of its kind doesn't decode, and that a
+    /// kind from a newer server decodes as `Unknown`.
+    #[test]
+    fn a_diff_entry_has_the_fields_of_its_kind() {
+        let entry = |kind: &str, fields: serde_json::Value| {
+            let mut entry = serde_json::json!({
+                "kind": kind,
+                "inode_id": "ino_000000r0000013kje0d47gc8kw",
+                "inode_kind": "file"
+            });
+            let members = entry.as_object_mut().expect("an entry is an object");
+            members.extend(fields.as_object().expect("fields are an object").clone());
+            entry
+        };
+        let cases = [
+            (
+                DiffEntryKind::Created,
+                entry(
+                    "created",
+                    serde_json::json!({"path": "/a.txt", "binding_version": "b1", "revision_no": 1}),
+                ),
+            ),
+            (
+                DiffEntryKind::Restored,
+                entry(
+                    "restored",
+                    serde_json::json!({"path": "/a.txt", "binding_version": "b1"}),
+                ),
+            ),
+            (
+                DiffEntryKind::Deleted,
+                entry("deleted", serde_json::json!({"previous_path": "/a.txt"})),
+            ),
+            (
+                DiffEntryKind::Moved,
+                entry(
+                    "moved",
+                    serde_json::json!({
+                        "path": "/b.txt",
+                        "previous_path": "/a.txt",
+                        "binding_version": "b2",
+                        "revision_no": 2
+                    }),
+                ),
+            ),
+            (
+                DiffEntryKind::Changed,
+                entry(
+                    "changed",
+                    serde_json::json!({
+                        "path": "/a.txt",
+                        "binding_version": "b1",
+                        "attributes_revision_no": 3,
+                        "access_revision_no": 1
+                    }),
+                ),
+            ),
+        ];
+        for (kind, value) in cases {
+            let decoded: DiffEntry =
+                serde_json::from_value(value.clone()).expect("decode the entry");
+            assert_eq!(decoded.kind(), kind);
+            assert_eq!(
+                decoded.path().is_some(),
+                kind != DiffEntryKind::Deleted,
+                "{kind:?}"
+            );
+            assert_eq!(
+                decoded.previous_path().is_some(),
+                matches!(kind, DiffEntryKind::Deleted | DiffEntryKind::Moved),
+                "{kind:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(&decoded).expect("serialize the entry"),
+                value
+            );
+        }
+
+        for (name, value) in [
+            (
+                "a `deleted` entry without its previous path",
+                entry("deleted", serde_json::json!({"path": "/a.txt"})),
+            ),
+            (
+                "a `moved` entry without its previous path",
+                entry("moved", serde_json::json!({"path": "/b.txt"})),
+            ),
+            (
+                "a `created` entry without its path",
+                entry("created", serde_json::json!({"previous_path": "/a.txt"})),
+            ),
+        ] {
+            assert!(
+                serde_json::from_value::<DiffEntry>(value).is_err(),
+                "{name} decoded"
+            );
+        }
+
+        let newer: DiffEntry =
+            serde_json::from_value(entry("linked", serde_json::json!({"path": "/a.txt"})))
+                .expect("a newer kind decodes");
+        assert_eq!(newer, DiffEntry::Unknown);
+        assert_eq!(newer.inode_id(), None);
     }
 }

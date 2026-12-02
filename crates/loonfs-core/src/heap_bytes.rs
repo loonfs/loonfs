@@ -408,7 +408,24 @@ impl HeapBytes for FilesystemEvent {
 
 impl HeapBytes for DiffEntry {
     fn heap_bytes(&self) -> usize {
-        self.path.heap_bytes() + self.previous_path.heap_bytes() + self.binding_version.heap_bytes()
+        let binding_version = match self {
+            Self::Created {
+                binding_version, ..
+            }
+            | Self::Restored {
+                binding_version, ..
+            }
+            | Self::Moved {
+                binding_version, ..
+            }
+            | Self::Changed {
+                binding_version, ..
+            } => binding_version.heap_bytes(),
+            Self::Deleted { .. } | Self::Unknown => 0,
+        };
+        self.path().map_or(0, HeapBytes::heap_bytes)
+            + self.previous_path().map_or(0, HeapBytes::heap_bytes)
+            + binding_version
     }
 }
 
