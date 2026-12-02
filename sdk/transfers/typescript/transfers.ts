@@ -408,6 +408,7 @@ async function stageStream(
         if (features[DIRECT_PUT_FEATURE] && fitsDirect && (size! >= MULTIPART_MIN_BYTES || !fitsProxy))
             request = { mode: "direct_put", size_bytes: size };
         else if (fitsProxy) request = { mode: "service_proxied" };
+        else if (features[DIRECT_MULTIPART_FEATURE]) request = { mode: "direct_multipart" };
         else throw new Error("source fits no advertised upload transport");
     }
     const begin = await client.uploads.create({ namespace_id: namespace, body: request }, options);

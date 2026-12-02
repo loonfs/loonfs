@@ -23,12 +23,13 @@ import (
 
 type uploadCase struct {
 	streamCase
-	Error       bool   `json:"error"`
-	StoreShape  string `json:"store_shape"`
-	Mode        string `json:"mode"`
-	Size        *int64 `json:"size"`
-	Fault       string `json:"fault"`
-	InlineLimit *int   `json:"inline_limit"`
+	Error       bool           `json:"error"`
+	StoreShape  string         `json:"store_shape"`
+	Mode        string         `json:"mode"`
+	Size        *int64         `json:"size"`
+	Fault       string         `json:"fault"`
+	InlineLimit *int           `json:"inline_limit"`
+	Limits      map[string]int `json:"limits"`
 }
 type uploadSource struct {
 	reader   *strings.Reader
@@ -86,6 +87,9 @@ func TestStreamingUploads(t *testing.T) {
 				switch {
 				case strings.HasSuffix(path, "/capabilities"):
 					limits := map[string]int{}
+					for name, limit := range fixture.Limits {
+						limits[name] = limit
+					}
 					if fixture.Mode == "direct_put" {
 						limits["upload.service_proxied.max_content_bytes"] = 0
 					}

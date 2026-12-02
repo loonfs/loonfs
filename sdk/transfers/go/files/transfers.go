@@ -272,6 +272,8 @@ func createUploadRequest(
 			}
 		case fitsProxy:
 			request.ServiceProxied = &loonfs.CreateUploadBodyServiceProxied{}
+		case capabilities.Features[featureDirectMultipart]:
+			request.DirectMultipart = &loonfs.CreateUploadBodyDirectMultipart{}
 		default:
 			return nil, fmt.Errorf("source fits no advertised upload transport")
 		}
