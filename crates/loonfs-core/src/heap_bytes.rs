@@ -570,7 +570,7 @@ impl HeapBytes for MergeRecord {
     fn heap_bytes(&self) -> usize {
         self.source_namespace_id.heap_bytes()
             + self.covered_ranges.heap_bytes()
-            + self.conflicts.heap_bytes()
+            + self.conflict_report.capacity()
     }
 }
 

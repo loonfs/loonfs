@@ -29,6 +29,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub struct ReplayPlan {
     candidate: CommitCandidate,
     record: MergeRecord,
+    conflicts: Vec<MergeConflict>,
 }
 
 impl ReplayPlan {
@@ -42,7 +43,7 @@ impl ReplayPlan {
     /// Returns the conflict report, with one entry for each conflicting
     /// change that the replay commit leaves out.
     pub fn conflicts(&self) -> &[MergeConflict] {
-        &self.record.conflicts
+        &self.conflicts
     }
 
     /// Returns the replay commit.
@@ -202,6 +203,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         Ok(ReplayPlan {
             candidate: planned.candidate,
             record: planned.record,
+            conflicts: planned.conflicts,
         })
     }
 }

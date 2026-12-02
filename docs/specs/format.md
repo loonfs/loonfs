@@ -1814,9 +1814,9 @@ A [merge](glossary.md#merge) commit includes `merge`, and non-merge commits omit
 | `source_after_seq` | Exclusive lower bound of applied fork commits (the fork point on the first merge). |
 | `source_through_seq` | Inclusive upper bound of applied fork commits. |
 | `covered_ranges` | Ranges of other forks' commits that the merge also covers (see [Merges](#merges)), each with `source_namespace_id`, `source_after_seq`, and `source_through_seq`, in the order in which the commits in the merge's range first refer to each fork. Omitted when empty, defaults to empty when absent. |
-| `conflicts` | Conflict report (`MergeConflict` shape) recording the conflicting changes a [rebase](glossary.md#rebase) replay commit skipped. Omitted when empty, defaults to empty when absent. |
+| `conflict_report` | A [rebase](glossary.md#rebase) replay commit's conflict report, which records the conflicting changes that the replay commit skipped. It's a CBOR byte string that holds the JSON array that the merge API returns as the commit's `conflicts` (see the [API specification][api-spec]). This format doesn't define the report's members, and no rule of the format reads them. Omitted when the report is empty, and empty when absent. |
 
-A replay commit stores `conflicts` so retries with the same commit ID return the identical report (ordinary merges never commit on conflict). The conflict list counts toward `MAX_WAL_OBJECT_BYTES`.
+A replay commit stores `conflict_report` so retries with the same commit ID return the identical report (ordinary merges never commit on conflict). The report counts toward `MAX_WAL_OBJECT_BYTES`.
 
 The merge range matches change-feed cursor semantics: reading the fork's feed after `source_after_seq` through `source_through_seq` yields the exact applied commits (for example, `100` and `120` for a fork created at 100 merging commits 101 through 120). Encoding and decoding reject any merge where, for its own range or a covered range, `source_after_seq >= source_through_seq` or `source_namespace_id` equals the WAL's own `namespace_id`, or where two of its ranges are of the same fork (`InvalidWalMerge`).
 
@@ -2191,7 +2191,7 @@ A [merge](glossary.md#merge) fingerprint hashes its merge metadata instead of op
 
 Every field is always present (`null` for absent `message`), formatted per [Strings, integers, and example bytes](#b4-strings-integers-and-example-bytes).
 
-The preimage includes the merge's own range only. A merge's `covered_ranges` and a replay commit's `conflicts` are left out, because both follow from the fork's commits in that range, which never change, so a retry with the same range has the same ones.
+The preimage includes the merge's own range only. A merge's `covered_ranges` and a replay commit's `conflict_report` are left out, because both follow from the fork's commits in that range, which never change, so a retry with the same range has the same ones.
 
 Example preimage for merging `demo-fork` commits `(418, 425]` into `demo` (no trailing newline):
 

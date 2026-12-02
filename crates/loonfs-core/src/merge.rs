@@ -237,7 +237,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 .or(committed.as_ref().map(|merge| merge.source_through_seq))
                 .unwrap_or(CommitSeq(0)),
             covered_ranges: Vec::new(),
-            conflicts: Vec::new(),
+            conflict_report: Vec::new(),
         };
         let namespace_id = &self.namespace.namespace_id;
         let identity = merge_fingerprint(
@@ -248,7 +248,16 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         let commit =
             commit_response_from_commit_receipt(metadata, namespace_id, &receipt, &identity)
                 .await?;
-        let conflicts = committed.map(|merge| merge.conflicts).unwrap_or_default();
+        let conflicts = match committed {
+            Some(merge) => merge.conflicts().map_err(|error| {
+                CoreError::NamespaceCorrupt(format!(
+                    "the conflict report of commit {} of namespace `{namespace_id}` doesn't \
+                     decode: {error}",
+                    receipt.committed_seq
+                ))
+            })?,
+            None => Vec::new(),
+        };
         Ok(Some((commit, conflicts)))
     }
 
