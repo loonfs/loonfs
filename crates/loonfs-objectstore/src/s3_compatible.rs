@@ -28,7 +28,7 @@ use crate::provider_limits::{provider_client_options, PROVIDER_MAX_MULTIPART_PAR
 use crate::provider_object_store::{
     configuration_error, provider_http, ConfiguredProvider, ProviderParts,
 };
-use crate::retry::{one_attempt_retry_config, provider_retry_config, TransportRetry};
+use crate::retry::{provider_retry_config, TransportRetry};
 use crate::signed_request::{ensure_succeeded, send_signed, SignedResponse};
 use crate::signed_upload::{AbortUploadOnDrop, ClientMultipart, PartReader, ProviderSigner};
 use crate::store_io_runtime::StoreIoRuntime;
@@ -221,10 +221,6 @@ fn new(config: S3CompatibleConfig) -> Result<ConfiguredProvider> {
     }
 
     let provider = Arc::new(builder.clone().build().map_err(configuration_error)?);
-    let one_attempt = builder
-        .with_retry(one_attempt_retry_config())
-        .build()
-        .map_err(configuration_error)?;
     let retry = Arc::new(TransportRetry::new(Arc::new(StdMonotonicTimer::default())));
     let signer = Arc::new(S3RequestSigner {
         request_signer: Arc::clone(&request_signer),
@@ -235,7 +231,6 @@ fn new(config: S3CompatibleConfig) -> Result<ConfiguredProvider> {
     });
     let store = ProviderObjectStore::new(ProviderParts {
         provider,
-        one_attempt: Arc::new(one_attempt),
         signer: Arc::clone(&signer) as Arc<dyn ProviderSigner>,
         client_multipart: Some(signer),
         kind: config.kind,
@@ -336,22 +331,29 @@ impl ProviderSigner for S3RequestSigner {
             .request_signer
             .presign_create_checked(key, checksum, INTERNAL_REQUEST_TTL, wall_now())
             .await?;
-        let size_bytes = bytes.len() as u64;
-        let response = self.send_checked(key, signed, bytes.into()).await?;
-        let header = |name: &str| {
-            response
-                .headers
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_owned)
-        };
-        Ok(ObjectMetadata {
-            etag: header(http::header::ETAG.as_str()),
-            version: header(VERSION_ID_HEADER),
-            size_bytes,
-            last_modified_at_ms: None,
-            checksum: Some(checksum.clone()),
-        })
+        self.put_checked(key, signed, bytes, checksum).await
+    }
+
+    /// Sends one PUT that replaces the object while its ETag is `expected`,
+    /// and whose CRC-64/NVME the provider verifies and stores.
+    async fn compare_and_swap_checked(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        checksum: &Checksum,
+        expected: &str,
+    ) -> Result<ObjectMetadata> {
+        let signed = self
+            .request_signer
+            .presign_compare_and_swap_checked(
+                key,
+                checksum,
+                expected,
+                INTERNAL_REQUEST_TTL,
+                wall_now(),
+            )
+            .await?;
+        self.put_checked(key, signed, bytes, checksum).await
     }
 
     /// Uploads the parts with up to `part_window` in flight and completes
@@ -573,6 +575,33 @@ impl S3RequestSigner {
             part_number,
             etag,
             checksum,
+        })
+    }
+
+    /// Sends the one PUT that `signed` describes, and returns the metadata
+    /// of the object that it wrote.
+    async fn put_checked(
+        &self,
+        key: &str,
+        signed: PresignedUrl,
+        bytes: Bytes,
+        checksum: &Checksum,
+    ) -> Result<ObjectMetadata> {
+        let size_bytes = bytes.len() as u64;
+        let response = self.send_checked(key, signed, bytes.into()).await?;
+        let header = |name: &str| {
+            response
+                .headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
+        Ok(ObjectMetadata {
+            etag: header(http::header::ETAG.as_str()),
+            version: header(VERSION_ID_HEADER),
+            size_bytes,
+            last_modified_at_ms: None,
+            checksum: Some(checksum.clone()),
         })
     }
 

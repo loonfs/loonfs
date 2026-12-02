@@ -5,34 +5,19 @@ use crate::ObjectStoreError;
 use loonfs_types::REDACTED;
 use object_store as provider_store;
 
-/// The provider client that returned an error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProviderClient {
-    /// The client that retries each request it sends, under
-    /// [`crate::retry::provider_retry_config`].
-    Retrying,
-    /// The client that sends each request once, for compare-and-swap puts.
-    OneAttempt,
-}
-
-/// Classifies a provider client error, using `client` to determine whether a
-/// `Generic` error is retryable.
+/// Classifies an error of the provider client, which retries each request
+/// that it sends under [`crate::retry::provider_retry_config`].
 ///
 /// The provider client reports a failed request as `Error::Generic`, whether
 /// the provider responded with a status or no response arrived, and its retry
-/// error type is private, so LoonFS can't read the status. LoonFS classifies
-/// a `Generic` error by the client that returned it instead:
-///
-/// - From [`ProviderClient::Retrying`], it's a non-retryable transport
-///   failure, because that client already spent its retry budget on the
-///   request (or refused to spend it, for a status such as 400).
-/// - From [`ProviderClient::OneAttempt`], it's a retryable transport failure,
-///   because the outcome is unknown. The caller's receipt check determines
-///   whether an earlier attempt succeeded.
+/// error type is private, so LoonFS can't read the status. A `Generic` error
+/// is a non-retryable transport failure, because the client already spent its
+/// retry budget on the request (or refused to spend it, for a status such as
+/// 400). Conditional writes don't go through this client. The store's signer
+/// sends them, and classifies a failure by its status and its error code.
 pub(crate) fn map_provider_error(
     object_key: &str,
     error: provider_store::Error,
-    client: ProviderClient,
 ) -> ObjectStoreError {
     match error {
         provider_store::Error::NotFound { .. } => ObjectStoreError::NotFound {
@@ -60,17 +45,10 @@ pub(crate) fn map_provider_error(
         provider_store::Error::Generic { source, .. } => {
             match source.downcast::<ObjectStoreError>() {
                 Ok(error) => *error,
-                Err(source) => {
-                    let message = sanitize_provider_message(&source.to_string());
-                    match client {
-                        ProviderClient::Retrying => {
-                            ObjectStoreError::transport(object_key, message)
-                        }
-                        ProviderClient::OneAttempt => {
-                            ObjectStoreError::retryable_transport(object_key, message)
-                        }
-                    }
-                }
+                Err(source) => ObjectStoreError::transport(
+                    object_key,
+                    sanitize_provider_message(&source.to_string()),
+                ),
             }
         }
         provider_store::Error::JoinError { source } => {
@@ -175,28 +153,19 @@ mod tests {
     use object_store::client::CredentialProvider;
     use provider_store::path::Path;
 
-    /// Checks that an opaque provider client failure is retryable only from
-    /// the client that sends each request once, and that a permission
-    /// failure is classified the same way from either client.
+    /// Checks that an opaque provider client failure isn't retryable, and
+    /// that a permission failure keeps its class.
     #[test]
     fn provider_client_failures_are_classified_at_the_adapter_boundary() {
         let path = Path::from("private-key");
-        for (client, opaque) in [
-            (ProviderClient::Retrying, crate::ObjectStoreErrorKind::Other),
-            (
-                ProviderClient::OneAttempt,
-                crate::ObjectStoreErrorKind::RetryableTransport,
-            ),
-        ] {
-            assert_eq!(
-                map_provider_error("private-key", transport_glitch(), client).kind(),
-                opaque
-            );
-            assert_eq!(
-                map_provider_error("private-key", auth_rejection(&path), client).kind(),
-                crate::ObjectStoreErrorKind::PermissionDenied
-            );
-        }
+        assert_eq!(
+            map_provider_error("private-key", transport_glitch()).kind(),
+            crate::ObjectStoreErrorKind::Other
+        );
+        assert_eq!(
+            map_provider_error("private-key", auth_rejection(&path)).kind(),
+            crate::ObjectStoreErrorKind::PermissionDenied
+        );
     }
 
     #[tokio::test]
@@ -213,7 +182,7 @@ mod tests {
             .await
             .expect_err("isolated credential chain should be empty");
 
-        let error = map_provider_error("private-key", error, ProviderClient::Retrying);
+        let error = map_provider_error("private-key", error);
 
         assert_eq!(error.kind(), crate::ObjectStoreErrorKind::Configuration);
         assert_eq!(

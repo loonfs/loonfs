@@ -14,7 +14,7 @@ use crate::presign::v4::{
     percent_encode_path, percent_encode_segment, presign_v4, signing_dates, V4Endpoint,
     V4RequestParts, V4Scheme,
 };
-use crate::provider_error::{map_provider_error, ProviderClient};
+use crate::provider_error::map_provider_error;
 use crate::retry::TransportRetry;
 use crate::signed_request::{retryable_status, send};
 use crate::ObjectStoreError;
@@ -265,9 +265,7 @@ impl GcsSigner {
                 let credential = signing_credentials
                     .get_credential()
                     .await
-                    .map_err(|error| {
-                        map_provider_error(object_key, error, ProviderClient::Retrying)
-                    })?;
+                    .map_err(|error| map_provider_error(object_key, error))?;
                 if credential.email.ends_with(GKE_WORKLOAD_IDENTITY_SUFFIX) {
                     return Err(ObjectStoreError::PermissionDenied {
                         object_key: object_key.to_owned(),
@@ -348,7 +346,7 @@ async fn sign_blob(
     let credential = credentials
         .get_credential()
         .await
-        .map_err(|error| map_provider_error(object_key, error, ProviderClient::Retrying))?;
+        .map_err(|error| map_provider_error(object_key, error))?;
     let request = http::Request::post(url)
         .header(AUTHORIZATION, format!("Bearer {}", credential.bearer))
         .header(CONTENT_TYPE, "application/json");

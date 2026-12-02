@@ -5,7 +5,7 @@
 use crate::keyspace::KeyScope;
 use crate::object_store::{error_stream, unsupported_multipart, Result};
 use crate::presign::DirectTransferIssuers;
-use crate::provider_error::{map_provider_error, sanitize_provider_message, ProviderClient};
+use crate::provider_error::{map_provider_error, sanitize_provider_message};
 use crate::provider_limits::{
     provider_client_options, PROVIDER_MULTIPART_PARTS_IN_FLIGHT, PROVIDER_MULTIPART_PART_BYTES,
     PROVIDER_MULTIPART_THRESHOLD_BYTES,
@@ -29,10 +29,7 @@ use object_store as provider_store;
 use object_store::client::{HttpClient, HttpConnector};
 use provider_store::list::{PaginatedListOptions, PaginatedListStore};
 use provider_store::path::Path;
-use provider_store::{
-    GetOptions, GetRange, ObjectMeta, ObjectStoreExt, PutOptions, PutPayload, PutResult,
-    UpdateVersion,
-};
+use provider_store::{GetOptions, GetRange, ObjectMeta, ObjectStoreExt};
 use std::borrow::Cow;
 use std::fmt;
 use std::ops::Range;
@@ -90,10 +87,6 @@ pub(crate) struct ProviderParts<P> {
     /// The client that retries each request it sends. Reads, deletes, and
     /// listings go through it.
     pub(crate) provider: Arc<P>,
-    /// The same client built to send each request once. Every
-    /// compare-and-swap goes through it, so [`map_provider_error`] can tell
-    /// which client an error came from.
-    pub(crate) one_attempt: Arc<dyn provider_store::ObjectStore>,
     pub(crate) signer: Arc<dyn ProviderSigner>,
     /// The client-driven multipart requests, or `None` for a provider whose
     /// adapter signs none.
@@ -111,7 +104,6 @@ pub(crate) struct ProviderParts<P> {
 #[derive(Clone)]
 pub struct ProviderObjectStore {
     inner: Arc<dyn provider_store::ObjectStore>,
-    one_attempt: Arc<dyn provider_store::ObjectStore>,
     paginated: Arc<dyn PaginatedListStore>,
     signer: Arc<dyn ProviderSigner>,
     client_multipart: Option<Arc<dyn ClientMultipart>>,
@@ -141,7 +133,6 @@ impl ProviderObjectStore {
     {
         Self {
             inner: Arc::clone(&parts.provider) as Arc<dyn provider_store::ObjectStore>,
-            one_attempt: parts.one_attempt,
             paginated: parts.provider,
             signer: parts.signer,
             client_multipart: parts.client_multipart,
@@ -189,16 +180,6 @@ impl ProviderObjectStore {
             version: meta.version,
             size_bytes: meta.size,
             last_modified_at_ms: last_modified_at_ms(meta.last_modified.into()),
-            checksum: None,
-        })
-    }
-
-    fn metadata_from_put_result(&self, result: PutResult, size_bytes: u64) -> ObjectMetadata {
-        self.with_compare_token(ObjectMetadata {
-            etag: result.e_tag,
-            version: result.version,
-            size_bytes,
-            last_modified_at_ms: None,
             checksum: None,
         })
     }
@@ -306,11 +287,7 @@ impl ProviderObjectStore {
                             size_bytes: meta.size,
                         })
                     }),
-                Err(err) => Some(Err(map_provider_error(
-                    &listed_prefix,
-                    err,
-                    ProviderClient::Retrying,
-                ))),
+                Err(err) => Some(Err(map_provider_error(&listed_prefix, err))),
             };
             std::future::ready(listed)
         })
@@ -376,11 +353,11 @@ impl ObjectStore for ProviderObjectStore {
                 let bytes = result
                     .bytes()
                     .await
-                    .map_err(|err| map_provider_error(key, err, ProviderClient::Retrying))?;
+                    .map_err(|err| map_provider_error(key, err))?;
                 Ok(Some(ObjectBody { metadata, bytes }))
             }
             Err(err) if provider_not_found(&err) => Ok(None),
-            Err(err) => Err(map_provider_error(key, err, ProviderClient::Retrying)),
+            Err(err) => Err(map_provider_error(key, err)),
         }
     }
 
@@ -408,7 +385,7 @@ impl ObjectStore for ProviderObjectStore {
                 let bytes = result
                     .bytes()
                     .await
-                    .map_err(|err| map_provider_error(key, err, ProviderClient::Retrying))?;
+                    .map_err(|err| map_provider_error(key, err))?;
                 Ok(Some(GetIfChangedOutcome::Changed(ObjectBody {
                     metadata,
                     bytes,
@@ -418,7 +395,7 @@ impl ObjectStore for ProviderObjectStore {
                 Ok(Some(GetIfChangedOutcome::Unchanged))
             }
             Err(err) if provider_not_found(&err) => Ok(None),
-            Err(err) => Err(map_provider_error(key, err, ProviderClient::Retrying)),
+            Err(err) => Err(map_provider_error(key, err)),
         }
     }
 
@@ -439,9 +416,9 @@ impl ObjectStore for ProviderObjectStore {
                     .bytes()
                     .await
                     .map(Some)
-                    .map_err(|err| map_provider_error(key, err, ProviderClient::Retrying)),
+                    .map_err(|err| map_provider_error(key, err)),
                 Err(err) if provider_not_found(&err) => Ok(None),
-                Err(err) => Err(map_provider_error(key, err, ProviderClient::Retrying)),
+                Err(err) => Err(map_provider_error(key, err)),
             };
         };
         if range.end_exclusive < range.start_inclusive {
@@ -468,7 +445,7 @@ impl ObjectStore for ProviderObjectStore {
         {
             RangedGet::Bytes(bytes) => Ok(Some(bytes)),
             RangedGet::NotFound => Ok(None),
-            RangedGet::Failed(err) => Err(map_provider_error(key, err, ProviderClient::Retrying)),
+            RangedGet::Failed(err) => Err(map_provider_error(key, err)),
             RangedGet::Refused(err) => {
                 // The provider refused; one HEAD determines whether the range
                 // was the problem, matching the reference semantics.
@@ -482,41 +459,36 @@ impl ObjectStore for ProviderObjectStore {
                     Some(metadata) if range.start_inclusive == metadata.size_bytes => {
                         Ok(Some(Bytes::new()))
                     }
-                    Some(_) => Err(map_provider_error(key, err, ProviderClient::Retrying)),
+                    Some(_) => Err(map_provider_error(key, err)),
                 }
             }
         }
     }
 
     async fn put(&self, key: &str, bytes: Bytes, mode: PutMode) -> Result<ObjectMetadata> {
-        let path = self.to_path(key)?;
+        self.validate_key(key)?;
         self.validate_compare_token(key, &mode)?;
         let checksum = Checksum::compute(self.checksum_algorithm(), &bytes);
         // A conditional write is one request at every size, so its
         // precondition failure is never its own write, and each send of a
         // publication ends within one request's allowance. The store's
-        // signer sends a create with the object's checksum.
-        let PutMode::CompareAndSwap { expected_etag } = mode else {
-            return self.signer.create_checked(key, bytes, &checksum).await;
-        };
-        let size_bytes = bytes.len() as u64;
-        let options = PutOptions {
-            mode: self.update_mode(expected_etag),
-            ..Default::default()
-        };
-        match self
-            .one_attempt
-            .put_opts(&path, PutPayload::from(bytes), options)
-            .await
-        {
-            Ok(result) => Ok(ObjectMetadata {
-                checksum: Some(checksum),
-                ..self.metadata_from_put_result(result, size_bytes)
-            }),
-            Err(err) if provider_not_found(&err) => Err(ObjectStoreError::PreconditionFailed {
-                object_key: key.to_owned(),
-            }),
-            Err(err) => Err(map_provider_error(key, err, ProviderClient::OneAttempt)),
+        // signer sends it with the object's checksum.
+        match mode {
+            PutMode::CreateIfAbsent => self.signer.create_checked(key, bytes, &checksum).await,
+            PutMode::CompareAndSwap { expected_etag } => {
+                let swapped = self
+                    .signer
+                    .compare_and_swap_checked(key, bytes, &checksum, &expected_etag)
+                    .await;
+                match swapped {
+                    // A swap of an object that isn't there fails its
+                    // comparison.
+                    Err(ObjectStoreError::NotFound { object_key }) => {
+                        Err(ObjectStoreError::PreconditionFailed { object_key })
+                    }
+                    swapped => swapped,
+                }
+            }
         }
     }
 
@@ -618,7 +590,7 @@ impl ObjectStore for ProviderObjectStore {
                             sanitize_provider_message(&error.to_string()),
                         ))
                     }
-                    Err(error) => Err(map_provider_error(key, error, ProviderClient::Retrying)),
+                    Err(error) => Err(map_provider_error(key, error)),
                 }
             })
             .await
@@ -696,7 +668,7 @@ impl ObjectStore for ProviderObjectStore {
                     options.clone(),
                 )
                 .await
-                .map_err(|err| map_provider_error(prefix, err, ProviderClient::Retrying))?;
+                .map_err(|err| map_provider_error(prefix, err))?;
             let empty = page.result.objects.is_empty() && page.result.common_prefixes.is_empty();
             match page.page_token {
                 Some(page_token) if empty => {
@@ -734,23 +706,6 @@ impl ObjectStore for ProviderObjectStore {
         Ok(Page {
             items: children,
             next_cursor,
-        })
-    }
-}
-
-impl ProviderObjectStore {
-    /// Returns the provider client's mode for a compare-and-swap against
-    /// `expected_etag`, which is the store's compare token.
-    fn update_mode(&self, expected_etag: String) -> provider_store::PutMode {
-        provider_store::PutMode::Update(match self.kind.compare_token() {
-            CompareToken::Etag => UpdateVersion {
-                e_tag: Some(expected_etag),
-                version: None,
-            },
-            CompareToken::Generation => UpdateVersion {
-                e_tag: None,
-                version: Some(expected_etag),
-            },
         })
     }
 }

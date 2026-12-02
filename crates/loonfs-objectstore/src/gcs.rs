@@ -10,12 +10,12 @@ use crate::presign::{
     percent_encode_path, percent_encode_segment, read_service_account_key, stored_crc32c,
     DirectTransferIssuers, GcsV4Presigner,
 };
-use crate::provider_error::{map_provider_error, ProviderClient};
+use crate::provider_error::map_provider_error;
 use crate::provider_limits::provider_client_options;
 use crate::provider_object_store::{
     configuration_error, provider_http, ConfiguredProvider, ProviderParts,
 };
-use crate::retry::{one_attempt_retry_config, provider_retry_config, TransportRetry};
+use crate::retry::{provider_retry_config, TransportRetry};
 use crate::signed_request::{ensure_succeeded, send, SignedResponse};
 use crate::signed_upload::{AbortUploadOnDrop, PartReader, ProviderSigner};
 use crate::store_io_runtime::StoreIoRuntime;
@@ -171,11 +171,6 @@ pub(crate) fn gcp_gcs_with_issuers(config: GcpGcsStoreConfig) -> Result<Configur
 
     let provider = Arc::new(builder.clone().build().map_err(configuration_error)?);
     let credentials = Arc::clone(provider.credentials());
-    let one_attempt = builder
-        .with_retry(one_attempt_retry_config())
-        .with_credentials(Arc::clone(&credentials))
-        .build()
-        .map_err(configuration_error)?;
     let retry = Arc::new(TransportRetry::new(Arc::new(StdMonotonicTimer::default())));
     let request_signer = Arc::new(key_presigner.unwrap_or_else(|| {
         GcsV4Presigner::with_sign_blob(
@@ -202,7 +197,6 @@ pub(crate) fn gcp_gcs_with_issuers(config: GcpGcsStoreConfig) -> Result<Configur
     });
     let store = ProviderObjectStore::new(ProviderParts {
         provider,
-        one_attempt: Arc::new(one_attempt),
         signer,
         client_multipart: None,
         kind: ConfiguredObjectStoreKind::GcpGcs,
@@ -236,12 +230,34 @@ impl GcsRequestSigner {
             .credentials
             .get_credential()
             .await
-            .map_err(|error| map_provider_error(key, error, ProviderClient::Retrying))?;
+            .map_err(|error| map_provider_error(key, error))?;
         Ok(request.header(AUTHORIZATION, format!("Bearer {}", credential.bearer)))
     }
 
     /// Sends one JSON API request under the credential source's OAuth token
     /// and fails on any error status.
+    /// Sends one JSON API media upload that GCS accepts only while the
+    /// object's generation is `generation`.
+    async fn upload_media(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        checksum: &Checksum,
+        generation: &str,
+    ) -> Result<ObjectMetadata> {
+        let url = format!(
+            "{GCS_JSON_UPLOADS}/{}/o?uploadType=media&ifGenerationMatch={}&name={}",
+            percent_encode_segment(&self.bucket),
+            percent_encode_segment(generation),
+            self.object_name(key)?
+        );
+        let request = http::Request::post(url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(GCS_HASH_HEADER, crc32c_header(checksum));
+        let response = self.send_authorized(key, request, bytes.into()).await?;
+        gcs_object(key, &response.body)
+    }
+
     async fn send_authorized(
         &self,
         key: &str,
@@ -306,23 +322,27 @@ impl ProviderSigner for GcsRequestSigner {
         Ok(metadata)
     }
 
-    /// Sends one JSON API media upload whose CRC-32C GCS verifies.
+    /// Sends one JSON API media upload whose CRC-32C GCS verifies, and that
+    /// GCS accepts only while the key has no object, which is generation 0.
     async fn create_checked(
         &self,
         key: &str,
         bytes: Bytes,
         checksum: &Checksum,
     ) -> Result<ObjectMetadata> {
-        let url = format!(
-            "{GCS_JSON_UPLOADS}/{}/o?uploadType=media&ifGenerationMatch=0&name={}",
-            percent_encode_segment(&self.bucket),
-            self.object_name(key)?
-        );
-        let request = http::Request::post(url)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .header(GCS_HASH_HEADER, crc32c_header(checksum));
-        let response = self.send_authorized(key, request, bytes.into()).await?;
-        gcs_object(key, &response.body)
+        self.upload_media(key, bytes, checksum, "0").await
+    }
+
+    /// Sends one JSON API media upload whose CRC-32C GCS verifies, and that
+    /// GCS accepts only while the object's generation is `expected`.
+    async fn compare_and_swap_checked(
+        &self,
+        key: &str,
+        bytes: Bytes,
+        checksum: &Checksum,
+        expected: &str,
+    ) -> Result<ObjectMetadata> {
+        self.upload_media(key, bytes, checksum, expected).await
     }
 
     /// Sends the parts through one JSON API resumable upload, or a payload
@@ -772,6 +792,36 @@ mod tests {
                 assert_eq!(headers[CONTENT_RANGE], "bytes */5");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_swap_is_one_media_upload_under_the_expected_generation() {
+        use super::*;
+        let requests = UploadRequests::default();
+        let signer = test_signer(HttpClient::new(requests.clone()));
+        let bytes = Bytes::from_static(b"hello");
+        // The test checks only the request, so the response of the test
+        // service doesn't matter.
+        let _ = signer
+            .compare_and_swap_checked(
+                "key",
+                bytes.clone(),
+                &Checksum::crc32c(&bytes),
+                "1700000000000001",
+            )
+            .await;
+        let requests = requests.0.lock().expect("requests");
+        assert_eq!(requests.len(), 1);
+        let (url, headers, sent) = requests.last().expect("media upload");
+        assert!(
+            url.contains("uploadType=media&ifGenerationMatch=1700000000000001&name="),
+            "{url}"
+        );
+        assert_eq!(sent, &bytes);
+        assert_eq!(
+            headers[GCS_HASH_HEADER],
+            crc32c_header(&Checksum::crc32c(&bytes))
+        );
     }
 
     #[tokio::test]
