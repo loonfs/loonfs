@@ -108,7 +108,8 @@ fn an_embedded_command_finishes_the_fold_it_started_before_returning() {
     });
     let tail = run_command(async {
         embedded_host(&open().await)
-            .maintenance
+            .runtime
+            .maintenance()
             .diagnostics(&namespace_id)
             .await
             .expect("diagnostics")

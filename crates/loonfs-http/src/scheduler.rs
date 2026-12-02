@@ -318,10 +318,11 @@ struct SchedulerInner {
 /// The grep worker of a host that builds the grep index of the namespaces
 /// that it writes, and the build policy of its steps.
 ///
-/// The host passes one `GrepIndexing` value to its [`Scheduler`], whose index steps run
-/// under the policy, and to its HTTP API ([`HttpHandles::grep_indexing`](crate::HttpHandles::grep_indexing)),
-/// whose grep index routes run on the worker and whose due report checks
-/// index work under the same policy.
+/// The host passes one `GrepIndexing` value to its table of sessions (see
+/// [`Namespaces::new`]). Its [`Scheduler`] and its HTTP API both read the
+/// value from the table: the scheduler's index steps run under the policy,
+/// the HTTP API's grep index routes run on the worker, and its due report
+/// checks index work under the same policy.
 #[derive(Clone)]
 pub struct GrepIndexing {
     worker: GrepWorker<SharedObjectStore>,
@@ -362,17 +363,16 @@ impl Scheduler {
     /// and limits in `config`, and starts no loop. The scheduler reads the
     /// store and the monotonic timer of the runtime that `namespaces` was
     /// built from, and it runs maintenance through that runtime too, on the
-    /// writable handles of the table's sessions. `grep` is the indexing of a
-    /// host that builds the grep index of the namespaces that it writes, and
-    /// `None` otherwise. The scheduler registers its metrics with
-    /// `recorder`.
+    /// writable handles of the table's sessions. Its index steps run with
+    /// the table's grep indexing, and a table without one gets no index
+    /// step. The scheduler registers its metrics with `recorder`.
     pub fn new(
         config: SchedulerConfig,
         namespaces: Arc<Namespaces<SchedulerState>>,
-        grep: Option<GrepIndexing>,
         recorder: &dyn MetricsRecorder,
     ) -> Self {
         let runtime = namespaces.runtime();
+        let grep = namespaces.grep_indexing().cloned();
         Self {
             inner: Arc::new(SchedulerInner {
                 store: runtime.object_store(),

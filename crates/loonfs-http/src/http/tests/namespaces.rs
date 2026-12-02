@@ -957,7 +957,7 @@ async fn an_idle_close_rechecks_the_seq_and_counts_subject_scoped_handles() {
     .expect("app");
     let namespace_id = namespace_id("idle-close-checks");
     create_namespace(&state, &namespace_id).await;
-    let namespaces = Namespaces::<()>::new(state.runtime.clone());
+    let namespaces = Namespaces::<()>::new(state.runtime.clone(), None);
     let handle = namespaces.open(&namespace_id).await.expect("open");
     let initial = handle.put_file("/first", b"first").await.expect("publish");
     let current = handle

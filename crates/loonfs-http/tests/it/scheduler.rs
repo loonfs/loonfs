@@ -67,11 +67,10 @@ async fn a_scheduler_runs_steps_only_when_its_host_calls_them() {
         .expect("build the host runtime")
         .with_actor(loonfs_test_support::test_actor());
     let maintenance = runtime.maintenance();
-    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
+    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone(), None));
     let scheduler = Scheduler::new(
         SchedulerConfig::default(),
         Arc::clone(&namespaces),
-        None,
         &DefaultMetricsRecorder::new(),
     );
     runtime

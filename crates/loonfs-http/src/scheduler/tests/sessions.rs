@@ -775,12 +775,9 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_for_the_steps() {
             auth_policy: crate::AuthPolicy::Open,
         },
         crate::HttpHandles {
-            runtime: server.runtime.clone(),
             namespaces: Arc::clone(namespaces) as Arc<dyn crate::WriterSessions>,
-            maintenance: server.runtime.maintenance(),
             direct_transfers: None,
             grep_service: None,
-            grep_indexing: None,
             metrics: crate::HttpMetrics::new(),
             usage_recorder: None,
         },
@@ -969,14 +966,9 @@ async fn a_session_that_maintained_itself_leaves_the_session_steps_nothing_to_do
     held.put_file("/note", b"data").await.expect("publish");
     runtime.drain().await.expect("self-maintenance finishes");
     let recorder = loonfs::metrics::DefaultMetricsRecorder::new();
-    let namespaces = Arc::new(crate::Namespaces::new(runtime.clone()));
+    let namespaces = Arc::new(crate::Namespaces::new(runtime.clone(), None));
     namespaces.open(&namespace_id).await.expect("hold");
-    let scheduler = super::Scheduler::new(
-        scheduler_config(None).scheduler,
-        namespaces,
-        None,
-        &recorder,
-    );
+    let scheduler = super::Scheduler::new(scheduler_config(None).scheduler, namespaces, &recorder);
     store.reset();
     for _ in 0..100 {
         clock.advance_ms(5_000);

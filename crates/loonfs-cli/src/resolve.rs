@@ -248,7 +248,6 @@ impl ResolvedTarget {
             .build()
             .await
             .map_err(CliError::from)?;
-        let maintenance = runtime.maintenance();
         let grep_block_cache = Arc::new(GrepBlockCache::new(DecodedBlockCacheConfig::new(
             DEFAULT_GREP_BLOCK_CACHE_DECODED_BYTES,
         )));
@@ -259,7 +258,6 @@ impl ResolvedTarget {
         );
         let host = MaintenanceHost {
             runtime,
-            maintenance,
             grep_worker,
         };
         let client =

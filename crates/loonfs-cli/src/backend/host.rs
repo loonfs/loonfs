@@ -4,7 +4,7 @@ use crate::args::TransientRetry;
 use crate::error::Result;
 use crate::render::write_stderr_warning;
 use http_body_util::BodyExt as _;
-use loonfs::{LoonFs, Maintenance, SharedObjectStore, Writable};
+use loonfs::{LoonFs, SharedObjectStore, Writable};
 use loonfs_client::{Body, Client, ClientConfig, TransportError};
 use loonfs_grep::{GramIndexBuildPolicy, GrepService, GrepWorker};
 use loonfs_http::{
@@ -48,11 +48,10 @@ pub(crate) async fn run_then_drain<T>(command: impl Future<Output = T>) -> T {
     output
 }
 
-/// The runtime an embedded profile opens, and the maintenance and grep
-/// worker its HTTP API serves.
+/// The runtime an embedded profile opens, and the grep worker its HTTP API
+/// serves.
 pub(crate) struct MaintenanceHost {
     pub(crate) runtime: LoonFs<Writable>,
-    pub(crate) maintenance: Maintenance,
     pub(crate) grep_worker: GrepWorker<SharedObjectStore>,
 }
 
@@ -76,18 +75,18 @@ pub(crate) fn client(
             auth_policy: AuthPolicy::Open,
         },
         HttpHandles {
-            runtime: host.runtime.clone(),
-            namespaces: Arc::new(Namespaces::<()>::new(host.runtime.clone())),
-            maintenance: host.maintenance.clone(),
-            direct_transfers: None,
-            grep_service: Some(Arc::new(grep_service)),
             // The embedded profile builds the index under the default policy (see
             // `wait_for_grep_index`), so its due report checks index work
             // under that policy too.
-            grep_indexing: Some(GrepIndexing::new(
-                host.grep_worker.clone(),
-                GramIndexBuildPolicy::default(),
+            namespaces: Arc::new(Namespaces::<()>::new(
+                host.runtime.clone(),
+                Some(GrepIndexing::new(
+                    host.grep_worker.clone(),
+                    GramIndexBuildPolicy::default(),
+                )),
             )),
+            direct_transfers: None,
+            grep_service: Some(Arc::new(grep_service)),
             metrics: HttpMetrics::new(),
             usage_recorder: None,
         },
