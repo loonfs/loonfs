@@ -279,7 +279,7 @@ async fn a_rebase_of_a_fork_below_its_own_floor_creates_nothing() {
     );
     let missing = runtime
         .namespace(&rebase_id)
-        .metadata()
+        .load_metadata()
         .await
         .expect_err("no new fork");
     assert_eq!(missing.code(), ErrorCode::NamespaceNotFound);

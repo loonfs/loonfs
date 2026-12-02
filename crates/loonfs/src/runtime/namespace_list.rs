@@ -70,7 +70,7 @@ impl LoonFs<ReadOnly> {
             let next_cursor = crate::pagers::encode_next_cursor(next_cursor.as_ref())?;
             let namespaces = futures::stream::iter(page.namespace_ids)
                 .map(|namespace_id| async move {
-                    match self.namespace(&namespace_id).head_metadata().await {
+                    match self.namespace(&namespace_id).metadata().await {
                         Ok(metadata) => Ok(Some(metadata)),
                         Err(error)
                             if matches!(

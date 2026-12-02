@@ -1455,7 +1455,7 @@ async fn reads_of_the_manifest_alone_from_a_collected_position_succeed() {
         if metadata {
             fixture
                 .reader
-                .head_metadata()
+                .metadata()
                 .await
                 .unwrap_or_else(|error| panic!("{:?} {error:?}", error.code()));
         } else {

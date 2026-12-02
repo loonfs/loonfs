@@ -192,7 +192,7 @@ async fn a_fork_whose_new_fork_merged_can_neither_merge_nor_rebase_again() {
     let missing = family
         .runtime
         .namespace(&refused)
-        .metadata()
+        .load_metadata()
         .await
         .expect_err("the refused rebase creates no new fork");
     assert_eq!(missing.code(), ErrorCode::NamespaceNotFound, "{missing:?}");
@@ -303,7 +303,7 @@ async fn a_merge_of_the_fork_and_of_its_new_fork_refuse_the_second_to_commit() {
             expected,
             "new fork first: {new_fork_first}: {error:?}"
         );
-        let head_seq = family.main.metadata().await.expect("main").head_seq;
+        let head_seq = family.main.load_metadata().await.expect("main").head_seq;
         assert_eq!(
             head_seq, committed.committed_seq,
             "the refused merge commits nothing, so it creates no inode"

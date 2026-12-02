@@ -345,7 +345,7 @@ pub(super) async fn get_namespace(
 ) -> Result<Json<loonfs_types::NamespaceMetadata>, ApiResponseError> {
     let namespace = at_consistency(state.runtime.namespace(&namespace_id), query.consistency);
     let response = namespace
-        .head_metadata()
+        .metadata()
         .await
         .map_err(ApiResponseError::runtime)?;
     Ok(Json(response))
