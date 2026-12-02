@@ -321,5 +321,20 @@
     "mode": "service_proxied",
     "size": null,
     "store_shape": "gcs"
+  },
+  {
+    "name": "direct_multipart_when_no_single_request_fits",
+    "content": "123456789",
+    "algorithm": "crc64nvme",
+    "checksum": "ae8b14860a799888",
+    "size_bytes": 9,
+    "error": false,
+    "mode": "direct_multipart",
+    "size": 9,
+    "store_shape": "s3",
+    "limits": {
+      "upload.service_proxied.max_content_bytes": 4,
+      "upload.direct_put.max_content_bytes": 4
+    }
   }
 ]

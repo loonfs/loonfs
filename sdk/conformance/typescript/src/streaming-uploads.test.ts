@@ -17,6 +17,7 @@ type Fixture = {
     fault?: string;
     error: boolean;
     inline_limit?: number;
+    limits?: Record<string, number>;
 };
 const cases: Fixture[] = JSON.parse(
     readFileSync(join(__dirname, "../../../../../fixtures/streaming_uploads.json"), "utf8"),
@@ -88,6 +89,7 @@ for (const fixture of cases) {
                         "filesystem.uploads.direct_multipart": fixture.store_shape === "s3",
                     },
                     limits: {
+                        ...(fixture.limits ?? {}),
                         ...(fixture.mode === "direct_put"
                             ? { "upload.service_proxied.max_content_bytes": 0 }
                             : {}),

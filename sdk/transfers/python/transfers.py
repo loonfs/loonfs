@@ -886,6 +886,8 @@ def _create_upload(client, namespace_id, capabilities, size_bytes, request_optio
             request = CreateUploadBody_DirectPut(size_bytes=size_bytes)
         elif fits_proxy:
             request = CreateUploadBody_ServiceProxied()
+        elif features.get(_DIRECT_MULTIPART_FEATURE, False):
+            request = CreateUploadBody_DirectMultipart()
         else:
             raise ValueError("source fits no advertised upload transport")
     return client.uploads.create(

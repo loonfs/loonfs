@@ -75,7 +75,7 @@ def test_streaming_uploads(fixture, source_type):
                 },
                 "limits": {"upload.service_proxied.max_content_bytes": 0}
                 if mode == "direct_put"
-                else {},
+                else dict(fixture.get("limits", {})),
             }
             if "inline_limit" in fixture:
                 value["features"]["filesystem.commits.inline_content"] = True
