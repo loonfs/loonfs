@@ -279,9 +279,15 @@ impl Client {
         source: PayloadSource,
         continuity: UploadContinuity<'_>,
     ) -> Result<PreparedContent> {
-        // A declared length is only a routing hint. Rejection requires a size
-        // measured while reading the payload.
-        match self.provisional_transport(source.size_bytes()).await? {
+        // A resumed upload rejoins its multipart session, so its transport
+        // is the one that its record names. For a new upload, a declared
+        // length is only a routing hint. Rejection requires a size measured
+        // while reading the payload.
+        let transport = match continuity.resume {
+            Some(_) => UploadTransport::Multipart,
+            None => self.provisional_transport(source.size_bytes()).await?,
+        };
+        match transport {
             UploadTransport::Multipart => {
                 let (stream, _) = source.into_stream();
                 self.stage_via_multipart(

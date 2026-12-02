@@ -535,6 +535,43 @@ async fn a_resumed_multipart_put_uses_the_recorded_checksum_algorithm() {
     );
 }
 
+/// Checks that a resumed upload rejoins its multipart session when the
+/// deployment's capability document would choose another transport for a
+/// new upload of the same source.
+#[tokio::test]
+async fn a_resumed_multipart_put_keeps_its_transport() {
+    let payload = payload(TEST_PAYLOAD_BYTES);
+    let uploaded = content_ref(&payload);
+    let missing: Vec<u32> = (1..=TEST_PAYLOAD_PARTS).collect();
+    let mut script = vec![capabilities(false)];
+    script.extend(window_script(&missing));
+    script.push(completed(uploaded));
+    script.push(commit_succeeded());
+    let transport = scripted_transport::script(script);
+    let resume = MultipartUploadResume {
+        upload_id: upload_id(),
+        part_size_bytes: TEST_PART_BYTES,
+        checksum_algorithm: ChecksumAlgorithm::Crc64nvme,
+        parts: Vec::new(),
+    };
+    let (source, _retention) =
+        watched_source(&payload, loonfs_types::usize_from_u64(TEST_PART_BYTES));
+    let journal = RecordingJournal::default();
+
+    client(&transport)
+        .put_file_stream_resumable(
+            &spec(),
+            source,
+            &PutFileOptions::default(),
+            &journal,
+            Some(&resume),
+        )
+        .await
+        .expect("the resumed multipart put should succeed");
+
+    assert_eq!(journal.part_numbers(), missing);
+}
+
 #[tokio::test]
 async fn a_direct_multipart_put_holds_only_its_window() {
     let payload = payload(TEST_PAYLOAD_BYTES);
