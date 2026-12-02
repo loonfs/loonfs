@@ -107,7 +107,7 @@ pub use loonfs_types::{
     ListFileRevisionsResponse, ListInodeChildrenResponse, ListNamespacesResponse,
     ListPathEntriesResponse, ListSnapshotRecordsResponse, ListSnapshotsResponse, ManifestNo,
     MetadataMaintenanceOutcome, MetadataMaintenanceResponse, MetadataSkippedWork, MonotonicTimer,
-    NameKey, NamespaceDiagnostics, NamespaceId, NamespaceListPageCursor, NamespaceMetadata, Page,
+    NameKey, NamespaceDiagnostics, NamespaceId, NamespaceMetadata, NamespacesPageCursor, Page,
     PageRequest, PathEntry, PathEntryKind, PoolDeletedObjectCounts, PoolGcResponse, PoolId,
     PoolRetainedCandidates, PoolRetainedReason, PrincipalId, PrincipalSet, RetainedCandidates,
     RetainedReason, RetentionAdvanceDue, RetentionTarget, RetentionWindow,
