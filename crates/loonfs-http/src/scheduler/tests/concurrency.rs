@@ -288,7 +288,7 @@ async fn cancelled_index_work_and_a_lifecycle_change_during_a_build_stay_dirty()
             )),
             OperationSelector::PutCreateIfAbsent,
         ));
-        let config = scheduler_config(Some(loonfs_grep::GrepWorkerConfig::default()));
+        let config = scheduler_config(Some(loonfs_grep::GramIndexBuildPolicy::default()));
         let server = SchedulerServer::start(store.clone(), &config, 0).await;
         server
             .runtime

@@ -16,7 +16,6 @@
 
 mod cache;
 pub mod codec;
-mod config;
 pub mod entry;
 mod error;
 mod index_read;
@@ -31,7 +30,6 @@ mod worker;
 pub use cache::{
     DecodedGrepBlock, GrepBlockCache, GrepBlockCacheKey, DEFAULT_GREP_BLOCK_CACHE_DECODED_BYTES,
 };
-pub use config::{GrepWorkerConfig, GrepWorkerConfigError};
 pub use error::{GrepError, Result};
 pub use reads::NamespaceReads;
 pub use service::{GrepService, MAX_GREP_SCAN_FILES, MAX_GREP_TAIL_FILES};

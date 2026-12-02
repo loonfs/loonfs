@@ -7,7 +7,7 @@ use super::{
 use crate::scheduler::retries::MaintenanceCall;
 use crate::WriterSessions as _;
 use loonfs::SharedObjectStore;
-use loonfs_grep::GrepWorkerConfig;
+use loonfs_grep::GramIndexBuildPolicy;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_test_support::stores::{
@@ -525,7 +525,7 @@ async fn session_steps_never_collect_and_the_next_round_collects_an_open_session
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let mut config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     config.runtime.fold_age_ms = LONG_FOLD_AGE_MS;
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
     let namespace_id = namespace_id("moved");
@@ -583,7 +583,7 @@ async fn idle_sessions_close_only_after_the_idle_threshold_and_all_callers_relea
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::any(),
     ));
-    let mut config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let mut config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     // The first run folds the tail, so nothing is left due.
     config.runtime.fold_age_ms = std::num::NonZeroU64::MIN;
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
@@ -830,7 +830,7 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_for_the_steps() {
 async fn a_session_stays_fenced_after_its_index_step_finds_another_runtimes_deletion() {
     let directory = tempdir().expect("tempdir");
     let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-    let config = scheduler_config(Some(GrepWorkerConfig::default()));
+    let config = scheduler_config(Some(GramIndexBuildPolicy::default()));
     let server = SchedulerServer::start(store.clone(), &config, 0).await;
     let namespaces = &server.scheduler.inner.namespaces;
     let namespace_id = namespace_id("deleted-elsewhere");
