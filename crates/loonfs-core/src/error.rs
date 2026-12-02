@@ -233,8 +233,8 @@ pub enum CoreError {
     /// smallest ID.
     #[error(
         "merge conflicts with this namespace on {conflict_count} inodes, the first `{}` ({:?})",
-        conflict.inode_id,
-        conflict.kind
+        conflict.inode_id(),
+        conflict.kind()
     )]
     MergeConflict {
         conflict_count: u64,

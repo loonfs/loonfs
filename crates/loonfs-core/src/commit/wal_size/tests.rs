@@ -444,14 +444,14 @@ fn a_merge_records_bound_counts_its_conflict_report() {
         }),
     };
     let with = MergeRecord {
-        conflicts: vec![loonfs_types::MergeConflict {
-            inode_id: InodeId::generate(CommitSeq(4), std::num::NonZeroU32::MIN),
-            kind: loonfs_types::MergeConflictKind::Content,
-            base: Some(version.clone()),
-            source: Some(version.clone()),
-            target: Some(version),
-            dependency: None,
-        }],
+        conflicts: vec![loonfs_types::MergeConflict::Content(
+            loonfs_types::MergeTargetConflict {
+                inode_id: InodeId::generate(CommitSeq(4), std::num::NonZeroU32::MIN),
+                base: Some(version.clone()),
+                source: Some(version.clone()),
+                target: Some(version),
+            },
+        )],
         ..without.clone()
     };
     let encoded = 1 + "conflicts".len() + conflict_report_cbor_bytes(&with.conflicts);

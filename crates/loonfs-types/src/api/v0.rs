@@ -45,8 +45,9 @@ pub use maintenance::{
 };
 pub use merges::{
     ForkNamespaceForRebaseRequest, MergeBound, MergeConflict, MergeConflictKind,
-    MergeConflictRevision, MergeConflictVersion, MergeForkRequest, NextMergeRangeOutcome,
-    NextMergeRangeResponse, ReplayForkRequest, ReplayForkResponse,
+    MergeConflictRevision, MergeConflictVersion, MergeDependencyConflict, MergeForkRequest,
+    MergeTargetConflict, NextMergeRangeOutcome, NextMergeRangeResponse, ReplayForkRequest,
+    ReplayForkResponse,
 };
 pub use namespaces::{
     CreateNamespaceRequest, DeleteNamespaceResponse, ForkNamespaceRequest, ListNamespacesResponse,

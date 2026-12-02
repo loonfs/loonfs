@@ -25,7 +25,7 @@ use loonfs_types::format::wal::MergeRecord;
 use loonfs_types::options::DiffOptions;
 use loonfs_types::{
     AbsolutePath, AccessRight, CommitSeq, ContentRef, InodeId, InodeKind, MergeConflict,
-    MergeConflictKind, MergeConflictVersion, NameKey,
+    MergeConflictKind, MergeConflictVersion, MergeDependencyConflict, MergeTargetConflict, NameKey,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -552,7 +552,7 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             && self
                 .first_conflict
                 .as_ref()
-                .is_none_or(|first| inode_id < first.inode_id);
+                .is_none_or(|first| inode_id < first.inode_id());
         if !first && self.replay.is_none() {
             return Ok(());
         }
@@ -561,18 +561,40 @@ impl<S: ObjectStore + ?Sized> Classifier<'_, S> {
             .state(inode_id)
             .await?
             .and_then(|state| state.conflict_version());
-        let (target, dependency) = if kind == MergeConflictKind::Dependency {
-            (None, version)
-        } else {
-            (version, None)
-        };
-        let conflict = MergeConflict {
+        let on_target = MergeTargetConflict {
             inode_id,
-            kind,
             base,
             source: source.conflict_version(),
-            target,
-            dependency,
+            target: version,
+        };
+        let conflict = match kind {
+            MergeConflictKind::Content => MergeConflict::Content(on_target),
+            MergeConflictKind::Binding => MergeConflict::Binding(on_target),
+            MergeConflictKind::Attributes => MergeConflict::Attributes(on_target),
+            MergeConflictKind::Access => MergeConflict::Access(on_target),
+            MergeConflictKind::Visibility => MergeConflict::Visibility(on_target),
+            MergeConflictKind::Name => MergeConflict::Name(on_target),
+            MergeConflictKind::Subtree => MergeConflict::Subtree(on_target),
+            MergeConflictKind::Dependency => {
+                let MergeTargetConflict {
+                    inode_id,
+                    base,
+                    source,
+                    target: dependency,
+                } = on_target;
+                let dependency = dependency.ok_or_else(|| {
+                    CoreError::NamespaceCorrupt(format!(
+                        "fork `{}` hides an inode that its change of inode `{inode_id}` needs",
+                        self.record.source_namespace_id
+                    ))
+                })?;
+                MergeConflict::Dependency(MergeDependencyConflict {
+                    inode_id,
+                    base,
+                    source,
+                    dependency,
+                })
+            }
         };
         if let Some(replay) = &mut self.replay {
             self.planned_bytes = self

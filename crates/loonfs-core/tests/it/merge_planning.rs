@@ -590,13 +590,13 @@ async fn each_check_of_the_conflict_rule_refuses_the_merge() {
         let details = error.details().expect("details");
         assert_eq!(details.conflict_count, Some(1), "{}", case.name);
         let conflict = details.conflict.expect("the first conflict");
-        assert_eq!(conflict.kind, case.kind, "{}", case.name);
+        assert_eq!(conflict.kind(), case.kind, "{}", case.name);
         let inode_id = match existing {
             Some(entry) => entry.inode_id,
             None => family.inode(&family.fork, case.path).await,
         };
-        assert_eq!(conflict.inode_id, inode_id, "{}", case.name);
-        let base = conflict.base.as_ref().map(|base| base.path.as_str());
+        assert_eq!(conflict.inode_id(), inode_id, "{}", case.name);
+        let base = conflict.base().map(|base| base.path.as_str());
         assert_eq!(base, case.base, "{}", case.name);
         assert_eq!(
             resolve_path(&family.store, &family.main, "/")
@@ -633,8 +633,8 @@ async fn a_create_that_needs_a_conflicting_inodes_name_conflicts_too() {
     let details = error.details().expect("details");
     assert_eq!(details.conflict_count, Some(2));
     let conflict = details.conflict.expect("the first conflict");
-    assert_eq!(conflict.inode_id, old);
-    assert_eq!(conflict.kind, MergeConflictKind::Content);
+    assert_eq!(conflict.inode_id(), old);
+    assert_eq!(conflict.kind(), MergeConflictKind::Content);
 }
 
 /// Undoes the fork's deletion of `inode_id`, whose commit was `deleted`, so
@@ -856,7 +856,7 @@ async fn a_change_below_a_directory_that_main_deleted_conflicts() {
         .and_then(|details| details.conflict)
         .expect("the first conflict");
     assert_eq!(
-        (conflict.kind, conflict.inode_id),
+        (conflict.kind(), conflict.inode_id()),
         (MergeConflictKind::Visibility, file)
     );
 }
@@ -1127,7 +1127,7 @@ async fn a_deletion_that_isnt_the_forks_own_conflicts() {
         .details()
         .and_then(|details| details.conflict)
         .expect("the first conflict");
-    assert_eq!(conflict.kind, MergeConflictKind::Visibility);
+    assert_eq!(conflict.kind(), MergeConflictKind::Visibility);
 }
 
 /// Checks the `access` check of the conflict rule in a namespace with ACLs.
@@ -1165,8 +1165,11 @@ async fn a_changed_access_row_conflicts() {
         .details()
         .and_then(|details| details.conflict)
         .expect("the first conflict");
-    assert_eq!(conflict.kind, MergeConflictKind::Access);
-    assert_eq!(conflict.inode_id, family.inode(&family.main, "/docs").await);
+    assert_eq!(conflict.kind(), MergeConflictKind::Access);
+    assert_eq!(
+        conflict.inode_id(),
+        family.inode(&family.main, "/docs").await
+    );
 }
 
 /// Checks that the merge's subject has to be able to read each inode whose
