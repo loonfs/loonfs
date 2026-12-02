@@ -2377,6 +2377,8 @@ Grep organizes runs into three levels instead of core's base/delta tiers:
 - **Level 1:** intermediate reorganization output.
 - **Level 2:** base run.
 
+An entry with a run above level 2 is invalid. A reorganization's `output_level` is 1 or 2, and only a reorganization into level 2 has `pruning`.
+
 Assigning `output_run_no` and `output_level` when a reorganization starts lets resumed steps keep appending to the same run while ensuring concurrent runs get higher numbers. A reorganization triggers whenever level 0 reaches 8 runs (rewritten into level 1) or level 1 reaches 8 runs (rewritten with level 2 into a new base). (8 is a worker default, not a format constraint.) Within a run of steps, reorganization always takes priority over backfill/build whenever a reorganization is active or a level hits its limit. Otherwise, a continuously busy namespace could accumulate unbounded level-0 runs, driving up `texts` lookups on every build step.
 
 ### D.3 Tokenization and postings

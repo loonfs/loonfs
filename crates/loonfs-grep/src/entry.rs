@@ -7,4 +7,7 @@ mod status;
 
 pub use error::GrepEntryError;
 pub use grep_entry::{grep_extension_name, GrepEntry, GREP_ENTRY_FORMAT_VERSION};
+pub(crate) use grep_entry::{
+    INDEX_GRAMS_BASE_LEVEL, INDEX_GRAMS_DELTA_LEVEL, INDEX_GRAMS_MID_LEVEL,
+};
 pub use status::{ChangeFeedResume, GrepIndexStatus, GrepPruning, GrepReorganizeState};
