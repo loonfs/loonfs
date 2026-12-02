@@ -1710,7 +1710,7 @@ async fn a_strong_read_from_a_cached_head_below_a_claim_reads_the_newest_manifes
 /// from a cached head whose manifest a collection deleted, when neither the
 /// segment cache nor the store has the manifest: a deletion, a lookup of a
 /// snapshot, and a listing of a snapshot's files and a stat through
-/// `read_at_snapshot`, which an HTTP read of a snapshot runs. Those two run
+/// `read_through_view_at_snapshot`, which an HTTP read of a snapshot runs. Those two run
 /// again under the call's one read slot.
 ///
 /// The writer session closes, so its position becomes the cached head. Each
@@ -1753,16 +1753,15 @@ async fn administrator_checks_from_a_collected_position_succeed() {
                 .map(drop),
             "get-snapshot" => reader.get_snapshot(&snapshot_id).await.map(drop),
             "snapshot-files" => reader
-                .read_at_snapshot(&snapshot_id, |view| async move {
+                .read_through_view_at_snapshot(&snapshot_id, |view| async move {
                     view.list_files().page().await
                 })
                 .await
                 .map(drop),
             _ => reader
-                .read_at_snapshot(
-                    &snapshot_id,
-                    |view| async move { view.stat("/small.txt").await },
-                )
+                .read_through_view_at_snapshot(&snapshot_id, |view| async move {
+                    view.stat("/small.txt").await
+                })
                 .await
                 .map(drop),
         };

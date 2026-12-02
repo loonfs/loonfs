@@ -117,7 +117,7 @@ impl From<&Build> for InstallBuild {
             Build::Extension(build) => Self::Extension {
                 planned_from: build.planned_from().clone(),
                 name: build.name().clone(),
-                started_from_change_no: build.started_from(),
+                started_from_change_no: build.started_from_change_no(),
                 version: build.version(),
                 state: build.state().clone(),
                 runs: build.runs().to_vec(),

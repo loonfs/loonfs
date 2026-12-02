@@ -41,7 +41,7 @@ use tokio::sync::{Mutex, MutexGuard};
 /// A view from [`Namespace::read_view`](crate::Namespace::read_view) or
 /// [`Namespace::read_view_at_snapshot`](crate::Namespace::read_view_at_snapshot)
 /// takes a read slot for each read. A view that
-/// [`Namespace::read_at_snapshot`](crate::Namespace::read_at_snapshot) passes
+/// [`Namespace::read_through_view_at_snapshot`](crate::Namespace::read_through_view_at_snapshot) passes
 /// to its closure reads under that call's one slot instead, and one slot
 /// admits one running read, so reads through that view and its copies run
 /// one at a time.

@@ -65,7 +65,7 @@ pub(super) fn read_through(
 
 impl ReadThrough {
     /// Runs `head` on the namespace handle, or `snapshot` on a view of the
-    /// snapshot through [`Namespace::read_at_snapshot`]. Either read takes
+    /// snapshot through [`Namespace::read_through_view_at_snapshot`]. Either read takes
     /// one read slot, and runs again when a newer manifest replaced the live
     /// head's manifest.
     pub(super) async fn read<T, Head, HeadFuture, Snapshot, SnapshotFuture>(
@@ -85,7 +85,7 @@ impl ReadThrough {
         match self {
             Self::Head(namespace) => Box::pin(head(namespace)).await,
             Self::Snapshot(namespace, snapshot_id) => {
-                Box::pin(namespace.read_at_snapshot(&snapshot_id, snapshot)).await
+                Box::pin(namespace.read_through_view_at_snapshot(&snapshot_id, snapshot)).await
             }
         }
     }
