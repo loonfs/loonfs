@@ -86,10 +86,10 @@ pub(crate) struct StepRetry {
 /// namespace's one fold path and one compaction path, which the session's
 /// own fold and compaction also use. A step that the session's position
 /// shows to be not due costs no store requests, and a session that dropped
-/// its position loads it for the step. The scheduler then runs the
-/// first due step of index and close. A metadata step that leaves work unfinished runs again
-/// `metadata_retry_interval_ms` later, or sooner when the tail's oldest
-/// commit reaches the fold age first.
+/// its position loads it for the step. The scheduler then runs the index
+/// step and the close, each when it is due. A metadata step that leaves work
+/// unfinished runs again `metadata_retry_interval_ms` later, or sooner when
+/// the tail's oldest commit reaches the fold age first.
 ///
 /// Each held entry keeps one retry time per step, which the scheduler waits
 /// for. A step that fails waits its failure backoff: one maintenance
@@ -100,13 +100,13 @@ pub(crate) struct StepRetry {
 /// panic stops neither the scheduler nor the steps of other namespaces.
 ///
 /// A session closes after `idle_session_close_after_ms` without an open,
-/// when nothing else is due, its metadata step in the same run found its
-/// metadata caught up, and no caller has its
-/// handle. An open during close waits for its drain. A failing step keeps an
-/// idle session held, so the scheduler retries the step, until its backoff
-/// reaches one hour. A session that was closed, or whose namespace is gone,
-/// closes once no caller has its handle. A session that another writer
-/// fenced gets no step and stays in the table.
+/// when no caller has its handle, its metadata step in the same run found
+/// its metadata caught up, no index work is pending, and it has published
+/// nothing since the run began. An open during close waits for its drain. A
+/// failing step keeps an idle session held, so the scheduler retries the
+/// step, until its backoff reaches one hour. A session that has ended, or
+/// whose namespace is gone, closes once no caller has its handle. A session
+/// that another writer fenced gets no step and stays in the table.
 ///
 /// A round runs at start and then every `round_interval_ms`, beside the
 /// session steps. It lists every namespace in the store, including deleted

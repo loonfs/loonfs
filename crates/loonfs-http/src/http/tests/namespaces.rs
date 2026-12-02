@@ -942,28 +942,23 @@ async fn requests_that_find_their_session_fenced_during_a_fold_return_writer_fen
     assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
 }
 
+/// Checks the table's conditional close: a handle that a subject scopes
+/// counts as a caller's handle, the table asks the host's test about the
+/// entry under its lock, and the close runs once both pass.
 #[tokio::test]
-async fn an_idle_close_rechecks_the_seq_and_counts_subject_scoped_handles() {
+async fn a_conditional_close_counts_subject_scoped_handles_and_asks_the_host() {
     let directory = tempdir().expect("tempdir");
-    let timer = Arc::new(loonfs_test_support::clock::ManualClock::new(0));
     let (_router, state) = test_app(
-        test_options(directory.path(), "idle-close-host"),
-        TestAppOptions {
-            monotonic_timer: Some(timer.clone()),
-            ..TestAppOptions::default()
-        },
+        test_options(directory.path(), "conditional-close-host"),
+        TestAppOptions::default(),
     )
     .await
     .expect("app");
-    let namespace_id = namespace_id("idle-close-checks");
+    let namespace_id = namespace_id("conditional-close-checks");
     create_namespace(&state, &namespace_id).await;
     let namespaces = Namespaces::<()>::new(state.runtime.clone());
     let handle = namespaces.open(&namespace_id).await.expect("open");
-    let initial = handle.put_file("/first", b"first").await.expect("publish");
-    let current = handle
-        .put_file("/second", b"second")
-        .await
-        .expect("publish again");
+    handle.put_file("/first", b"first").await.expect("publish");
     let scoped = handle.with_context(
         loonfs_types::Subject {
             principals: loonfs_types::PrincipalSet::new(std::collections::BTreeSet::from([
@@ -974,53 +969,92 @@ async fn an_idle_close_rechecks_the_seq_and_counts_subject_scoped_handles() {
         .into(),
     );
     drop(handle);
-    timer.advance_ms(2);
     assert!(namespaces
-        .close_if_idle(&namespace_id, Some(current.committed_seq), 1, |_| true)
+        .close_if(
+            &namespace_id,
+            &held_entry(&namespaces, &namespace_id),
+            |_| true
+        )
         .await
         .expect("check scoped clone")
         .is_none());
     drop(scoped);
-    assert!(namespaces
-        .close_if_idle(&namespace_id, None, 1, |_| true)
-        .await
-        .expect("check a publish after observing no seq")
-        .is_none());
-    assert!(namespaces
-        .close_if_idle(&namespace_id, Some(initial.committed_seq), 1, |_| true)
-        .await
-        .expect("check stale seq")
-        .is_none());
     namespaces.mark_index_dirty(&namespace_id);
     assert!(namespaces
-        .close_if_idle(&namespace_id, Some(current.committed_seq), 1, |held| !held
-            .index_dirty)
+        .close_if(
+            &namespace_id,
+            &held_entry(&namespaces, &namespace_id),
+            |held| !held.index_dirty
+        )
         .await
-        .expect("recheck quiet under the table lock")
+        .expect("ask the host under the table lock")
         .is_none());
     let closed = namespaces
-        .close_if_idle(&namespace_id, Some(current.committed_seq), 1, |_| true)
+        .close_if(
+            &namespace_id,
+            &held_entry(&namespaces, &namespace_id),
+            |_| true,
+        )
         .await
-        .expect("close idle session")
+        .expect("close the session")
         .expect("session closed");
     assert_eq!(closed.closed.map(|closed| closed.drained_commits), Some(0));
     assert!(namespaces.held_ids().is_empty());
 }
 
-/// Checks that an idle close keeps a session that another writer fenced
-/// since the caller looked, as the scheduler's metadata step can find a
-/// fence before its close step. The session stays in the table, so the
-/// host's next write returns `writer_fenced` and claims nothing.
+/// Returns the table's entry for `namespace_id`, as a host's maintenance
+/// reads it before its steps.
+fn held_entry(
+    namespaces: &Namespaces<()>,
+    namespace_id: &NamespaceId,
+) -> Arc<std::sync::Mutex<crate::HeldNamespace<()>>> {
+    namespaces.entry(namespace_id).expect("held entry")
+}
+
+/// Checks that a conditional close closes only the session that its caller
+/// read: after a close and a new open of the namespace, a close with the
+/// first session's entry closes nothing, and the new session stays open.
 #[tokio::test]
-async fn an_idle_close_keeps_a_session_that_another_writer_fenced() {
+async fn a_conditional_close_keeps_a_session_that_replaced_the_one_it_read() {
     let directory = tempdir().expect("tempdir");
-    let timer = Arc::new(loonfs_test_support::clock::ManualClock::new(0));
+    let (_router, state) = test_app(
+        test_options(directory.path(), "conditional-close-host"),
+        TestAppOptions::default(),
+    )
+    .await
+    .expect("app");
+    let namespace_id = namespace_id("replaced-session");
+    create_namespace(&state, &namespace_id).await;
+    let namespaces = Namespaces::<()>::new(state.runtime.clone());
+    drop(namespaces.open(&namespace_id).await.expect("open"));
+    let first = held_entry(&namespaces, &namespace_id);
+    namespaces
+        .close(&namespace_id)
+        .await
+        .expect("close")
+        .expect("the first session closed");
+    drop(namespaces.open(&namespace_id).await.expect("open again"));
+    assert_eq!(
+        namespaces
+            .close_if(&namespace_id, &first, |_| true)
+            .await
+            .expect("conditional close"),
+        None
+    );
+    assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
+    state.runtime.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a conditional close keeps a session that another writer
+/// fenced, whatever the host's test says, as the scheduler's metadata step
+/// can find a fence before its close. The session stays in the table, so
+/// the host's next write returns `writer_fenced` and claims nothing.
+#[tokio::test]
+async fn a_conditional_close_keeps_a_session_that_another_writer_fenced() {
+    let directory = tempdir().expect("tempdir");
     let (router, state, namespaces) = test_app_with_sessions(
-        test_options(directory.path(), "idle-close-host"),
-        TestAppOptions {
-            monotonic_timer: Some(timer.clone()),
-            ..TestAppOptions::default()
-        },
+        test_options(directory.path(), "conditional-close-host"),
+        TestAppOptions::default(),
     )
     .await
     .expect("app");
@@ -1033,11 +1067,7 @@ async fn an_idle_close_keeps_a_session_that_another_writer_fenced() {
     let namespace_id = namespace_id("fenced-before-the-close");
     create_namespace(&state, &namespace_id).await;
     let held = state.namespaces.open(&namespace_id).await.expect("open");
-    let seq = held
-        .create_directory("/first")
-        .await
-        .expect("publish")
-        .committed_seq;
+    held.create_directory("/first").await.expect("publish");
     other
         .namespaces
         .open(&namespace_id)
@@ -1051,12 +1081,15 @@ async fn an_idle_close_keeps_a_session_that_another_writer_fenced() {
     let error = held.fold_wal().await.expect_err("the fold is fenced");
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
     drop(held);
-    timer.advance_ms(2);
     assert_eq!(
         namespaces
-            .close_if_idle(&namespace_id, Some(seq), 1, |_| true)
+            .close_if(
+                &namespace_id,
+                &held_entry(&namespaces, &namespace_id),
+                |_| true
+            )
             .await
-            .expect("idle close"),
+            .expect("conditional close"),
         None
     );
     assert_eq!(namespaces.held_ids(), std::slice::from_ref(&namespace_id));
@@ -1069,7 +1102,7 @@ async fn an_idle_close_keeps_a_session_that_another_writer_fenced() {
 
 #[tokio::test]
 async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
-    for (idle, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
+    for (conditional, cancel) in [(false, false), (false, true), (true, false), (true, true)] {
         let directory = tempdir().expect("tempdir");
         let other = namespace_id("other");
         let namespace_id = namespace_id("closing");
@@ -1078,13 +1111,11 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
             KeyPredicate::manifest(&namespace_id),
             OperationSelector::PutCreateIfAbsent,
         ));
-        let timer = Arc::new(loonfs_test_support::clock::ManualClock::new(0));
         // The claim's fence and the first directory leave two WAL objects,
         // so the third, the put's, starts the session's fold.
         let (_, state, namespaces) = test_app_with_sessions(
             test_options(directory.path(), "closing-host"),
             TestAppOptions {
-                monotonic_timer: Some(timer.clone()),
                 session_fold_at_wal_objects: NonZeroU64::new(3),
                 ..options_with_store(store.clone())
             },
@@ -1099,14 +1130,16 @@ async fn a_close_only_delays_opens_of_its_namespace_even_if_cancelled() {
         store.block_next();
         old.put_file("/fold", b"body").await.expect("publish");
         store.wait_until_blocked().await;
-        let seq = old.last_published_seq();
         let old_entry = namespaces.entry(&namespace_id).expect("held entry");
         drop(old);
-        timer.advance_ms(2);
         let mut closing = Box::pin(async {
-            if idle {
+            if conditional {
                 namespaces
-                    .close_if_idle(&namespace_id, seq, 1, |_| true)
+                    .close_if(
+                        &namespace_id,
+                        &held_entry(&namespaces, &namespace_id),
+                        |_| true,
+                    )
                     .await
                     .map(|closed| closed.is_some())
             } else {
@@ -1358,8 +1391,7 @@ pub(super) async fn wait_until_closed(handle: &loonfs::Namespace<Writable>) {
 
 /// Starts a session's fold whose manifest put `blocking` keeps waiting, so a
 /// close of the session waits for the fold. Returns the host's state and
-/// table, the store, and the session's last published seq, with the
-/// session's last open older than 1 ms on the table's clock.
+/// table, and the store.
 async fn host_with_a_parked_fold(
     directory: &tempfile::TempDir,
     namespace_id: &NamespaceId,
@@ -1367,20 +1399,17 @@ async fn host_with_a_parked_fold(
     HttpState,
     Arc<Namespaces<()>>,
     Arc<BlockingStore<LocalFsStore>>,
-    Option<loonfs_types::CommitSeq>,
 ) {
     let blocking = Arc::new(BlockingStore::new(
         LocalFsStore::new(directory.path()).expect("store"),
         KeyPredicate::manifest(namespace_id),
         OperationSelector::PutCreateIfAbsent,
     ));
-    let timer = Arc::new(loonfs_test_support::clock::ManualClock::new(0));
     // The claim's fence and the first directory leave two WAL objects, so
     // the third, the put's, starts the session's fold.
     let (_, state, namespaces) = test_app_with_sessions(
         test_options(directory.path(), "parked-fold-host"),
         TestAppOptions {
-            monotonic_timer: Some(timer.clone()),
             session_fold_at_wal_objects: NonZeroU64::new(3),
             ..options_with_store(blocking.clone())
         },
@@ -1396,28 +1425,30 @@ async fn host_with_a_parked_fold(
     blocking.block_next();
     handle.put_file("/fold", b"body").await.expect("publish");
     blocking.wait_until_blocked().await;
-    let seq = handle.last_published_seq();
     drop(handle);
-    timer.advance_ms(2);
-    (state, namespaces, blocking, seq)
+    (state, namespaces, blocking)
 }
 
 /// Checks that a close that arrives while a close of the same session
 /// runs joins that close and returns its report, whichever close began
-/// first, and that an idle close that arrives during a close finds the
-/// session held by the first close and does nothing. Each case ends
+/// first, and that a conditional close that arrives during a close finds
+/// the session held by the first close and does nothing. Each case ends
 /// with one close and the entry gone.
 #[tokio::test]
 async fn a_second_close_during_a_close_of_the_session_shares_that_close() {
-    for first_is_idle in [false, true] {
+    for first_is_conditional in [false, true] {
         let directory = tempdir().expect("tempdir");
         let namespace_id = namespace_id("shared-close");
-        let (state, namespaces, blocking, seq) =
+        let (state, namespaces, blocking) =
             host_with_a_parked_fold(&directory, &namespace_id).await;
         let mut first = Box::pin(async {
-            if first_is_idle {
+            if first_is_conditional {
                 namespaces
-                    .close_if_idle(&namespace_id, seq, 1, |_| true)
+                    .close_if(
+                        &namespace_id,
+                        &held_entry(&namespaces, &namespace_id),
+                        |_| true,
+                    )
                     .await
             } else {
                 namespaces.close(&namespace_id).await
@@ -1428,9 +1459,13 @@ async fn a_second_close_during_a_close_of_the_session_shares_that_close() {
         assert!(futures::poll!(joining.as_mut()).is_pending());
         assert_eq!(
             namespaces
-                .close_if_idle(&namespace_id, seq, 1, |_| true)
+                .close_if(
+                    &namespace_id,
+                    &held_entry(&namespaces, &namespace_id),
+                    |_| true
+                )
                 .await
-                .expect("an idle close during the close"),
+                .expect("a conditional close during the close"),
             None,
             "the running close keeps a clone of the handle"
         );
@@ -1450,7 +1485,7 @@ async fn a_second_close_during_a_close_of_the_session_shares_that_close() {
         assert_eq!(joining.await.expect("the joining close"), report);
         assert!(
             namespaces.held_ids().is_empty(),
-            "first is idle: {first_is_idle}"
+            "first is conditional: {first_is_conditional}"
         );
         state.runtime.shutdown().await.expect("shutdown");
     }

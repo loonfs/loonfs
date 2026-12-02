@@ -1218,11 +1218,16 @@ impl SchedulerServer {
     }
 
     fn retry(&self, namespace_id: &NamespaceId, call: MaintenanceCall) -> StepRetry {
-        with_held(&self.scheduler.inner.namespaces, namespace_id, |held| {
-            call.retry(&held.host_state)
-        })
+        with_held(
+            &self.scheduler.inner.namespaces,
+            namespace_id,
+            |held| match call {
+                MaintenanceCall::Metadata => held.host_state.metadata_retry,
+                MaintenanceCall::GrepIndex => held.host_state.index_retry,
+                call => panic!("{} keeps no retry state", call.as_str()),
+            },
+        )
         .expect("a held session")
-        .expect("a call that keeps retry state")
     }
 
     /// Whether the held session's last metadata step left work due, so the
@@ -1382,8 +1387,8 @@ async fn a_failing_index_step_backs_off_from_one_interval_to_an_hour() {
 }
 
 /// Checks that a failing call keeps an idle session open, so the scheduler
-/// retries the call on its backoff, until the backoff reaches the cap, and
-/// that the session then closes.
+/// retries the call on its backoff, and that the session closes in the run
+/// whose failure brings the backoff to its cap.
 #[tokio::test]
 async fn an_idle_session_with_a_failing_call_closes_once_its_backoff_reaches_the_cap() {
     let directory = tempdir().expect("tempdir");
@@ -1403,14 +1408,14 @@ async fn an_idle_session_with_a_failing_call_closes_once_its_backoff_reaches_the
         "a transient failure keeps the idle session held"
     );
 
-    let attempts = || {
-        server
+    while !held_ids(namespaces).is_empty() {
+        let attempts = server
             .retry(&namespace_id, MaintenanceCall::GrepIndex)
-            .attempts
-    };
-    while super::retries::backoff_ms(config.scheduler.maintenance_interval_ms.get(), attempts())
-        < super::MAX_STEP_BACKOFF_MS
-    {
+            .attempts;
+        let reaches_cap = super::retries::backoff_ms(
+            config.scheduler.maintenance_interval_ms.get(),
+            attempts + 1,
+        ) >= super::MAX_STEP_BACKOFF_MS;
         let failures = server.call_failures(MaintenanceCall::GrepIndex);
         server.run_steps_after(super::MAX_STEP_BACKOFF_MS).await;
         assert_eq!(
@@ -1418,15 +1423,12 @@ async fn an_idle_session_with_a_failing_call_closes_once_its_backoff_reaches_the
             failures + 1,
             "the scheduler retries the call on its backoff"
         );
-        assert!(!held_ids(namespaces).is_empty());
+        assert_eq!(
+            held_ids(namespaces).is_empty(),
+            reaches_cap,
+            "only a call whose backoff reached the cap lets an idle session close"
+        );
     }
-    server
-        .run_steps_after(config.scheduler.maintenance_interval_ms.get())
-        .await;
-    assert!(
-        held_ids(namespaces).is_empty(),
-        "a call whose backoff reached the cap doesn't keep an idle session open"
-    );
 }
 
 #[tokio::test]
