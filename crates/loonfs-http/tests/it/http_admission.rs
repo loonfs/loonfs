@@ -118,7 +118,7 @@ async fn full_request_admission_refuses_an_unsent_body_and_keeps_probes_availabl
     let uncapped = loonfs_http::HttpState::new(
         loonfs_http::HttpConfig {
             max_in_flight_requests: None,
-            ..(*http.options).clone()
+            ..(*http.config).clone()
         },
         loonfs_http::HttpHandles {
             runtime: http.runtime.clone(),
@@ -131,7 +131,7 @@ async fn full_request_admission_refuses_an_unsent_body_and_keeps_probes_availabl
             usage_recorder: http.usage_recorder.clone(),
         },
     );
-    let response = loonfs_http::router(uncapped)
+    let response = loonfs_http::router(&uncapped)
         .oneshot(request("/v0/namespaces/missing"))
         .await
         .expect("response");

@@ -428,7 +428,7 @@ pub(super) async fn get_file_content_by_inode(
         )
         .await
         .map_err(ApiResponseError::runtime)?;
-    streamed_download_response(stream, range.0, permit, state.options.max_download_bytes)
+    streamed_download_response(stream, range.0, permit, state.config.max_download_bytes)
 }
 
 #[cfg_attr(
@@ -505,5 +505,5 @@ pub(super) async fn get_file_revision_content_by_inode(
         )
         .await
         .map_err(ApiResponseError::runtime)?;
-    streamed_download_response(stream, range.0, permit, state.options.max_download_bytes)
+    streamed_download_response(stream, range.0, permit, state.config.max_download_bytes)
 }

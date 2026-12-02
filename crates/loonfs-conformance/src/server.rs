@@ -243,7 +243,7 @@ async fn host(
             usage_recorder: None,
         },
     );
-    Ok((router(state.clone()).merge(probe_routes(&state)), scheduler))
+    Ok((router(&state).merge(probe_routes(&state)), scheduler))
 }
 
 #[derive(Debug)]

@@ -2302,7 +2302,7 @@ async fn download_admission_is_held_until_the_response_body_is_consumed() {
         .expect("build app");
 
     let limit = state.request_limit().expect("request limit");
-    let response = crate::router(state.clone())
+    let response = crate::router(&state)
         .oneshot(request(
             "GET",
             "/v0/namespaces/demo/filesystem/content?path=%2Fnote.txt",
@@ -4166,7 +4166,7 @@ async fn download_body_streams_one_chunk_and_aborts_on_late_corruption() {
         drop(body);
         assert_eq!(
             state.download_permits().available_permits(),
-            state.options.max_concurrent_downloads
+            state.config.max_concurrent_downloads
         );
         assert!(watched.peaks().peak_live_bytes <= loonfs::CONTENT_READ_CHUNK_BYTES.get());
     }

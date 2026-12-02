@@ -209,7 +209,7 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
             usage_recorder: None,
         },
     );
-    let router = loonfs_http::router(http.clone())
+    let router = loonfs_http::router(&http)
         .merge(loonfs_http::probe_routes(&http))
         .merge(loonfs_http::metrics_routes(&http));
     (

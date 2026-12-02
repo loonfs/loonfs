@@ -16,8 +16,8 @@ async fn binding_routes_exclude_host_routes_and_preserve_maintenance_admission()
     .await
     .expect("http state");
     for serves_maintenance in [true, false] {
-        Arc::make_mut(&mut state.options).serves_maintenance = serves_maintenance;
-        let router = crate::router(state.clone());
+        Arc::make_mut(&mut state.config).serves_maintenance = serves_maintenance;
+        let router = crate::router(&state);
         for path in ["/health", "/readiness", "/metrics"] {
             let response = router
                 .clone()

@@ -147,7 +147,7 @@ pub(super) async fn get_capabilities(
     }
     capabilities.limits.insert(
         LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES.to_owned(),
-        advertised_limit(state.options.max_upload_bytes),
+        advertised_limit(state.config.max_upload_bytes),
     );
     capabilities.limits.insert(
         LIMIT_UPLOAD_COMPLETE_MAX_REQUEST_BODY_BYTES.to_owned(),
@@ -159,21 +159,21 @@ pub(super) async fn get_capabilities(
     );
     capabilities.limits.insert(
         LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES.to_owned(),
-        advertised_limit(state.options.max_download_bytes),
+        advertised_limit(state.config.max_download_bytes),
     );
     capabilities.limits.insert(
         LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS.to_owned(),
-        state.options.max_concurrent_uploads as u64,
+        state.config.max_concurrent_uploads as u64,
     );
     capabilities.limits.insert(
         LIMIT_DOWNLOAD_SERVICE_PROXIED_MAX_CONCURRENT_REQUESTS.to_owned(),
-        state.options.max_concurrent_downloads as u64,
+        state.config.max_concurrent_downloads as u64,
     );
     // The HTTP deployment replaces the embedded document's API groups with
     // the routes this router mounts. Serving searches and maintaining their
     // index remain separately deployable.
     capabilities.api_groups = vec![API_GROUP_FILESYSTEM_V0.to_owned()];
-    if state.options.serves_maintenance {
+    if state.config.serves_maintenance {
         capabilities
             .api_groups
             .push(API_GROUP_MAINTENANCE_V0.to_owned());
@@ -181,7 +181,7 @@ pub(super) async fn get_capabilities(
     set_feature(
         &mut capabilities,
         FEATURE_MAINTENANCE_GREP_INDEX,
-        state.options.serves_maintenance && state.grep_indexing.is_some(),
+        state.config.serves_maintenance && state.grep_indexing.is_some(),
     );
     if state.grep_service.is_some() {
         capabilities.api_groups.push(API_GROUP_QUERY_V0.to_owned());

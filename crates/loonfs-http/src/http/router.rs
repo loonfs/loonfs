@@ -248,14 +248,14 @@ fn gated<T: Clone + Send + Sync + 'static>(
 /// Builds the contract routes. A host adds the probe routes with
 /// [`probe_routes`], and the metrics route with [`metrics_routes`] if it
 /// exposes its metrics.
-pub fn router(state: HttpState) -> Router {
-    let mut authenticated = add_routes(&state, Router::new());
-    authenticated = if state.options.serves_maintenance {
-        add_maintenance_routes(&state, authenticated)
+pub fn router(state: &HttpState) -> Router {
+    let mut authenticated = add_routes(state, Router::new());
+    authenticated = if state.config.serves_maintenance {
+        add_maintenance_routes(state, authenticated)
     } else {
         authenticated.route("/v0/maintenance/{*path}", any(maintenance_not_served))
     };
-    let state = Arc::new(state);
+    let state = Arc::new(state.clone());
     let authenticated = authenticate(
         authenticated.with_state(Arc::clone(&state)),
         Arc::clone(&state),
