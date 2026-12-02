@@ -179,11 +179,13 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
             )))))
         }
     };
-    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
+    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(
+        runtime.clone(),
+        grep_indexing,
+    ));
     let scheduler = Scheduler::new(
         config.scheduler,
         Arc::clone(&namespaces),
-        grep_indexing.clone(),
         metrics.recorder().as_ref(),
     );
     let http = HttpState::new(
@@ -199,12 +201,9 @@ pub(crate) async fn app(config: HostConfig) -> (Router, Host) {
             )
         },
         HttpHandles {
-            maintenance: runtime.maintenance(),
-            runtime,
             namespaces,
             direct_transfers,
             grep_service,
-            grep_indexing,
             metrics,
             usage_recorder: None,
         },

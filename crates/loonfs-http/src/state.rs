@@ -114,26 +114,28 @@ impl HttpConfig {
     }
 }
 
-/// The handles that a host supplies to the HTTP API: one runtime over one
-/// store, and the grep handles.
+/// The handles that a host supplies to the HTTP API: its table of writer
+/// sessions, which has the host's one runtime over one store, and the handles
+/// that the runtime doesn't have.
 pub struct HttpHandles {
-    /// The runtime that the HTTP API reads with, creates and forks
-    /// namespaces with, and builds the capability document from. Each
-    /// request uses a copy of the runtime that acts in the request's context.
-    pub runtime: LoonFs<Writable>,
     /// The writer sessions that every write request opens its namespace's
-    /// writable handle through. They're sessions of [`Self::runtime`], and
-    /// a request whose session another writer fenced returns `writer_fenced`
-    /// (see [`WriterSessions::open`]). Deleting a namespace drops its session,
-    /// and enabling or disabling its grep index marks the session for the
-    /// host's maintenance. A host usually passes a [`Namespaces`] table.
+    /// writable handle through. A request whose session another writer
+    /// fenced returns `writer_fenced` (see [`WriterSessions::open`]).
+    /// Deleting a namespace drops its session, and enabling or disabling its
+    /// grep index marks the session for the host's maintenance. A host
+    /// passes a [`Namespaces`] table.
+    ///
+    /// The HTTP API takes three things from the table, so that a host states
+    /// each once. The table's runtime is the runtime that the HTTP API reads
+    /// with, creates and forks namespaces with, and builds the capability
+    /// document from, and each request uses a copy of it that acts in the
+    /// request's context. That runtime's [`Maintenance`] handle is the handle
+    /// that the maintenance routes read with and that the collection jobs
+    /// run with, when [`HttpConfig::serves_maintenance`] is set. The table's
+    /// [`GrepIndexing`] is the worker that the grep index routes run on and
+    /// the policy that the due report checks index work under, and a host
+    /// without one refuses the install of a grep index build.
     pub namespaces: Arc<dyn WriterSessions>,
-    /// The handle that the maintenance routes read with and that the
-    /// collection jobs run with. The jobs that publish a manifest run on the
-    /// namespace's writable handle from [`Self::namespaces`] instead. The
-    /// HTTP API mounts those routes only when
-    /// [`HttpConfig::serves_maintenance`] is set.
-    pub maintenance: Maintenance,
     /// The issuers that presign direct uploads and downloads, or `None` when
     /// the store can't presign them. Without an issuer, the capability
     /// document turns the matching direct transfer feature off, and a request
@@ -141,12 +143,6 @@ pub struct HttpHandles {
     pub direct_transfers: Option<DirectTransferIssuers>,
     /// The service that serves grep queries, or `None` when the HTTP API doesn't serve grep.
     pub grep_service: Option<Arc<GrepService>>,
-    /// The worker and build policy with which the host builds the grep index
-    /// of each namespace as the namespace's writer, or `None` when the HTTP
-    /// API serves no grep index routes. The grep index routes run on its
-    /// worker, and the due report includes index work under its policy, the
-    /// policy of the host's index steps (see [`GrepIndexing`]).
-    pub grep_indexing: Option<GrepIndexing>,
     /// The metrics that the HTTP API records each served request and each
     /// `server_busy` refusal in. A host that passes [`HttpMetrics::recorder`]
     /// to its runtime records the runtime's metrics in the same place.
@@ -161,17 +157,18 @@ pub struct HttpHandles {
 pub struct HttpState {
     /// The config that the host passed to [`HttpState::new`].
     pub config: Arc<HttpConfig>,
-    /// The [`HttpHandles::runtime`] that the host passed.
+    /// The runtime of [`HttpHandles::namespaces`].
     pub runtime: LoonFs<Writable>,
     /// The [`HttpHandles::namespaces`] that the host passed.
     pub namespaces: Arc<dyn WriterSessions>,
-    /// The [`HttpHandles::maintenance`] that the host passed.
+    /// The [`Maintenance`] handle of [`Self::runtime`].
     pub maintenance: Maintenance,
     /// The [`HttpHandles::direct_transfers`] that the host passed.
     pub direct_transfers: Option<DirectTransferIssuers>,
     /// The [`HttpHandles::grep_service`] that the host passed.
     pub grep_service: Option<Arc<GrepService>>,
-    /// The [`HttpHandles::grep_indexing`] that the host passed.
+    /// The [`GrepIndexing`] of [`HttpHandles::namespaces`], or `None` when
+    /// the HTTP API serves no grep index routes.
     pub grep_indexing: Option<GrepIndexing>,
     /// The [`HttpHandles::metrics`] that the host passed.
     pub metrics: Arc<HttpMetrics>,
@@ -187,15 +184,15 @@ impl HttpState {
     /// advertises.
     pub fn new(config: HttpConfig, handles: HttpHandles) -> Self {
         let HttpHandles {
-            runtime,
             namespaces,
-            maintenance,
             direct_transfers,
             grep_service,
-            grep_indexing,
             metrics,
             usage_recorder,
         } = handles;
+        let runtime = namespaces.runtime().clone();
+        let maintenance = runtime.maintenance();
+        let grep_indexing = namespaces.grep_indexing().cloned();
         let permits = |count: usize| Arc::new(Semaphore::new(count.min(Semaphore::MAX_PERMITS)));
         Self {
             request_limit: config.max_in_flight_requests.map(RequestLimit::new),
@@ -280,6 +277,14 @@ pub trait WriterSessions: Send + Sync {
         &'a self,
         namespace_id: &'a NamespaceId,
     ) -> BoxFuture<'a, loonfs::Result<Option<CloseNamespaceReport>>>;
+
+    /// Returns the runtime that the sessions are sessions of.
+    fn runtime(&self) -> &LoonFs<Writable>;
+
+    /// Returns the worker and build policy with which the host maintains
+    /// the grep index of each namespace as the namespace's writer, or `None`
+    /// for a host that serves no grep index (see [`GrepIndexing`]).
+    fn grep_indexing(&self) -> Option<&GrepIndexing>;
 
     /// Drops the handle of a deleted namespace.
     fn forget(&self, namespace_id: &NamespaceId);
@@ -403,6 +408,7 @@ impl HostState for () {
 /// request left keeps no session.
 pub struct Namespaces<S> {
     runtime: LoonFs<Writable>,
+    grep_indexing: Option<GrepIndexing>,
     handles: Arc<HeldTable<S>>,
     /// The opens that are under way (see [`Self::begin_open`]). This map
     /// changes only while the table is locked.
@@ -460,11 +466,20 @@ impl<S> HeldNamespace<S> {
 }
 
 impl<S: HostState> Namespaces<S> {
-    /// Builds an empty table that measures idle ages on the runtime's monotonic timer.
-    pub fn new(runtime: LoonFs<Writable>) -> Self {
+    /// Builds an empty table of `runtime`'s sessions, which measures idle
+    /// ages on the runtime's monotonic timer. `grep_indexing` is the worker
+    /// and build policy of a host that maintains the grep index of the
+    /// namespaces that it writes, and `None` for a host that serves no grep
+    /// index. A host whose builds run in a builder passes it too, because
+    /// the host serves the grep index routes and installs the builder's
+    /// results (see [`GrepIndexing`]). The host's HTTP API and its scheduler
+    /// both take the runtime and the indexing from the table (see
+    /// [`HttpHandles::namespaces`]).
+    pub fn new(runtime: LoonFs<Writable>, grep_indexing: Option<GrepIndexing>) -> Self {
         Self {
             timer: runtime.monotonic_timer(),
             runtime,
+            grep_indexing,
             handles: Arc::default(),
             opening: Arc::default(),
         }
@@ -752,6 +767,11 @@ impl<S: HostState> Namespaces<S> {
         &self.runtime
     }
 
+    /// Returns the grep indexing that the table was built with.
+    pub(crate) fn grep_indexing(&self) -> Option<&GrepIndexing> {
+        self.grep_indexing.as_ref()
+    }
+
     /// Advances a host walk with one table lookup, and unlocks the table between entries.
     pub fn next_held_id(&self, after: Option<&NamespaceId>) -> Option<NamespaceId> {
         use std::ops::Bound::{Excluded, Unbounded};
@@ -793,6 +813,14 @@ fn lock_opens(
 }
 
 impl<S: HostState> WriterSessions for Namespaces<S> {
+    fn runtime(&self) -> &LoonFs<Writable> {
+        &self.runtime
+    }
+
+    fn grep_indexing(&self) -> Option<&GrepIndexing> {
+        self.grep_indexing.as_ref()
+    }
+
     fn open<'a>(
         &'a self,
         namespace_id: &'a NamespaceId,

@@ -47,25 +47,17 @@ async fn test_host(store: SharedObjectStore, writer_id: &str, config: SchedulerC
         .await
         .expect("build the host runtime")
         .with_actor(loonfs_test_support::test_actor());
-    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime.clone()));
-    let scheduler = Scheduler::new(
-        config,
-        Arc::clone(&namespaces),
-        None,
-        metrics.recorder().as_ref(),
-    );
+    let namespaces = Arc::new(Namespaces::<SchedulerState>::new(runtime, None));
+    let scheduler = Scheduler::new(config, Arc::clone(&namespaces), metrics.recorder().as_ref());
     let state = HttpState::new(
         HttpConfig::new(
             "test-content-token-secret".into(),
             AuthPolicy::BearerToken("test-token".into()),
         ),
         HttpHandles {
-            maintenance: runtime.maintenance(),
-            runtime,
             namespaces,
             direct_transfers: None,
             grep_service: None,
-            grep_indexing: None,
             metrics,
             usage_recorder: None,
         },

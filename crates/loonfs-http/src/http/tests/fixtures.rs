@@ -155,7 +155,6 @@ pub(super) async fn test_app_with_sessions(
         .build()
         .await?
         .with_actor(loonfs_test_support::test_actor());
-    let maintenance = runtime.maintenance();
     let grep_worker = || {
         GrepWorker::new(
             runtime.object_store(),
@@ -176,16 +175,13 @@ pub(super) async fn test_app_with_sessions(
         .grep
         .builds()
         .then(|| GrepIndexing::new(grep_worker(), GramIndexBuildPolicy::default()));
-    let namespaces = Arc::new(Namespaces::<()>::new(runtime.clone()));
+    let namespaces = Arc::new(Namespaces::<()>::new(runtime, grep_indexing));
     let state = HttpState::new(
         options,
         HttpHandles {
             namespaces: namespaces.clone(),
-            runtime,
-            maintenance,
             direct_transfers: inputs.direct_transfers,
             grep_service,
-            grep_indexing,
             metrics,
             usage_recorder: inputs.usage_recorder,
         },

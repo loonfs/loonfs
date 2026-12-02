@@ -100,8 +100,7 @@ impl SchedulerServer {
             .map(|(worker, policy)| GrepIndexing::new(worker, policy));
         let scheduler = Scheduler::new(
             config.scheduler,
-            Arc::new(Namespaces::new(runtime.clone())),
-            grep,
+            Arc::new(Namespaces::new(runtime.clone(), grep)),
             recorder.as_ref(),
         );
         Self {
