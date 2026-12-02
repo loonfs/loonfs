@@ -109,14 +109,6 @@ impl MaintenanceCall {
     /// retention advance keep none, because the session steps never make or
     /// retry them, so a failed one waits for the next round, as every call
     /// of a round does.
-    pub(super) fn retry(self, state: &SchedulerState) -> Option<StepRetry> {
-        match self {
-            Self::Metadata => Some(state.metadata_retry),
-            Self::GrepIndex => Some(state.index_retry),
-            Self::Gc | Self::Retention | Self::PoolGc | Self::Close => None,
-        }
-    }
-
     fn retry_mut(self, state: &mut SchedulerState) -> Option<&mut StepRetry> {
         match self {
             Self::Metadata => Some(&mut state.metadata_retry),

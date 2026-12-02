@@ -292,7 +292,12 @@ async fn session_steps_finish_a_backfill_without_a_local_commit_before_closing()
         server.grep_status(&namespace_id).await,
         GrepIndexStatus::Backfilling { .. }
     );
-    assert_eq!(held_ids(&server.scheduler.inner.namespaces).len(), 1);
+    assert_eq!(
+        with_held(&server.scheduler.inner.namespaces, &namespace_id, |held| {
+            held.handle.last_published_seq()
+        }),
+        Some(None)
+    );
     store.reset();
     server.scheduler.run_due_steps().await;
     assert!(
@@ -319,16 +324,10 @@ async fn session_steps_finish_a_backfill_without_a_local_commit_before_closing()
             .reorganize_pending,
         "the index steps reorganized each full delta level before the next build step"
     );
-    assert_eq!(
-        with_held(&server.scheduler.inner.namespaces, &namespace_id, |held| {
-            held.handle.last_published_seq()
-        }),
-        Some(None)
+    assert!(
+        held_ids(&server.scheduler.inner.namespaces).is_empty(),
+        "the run whose index step finishes the backfill closes the idle session"
     );
-    store.reset();
-    server.scheduler.run_due_steps().await;
-    assert!(store.take().is_empty(), "closing costs no store requests");
-    assert!(held_ids(&server.scheduler.inner.namespaces).is_empty());
     server.runtime.shutdown().await.expect("shutdown");
 }
 
@@ -399,7 +398,6 @@ async fn pending_reorganization_keeps_an_idle_session_open() {
             !store.take().is_empty(),
             "unfinished reorganization stays selected"
         );
-        assert_eq!(held_ids(&server.scheduler.inner.namespaces).len(), 1);
         pending = worker
             .get_grep_index(&namespace_id)
             .await
@@ -408,22 +406,16 @@ async fn pending_reorganization_keeps_an_idle_session_open() {
         if !pending {
             break;
         }
+        assert_eq!(held_ids(&server.scheduler.inner.namespaces).len(), 1);
     }
     assert!(!pending);
     // The index step that finished the reorganization goes on to a build
-    // step that finds nothing left, unless the index step's bound stopped
-    // it first, and then the next index step does.
-    for _ in 0..2 {
-        store.reset();
+    // step that finds nothing left, and its run closes the session, unless
+    // the index step's bound stopped it first. Then the next run's index
+    // step does.
+    if !held_ids(&server.scheduler.inner.namespaces).is_empty() {
         server.scheduler.run_due_steps().await;
-        if held_ids(&server.scheduler.inner.namespaces).is_empty() {
-            break;
-        }
     }
-    assert!(
-        store.take().is_empty(),
-        "a finished session closes without requests"
-    );
     assert!(held_ids(&server.scheduler.inner.namespaces).is_empty());
     server.runtime.shutdown().await.expect("shutdown");
 }
