@@ -607,9 +607,7 @@ impl<S: HostState> Namespaces<S> {
     ///
     /// The open runs in a task, so it runs to its end even when every caller
     /// that waits for it is dropped, and requests for other namespaces don't
-    /// wait for it. The task first waits for the work of a session outside
-    /// the table that was fenced or closed, which refuses an open until its
-    /// work ends. The requests that wait for the open get handles of its one
+    /// wait for it. The requests that wait for the open get handles of its one
     /// session, and the first of them puts it in the table (see
     /// [`Self::hold`]), so a request never opens a second session beside an
     /// entry, such as a session that another writer fenced. When every
@@ -626,11 +624,7 @@ impl<S: HostState> Namespaces<S> {
         let opens = Arc::clone(&self.opening);
         let opened_id = namespace_id.clone();
         let task = tokio::spawn(async move {
-            let open = async {
-                runtime.wait_for_ended_session(&opened_id).await;
-                runtime.open_namespace(&opened_id).await
-            };
-            let opened = AssertUnwindSafe(open)
+            let opened = AssertUnwindSafe(runtime.open_namespace(&opened_id))
                 .catch_unwind()
                 .await
                 .unwrap_or_else(|payload| {

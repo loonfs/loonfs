@@ -287,7 +287,7 @@ async fn a_candidate_charged_before_fencing_is_refused_at_queue_insertion() {
 }
 
 /// Checks that a commit queued behind the unit that finds the fence is
-/// refused with the fence, that an open is refused while that work runs, and
+/// refused with the fence, that an open waits while that work runs, and
 /// that the fenced session leaves the table with its last handle.
 #[tokio::test]
 async fn a_fenced_session_refuses_its_queued_work_and_leaves_with_its_last_handle() {
@@ -320,14 +320,12 @@ async fn a_fenced_session_refuses_its_queued_work_and_leaves_with_its_last_handl
     let first_error = discovery.await;
     let capacity = capacity.await;
     assert!(writer.mode.publisher.live_publisher(old.id()).is_some());
-    assert_eq!(
-        writer
-            .open_namespace(old.id())
-            .await
-            .expect_err("queued work still belongs to old session")
-            .code(),
-        ErrorCode::WriterFenced
+    let mut opening = Box::pin(writer.open_namespace(old.id()));
+    assert!(
+        futures::poll!(opening.as_mut()).is_pending(),
+        "the open waits for the old session's queued work"
     );
+    drop(opening);
     {
         let state = publisher.lock_state();
         assert_eq!(state.next_task_id, 0);

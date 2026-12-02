@@ -535,7 +535,6 @@ async fn an_unknown_outcome_at_the_write_stop_keeps_outcome_unknown() {
     );
     assert_eq!(counter(&recorder, "loonfs.publisher.write_stop_waits"), 0);
 
-    writer.wait_for_ended_session(&namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
         .await

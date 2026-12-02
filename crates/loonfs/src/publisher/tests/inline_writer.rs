@@ -178,7 +178,6 @@ async fn check_terminal_reload_failure(include_replay: bool) {
     assert_eq!(first_error.code(), ErrorCode::OutcomeUnknown);
 
     unreadable.store(false, Ordering::SeqCst);
-    writer.wait_for_ended_session(&namespace).await;
     let namespace_writer = writer
         .open_namespace(&namespace)
         .await
@@ -288,7 +287,6 @@ async fn the_fold_trigger_waits_for_the_reloaded_tail_after_an_unknown_outcome()
         .await
         .expect_err("the put's answer is lost");
     assert_eq!(error.code(), ErrorCode::OutcomeUnknown);
-    writer.wait_for_ended_session(&namespace).await;
     let (opened, ()) = tokio::join!(writer.open_namespace(&namespace), async {
         bounded(Duration::from_secs(10), store.wait_until_blocked())
             .await

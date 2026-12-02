@@ -166,6 +166,15 @@ impl LiveSession {
     }
 }
 
+/// What an open finds for its namespace in the table.
+enum Entry {
+    /// The namespace's session, which the open claims or joins.
+    Session(Arc<NamespaceSession>),
+    /// A session that admits no more work and whose work is running. The
+    /// open waits for that work and looks at the table again.
+    Closing(NamespacePublisher),
+}
+
 /// One namespace's writer session, shared by every clone of its writable
 /// [`Namespace`](crate::Namespace).
 ///
@@ -397,10 +406,12 @@ impl PublisherRegistry {
     /// A session whose last handle dropped stays in the table until its
     /// admitted work finishes, and an open before then continues it: a
     /// second session would acquire a new epoch and fence that work. A
-    /// session that admits no more work can't continue, so an open fails
-    /// with the error of the session's end while the session's work runs
-    /// (see [`SessionEnd`]), and starts a new session once that work has
-    /// ended, even while old handles still exist.
+    /// session that admits no more work can't continue, so an open waits
+    /// for that session's work to end and then starts a new session, even
+    /// while old handles still exist. Such a session's compaction is
+    /// cancelled (see [`NamespacePublisher::release_engine`]), and it admits
+    /// and starts nothing more, so the wait ends once the commits and the
+    /// maintenance that it admitted and a running fold end.
     pub(crate) async fn open_session(
         &self,
         namespace_id: &NamespaceId,
@@ -408,13 +419,17 @@ impl PublisherRegistry {
         self.open(namespace_id, true).await
     }
 
-    /// Opens the namespace's session as [`Self::open_session`] does, for a
-    /// fold that the runtime starts for another namespace than the caller's:
-    /// a fork's fold of its source, and a merge's fold of its fork. The
-    /// runtime doesn't take a namespace back by itself, so while its session
-    /// of the namespace is fenced and a caller still has a handle to it, the
+    /// Opens the namespace's session for a fold that the runtime starts for
+    /// another namespace than the caller's: a fork's fold of its source, and
+    /// a merge's fold of its fork. The runtime doesn't take a namespace back
+    /// by itself. While its session of the namespace admits no more work
+    /// and that session's work runs, the open fails with the error of the
+    /// session's end (see [`SessionEnd`]) and doesn't wait, because another
+    /// writer can claim the namespace during the wait. While its session of
+    /// the namespace is fenced and a caller still has a handle to it, the
     /// open fails with the session's `writer_fenced`. Only a caller's own
-    /// open starts a new session over that one.
+    /// open waits for a session's work or starts a new session over a
+    /// fenced one.
     pub(crate) async fn open_session_for_fold(
         &self,
         namespace_id: &NamespaceId,
@@ -425,29 +440,37 @@ impl PublisherRegistry {
     /// Returns the namespace's session with its claim made, starting one
     /// when the table has none (see [`Self::session_entry`]).
     ///
-    /// A new session claims the namespace before the open returns its
-    /// handle, and an open of a session whose claim is under way waits for
-    /// that claim. A claim that fails returns its error, and the session,
-    /// which has no epoch and no work, leaves the table when the open drops
-    /// its handle.
+    /// A caller's open first waits for the work of a session that admits no
+    /// more work, and looks at the table again. A new session claims the
+    /// namespace before the open returns its handle, and an open of a
+    /// session whose claim is under way waits for that claim. A claim that
+    /// fails returns its error, and the session, which has no epoch and no
+    /// work, leaves the table when the open drops its handle.
     async fn open(
         &self,
         namespace_id: &NamespaceId,
-        over_fenced: bool,
+        by_caller: bool,
     ) -> crate::Result<Arc<NamespaceSession>> {
-        let session = self.session_entry(namespace_id, over_fenced)?;
+        let session = loop {
+            match self.session_entry(namespace_id, by_caller)? {
+                Entry::Session(session) => break session,
+                Entry::Closing(publisher) => publisher.end_session_work().await,
+            }
+        };
         session.publisher.claim().await?;
         Ok(session)
     }
 
-    /// Returns the namespace's session, starting one when the table has
-    /// none. `over_fenced` is whether the open starts a new session over a
+    /// Returns what an open finds for the namespace in the table, starting a
+    /// session when the table has none. `by_caller` is whether a caller
+    /// asked for the session. Only such an open waits for the work of a
+    /// session that admits no more work, and starts a new session over a
     /// fenced one that a caller still has a handle to.
     fn session_entry(
         &self,
         namespace_id: &NamespaceId,
-        over_fenced: bool,
-    ) -> std::result::Result<Arc<NamespaceSession>, CoreError> {
+        by_caller: bool,
+    ) -> std::result::Result<Entry, CoreError> {
         let mut state = self.shared.lock_state();
         if state.closed {
             return Err(CoreError::ShuttingDown);
@@ -456,19 +479,24 @@ impl PublisherRegistry {
             match live.publisher.status() {
                 NamespaceSessionStatus::Open => {
                     if let Some(session) = live.session.upgrade() {
-                        return Ok(session);
+                        return Ok(Entry::Session(session));
                     }
                     let session = Arc::new(NamespaceSession {
                         publisher: live.publisher.clone(),
                     });
                     live.session = Arc::downgrade(&session);
-                    return Ok(session);
+                    return Ok(Entry::Session(session));
                 }
-                NamespaceSessionStatus::Closing(end) => return Err(end.refusal(namespace_id)),
+                NamespaceSessionStatus::Closing(end) if !by_caller => {
+                    return Err(end.refusal(namespace_id));
+                }
                 NamespaceSessionStatus::Ended(end @ SessionEnd::Fenced(_))
-                    if live.is_held() && !over_fenced =>
+                    if !by_caller && live.is_held() =>
                 {
                     return Err(end.refusal(namespace_id));
+                }
+                NamespaceSessionStatus::Closing(_) => {
+                    return Ok(Entry::Closing(live.publisher.clone()));
                 }
                 NamespaceSessionStatus::Ended(_) => {
                     live.publisher.read_position.clear();
@@ -495,25 +523,7 @@ impl PublisherRegistry {
             .instruments()
             .publisher
             .sessions(sessions);
-        Ok(session)
-    }
-
-    /// Waits until the namespace's session in this runtime, if it admits no
-    /// more work, has finished its work, so that the next
-    /// [`Self::open_session`] starts a new session instead of returning the
-    /// session's refusal. A session that admits work is left alone.
-    ///
-    /// Each of these cancels the session's compaction (see
-    /// [`NamespacePublisher::release_engine`]), and such a session admits and
-    /// starts nothing more, so the wait ends once the commits and the
-    /// maintenance that it admitted and a running fold end.
-    pub(crate) async fn wait_for_ended_session(&self, namespace_id: &NamespaceId) {
-        let Some(publisher) = self.live_publisher(namespace_id) else {
-            return;
-        };
-        if let NamespaceSessionStatus::Closing(_) = publisher.status() {
-            publisher.end_session_work().await;
-        }
+        Ok(Entry::Session(session))
     }
 
     /// Drops the position of the namespace's writer session and the

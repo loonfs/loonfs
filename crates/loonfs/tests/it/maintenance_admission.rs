@@ -176,7 +176,6 @@ async fn a_clear_of_the_window_after_a_takeover_is_fenced_and_its_retry_clears_i
     assert_eq!(current_window(&store, &namespace_id).await, Some(DAY_MS));
 
     drop(a_session);
-    a.wait_for_ended_session(&namespace_id).await;
     a.open_namespace(&namespace_id)
         .await
         .expect("a new session")
@@ -486,8 +485,8 @@ async fn an_advance_whose_floor_manifest_put_follows_a_deletion_is_fenced() {
 /// a fold returns the refusal of this runtime's session of the source when
 /// that session is closed and still ending, or fenced: `writer_session_closed`
 /// or `writer_fenced`. The fork doesn't wait for the session to end, it
-/// writes nothing, and it doesn't claim the source back from the writer that
-/// fenced the session.
+/// writes nothing, and it doesn't claim the source back, so the runtime that
+/// claimed the source in the meantime still writes it.
 #[tokio::test]
 async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
     for fenced in [false, true] {
@@ -552,10 +551,10 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
                 .await
                 .expect_err("the session stays fenced while its handle exists");
             assert_eq!(error.code(), ErrorCode::WriterFenced, "{name}: {error:?}");
-            on_b.put_file("/d", b"d")
-                .await
-                .expect("b is still the writer");
         }
+        on_b.put_file("/d", b"d")
+            .await
+            .expect("b is still the writer");
         b.shutdown().await.expect("shutdown b");
         gated.a.shutdown().await.expect("shutdown a");
     }

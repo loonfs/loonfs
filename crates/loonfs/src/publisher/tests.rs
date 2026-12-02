@@ -673,7 +673,6 @@ async fn commit_again_after_an_unknown_outcome(
         )
     };
     recv_unknown_outcome(send(publisher), name).await;
-    writer.wait_for_ended_session(&namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
         .await
@@ -1860,7 +1859,6 @@ async fn worker_survives_panic_and_settles_later_queue_items() {
         .expect_err("the surviving worker settles queued work of the ended session");
     assert_eq!(queued_error.code(), ErrorCode::WriterSessionClosed);
     assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
-    writer.wait_for_ended_session(&namespace_id).await;
     let reopened = writer
         .open_namespace(&namespace_id)
         .await
@@ -2186,7 +2184,6 @@ async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_co
     .await
     .expect_err("a retried deletion through the ended session");
     assert_eq!(retried.code(), ErrorCode::WriterSessionClosed);
-    writer.wait_for_ended_session(&namespace_id).await;
     let reopened = writer
         .open_namespace(&namespace_id)
         .await
@@ -2746,7 +2743,6 @@ async fn a_panicked_fold_drops_the_position_and_ends_the_session() {
         .await
         .expect_err("a commit through the ended session");
     assert_eq!(closed.code(), ErrorCode::WriterSessionClosed);
-    writer.wait_for_ended_session(&namespace_id).await;
     let namespace = writer
         .open_namespace(&namespace_id)
         .await
@@ -3115,12 +3111,10 @@ async fn successful_delete_waits_for_fold_before_evicting_the_namespace_publishe
     // The session's fold task, and the compaction that its fold started,
     // can still be ending when the deletion returns. The deletion cancelled
     // the compaction, so the session leaves the table once both end.
-    bounded(
-        Duration::from_secs(10),
-        registry.wait_for_ended_session(&namespace_id),
-    )
-    .await
-    .expect("the deleted session's work ends");
+    bounded(Duration::from_secs(10), registry.drain())
+        .await
+        .expect("the deleted session's work ends")
+        .expect("drain");
     assert!(
         registry.shared.lock_state().sessions.is_empty(),
         "a deleted session must not stay in the table while its handle is held"
