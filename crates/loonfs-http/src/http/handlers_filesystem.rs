@@ -462,7 +462,7 @@ pub(super) async fn get_file_content(
         )
         .await
         .map_err(|error| ApiResponseError::runtime(error).with_invalid_request_param("path"))?;
-    streamed_download_response(stream, range.0, permit, state.options.max_download_bytes)
+    streamed_download_response(stream, range.0, permit, state.config.max_download_bytes)
 }
 
 #[cfg_attr(
@@ -679,7 +679,7 @@ pub(super) async fn create_commit(
             } else {
                 let preparation = content_preparation_for_puts(
                     &namespace,
-                    state_ref.options.content_token_secret.expose(),
+                    state_ref.config.content_token_secret.expose(),
                     put_content_refs,
                     content_tokens,
                 )

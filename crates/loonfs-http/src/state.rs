@@ -1,4 +1,4 @@
-//! Host-supplied options and handles for HTTP requests, and the table of
+//! Host-supplied config and handles for HTTP requests, and the table of
 //! writer sessions that a host keeps open.
 
 use crate::http::ApiResponseError;
@@ -42,7 +42,7 @@ pub const DEFAULT_REQUEST_DEADLINE_MS: u64 = 60_000;
 /// The default of [`HttpConfig::max_in_flight_requests`].
 pub const DEFAULT_MAX_IN_FLIGHT_REQUESTS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
-/// The options that a host sets for the HTTP API: the API groups it serves,
+/// The config that a host sets for the HTTP API: the API groups it serves,
 /// its transfer and request limits, its content token secret, and its
 /// authentication.
 #[derive(Clone, Debug)]
@@ -89,7 +89,7 @@ pub struct HttpConfig {
 }
 
 impl HttpConfig {
-    /// Builds the options of an HTTP API that signs content tokens with
+    /// Builds the config of an HTTP API that signs content tokens with
     /// `content_token_secret` and authenticates requests under `auth_policy`,
     /// with the library's defaults for everything else.
     ///
@@ -157,12 +157,12 @@ pub struct HttpHandles {
     pub usage_recorder: Option<Arc<dyn UsageRecorder>>,
 }
 
-/// The HTTP API's options and handles, and the permits that enforce the
-/// concurrency limits in its options.
+/// The HTTP API's config and handles, and the permits that enforce the
+/// concurrency limits in its config.
 #[derive(Clone)]
 pub struct HttpState {
-    /// The options that the host passed to [`HttpState::new`].
-    pub options: Arc<HttpConfig>,
+    /// The config that the host passed to [`HttpState::new`].
+    pub config: Arc<HttpConfig>,
     /// The [`HttpHandles::runtime`] that the host passed.
     pub runtime: LoonFs<Writable>,
     /// The [`HttpHandles::namespaces`] that the host passed.
@@ -203,7 +203,7 @@ impl HttpState {
             request_limit: config.max_in_flight_requests.map(RequestLimit::new),
             upload_permits: permits(config.max_concurrent_uploads),
             download_permits: permits(config.max_concurrent_downloads),
-            options: Arc::new(config),
+            config: Arc::new(config),
             runtime,
             namespaces,
             maintenance,

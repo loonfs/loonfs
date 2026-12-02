@@ -627,7 +627,7 @@ async fn shutdown_refuses_new_requests_and_keeps_readiness_reachable_until_an_ac
         .await
         .expect("bind listener");
     let addr = listener.local_addr().expect("listener addr");
-    let router = crate::router(host.state.clone()).merge(probe_routes(&host.state));
+    let router = crate::router(&host.state).merge(probe_routes(&host.state));
     store.arm();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let server = {

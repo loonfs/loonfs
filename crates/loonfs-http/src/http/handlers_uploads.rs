@@ -536,7 +536,7 @@ pub(super) async fn complete_upload(
         .map_err(ApiResponseError::runtime)?;
     Ok(Json(with_content_token(
         completed.response,
-        state.options.content_token_secret.expose(),
+        state.config.content_token_secret.expose(),
         completed.evidence.as_ref(),
         state.runtime.now_ms(),
     )?))
@@ -601,7 +601,7 @@ pub(super) async fn get_upload(
     }
     Ok(Json(with_content_token(
         view.session,
-        state.options.content_token_secret.expose(),
+        state.config.content_token_secret.expose(),
         view.evidence.as_ref(),
         state.runtime.now_ms(),
     )?))

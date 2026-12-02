@@ -168,7 +168,7 @@ async fn serve(config_path: &Path) -> Result<(), Box<dyn Error>> {
             usage_recorder: None,
         },
     );
-    let app = router(state.clone())
+    let app = router(&state)
         .merge(probe_routes(&state))
         .merge(metrics_routes(&state));
 

@@ -228,7 +228,7 @@ async fn require_bearer_token(
     request: Request,
     next: Next,
 ) -> Result<Response, ApiResponseError> {
-    authorize(&state.options.auth_policy, request.headers())?;
+    authorize(&state.config.auth_policy, request.headers())?;
     Ok(next.run(request).await)
 }
 
@@ -239,7 +239,7 @@ pub fn authenticate_routes(router: Router, state: &HttpState) -> Router {
 
 /// Applies the HTTP API's authentication and request deadline to `router`.
 pub(super) fn authenticate(router: Router, state: Arc<HttpState>) -> Router {
-    let request_deadline_ms = state.options.request_deadline_ms;
+    let request_deadline_ms = state.config.request_deadline_ms;
     router
         .route_layer(middleware::from_fn(move |request: Request, next: Next| {
             with_request_deadline(request_deadline_ms, request, next)

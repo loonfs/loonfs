@@ -190,7 +190,7 @@ pub(super) async fn test_app_with_sessions(
             usage_recorder: inputs.usage_recorder,
         },
     );
-    Ok((crate::router(state.clone()), state, namespaces))
+    Ok((crate::router(&state), state, namespaces))
 }
 
 /// Builds a request with the test token, `headers`, and a JSON content type

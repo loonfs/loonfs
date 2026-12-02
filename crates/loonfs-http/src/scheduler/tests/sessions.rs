@@ -785,7 +785,7 @@ async fn a_request_for_a_missing_namespace_leaves_no_session_for_the_steps() {
             usage_recorder: None,
         },
     );
-    let router = crate::router(state);
+    let router = crate::router(&state);
     for index in 0..8 {
         let body = r#"{"commit_id":"c","operations":[{"kind":"create_directory","path":"/a"}]}"#;
         let request = axum::http::Request::builder()

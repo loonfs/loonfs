@@ -92,7 +92,7 @@ pub(crate) fn client(
             usage_recorder: None,
         },
     );
-    let router = loonfs_http::router(state);
+    let router = loonfs_http::router(&state);
     // Only a client opened inside `run_then_drain` has its runtime drained.
     let _ = OPENED_RUNTIMES.try_with(|runtimes| runtimes.borrow_mut().push(host.runtime.clone()));
     let service = tower::service_fn(move |request: http::Request<Body>| {

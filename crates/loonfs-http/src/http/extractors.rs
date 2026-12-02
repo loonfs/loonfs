@@ -572,7 +572,7 @@ impl FromRequest<Arc<HttpState>> for UploadBodyStream {
                 state.metrics.upload_rejected_as_busy();
                 server_busy_error("proxied uploads")
             })?;
-        let max_bytes = state.options.max_upload_bytes;
+        let max_bytes = state.config.max_upload_bytes;
         // A declared length past the limit is refused before a byte moves.
         // The incremental count still runs: a chunked body declares nothing,
         // and a declared length is a claim rather than a measurement.
