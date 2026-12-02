@@ -7,7 +7,7 @@ use crate::common::{
 use loonfs_client::{ClientError, ListOptions, MoveOptions, NamespacePath, PutFileOptions};
 use loonfs_test_support::http::{raw_agent, retry_result_on_macos_teardown_einval};
 use loonfs_test_support::ids::{namespace_id, page_limit};
-use loonfs_types::options::{CommitSplitting, DiffOptions, ListChangesOptions};
+use loonfs_types::options::{CommitSplitting, ListChangesOptions, ListDiffOptions};
 use loonfs_types::{
     AbsolutePath, CommitId, CommitRequest, CommitSeq, DestinationBehavior, ErrorCode,
     ErrorResponse, FilesystemEvent, FilesystemOperation, ListPathEntriesResponse,
@@ -881,19 +881,19 @@ async fn http_change_feed_and_diff_resume_a_commit_at_an_event_index() {
 
     let whole_diff = harness
         .client
-        .diff(&namespace, CommitSeq(0))
+        .list_diff(&namespace, CommitSeq(0))
         .await
         .expect("diff the whole commit");
     let resumed_diff = harness
         .client
-        .diff_with_options(
+        .list_diff_with_options(
             &namespace,
             CommitSeq(0),
-            &DiffOptions {
+            &ListDiffOptions {
                 after_seq: Some(commit_seq),
                 event_index: 1,
                 commit_splitting: CommitSplitting::AtPageBudget,
-                ..DiffOptions::default()
+                ..ListDiffOptions::default()
             },
         )
         .await
@@ -924,13 +924,13 @@ async fn http_change_feed_and_diff_resume_a_commit_at_an_event_index() {
         error_param(
             harness
                 .client
-                .diff_with_options(
+                .list_diff_with_options(
                     &namespace,
                     CommitSeq(0),
-                    &DiffOptions {
+                    &ListDiffOptions {
                         after_seq: Some(commit_seq),
                         event_index: 1,
-                        ..DiffOptions::default()
+                        ..ListDiffOptions::default()
                     },
                 )
                 .await

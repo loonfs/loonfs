@@ -241,11 +241,11 @@ pub use namespace::Namespace;
 pub use options::{
     AccessState, AdvanceRetentionFloorOptions, AppendFileByInodeOptions, AppendFileOptions,
     AttributeChanges, CommitOptions, Consistency, CopyOptions, CreateDirectoryOptions,
-    CreateSnapshotOptions, DeleteByInodeOptions, DeleteOptions, DiffOptions,
-    DirectMultipartUploadOptions, DownloadOptions, ForkNamespaceOptions, ListChangesOptions,
-    ListOptions, MaintainMetadataOptions, MergeForkOptions, MoveOptions, PutFileOptions,
-    ReadFileStreamOptions, ReadRange, RestoreDeletedDestination, RestoreDeletedOptions,
-    StatOptions, UpdateAccessByInodeOptions, UpdateAccessOptions, UpdateAttributesByInodeOptions,
+    CreateSnapshotOptions, DeleteByInodeOptions, DeleteOptions, DirectMultipartUploadOptions,
+    DownloadOptions, ForkNamespaceOptions, ListChangesOptions, ListDiffOptions, ListOptions,
+    MaintainMetadataOptions, MergeForkOptions, MoveOptions, PutFileOptions, ReadFileStreamOptions,
+    ReadRange, RestoreDeletedDestination, RestoreDeletedOptions, StatOptions,
+    UpdateAccessByInodeOptions, UpdateAccessOptions, UpdateAttributesByInodeOptions,
     UpdateAttributesOptions,
 };
 pub use pagers::{

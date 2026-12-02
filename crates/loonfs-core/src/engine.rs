@@ -23,7 +23,7 @@ use crate::storage::content::DurableContentValidationError;
 use crate::storage::content_stream::{FileContentStream, StreamRange};
 use crate::wal::ProjectedWalTail;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::options::{CommitSplitting, DiffOptions, ListOptions, StatOptions};
+use loonfs_types::options::{CommitSplitting, ListDiffOptions, ListOptions, StatOptions};
 use loonfs_types::ListChangesResponse;
 use loonfs_types::{ChangeFeedPosition, EffectiveLimit};
 use loonfs_types::{
@@ -835,7 +835,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     pub async fn diff_page(
         &self,
         from_seq: CommitSeq,
-        options: &DiffOptions,
+        options: &ListDiffOptions,
         context: &RuntimeReadContext,
     ) -> Result<DiffPage> {
         self.verify_administrator(context).await?;

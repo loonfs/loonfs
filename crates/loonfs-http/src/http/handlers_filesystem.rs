@@ -17,8 +17,8 @@ use axum::response::Response;
 use axum::Json;
 use loonfs::publish::{CommitCandidate, CommitIntent, ContentPreparationError};
 use loonfs::{
-    AbsolutePath, CommitSeq, Consistency, DiffOptions, ErrorCode, ListChangesOptions, ListOptions,
-    ReadFileStreamOptions, SnapshotId, StatOptions,
+    AbsolutePath, CommitSeq, Consistency, ErrorCode, ListChangesOptions, ListDiffOptions,
+    ListOptions, ReadFileStreamOptions, SnapshotId, StatOptions,
 };
 use loonfs_types::options::CommitSplitting;
 #[cfg(feature = "openapi")]
@@ -830,7 +830,7 @@ pub(super) async fn list_diff(
 ) -> Result<Json<ListDiffResponse>, ApiResponseError> {
     let runtime = state.runtime_for(context);
     let from_seq = required_query_param(query.from_seq, "from_seq")?;
-    let options = DiffOptions {
+    let options = ListDiffOptions {
         path: query.path.unwrap_or_else(AbsolutePath::root),
         to_seq: query.to_seq,
         after_seq: query.after_seq,
@@ -839,7 +839,7 @@ pub(super) async fn list_diff(
         commit_splitting: commit_splitting(query.split_commits),
     };
     let response = at_consistency(runtime.namespace(&namespace_id), query.consistency)
-        .diff_with_options(from_seq, &options)
+        .list_diff_with_options(from_seq, &options)
         .await
         .map_err(ApiResponseError::runtime)?;
     Ok(Json(response))

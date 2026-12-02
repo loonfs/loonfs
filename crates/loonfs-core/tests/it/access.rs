@@ -1521,7 +1521,7 @@ async fn administrator_read_errors(
     engine: &loonfs_core::NamespaceReaderEngine<&LocalFsStore>,
     context: &loonfs_core::RuntimeReadContext,
 ) -> Vec<(&'static str, Option<ErrorCode>)> {
-    let diff_options = loonfs_types::options::DiffOptions::default();
+    let diff_options = loonfs_types::options::ListDiffOptions::default();
     let files_options = loonfs_core::ListSnapshotFilesOptions::default();
     let code = |error: loonfs_core::CoreError| error.code();
     vec![

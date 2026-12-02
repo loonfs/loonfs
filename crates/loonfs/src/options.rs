@@ -15,8 +15,8 @@ use std::num::NonZeroU64;
 pub use loonfs_types::options::{
     AccessState, AppendFileByInodeOptions, AppendFileOptions, AttributeChanges, CommitOptions,
     Consistency, CopyOptions, CreateDirectoryOptions, CreateSnapshotOptions, DeleteByInodeOptions,
-    DeleteOptions, DiffOptions, DirectMultipartUploadOptions, DownloadOptions,
-    ForkNamespaceOptions, ListChangesOptions, ListOptions, MergeForkOptions, MoveOptions,
+    DeleteOptions, DirectMultipartUploadOptions, DownloadOptions, ForkNamespaceOptions,
+    ListChangesOptions, ListDiffOptions, ListOptions, MergeForkOptions, MoveOptions,
     PutFileOptions, ReadRange, RestoreDeletedDestination, RestoreDeletedOptions, StatOptions,
     UpdateAccessByInodeOptions, UpdateAccessOptions, UpdateAttributesByInodeOptions,
     UpdateAttributesOptions,
