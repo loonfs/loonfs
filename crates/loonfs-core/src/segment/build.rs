@@ -18,7 +18,7 @@ use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::{required_checksum, ObjectStore};
 use loonfs_types::format::manifest::ContentLayoutRecord;
 use loonfs_types::format::manifest::{
-    MetadataRow, MetadataRowFamily, MetadataSegmentRef, METADATA_SEGMENT_ENCODING,
+    MetadataRow, MetadataRowFamily, MetadataSegmentRef, METADATA_SEGMENT_FORMAT_VERSION,
 };
 #[cfg(test)]
 pub(crate) use loonfs_types::format::segment_blocks::DEFAULT_MAX_INLINE_FILTER_BYTES as INLINE_SEGMENT_FILTER_MAX_BYTES;
@@ -158,7 +158,7 @@ fn prepare_manifest_segment(
         segment_id,
         checksum: Checksum::compute(algorithm, &built.bytes),
         family,
-        encoding: METADATA_SEGMENT_ENCODING,
+        format_version: METADATA_SEGMENT_FORMAT_VERSION,
         row_count: built.row_count,
         min_row_key: built.min_row_key,
         max_row_key: built.max_row_key,

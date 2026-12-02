@@ -87,7 +87,7 @@ pub struct ExtensionBuild {
     /// The change number of the entry of `name` in the manifest that the
     /// build planned from, or `None` when that manifest has none.
     started_from_change_no: Option<ExtensionChangeNo>,
-    version: u32,
+    format_version: u32,
     state: serde_json::Map<String, serde_json::Value>,
     runs: Vec<ExtensionRunChange>,
 }
@@ -108,7 +108,7 @@ impl ExtensionBuild {
     pub fn new(
         basis: &ExtensionBasis,
         name: ExtensionName,
-        version: u32,
+        format_version: u32,
         runs: Vec<ExtensionRunRef>,
         state: serde_json::Map<String, serde_json::Value>,
     ) -> Self {
@@ -149,7 +149,7 @@ impl ExtensionBuild {
             planned_from: basis.basis.manifest().manifest(),
             started_from_change_no: starting.map(|entry| entry.change_no),
             name,
-            version,
+            format_version,
             state,
             runs,
         };
@@ -175,7 +175,7 @@ impl ExtensionBuild {
         planned_from: ManifestRef,
         name: ExtensionName,
         started_from_change_no: Option<ExtensionChangeNo>,
-        version: u32,
+        format_version: u32,
         state: serde_json::Map<String, serde_json::Value>,
         runs: Vec<ExtensionRunChange>,
     ) -> Result<Self> {
@@ -183,7 +183,7 @@ impl ExtensionBuild {
             planned_from,
             name,
             started_from_change_no,
-            version,
+            format_version,
             state,
             runs,
         };
@@ -253,8 +253,8 @@ impl ExtensionBuild {
     }
 
     /// Returns the version of the entry after the change.
-    pub fn version(&self) -> u32 {
-        self.version
+    pub fn format_version(&self) -> u32 {
+        self.format_version
     }
 
     /// Returns the members of the entry after the change that only the
@@ -363,7 +363,7 @@ impl ExtensionBuild {
             }
         }
         Ok(Some(ExtensionEntry::new(
-            self.version,
+            self.format_version,
             change_no,
             runs,
             self.state.clone(),

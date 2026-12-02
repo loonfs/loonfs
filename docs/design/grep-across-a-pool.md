@@ -88,11 +88,11 @@ A fork's first base-level reorganization rewrites the whole inherited base into 
 
 ## The index in the core manifest
 
-The core manifest has an `extensions` field, a JSON object that maps each extension's name to that extension's entry. An entry is a JSON object too, because a manifest is a JSON payload. Core parses two members of an entry, `version` and `runs`, and it writes the other members back unchanged, as JSON values that it doesn't interpret. For grep, the entry has these fields:
+The core manifest has an `extensions` field, a JSON object that maps each extension's name to that extension's entry. An entry is a JSON object too, because a manifest is a JSON payload. Core parses two members of an entry, `format_version` and `runs`, and it writes the other members back unchanged, as JSON values that it doesn't interpret. For grep, the entry has these fields:
 
 | Field | Meaning |
 | --- | --- |
-| `version` | The grep format's version, which is 1. |
+| `format_version` | The grep format's version, which is 1. |
 | `status` | The lifecycle state and its position fields: `disabled`, `backfilling` with its sequence and cursor, or `active` with the `captured_seq` of the backfill that built the index, the watermark, and `next_event_index`. |
 | `reorganize` | The in-progress reorganization, if any. A reorganization into the base level also records `filter_seq` and the retention floor. |
 | `runs` | The index's runs, each with its run number, its level, and its segment descriptors. A descriptor has the segment's owner, row count, key range, block handles, and inline filter, in the same representation as a metadata segment descriptor. |

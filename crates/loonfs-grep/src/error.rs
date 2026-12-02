@@ -1,6 +1,6 @@
 //! Public grep failures and their wire-code classification.
 
-use crate::entry::{GrepEntryError, GREP_ENTRY_VERSION};
+use crate::entry::{GrepEntryError, GREP_ENTRY_FORMAT_VERSION};
 use loonfs::CoreError;
 use loonfs_objectstore::ObjectStoreError;
 use loonfs_objectstore::ObjectStoreErrorKind;
@@ -79,7 +79,7 @@ pub enum GrepError {
     #[error(
         "grep index has format version `{version}`, and this build reads version `{current}`; \
          query or disable the index with a build that reads version `{version}`",
-        current = GREP_ENTRY_VERSION
+        current = GREP_ENTRY_FORMAT_VERSION
     )]
     UnsupportedVersion {
         /// The version of the entry.
@@ -134,7 +134,11 @@ impl GrepError {
     /// entry.
     pub(crate) fn invalid_entry(location: impl std::fmt::Display, error: GrepEntryError) -> Self {
         match error {
-            GrepEntryError::UnsupportedVersion { version } => Self::UnsupportedVersion { version },
+            GrepEntryError::UnsupportedFormatVersion { format_version } => {
+                Self::UnsupportedVersion {
+                    version: format_version,
+                }
+            }
             error => Self::IndexCorrupt {
                 message: format!("the grep entry of {location} is invalid: {error}"),
             },

@@ -12,7 +12,7 @@ use loonfs_objectstore::ObjectStoreExtension as _;
 use loonfs_test_support::ids::writer_id;
 use loonfs_test_support::stores::{RecordedOperation, RecordingStore};
 use loonfs_types::format::manifest::{
-    ExtensionRunRef, ExtensionSegmentRef, MetadataSegmentRef, EXTENSION_SEGMENT_ENCODING,
+    ExtensionRunRef, ExtensionSegmentRef, MetadataSegmentRef, EXTENSION_SEGMENT_FORMAT_VERSION,
 };
 use loonfs_types::format::segment_blocks::BlockHandle;
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
@@ -1115,7 +1115,9 @@ async fn an_install_job_installs_a_grep_builders_change() {
 
     for (body, refused) in [
         (
-            edited_install_body(&build, |build| build["version"] = serde_json::json!(2)),
+            edited_install_body(&build, |build| {
+                build["format_version"] = serde_json::json!(2)
+            }),
             "version `2` is not supported",
         ),
         (
@@ -1256,7 +1258,7 @@ async fn write_grep_segments(
             owner_namespace_id: namespace_id.clone(),
             segment_id: IndexSegmentId::parse(format!("idx_{number:026}")).expect("segment id"),
             checksum: Checksum::compute(ChecksumAlgorithm::Crc64nvme, &bytes),
-            encoding: EXTENSION_SEGMENT_ENCODING,
+            format_version: EXTENSION_SEGMENT_FORMAT_VERSION,
             row_count: 1,
             min_row_key: "text-a".to_owned(),
             max_row_key: "text-a".to_owned(),

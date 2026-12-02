@@ -1878,12 +1878,6 @@
             "$ref": "#/components/schemas/Checksum",
             "description": "The full-object checksum that the store keeps for the segment object,\nin the store's algorithm, so a read of the whole segment can be\nchecked against it."
           },
-          "encoding": {
-            "description": "Version of the segment's block layout and row encoding.",
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
-          },
           "filter_block": {
             "$ref": "#/components/schemas/BlockHandle",
             "description": "The location and verification data for the segment's filter block."
@@ -1891,6 +1885,12 @@
           "filter_inline": {
             "description": "The filter block's stored bytes inlined as hex, present when the\nfilter is small.",
             "type": "string"
+          },
+          "format_version": {
+            "description": "The version of the segment's block layout.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "index_block": {
             "$ref": "#/components/schemas/BlockHandle",
@@ -1929,7 +1929,7 @@
           "owner_namespace_id",
           "segment_id",
           "checksum",
-          "encoding",
+          "format_version",
           "row_count",
           "min_row_key",
           "max_row_key",
@@ -3526,6 +3526,12 @@
       "InstallBuildExtension": {
         "description": "An extension's result, such as grep's, which lists its changes to the extension's entry\nagainst the change number of the entry that the build started from.",
         "properties": {
+          "format_version": {
+            "description": "The version of the extension's format of the entry after the change.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "kind": {
             "enum": [
               "extension"
@@ -3552,20 +3558,14 @@
             "description": "The change number of the extension's entry in the manifest that the build planned\nfrom, which the entry of the manifest that the install publishes over must still\nhave. It's absent when that manifest has no entry for the extension, and then that\nmanifest must have none either."
           },
           "state": {
-            "description": "The entry's members after the change other than `version`, `change_no` and `runs`,\nwhich only the extension interprets.",
+            "description": "The entry's members after the change other than `format_version`, `change_no` and `runs`,\nwhich only the extension interprets.",
             "type": "object"
-          },
-          "version": {
-            "description": "The version of the extension's format of the entry after the change.",
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
           }
         },
         "required": [
           "planned_from",
           "name",
-          "version",
+          "format_version",
           "state",
           "runs",
           "kind"
@@ -4696,12 +4696,6 @@
             "$ref": "#/components/schemas/Checksum",
             "description": "The full-object checksum that the store keeps for the segment object,\nin the store's algorithm, so a read of the whole segment can be\nchecked against it."
           },
-          "encoding": {
-            "description": "The version of the segment's block layout.",
-            "format": "int32",
-            "minimum": 0,
-            "type": "integer"
-          },
           "extent_filter_block": {
             "$ref": "#/components/schemas/BlockHandle",
             "description": "Where the segment's extent filter is and how to verify it. It's\npresent exactly when `family` is `content_layouts`."
@@ -4717,6 +4711,12 @@
           "filter_inline": {
             "description": "The filter block's stored bytes as hex. It's present when the filter\nis small, as in a small delta run, so that a point lookup can skip the\nsegment without a request. `filter_block` describes the same bytes,\nand a manifest whose inline copy doesn't have that length and CRC32C\nis corrupt.",
             "type": "string"
+          },
+          "format_version": {
+            "description": "The version of the segment's block layout.",
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
           },
           "index_block": {
             "$ref": "#/components/schemas/BlockHandle",
@@ -4750,7 +4750,7 @@
           "segment_id",
           "checksum",
           "family",
-          "encoding",
+          "format_version",
           "row_count",
           "min_row_key",
           "max_row_key",

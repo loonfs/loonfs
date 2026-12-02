@@ -6,7 +6,7 @@
 use super::reorganize::reorganize_due;
 use super::{GramIndexBuildPolicy, GrepBuildOutcome, GrepReorganizeOutcome, GrepWorker};
 use crate::entry::{
-    grep_extension_name, GrepEntry, GrepEntryError, GrepIndexStatus, GREP_ENTRY_VERSION,
+    grep_extension_name, GrepEntry, GrepEntryError, GrepIndexStatus, GREP_ENTRY_FORMAT_VERSION,
 };
 use crate::{GrepError, Result};
 use loonfs::engine::{ExtensionBasis, ExtensionBuild, InstallRefusal};
@@ -108,7 +108,7 @@ impl PendingEntry {
 
     /// Starts a disable's change from `basis` like [`Self::new`], except that
     /// when [`Self::new`] would reject a grep entry of this build's version
-    /// ([`GREP_ENTRY_VERSION`](crate::entry::GREP_ENTRY_VERSION)), the
+    /// ([`GREP_ENTRY_FORMAT_VERSION`](crate::entry::GREP_ENTRY_FORMAT_VERSION)), the
     /// change's entry is the disabled entry instead.
     ///
     /// That change records no published entry, so publishing it replaces the
@@ -117,7 +117,7 @@ impl PendingEntry {
     fn for_disable(basis: ExtensionBasis) -> Result<Self> {
         match decode_published(&basis) {
             Ok(published) => Ok(Self::from_published(basis, published)),
-            Err(error @ GrepEntryError::UnsupportedVersion { .. }) => {
+            Err(error @ GrepEntryError::UnsupportedFormatVersion { .. }) => {
                 Err(invalid_entry(&basis, error))
             }
             Err(error) => {
@@ -195,7 +195,7 @@ impl PendingEntry {
         ExtensionBuild::new(
             &self.basis,
             grep_extension_name(),
-            GREP_ENTRY_VERSION,
+            GREP_ENTRY_FORMAT_VERSION,
             entry.runs().to_vec(),
             entry.encode_state(),
         )
