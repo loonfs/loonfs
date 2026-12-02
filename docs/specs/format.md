@@ -276,7 +276,7 @@ Manifest numbers (`manifest_no`) and WAL numbers (`wal_no`) are separate 1-based
 
 Generated IDs use a prefix plus 26 lowercase Crockford base 32 characters (`0123456789abcdefghjkmnpqrstvwxyz`, encoding 2 leading zero bits + 128 bits, so the first character is `0`-`7`):
 
-- **Random UUIDv4 (128 bits):** content (`con_`), metadata segment (`seg_`), extension segment (`xseg_`), pool (`pool_`), upload (`upl_`), span object (`span_`), manifest publication (`pub_`), and store probe run (`probe_`).
+- **Random UUIDv4 (128 bits):** content (`con_`), metadata segment (`seg_`), extension segment (`xseg_`), pool (`pool_`), upload (`upl_`), span object (`span_`), and manifest publication (`pub_`).
 - **Inode (`ino_`):** High 64 bits = low 32 bits of creating `committed_seq` + 32-bit create number, low 64 bits = random (root is all zeros, `ino_00000000000000000000000000`).
 - **Snapshot (`snp_`):** High 64 bits = pinned `manifest_no`, low 64 bits = random (e.g. `snp_000000000000nb4mnetqkz2j0x` pins manifest 42).
 
@@ -2074,8 +2074,6 @@ These patterns define all core object families. [Storage layout](#21-storage-lay
 | Member entries | `pools/{pool_id}/members/{namespace_id}.json` |
 | Content objects | `pools/{pool_id}/content/{content_id}` |
 | Content span objects | `pools/{pool_id}/content/{content_id}-{span_object_id}` |
-
-A store contract probe writes its temporary objects under `probe-runs/{probe_id}/` and deletes them before it reports. They hold no namespace or pool state.
 
 ## Appendix B. Semantic commit fingerprints
 
