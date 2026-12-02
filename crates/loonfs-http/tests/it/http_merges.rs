@@ -240,23 +240,16 @@ async fn a_conflict_returns_the_first_conflict_and_commits_nothing() {
     assert_eq!(code, "merge_conflict");
     assert_eq!(details.conflict_count, Some(2));
     let conflict = details.conflict.expect("the first conflict");
-    assert_eq!(conflict.kind, MergeConflictKind::Content);
+    assert_eq!(conflict.kind(), MergeConflictKind::Content);
     let paths = [
-        conflict.base.as_ref().map(|version| version.path.as_str()),
-        conflict
-            .source
-            .as_ref()
-            .map(|version| version.path.as_str()),
-        conflict
-            .target
-            .as_ref()
-            .map(|version| version.path.as_str()),
+        conflict.base().map(|version| version.path.as_str()),
+        conflict.source().map(|version| version.path.as_str()),
+        conflict.target().map(|version| version.path.as_str()),
     ];
     let path = paths[0].expect("a base");
     assert_eq!(paths, [Some(path); 3]);
     assert!(conflict
-        .source
-        .as_ref()
+        .source()
         .and_then(|source| source.revision.as_ref())
         .is_some());
     assert_eq!(
@@ -549,11 +542,8 @@ async fn a_rebase_replays_into_a_new_fork_and_a_retry_returns_the_report() {
             .conflicts
             .iter()
             .map(|conflict| (
-                conflict.kind,
-                conflict
-                    .target
-                    .as_ref()
-                    .map(|version| version.path.as_str())
+                conflict.kind(),
+                conflict.target().map(|version| version.path.as_str())
             ))
             .collect::<Vec<_>>(),
         [(MergeConflictKind::Content, Some("/docs/a.txt"))]

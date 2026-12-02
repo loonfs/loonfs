@@ -159,19 +159,134 @@ pub enum NextMergeRangeOutcome {
     Unknown,
 }
 
-/// One inode whose change a merge can't apply, because the namespace being merged into changed
-/// the inode after the fork point, hides it, or has the name that the change needs.
+/// One inode whose change a merge can't apply, because the target changed the inode after the
+/// fork point, hides it, or has the name that the change needs.
+///
+/// `kind` is the check of the conflict rule that the change failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MergeConflict {
+    /// The file's current revision was committed after the fork point by a commit that isn't a
+    /// merge of this fork.
+    Content(MergeTargetConflict),
+    /// The inode's current binding was committed after the fork point by a commit that isn't a
+    /// merge of this fork.
+    Binding(MergeTargetConflict),
+    /// The inode's current attribute row was committed after the fork point by a commit that
+    /// isn't a merge of this fork.
+    Attributes(MergeTargetConflict),
+    /// The inode's current access row was committed after the fork point by a commit that isn't a
+    /// merge of this fork.
+    Access(MergeTargetConflict),
+    /// A deletion hides the inode or one of its ancestors, or the parent that an inode that the
+    /// fork created or moved needs.
+    Visibility(MergeTargetConflict),
+    /// Another inode has the name that the fork's create or move needs. `target` is the version
+    /// of that inode.
+    Name(MergeTargetConflict),
+    /// Something below a directory that the fork deleted or moved changed after the fork point.
+    Subtree(MergeTargetConflict),
+    /// The change depends on a change that a rebase's replay commit skipped: a create, a
+    /// restore, or a move into a directory whose create or restore was skipped, or the delete of
+    /// a directory that still contains an inode whose move out of it was skipped.
+    Dependency(MergeDependencyConflict),
+}
+
+impl MergeConflict {
+    /// Returns which check of the conflict rule the change failed.
+    pub fn kind(&self) -> MergeConflictKind {
+        match self {
+            Self::Content(_) => MergeConflictKind::Content,
+            Self::Binding(_) => MergeConflictKind::Binding,
+            Self::Attributes(_) => MergeConflictKind::Attributes,
+            Self::Access(_) => MergeConflictKind::Access,
+            Self::Visibility(_) => MergeConflictKind::Visibility,
+            Self::Name(_) => MergeConflictKind::Name,
+            Self::Subtree(_) => MergeConflictKind::Subtree,
+            Self::Dependency(_) => MergeConflictKind::Dependency,
+        }
+    }
+
+    /// Returns the inode, which has the same ID in the fork and in the target.
+    pub fn inode_id(&self) -> InodeId {
+        match self {
+            Self::Dependency(conflict) => conflict.inode_id,
+            Self::Content(conflict)
+            | Self::Binding(conflict)
+            | Self::Attributes(conflict)
+            | Self::Access(conflict)
+            | Self::Visibility(conflict)
+            | Self::Name(conflict)
+            | Self::Subtree(conflict) => conflict.inode_id,
+        }
+    }
+
+    /// Returns the version that the fork started from, or `None` for an inode that the fork
+    /// created.
+    pub fn base(&self) -> Option<&MergeConflictVersion> {
+        match self {
+            Self::Dependency(conflict) => conflict.base.as_ref(),
+            Self::Content(conflict)
+            | Self::Binding(conflict)
+            | Self::Attributes(conflict)
+            | Self::Access(conflict)
+            | Self::Visibility(conflict)
+            | Self::Name(conflict)
+            | Self::Subtree(conflict) => conflict.base.as_ref(),
+        }
+    }
+
+    /// Returns the fork's version at the end of the merge's range, or `None` for an inode that
+    /// the fork deleted.
+    pub fn source(&self) -> Option<&MergeConflictVersion> {
+        match self {
+            Self::Dependency(conflict) => conflict.source.as_ref(),
+            Self::Content(conflict)
+            | Self::Binding(conflict)
+            | Self::Attributes(conflict)
+            | Self::Access(conflict)
+            | Self::Visibility(conflict)
+            | Self::Name(conflict)
+            | Self::Subtree(conflict) => conflict.source.as_ref(),
+        }
+    }
+
+    /// Returns the target's version that the conflict reports, or `None` when the target deleted
+    /// or hides the inode, and for a `dependency` conflict.
+    pub fn target(&self) -> Option<&MergeConflictVersion> {
+        match self {
+            Self::Dependency(_) => None,
+            Self::Content(conflict)
+            | Self::Binding(conflict)
+            | Self::Attributes(conflict)
+            | Self::Access(conflict)
+            | Self::Visibility(conflict)
+            | Self::Name(conflict)
+            | Self::Subtree(conflict) => conflict.target.as_ref(),
+        }
+    }
+
+    /// Returns the fork's version of the inode whose change was skipped, for a `dependency`
+    /// conflict.
+    pub fn dependency(&self) -> Option<&MergeConflictVersion> {
+        match self {
+            Self::Dependency(conflict) => Some(&conflict.dependency),
+            _ => None,
+        }
+    }
+}
+
+/// The versions of an inode whose change conflicts with the target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
-pub struct MergeConflict {
-    /// The inode. It has the same ID in the fork and in the namespace being merged into.
+pub struct MergeTargetConflict {
+    /// The inode. It has the same ID in the fork and in the target.
     #[serde(with = "crate::inode_id::public")]
     pub inode_id: InodeId,
-    /// Which check failed.
-    pub kind: MergeConflictKind,
-    /// The version that the fork started from, which is the merged-into namespace's version at
-    /// the fork point. It's absent for an inode that the fork created.
+    /// The version that the fork started from, which is the target's version at the fork point.
+    /// It's absent for an inode that the fork created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub base: Option<MergeConflictVersion>,
@@ -180,47 +295,55 @@ pub struct MergeConflict {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub source: Option<MergeConflictVersion>,
-    /// The merged-into namespace's current version. It's absent when that namespace deleted or
-    /// hides the inode, and for a `dependency` conflict. For a `name` conflict, it's the inode
-    /// that has the name there.
+    /// The target's current version. It's absent when the target deleted or hides the inode. For
+    /// a `name` conflict, it's the version of the inode that has the name in the target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub target: Option<MergeConflictVersion>,
-    /// The fork's version of the inode whose change was skipped (the directory, or the moved
-    /// inode), so its path is the `source` path of that inode's own entry. It's present exactly
-    /// when `kind` is `dependency`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "openapi", schema(nullable = false))]
-    pub dependency: Option<MergeConflictVersion>,
 }
 
-/// Which check of the conflict rule a merge's change failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The versions of an inode whose change depends on a change that a replay commit skipped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
+#[serde(deny_unknown_fields)]
+pub struct MergeDependencyConflict {
+    /// The inode. It has the same ID in the fork and in the target.
+    #[serde(with = "crate::inode_id::public")]
+    pub inode_id: InodeId,
+    /// The version that the fork started from, which is the target's version at the fork point.
+    /// It's absent for an inode that the fork created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub base: Option<MergeConflictVersion>,
+    /// The fork's version at the end of the merge's range. It's absent for an inode that the fork
+    /// deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub source: Option<MergeConflictVersion>,
+    /// The fork's version of the inode whose change was skipped (the directory, or the moved
+    /// inode), so its path is the `source` path of that inode's own entry.
+    pub dependency: MergeConflictVersion,
+}
+
+/// Which check of the conflict rule a merge's change failed, as [`MergeConflict::kind`] returns
+/// it. Each value is the `kind` of the [`MergeConflict`] variant with the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MergeConflictKind {
-    /// The file's current revision was committed after the fork point by a commit that isn't a
-    /// merge of this fork.
+    /// See [`MergeConflict::Content`].
     Content,
-    /// The inode's current binding was committed after the fork point by a commit that isn't a
-    /// merge of this fork.
+    /// See [`MergeConflict::Binding`].
     Binding,
-    /// The inode's current attribute row was committed after the fork point by a commit that
-    /// isn't a merge of this fork.
+    /// See [`MergeConflict::Attributes`].
     Attributes,
-    /// The inode's current access row was committed after the fork point by a commit that isn't a
-    /// merge of this fork.
+    /// See [`MergeConflict::Access`].
     Access,
-    /// A deletion hides the inode or one of its ancestors, or the parent that an inode that the
-    /// fork created or moved needs.
+    /// See [`MergeConflict::Visibility`].
     Visibility,
-    /// Another inode has the name that the fork's create or move needs.
+    /// See [`MergeConflict::Name`].
     Name,
-    /// Something below a directory that the fork deleted or moved changed after the fork point.
+    /// See [`MergeConflict::Subtree`].
     Subtree,
-    /// The change depends on a change that a rebase's replay commit skipped: a create, an
-    /// restore, or a move into a directory whose create or restore was skipped, or the delete of
-    /// a directory that still contains an inode whose move out of it was skipped.
+    /// See [`MergeConflict::Dependency`].
     Dependency,
 }
 
@@ -386,5 +509,75 @@ mod tests {
         assert_eq!(response.namespace_id.as_str(), "demo");
         assert_eq!(response.source_namespace_id.as_str(), "demo-branch");
         assert_eq!(response.source_head_seq, CommitSeq(440));
+    }
+
+    /// Checks that a conflict is tagged with `kind` beside the fields of its kind, that each
+    /// kind round-trips, and that a conflict with a field of another kind, or without the
+    /// `dependency` of a `dependency` conflict, doesn't decode.
+    #[test]
+    fn a_merge_conflict_has_only_the_fields_of_its_kind() {
+        let version = serde_json::json!({"path": "/docs/a.txt"});
+        let content = serde_json::json!({
+            "kind": "content",
+            "inode_id": "ino_000000r0000013kje0d47gc8kw",
+            "base": version,
+            "source": version,
+            "target": version
+        });
+        let dependency = serde_json::json!({
+            "kind": "dependency",
+            "inode_id": "ino_000000r0000013kje0d47gc8kw",
+            "source": version,
+            "dependency": version
+        });
+        for (value, kind) in [
+            (&content, MergeConflictKind::Content),
+            (&dependency, MergeConflictKind::Dependency),
+        ] {
+            let conflict: MergeConflict =
+                serde_json::from_value(value.clone()).expect("decode the conflict");
+            assert_eq!(conflict.kind(), kind);
+            assert_eq!(
+                conflict.target().is_some(),
+                kind == MergeConflictKind::Content
+            );
+            assert_eq!(
+                conflict.dependency().is_some(),
+                kind == MergeConflictKind::Dependency
+            );
+            assert_eq!(
+                &serde_json::to_value(&conflict).expect("serialize the conflict"),
+                value
+            );
+        }
+
+        let mut content_with_dependency = content.clone();
+        content_with_dependency["dependency"] = version.clone();
+        let mut dependency_with_target = dependency.clone();
+        dependency_with_target["target"] = version.clone();
+        let mut dependency_without_version = dependency.clone();
+        dependency_without_version
+            .as_object_mut()
+            .expect("a conflict is an object")
+            .remove("dependency");
+        for (name, value) in [
+            (
+                "a `content` conflict with a dependency",
+                content_with_dependency,
+            ),
+            (
+                "a `dependency` conflict with a target",
+                dependency_with_target,
+            ),
+            (
+                "a `dependency` conflict without its dependency",
+                dependency_without_version,
+            ),
+        ] {
+            assert!(
+                serde_json::from_value::<MergeConflict>(value).is_err(),
+                "{name} decoded"
+            );
+        }
     }
 }

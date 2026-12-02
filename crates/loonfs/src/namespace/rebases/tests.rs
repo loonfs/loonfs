@@ -202,7 +202,7 @@ async fn a_retried_replay_commit_returns_its_conflict_report() {
     let kinds: Vec<_> = replayed
         .conflicts
         .iter()
-        .map(|conflict| conflict.kind)
+        .map(|conflict| conflict.kind())
         .collect();
     assert_eq!(kinds, [MergeConflictKind::Content]);
     assert_eq!(replayed.commit.committed_seq, replayed.namespace.head_seq);
@@ -399,7 +399,7 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
     let kinds: Vec<_> = replanned
         .report
         .iter()
-        .map(|conflict| (conflict.kind, conflict.source.is_none()))
+        .map(|conflict| (conflict.kind(), conflict.source().is_none()))
         .collect();
     assert_eq!(kinds, [(MergeConflictKind::Subtree, true)]);
     rebase

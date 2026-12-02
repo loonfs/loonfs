@@ -483,7 +483,7 @@ fn merge_failure(failure: &MergeFailure) -> String {
 }
 
 fn merge_conflict_line(conflict: &MergeConflict) -> String {
-    let kind = match conflict.kind {
+    let kind = match conflict.kind() {
         MergeConflictKind::Content => "content",
         MergeConflictKind::Binding => "binding",
         MergeConflictKind::Attributes => "attributes",
@@ -493,13 +493,9 @@ fn merge_conflict_line(conflict: &MergeConflict) -> String {
         MergeConflictKind::Subtree => "subtree",
         MergeConflictKind::Dependency => "dependency",
     };
-    let version = conflict
-        .source
-        .as_ref()
-        .or(conflict.target.as_ref())
-        .or(conflict.base.as_ref());
+    let version = conflict.source().or(conflict.target()).or(conflict.base());
     match version {
         Some(version) => format!("conflict: {kind} {}", version.path),
-        None => format!("conflict: {kind} inode {}", conflict.inode_id),
+        None => format!("conflict: {kind} inode {}", conflict.inode_id()),
     }
 }

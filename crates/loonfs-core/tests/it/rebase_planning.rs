@@ -13,8 +13,8 @@ use loonfs_test_support::ids::namespace_id;
 use loonfs_types::options::StatOptions;
 use loonfs_types::{
     Commit, CommitId, CommitSeq, InodeId, Merge, MergeConflict, MergeConflictKind,
-    MergeConflictRevision, MergeConflictVersion, NamespaceId, NamespaceRebasedFrom, NextMergeRange,
-    NextMergeRangeOutcome, PathEntry, PathEntryKind,
+    MergeConflictRevision, MergeConflictVersion, MergeTargetConflict, NamespaceId,
+    NamespaceRebasedFrom, NextMergeRange, NextMergeRangeOutcome, PathEntry, PathEntryKind,
 };
 use std::assert_matches;
 use tempfile::TempDir;
@@ -447,14 +447,12 @@ async fn a_content_conflict_is_skipped_and_reported_with_base_source_and_target(
     let inode_id = family.inode(&family.main, "/docs/a.txt").await;
     assert_eq!(
         replay.conflicts,
-        vec![MergeConflict {
+        vec![MergeConflict::Content(MergeTargetConflict {
             inode_id,
-            kind: MergeConflictKind::Content,
             base: Some(base),
             source: Some(family.version(&family.fork, "/docs/a.txt").await),
             target: Some(family.version(&family.rebase, "/docs/a.txt").await),
-            dependency: None,
-        }]
+        })]
     );
     assert_eq!(
         family.bytes(&family.rebase, "/docs/a.txt").await.as_deref(),
@@ -484,10 +482,10 @@ async fn a_skipped_directory_create_skips_its_children_with_dependency_entries()
         .iter()
         .map(|conflict| {
             (
-                conflict.kind,
-                conflict.inode_id,
-                conflict.target.clone(),
-                conflict.dependency.clone(),
+                conflict.kind(),
+                conflict.inode_id(),
+                conflict.target().cloned(),
+                conflict.dependency().cloned(),
             )
         })
         .collect();
@@ -550,10 +548,10 @@ async fn a_skipped_move_keeps_its_old_directorys_delete_from_applying() {
         .into_iter()
         .map(|conflict| {
             (
-                conflict.kind,
-                conflict.inode_id,
-                conflict.target,
-                conflict.dependency,
+                conflict.kind(),
+                conflict.inode_id(),
+                conflict.target().cloned(),
+                conflict.dependency().cloned(),
             )
         })
         .collect();
@@ -631,10 +629,10 @@ async fn a_skipped_directory_restore_skips_the_changes_below_it() {
         .into_iter()
         .map(|conflict| {
             (
-                conflict.kind,
-                conflict.inode_id,
-                conflict.target,
-                conflict.dependency,
+                conflict.kind(),
+                conflict.inode_id(),
+                conflict.target().cloned(),
+                conflict.dependency().cloned(),
             )
         })
         .collect();
@@ -673,7 +671,13 @@ async fn a_change_below_a_restore_that_an_earlier_replay_skipped_is_a_visibility
     let entries: Vec<_> = replay
         .conflicts
         .into_iter()
-        .map(|conflict| (conflict.kind, conflict.inode_id, conflict.target))
+        .map(|conflict| {
+            (
+                conflict.kind(),
+                conflict.inode_id(),
+                conflict.target().cloned(),
+            )
+        })
         .collect();
     assert_eq!(
         entries,
@@ -797,7 +801,7 @@ async fn a_resolvers_commit_between_pieces_makes_its_row_foreign_for_the_next_pi
     assert_eq!(
         conflicts
             .iter()
-            .map(|conflict| (conflict.kind, conflict.target.clone()))
+            .map(|conflict| (conflict.kind(), conflict.target().cloned()))
             .collect::<Vec<_>>(),
         [(
             MergeConflictKind::Content,
@@ -864,7 +868,13 @@ async fn a_subtree_change_on_main_before_the_rebase_is_found_through_the_snapsho
     let entries: Vec<_> = replay
         .conflicts
         .into_iter()
-        .map(|conflict| (conflict.kind, conflict.inode_id, conflict.target))
+        .map(|conflict| {
+            (
+                conflict.kind(),
+                conflict.inode_id(),
+                conflict.target().cloned(),
+            )
+        })
         .collect();
     assert_eq!(
         entries,

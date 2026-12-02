@@ -553,17 +553,15 @@ fn a_merge_record_round_trips_its_conflict_report() {
             ),
         }),
     };
-    let conflicts = vec![crate::MergeConflict {
+    let conflicts = vec![crate::MergeConflict::Content(crate::MergeTargetConflict {
         inode_id: InodeId(2),
-        kind: crate::MergeConflictKind::Content,
         base: Some(version("/a.txt")),
         source: Some(version("/a.txt")),
         target: Some(crate::MergeConflictVersion {
             path: crate::AbsolutePath::parse("/b").expect("path"),
             revision: None,
         }),
-        dependency: None,
-    }];
+    })];
     let with = MergeRecord {
         conflicts: conflicts.clone(),
         ..without.clone()

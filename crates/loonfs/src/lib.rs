@@ -120,9 +120,9 @@ pub use loonfs_types::{
 pub use loonfs_types::{
     Commit, CompleteUploadBody, CreateUploadBody, DiffEntry, DiffEntryKind, FilesystemEvent,
     ListChangesResponse, ListDiffResponse, MergeConflict, MergeConflictKind, MergeConflictRevision,
-    MergeConflictVersion, NextMergeRange, NextMergeRangeOutcome, ObjectTransfer,
-    ReplayForkResponse, UploadContentClaim, UploadMode, UploadPartChecksumClaim, UploadSession,
-    UploadSessionStatus,
+    MergeConflictVersion, MergeDependencyConflict, MergeTargetConflict, NextMergeRange,
+    NextMergeRangeOutcome, ObjectTransfer, ReplayForkResponse, UploadContentClaim, UploadMode,
+    UploadPartChecksumClaim, UploadSession, UploadSessionStatus,
 };
 
 /// The parts an extension uses to keep its own index over a namespace.

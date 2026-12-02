@@ -458,14 +458,14 @@ fn error_detail_fields_match_the_api_spec_table() {
         conflict_count: Some(1),
         merge_bound: Some(loonfs_types::MergeBound::WalObject),
         split_at_seq: Some(CommitSeq::from(11)),
-        conflict: Some(loonfs_types::MergeConflict {
-            inode_id: InodeId(4),
-            kind: loonfs_types::MergeConflictKind::Content,
-            base: None,
-            source: None,
-            target: None,
-            dependency: None,
-        }),
+        conflict: Some(loonfs_types::MergeConflict::Content(
+            loonfs_types::MergeTargetConflict {
+                inode_id: InodeId(4),
+                base: None,
+                source: None,
+                target: None,
+            },
+        )),
         expected_head_seq: Some(CommitSeq::from(6)),
         actual_head_seq: Some(CommitSeq::from(7)),
         size_bytes: Some(8),

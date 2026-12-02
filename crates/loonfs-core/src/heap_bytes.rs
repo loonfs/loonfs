@@ -565,10 +565,10 @@ impl HeapBytes for ForkRange {
 
 impl HeapBytes for MergeConflict {
     fn heap_bytes(&self) -> usize {
-        self.base.heap_bytes()
-            + self.source.heap_bytes()
-            + self.target.heap_bytes()
-            + self.dependency.heap_bytes()
+        self.base().map_or(0, HeapBytes::heap_bytes)
+            + self.source().map_or(0, HeapBytes::heap_bytes)
+            + self.target().map_or(0, HeapBytes::heap_bytes)
+            + self.dependency().map_or(0, HeapBytes::heap_bytes)
     }
 }
 
