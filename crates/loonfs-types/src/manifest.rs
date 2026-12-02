@@ -195,7 +195,7 @@ impl ExtensionEntry {
         }
     }
 
-    /// Returns the entry's members other than `version` and `runs`.
+    /// Returns the entry's members other than `format_version`, `change_no` and `runs`.
     pub fn state(&self) -> &serde_json::Map<String, serde_json::Value> {
         &self.state
     }

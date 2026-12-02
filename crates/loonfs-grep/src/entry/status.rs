@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// The wire twin is `GrepIndexStatus` in `loonfs-types`. The two types share a
 /// name because they describe the same status, and their fields differ because
 /// each follows the conventions of its own surface: this record tags variants
-/// with `kind` and writes inode IDs as numbers, and the API response tags
+/// with `kind` and writes inode IDs as their 26-character body, and the API response tags
 /// variants with `status` and writes inode IDs in their public `ino_` form.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

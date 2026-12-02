@@ -1010,7 +1010,7 @@ async fn manifest_validation_rejects_unsupported_segment_encoding() {
         .into_parts();
 
     let error = load::decode_manifest_at(&namespace_id, manifest_no, &manifest_key, &bytes)
-        .expect_err("unsupported segment encoding must fail validation");
+        .expect_err("unsupported segment format version must fail validation");
     match error {
         ManifestLoadError::RunManifestMismatch {
             object_key,
