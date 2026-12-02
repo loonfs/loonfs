@@ -462,7 +462,7 @@ async fn a_round_folds_an_expired_commit_in_the_tail_and_advances_the_floor_to_i
     let due = server
         .maintenance
         .maintenance()
-        .due_maintenance(&namespace_id)
+        .due(&namespace_id)
         .await
         .expect("the due report");
     assert_eq!(due.fold, loonfs::FoldDue::Now);

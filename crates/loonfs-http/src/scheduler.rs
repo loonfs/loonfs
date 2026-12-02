@@ -125,7 +125,7 @@ pub(crate) struct StepRetry {
 ///
 /// The jobs of a namespace come from the items of its due report,
 /// which the round reads as the maintenance API's due report does, with
-/// [`Maintenance::due_maintenance`] for the fold, compaction and retention
+/// [`Maintenance::due`] for the fold, compaction and retention
 /// items and [`GrepIndexing::index_due`] for the index item. The round reads
 /// the two parts on their own, so a failure of one read ends only its own
 /// part's jobs. For each item that is due now, the round sends one job through the table of sessions, the

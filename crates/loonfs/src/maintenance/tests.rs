@@ -871,12 +871,8 @@ async fn the_due_report_states_when_each_item_becomes_due() {
     let windowed = namespace_id("windowed");
     let session = folded_history(&writer, &clock, &windowed, &[10 * DAY_MS, 11 * DAY_MS]).await;
     let maintenance = writer.maintenance();
-    let due = async |namespace: &NamespaceId| {
-        maintenance
-            .due_maintenance(namespace)
-            .await
-            .expect("the due report")
-    };
+    let due =
+        async |namespace: &NamespaceId| maintenance.due(namespace).await.expect("the due report");
 
     // At day 12.5, commit 1 is older than the two-day window.
     clock.set_ms(25 * DAY_MS / 2);
@@ -956,10 +952,7 @@ async fn an_old_unfolded_commit_makes_the_fold_due_now_and_the_advance_due_in_th
     // A fold age later, the commit's fold is due and the window keeps it.
     let fold_age_ms = crate::RuntimeConfig::default().fold_age_ms.get();
     clock.set_ms(10 * DAY_MS + fold_age_ms);
-    let report = maintenance
-        .due_maintenance(&windowed)
-        .await
-        .expect("report");
+    let report = maintenance.due(&windowed).await.expect("report");
     assert_eq!(report.fold, FoldDue::Now);
     assert_eq!(
         report.retention_advance,
@@ -972,10 +965,7 @@ async fn an_old_unfolded_commit_makes_the_fold_due_now_and_the_advance_due_in_th
     // Three days later, the commit is older than the window but unfolded, so
     // the advance's time has passed and the floor still can't move.
     clock.set_ms(13 * DAY_MS);
-    let report = maintenance
-        .due_maintenance(&windowed)
-        .await
-        .expect("report");
+    let report = maintenance.due(&windowed).await.expect("report");
     assert_eq!(report.fold, FoldDue::Now);
     assert_eq!(
         report.retention_advance,
@@ -986,10 +976,7 @@ async fn an_old_unfolded_commit_makes_the_fold_due_now_and_the_advance_due_in_th
     assert!(report.any(), "the fold is due");
     // After the fold, the advance moves the floor.
     session.fold_wal().await.expect("fold the tail");
-    let report = maintenance
-        .due_maintenance(&windowed)
-        .await
-        .expect("report");
+    let report = maintenance.due(&windowed).await.expect("report");
     assert_eq!(report.fold, FoldDue::OnWalGrowth);
     assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
     assert!(report.any(), "the advance is due");
@@ -1021,17 +1008,14 @@ async fn the_due_report_dates_the_retention_advance_by_the_first_commit_above_th
 
     // At day 12.5, the window's cutoff is day 10.5.
     clock.set_ms(25 * DAY_MS / 2);
-    let report = maintenance.due_maintenance(&backlog).await.expect("report");
+    let report = maintenance.due(&backlog).await.expect("report");
     assert_eq!(report.retention_advance, RetentionAdvanceDue::Now);
     let advanced = advance_toward(&backlog_session, RetentionTarget::Window {}).await;
     assert_eq!(advanced.retention_floor_seq, CommitSeq(8));
 
     // Commit 1 is dated day 11 and commit 2 day 9, so the advance stops at
     // commit 1, which is a window old at day 13.
-    let report = maintenance
-        .due_maintenance(&unordered)
-        .await
-        .expect("report");
+    let report = maintenance.due(&unordered).await.expect("report");
     assert_eq!(
         report.retention_advance,
         RetentionAdvanceDue::At {

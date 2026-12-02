@@ -514,7 +514,7 @@ async fn a_session_that_doesnt_build_folds_and_leaves_its_compaction_unit_due() 
     assert!(
         writer
             .maintenance()
-            .due_maintenance(&namespace_id)
+            .due(&namespace_id)
             .await
             .expect("the due report")
             .compaction_due,
@@ -579,7 +579,7 @@ async fn a_metadata_call_that_doesnt_build_reports_its_fold_and_the_fold_age() {
         assert!(after.manifest().manifest_no > before.manifest().manifest_no);
         unit_due = writer
             .maintenance()
-            .due_maintenance(&namespace_id)
+            .due(&namespace_id)
             .await
             .expect("the due report")
             .compaction_due;

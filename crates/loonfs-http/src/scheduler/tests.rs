@@ -491,7 +491,7 @@ async fn a_round_that_doesnt_build_opens_sessions_only_for_folds() {
         server
             .maintenance
             .maintenance()
-            .due_maintenance(&compaction)
+            .due(&compaction)
             .await
             .expect("the due report")
             .compaction_due,
@@ -550,7 +550,7 @@ async fn an_idle_session_that_doesnt_build_closes_with_a_unit_due() {
         server
             .maintenance
             .maintenance()
-            .due_maintenance(&namespace_id)
+            .due(&namespace_id)
             .await
             .expect("the due report")
             .compaction_due,
@@ -1745,7 +1745,7 @@ async fn an_idle_round_costs_one_listing_per_page_and_a_fixed_number_of_requests
                 assert_eq!(diagnostics.wal_tail_oldest_commit_at_ms, None, "no commit");
                 assert!(
                     !maintenance
-                        .due_maintenance(namespace_id)
+                        .due(namespace_id)
                         .await
                         .expect("the due check")
                         .any(),

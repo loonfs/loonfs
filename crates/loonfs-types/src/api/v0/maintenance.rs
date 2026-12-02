@@ -561,7 +561,7 @@ pub enum MetadataSkippedWork {
 /// What maintenance the writer of one namespace has due, read from the namespace's current
 /// manifest and WAL tail, with the time at which each item that isn't due yet becomes due.
 ///
-/// `Maintenance::due_maintenance` in the embedded runtime returns this value, and the due report
+/// `Maintenance::due` in the embedded runtime returns this value, and the due report
 /// of the maintenance API includes its fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]

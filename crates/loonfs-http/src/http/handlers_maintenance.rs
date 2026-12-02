@@ -59,7 +59,7 @@ pub(super) async fn get_due_maintenance(
 ) -> Result<Json<DueMaintenanceResponse>, ApiResponseError> {
     let maintenance = state
         .maintenance
-        .due_maintenance(&namespace_id)
+        .due(&namespace_id)
         .await
         .map_err(ApiResponseError::runtime)?;
     let grep_index_due = match &state.grep_indexing {
