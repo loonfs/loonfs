@@ -19,7 +19,7 @@ pub use loonfs_types::MergeBound;
 use loonfs_types::{ActiveWriter, CommittedReceipt, MergeConflict};
 use loonfs_types::{
     BindingVersion, CommitId, CommitSeq, ErrorCause, ErrorDetails, InodeId, InodeKind, ManifestNo,
-    NamespaceId, PathError, PoolId, RevisionNo, RunNo, UploadId, WriterEpoch,
+    NamespaceId, PathError, PoolId, RevisionNo, UploadId, WriterEpoch,
 };
 use thiserror::Error;
 
@@ -137,50 +137,12 @@ pub enum CoreError {
     /// read of the whole file uses.
     #[error("a ranged read doesn't verify the file, so it takes no resumed prefix")]
     PrefixForRangedRead,
-    /// An install was given a build result that planned from another
-    /// namespace's manifest.
-    #[error(
-        "build of another namespace: it planned from a manifest of namespace \
-         `{planned_namespace_id}`, not `{namespace_id}`"
-    )]
-    BuildOfAnotherNamespace {
-        namespace_id: loonfs_types::NamespaceId,
-        planned_namespace_id: loonfs_types::NamespaceId,
-    },
-    /// A compaction unit's build result listed no input segment, so it
-    /// replaces nothing and has no place among the namespace's runs.
-    #[error(
-        "compaction build without inputs: a result for namespace `{namespace_id}` lists no \
-         input segment"
-    )]
-    CompactionBuildWithoutInputs {
-        namespace_id: loonfs_types::NamespaceId,
-    },
-    /// A build result listed one segment twice among its inputs or among its
-    /// outputs, so an install would check the segment more than once and
-    /// publish a manifest that readers refuse.
-    #[error("build lists segment `{object_key}` twice")]
-    BuildListsSegmentTwice { object_key: String },
-    /// A build result listed one run twice. A compaction unit's result that
-    /// lists an input run twice would make an install collect the run's
-    /// descriptors more than once in the session's publication lane, and an
-    /// extension's result that lists a run number twice would make the entry
-    /// after its change list two runs with one number.
-    #[error("build lists run `{run_no}` twice")]
-    BuildListsRunTwice { run_no: RunNo },
-    /// An extension's build result has a member of the entry's state with
-    /// the name of a member that core reads (see
-    /// [`EXTENSION_ENTRY_MEMBERS`](loonfs_types::format::manifest::EXTENSION_ENTRY_MEMBERS)),
-    /// so the entry after the change would have that member twice.
-    #[error("extension build's state has the entry's own member `{member}`")]
-    ExtensionStateWithEntryMember { member: String },
-    /// An extension's build result listed one segment ID twice among the
-    /// segments of its listed runs, kept or added, so the entry after its
-    /// change would list the segment twice.
-    #[error("extension build lists segment `{segment_id}` twice")]
-    ExtensionBuildListsSegmentTwice {
-        segment_id: loonfs_types::IndexSegmentId,
-    },
+    /// A build result that no install can publish: it planned from another
+    /// namespace's manifest, a compaction unit's result lists no input, a
+    /// result lists a run or a segment twice, or an extension's state has a
+    /// member that core reads. The message says which.
+    #[error("invalid build: {0}")]
+    InvalidBuild(String),
     /// The requested range starts at or past the end of the file. No data
     /// was read.
     #[error(
@@ -589,12 +551,7 @@ impl CoreError {
             | CoreError::ResumePrefixIncomplete { .. }
             | CoreError::ResumedPrefix(_)
             | CoreError::PrefixForRangedRead
-            | CoreError::BuildOfAnotherNamespace { .. }
-            | CoreError::CompactionBuildWithoutInputs { .. }
-            | CoreError::BuildListsSegmentTwice { .. }
-            | CoreError::BuildListsRunTwice { .. }
-            | CoreError::ExtensionStateWithEntryMember { .. }
-            | CoreError::ExtensionBuildListsSegmentTwice { .. } => ErrorCode::InvalidRequest,
+            | CoreError::InvalidBuild(_) => ErrorCode::InvalidRequest,
             CoreError::RangeNotSatisfiable { .. } => ErrorCode::RangeNotSatisfiable,
             CoreError::SnapshotNotFound { .. } | CoreError::SnapshotManifestMissing { .. } => {
                 ErrorCode::SnapshotNotFound
@@ -813,12 +770,7 @@ impl CoreError {
             | CoreError::ResumePrefixIncomplete { .. }
             | CoreError::ResumedPrefix(_)
             | CoreError::PrefixForRangedRead
-            | CoreError::BuildOfAnotherNamespace { .. }
-            | CoreError::CompactionBuildWithoutInputs { .. }
-            | CoreError::BuildListsSegmentTwice { .. }
-            | CoreError::BuildListsRunTwice { .. }
-            | CoreError::ExtensionStateWithEntryMember { .. }
-            | CoreError::ExtensionBuildListsSegmentTwice { .. }
+            | CoreError::InvalidBuild(_)
             | CoreError::RangeNotSatisfiable { .. }
             | CoreError::ExpectedFile { .. }
             | CoreError::ExpectedDirectory { .. }

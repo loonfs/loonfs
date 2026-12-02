@@ -14,7 +14,7 @@
 
 use super::group_compaction::{run_metadata_compaction, GroupCompactionReport};
 use super::plan::{plan_compaction, MetadataCompactionSpec};
-use super::publication::{ensure_segments_listed_once, input_segments, InstallRefusal};
+use super::publication::{input_segments, validate_segments_listed_once, InstallRefusal};
 use crate::engine::NamespaceEngine;
 use crate::error::{CoreError, Result};
 use crate::install::InstallTurnOutcome;
@@ -178,19 +178,22 @@ impl CompactionBuild {
         output_segments: Vec<MetadataSegmentRef>,
     ) -> Result<Self> {
         if input_runs.is_empty() || input_segments.is_empty() {
-            return Err(CoreError::CompactionBuildWithoutInputs {
-                namespace_id: planned_from.owner_namespace_id,
-            });
+            return Err(CoreError::InvalidBuild(format!(
+                "a compaction unit's result for namespace `{}` lists no input run or no input segment",
+                planned_from.owner_namespace_id
+            )));
         }
         let mut listed_runs = BTreeSet::new();
         if let Some(run_no) = input_runs
             .iter()
             .find(|run_no| !listed_runs.insert(**run_no))
         {
-            return Err(CoreError::BuildListsRunTwice { run_no: *run_no });
+            return Err(CoreError::InvalidBuild(format!(
+                "it lists run `{run_no}` twice"
+            )));
         }
         for segments in [&input_segments, &output_segments] {
-            ensure_segments_listed_once(segments.iter().map(metadata_segment_object_key))?;
+            validate_segments_listed_once(segments.iter().map(metadata_segment_object_key))?;
         }
         Ok(Self {
             planned_from,
