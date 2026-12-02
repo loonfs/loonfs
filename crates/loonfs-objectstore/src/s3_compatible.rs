@@ -98,6 +98,10 @@ pub(crate) enum CopySourcePrecondition {
     Unconditional,
 }
 
+/// The response header with the version ID of the object that a request
+/// read or wrote, on a bucket that keeps versions.
+const VERSION_ID_HEADER: &str = "x-amz-version-id";
+
 #[derive(Debug, Clone)]
 struct S3CompatibleConfig {
     kind: ConfiguredObjectStoreKind,
@@ -313,7 +317,7 @@ impl ProviderSigner for S3RequestSigner {
                 crate::signed_request::metadata_from_signed_head(
                     key,
                     &response,
-                    "x-amz-version-id",
+                    VERSION_ID_HEADER,
                     s3_stored_checksum,
                 )
             })
@@ -334,14 +338,16 @@ impl ProviderSigner for S3RequestSigner {
             .await?;
         let size_bytes = bytes.len() as u64;
         let response = self.send_checked(key, signed, bytes.into()).await?;
-        let etag = response
-            .headers
-            .get(http::header::ETAG)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned);
+        let header = |name: &str| {
+            response
+                .headers
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned)
+        };
         Ok(ObjectMetadata {
-            etag,
-            version: None,
+            etag: header(http::header::ETAG.as_str()),
+            version: header(VERSION_ID_HEADER),
             size_bytes,
             last_modified_at_ms: None,
             checksum: Some(checksum.clone()),

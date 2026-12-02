@@ -8,7 +8,7 @@ use crate::gcs::{credentials_sign_direct_transfers, gcp_gcs_with_issuers, GcpGcs
 use crate::local_fs_store::{LocalFsStore, LocalFsStoreConfig};
 use crate::object_store::{Result, SharedObjectStore};
 use crate::presign::DirectTransferIssuers;
-use crate::provider_object_store::{CompareToken, CreatePath};
+use crate::provider_object_store::CompareToken;
 use crate::s3_compatible::{
     aws_s3_with_credentials, cloudflare_r2_with_credentials, AwsS3StoreConfig,
     CloudflareR2StoreConfig, CopySourcePrecondition,
@@ -85,14 +85,6 @@ impl ConfiguredObjectStoreKind {
             Self::LocalFs | Self::AwsS3 | Self::CloudflareR2 | Self::AzureBlob => {
                 CompareToken::Etag
             }
-        }
-    }
-
-    /// Returns which requests create an object while its key is absent.
-    pub(crate) const fn create_path(self) -> CreatePath {
-        match self {
-            Self::GcpGcs | Self::AzureBlob => CreatePath::Signer,
-            Self::LocalFs | Self::AwsS3 | Self::CloudflareR2 => CreatePath::ProviderClient,
         }
     }
 
