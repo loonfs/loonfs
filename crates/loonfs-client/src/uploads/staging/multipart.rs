@@ -170,6 +170,18 @@ impl Client {
                 )
                 .await?;
             if uploaded.parts.is_empty() {
+                // A resumed upload whose record has parts began with a
+                // source that had bytes, so an empty source is another
+                // source. The session stays open for a rerun with the
+                // original one.
+                if continuity
+                    .resume
+                    .is_some_and(|resume| !resume.parts.is_empty())
+                {
+                    return Err(ClientError::Io(format!(
+                        "the source is empty, but upload `{upload_id}` already has parts of it;                          resume with the original source"
+                    )));
+                }
                 // Providers cannot assemble zero parts, so use the proxied empty
                 // upload path instead.
                 let _ = self.abort_upload(namespace_id, &upload_id).await;

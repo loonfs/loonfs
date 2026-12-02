@@ -30,11 +30,13 @@ impl Client {
         // A missing actor fails before the source is read, so a caller
         // streaming standard input keeps its bytes.
         self.mutation_actor()?;
-        if let Some(limit) = self
-            .inline_content_limit()
-            .await?
-            .filter(|_| continuity.resume.is_none())
-        {
+        // A resumed upload rejoins the session that its record describes, so
+        // it stays staged and needs no capability document.
+        let inline_limit = match continuity.resume {
+            Some(_) => None,
+            None => self.inline_content_limit().await?,
+        };
+        if let Some(limit) = inline_limit {
             let (mut stream, size_bytes) = source.into_stream();
             let mut buffered = BytesMut::new();
             while buffered.len() <= limit {
