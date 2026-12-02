@@ -448,7 +448,7 @@ async fn a_repeated_grant_principal_is_invalid_and_does_not_commit() {
     let error: ErrorResponse = serde_json::from_value(json_body(response).await).expect("error");
     assert_eq!(error.code, ErrorCode::InvalidRequest.as_str());
 
-    let namespace = namespace_reader.metadata().await.expect("namespace");
+    let namespace = namespace_reader.load_metadata().await.expect("namespace");
     assert_eq!(namespace.head_seq, loonfs_types::CommitSeq(1));
 }
 

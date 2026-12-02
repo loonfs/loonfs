@@ -75,7 +75,7 @@ async fn a_namespace_created_without_a_window_has_the_runtimes_default_window() 
             .open_namespace(&namespace_id)
             .await
             .expect("open namespace")
-            .metadata()
+            .load_metadata()
             .await
             .expect("namespace metadata");
         assert_eq!(

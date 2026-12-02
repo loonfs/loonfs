@@ -2173,7 +2173,7 @@ async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_co
     assert_eq!(queued_error.code(), ErrorCode::WriterSessionClosed);
     let strong = namespace
         .strong()
-        .head_metadata()
+        .metadata()
         .await
         .expect_err("a strong read after the tombstone");
     assert_eq!(strong.code(), ErrorCode::NamespaceDeleted);

@@ -73,7 +73,7 @@ async fn namespaces_are_listed_in_key_order_with_their_metadata() {
         let metadata = fs
             .writer
             .namespace(&namespace.namespace_id)
-            .metadata()
+            .load_metadata()
             .await
             .expect("namespace metadata");
         assert_eq!(namespace, &metadata);
@@ -135,7 +135,7 @@ async fn an_initializing_namespace_is_left_out() {
         .expect_err("the member entry write fails");
     store.clear();
     expect_code(
-        fs.writer.namespace(&half).metadata().await,
+        fs.writer.namespace(&half).load_metadata().await,
         ErrorCode::NamespaceNotFound,
     );
     create(&fs, &["zulu"]).await;

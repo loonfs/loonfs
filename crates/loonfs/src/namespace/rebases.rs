@@ -150,7 +150,7 @@ impl Namespace<Writable> {
                     MergeOutcome::Committed { commit, report } => (commit, report),
                 };
                 Ok(ReplayForkResponse {
-                    namespace: self.metadata().await?,
+                    namespace: self.load_metadata().await?,
                     commit,
                     conflicts,
                 })

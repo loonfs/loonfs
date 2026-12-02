@@ -117,7 +117,7 @@ impl NamespaceReads {
     }
 
     pub async fn head(&self) -> Result<NamespaceMetadata> {
-        Ok(self.namespace.metadata().await?)
+        Ok(self.namespace.load_metadata().await?)
     }
 
     /// Lists the files at `seq`, in ascending inode-id order, through a
@@ -211,7 +211,7 @@ impl NamespaceReads {
         ) {
             return Err(error.into());
         }
-        let metadata = self.namespace.metadata().await?;
+        let metadata = self.namespace.load_metadata().await?;
         let Some(basis) = metadata
             .fork_basis
             .filter(|basis| after_seq < basis.fork_point_seq)
