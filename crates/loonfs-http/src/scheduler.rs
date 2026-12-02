@@ -41,10 +41,13 @@ const MAX_STEP_BACKOFF_MS: u64 = 60 * 60 * 1000;
 /// [`Namespaces`] table, so a host builds the table as
 /// `Namespaces<SchedulerState>`.
 ///
-/// It records the seq that the scheduler last indexed, and the retry state
-/// of each step that the scheduler retries.
+/// It records the seq and the count of index marks (see
+/// [`HeldNamespace::index_marks`](crate::HeldNamespace::index_marks)) at
+/// which the scheduler last brought the index up to date, and the retry
+/// state of each step that the scheduler retries.
 pub struct SchedulerState {
     indexed_seq: Option<CommitSeq>,
+    indexed_marks: u64,
     metadata_retry: StepRetry,
     index_retry: StepRetry,
 }
@@ -54,6 +57,7 @@ impl HostState for SchedulerState {
     fn new() -> Self {
         Self {
             indexed_seq: None,
+            indexed_marks: 0,
             metadata_retry: StepRetry::default(),
             index_retry: StepRetry::default(),
         }

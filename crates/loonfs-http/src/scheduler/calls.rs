@@ -88,6 +88,11 @@ impl Scheduler {
 
     /// Makes a session's index step on `writer`, the session's writable
     /// handle, and returns the code that it failed with, if it failed.
+    ///
+    /// A step that brings the index up to date records `seq` and the count
+    /// of index marks that it read before the build. So a mark that arrives
+    /// during the build leaves index work pending, and so does a step that
+    /// doesn't catch up, fails or is dropped, because it records nothing.
     pub(super) async fn maintain_index(
         &self,
         grep: &GrepIndexing,
@@ -96,20 +101,18 @@ impl Scheduler {
         entry: &Mutex<HeldNamespace<SchedulerState>>,
         seq: Option<CommitSeq>,
     ) -> Result<(), ErrorCode> {
-        lock(entry).index_dirty = false;
-        let mut build = IndexBuild {
-            entry,
-            caught_up: false,
-        };
+        let marks = lock(entry).index_marks;
         // Boxed so the spawned scheduler's `Send` check does not recurse
         // through every engine future the index steps await.
         let result = contain(self.build_index(grep, writer).boxed()).await;
         let failed = result.as_ref().err().map(CallFailure::code);
-        build.caught_up = self
+        let caught_up = self
             .record_step(namespace_id, entry, MaintenanceCall::GrepIndex, result, 0)
             .unwrap_or(false);
-        if build.caught_up {
-            lock(entry).host_state.indexed_seq = seq;
+        if caught_up {
+            let state = &mut lock(entry).host_state;
+            state.indexed_seq = seq;
+            state.indexed_marks = marks;
         }
         failed.map_or(Ok(()), Err)
     }
@@ -250,18 +253,5 @@ impl Scheduler {
             }
         }
         Ok(Ok(false))
-    }
-}
-
-struct IndexBuild<'entry> {
-    entry: &'entry Mutex<HeldNamespace<SchedulerState>>,
-    caught_up: bool,
-}
-
-impl Drop for IndexBuild<'_> {
-    fn drop(&mut self) {
-        if !self.caught_up {
-            lock(self.entry).index_dirty = true;
-        }
     }
 }

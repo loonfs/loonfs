@@ -826,11 +826,11 @@ async fn a_round_opens_a_session_whose_index_steps_drive_a_grep_backfill_to_acti
     let namespaces = &server.scheduler.inner.namespaces;
     assert_eq!(
         with_held(namespaces, &namespace_id, |held| (
-            held.index_dirty,
+            held.index_marks,
             held.handle.last_published_seq(),
             held.host_state.indexed_seq
         )),
-        Some((true, None, None)),
+        Some((1, None, None)),
         "the round's session stays open with its index marked"
     );
     assert_matches!(
@@ -1344,7 +1344,7 @@ async fn a_failing_metadata_step_waits_its_interval() {
 }
 
 /// Returns a server whose held session has a folded tail and its grep index
-/// enabled and dirty, over a store whose every call fails once armed, as
+/// enabled and marked, over a store whose every call fails once armed, as
 /// [`held_failing_server`] does. The session's metadata step then finds its
 /// metadata caught up from its position and sends no request, so the index
 /// step is the only call that reaches the store.
