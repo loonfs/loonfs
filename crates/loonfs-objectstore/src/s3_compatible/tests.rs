@@ -142,7 +142,9 @@ impl HttpService for ScriptedProvider {
                     response.status(http::StatusCode::PRECONDITION_FAILED)
                 } else {
                     objects.insert(parts.uri.path().to_owned(), bytes);
-                    response.header(http::header::ETAG, "\"written\"")
+                    response
+                        .header(http::header::ETAG, "\"written\"")
+                        .header("x-amz-version-id", "version-1")
                 };
                 ("put", response.body(Bytes::new()))
             }
@@ -452,6 +454,21 @@ async fn a_failing_request_is_attempted_under_one_retry_budget() {
             "{operation} {fault:?} took {elapsed_ms} ms"
         );
     }
+}
+
+/// Checks that a create returns the ETag and the version ID that the
+/// provider's answer names.
+#[tokio::test]
+async fn a_create_returns_the_etag_and_the_version_of_its_answer() {
+    let kind = ConfiguredObjectStoreKind::AwsS3;
+    let provider = scripted_provider(kind);
+    let store = scripted_store(kind, &provider);
+    let created = store
+        .put_if_absent(KEY, Bytes::from_static(b"payload"))
+        .await
+        .expect("create");
+    assert_eq!(created.etag.as_deref(), Some("\"written\""));
+    assert_eq!(created.version.as_deref(), Some("version-1"));
 }
 
 /// The base object as a caller's HEAD reports it to the scripted provider.
