@@ -9,7 +9,7 @@ use crate::segment::scan::ordered_manifest_segments;
 use loonfs_objectstore::keys::{extension_segment_object_key, metadata_segment_object_key};
 use loonfs_types::format::manifest::{
     MetadataRow, MetadataRowFamily, MetadataSegmentRef, NamespaceManifestEnvelope,
-    NamespaceManifestPayload, RunTier, METADATA_SEGMENT_ENCODING,
+    NamespaceManifestPayload, RunTier, METADATA_SEGMENT_FORMAT_VERSION,
 };
 use loonfs_types::format::segment_blocks::BlockHandle;
 use loonfs_types::{CommitSeq, ManifestNo, NamespaceId, RunNo, WriterEpoch};
@@ -127,12 +127,12 @@ pub(super) fn validate_manifest_sequence_ranges(
             saw_head_seq_run |= run.run_seq == payload.head_seq;
         }
         for descriptor in &run.segments {
-            if descriptor.encoding != METADATA_SEGMENT_ENCODING {
+            if descriptor.format_version != METADATA_SEGMENT_FORMAT_VERSION {
                 return Err(ManifestLoadError::RunManifestMismatch {
                     object_key: object_key.to_owned(),
                     message: format!(
-                        "metadata segment `{}` uses unsupported encoding `{}`; a newer binary is required",
-                        descriptor.segment_id, descriptor.encoding
+                        "metadata segment `{}` uses unsupported format version `{}`; a newer binary is required",
+                        descriptor.segment_id, descriptor.format_version
                     ),
                 });
             }

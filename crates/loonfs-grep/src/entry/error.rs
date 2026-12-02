@@ -9,10 +9,11 @@ use thiserror::Error;
 #[non_exhaustive]
 pub enum GrepEntryError {
     #[error(
-        "grep entry version `{version}` is not supported; this build reads version `{}`",
-        super::GREP_ENTRY_VERSION
+        "grep entry format version `{format_version}` is not supported; this build reads format \
+         version `{}`",
+        super::GREP_ENTRY_FORMAT_VERSION
     )]
-    UnsupportedVersion { version: u32 },
+    UnsupportedFormatVersion { format_version: u32 },
     #[error("grep entry members don't decode: {message}")]
     UndecodableState { message: String },
     #[error("disabled grep entry lists segments")]
@@ -28,13 +29,13 @@ pub enum GrepEntryError {
     #[error("grep reorganization output references missing segment `{segment_id}`")]
     MissingReorganizeOutputSegment { segment_id: IndexSegmentId },
     #[error(
-        "grep segment `{segment_id}` uses unsupported encoding `{encoding}`; this build reads \
-         encoding `{}`",
-        loonfs_types::format::manifest::EXTENSION_SEGMENT_ENCODING
+        "grep segment `{segment_id}` uses unsupported format version `{format_version}`; this \
+         build reads format version `{}`",
+        loonfs_types::format::manifest::EXTENSION_SEGMENT_FORMAT_VERSION
     )]
-    UnsupportedSegmentEncoding {
+    UnsupportedSegmentFormatVersion {
         segment_id: IndexSegmentId,
-        encoding: u32,
+        format_version: u32,
     },
     #[error(
         "grep reorganization output `{segment_id}` isn't in a run with the reorganization's level \

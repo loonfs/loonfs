@@ -35,7 +35,7 @@ pub(crate) fn extension_segment(namespace_id: &NamespaceId, number: u64) -> Exte
             loonfs_types::ChecksumAlgorithm::Crc64nvme,
             &segment_bytes(number),
         ),
-        encoding: loonfs_types::format::manifest::EXTENSION_SEGMENT_ENCODING,
+        format_version: loonfs_types::format::manifest::EXTENSION_SEGMENT_FORMAT_VERSION,
         row_count: 1,
         min_row_key: "text-a".to_owned(),
         max_row_key: "text-a".to_owned(),
@@ -273,7 +273,7 @@ async fn every_publication_copies_the_entry_and_a_tombstone_empties_its_runs() {
     assert!(tombstone.payload().status.is_deleted());
     let kept = &tombstone.payload().extensions[&grep()];
     assert!(kept.runs.is_empty(), "{kept:?}");
-    assert_eq!(kept.version, entry.version);
+    assert_eq!(kept.format_version, entry.format_version);
     assert_eq!(kept.state(), entry.state());
 }
 
@@ -567,7 +567,7 @@ async fn an_install_applies_its_change_to_the_starting_entry_exactly() {
             status_state("kept and added"),
         ),
     ];
-    for member in ["version", "change_no", "runs"] {
+    for member in ["format_version", "change_no", "runs"] {
         let mut state = status_state(member);
         state.insert(member.to_owned(), serde_json::json!(1));
         cases.push((Vec::new(), state));

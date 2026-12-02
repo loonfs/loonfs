@@ -28,7 +28,7 @@ use loonfs_types::format::manifest::{
     decode_namespace_manifest_json, encode_namespace_manifest_json, DeletedBinding, DeltaPosition,
     ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef, MetadataRow, MetadataRowFamily,
     MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload, RunTier, TombstoneRowAction,
-    TrashRowAction, METADATA_SEGMENT_ENCODING,
+    TrashRowAction, METADATA_SEGMENT_FORMAT_VERSION,
 };
 use loonfs_types::format::wal::{
     decode_wal_object_envelope_zstd, encode_wal_object_envelope_zstd, ForkRange, MergeRecord,
@@ -626,7 +626,7 @@ fn sample_manifest_payload() -> NamespaceManifestPayload {
                 )
                 .expect("a CRC-64/NVME checksum"),
                 family: MetadataRowFamily::Inodes,
-                encoding: METADATA_SEGMENT_ENCODING,
+                format_version: METADATA_SEGMENT_FORMAT_VERSION,
                 row_count: 6,
                 min_row_key: "commit-receipt".to_owned(),
                 max_row_key: "tombstone".to_owned(),
@@ -730,7 +730,7 @@ fn sample_extensions_manifest() -> NamespaceManifestPayload {
         segment_id: IndexSegmentId::parse("idx_014d2pf2dbsqqg28t5cy4tqkfg")
             .expect("valid index segment id"),
         checksum: Checksum::compute(ChecksumAlgorithm::Crc64nvme, b"extension-segment"),
-        encoding: loonfs_types::format::manifest::EXTENSION_SEGMENT_ENCODING,
+        format_version: loonfs_types::format::manifest::EXTENSION_SEGMENT_FORMAT_VERSION,
         row_count: 12,
         min_row_key: "content-revision-014d2pf2dbsqqg28t5cy4tqkfh".to_owned(),
         max_row_key: "value-00000000000000000001".to_owned(),
@@ -3351,7 +3351,7 @@ fn an_extension_entry_keeps_the_members_core_does_not_interpret() {
             payload["extensions"]["grep"]
                 .as_object_mut()
                 .expect("entry")
-                .remove("version");
+                .remove("format_version");
         },
         |payload| {
             payload["extensions"]["grep"]

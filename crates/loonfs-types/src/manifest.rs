@@ -39,10 +39,10 @@ pub const NAMESPACE_MANIFEST_FORMAT_VERSION: u32 = 1;
 pub const MAX_NAMESPACE_MANIFEST_BYTES: usize = 512 * 1024 * 1024;
 
 /// Version 1 uses the [block layout](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a7-block-segment-encoding).
-pub const METADATA_SEGMENT_ENCODING: u32 = 1;
+pub const METADATA_SEGMENT_FORMAT_VERSION: u32 = 1;
 
 /// Version 1 of the extension segment block layout (shared with metadata segments).
-pub const EXTENSION_SEGMENT_ENCODING: u32 = 1;
+pub const EXTENSION_SEGMENT_FORMAT_VERSION: u32 = 1;
 
 /// Identifies the durable payload family in a namespace-manifest envelope.
 ///
@@ -110,7 +110,7 @@ pub struct MetadataSegmentRef {
     /// order.
     pub family: MetadataRowFamily,
     /// The version of the segment's block layout.
-    pub encoding: u32,
+    pub format_version: u32,
     /// The number of rows in the segment.
     pub row_count: u64,
     /// The least row key in the segment. A segment whose decoded rows
@@ -142,7 +142,7 @@ pub struct MetadataSegmentRef {
 /// One extension's entry in a namespace manifest
 /// ([Extensions](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#124-extensions)).
 ///
-/// Core reads the entry's `version`, `change_no` and `runs`, and it copies
+/// Core reads the entry's `format_version`, `change_no` and `runs`, and it copies
 /// the entry's other members forward unchanged, as JSON values that it
 /// doesn't interpret. The extension decodes those members itself, and it
 /// rejects a member that it doesn't define, so core keeps unknown members
@@ -151,7 +151,7 @@ pub struct MetadataSegmentRef {
 pub struct ExtensionEntry {
     /// The version of the extension's format, which governs the entry's other
     /// members and the rows of its segments.
-    pub version: u32,
+    pub format_version: u32,
     /// The number of the change that published this entry, which the install
     /// of an extension's change sets and checks.
     pub change_no: ExtensionChangeNo,
@@ -165,7 +165,7 @@ pub struct ExtensionEntry {
 
 /// The names of the members of an extension's entry that core reads, which
 /// the extension's own members can't have.
-pub const EXTENSION_ENTRY_MEMBERS: [&str; 3] = ["version", "change_no", "runs"];
+pub const EXTENSION_ENTRY_MEMBERS: [&str; 3] = ["format_version", "change_no", "runs"];
 
 impl ExtensionEntry {
     /// Builds an entry from its version, its change number, its runs, and the
@@ -176,7 +176,7 @@ impl ExtensionEntry {
     /// Panics if `state` has a member listed in [`EXTENSION_ENTRY_MEMBERS`],
     /// because the entry's own fields have those names.
     pub fn new(
-        version: u32,
+        format_version: u32,
         change_no: ExtensionChangeNo,
         runs: Vec<ExtensionRunRef>,
         state: serde_json::Map<String, serde_json::Value>,
@@ -188,7 +188,7 @@ impl ExtensionEntry {
             "an extension entry's state should not repeat the entry's own members"
         );
         Self {
-            version,
+            format_version,
             change_no,
             runs,
             state,
@@ -241,8 +241,8 @@ pub struct ExtensionSegmentRef {
     /// in the store's algorithm, so a read of the whole segment can be
     /// checked against it.
     pub checksum: Checksum,
-    /// Version of the segment's block layout and row encoding.
-    pub encoding: u32,
+    /// The version of the segment's block layout.
+    pub format_version: u32,
     /// The number of rows in the segment.
     pub row_count: u64,
     /// The inclusive least row key.

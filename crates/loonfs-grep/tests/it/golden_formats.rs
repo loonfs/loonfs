@@ -154,7 +154,7 @@ pub(crate) fn segment_ref(number: u8) -> ExtensionSegmentRef {
             loonfs_types::ChecksumAlgorithm::Crc64nvme,
             &[number],
         ),
-        encoding: loonfs_types::format::manifest::EXTENSION_SEGMENT_ENCODING,
+        format_version: loonfs_types::format::manifest::EXTENSION_SEGMENT_FORMAT_VERSION,
         row_count: 99,
         min_row_key: "gram-616263-00000000000000000000".to_owned(),
         max_row_key: "value-00000000000000000051".to_owned(),
@@ -291,7 +291,7 @@ fn decode_golden_data_block(name: &str) -> DecodedDataBlock<IndexRow> {
 /// manifest lists under `grep`, at change number 1.
 fn entry_bytes(entry: &GrepEntry) -> Vec<u8> {
     let core = ExtensionEntry::new(
-        loonfs_grep::entry::GREP_ENTRY_VERSION,
+        loonfs_grep::entry::GREP_ENTRY_FORMAT_VERSION,
         loonfs_types::ExtensionChangeNo(1),
         entry.runs().to_vec(),
         entry.encode_state(),

@@ -8,7 +8,7 @@ use loonfs::engine::{
 };
 use loonfs_objectstore::ObjectStoreErrorKind;
 use loonfs_objectstore::{ByteRange, ObjectStore};
-use loonfs_types::format::manifest::{ExtensionSegmentRef, EXTENSION_SEGMENT_ENCODING};
+use loonfs_types::format::manifest::{ExtensionSegmentRef, EXTENSION_SEGMENT_FORMAT_VERSION};
 use loonfs_types::format::segment_blocks::{
     decode_data_block_rows, decode_filter_block, decode_index_block, BlockHandle, DecodedDataBlock,
     SegmentFilter, SegmentIndexEntry,
@@ -162,12 +162,12 @@ async fn load_section<S: ObjectStore + ?Sized>(
         _ => &descriptor.index_block,
     };
     let load = || async {
-        if descriptor.encoding != EXTENSION_SEGMENT_ENCODING {
+        if descriptor.format_version != EXTENSION_SEGMENT_FORMAT_VERSION {
             return Err(GrepError::IndexCorrupt {
                 message: format!(
-                    "index segment `{object_key}` uses unsupported encoding `{}`; this build reads \
-                     encoding `{EXTENSION_SEGMENT_ENCODING}`",
-                    descriptor.encoding
+                    "index segment `{object_key}` uses unsupported format version `{}`; this build reads \
+                     encoding `{EXTENSION_SEGMENT_FORMAT_VERSION}`",
+                    descriptor.format_version
                 ),
             });
         }
@@ -411,7 +411,7 @@ mod tests {
     use super::{
         cache_key, decode_data_cache_block, load_data_block_span, load_index_block,
         load_index_section_bytes, BlockHandle, Checksum, ExtensionSegmentRef, GrepError, IndexRow,
-        EXTENSION_SEGMENT_ENCODING, MAX_BULK_LOAD_BYTES,
+        EXTENSION_SEGMENT_FORMAT_VERSION, MAX_BULK_LOAD_BYTES,
     };
     use crate::cache::GrepBlockCache;
     use crate::codec::Gram;
@@ -614,7 +614,7 @@ mod tests {
             owner_namespace_id: loonfs_types::NamespaceId::parse("demo").expect("namespace id"),
             segment_id: IndexSegmentId::generate(),
             checksum: Checksum::compute(store.checksum_algorithm(), b"wrong-bytes"),
-            encoding: EXTENSION_SEGMENT_ENCODING,
+            format_version: EXTENSION_SEGMENT_FORMAT_VERSION,
             row_count: built.row_count,
             min_row_key: built.min_row_key,
             max_row_key: built.max_row_key,
@@ -628,13 +628,13 @@ mod tests {
         assert_matches!(error, GrepError::IndexCorrupt { .. });
 
         descriptor.checksum = good_checksum;
-        descriptor.encoding = EXTENSION_SEGMENT_ENCODING + 1;
+        descriptor.format_version = EXTENSION_SEGMENT_FORMAT_VERSION + 1;
         let error = load_index_block(&store, Some(&cache), object_key, &descriptor)
             .await
             .expect_err("unsupported segment encoding should fail");
         assert_matches!(error, GrepError::IndexCorrupt { .. });
 
-        descriptor.encoding = EXTENSION_SEGMENT_ENCODING;
+        descriptor.format_version = EXTENSION_SEGMENT_FORMAT_VERSION;
         let entries = load_index_block(&store, Some(&cache), object_key, &descriptor)
             .await
             .expect("valid checksum and encoding should load");
