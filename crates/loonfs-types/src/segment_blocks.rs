@@ -70,13 +70,15 @@ pub(crate) const ZSTD_LEVEL: i32 = 3;
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BlockHandle {
-    /// Zero-based byte offset of the section within its immutable segment object.
+    /// The byte offset of the section in its segment object, from zero.
     pub offset: u64,
-    /// Number of bytes to range-read and checksum before decoding.
+    /// The number of bytes that the section has in the object. A reader
+    /// reads and checksums this many bytes before it decodes them.
     pub stored_bytes: u32,
-    /// Expected byte length after optional section decompression.
+    /// The section's length in bytes after decompression. For a section
+    /// that isn't compressed, it equals `stored_bytes`.
     pub decoded_bytes: u32,
-    /// CRC32C over the exact `stored_bytes` bytes at `offset`.
+    /// The CRC32C of the `stored_bytes` bytes at `offset`.
     pub crc32c: u32,
 }
 

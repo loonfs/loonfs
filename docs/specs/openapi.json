@@ -149,25 +149,25 @@
         "description": "Where one stored section is inside a segment object, and how to\nverify it: `stored_bytes`, `decoded_bytes`, and the CRC32C of the stored bytes.",
         "properties": {
           "crc32c": {
-            "description": "CRC32C over the exact `stored_bytes` bytes at `offset`.",
+            "description": "The CRC32C of the `stored_bytes` bytes at `offset`.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
           },
           "decoded_bytes": {
-            "description": "Expected byte length after optional section decompression.",
+            "description": "The section's length in bytes after decompression. For a section\nthat isn't compressed, it equals `stored_bytes`.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
           },
           "offset": {
-            "description": "Zero-based byte offset of the section within its immutable segment object.",
+            "description": "The byte offset of the section in its segment object, from zero.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
           "stored_bytes": {
-            "description": "Number of bytes to range-read and checksum before decoding.",
+            "description": "The number of bytes that the section has in the object. A reader\nreads and checksums this many bytes before it decodes them.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
@@ -3277,7 +3277,7 @@
         "type": "string"
       },
       "InstallBuild": {
-        "description": "A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded\nruntime return it.\n\nThe result records the manifest that the build planned from, its inputs and its outputs. A\ncompaction unit's result also records the tier that the build planned its output for. A\nresult records no time, floor or run number.",
+        "description": "A build result, which a builder makes outside the namespace's writer and an `install` job\ninstalls.\n\nThe result records the manifest that the build planned from, its inputs and its outputs. A\ncompaction unit's result also records the tier that the build planned its output for. A\nresult records no time, floor or run number.",
         "discriminator": {
           "mapping": {
             "compaction": "#/components/schemas/InstallBuildCompaction",
@@ -3996,7 +3996,7 @@
       },
       "ManifestRef": {
         "additionalProperties": false,
-        "description": "One reference to a namespace manifest.\n\nDurable objects embed this shape under `manifest`. It identifies the\nmanifest and provides the checksum required to verify it.\n\nSee [control and manifest payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
+        "description": "A reference to one namespace manifest.\n\nA durable object that refers to a manifest includes this value as its\n`manifest` member. The value identifies the manifest and includes the\nchecksum that a reader verifies the manifest against.\n\nSee [control and manifest payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
         "properties": {
           "head_seq": {
             "$ref": "#/components/schemas/CommitSeq",
@@ -4004,15 +4004,15 @@
           },
           "manifest_no": {
             "$ref": "#/components/schemas/ManifestNo",
-            "description": "Monotonic logical position of the referenced manifest."
+            "description": "The number of the referenced manifest."
           },
           "owner_namespace_id": {
             "$ref": "#/components/schemas/NamespaceId",
-            "description": "Namespace under whose prefix the manifest and its segments live."
+            "description": "The namespace whose prefix stores the manifest and its segments."
           },
           "payload_checksum": {
             "$ref": "#/components/schemas/PayloadChecksum",
-            "description": "Must equal `payload_checksum` in the referenced manifest envelope."
+            "description": "The checksum of the referenced manifest's payload, which equals\n`payload_checksum` in that manifest's envelope."
           }
         },
         "required": [
@@ -4265,59 +4265,59 @@
       },
       "MetadataSegmentRef": {
         "additionalProperties": false,
-        "description": "Reference to one immutable metadata segment in a namespace manifest.\n\nSee [control and manifest payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
+        "description": "A reference to one metadata segment in a namespace manifest.\n\nSee [control and manifest payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).",
         "properties": {
           "checksum": {
             "$ref": "#/components/schemas/Checksum",
             "description": "The full-object checksum that the store keeps for the segment object,\nin the store's algorithm, so a read of the whole segment can be\nchecked against it."
           },
           "encoding": {
-            "description": "Version of the segment's block layout.",
+            "description": "The version of the segment's block layout.",
             "format": "int32",
             "minimum": 0,
             "type": "integer"
           },
           "extent_filter_block": {
             "$ref": "#/components/schemas/BlockHandle",
-            "description": "Where the segment's extent filter lives and how to verify it. Present\nexactly when `family` is `content_layouts`."
+            "description": "Where the segment's extent filter is and how to verify it. It's\npresent exactly when `family` is `content_layouts`."
           },
           "family": {
             "$ref": "#/components/schemas/MetadataRowFamily",
-            "description": "Row schema and lookup ordering encoded in this segment."
+            "description": "The family of the segment's rows, which sets their schema and their\norder."
           },
           "filter_block": {
             "$ref": "#/components/schemas/BlockHandle",
-            "description": "Where the segment's bloom filter block lives and how to verify it."
+            "description": "Where the segment's Bloom filter block is and how to verify it."
           },
           "filter_inline": {
-            "description": "The filter block's stored bytes inlined as hex, present when the\nfilter is small (small delta runs). Point lookups consult it to skip\nthe segment without any object fetch; `filter_block` still names and\nverifies the same bytes, so the inline copy must decode byte-for-byte\nidentical (same length and CRC32C) or the manifest is corrupt.",
+            "description": "The filter block's stored bytes as hex. It's present when the filter\nis small, as in a small delta run, so that a point lookup can skip the\nsegment without a request. `filter_block` describes the same bytes,\nand a manifest whose inline copy doesn't have that length and CRC32C\nis corrupt.",
             "type": "string"
           },
           "index_block": {
             "$ref": "#/components/schemas/BlockHandle",
-            "description": "Location and verification data for the segment index block.\n\nSegments have no footer, so readers begin with this handle."
+            "description": "Where the segment's index block is and how to verify it. A segment has\nno footer, so a reader starts from this handle."
           },
           "max_row_key": {
-            "description": "Inclusive greatest durable row key; range planning skips disjoint segments.",
+            "description": "The greatest row key in the segment. A read skips a segment whose\nkeys are all outside the range that it reads.",
             "type": "string"
           },
           "min_row_key": {
-            "description": "Inclusive least durable row key; the segment is corrupt if decoded rows disagree.",
+            "description": "The least row key in the segment. A segment whose decoded rows\ndisagree with this key is corrupt.",
             "type": "string"
           },
           "owner_namespace_id": {
             "$ref": "#/components/schemas/NamespaceId",
-            "description": "Namespace that stores the segment. This may be a fork source."
+            "description": "The namespace that stores the segment, which can be the namespace\nthat a fork was taken from."
           },
           "row_count": {
-            "description": "Number of row payloads in the segment, used for validation and planning.",
+            "description": "The number of rows in the segment.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
           },
           "segment_id": {
             "$ref": "#/components/schemas/MetadataSegmentId",
-            "description": "Immutable segment id used in the durable object key."
+            "description": "The segment's ID, which is part of the segment's object key."
           }
         },
         "required": [
@@ -6408,7 +6408,7 @@
         "type": "integer"
       },
       "WriterId": {
-        "description": "The label of a writer, which a manifest's writer block records when the\nwriter claims a namespace.\n\nA host that builds its writer ID with `WriterId::generate` adds an ID\nthat it generates at start, such as `srv_3s0drmj8em84yb4mnetqkz2j0x`,\nto a label, so each run of the host has its own writer ID. An embedded\ncaller can supply the whole writer ID instead, and then two runs can\nuse the same writer ID.",
+        "description": "The ID of a writer, which a manifest's writer block records when the\nwriter claims a namespace.\n\nA server adds an ID that it generates at start, such as\n`srv_3s0drmj8em84yb4mnetqkz2j0x`, to a label that its operator sets,\nso each run of the server has its own writer ID. An embedded caller\ncan supply the whole writer ID instead, and then two runs can use the\nsame writer ID.",
         "type": "string"
       }
     },
