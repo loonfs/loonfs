@@ -30,7 +30,7 @@ pub(crate) async fn run_merge(
     )
     .map_err(|error| context.fail(error))?;
     let attempt = MergeAttempt {
-        through_seq: args.through_seq,
+        through_seq: args.source_through_seq,
     };
     let (attempt, mut session) = open_session(
         context.target.client.clone(),
@@ -133,7 +133,7 @@ async fn open_session(
         args.source_namespace_id.clone(),
         actor_id,
         &MergeSessionOptions {
-            through_seq: args.through_seq,
+            through_seq: args.source_through_seq,
         },
     )
     .await?;
