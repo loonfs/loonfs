@@ -1,12 +1,12 @@
 //! Shared encoding and validation for durable envelopes.
 //!
-//! Durable objects declare `kind`, `format_version`, and `payload_checksum`
+//! Durable objects declare `kind`, `format_version`, and `payload_digest`
 //! before their payload. Checksums cover the stored payload bytes rather than
 //! a re-encoding. JSON control objects, JSON manifests, and CBOR WAL objects
 //! use the same validation rules and errors, and manifests and WAL objects
 //! store their documents zstd-compressed.
 
-use crate::digest::{sha256_digest, PayloadChecksum};
+use crate::digest::{sha256_digest, PayloadDigest};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -87,13 +87,13 @@ pub enum EnvelopeCodecError {
         /// Sole version this build reads and writes for `kind`.
         supported: u32,
     },
-    /// Reports stored payload bytes that do not match the checksum recorded beside them.
-    #[error("envelope payload checksum mismatch: expected `{expected}`, actual `{actual}`")]
+    /// Reports stored payload bytes that do not match the digest recorded beside them.
+    #[error("envelope payload digest mismatch: expected `{expected}`, actual `{actual}`")]
     ChecksumMismatch {
         /// Digest recorded in the durable envelope.
-        expected: PayloadChecksum,
+        expected: PayloadDigest,
         /// Digest recomputed over the exact stored payload bytes.
-        actual: PayloadChecksum,
+        actual: PayloadDigest,
     },
 }
 
@@ -125,9 +125,9 @@ pub(crate) fn ensure_version(
     Ok(())
 }
 
-/// Requires the stored checksum to match the payload bytes as stored.
-pub(crate) fn verify_payload_checksum(
-    expected: &PayloadChecksum,
+/// Requires the stored digest to match the payload bytes as stored.
+pub(crate) fn verify_payload_digest(
+    expected: &PayloadDigest,
     payload_bytes: &[u8],
 ) -> Result<(), EnvelopeCodecError> {
     let actual = sha256_digest(payload_bytes);
@@ -168,14 +168,14 @@ pub(crate) fn decompress_document(
 
 /// Durable layout of a JSON-bodied envelope: the shared fields plus the
 /// payload as a raw JSON fragment, kept inline so the document remains
-/// directly readable JSON while `payload_checksum` covers the exact
+/// directly readable JSON while `payload_digest` covers the exact
 /// fragment bytes as stored.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JsonEnvelopeDocument {
     kind: String,
     format_version: u32,
-    payload_checksum: PayloadChecksum,
+    payload_digest: PayloadDigest,
     payload: Box<RawValue>,
 }
 
@@ -187,7 +187,7 @@ struct JsonEnvelopeDocument {
 /// This type has no serde decoder; durable reads must use a checked codec.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedEnvelope<T> {
-    pub(crate) payload_checksum: PayloadChecksum,
+    pub(crate) payload_digest: PayloadDigest,
     pub(crate) payload: T,
     /// The length of the envelope's document before any compression, as the
     /// codec encoded or decoded it.
@@ -195,9 +195,9 @@ pub struct VerifiedEnvelope<T> {
 }
 
 impl<T> VerifiedEnvelope<T> {
-    /// Returns the checksum of the exact stored payload bytes.
-    pub fn payload_checksum(&self) -> &PayloadChecksum {
-        &self.payload_checksum
+    /// Returns the digest of the exact stored payload bytes.
+    pub fn payload_digest(&self) -> &PayloadDigest {
+        &self.payload_digest
     }
     /// Returns the payload protected by this framing.
     ///
@@ -263,11 +263,11 @@ pub fn encode_json_envelope<T: Serialize>(
 ) -> Result<EncodedEnvelope<T>, EnvelopeCodecError> {
     let payload_json = serde_json::to_string(&payload)
         .map_err(|err| EnvelopeCodecError::PayloadEncode(err.to_string()))?;
-    let payload_checksum = sha256_digest(payload_json.as_bytes());
+    let payload_digest = sha256_digest(payload_json.as_bytes());
     let document = JsonEnvelopeDocument {
         kind: kind.to_owned(),
         format_version,
-        payload_checksum: payload_checksum.clone(),
+        payload_digest: payload_digest.clone(),
         payload: RawValue::from_string(payload_json)
             .map_err(|err| EnvelopeCodecError::PayloadEncode(err.to_string()))?,
     };
@@ -275,7 +275,7 @@ pub fn encode_json_envelope<T: Serialize>(
         .map_err(|err| EnvelopeCodecError::EnvelopeEncode(err.to_string()))?;
     Ok(EncodedEnvelope {
         envelope: VerifiedEnvelope {
-            payload_checksum,
+            payload_digest,
             payload,
             document_bytes: bytes.len(),
         },
@@ -283,7 +283,7 @@ pub fn encode_json_envelope<T: Serialize>(
     })
 }
 
-/// Decodes one JSON-bodied envelope, then checks its kind, version, checksum,
+/// Decodes one JSON-bodied envelope, then checks its kind, version, digest,
 /// and payload.
 ///
 /// Unknown envelope fields are rejected for every durable family.
@@ -309,15 +309,12 @@ fn decode_json_envelope_payload<T: DeserializeOwned>(
     document: JsonEnvelopeDocument,
     document_bytes: usize,
 ) -> Result<VerifiedEnvelope<T>, EnvelopeCodecError> {
-    verify_payload_checksum(
-        &document.payload_checksum,
-        document.payload.get().as_bytes(),
-    )?;
+    verify_payload_digest(&document.payload_digest, document.payload.get().as_bytes())?;
     let payload: T = serde_json::from_str(document.payload.get())
         .map_err(|err| EnvelopeCodecError::PayloadDecode(err.to_string()))?;
 
     Ok(VerifiedEnvelope {
-        payload_checksum: document.payload_checksum,
+        payload_digest: document.payload_digest,
         payload,
         document_bytes,
     })
@@ -329,7 +326,7 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
-    fn encoding_serializes_the_payload_once_and_checksums_those_bytes() {
+    fn encoding_serializes_the_payload_once_and_digests_those_bytes() {
         struct CountedPayload<'a>(&'a Cell<usize>);
         impl Serialize for CountedPayload<'_> {
             fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -343,27 +340,27 @@ mod tests {
             serde_json::from_slice(encoded.as_bytes()).expect("document");
         assert_eq!(calls.get(), 1);
         assert_eq!(document.payload.get(), "42");
-        assert_eq!(encoded.envelope().payload_checksum(), &sha256_digest(b"42"));
+        assert_eq!(encoded.envelope().payload_digest(), &sha256_digest(b"42"));
         assert_eq!(
-            &document.payload_checksum,
-            encoded.envelope().payload_checksum()
+            &document.payload_digest,
+            encoded.envelope().payload_digest()
         );
     }
 
     #[test]
     fn decoding_checks_the_stored_payload_including_noncanonical_whitespace() {
         let payload = r#"{ "value" : 42 }"#;
-        let checksum = sha256_digest(payload.as_bytes());
+        let digest = sha256_digest(payload.as_bytes());
         let bytes = format!(
-            r#"{{"kind":"test","format_version":1,"payload_checksum":"{checksum}","payload":{payload}}}"#
+            r#"{{"kind":"test","format_version":1,"payload_digest":"{digest}","payload":{payload}}}"#
         );
         let decoded: VerifiedEnvelope<serde_json::Value> =
             decode_json_envelope(bytes.as_bytes(), 1, |kind| ensure_kind("test", kind))
                 .expect("decode exact stored bytes");
-        assert_eq!(decoded.payload_checksum(), &checksum);
+        assert_eq!(decoded.payload_digest(), &digest);
         let successor =
             encode_json_envelope("test", 1, decoded.into_payload()).expect("canonical encoding");
-        assert_ne!(successor.envelope().payload_checksum(), &checksum);
+        assert_ne!(successor.envelope().payload_digest(), &digest);
         let reread: VerifiedEnvelope<serde_json::Value> =
             decode_json_envelope(successor.as_bytes(), 1, |kind| ensure_kind("test", kind))
                 .expect("decode canonical bytes");

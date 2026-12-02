@@ -141,7 +141,7 @@ pub use content::{
     ContentVerifier, ResumedPrefixError, ResumedPrefixIncompleteError,
 };
 pub use digest::{
-    sha256_digest, sha256_hex, PayloadChecksum, PayloadChecksumValidationError, SHA256_DIGEST_BYTES,
+    sha256_digest, sha256_hex, PayloadDigest, PayloadDigestValidationError, SHA256_DIGEST_BYTES,
 };
 pub use entropy::{install_entropy, installed_entropy, Entropy, OsEntropy, SeededEntropy};
 pub use error::{panic_message, ErrorCode, ErrorKind};

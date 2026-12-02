@@ -1027,7 +1027,7 @@ mod tests {
             "owner_namespace_id": "demo",
             "manifest_no": 43,
             "head_seq": 5119,
-            "payload_checksum": format!("sha256:{}", "a".repeat(64))
+            "payload_digest": format!("sha256:{}", "a".repeat(64))
         });
         let compaction = serde_json::json!({"kind": "install", "build": {
             "kind": "compaction",

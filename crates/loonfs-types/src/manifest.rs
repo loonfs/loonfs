@@ -20,7 +20,7 @@ use std::num::NonZeroU64;
 /// Version 1 is a zstd-compressed JSON envelope document that contains the
 /// payload as a raw JSON fragment.
 ///
-/// `payload_checksum` covers the fragment's exact bytes.
+/// `payload_digest` covers the fragment's exact bytes.
 pub const NAMESPACE_MANIFEST_FORMAT_VERSION: u32 = 1;
 
 /// Largest decompressed manifest document allowed by [Control and manifest
@@ -354,7 +354,7 @@ pub struct NamespaceManifestPayload {
     /// Positive publication number matching the manifest object key.
     pub manifest_no: ManifestNo,
     /// The ID that the put of this manifest generated, which LoonFS never
-    /// interprets. It makes each put's payload checksum unique, so a
+    /// interprets. It makes each put's payload digest unique, so a
     /// publisher can tell its own put from another publication's (see
     /// [Conflicting and unknown installations](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#93-conflicting-and-unknown-installations)).
     pub publication_id: PublicationId,
@@ -866,7 +866,7 @@ mod tests {
                             owner_namespace_id: NamespaceId::parse("source").expect("namespace"),
                             manifest_no: ManifestNo(1),
                             head_seq: CommitSeq(0),
-                            payload_checksum: crate::sha256_digest(b"source"),
+                            payload_digest: crate::sha256_digest(b"source"),
                         },
                         fork_point_seq: CommitSeq(0),
                         source_snapshot_id: crate::SnapshotId::parse(
@@ -937,7 +937,7 @@ mod tests {
                 owner_namespace_id: source.namespace_id.clone(),
                 manifest_no: ManifestNo(1),
                 head_seq: CommitSeq(0),
-                payload_checksum: crate::sha256_digest(b"source"),
+                payload_digest: crate::sha256_digest(b"source"),
             },
             fork_point_seq: CommitSeq(0),
             source_snapshot_id: snapshot_id(),
@@ -1018,7 +1018,7 @@ mod tests {
                 owner_namespace_id: source.namespace_id.clone(),
                 manifest_no: ManifestNo(1),
                 head_seq: CommitSeq(0),
-                payload_checksum: crate::sha256_digest(b"source"),
+                payload_digest: crate::sha256_digest(b"source"),
             },
             fork_point_seq: CommitSeq(5),
             source_snapshot_id: snapshot_id(1),

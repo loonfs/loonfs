@@ -703,7 +703,7 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
                 snapshot_id: fork_basis.source_snapshot_id.clone(),
                 namespace_id: self.namespace.namespace_id.clone(),
                 head_seq: fork_basis.manifest.head_seq,
-                payload_checksum: fork_basis.manifest.payload_checksum.clone(),
+                payload_digest: fork_basis.manifest.payload_digest.clone(),
                 created_at_ms: clock.request_at_ms(),
                 owner: SnapshotOwner::Fork {
                     target_namespace_id: fork.namespace_id.clone(),
@@ -813,7 +813,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 snapshot_id: fork_basis.fork_point_snapshot_id.clone(),
                 namespace_id: self.namespace_id.clone(),
                 head_seq: manifest.head_seq,
-                payload_checksum: manifest.payload_checksum,
+                payload_digest: manifest.payload_digest,
                 created_at_ms: clock.request_at_ms(),
                 owner: SnapshotOwner::Fork {
                     target_namespace_id: self.namespace_id.clone(),

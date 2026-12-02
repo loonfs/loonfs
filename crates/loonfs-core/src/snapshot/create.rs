@@ -213,7 +213,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             snapshot_id: SnapshotId::generate(manifest.manifest_no),
             namespace_id: self.namespace_id.clone(),
             head_seq: manifest.head_seq,
-            payload_checksum: manifest.payload_checksum,
+            payload_digest: manifest.payload_digest,
             created_at_ms: clock.request_at_ms(),
             owner,
         }

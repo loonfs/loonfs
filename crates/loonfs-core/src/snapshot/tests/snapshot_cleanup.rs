@@ -31,7 +31,7 @@ pub(super) fn record_of_failed_creation(
         snapshot_id,
         namespace_id,
         head_seq: manifest.head_seq,
-        payload_checksum: manifest.payload_checksum,
+        payload_digest: manifest.payload_digest,
         created_at_ms,
         owner,
     }
@@ -362,7 +362,7 @@ async fn missing_basis_checks_each_snapshot_and_propagates_snapshot_read_errors(
                 snapshot_id: id.clone(),
                 namespace_id: namespace_id.clone(),
                 head_seq: manifest.manifest().head_seq,
-                payload_checksum: manifest.manifest().payload_checksum.clone(),
+                payload_digest: manifest.manifest().payload_digest.clone(),
                 created_at_ms: setup.now_ms,
                 owner: if index == 0 {
                     SnapshotOwner::User {
@@ -523,7 +523,7 @@ async fn a_fork_snapshot_write_whose_budget_ends_after_a_lost_put_writes_nothing
         snapshot_id: SnapshotId::generate(manifest.manifest().manifest_no),
         namespace_id: namespace_id.clone(),
         head_seq: manifest.manifest().head_seq,
-        payload_checksum: manifest.manifest().payload_checksum.clone(),
+        payload_digest: manifest.manifest().payload_digest.clone(),
         created_at_ms: context.now_ms,
         owner: SnapshotOwner::Fork {
             target_namespace_id: NamespaceId::parse("fork").expect("namespace"),

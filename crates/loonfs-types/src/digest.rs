@@ -9,19 +9,19 @@ use thiserror::Error;
 pub const SHA256_DIGEST_BYTES: usize = "sha256:".len() + 64;
 
 validation_error!(
-    PayloadChecksumValidationError,
-    "invalid payload_checksum {value:?}: {reason}"
+    PayloadDigestValidationError,
+    "invalid payload_digest {value:?}: {reason}"
 );
 
 string_id! {
     /// The SHA-256 digest of a durable envelope's payload bytes, spelled
     /// `sha256:` and 64 lowercase hex characters.
-    PayloadChecksum,
-    error = PayloadChecksumValidationError,
-    validate = validate_payload_checksum,
+    PayloadDigest,
+    error = PayloadDigestValidationError,
+    validate = validate_payload_digest,
 }
 
-fn validate_payload_checksum(value: &str) -> Result<(), PayloadChecksumValidationError> {
+fn validate_payload_digest(value: &str) -> Result<(), PayloadDigestValidationError> {
     if value.strip_prefix("sha256:").is_some_and(is_sha256_hex) {
         return Ok(());
     }
@@ -32,7 +32,7 @@ fn validate_payload_checksum(value: &str) -> Result<(), PayloadChecksumValidatio
     } else {
         ""
     };
-    Err(PayloadChecksumValidationError::new(
+    Err(PayloadDigestValidationError::new(
         echoed,
         "must be `sha256:` followed by 64 lowercase hex characters",
     ))
@@ -45,8 +45,8 @@ pub(crate) fn is_sha256_hex(text: &str) -> bool {
 
 /// Computes the `sha256:` digest of payload bytes that durable envelopes
 /// record.
-pub fn sha256_digest(bytes: &[u8]) -> PayloadChecksum {
-    PayloadChecksum(format!("sha256:{}", sha256_hex(bytes)))
+pub fn sha256_digest(bytes: &[u8]) -> PayloadDigest {
+    PayloadDigest(format!("sha256:{}", sha256_hex(bytes)))
 }
 
 /// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.

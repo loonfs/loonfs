@@ -795,7 +795,7 @@ async fn create_snapshot_keeps_a_current_basis_without_building_a_new_manifest()
     else {
         panic!("the manifest is published");
     };
-    let manifest_checksum = published.manifest().envelope.payload_checksum().to_owned();
+    let manifest_checksum = published.manifest().envelope.payload_digest().to_owned();
 
     let snapshot = create_snapshot(&crate::test_support::NamespaceFixture::new(
         &store,
@@ -816,5 +816,5 @@ async fn create_snapshot_keeps_a_current_basis_without_building_a_new_manifest()
         .expect("record exists")
         .state;
     assert_eq!(record.snapshot_id.manifest_no(), covering_manifest_no);
-    assert_eq!(record.payload_checksum, manifest_checksum);
+    assert_eq!(record.payload_digest, manifest_checksum);
 }

@@ -31,7 +31,7 @@ use loonfs_types::{
     AbsolutePath, AccessGrants, ActorId, AttributeKey, AttributeValue, Attributes, BindingVersion,
     Checksum, ChecksumHex, CommitFingerprint, CommitId, CommitPrecondition, CommitSeq, ContentId,
     ContentRef, DisplayName, ExtensionName, FileContent, IndexSegmentId, InodeId,
-    MetadataSegmentId, NameKey, NamespaceId, PathComponent, PayloadChecksum, PoolId, PrincipalId,
+    MetadataSegmentId, NameKey, NamespaceId, PathComponent, PayloadDigest, PoolId, PrincipalId,
     PublicationId, SnapshotId, SpanObjectId, Subject, UploadId, WriterId,
 };
 use loonfs_types::{DiffEntry, FilesystemEvent, MergeConflict, MergeConflictVersion};
@@ -178,7 +178,7 @@ text_heap_bytes!(
     MetadataSegmentId,
     NameKey,
     NamespaceId,
-    PayloadChecksum,
+    PayloadDigest,
     SnapshotId,
     PoolId,
     PrincipalId,
@@ -661,7 +661,7 @@ impl HeapBytes for WalInlineContent {
 
 impl<T: HeapBytes> HeapBytes for VerifiedEnvelope<T> {
     fn heap_bytes(&self) -> usize {
-        self.payload_checksum().heap_bytes() + self.payload().heap_bytes()
+        self.payload_digest().heap_bytes() + self.payload().heap_bytes()
     }
 }
 
@@ -748,7 +748,7 @@ impl HeapBytes for NamespaceReadState {
 
 impl HeapBytes for ManifestRef {
     fn heap_bytes(&self) -> usize {
-        self.owner_namespace_id.heap_bytes() + self.payload_checksum.heap_bytes()
+        self.owner_namespace_id.heap_bytes() + self.payload_digest.heap_bytes()
     }
 }
 
@@ -756,7 +756,7 @@ impl HeapBytes for SnapshotPayload {
     fn heap_bytes(&self) -> usize {
         self.namespace_id.heap_bytes()
             + self.snapshot_id.heap_bytes()
-            + self.payload_checksum.heap_bytes()
+            + self.payload_digest.heap_bytes()
             + match &self.owner {
                 SnapshotOwner::User { name, .. } => name.heap_bytes(),
                 SnapshotOwner::Fork {

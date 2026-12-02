@@ -88,7 +88,7 @@ fn floor_object_bytes(
     push_cbor_text(&mut document, "wal_object");
     push_cbor_text(&mut document, "format_version");
     push_cbor_head(&mut document, 0, 1);
-    push_cbor_text(&mut document, "payload_checksum");
+    push_cbor_text(&mut document, "payload_digest");
     push_cbor_text(
         &mut document,
         loonfs_types::sha256_digest(&payload).as_str(),
