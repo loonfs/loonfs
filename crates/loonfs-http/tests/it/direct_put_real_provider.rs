@@ -8,9 +8,9 @@ use loonfs_objectstore::StoreConfig;
 use loonfs_objectstore::{GcpGcsCredentials, ObjectStore};
 use loonfs_test_support::http::raw_agent;
 use loonfs_types::{
-    Checksum, ChecksumAlgorithm, Commit, CommitId, CommitRequest, CommitSeq, CompleteUploadBody,
-    DestinationBehavior, FilesystemOperation, NamespaceId, ObjectTransfer, UploadContentClaim,
-    UploadMode, UploadSession, UploadSessionStatus,
+    Checksum, ChecksumAlgorithm, Commit, CommitId, CommitSeq, CompleteUploadBody,
+    CreateCommitRequest, DestinationBehavior, FilesystemOperation, NamespaceId, ObjectTransfer,
+    UploadContentClaim, UploadMode, UploadSession, UploadSessionStatus,
 };
 use std::fmt;
 use std::io::Read as _;
@@ -120,7 +120,7 @@ async fn direct_put_round_trip(signed_write: SignedWriteHeaders, config: HostCon
     let response = post_commit(
         &harness.server_url,
         namespace,
-        &CommitRequest {
+        &CreateCommitRequest {
             preconditions: Vec::new(),
             commit_id: CommitId::parse("direct-put-e2e").expect("valid commit id"),
             message: None,
@@ -425,7 +425,7 @@ fn expect_client_rejection<T>(result: Result<T, ClientError>, context: &str) {
     }
 }
 
-fn post_commit(server_url: &str, namespace: &str, request: &CommitRequest) -> Commit {
+fn post_commit(server_url: &str, namespace: &str, request: &CreateCommitRequest) -> Commit {
     let response = raw_agent()
         .post(&format!("{server_url}/v0/namespaces/{namespace}/commits"))
         .set("authorization", &format!("Bearer {AUTH_TOKEN}"))

@@ -9,7 +9,7 @@ use loonfs_test_support::http::{raw_agent, retry_result_on_macos_teardown_einval
 use loonfs_test_support::ids::{namespace_id, page_limit};
 use loonfs_types::options::{CommitSplitting, DiffOptions, ListChangesOptions};
 use loonfs_types::{
-    AbsolutePath, CommitId, CommitRequest, CommitSeq, DestinationBehavior, ErrorCode,
+    AbsolutePath, CommitId, CommitSeq, CreateCommitRequest, DestinationBehavior, ErrorCode,
     ErrorResponse, FilesystemEvent, FilesystemOperation, ListPathEntriesResponse,
     ListSnapshotRecordsResponse, RevisionNo, MAX_PAGE_LIMIT,
 };
@@ -794,7 +794,7 @@ async fn http_change_feed_and_diff_resume_a_commit_at_an_event_index() {
         .client
         .commit(
             &namespace,
-            &CommitRequest {
+            &CreateCommitRequest {
                 preconditions: Vec::new(),
                 commit_id: CommitId::parse("three-directories").expect("valid commit id"),
                 message: None,

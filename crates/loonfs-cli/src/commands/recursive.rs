@@ -603,7 +603,7 @@ mod tests {
     use loonfs_objectstore::PROVIDER_MULTIPART_PART_BYTES;
     use loonfs_test_support::stores::{BufferWatchStore, MemoryStore};
     use loonfs_types::{
-        ChecksumAlgorithm, CommitId, CommitRequest, FilesystemOperation, NamespaceId,
+        ChecksumAlgorithm, CommitId, CreateCommitRequest, FilesystemOperation, NamespaceId,
         DEFAULT_PAGE_LIMIT,
     };
 
@@ -733,7 +733,7 @@ mod tests {
             .client
             .commit(
                 context.namespace(),
-                &CommitRequest {
+                &CreateCommitRequest {
                     commit_id: CommitId::generate(),
                     message: None,
                     content_tokens: Vec::new(),

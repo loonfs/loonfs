@@ -120,7 +120,7 @@ pub use loonfs_types::{
 pub use loonfs_types::{
     Commit, CompleteUploadBody, CreateUploadBody, DiffEntry, DiffEntryKind, FilesystemEvent,
     ListChangesResponse, ListDiffResponse, MergeConflict, MergeConflictKind, MergeConflictRevision,
-    MergeConflictVersion, NextMergeRangeOutcome, NextMergeRangeResponse, ObjectTransfer,
+    MergeConflictVersion, NextMergeRange, NextMergeRangeOutcome, ObjectTransfer,
     ReplayForkResponse, UploadContentClaim, UploadMode, UploadPartChecksumClaim, UploadSession,
     UploadSessionStatus,
 };

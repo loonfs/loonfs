@@ -6,9 +6,10 @@ use crate::{Client, ClientError, PayloadSource, Result};
 use crate::uploads::staging::multipart::MultipartPayload;
 use futures::StreamExt as _;
 use loonfs_types::{
-    CapabilityDocument, Checksum, ChecksumAlgorithm, ChecksumDigest, CommitRequest, ContentRef,
-    NamespaceId, UploadId, FEATURE_UPLOADS_DIRECT_MULTIPART, FEATURE_UPLOADS_DIRECT_PUT,
-    LIMIT_UPLOAD_DIRECT_PUT_MAX_CONTENT_BYTES, LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES,
+    CapabilityDocument, Checksum, ChecksumAlgorithm, ChecksumDigest, ContentRef,
+    CreateCommitRequest, NamespaceId, UploadId, FEATURE_UPLOADS_DIRECT_MULTIPART,
+    FEATURE_UPLOADS_DIRECT_PUT, LIMIT_UPLOAD_DIRECT_PUT_MAX_CONTENT_BYTES,
+    LIMIT_UPLOAD_SERVICE_PROXIED_MAX_CONTENT_BYTES,
 };
 use loonfs_types::{
     CompleteUploadBody, CompletedUploadPart, ContentToken, CreateUploadBody, ObjectTransfer,
@@ -65,7 +66,7 @@ pub trait PutFileJournal: Send + Sync {
     /// client with this actor.
     fn commit_prepared(
         &self,
-        request: &CommitRequest,
+        request: &CreateCommitRequest,
         actor_id: &loonfs_types::ActorId,
         upload_id: Option<&UploadId>,
     ) -> std::io::Result<()>;

@@ -20,7 +20,7 @@ mod store_probe;
 mod uploads;
 
 pub use commits::{
-    Commit, CommitPrecondition, CommitRequest, DiffEntry, DiffEntryKind, DirectoryBinding,
+    Commit, CommitPrecondition, CreateCommitRequest, DiffEntry, DiffEntryKind, DirectoryBinding,
     FilesystemEvent, ListChangesResponse, ListDiffResponse, Merge,
 };
 pub use downloads::{
@@ -45,8 +45,8 @@ pub use maintenance::{
 };
 pub use merges::{
     ForkNamespaceForRebaseRequest, MergeBound, MergeConflict, MergeConflictKind,
-    MergeConflictRevision, MergeConflictVersion, MergeForkRequest, NextMergeRangeOutcome,
-    NextMergeRangeResponse, ReplayForkRequest, ReplayForkResponse,
+    MergeConflictRevision, MergeConflictVersion, MergeForkRequest, NextMergeRange,
+    NextMergeRangeOutcome, ReplayForkRequest, ReplayForkResponse,
 };
 pub use namespaces::{
     CreateNamespaceRequest, DeleteNamespaceResponse, ForkNamespaceRequest, ListNamespacesResponse,

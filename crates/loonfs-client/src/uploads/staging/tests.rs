@@ -336,7 +336,7 @@ fn multipart_script(parts: u32, uploaded: ContentRef) -> Vec<Outcome> {
 struct RecordingJournal {
     began: Mutex<Option<(UploadId, u64, ChecksumAlgorithm)>>,
     parts: Mutex<Vec<CompletedUploadPart>>,
-    request: Mutex<Option<CommitRequest>>,
+    request: Mutex<Option<CreateCommitRequest>>,
     actor_id: Mutex<Option<loonfs_types::ActorId>>,
 }
 
@@ -375,7 +375,7 @@ impl RecordingJournal {
 impl PutFileJournal for RecordingJournal {
     fn commit_prepared(
         &self,
-        request: &CommitRequest,
+        request: &CreateCommitRequest,
         actor_id: &loonfs_types::ActorId,
         _upload_id: Option<&UploadId>,
     ) -> std::io::Result<()> {
@@ -885,7 +885,7 @@ struct FailingJournal {
 impl PutFileJournal for FailingJournal {
     fn commit_prepared(
         &self,
-        _: &CommitRequest,
+        _: &CreateCommitRequest,
         _: &loonfs_types::ActorId,
         _: Option<&UploadId>,
     ) -> std::io::Result<()> {
@@ -1259,7 +1259,8 @@ async fn inline_preparation_sends_only_the_commit_and_journals_every_byte() {
             } if content == bytes
         );
         let saved = serde_json::to_vec(&request).expect("encode journal");
-        let recovered: CommitRequest = serde_json::from_slice(&saved).expect("decode journal");
+        let recovered: CreateCommitRequest =
+            serde_json::from_slice(&saved).expect("decode journal");
         assert_eq!(recovered, request);
         let transport = scripted_transport::script([commit_succeeded()]);
         client_without_retry(&transport)

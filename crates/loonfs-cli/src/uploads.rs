@@ -6,9 +6,9 @@ use loonfs_client::{
     CommitOptions, MultipartUploadResume, NamespacePath, PutFileJournal, PutFileOptions,
 };
 use loonfs_types::{
-    AbsolutePath, ActorId, ChecksumAlgorithm, Commit, CommitId, CommitPrecondition, CommitRequest,
-    CompletedUploadPart, DestinationBehavior, ErrorCode, FilesystemOperation, InodeId, NamespaceId,
-    RevisionNo, UploadId,
+    AbsolutePath, ActorId, ChecksumAlgorithm, Commit, CommitId, CommitPrecondition,
+    CompletedUploadPart, CreateCommitRequest, DestinationBehavior, ErrorCode, FilesystemOperation,
+    InodeId, NamespaceId, RevisionNo, UploadId,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -84,7 +84,7 @@ enum UploadProgress {
         multipart: Option<MultipartUploadResume>,
     },
     Prepared {
-        request: Box<CommitRequest>,
+        request: Box<CreateCommitRequest>,
         upload_id: Option<UploadId>,
     },
 }
@@ -258,7 +258,7 @@ impl UploadJournal {
     }
 
     /// A saved request is replayed directly, even after its upload session expires.
-    pub(crate) fn prepared_request(&self) -> Option<CommitRequest> {
+    pub(crate) fn prepared_request(&self) -> Option<CreateCommitRequest> {
         match &self.lock().progress {
             UploadProgress::Prepared { request, .. } => Some((**request).clone()),
             UploadProgress::Uploading { .. } => None,
@@ -360,7 +360,7 @@ impl PutFileJournal for UploadJournal {
 
     fn commit_prepared(
         &self,
-        request: &CommitRequest,
+        request: &CreateCommitRequest,
         actor_id: &ActorId,
         upload_id: Option<&UploadId>,
     ) -> io::Result<()> {
@@ -391,11 +391,11 @@ impl PutFileJournal for UploadJournal {
 
 /// Reports whether `request` is the request that a PUT with `options` builds
 /// for the path and content that `request` writes.
-fn request_matches_options(request: &CommitRequest, options: &PutFileOptions) -> bool {
+fn request_matches_options(request: &CreateCommitRequest, options: &PutFileOptions) -> bool {
     let [FilesystemOperation::PutFile { path, content, .. }] = request.operations.as_slice() else {
         return false;
     };
-    let mut expected = CommitRequest::with_operations(
+    let mut expected = CreateCommitRequest::with_operations(
         &options.commit,
         vec![FilesystemOperation::put_file(
             path.clone(),
@@ -457,7 +457,7 @@ mod tests {
 
         fn commit_prepared(
             &self,
-            request: &CommitRequest,
+            request: &CreateCommitRequest,
             actor_id: &ActorId,
             upload_id: Option<&UploadId>,
         ) -> io::Result<()> {
@@ -566,9 +566,9 @@ mod tests {
             checksum: Checksum::crc64nvme(format!("part-{number}").as_bytes()),
         }
     }
-    fn request(journal: &UploadJournal) -> CommitRequest {
+    fn request(journal: &UploadJournal) -> CreateCommitRequest {
         let options = journal.options();
-        CommitRequest::single(
+        CreateCommitRequest::single(
             options.commit.commit_id.expect("chosen ID"),
             options.commit.message,
             FilesystemOperation::PutFile {

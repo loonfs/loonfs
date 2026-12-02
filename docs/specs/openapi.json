@@ -614,46 +614,6 @@
         ],
         "type": "object"
       },
-      "CommitRequest": {
-        "additionalProperties": false,
-        "description": "A request to commit one or more filesystem operations atomically, in order.\n\nThe server rejects unknown fields.",
-        "properties": {
-          "commit_id": {
-            "$ref": "#/components/schemas/CommitId",
-            "description": "The caller's idempotency key for the whole request."
-          },
-          "content_tokens": {
-            "description": "One content token for each uploaded `content_ref` that the request uses.",
-            "items": {
-              "$ref": "#/components/schemas/ContentToken"
-            },
-            "type": "array"
-          },
-          "message": {
-            "description": "An annotation from the caller. The message is part of the commit's identity.",
-            "type": "string"
-          },
-          "operations": {
-            "description": "The operations to commit atomically, in order. The list can't be empty.",
-            "items": {
-              "$ref": "#/components/schemas/FilesystemOperation"
-            },
-            "type": "array"
-          },
-          "preconditions": {
-            "description": "The conditions that the server checks, in order, before it runs any operation.",
-            "items": {
-              "$ref": "#/components/schemas/CommitPrecondition"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "commit_id",
-          "operations"
-        ],
-        "type": "object"
-      },
       "CommitSeq": {
         "description": "The sequence number of one namespace commit. Commits become visible in the order of these numbers.",
         "format": "int64",
@@ -840,6 +800,46 @@
         "required": [
           "content_ref",
           "token"
+        ],
+        "type": "object"
+      },
+      "CreateCommitRequest": {
+        "additionalProperties": false,
+        "description": "A request to commit one or more filesystem operations atomically, in order.\n\nThe server rejects unknown fields.",
+        "properties": {
+          "commit_id": {
+            "$ref": "#/components/schemas/CommitId",
+            "description": "The caller's idempotency key for the whole request."
+          },
+          "content_tokens": {
+            "description": "One content token for each uploaded `content_ref` that the request uses.",
+            "items": {
+              "$ref": "#/components/schemas/ContentToken"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "An annotation from the caller. The message is part of the commit's identity.",
+            "type": "string"
+          },
+          "operations": {
+            "description": "The operations to commit atomically, in order. The list can't be empty.",
+            "items": {
+              "$ref": "#/components/schemas/FilesystemOperation"
+            },
+            "type": "array"
+          },
+          "preconditions": {
+            "description": "The conditions that the server checks, in order, before it runs any operation.",
+            "items": {
+              "$ref": "#/components/schemas/CommitPrecondition"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "commit_id",
+          "operations"
         ],
         "type": "object"
       },
@@ -4510,6 +4510,32 @@
         ],
         "type": "object"
       },
+      "NextMergeRange": {
+        "description": "Where a fork's next merge into a namespace starts.",
+        "discriminator": {
+          "mapping": {
+            "covered": "#/components/schemas/NextMergeRangeOutcomeCovered",
+            "fork_point_below_floor": "#/components/schemas/NextMergeRangeOutcomeForkPointBelowFloor",
+            "open": "#/components/schemas/NextMergeRangeOutcomeOpen",
+            "range_start_below_floor": "#/components/schemas/NextMergeRangeOutcomeRangeStartBelowFloor"
+          },
+          "propertyName": "outcome"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/NextMergeRangeOutcomeOpen"
+          },
+          {
+            "$ref": "#/components/schemas/NextMergeRangeOutcomeRangeStartBelowFloor"
+          },
+          {
+            "$ref": "#/components/schemas/NextMergeRangeOutcomeForkPointBelowFloor"
+          },
+          {
+            "$ref": "#/components/schemas/NextMergeRangeOutcomeCovered"
+          }
+        ]
+      },
       "NextMergeRangeOutcomeCovered": {
         "description": "A rebase's new fork already merged the fork's work into the namespace, so a merge or a\nrebase of the fork returns `invalid_request`. To continue, a caller forks the namespace\nagain and copies the changes that it wants to keep.",
         "properties": {
@@ -4691,32 +4717,6 @@
           "source_head_seq"
         ],
         "type": "object"
-      },
-      "NextMergeRangeResponse": {
-        "description": "Where a fork's next merge into a namespace starts.",
-        "discriminator": {
-          "mapping": {
-            "covered": "#/components/schemas/NextMergeRangeOutcomeCovered",
-            "fork_point_below_floor": "#/components/schemas/NextMergeRangeOutcomeForkPointBelowFloor",
-            "open": "#/components/schemas/NextMergeRangeOutcomeOpen",
-            "range_start_below_floor": "#/components/schemas/NextMergeRangeOutcomeRangeStartBelowFloor"
-          },
-          "propertyName": "outcome"
-        },
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/NextMergeRangeOutcomeOpen"
-          },
-          {
-            "$ref": "#/components/schemas/NextMergeRangeOutcomeRangeStartBelowFloor"
-          },
-          {
-            "$ref": "#/components/schemas/NextMergeRangeOutcomeForkPointBelowFloor"
-          },
-          {
-            "$ref": "#/components/schemas/NextMergeRangeOutcomeCovered"
-          }
-        ]
       },
       "ObjectTransfer": {
         "description": "How a client transfers bytes directly to or from object storage.",
@@ -8613,7 +8613,7 @@
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/CommitRequest"
+                "$ref": "#/components/schemas/CreateCommitRequest"
               }
             }
           },
@@ -12236,7 +12236,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NextMergeRangeResponse"
+                  "$ref": "#/components/schemas/NextMergeRange"
                 }
               }
             },
