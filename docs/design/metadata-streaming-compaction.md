@@ -22,7 +22,7 @@ The unit compacts the whole window it selects, whatever its size.
 
 A large backlog needs several units. Each unit rewrites one window, and a `metadata` job runs units while one is due. Size tiering reduces repeated rewrites of the base, but obsolete metadata can stay until enough newer data builds up.
 
-A compaction that starts at the group's oldest run produces a base run, and it can remove rows under the format's retention rules. A compaction that starts above the oldest run produces a delta run, and it keeps every row.
+A compaction that starts at the group's oldest run produces a base run, and it can remove rows under the format's retention rules. A compaction that starts above the oldest run produces a delta run.
 
 Why can't a compaction above the oldest run remove rows? An excluded older run might contain rows that a row in the window supersedes, such as an older binding version below an unbound one, or a listed deletion whose removal row is in the window.
 
