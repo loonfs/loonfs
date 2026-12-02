@@ -52,14 +52,12 @@ impl Namespace<Writable> {
     /// A unit is due when the namespace's run policy selects a window,
     /// whatever the number of rows the window lists. The checks read this
     /// session's position when it has one, and otherwise the current
-    /// manifest and the tail from the store, and they claim nothing. A fold
-    /// or a unit that is due runs as this session, so a session without its
-    /// writer epoch claims it first (format spec, "Writer ownership"). A fold
-    /// waits for a fold permit from the runtime's execution budget, and a
-    /// unit that finds work waits for a compaction permit from it. The fold
-    /// waits for a fold of the namespace in progress, such as the session's
-    /// own, and each unit waits for a unit in progress, so the call never
-    /// repeats that work.
+    /// manifest and the tail from the store. A fold or a unit that is due
+    /// runs as this session. A fold waits for a fold permit from the
+    /// runtime's execution budget, and a unit that finds work waits for a
+    /// compaction permit from it. The fold waits for a fold of the namespace
+    /// in progress, such as the session's own, and each unit waits for a
+    /// unit in progress, so the call never repeats that work.
     ///
     /// Stops when nothing is due, when `cancellation` is set, when this
     /// session is closed or its namespace deleted, after three abandoned
