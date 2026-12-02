@@ -543,7 +543,7 @@ fn sample_merge() -> MergeRecord {
         source_after_seq: CommitSeq(12),
         source_through_seq: CommitSeq(30),
         covered_ranges: Vec::new(),
-        conflicts: Vec::new(),
+        conflict_report: Vec::new(),
     }
 }
 

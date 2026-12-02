@@ -48,7 +48,7 @@ async fn publish_merge<S: ObjectStore>(
                 source_through_seq: CommitSeq(through_seq),
             })
             .collect(),
-        conflicts: Vec::new(),
+        conflict_report: Vec::new(),
     };
     let name = format!("merge-{fork_name}-{through_seq}");
     let intent = crate::test_support::create_directory_request(&name, &name);
