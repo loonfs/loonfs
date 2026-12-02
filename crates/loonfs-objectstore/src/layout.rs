@@ -436,7 +436,7 @@ mod tests {
     };
     use loonfs_test_support::ids::numbered_pool_id;
     use loonfs_types::{
-        ContentId, ExtensionName, IndexSegmentId, ManifestNo, MetadataSegmentId, NamespaceId,
+        ContentId, ExtensionName, ExtensionSegmentId, ManifestNo, MetadataSegmentId, NamespaceId,
         SnapshotId, SpanObjectId, UploadId, WalNo,
     };
 
@@ -483,8 +483,8 @@ mod tests {
         let snapshot_id = SnapshotId::parse("snp_0000000000000g000000000001").expect("snapshot id");
         let upload_id = UploadId::parse("upl_00000000000000000000000001").expect("upload id");
         let content_id = ContentId::parse("con_5bsqqg28t5cy4tqkff04hmasw9").expect("content id");
-        let index_segment_id =
-            IndexSegmentId::parse("idx_00000000000000000000000001").expect("index segment id");
+        let index_segment_id = ExtensionSegmentId::parse("xseg_00000000000000000000000001")
+            .expect("extension segment id");
         let cases = [
             (
                 wal_object(&namespace_id, &wal_no),
@@ -617,10 +617,10 @@ mod tests {
     #[test]
     fn parser_rejects_malformed_paths() {
         for key in [
-            "namespaces/ns-1/wal/00000000000000000000.wal.zst",
-            "namespaces/ns-1/wal/1.wal.zst",
-            "namespaces/ns-1/wal/99999999999999999999.wal.zst",
-            "namespaces/ns-1/wal/0000000000000000000x.wal.zst",
+            "namespaces/ns-1/wal/00000000000000000000.cbor.zst",
+            "namespaces/ns-1/wal/1.cbor.zst",
+            "namespaces/ns-1/wal/99999999999999999999.cbor.zst",
+            "namespaces/ns-1/wal/0000000000000000000x.cbor.zst",
             "namespaces/ns-1/wal/00000000000000000001.tmp",
             "namespaces/ns-1/segments/seg_1.tmp",
             "namespaces/ns-1/manifests/00000000000000000001.tmp",
@@ -634,7 +634,7 @@ mod tests {
             "pools/pool_00000000000000000000000001/temporary/tmp_00000000000000000000000001",
             "pools/pool_00000000000000000000000001/content/nested/object",
             "pools/pool_00000000000000000000000001/boundary.json",
-            "pools/pool_00000000000000000000000001/wal/00000000000000000001.wal.zst",
+            "pools/pool_00000000000000000000000001/wal/00000000000000000001.cbor.zst",
             "private/random.json",
             "namespaces/ns-1/unknown/file.json",
             "../namespaces/ns-1/boundary.json",
@@ -642,8 +642,8 @@ mod tests {
             "namespaces/ns-1/content/nested/object",
             "namespaces/ns-1/extensions/grep/boundary.json",
             "namespaces/ns-1/extensions/grep/manifests/00000000000000000001.json",
-            "namespaces/ns-1/extensions/grep/segments/idx_1.tmp",
-            "namespaces/ns-1/extensions/grep/segments/nested/idx_1.sst",
+            "namespaces/ns-1/extensions/grep/segments/xseg_1.tmp",
+            "namespaces/ns-1/extensions/grep/segments/nested/xseg_1.sst",
         ] {
             assert!(
                 parse_object_key(key).is_none(),

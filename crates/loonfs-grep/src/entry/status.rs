@@ -2,7 +2,7 @@
 //! grep's entry records them.
 
 use crate::{GrepError, Result};
-use loonfs_types::{Commit, CommitSeq, FilesystemEvent, IndexSegmentId, InodeId, RunNo};
+use loonfs_types::{Commit, CommitSeq, ExtensionSegmentId, FilesystemEvent, InodeId, RunNo};
 use serde::{Deserialize, Serialize};
 
 /// Durable status of grep indexing for one namespace.
@@ -111,17 +111,17 @@ impl From<&GrepIndexStatus> for loonfs_types::GrepIndexStatus {
 pub struct GrepReorganizeState {
     /// Segments this reorganize rewrites, chosen when it starts and kept until
     /// the manifest that completes it is published.
-    pub input_segment_ids: Vec<IndexSegmentId>,
+    pub input_segment_ids: Vec<ExtensionSegmentId>,
     /// Outputs written by completed reorganize steps and retained until publication.
-    pub output_segment_ids: Vec<IndexSegmentId>,
+    pub output_segment_ids: Vec<ExtensionSegmentId>,
     /// Inclusive row key at which the next reorganize step resumes.
-    pub row_key_cursor: String,
+    pub cursor_row_key: String,
     /// Level stamped on every output segment of this reorganize.
     pub output_level: u32,
     /// Number of the run that the outputs of this reorganize form, which
     /// grep takes like a new run's number when the reorganize starts. The
     /// run has no segment before the first step writes one.
-    pub run_no: RunNo,
+    pub output_run_no: RunNo,
     /// The revisions whose content values and `content_revisions` rows a
     /// reorganization into the base level keeps. Its first step records
     /// them, builds the pruning filters from one scan of them, and writes the

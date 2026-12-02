@@ -321,7 +321,7 @@ pub(super) async fn run_filter<S: ObjectStore + ?Sized>(
                     ),
                 });
             };
-            chunks.push((row.chunk, row.payload.into_vec()));
+            chunks.push((row.chunk_index, row.payload.into_vec()));
         }
     }
     filter_from_rows(&object_key, chunks)

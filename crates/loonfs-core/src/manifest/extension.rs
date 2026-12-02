@@ -22,8 +22,8 @@ use loonfs_types::format::manifest::{
     EXTENSION_ENTRY_MEMBERS,
 };
 use loonfs_types::{
-    ExtensionChangeNo, ExtensionName, ExtensionRunChange, ExtensionSegmentChange, IndexSegmentId,
-    RunNo,
+    ExtensionChangeNo, ExtensionName, ExtensionRunChange, ExtensionSegmentChange,
+    ExtensionSegmentId, RunNo,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -223,7 +223,7 @@ impl ExtensionBuild {
     }
 
     /// Returns the IDs of the segments of the listed runs, kept and added.
-    fn listed_segment_ids(&self) -> impl Iterator<Item = &IndexSegmentId> {
+    fn listed_segment_ids(&self) -> impl Iterator<Item = &ExtensionSegmentId> {
         self.runs
             .iter()
             .flat_map(|run| match run {
@@ -390,7 +390,7 @@ fn runs_by_number(entry: Option<&ExtensionEntry>) -> BTreeMap<RunNo, &ExtensionR
 /// session's other publications wait for it.
 fn segments_by_id(
     run: Option<&ExtensionRunRef>,
-) -> BTreeMap<&IndexSegmentId, &ExtensionSegmentRef> {
+) -> BTreeMap<&ExtensionSegmentId, &ExtensionSegmentRef> {
     run.into_iter()
         .flat_map(|run| &run.segments)
         .map(|segment| (&segment.segment_id, segment))

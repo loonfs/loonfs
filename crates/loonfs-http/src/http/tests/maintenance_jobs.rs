@@ -16,7 +16,7 @@ use loonfs_types::format::manifest::{
 };
 use loonfs_types::format::segment_blocks::BlockHandle;
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
-use loonfs_types::{Checksum, ChecksumAlgorithm, IndexSegmentId, RunNo};
+use loonfs_types::{Checksum, ChecksumAlgorithm, ExtensionSegmentId, RunNo};
 use loonfs_types::{
     ExtensionRunChange, ExtensionSegmentChange, InstallBuild, InstallRequest,
     RunMaintenanceJobRequest,
@@ -1134,12 +1134,12 @@ async fn an_install_job_installs_a_grep_builders_change() {
         ),
         (
             edited_install_body(&build, |build| {
-                build["state"]["reorganize"] = serde_json::json!({
-                    "input_segment_ids": ["idx_3s0drmj8em84yb4mnetqkz2j0x"],
+                build["state"]["reorganization"] = serde_json::json!({
+                    "input_segment_ids": ["xseg_3s0drmj8em84yb4mnetqkz2j0x"],
                     "output_segment_ids": [],
-                    "row_key_cursor": "",
+                    "cursor_row_key": "",
                     "output_level": 1,
-                    "run_no": 99
+                    "output_run_no": 99
                 });
             }),
             "reorganization input references missing segment",
@@ -1256,7 +1256,8 @@ async fn write_grep_segments(
         };
         let segment = ExtensionSegmentRef {
             owner_namespace_id: namespace_id.clone(),
-            segment_id: IndexSegmentId::parse(format!("idx_{number:026}")).expect("segment id"),
+            segment_id: ExtensionSegmentId::parse(format!("xseg_{number:026}"))
+                .expect("segment id"),
             checksum: Checksum::compute(ChecksumAlgorithm::Crc64nvme, &bytes),
             format_version: EXTENSION_SEGMENT_FORMAT_VERSION,
             row_count: 1,

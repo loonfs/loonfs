@@ -323,7 +323,7 @@ impl<S: ObjectStore + ?Sized> GrepSegments<'_, S> {
             .await?;
         let mut postings = BTreeSet::new();
         for (_, row) in range.rows {
-            let IndexRow::GramPostings(row) = row else {
+            let IndexRow::Gram(row) = row else {
                 continue;
             };
             if row.gram != gram_lookup.gram {

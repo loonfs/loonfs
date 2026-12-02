@@ -28,7 +28,7 @@ fn bytes(bytes: &'static [u8]) -> Bytes {
 const SECRET_KEY_SEGMENT: &str = "secret-segment";
 
 fn secret_key() -> String {
-    format!("namespaces/ns-1/wal/{SECRET_KEY_SEGMENT}.wal.zst")
+    format!("namespaces/ns-1/wal/{SECRET_KEY_SEGMENT}.cbor.zst")
 }
 
 #[tokio::test]

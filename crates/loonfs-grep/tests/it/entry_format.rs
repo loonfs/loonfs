@@ -50,7 +50,7 @@ fn the_entry_status_is_a_kind_tagged_object() {
 
 #[test]
 fn the_decoder_rejects_unknown_members_at_every_level_grep_defines() {
-    for path in ["", "/status", "/reorganize", "/reorganize/pruning"] {
+    for path in ["", "/status", "/reorganization", "/reorganization/pruning"] {
         let decoded = decode_edited(ACTIVE_ENTRY_FIXTURE, |entry| {
             entry.pointer_mut(path).expect("fixture object")["field_from_the_future"] =
                 serde_json::Value::from(true);
@@ -100,9 +100,9 @@ fn the_constructor_rejects_a_reorganization_whose_segments_the_entry_does_not_li
     let reorganize = GrepReorganizeState {
         input_segment_ids: vec![segment_id(9)],
         output_segment_ids: Vec::new(),
-        row_key_cursor: String::new(),
+        cursor_row_key: String::new(),
         output_level: 1,
-        run_no: RunNo(1),
+        output_run_no: RunNo(1),
         pruning: None,
     };
     assert_matches!(

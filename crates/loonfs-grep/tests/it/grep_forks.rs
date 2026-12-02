@@ -366,10 +366,10 @@ async fn a_forks_first_step_clears_an_inherited_reorganization() {
         }
     );
     let source_entry = entry(&fixture, &fixture.namespace_id).await;
-    assert!(source_entry.reorganize().is_some());
+    assert!(source_entry.reorganization().is_some());
 
     let (fork_id, _fork_handle) = fork(&fixture).await;
-    assert!(entry(&fixture, &fork_id).await.reorganize().is_some());
+    assert!(entry(&fixture, &fork_id).await.reorganization().is_some());
     assert_matches!(
         fixture
             .host
@@ -380,7 +380,7 @@ async fn a_forks_first_step_clears_an_inherited_reorganization() {
         Ok(GrepBuildOutcome::UpToDate { .. })
     );
     let cleared = entry(&fixture, &fork_id).await;
-    assert!(cleared.reorganize().is_none());
+    assert!(cleared.reorganization().is_none());
     assert_eq!(cleared.runs(), source_entry.runs());
 
     for _ in 0..256 {
@@ -398,7 +398,7 @@ async fn a_forks_first_step_clears_an_inherited_reorganization() {
         }
     }
     let reorganized = entry(&fixture, &fork_id).await;
-    assert!(reorganized.reorganize().is_none());
+    assert!(reorganized.reorganization().is_none());
     assert!(reorganized
         .segments()
         .any(|segment| segment.owner_namespace_id == fork_id));
@@ -450,7 +450,7 @@ async fn a_forks_restart_publishes_after_clearing_an_inherited_reorganization() 
     );
     let source_entry = entry(&fixture, &fixture.namespace_id).await;
     assert_matches!(source_entry.status(), GrepIndexStatus::Backfilling { .. });
-    assert!(source_entry.reorganize().is_some());
+    assert!(source_entry.reorganization().is_some());
     // A commit after the backfill's sequence puts that sequence below the
     // fork point, so the fork restarts the backfill.
     fixture.put("/d.txt", b"later file\n").await;
@@ -481,7 +481,7 @@ async fn a_forks_restart_publishes_after_clearing_an_inherited_reorganization() 
         GrepPublishOutcome::Published
     );
     let built = entry(&fixture, &fork_id).await;
-    assert!(built.reorganize().is_none());
+    assert!(built.reorganization().is_none());
     assert_matches!(built.status(), GrepIndexStatus::Active { .. });
     let found = grep(&fixture, &fork_id, "both needle").await;
     assert_eq!(found.matches.len(), 4);

@@ -11,7 +11,7 @@ use crate::PoolId;
 use crate::{
     ActorId, CommitSeq, ExtensionChangeNo, ManifestNo, MetadataSegmentId, NamespaceId, RunNo,
 };
-use crate::{ExtensionName, IndexSegmentId, PublicationId, WalNo, WriterEpoch};
+use crate::{ExtensionName, ExtensionSegmentId, PublicationId, WalNo, WriterEpoch};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -236,7 +236,7 @@ pub struct ExtensionSegmentRef {
     /// The namespace that stores the segment, which can be a fork's source.
     pub owner_namespace_id: NamespaceId,
     /// The immutable segment ID used in the durable object key.
-    pub segment_id: IndexSegmentId,
+    pub segment_id: ExtensionSegmentId,
     /// The full-object checksum that the store keeps for the segment object,
     /// in the store's algorithm, so a read of the whole segment can be
     /// checked against it.
