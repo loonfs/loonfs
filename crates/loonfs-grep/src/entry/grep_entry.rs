@@ -135,7 +135,7 @@ impl GrepEntry {
     }
 
     /// Encodes grep's own members of the entry, which a manifest lists
-    /// beside the entry's `version`, `change_no` and `runs`.
+    /// beside the entry's `format_version`, `change_no` and `runs`.
     pub fn encode_state(&self) -> serde_json::Map<String, serde_json::Value> {
         let state = GrepEntryState {
             status: self.status.clone(),
