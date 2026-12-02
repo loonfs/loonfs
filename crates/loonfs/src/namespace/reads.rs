@@ -126,7 +126,7 @@ impl<M: crate::Mode> Namespace<M> {
     /// The view is for several reads of one moment: capturing it takes a
     /// read slot and returns it, and each read through it takes a slot of
     /// its own, so a caller can keep the view for as long as it needs it. To
-    /// read a snapshot once, use [`Self::read_at_snapshot`], which takes one
+    /// read a snapshot once, use [`Self::read_through_view_at_snapshot`], which takes one
     /// slot for the capture and the read.
     ///
     /// Reads through the view check the subject's rights at the live head,
@@ -179,14 +179,18 @@ impl<M: crate::Mode> Namespace<M> {
     /// the view that `read` keeps, or returns, keeps the slot taken until the
     /// last copy is dropped. Use [`Self::read_view_at_snapshot`] for a view that serves
     /// several reads over time.
-    pub async fn read_at_snapshot<T, F, Fut>(&self, snapshot_id: &SnapshotId, read: F) -> Result<T>
+    pub async fn read_through_view_at_snapshot<T, F, Fut>(
+        &self,
+        snapshot_id: &SnapshotId,
+        read: F,
+    ) -> Result<T>
     where
         F: Fn(ReadView) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
         let span = operation_span!(
             self.core,
-            "read_at_snapshot",
+            "read_through_view_at_snapshot",
             self.namespace_id,
             snapshot_id = %snapshot_id
         );

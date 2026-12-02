@@ -86,7 +86,7 @@ pub struct ExtensionBuild {
     name: ExtensionName,
     /// The change number of the entry of `name` in the manifest that the
     /// build planned from, or `None` when that manifest has none.
-    started_from: Option<ExtensionChangeNo>,
+    started_from_change_no: Option<ExtensionChangeNo>,
     version: u32,
     state: serde_json::Map<String, serde_json::Value>,
     runs: Vec<ExtensionRunChange>,
@@ -147,7 +147,7 @@ impl ExtensionBuild {
             .collect();
         let build = Self {
             planned_from: basis.basis.manifest().manifest(),
-            started_from: starting.map(|entry| entry.change_no),
+            started_from_change_no: starting.map(|entry| entry.change_no),
             name,
             version,
             state,
@@ -161,7 +161,7 @@ impl ExtensionBuild {
 
     /// Returns the result of a build that planned from the manifest that
     /// `planned_from` refers to and changes the entry of extension `name`
-    /// whose change number is `started_from` (`None` when that manifest has
+    /// whose change number is `started_from_change_no` (`None` when that manifest has
     /// no entry) to the entry with `version`, `state` and `runs`, as a
     /// process that receives a result from another process decodes it.
     ///
@@ -174,7 +174,7 @@ impl ExtensionBuild {
     pub fn from_parts(
         planned_from: ManifestRef,
         name: ExtensionName,
-        started_from: Option<ExtensionChangeNo>,
+        started_from_change_no: Option<ExtensionChangeNo>,
         version: u32,
         state: serde_json::Map<String, serde_json::Value>,
         runs: Vec<ExtensionRunChange>,
@@ -182,7 +182,7 @@ impl ExtensionBuild {
         let build = Self {
             planned_from,
             name,
-            started_from,
+            started_from_change_no,
             version,
             state,
             runs,
@@ -247,8 +247,8 @@ impl ExtensionBuild {
 
     /// Returns the change number of the entry that the build started from,
     /// or `None` when the manifest that it planned from has no entry.
-    pub fn started_from(&self) -> Option<ExtensionChangeNo> {
-        self.started_from
+    pub fn started_from_change_no(&self) -> Option<ExtensionChangeNo> {
+        self.started_from_change_no
     }
 
     /// Returns the version of the entry after the change.
@@ -312,7 +312,7 @@ impl ExtensionBuild {
     /// result makes the change not apply, and its install is refused as
     /// one whose inputs are gone.
     pub fn entry_after(&self, current: Option<&ExtensionEntry>) -> Result<Option<ExtensionEntry>> {
-        if current.map(|entry| entry.change_no) != self.started_from {
+        if current.map(|entry| entry.change_no) != self.started_from_change_no {
             return Ok(None);
         }
         let starting = current;
