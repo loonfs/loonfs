@@ -199,24 +199,25 @@ impl ExtensionBuild {
             .iter()
             .find(|member| self.state.contains_key(**member))
         {
-            return Err(CoreError::ExtensionStateWithEntryMember {
-                member: (*member).to_owned(),
-            });
+            return Err(CoreError::InvalidBuild(format!(
+                "an extension's state has the entry's own member `{member}`"
+            )));
         }
         let mut run_nos = BTreeSet::new();
         if let Some(run) = self.runs.iter().find(|run| !run_nos.insert(run.run_no())) {
-            return Err(CoreError::BuildListsRunTwice {
-                run_no: run.run_no(),
-            });
+            return Err(CoreError::InvalidBuild(format!(
+                "it lists run `{}` twice",
+                run.run_no()
+            )));
         }
         let mut segment_ids = BTreeSet::new();
         if let Some(segment_id) = self
             .listed_segment_ids()
             .find(|segment_id| !segment_ids.insert(*segment_id))
         {
-            return Err(CoreError::ExtensionBuildListsSegmentTwice {
-                segment_id: segment_id.clone(),
-            });
+            return Err(CoreError::InvalidBuild(format!(
+                "an extension's result lists segment `{segment_id}` twice"
+            )));
         }
         Ok(())
     }

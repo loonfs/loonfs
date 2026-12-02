@@ -45,17 +45,16 @@ impl Build {
     }
 
     /// Checks that this build planned from a manifest of `namespace_id`, the
-    /// namespace that installs it, or returns `build_of_another_namespace`,
-    /// which a caller returns before it claims anything.
+    /// namespace that installs it, or returns `invalid_request`, which a
+    /// caller returns before it claims anything.
     pub fn ensure_for(&self, namespace_id: &NamespaceId) -> Result<()> {
         let planned_namespace_id = &self.planned_from().owner_namespace_id;
         if planned_namespace_id == namespace_id {
             return Ok(());
         }
-        Err(CoreError::BuildOfAnotherNamespace {
-            namespace_id: namespace_id.clone(),
-            planned_namespace_id: planned_namespace_id.clone(),
-        })
+        Err(CoreError::InvalidBuild(format!(
+            "it planned from a manifest of namespace `{planned_namespace_id}`, not `{namespace_id}`"
+        )))
     }
 }
 

@@ -53,13 +53,15 @@ pub(crate) fn refusal_from_publication_error(error: CoreError) -> Result<Install
 /// Returns `invalid_request` when `object_keys`, the keys of the segments
 /// that one list of a build result lists, has a key twice, which a result
 /// that a build made never has.
-pub(crate) fn ensure_segments_listed_once(
+pub(crate) fn validate_segments_listed_once(
     object_keys: impl IntoIterator<Item = String>,
 ) -> Result<()> {
     let mut listed = BTreeSet::new();
     for object_key in object_keys {
         if !listed.insert(object_key.clone()) {
-            return Err(CoreError::BuildListsSegmentTwice { object_key });
+            return Err(CoreError::InvalidBuild(format!(
+                "it lists segment `{object_key}` twice"
+            )));
         }
     }
     Ok(())
