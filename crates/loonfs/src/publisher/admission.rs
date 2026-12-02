@@ -416,7 +416,7 @@ mod tests {
                 source_after_seq: loonfs_types::CommitSeq(3),
                 source_through_seq: loonfs_types::CommitSeq(7),
                 covered_ranges: Vec::new(),
-                conflicts: Vec::new(),
+                conflict_report: Vec::new(),
             },
             loonfs_types::CommitSeq(3),
             std::collections::BTreeMap::from([(

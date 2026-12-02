@@ -273,7 +273,7 @@ async fn maximum_requests_encode_within_the_admitted_estimate() {
                     source_after_seq: CommitSeq(MAX_PUBLIC_INTEGER - 1),
                     source_through_seq: CommitSeq(MAX_PUBLIC_INTEGER),
                     covered_ranges: Vec::new(),
-                    conflicts: Vec::new(),
+                    conflict_report: Vec::new(),
                 },
                 CommitSeq(MAX_PUBLIC_INTEGER - 1),
                 (0..operation_count)
@@ -397,7 +397,7 @@ fn a_merges_bound_includes_the_layouts_of_its_proofs() {
                 source_after_seq: CommitSeq(3),
                 source_through_seq: CommitSeq(7),
                 covered_ranges: Vec::new(),
-                conflicts: Vec::new(),
+                conflict_report: Vec::new(),
             },
             CommitSeq(3),
             BTreeMap::from([(
@@ -430,7 +430,7 @@ fn a_merge_records_bound_counts_its_conflict_report() {
         source_after_seq: CommitSeq(3),
         source_through_seq: CommitSeq(7),
         covered_ranges: Vec::new(),
-        conflicts: Vec::new(),
+        conflict_report: Vec::new(),
     };
     let version = loonfs_types::MergeConflictVersion {
         path: AbsolutePath::parse(format!("/{}", "a".repeat(200))).expect("path"),
@@ -444,17 +444,17 @@ fn a_merge_records_bound_counts_its_conflict_report() {
         }),
     };
     let with = MergeRecord {
-        conflicts: vec![loonfs_types::MergeConflict::Content(
-            loonfs_types::MergeTargetConflict {
+        conflict_report: MergeRecord::encode_conflict_report(&[
+            loonfs_types::MergeConflict::Content(loonfs_types::MergeTargetConflict {
                 inode_id: InodeId::generate(CommitSeq(4), std::num::NonZeroU32::MIN),
                 base: Some(version.clone()),
                 source: Some(version.clone()),
                 target: Some(version),
-            },
-        )],
+            }),
+        ]),
         ..without.clone()
     };
-    let encoded = 1 + "conflicts".len() + conflict_report_cbor_bytes(&with.conflicts);
+    let encoded = 1 + "conflict_report".len() + 3 + with.conflict_report.len();
     assert!(merge_bytes(&with) > merge_bytes(&without));
     assert!(
         merge_bytes(&with) - merge_bytes(&without) >= encoded,

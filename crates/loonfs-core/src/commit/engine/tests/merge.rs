@@ -28,7 +28,7 @@ fn merge(after_seq: u64, through_seq: u64) -> MergeRecord {
         source_after_seq: CommitSeq(after_seq),
         source_through_seq: CommitSeq(through_seq),
         covered_ranges: Vec::new(),
-        conflicts: Vec::new(),
+        conflict_report: Vec::new(),
     }
 }
 
@@ -669,7 +669,7 @@ async fn merge_a_forks_file() -> (tempfile::TempDir, MergedFile) {
             source_after_seq: fork_point_seq,
             source_through_seq: written.committed_seq,
             covered_ranges: Vec::new(),
-            conflicts: Vec::new(),
+            conflict_report: Vec::new(),
         },
         fork_point_seq,
         BTreeMap::from([(0, inode_id)]),

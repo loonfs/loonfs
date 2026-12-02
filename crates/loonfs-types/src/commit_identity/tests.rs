@@ -89,7 +89,7 @@ fn a_merge_fingerprint_covers_the_merge_record_and_matches_the_spec_example() {
         source_after_seq: CommitSeq(418),
         source_through_seq: CommitSeq(425),
         covered_ranges: Vec::new(),
-        conflicts: Vec::new(),
+        conflict_report: Vec::new(),
     };
     let input = MergeFingerprintInput {
         namespace_id: &namespace_id,
@@ -139,18 +139,20 @@ fn a_merge_fingerprint_leaves_out_the_conflict_report_and_the_covered_ranges() {
         source_after_seq: CommitSeq(418),
         source_through_seq: CommitSeq(425),
         covered_ranges: Vec::new(),
-        conflicts: Vec::new(),
+        conflict_report: Vec::new(),
     };
     let reported = MergeRecord {
-        conflicts: vec![crate::MergeConflict::Content(crate::MergeTargetConflict {
-            inode_id: crate::ROOT_INODE_ID,
-            base: None,
-            source: Some(crate::MergeConflictVersion {
-                path: AbsolutePath::parse("/a.txt").expect("path"),
-                revision: None,
-            }),
-            target: None,
-        })],
+        conflict_report: MergeRecord::encode_conflict_report(&[crate::MergeConflict::Content(
+            crate::MergeTargetConflict {
+                inode_id: crate::ROOT_INODE_ID,
+                base: None,
+                source: Some(crate::MergeConflictVersion {
+                    path: AbsolutePath::parse("/a.txt").expect("path"),
+                    revision: None,
+                }),
+                target: None,
+            },
+        )]),
         ..merge.clone()
     };
     let covering = MergeRecord {

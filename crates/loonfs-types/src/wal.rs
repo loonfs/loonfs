@@ -437,13 +437,34 @@ pub struct MergeRecord {
     /// rebase's new fork and the range has a replay commit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub covered_ranges: Vec<ForkRange>,
-    /// The changes that a replay commit left out, as its conflict report. A
-    /// merge's record has none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub conflicts: Vec<crate::MergeConflict>,
+    /// A replay commit's conflict report, which lists the changes that the
+    /// replay commit left out: the bytes of the JSON array that the merge
+    /// API returns as the commit's conflicts. The stored format doesn't
+    /// define the report's shape, and only the code that returns the report
+    /// reads the bytes (see [`Self::conflicts`]). A merge's record has none.
+    #[serde(default, with = "serde_bytes", skip_serializing_if = "Vec::is_empty")]
+    pub conflict_report: Vec<u8>,
 }
 
 impl MergeRecord {
+    /// Encodes a replay commit's conflict report for
+    /// [`Self::conflict_report`]. An empty report has no bytes.
+    pub fn encode_conflict_report(conflicts: &[crate::MergeConflict]) -> Vec<u8> {
+        if conflicts.is_empty() {
+            return Vec::new();
+        }
+        serde_json::to_vec(conflicts)
+            .expect("a conflict report of paths, IDs, and integers should encode as JSON")
+    }
+
+    /// Decodes the record's conflict report.
+    pub fn conflicts(&self) -> Result<Vec<crate::MergeConflict>, serde_json::Error> {
+        if self.conflict_report.is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_slice(&self.conflict_report)
+    }
+
     /// Returns every range of fork commits that the merge covers: its own
     /// source's range, and then each of `covered_ranges`.
     pub fn ranges(&self) -> impl Iterator<Item = ForkRange> + '_ {
@@ -641,15 +662,6 @@ struct WalObjectDocument {
     /// readers ignore their content.
     #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
     padding: Option<Vec<u8>>,
-}
-
-/// Returns the number of bytes that a conflict report takes in a WAL
-/// record's CBOR encoding, without the field name.
-pub fn conflict_report_cbor_bytes(conflicts: &[crate::MergeConflict]) -> usize {
-    let mut encoded = Vec::new();
-    into_writer(conflicts, &mut encoded)
-        .expect("a conflict report of paths, IDs, and integers should encode as CBOR");
-    encoded.len()
 }
 
 pub(crate) fn encode_wal_payload_cbor(

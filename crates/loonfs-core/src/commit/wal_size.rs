@@ -3,8 +3,8 @@
 use crate::path::write::CommitIntent;
 use crate::storage::inline_content::InlineContent;
 use loonfs_types::format::wal::{
-    cbor_map_bytes, cbor_string_bytes, conflict_report_cbor_bytes, ForkRange, MergeRecord,
-    WalCommitDelta, WalInlineContent, MAX_WAL_OBJECT_BYTES,
+    cbor_map_bytes, cbor_string_bytes, ForkRange, MergeRecord, WalCommitDelta, WalInlineContent,
+    MAX_WAL_OBJECT_BYTES,
 };
 use loonfs_types::{
     AbsolutePath, AccessRight, ActorId, CommitId, ContentRef, FilesystemOperation, MergeConflict,
@@ -260,11 +260,11 @@ pub(crate) fn commit_fields_bytes(
 /// ranges of other forks that it covers and a replay commit's conflict
 /// report.
 fn merge_bytes(merge: &MergeRecord) -> usize {
-    let conflicts_bytes = if merge.conflicts.is_empty() {
+    let conflicts_bytes = if merge.conflict_report.is_empty() {
         0
     } else {
-        cbor_string_bytes("conflicts".len())
-            .saturating_add(conflict_report_cbor_bytes(&merge.conflicts))
+        cbor_string_bytes("conflict_report".len())
+            .saturating_add(cbor_string_bytes(merge.conflict_report.len()))
     };
     (cbor_string_bytes("merge".len()) + fork_range_bytes(&merge.source_namespace_id))
         .saturating_add(covered_ranges_bytes(&merge.covered_ranges))
@@ -304,12 +304,16 @@ fn fork_range_bytes(source_namespace_id: &NamespaceId) -> usize {
 /// running bound. The entries added up this way bound at least what
 /// [`merge_bytes`] counts for the whole report.
 pub(crate) fn conflict_bytes(conflict: &MergeConflict, first: bool) -> usize {
+    // The report is one byte string. Each entry counts as a report of that
+    // entry alone, whose two brackets cover the entry's comma in the whole
+    // report.
     let field_bytes = if first {
-        cbor_string_bytes("conflicts".len())
+        cbor_string_bytes("conflict_report".len()).saturating_add(cbor_string_bytes(0))
     } else {
         0
     };
-    field_bytes.saturating_add(conflict_report_cbor_bytes(std::slice::from_ref(conflict)))
+    let entry = MergeRecord::encode_conflict_report(std::slice::from_ref(conflict));
+    field_bytes.saturating_add(entry.len())
 }
 
 pub(crate) fn estimated_wal_record_bytes(

@@ -468,7 +468,7 @@ fn a_merge_record_covers_at_least_one_commit_of_another_namespace() {
         source_after_seq: own.source_after_seq,
         source_through_seq: own.source_through_seq,
         covered_ranges: covered.to_vec(),
-        conflicts: Vec::new(),
+        conflict_report: Vec::new(),
     };
     let inverted = "`source_after_seq` must be below `source_through_seq`";
     let committing = "the source is the committing namespace";
@@ -531,8 +531,9 @@ fn a_merge_record_covers_at_least_one_commit_of_another_namespace() {
 
 /// Checks that a replay commit's merge record round-trips its conflict
 /// report, with a revision flattened into one version, and that the
-/// report adds its field name and [`conflict_report_cbor_bytes`] to the
-/// encoded payload. A conflict with an unknown field is rejected.
+/// report adds its field name and one byte string to the encoded payload.
+/// A record whose report has a member that this build doesn't define still
+/// decodes, and only the read of the report fails.
 #[test]
 fn a_merge_record_round_trips_its_conflict_report() {
     let without = MergeRecord {
@@ -540,7 +541,7 @@ fn a_merge_record_round_trips_its_conflict_report() {
         source_after_seq: CommitSeq(4),
         source_through_seq: CommitSeq(9),
         covered_ranges: Vec::new(),
-        conflicts: Vec::new(),
+        conflict_report: Vec::new(),
     };
     let version = |path: &str| crate::MergeConflictVersion {
         path: crate::AbsolutePath::parse(path).expect("path"),
@@ -562,10 +563,13 @@ fn a_merge_record_round_trips_its_conflict_report() {
             revision: None,
         }),
     })];
+    let report = MergeRecord::encode_conflict_report(&conflicts);
     let with = MergeRecord {
-        conflicts: conflicts.clone(),
+        conflict_report: report.clone(),
         ..without.clone()
     };
+    assert_eq!(with.conflicts().expect("decode the report"), conflicts);
+    assert_eq!(without.conflicts().expect("no report"), Vec::new());
     let payload = |merge: &MergeRecord| {
         let mut payload = inline_wal_object(&[0]);
         commits_mut(&mut payload)[0].merge = Some(merge.clone());
@@ -580,15 +584,30 @@ fn a_merge_record_round_trips_its_conflict_report() {
             .expect("encode the payload")
             .len()
     };
+    // The field name takes one header byte, and a byte string of this
+    // length takes three.
+    assert!((256..65_536).contains(&report.len()), "{}", report.len());
     assert_eq!(
         payload_bytes(&with) - payload_bytes(&without),
-        1 + "conflicts".len() + conflict_report_cbor_bytes(&conflicts)
+        1 + "conflict_report".len() + 3 + report.len()
     );
 
-    let mut value = serde_json::to_value(&conflicts[0]).expect("conflict as JSON");
-    value["unknown"] = serde_json::json!(1);
-    let error = serde_json::from_value::<crate::MergeConflict>(value)
-        .expect_err("a conflict with an unknown field");
+    let mut value = serde_json::to_value(&conflicts).expect("the report as JSON");
+    value[0]["unknown"] = serde_json::json!(1);
+    let newer = MergeRecord {
+        conflict_report: serde_json::to_vec(&value).expect("encode"),
+        ..without.clone()
+    };
+    let encoded =
+        encode_wal_object_envelope_zstd(payload(&newer)).expect("encode the replay commit");
+    let decoded = decode_wal_object_envelope_zstd(&encoded.into_bytes()).expect("decode");
+    let stored = decoded.payload().records()[0]
+        .merge
+        .as_ref()
+        .expect("merge record");
+    let error = stored
+        .conflicts()
+        .expect_err("a report with a member that this build doesn't define");
     assert!(error.to_string().contains("unknown field"), "{error}");
 }
 
