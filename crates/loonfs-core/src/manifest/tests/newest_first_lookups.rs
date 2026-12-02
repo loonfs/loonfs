@@ -325,7 +325,7 @@ async fn newest_first_lookups_return_what_the_combination_of_every_run_returns()
         .iter()
         .filter(|run| {
             run.segments.iter().any(|family_segments| {
-                family_segments.family == ApiMetadataRowFamily::Revisions
+                family_segments.family == ApiMetadataRowFamily::FileRevisions
                     && !family_segments.segments.is_empty()
             })
         })
@@ -525,7 +525,7 @@ async fn false_positive_keys(
         let admitting = delta_segments_admitting(
             &fixture.store,
             verified,
-            ApiMetadataRowFamily::DirentryBinds,
+            ApiMetadataRowFamily::DirentryBindings,
             &lookup_keys::direntry_bind_prefix(fixture.docs, name),
             &lookup_keys::direntry_bind_probe(fixture.docs, name),
         )
@@ -536,7 +536,7 @@ async fn false_positive_keys(
         let admitting = delta_segments_admitting(
             &fixture.store,
             verified,
-            ApiMetadataRowFamily::Revisions,
+            ApiMetadataRowFamily::FileRevisions,
             &lookup_keys::revision_prefix(*inode_id),
             &lookup_keys::revision_probe(*inode_id),
         )

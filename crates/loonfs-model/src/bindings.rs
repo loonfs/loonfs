@@ -28,7 +28,7 @@ impl MetadataState {
         name_key: &NameKey,
         seq: CommitSeq,
     ) -> Option<&DirentryBindingRecord> {
-        self.direntry_binds
+        self.direntry_bindings
             .iter()
             .filter(|row| {
                 row.parent_inode_id == parent_inode_id
@@ -45,7 +45,7 @@ impl MetadataState {
         child_inode_id: InodeId,
         seq: CommitSeq,
     ) -> Option<&DirentryBindingRecord> {
-        self.direntry_binds
+        self.direntry_bindings
             .iter()
             .filter(|row| row.child_inode_id == child_inode_id && row.committed_seq <= seq)
             .max_by_key(|row| row.position())
@@ -77,7 +77,7 @@ impl MetadataState {
     pub(crate) fn verify_bindings(&self, seq: CommitSeq) -> Result<()> {
         let mut by_slot = BTreeMap::new();
         let mut by_child = BTreeMap::new();
-        for row in &self.direntry_binds {
+        for row in &self.direntry_bindings {
             if let Some(value) = self
                 .slot_value(row.parent_inode_id, &row.name_key, seq)
                 .filter(|value| value.is_bound())

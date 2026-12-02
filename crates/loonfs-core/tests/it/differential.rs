@@ -1950,7 +1950,7 @@ fn core_listing(
     seq: CommitSeq,
 ) -> Vec<ListingEntry> {
     let name_keys: BTreeSet<&NameKey> = core
-        .direntry_binds()
+        .direntry_bindings()
         .iter()
         .filter(|row| row.parent_inode_id == parent_inode_id)
         .map(|row| &row.name_key)
@@ -2133,7 +2133,7 @@ fn normalize_core(state: &CoreMetadataState) -> NormalizedMetadata {
     (
         state.inodes().iter().map(core_inode).collect(),
         state
-            .direntry_binds()
+            .direntry_bindings()
             .iter()
             .filter(|row| row.is_binding_event())
             .map(core_binding)
@@ -2232,7 +2232,7 @@ fn normalize_core(state: &CoreMetadataState) -> NormalizedMetadata {
 fn normalize_model(state: &ModelMetadataState) -> NormalizedMetadata {
     let ModelMetadataState {
         inodes,
-        direntry_binds,
+        direntry_bindings,
         revisions,
         subtree_tombstones,
         attribute_revisions,
@@ -2240,7 +2240,7 @@ fn normalize_model(state: &ModelMetadataState) -> NormalizedMetadata {
     } = state;
     (
         inodes.iter().map(model_inode).collect(),
-        direntry_binds.iter().map(model_binding).collect(),
+        direntry_bindings.iter().map(model_binding).collect(),
         revisions
             .iter()
             .map(|revision| NormalizedRevision {

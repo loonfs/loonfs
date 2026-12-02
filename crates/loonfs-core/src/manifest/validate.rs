@@ -376,17 +376,17 @@ fn validate_run_index_parity(
                 .map(|descriptor| descriptor.row_count)
                 .fold(0u64, u64::saturating_add);
             match family_segments.family {
-                MetadataRowFamily::DirentryBinds => direntry_bind_rows = rows,
-                MetadataRowFamily::DirentryChildBinds => direntry_child_bind_rows = rows,
+                MetadataRowFamily::DirentryBindings => direntry_bind_rows = rows,
+                MetadataRowFamily::DirentryBindingsByChild => direntry_child_bind_rows = rows,
                 MetadataRowFamily::Commits => commit_rows = rows,
                 MetadataRowFamily::CommitReceipts => commit_receipt_rows = rows,
-                MetadataRowFamily::Revisions
+                MetadataRowFamily::FileRevisions
                 | MetadataRowFamily::Inodes
                 | MetadataRowFamily::Tombstones
                 | MetadataRowFamily::Trash
                 | MetadataRowFamily::ContentLayouts
-                | MetadataRowFamily::Attributes
-                | MetadataRowFamily::Access
+                | MetadataRowFamily::AttributesRevisions
+                | MetadataRowFamily::AccessRevisions
                 | MetadataRowFamily::Merges => {}
             }
         }
@@ -506,15 +506,17 @@ pub(super) fn validate_direntry_child_bind_index(
         })
         .collect::<Vec<_>>();
     let mut direntry_child_bind_rows = direntry_child_bind_rows.iter().collect::<Vec<_>>();
-    direntry_bind_rows
-        .sort_by_cached_key(|row| row.row_key_for_family(MetadataRowFamily::DirentryChildBinds));
-    direntry_child_bind_rows
-        .sort_by_cached_key(|row| row.row_key_for_family(MetadataRowFamily::DirentryChildBinds));
+    direntry_bind_rows.sort_by_cached_key(|row| {
+        row.row_key_for_family(MetadataRowFamily::DirentryBindingsByChild)
+    });
+    direntry_child_bind_rows.sort_by_cached_key(|row| {
+        row.row_key_for_family(MetadataRowFamily::DirentryBindingsByChild)
+    });
 
     if direntry_bind_rows != direntry_child_bind_rows {
         return Err(ManifestLoadError::SegmentDescriptorMismatch {
             object_key: object_key.to_owned(),
-            message: "direntry_child_binds index does not match canonical direntry_binds"
+            message: "direntry_bindings_by_child index does not match canonical direntry_bindings"
                 .to_owned(),
         });
     }
@@ -529,11 +531,11 @@ pub(super) fn validate_revision_rows_have_unique_keys(
 ) -> Result<(), ManifestLoadError> {
     let mut seen = BTreeSet::new();
     for row in rows {
-        let row_key = row.row_key_for_family(MetadataRowFamily::Revisions);
+        let row_key = row.row_key_for_family(MetadataRowFamily::FileRevisions);
         if !seen.insert(row_key.clone()) {
             return Err(ManifestLoadError::DuplicateRevisionRow {
                 object_key: object_key.to_owned(),
-                family: MetadataRowFamily::Revisions,
+                family: MetadataRowFamily::FileRevisions,
                 row_key,
             });
         }

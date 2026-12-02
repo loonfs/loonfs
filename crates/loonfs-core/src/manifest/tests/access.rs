@@ -39,19 +39,19 @@ fn the_compaction_keeps_a_latest_empty_revision() {
     builder.push_access_revision(access_record(1, 3, &[AccessRight::Read], true));
     builder.push_access_revision(cleared.clone());
     let mut rows_by_family = BTreeMap::from([(
-        ApiMetadataRowFamily::Access,
-        manifest_rows_for_family(&builder.build(), ApiMetadataRowFamily::Access),
+        ApiMetadataRowFamily::AccessRevisions,
+        manifest_rows_for_family(&builder.build(), ApiMetadataRowFamily::AccessRevisions),
     )]);
 
     compact_rows_with_retention(
-        MetadataFamilyGroup::Access,
+        MetadataFamilyGroup::AccessRevisions,
         &mut rows_by_family,
         CommitSeq(9),
     )
     .expect("compact access");
 
     assert_eq!(
-        rows_by_family.remove(&ApiMetadataRowFamily::Access),
+        rows_by_family.remove(&ApiMetadataRowFamily::AccessRevisions),
         Some(vec![MetadataRow::AccessRevision(cleared)])
     );
 }
@@ -84,7 +84,7 @@ async fn a_published_segment_answers_at_the_sequence_the_read_asks_for() {
     .expect("build segments");
     let access_segments = segments
         .iter()
-        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::Access)
+        .find(|family_segments| family_segments.family == ApiMetadataRowFamily::AccessRevisions)
         .expect("the fold writes the access family")
         .segments
         .clone();

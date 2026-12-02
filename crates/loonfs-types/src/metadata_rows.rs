@@ -21,12 +21,12 @@ pub enum MetadataRowFamily {
     /// within each edge, for path resolution and directory listings. Besides
     /// the binding events, each bound file edge has a summary row for every
     /// revision of the file.
-    DirentryBinds,
+    DirentryBindings,
     /// Re-indexes the binding events by child, newest first within each
     /// edge, for parent discovery.
-    DirentryChildBinds,
+    DirentryBindingsByChild,
     /// Stores file revisions newest-first within each inode.
-    Revisions,
+    FileRevisions,
     /// Stores set and revoke events used to determine active subtree
     /// tombstones, newest first within each root.
     Tombstones,
@@ -44,12 +44,12 @@ pub enum MetadataRowFamily {
     ///
     /// Attributes are read only in this order, so the family has no secondary
     /// index and requires no cross-family parity check.
-    Attributes,
+    AttributesRevisions,
     /// Stores inode access revisions newest-first.
     ///
     /// Access rows are read only in this order, so the family has no
     /// secondary index and requires no cross-family parity check.
-    Access,
+    AccessRevisions,
     /// Indexes the namespace's merges by the fork that each one applied,
     /// newest first within each fork, derived from the commits' merge
     /// records.
@@ -60,16 +60,16 @@ impl MetadataRowFamily {
     /// Every row family in serialized declaration order.
     pub const ALL: [Self; 12] = [
         Self::Inodes,
-        Self::DirentryBinds,
-        Self::DirentryChildBinds,
-        Self::Revisions,
+        Self::DirentryBindings,
+        Self::DirentryBindingsByChild,
+        Self::FileRevisions,
         Self::Tombstones,
         Self::Trash,
         Self::CommitReceipts,
         Self::Commits,
         Self::ContentLayouts,
-        Self::Attributes,
-        Self::Access,
+        Self::AttributesRevisions,
+        Self::AccessRevisions,
         Self::Merges,
     ];
 
@@ -77,16 +77,16 @@ impl MetadataRowFamily {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Inodes => "inodes",
-            Self::DirentryBinds => "direntry_binds",
-            Self::DirentryChildBinds => "direntry_child_binds",
-            Self::Revisions => "revisions",
+            Self::DirentryBindings => "direntry_bindings",
+            Self::DirentryBindingsByChild => "direntry_bindings_by_child",
+            Self::FileRevisions => "file_revisions",
             Self::Tombstones => "tombstones",
             Self::Trash => "trash",
             Self::CommitReceipts => "commit_receipts",
             Self::Commits => "commits",
             Self::ContentLayouts => "content_layouts",
-            Self::Attributes => "attributes",
-            Self::Access => "access",
+            Self::AttributesRevisions => "attributes_revisions",
+            Self::AccessRevisions => "access_revisions",
             Self::Merges => "merges",
         }
     }
@@ -100,7 +100,7 @@ pub enum MetadataFamilyGroup {
     /// Directory bindings, their child index, and unbinds.
     Bindings,
     /// File revisions.
-    Revisions,
+    FileRevisions,
     /// Inodes.
     Inodes,
     /// Tombstones.
@@ -113,37 +113,37 @@ pub enum MetadataFamilyGroup {
     /// Lists the objects that store each chain.
     ContentLayouts,
     /// Attributes.
-    Attributes,
+    AttributesRevisions,
     /// Access rows.
-    Access,
+    AccessRevisions,
 }
 
 impl MetadataFamilyGroup {
     /// Every family group in serialized declaration order.
     pub const ALL: [Self; 9] = [
         Self::Bindings,
-        Self::Revisions,
+        Self::FileRevisions,
         Self::Inodes,
         Self::Tombstones,
         Self::Trash,
         Self::Commits,
         Self::ContentLayouts,
-        Self::Attributes,
-        Self::Access,
+        Self::AttributesRevisions,
+        Self::AccessRevisions,
     ];
 
     /// Returns the snake-case name used in durable keys and serialized values.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Bindings => "bindings",
-            Self::Revisions => "revisions",
+            Self::FileRevisions => "file_revisions",
             Self::Inodes => "inodes",
             Self::Tombstones => "tombstones",
             Self::Trash => "trash",
             Self::Commits => "commits",
             Self::ContentLayouts => "content_layouts",
-            Self::Attributes => "attributes",
-            Self::Access => "access",
+            Self::AttributesRevisions => "attributes_revisions",
+            Self::AccessRevisions => "access_revisions",
         }
     }
 
@@ -151,10 +151,10 @@ impl MetadataFamilyGroup {
     pub const fn families(self) -> &'static [MetadataRowFamily] {
         match self {
             Self::Bindings => &[
-                MetadataRowFamily::DirentryBinds,
-                MetadataRowFamily::DirentryChildBinds,
+                MetadataRowFamily::DirentryBindings,
+                MetadataRowFamily::DirentryBindingsByChild,
             ],
-            Self::Revisions => &[MetadataRowFamily::Revisions],
+            Self::FileRevisions => &[MetadataRowFamily::FileRevisions],
             Self::Inodes => &[MetadataRowFamily::Inodes],
             Self::Tombstones => &[MetadataRowFamily::Tombstones],
             Self::Trash => &[MetadataRowFamily::Trash],
@@ -164,8 +164,8 @@ impl MetadataFamilyGroup {
                 MetadataRowFamily::Merges,
             ],
             Self::ContentLayouts => &[MetadataRowFamily::ContentLayouts],
-            Self::Attributes => &[MetadataRowFamily::Attributes],
-            Self::Access => &[MetadataRowFamily::Access],
+            Self::AttributesRevisions => &[MetadataRowFamily::AttributesRevisions],
+            Self::AccessRevisions => &[MetadataRowFamily::AccessRevisions],
         }
     }
 }

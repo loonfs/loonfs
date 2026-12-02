@@ -258,7 +258,7 @@ impl ProjectedWalTail {
         MetadataState::from_rows(
             rows().flat_map(MetadataState::inodes).cloned().collect(),
             rows()
-                .flat_map(MetadataState::direntry_binds)
+                .flat_map(MetadataState::direntry_bindings)
                 .cloned()
                 .collect(),
             rows().flat_map(MetadataState::revisions).cloned().collect(),

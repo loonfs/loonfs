@@ -16,7 +16,7 @@ use std::mem::size_of;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataState {
     pub(super) inodes: Vec<InodeRecord>,
-    pub(super) direntry_binds: Vec<DirentryBindingRecord>,
+    pub(super) direntry_bindings: Vec<DirentryBindingRecord>,
     pub(super) revisions: Vec<RevisionRecord>,
     pub(super) subtree_tombstones: Vec<SubtreeTombstoneRecord>,
     pub(super) commit_receipts: Vec<CommitReceiptRecord>,
@@ -187,7 +187,7 @@ impl MetadataState {
     )]
     pub(crate) fn from_rows(
         inodes: Vec<InodeRecord>,
-        direntry_binds: Vec<DirentryBindingRecord>,
+        direntry_bindings: Vec<DirentryBindingRecord>,
         revisions: Vec<RevisionRecord>,
         subtree_tombstones: Vec<SubtreeTombstoneRecord>,
         commit_receipts: Vec<CommitReceiptRecord>,
@@ -198,7 +198,7 @@ impl MetadataState {
     ) -> Self {
         let mut state = Self {
             inodes,
-            direntry_binds,
+            direntry_bindings,
             revisions,
             subtree_tombstones,
             commit_receipts,
@@ -229,8 +229,8 @@ impl MetadataState {
         &self.inodes
     }
 
-    pub fn direntry_binds(&self) -> &[DirentryBindingRecord] {
-        &self.direntry_binds
+    pub fn direntry_bindings(&self) -> &[DirentryBindingRecord] {
+        &self.direntry_bindings
     }
 
     pub fn revisions(&self) -> &[RevisionRecord] {
@@ -275,7 +275,7 @@ impl MetadataState {
     /// row vectors reserved, what the rows own, and the at-head indexes.
     pub fn decoded_bytes(&self) -> usize {
         self.inodes.capacity() * size_of::<InodeRecord>()
-            + self.direntry_binds.capacity() * size_of::<DirentryBindingRecord>()
+            + self.direntry_bindings.capacity() * size_of::<DirentryBindingRecord>()
             + self.revisions.capacity() * size_of::<RevisionRecord>()
             + self.subtree_tombstones.capacity() * size_of::<SubtreeTombstoneRecord>()
             + self.commit_receipts.capacity() * size_of::<CommitReceiptRecord>()
@@ -306,7 +306,7 @@ impl MetadataState {
     pub(crate) fn push_direntry_binding_record(&mut self, record: DirentryBindingRecord) {
         self.indexes.record_binding(&record);
         self.record_row_weight(record.heap_bytes());
-        self.direntry_binds.push(record);
+        self.direntry_bindings.push(record);
     }
 
     pub(crate) fn push_revision_record(&mut self, record: RevisionRecord) {
@@ -404,7 +404,7 @@ fn metadata_row_count(state: &MetadataState) -> usize {
     state
         .inodes
         .len()
-        .saturating_add(state.direntry_binds.len())
+        .saturating_add(state.direntry_bindings.len())
         .saturating_add(state.revisions.len())
         .saturating_add(state.subtree_tombstones.len())
         .saturating_add(state.commit_receipts.len())
@@ -422,7 +422,7 @@ fn metadata_row_heap_bytes(state: &MetadataState) -> usize {
             .fold(0, usize::saturating_add)
     }
     total(&state.inodes)
-        .saturating_add(total(&state.direntry_binds))
+        .saturating_add(total(&state.direntry_bindings))
         .saturating_add(total(&state.revisions))
         .saturating_add(total(&state.subtree_tombstones))
         .saturating_add(total(&state.commit_receipts))

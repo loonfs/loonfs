@@ -117,7 +117,7 @@ async fn directory_pages_read_no_child_inode_or_revision_rows() {
             .cloned()
             .collect();
     assert!(child_inode_keys.len() >= 6);
-    let revision_keys = family_keys(&store, &namespace_id, MetadataRowFamily::Revisions).await;
+    let revision_keys = family_keys(&store, &namespace_id, MetadataRowFamily::FileRevisions).await;
     assert!(revision_keys.len() >= 6);
     // A child inode segment's key range can include the directory's own ID,
     // and a Bloom filter false positive can make the directory's own lookup
@@ -200,13 +200,13 @@ fn spread_tree(
 }
 
 /// Checks that a cold page of a recursive listing sends at most one GET of
-/// data blocks to each `direntry_binds` segment.
+/// data blocks to each `direntry_bindings` segment.
 ///
 /// The tree has 4,368 directories (16 subdirectories in each directory,
 /// three levels deep) and 5,000 files spread over the deepest ones, so a
 /// page of 1,000 entries scans about 470 directories one after another. The tree is committed in
 /// path order in batches of 500 operations, each folded, and then compacted,
-/// so one `direntry_binds` segment is too large to fetch whole and the page
+/// so one `direntry_bindings` segment is too large to fetch whole and the page
 /// reads it in refills. If a refill stopped at the end of each directory's
 /// rows, the scan of the next directory would fetch the next block alone, so
 /// the page would send one GET for each block of that segment that it
@@ -286,7 +286,7 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
         .expect("compact");
     assert!(report.compaction_units > 0);
     assert_eq!(report.outcome, MetadataMaintenanceOutcome::CaughtUp);
-    // Each `direntry_binds` segment's data blocks end where its filter
+    // Each `direntry_bindings` segment's data blocks end where its filter
     // and index blocks start.
     let data_ends: std::collections::BTreeMap<String, u64> =
         loonfs_core::test_support::namespace_store(&store, &namespace_id)
@@ -297,7 +297,7 @@ async fn a_cold_recursive_page_sends_at_most_one_data_get_to_each_segment() {
             .runs
             .iter()
             .flat_map(|run| &run.segments)
-            .filter(|segment| segment.family == MetadataRowFamily::DirentryBinds)
+            .filter(|segment| segment.family == MetadataRowFamily::DirentryBindings)
             .map(|segment| {
                 (
                     metadata_segment_object_key(segment),

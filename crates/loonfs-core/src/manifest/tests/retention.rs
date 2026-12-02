@@ -2998,7 +2998,7 @@ async fn a_compaction_above_the_base_keeps_the_rows_that_shadow_it() {
     assert!(
         group
             .families()
-            .contains(&ApiMetadataRowFamily::DirentryBinds),
+            .contains(&ApiMetadataRowFamily::DirentryBindings),
         "this test is about the binding families, got {group:?}"
     );
     let input_runs = runs_newest_first(before.manifest.payload())
@@ -3055,7 +3055,7 @@ async fn a_compaction_above_the_base_keeps_the_rows_that_shadow_it() {
     assert!(
         after
             .metadata_state
-            .direntry_binds()
+            .direntry_bindings()
             .iter()
             .any(|binding| !binding.is_bound()),
         "the cancelling row must survive the compaction"
@@ -3085,7 +3085,7 @@ async fn repeated_churn_under_small_budgets_leaves_one_base_run_per_group() {
         ..MetadataRunPolicy::default()
     };
 
-    let group = group_containing(ApiMetadataRowFamily::DirentryBinds);
+    let group = group_containing(ApiMetadataRowFamily::DirentryBindings);
     for cycle in 0..4u64 {
         for file in 0..4u64 {
             crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)

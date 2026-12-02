@@ -301,7 +301,7 @@ async fn snapshot_views_with_and_without_an_expiry_keep_missing_segments_corrupt
         .runs
         .iter()
         .flat_map(|run| &run.segments)
-        .find(|segment| segment.family == MetadataRowFamily::DirentryBinds)
+        .find(|segment| segment.family == MetadataRowFamily::DirentryBindings)
         .expect("direntry segment");
     store
         .delete(&keys::metadata_segment_object_key(segment))
@@ -393,7 +393,7 @@ async fn snapshot_views_with_and_without_an_expiry_report_their_deleted_snapshot
         .runs
         .iter()
         .flat_map(|run| &run.segments)
-        .find(|segment| segment.family == MetadataRowFamily::DirentryBinds)
+        .find(|segment| segment.family == MetadataRowFamily::DirentryBindings)
         .expect("direntry segment");
     store
         .delete(&keys::metadata_segment_object_key(segment))

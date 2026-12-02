@@ -132,13 +132,13 @@ where
         for (descriptor, row_set) in family_segments.segments.iter().zip(loaded_segments) {
             let rows: Vec<MetadataRow> = row_set.rows().cloned().collect();
             match family_segments.family {
-                MetadataRowFamily::DirentryBinds => {
+                MetadataRowFamily::DirentryBindings => {
                     direntry_bind_rows.extend(rows.iter().cloned());
                 }
-                MetadataRowFamily::DirentryChildBinds => {
+                MetadataRowFamily::DirentryBindingsByChild => {
                     direntry_child_bind_rows.extend(rows.iter().cloned());
                 }
-                MetadataRowFamily::Revisions => {
+                MetadataRowFamily::FileRevisions => {
                     revision_rows.extend(rows.iter().cloned());
                 }
                 _ => {}
@@ -233,13 +233,13 @@ pub(crate) fn append_rows_to_metadata(
         match family {
             MetadataRowFamily::Inodes => metadata_state
                 .push_inode(row_decode::inode_from_manifest_row(row.clone()).map_err(mismatch)?),
-            MetadataRowFamily::DirentryBinds => metadata_state.push_direntry_binding(
+            MetadataRowFamily::DirentryBindings => metadata_state.push_direntry_binding(
                 row_decode::direntry_binding_from_manifest_row(row.clone()).map_err(mismatch)?,
             ),
-            MetadataRowFamily::DirentryChildBinds => {
+            MetadataRowFamily::DirentryBindingsByChild => {
                 row_decode::direntry_binding_from_manifest_row(row.clone()).map_err(mismatch)?;
             }
-            MetadataRowFamily::Revisions => metadata_state.push_revision(
+            MetadataRowFamily::FileRevisions => metadata_state.push_revision(
                 row_decode::revision_from_manifest_row(row.clone()).map_err(mismatch)?,
             ),
             MetadataRowFamily::Tombstones => metadata_state.push_subtree_tombstone(
@@ -263,10 +263,10 @@ pub(crate) fn append_rows_to_metadata(
             ),
             MetadataRowFamily::Commits => metadata_state
                 .push_commit(row_decode::commit_from_manifest_row(row.clone()).map_err(mismatch)?),
-            MetadataRowFamily::Attributes => metadata_state.push_attributes_revision(
+            MetadataRowFamily::AttributesRevisions => metadata_state.push_attributes_revision(
                 row_decode::attributes_revision_from_manifest_row(row.clone()).map_err(mismatch)?,
             ),
-            MetadataRowFamily::Access => metadata_state.push_access_revision(
+            MetadataRowFamily::AccessRevisions => metadata_state.push_access_revision(
                 row_decode::access_revision_from_manifest_row(row.clone()).map_err(mismatch)?,
             ),
         }

@@ -46,7 +46,7 @@ impl MetadataIndexes {
             indexes.record_inode(inode);
         }
 
-        for binding in &state.direntry_binds {
+        for binding in &state.direntry_bindings {
             indexes.record_binding(binding);
         }
 
@@ -182,7 +182,7 @@ impl MetadataIndexes {
             DirentryBindingRecord::position,
         );
         // The child index stores binding events alone, like the durable
-        // `direntry_child_binds` family.
+        // `direntry_bindings_by_child` family.
         if record.is_binding_event() {
             replace_if_newer(
                 &mut self.latest_binding_by_child,

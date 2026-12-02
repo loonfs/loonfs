@@ -8,7 +8,7 @@ use super::*;
 use crate::segment::block_memo::SessionBlockMemo;
 use loonfs_types::format::segment_blocks::index_blocks_for_key_range;
 
-const FAMILY: ApiMetadataRowFamily = ApiMetadataRowFamily::DirentryBinds;
+const FAMILY: ApiMetadataRowFamily = ApiMetadataRowFamily::DirentryBindings;
 
 /// Writes `rows` into one segment whose data blocks close at
 /// `block_target_bytes` decoded, and returns the segment with its index.

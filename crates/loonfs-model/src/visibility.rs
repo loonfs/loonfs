@@ -112,7 +112,7 @@ impl MetadataState {
         seq: CommitSeq,
     ) -> Result<Vec<ListedEntry<'_>>> {
         let name_keys: BTreeSet<&NameKey> = self
-            .direntry_binds
+            .direntry_bindings
             .iter()
             .filter(|row| row.parent_inode_id == parent_inode_id)
             .map(|row| &row.name_key)

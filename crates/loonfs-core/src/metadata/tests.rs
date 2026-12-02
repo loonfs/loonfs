@@ -249,8 +249,8 @@ fn bind_direntry_replay_uses_persisted_name_key() {
         }],
     );
 
-    assert_eq!(applied.direntry_binds().len(), 1);
-    let bind = &applied.direntry_binds()[0];
+    assert_eq!(applied.direntry_bindings().len(), 1);
+    let bind = &applied.direntry_bindings()[0];
     assert_eq!(bind.name_key.as_str(), "persisted-key");
     assert_eq!(
         bind.display_name().expect("bound value").as_str(),
@@ -938,7 +938,7 @@ fn churned_binding_state_rebuilt() -> MetadataState {
     let incremental = churned_binding_state();
     MetadataState::from_rows(
         incremental.inodes().to_vec(),
-        incremental.direntry_binds().to_vec(),
+        incremental.direntry_bindings().to_vec(),
         incremental.revisions().to_vec(),
         incremental.subtree_tombstones().to_vec(),
         incremental.commit_receipts().to_vec(),
@@ -1067,7 +1067,7 @@ async fn view_binding_lookups_match_a_row_scan_at_every_seq() {
         ],
     );
     let mut all_rows = tail.clone();
-    for binding in overlay.direntry_binds() {
+    for binding in overlay.direntry_bindings() {
         all_rows.push_direntry_binding_record(binding.clone());
     }
     let base = crate::wal::ProjectedWalTail::from_rows(tail);
@@ -1130,7 +1130,7 @@ fn has_visible_children_sees_through_unbinds() {
     let emptied = state_from_rows(
         state.inodes().to_vec(),
         [
-            state.direntry_binds().to_vec(),
+            state.direntry_bindings().to_vec(),
             vec![unbound(dir, "doc.txt", InodeId(2), InodeKind::File, 3, 0)],
         ]
         .concat(),

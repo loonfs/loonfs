@@ -333,12 +333,12 @@ async fn rows_of<S: ObjectStore + ?Sized>(
 /// The families that store rows by inode, and the bindings.
 const INODE_FAMILIES: [ApiMetadataRowFamily; 7] = [
     ApiMetadataRowFamily::Inodes,
-    ApiMetadataRowFamily::Revisions,
-    ApiMetadataRowFamily::Attributes,
-    ApiMetadataRowFamily::Access,
+    ApiMetadataRowFamily::FileRevisions,
+    ApiMetadataRowFamily::AttributesRevisions,
+    ApiMetadataRowFamily::AccessRevisions,
     ApiMetadataRowFamily::Tombstones,
-    ApiMetadataRowFamily::DirentryBinds,
-    ApiMetadataRowFamily::DirentryChildBinds,
+    ApiMetadataRowFamily::DirentryBindings,
+    ApiMetadataRowFamily::DirentryBindingsByChild,
 ];
 
 /// One inode's state at `seq`: its inode row, and its newest revision,
@@ -375,7 +375,7 @@ fn visible_metadata(state: &MetadataState, inode_ids: &[InodeId], seq: CommitSeq
     while let Some((path, directory)) = directories.pop() {
         lines.push(format!("{path} {}", inode_state(state, directory, seq)));
         let name_keys = state
-            .direntry_binds()
+            .direntry_bindings()
             .iter()
             .filter(|row| row.parent_inode_id == directory)
             .map(|row| &row.name_key)
@@ -511,9 +511,9 @@ async fn a_deletion_in_the_trash_keeps_every_row_while_an_expired_one_loses_its_
     let after = rows_of(&store, &namespace_id, &kept).await;
     for family in [
         ApiMetadataRowFamily::Inodes,
-        ApiMetadataRowFamily::Revisions,
-        ApiMetadataRowFamily::Attributes,
-        ApiMetadataRowFamily::Access,
+        ApiMetadataRowFamily::FileRevisions,
+        ApiMetadataRowFamily::AttributesRevisions,
+        ApiMetadataRowFamily::AccessRevisions,
         ApiMetadataRowFamily::Tombstones,
     ] {
         assert_eq!(
@@ -713,9 +713,9 @@ async fn nested_deletions_expire_in_order_and_lose_their_rows_in_order() {
     let inner_before = owned_rows_of(&before, &inner);
     for family in [
         ApiMetadataRowFamily::Inodes,
-        ApiMetadataRowFamily::Revisions,
-        ApiMetadataRowFamily::DirentryBinds,
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::FileRevisions,
+        ApiMetadataRowFamily::DirentryBindings,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
     ] {
         assert!(
             !inner_before[&family].is_empty(),
@@ -814,10 +814,13 @@ async fn compact_the_bindings_of_an_expired_deletion<S: ObjectStore>(
     )
     .await;
     let rows = owned_rows(store, namespace_id, &gone[1..]).await;
-    assert_eq!(rows[&ApiMetadataRowFamily::DirentryChildBinds], Vec::new());
+    assert_eq!(
+        rows[&ApiMetadataRowFamily::DirentryBindingsByChild],
+        Vec::new()
+    );
     for family in [
         ApiMetadataRowFamily::Inodes,
-        ApiMetadataRowFamily::Revisions,
+        ApiMetadataRowFamily::FileRevisions,
     ] {
         assert!(
             !rows[&family].is_empty(),
@@ -1143,7 +1146,7 @@ async fn a_compaction_whose_kept_inode_walk_reaches_its_limit_skips_hidden_row_r
         .committed_seq;
     advance_floor_through(&store, &namespace_id, deletion_seq, &context).await;
     let before =
-        rows_of(&store, &namespace_id, &[a]).await[&ApiMetadataRowFamily::Revisions].clone();
+        rows_of(&store, &namespace_id, &[a]).await[&ApiMetadataRowFamily::FileRevisions].clone();
     assert_eq!(before.len(), 1, "the basis has the hidden revision");
 
     let current = crate::test_support::namespace_store(&store, &namespace_id)
@@ -1154,7 +1157,7 @@ async fn a_compaction_whose_kept_inode_walk_reaches_its_limit_skips_hidden_row_r
         &store,
         &namespace_id,
         MetadataRunPolicy::default(),
-        &whole_group_spec(&current, MetadataFamilyGroup::Revisions),
+        &whole_group_spec(&current, MetadataFamilyGroup::FileRevisions),
     )
     .await;
     assert_matches!(
@@ -1163,7 +1166,7 @@ async fn a_compaction_whose_kept_inode_walk_reaches_its_limit_skips_hidden_row_r
             if skipped == [loonfs_types::MetadataSkippedWork::ExpiredRowRemovalWalkLimit]
     );
     assert_eq!(
-        rows_of(&store, &namespace_id, &[a]).await[&ApiMetadataRowFamily::Revisions],
+        rows_of(&store, &namespace_id, &[a]).await[&ApiMetadataRowFamily::FileRevisions],
         before,
         "the compaction keeps the hidden revision"
     );
@@ -1201,7 +1204,7 @@ async fn a_compaction_unit_reads_each_slot_index_segment_at_most_twice() {
             .expect("load the current manifest");
         let slot_index = segment_keys(
             &runs_newest_first(current.payload()),
-            ApiMetadataRowFamily::DirentryBinds,
+            ApiMetadataRowFamily::DirentryBindings,
         );
         let mut fixture =
             crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context);
@@ -1292,9 +1295,9 @@ async fn a_delta_only_compaction_keeps_an_expired_deletions_rows() {
     let after = rows_of(&store, &namespace_id, &hidden).await;
     for family in [
         ApiMetadataRowFamily::Inodes,
-        ApiMetadataRowFamily::Revisions,
-        ApiMetadataRowFamily::DirentryBinds,
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::FileRevisions,
+        ApiMetadataRowFamily::DirentryBindings,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
     ] {
         assert!(!before[&family].is_empty(), "{family:?} had hidden rows");
         assert_eq!(after[&family], Vec::new(), "{family:?} keeps no hidden row");
@@ -1347,7 +1350,7 @@ async fn a_kept_inode_filter_over_its_byte_limit_still_removes_hidden_rows() {
     let context = writer_at("writer-1", 5_000);
     let (_, a) = expire_old(&store, &namespace_id, &context).await;
     assert_eq!(
-        rows_of(&store, &namespace_id, &[a]).await[&ApiMetadataRowFamily::Revisions].len(),
+        rows_of(&store, &namespace_id, &[a]).await[&ApiMetadataRowFamily::FileRevisions].len(),
         1,
         "the basis has the hidden revision"
     );
@@ -1355,13 +1358,13 @@ async fn a_kept_inode_filter_over_its_byte_limit_still_removes_hidden_rows() {
         .load_current_manifest()
         .await
         .expect("load the current manifest");
-    let hidden_revision = family_rows(&store, &namespace_id, ApiMetadataRowFamily::Revisions)
+    let hidden_revision = family_rows(&store, &namespace_id, ApiMetadataRowFamily::FileRevisions)
         .await
         .into_iter()
         .find(|row| matches!(row, MetadataRow::FileRevision(record) if record.inode_id == a))
         .expect("the hidden revision");
     let policy = MetadataRunPolicy::default();
-    let group = MetadataFamilyGroup::Revisions;
+    let group = MetadataFamilyGroup::FileRevisions;
     // 200 million rows take the whole 64 MiB at about 2.7 bits per row.
     for inode_rows in [None, Some(200_000_000)] {
         let mut basis = super::super::metadata_basis_from_manifest(&store, None, &current).segments;
@@ -1420,7 +1423,7 @@ async fn a_kept_inode_filter_over_its_byte_limit_still_removes_hidden_rows() {
         .await
         .expect("compact")
         .expect("not cancelled");
-        let walked = segment_keys(&runs, ApiMetadataRowFamily::DirentryBinds);
+        let walked = segment_keys(&runs, ApiMetadataRowFamily::DirentryBindings);
         let walk_reads = store
             .take_gets()
             .iter()
@@ -1594,13 +1597,13 @@ async fn kept_inode_filter_and_walk_reads(
         .await
         .expect("load the current manifest");
     let basis = super::super::metadata_basis_from_manifest(store, None, &current).segments;
-    let slot_index = segment_keys(&basis.scan_runs, ApiMetadataRowFamily::DirentryBinds);
+    let slot_index = segment_keys(&basis.scan_runs, ApiMetadataRowFamily::DirentryBindings);
     store.reset();
     let filter = load_kept_inode_filter(
         &basis,
         namespace_id,
         &MetadataCompactionSpec::new(
-            MetadataFamilyGroup::Revisions,
+            MetadataFamilyGroup::FileRevisions,
             vec![RunNo(0)],
             0,
             CompactionPlacement::Base {
@@ -1763,7 +1766,7 @@ async fn a_group_compacted_after_the_trash_still_removes_an_expired_deletions_ro
             &crate::test_support::writer_at("test-writer", 0),
         ),
         &[
-            MetadataFamilyGroup::Revisions,
+            MetadataFamilyGroup::FileRevisions,
             MetadataFamilyGroup::Inodes,
             MetadataFamilyGroup::Bindings,
         ],
@@ -1773,9 +1776,9 @@ async fn a_group_compacted_after_the_trash_still_removes_an_expired_deletions_ro
     let after = rows_of(&store, &namespace_id, &hidden).await;
     for family in [
         ApiMetadataRowFamily::Inodes,
-        ApiMetadataRowFamily::Revisions,
-        ApiMetadataRowFamily::DirentryBinds,
-        ApiMetadataRowFamily::DirentryChildBinds,
+        ApiMetadataRowFamily::FileRevisions,
+        ApiMetadataRowFamily::DirentryBindings,
+        ApiMetadataRowFamily::DirentryBindingsByChild,
     ] {
         assert!(!before[&family].is_empty(), "{family:?} had hidden rows");
         assert_eq!(after[&family], Vec::new(), "{family:?} keeps no hidden row");
@@ -1848,12 +1851,12 @@ async fn walk<S: ObjectStore + ?Sized>(
 async fn base_compactions_of_two_groups_around_an_expiry_leave_the_reads_unchanged() {
     for (stale, fresh) in [
         (
-            MetadataFamilyGroup::Revisions,
+            MetadataFamilyGroup::FileRevisions,
             MetadataFamilyGroup::Bindings,
         ),
         (
             MetadataFamilyGroup::Bindings,
-            MetadataFamilyGroup::Revisions,
+            MetadataFamilyGroup::FileRevisions,
         ),
     ] {
         let temp = tempdir().expect("tempdir");
@@ -1921,13 +1924,13 @@ async fn base_compactions_of_two_groups_around_an_expiry_leave_the_reads_unchang
         // removed them.
         let rows = rows_of(&store, &namespace_id, &[x]).await;
         let (stale_family, fresh_family) = match stale {
-            MetadataFamilyGroup::Revisions => (
-                ApiMetadataRowFamily::Revisions,
-                ApiMetadataRowFamily::DirentryBinds,
+            MetadataFamilyGroup::FileRevisions => (
+                ApiMetadataRowFamily::FileRevisions,
+                ApiMetadataRowFamily::DirentryBindings,
             ),
             _ => (
-                ApiMetadataRowFamily::DirentryBinds,
-                ApiMetadataRowFamily::Revisions,
+                ApiMetadataRowFamily::DirentryBindings,
+                ApiMetadataRowFamily::FileRevisions,
             ),
         };
         assert!(!rows[&stale_family].is_empty(), "{stale:?} keeps its rows");

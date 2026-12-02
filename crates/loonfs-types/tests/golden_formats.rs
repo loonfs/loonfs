@@ -1524,8 +1524,8 @@ fn metadata_row_family_wire_tags_are_pinned() {
         tags,
         [
             "\"inodes\"",
-            "\"direntry_binds\"",
-            "\"direntry_child_binds\"",
+            "\"direntry_bindings\"",
+            "\"direntry_bindings_by_child\"",
             "\"revisions\"",
             "\"tombstones\"",
             "\"trash\"",
@@ -3401,18 +3401,18 @@ fn binding_index_blocks_pin_both_slot_values_and_key_orders() {
     use loonfs_types::format::segment_blocks::SegmentBlocksBuilder;
     for (family, fixture) in [
         (
-            MetadataRowFamily::DirentryBinds,
-            "sst_block_data_direntry_binds.v1.bin",
+            MetadataRowFamily::DirentryBindings,
+            "sst_block_data_direntry_bindings.v1.bin",
         ),
         (
-            MetadataRowFamily::DirentryChildBinds,
-            "sst_block_data_direntry_child_binds.v1.bin",
+            MetadataRowFamily::DirentryBindingsByChild,
+            "sst_block_data_direntry_bindings_by_child.v1.bin",
         ),
     ] {
         let mut rows: Vec<MetadataRow> = sample_binding_rows()
             .into_iter()
             .filter(|row| {
-                family == MetadataRowFamily::DirentryBinds
+                family == MetadataRowFamily::DirentryBindings
                     || matches!(row, MetadataRow::DirentryBinding(binding) if binding.is_binding_event())
             })
             .collect();
