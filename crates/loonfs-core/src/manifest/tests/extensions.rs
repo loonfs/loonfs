@@ -836,7 +836,7 @@ async fn an_install_whose_new_segment_fails_a_check_is_refused_and_puts_nothing(
         let expected = match case {
             NewSegment::Missing => InstallRefusal::OutputMissing { object_key },
             NewSegment::OtherChecksum => InstallRefusal::OutputChecksumMismatch { object_key },
-            NewSegment::NoTimestamp => InstallRefusal::OutputWithoutTimestamp { object_key },
+            NewSegment::NoTimestamp => InstallRefusal::OutputNoProviderTimestamp { object_key },
             NewSegment::TooOld => InstallRefusal::OutputTooOld {
                 oldest_written_at_ms: WRITTEN_AT_MS,
                 now_ms: NOW_MS,

@@ -233,10 +233,10 @@ mod tests {
             );
         }
         let repeating = [
-            InstallRefusal::OutputWithoutTimestamp {
+            InstallRefusal::OutputNoProviderTimestamp {
                 object_key: "segment".to_owned(),
             },
-            InstallRefusal::InvalidCandidate {
+            InstallRefusal::InvalidManifest {
                 message: "candidate".to_owned(),
             },
         ];
@@ -332,7 +332,7 @@ mod tests {
             .expect_err("the refusal ends the wait");
         assert_eq!(error.code, "server_error");
         assert!(
-            error.message.contains("OutputWithoutTimestamp"),
+            error.message.contains("OutputNoProviderTimestamp"),
             "the error states the refusal: {}",
             error.message
         );

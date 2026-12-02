@@ -2397,7 +2397,7 @@ async fn an_install_refuses_an_output_that_its_head_does_not_show_written() {
         let expected = match head {
             Head::Missing => crate::InstallRefusal::OutputMissing { object_key },
             Head::OtherChecksum => crate::InstallRefusal::OutputChecksumMismatch { object_key },
-            Head::NoTimestamp => crate::InstallRefusal::OutputWithoutTimestamp { object_key },
+            Head::NoTimestamp => crate::InstallRefusal::OutputNoProviderTimestamp { object_key },
         };
         // Every output has the same metadata here except the deleted one, so
         // the first refusal that a response shows is the expected one.
@@ -2543,7 +2543,7 @@ async fn an_install_whose_candidate_readers_refuse_is_refused() {
     let outcome = finalize_streaming_compaction(&fixture, &built.spec, &built.input, &result).await;
     assert_matches!(
         outcome,
-        CompactionUnitOutcome::Refused(crate::InstallRefusal::InvalidCandidate { message })
+        CompactionUnitOutcome::Refused(crate::InstallRefusal::InvalidManifest { message })
             if message.contains("duplicate metadata segment id")
     );
     assert_eq!(
