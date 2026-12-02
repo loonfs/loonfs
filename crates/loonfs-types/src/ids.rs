@@ -285,14 +285,14 @@ string_id! {
 pub const MAX_WRITER_ID_BYTES: usize = 256;
 
 string_id! {
-    /// The label of a writer, which a manifest's writer block records when the
+    /// The ID of a writer, which a manifest's writer block records when the
     /// writer claims a namespace.
     ///
-    /// A host that builds its writer ID with `WriterId::generate` adds an ID
-    /// that it generates at start, such as `srv_3s0drmj8em84yb4mnetqkz2j0x`,
-    /// to a label, so each run of the host has its own writer ID. An embedded
-    /// caller can supply the whole writer ID instead, and then two runs can
-    /// use the same writer ID.
+    /// A server adds an ID that it generates at start, such as
+    /// `srv_3s0drmj8em84yb4mnetqkz2j0x`, to a label that its operator sets,
+    /// so each run of the server has its own writer ID. An embedded caller
+    /// can supply the whole writer ID instead, and then two runs can use the
+    /// same writer ID.
     WriterId,
     error = WriterIdValidationError,
     validate = |value: &str| {

@@ -90,47 +90,50 @@ pub struct MetadataRunRef {
     pub segments: Vec<MetadataSegmentRef>,
 }
 
-/// Reference to one immutable metadata segment in a namespace manifest.
+/// A reference to one metadata segment in a namespace manifest.
 ///
 /// See [control and manifest payloads](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MetadataSegmentRef {
-    /// Namespace that stores the segment. This may be a fork source.
+    /// The namespace that stores the segment, which can be the namespace
+    /// that a fork was taken from.
     pub owner_namespace_id: NamespaceId,
-    /// Immutable segment id used in the durable object key.
+    /// The segment's ID, which is part of the segment's object key.
     pub segment_id: MetadataSegmentId,
     /// The full-object checksum that the store keeps for the segment object,
     /// in the store's algorithm, so a read of the whole segment can be
     /// checked against it.
     pub checksum: Checksum,
-    /// Row schema and lookup ordering encoded in this segment.
+    /// The family of the segment's rows, which sets their schema and their
+    /// order.
     pub family: MetadataRowFamily,
-    /// Version of the segment's block layout.
+    /// The version of the segment's block layout.
     pub encoding: u32,
-    /// Number of row payloads in the segment, used for validation and planning.
+    /// The number of rows in the segment.
     pub row_count: u64,
-    /// Inclusive least durable row key; the segment is corrupt if decoded rows disagree.
+    /// The least row key in the segment. A segment whose decoded rows
+    /// disagree with this key is corrupt.
     pub min_row_key: String,
-    /// Inclusive greatest durable row key; range planning skips disjoint segments.
+    /// The greatest row key in the segment. A read skips a segment whose
+    /// keys are all outside the range that it reads.
     pub max_row_key: String,
-    /// Location and verification data for the segment index block.
-    ///
-    /// Segments have no footer, so readers begin with this handle.
+    /// Where the segment's index block is and how to verify it. A segment has
+    /// no footer, so a reader starts from this handle.
     pub index_block: BlockHandle,
-    /// Where the segment's bloom filter block lives and how to verify it.
+    /// Where the segment's Bloom filter block is and how to verify it.
     pub filter_block: BlockHandle,
-    /// The filter block's stored bytes inlined as hex, present when the
-    /// filter is small (small delta runs). Point lookups consult it to skip
-    /// the segment without any object fetch; `filter_block` still names and
-    /// verifies the same bytes, so the inline copy must decode byte-for-byte
-    /// identical (same length and CRC32C) or the manifest is corrupt.
+    /// The filter block's stored bytes as hex. It's present when the filter
+    /// is small, as in a small delta run, so that a point lookup can skip the
+    /// segment without a request. `filter_block` describes the same bytes,
+    /// and a manifest whose inline copy doesn't have that length and CRC32C
+    /// is corrupt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub filter_inline: Option<String>,
-    /// Where the segment's extent filter lives and how to verify it. Present
-    /// exactly when `family` is `content_layouts`.
+    /// Where the segment's extent filter is and how to verify it. It's
+    /// present exactly when `family` is `content_layouts`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub extent_filter_block: Option<BlockHandle>,

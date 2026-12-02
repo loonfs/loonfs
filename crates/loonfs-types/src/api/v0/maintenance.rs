@@ -171,8 +171,8 @@ pub struct InstallRequest {
     pub build: InstallBuild,
 }
 
-/// A build result, as `Namespace::build_compaction_unit` and `GrepWorker::build` in the embedded
-/// runtime return it.
+/// A build result, which a builder makes outside the namespace's writer and an `install` job
+/// installs.
 ///
 /// The result records the manifest that the build planned from, its inputs and its outputs. A
 /// compaction unit's result also records the tier that the build planned its output for. A
