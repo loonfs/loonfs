@@ -4,7 +4,9 @@
 //! and the install checks the result against the writer's newest manifest.
 
 use loonfs::engine::InstallRefusal;
-use loonfs::{Build, ErrorCode, InstallOutcome, LoonFs, Namespace, ReadOnly, Writable};
+use loonfs::{
+    Build, ErrorCode, ExecutionBudget, InstallOutcome, LoonFs, Namespace, ReadOnly, Writable,
+};
 use loonfs_objectstore::keys::{
     boundary, build_result, metadata_manifest_object, metadata_manifest_prefix,
     metadata_segment_object_key, metadata_segment_prefix,
@@ -16,7 +18,9 @@ use loonfs_test_support::stores::{
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
 use loonfs_types::{ChecksumAlgorithm, NamespaceId};
 use std::assert_matches;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Duration;
 
 type Recorded = Arc<RecordingStore<Arc<MemoryStore>>>;
 
@@ -231,7 +235,7 @@ async fn a_builder_writes_its_result_and_the_writers_runtime_reads_and_installs_
 
     let reader = fixture.writer.read_only().namespace(&fixture.namespace_id);
     fixture.writer_store.reset();
-    let read = reader.get_build(&build_id).await.expect("read the result");
+    let (read, _permit) = reader.get_build(&build_id).await.expect("read the result");
     assert_eq!(read, build);
     assert_matches!(
         fixture.writer_store.take().as_slice(),
@@ -245,6 +249,55 @@ async fn a_builder_writes_its_result_and_the_writers_runtime_reads_and_installs_
 
     let installed = fixture.session.install(read).await.expect("install");
     assert_matches!(installed, InstallOutcome::Installed { .. });
+    fixture.writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a read of a build result returns with a compaction permit
+/// that its caller keeps, so on a runtime with one compaction permit a
+/// second read sends no GET until the first's caller drops the permit.
+#[tokio::test]
+async fn a_read_of_a_result_keeps_a_compaction_permit_until_its_caller_drops_it() {
+    let fixture = fixture("result-permit").await;
+    let build = fixture.build().await;
+    let build_id = fixture
+        .builder
+        .put_build(&build)
+        .await
+        .expect("write the result");
+    let budget = ExecutionBudget::builder()
+        .max_concurrent_compactions(NonZeroUsize::MIN)
+        .build();
+    let host_store = Arc::new(RecordingStore::new(
+        fixture.store.clone(),
+        KeyPredicate::any(),
+    ));
+    let host = LoonFs::builder_with_store(host_store.clone(), loonfs::Context::Service)
+        .read_only()
+        .execution_budget(budget.clone())
+        .build()
+        .await
+        .expect("host")
+        .namespace(&fixture.namespace_id);
+
+    let (first, permit) = host.get_build(&build_id).await.expect("the first read");
+    host_store.reset();
+    let second = tokio::spawn({
+        let (host, build_id) = (host.clone(), build_id.clone());
+        async move { host.get_build(&build_id).await }
+    });
+    loonfs_test_support::clock::bounded(Duration::from_secs(30), async {
+        while budget.stats().compactions_waiting == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the second read waits for a permit");
+    assert_eq!(budget.stats().compactions_running, 1);
+    assert!(host_store.take().is_empty(), "a waiting read sends no GET");
+
+    drop(permit);
+    let (again, _permit) = second.await.expect("join").expect("the second read");
+    assert_eq!(again, first);
     fixture.writer.shutdown().await.expect("shutdown");
 }
 

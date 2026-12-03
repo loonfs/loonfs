@@ -121,7 +121,8 @@ async fn a_read_returns_the_build_that_a_builder_wrote_and_refuses_any_other_obj
 }
 
 /// Checks that a collection keeps a build result that is younger than the
-/// grace window and an unrecognized key under the results' prefix, and
+/// grace window and the unrecognized keys under the results' prefix, one
+/// of which has a result's suffix on a name that isn't a build ID, and
 /// deletes a result that is older, whether an install published it or not,
 /// after which a read of it returns `build_not_found`.
 #[tokio::test]
@@ -141,11 +142,14 @@ async fn a_collection_deletes_a_build_result_by_its_age() {
         .await
         .expect("install");
     assert_matches!(published.value, crate::InstallTurnOutcome::Published { .. });
-    let unrecognized = format!("{}hint.json", build_result_prefix(&namespace_id));
-    store
-        .put_if_absent(&unrecognized, Bytes::from_static(b"{}"))
-        .await
-        .expect("unrecognized key");
+    let unrecognized = ["hint.json", "hint.json.zst"]
+        .map(|name| format!("{}{name}", build_result_prefix(&namespace_id)));
+    for key in &unrecognized {
+        store
+            .put_if_absent(key, Bytes::from_static(b"{}"))
+            .await
+            .expect("unrecognized key");
+    }
 
     let report = builds
         .gc(&context(GC_GRACE_WINDOW_MS + 1).clock())
@@ -162,6 +166,7 @@ async fn a_collection_deletes_a_build_result_by_its_age() {
         .await
         .expect("collection");
     assert_eq!(report.deleted.build_results, 2, "{report:?}");
+    assert_eq!(report.retained.unrecognized_key, 2, "{report:?}");
     for build_id in [&installed, &never_installed] {
         assert_eq!(
             builds
@@ -172,9 +177,7 @@ async fn a_collection_deletes_a_build_result_by_its_age() {
             ErrorCode::BuildNotFound
         );
     }
-    assert!(store
-        .head(&unrecognized)
-        .await
-        .expect("unrecognized")
-        .is_some());
+    for key in &unrecognized {
+        assert!(store.head(key).await.expect("unrecognized").is_some());
+    }
 }

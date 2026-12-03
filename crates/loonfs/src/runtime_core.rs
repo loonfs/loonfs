@@ -197,6 +197,12 @@ impl RuntimeCore {
         self.inner.execution_budget.compaction_permit().await
     }
 
+    /// Waits for a compaction permit that a read of a build result returns
+    /// to its caller.
+    pub(crate) async fn owned_compaction_permit(&self) -> loonfs_core::OwnedBudgetPermit {
+        self.inner.execution_budget.owned_compaction_permit().await
+    }
+
     /// Waits for a collection permit from the execution budget.
     pub(crate) async fn collection_permit(&self) -> BudgetPermit<'_> {
         self.inner.execution_budget.collection_permit().await

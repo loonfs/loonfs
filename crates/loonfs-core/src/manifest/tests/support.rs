@@ -388,7 +388,7 @@ pub(super) async fn publish_compaction_over_current<S: ObjectStore + Clone>(
     }
     let installed = fixture.namespace().install_in_turn(turn, &verified).await?;
     Ok(CompactionUnitOutcome::installed(
-        &build,
+        build.summary(),
         report,
         &installed.value,
     ))

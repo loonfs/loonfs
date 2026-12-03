@@ -6,7 +6,9 @@ use loonfs_objectstore::keys::{
     build_result_prefix, extensions_prefix, metadata_manifest_prefix, metadata_segment_prefix,
     wal_prefix,
 };
-use loonfs_objectstore::layout::{manifest_no_of, parse_object_key, DurableObjectFamily};
+use loonfs_objectstore::layout::{
+    build_id_of, manifest_no_of, parse_object_key, DurableObjectFamily,
+};
 use loonfs_objectstore::ListedObject;
 use loonfs_types::format::wal::MAX_FENCE_BYTES;
 use loonfs_types::{GcResponse, NamespaceId};
@@ -19,7 +21,8 @@ pub(super) enum CandidateFamily {
     /// The segments of every extension, which the extensions prefix lists.
     ExtensionSegments,
     /// The build results, which no root protects, so a collection deletes
-    /// each of them by its age.
+    /// each of them by its age. A key is a result's only when its name is a
+    /// build ID.
     BuildResults,
 }
 
@@ -41,7 +44,7 @@ impl CandidateFamily {
             Self::WalObjects => loonfs_objectstore::layout::wal_no_of(key).is_some(),
             Self::MetadataSegments => family == DurableObjectFamily::MetadataSegment,
             Self::ExtensionSegments => family == DurableObjectFamily::ExtensionSegment,
-            Self::BuildResults => family == DurableObjectFamily::BuildResult,
+            Self::BuildResults => build_id_of(key).is_some(),
         }
     }
 

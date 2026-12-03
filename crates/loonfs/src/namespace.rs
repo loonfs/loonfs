@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 
 mod builds;
+pub use builds::BuildPermit;
 mod content_preparation;
 mod lifecycle;
 mod maintenance;

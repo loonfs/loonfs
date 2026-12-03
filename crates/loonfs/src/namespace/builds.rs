@@ -12,10 +12,28 @@
 
 use crate::trace::{self, operation_span};
 use crate::{Error, MaintenanceCancellation, Namespace, ReadOnly, Result, Writable};
+use loonfs_core::OwnedBudgetPermit;
 use loonfs_core::{
     Build, CompactionBuildOutcome, CompactionUnitOutcome, InstallOutcome, NamespaceReaderEngine,
 };
 use loonfs_types::BuildId;
+use std::fmt;
+
+/// The compaction permit that [`Namespace::get_build`] took before it read a
+/// build result. The caller keeps it until the result's install returns, and
+/// dropping it returns the permit.
+#[must_use = "dropping the permit lets another install read its result"]
+pub struct BuildPermit {
+    _permit: OwnedBudgetPermit,
+}
+
+impl fmt::Debug for BuildPermit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BuildPermit")
+            .finish_non_exhaustive()
+    }
+}
 
 impl Namespace<ReadOnly> {
     /// Builds one metadata compaction unit of the namespace from its current
@@ -72,19 +90,34 @@ impl Namespace<ReadOnly> {
     }
 
     /// Reads the build result that a builder wrote to the namespace's store
-    /// under `build_id`, with one GET under a read permit.
+    /// under `build_id`, with one GET, and returns it with the compaction
+    /// permit that the read waited for before the GET.
+    ///
+    /// A result's document can be
+    /// [`MAX_BUILD_RESULT_BYTES`](loonfs_types::format::build_result::MAX_BUILD_RESULT_BYTES)
+    /// long, and the
+    /// result stays in memory until its install returns, so the caller keeps
+    /// the permit until then. The runtime's execution budget then limits the
+    /// results that a host keeps in memory at once to its compaction
+    /// permits, as it limits the host's units and builds. With every permit
+    /// taken by an install of the largest result, the host keeps that many
+    /// decoded results, and each read also keeps the result's stored bytes
+    /// and its document until it has decoded them.
     ///
     /// A missing object returns `build_not_found`, as a result does after a
     /// collection deleted it by its age. An object that
     /// doesn't decode as the build result of its key, and a result that
     /// planned from another namespace, return `invalid_request`.
-    pub async fn get_build(&self, build_id: &BuildId) -> Result<Build> {
+    pub async fn get_build(&self, build_id: &BuildId) -> Result<(Build, BuildPermit)> {
         trace::in_operation(
             operation_span!(self.core, "get_build", self.namespace_id),
             async {
                 let store = self.core.namespace_store(&self.namespace_id);
-                let _permit = self.core.read_permit().await;
-                store.get_build(build_id).await.map_err(Error::from)
+                let permit = BuildPermit {
+                    _permit: self.core.owned_compaction_permit().await,
+                };
+                let build = store.get_build(build_id).await?;
+                Ok((build, permit))
             },
         )
         .await

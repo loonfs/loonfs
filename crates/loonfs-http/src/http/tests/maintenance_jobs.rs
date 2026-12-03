@@ -991,6 +991,56 @@ async fn an_install_job_claims_installs_a_builders_unit_and_refuses_it_again() {
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 
+/// Checks that an `install` job keeps the compaction permit of its read of
+/// the result until it returns, so while the job waits for an output's HEAD
+/// the runtime's budget counts one compaction, and none once the job has
+/// returned.
+#[tokio::test]
+async fn an_install_job_keeps_a_compaction_permit_until_it_returns() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::metadata_segment(),
+        OperationSelector::Head,
+    ));
+    let namespace = namespace_id("install-permit");
+    write_delta_runs(store.clone(), &[&namespace]).await;
+    let mut options = test_options(directory.path(), "install-permit");
+    options.grep = GrepHandles::Disabled;
+    let (router, state) = test_app(
+        options,
+        TestAppOptions {
+            store: Some(store.clone()),
+            ..TestAppOptions::default()
+        },
+    )
+    .await
+    .expect("app");
+    let reader = builder(store.clone(), &namespace).await;
+    let build = reader
+        .build_compaction_unit()
+        .await
+        .expect("build")
+        .expect("a compaction unit is due");
+    let build_id = reader.put_build(&build).await.expect("write the result");
+    let running = || state.runtime.execution_budget().stats().compactions_running;
+    assert_eq!(running(), 0);
+
+    store.block_next();
+    let job = tokio::spawn({
+        let (router, namespace) = (router.clone(), namespace.clone());
+        async move { run(&router, &namespace, &install_job(&build_id)).await }
+    });
+    store.wait_until_blocked().await;
+    assert_eq!(running(), 1, "the install has its read's permit");
+    store.release();
+    let (status, installed) = job.await.expect("join");
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(installed["outcome"]["kind"], "installed", "{installed}");
+    assert_eq!(running(), 0);
+    state.runtime.shutdown().await.expect("shutdown writer");
+}
+
 /// Checks that a body that doesn't decode is refused before any store
 /// request, that an object that isn't a build result, a compaction result
 /// without an input run, a result that lists an input run or an output

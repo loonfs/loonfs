@@ -9,7 +9,7 @@ use super::NamespacePublisher;
 use crate::{MaintenanceCancellation, Result};
 use loonfs_core::publish::UnitReport;
 use loonfs_core::{
-    Build, CompactionBuild, CompactionBuildReport, CompactionUnitOutcome, InstallOutcome,
+    Build, CompactionBuildReport, CompactionBuildSummary, CompactionUnitOutcome, InstallOutcome,
     InstallTurnOutcome, VerifiedBuild,
 };
 
@@ -72,14 +72,16 @@ impl NamespacePublisher {
         cancellation: &MaintenanceCancellation,
         confirmation: Confirmation,
     ) -> Result<TurnInstall> {
+        // The record needs the result's summary, so the install keeps no
+        // copy of a result, which can be as large as two manifests.
         let compaction = match &build {
-            Build::Compaction(build) => Some(build.clone()),
+            Build::Compaction(build) => Some(build.summary()),
             Build::Extension(_) => None,
         };
         let installed = self
             .verify_and_install(build, cancellation, confirmation)
             .await;
-        match &compaction {
+        match compaction {
             Some(build) => self.record_compaction_install(build, account, &installed),
             None => self.record_extension_install(&installed),
         }
@@ -146,11 +148,12 @@ impl NamespacePublisher {
         })
     }
 
-    /// Records how the install of `build`, a compaction unit's result, ended,
-    /// with the log line and the compaction metric of a unit.
+    /// Records how the install of the compaction unit's result that `build`
+    /// summarizes ended, with the log line and the compaction metric of a
+    /// unit.
     fn record_compaction_install(
         &self,
-        build: &CompactionBuild,
+        build: CompactionBuildSummary,
         account: InstallAccount,
         installed: &Result<TurnInstall>,
     ) {

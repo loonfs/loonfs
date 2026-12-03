@@ -76,10 +76,11 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
 }
 
 impl CompactionUnitOutcome {
-    /// Returns how a compaction unit that built `build` and wrote `report`
-    /// ended after `turn`, the turn of its install.
+    /// Returns how a compaction unit that built the result that `build`
+    /// summarizes and wrote `report` ended after `turn`, the turn of its
+    /// install.
     pub fn installed(
-        build: &CompactionBuild,
+        build: CompactionBuildSummary,
         report: CompactionBuildReport,
         turn: &InstallTurnOutcome,
     ) -> Self {
@@ -87,12 +88,12 @@ impl CompactionUnitOutcome {
             InstallTurnOutcome::Published { manifest, .. } => Self::Published {
                 group: build.group,
                 manifest: manifest.clone(),
-                input_runs: build.input_runs.len(),
+                input_runs: build.input_runs,
                 rows_read: report.rows_read,
                 rows_written: report.rows_written,
                 input_bytes: report.input_bytes,
                 output_bytes: report.output_bytes,
-                output_segments: build.output_segments.len(),
+                output_segments: build.output_segments,
                 skipped: report.skipped,
             },
             InstallTurnOutcome::Refused(refusal) => Self::Refused(refusal.clone()),
@@ -119,6 +120,22 @@ pub enum CompactionBuildOutcome {
         /// What the build read and wrote.
         report: CompactionBuildReport,
     },
+}
+
+/// What a compaction unit's outcome records of the unit's build result (see
+/// [`CompactionBuild::summary`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactionBuildSummary {
+    group: MetadataFamilyGroup,
+    input_runs: usize,
+    output_segments: usize,
+}
+
+impl CompactionBuildSummary {
+    /// Returns the family group that the build compacted.
+    pub fn group(&self) -> MetadataFamilyGroup {
+        self.group
+    }
 }
 
 /// The result of a compaction unit's build, which an install of the unit
@@ -232,6 +249,16 @@ impl CompactionBuild {
     /// Returns the family group that the build compacted.
     pub fn group(&self) -> MetadataFamilyGroup {
         self.group
+    }
+
+    /// Returns what a unit's outcome records of this result, so an install
+    /// that consumes the result keeps no copy of it for the record.
+    pub fn summary(&self) -> CompactionBuildSummary {
+        CompactionBuildSummary {
+            group: self.group,
+            input_runs: self.input_runs.len(),
+            output_segments: self.output_segments.len(),
+        }
     }
 
     /// Returns the tier that the build planned its output for.

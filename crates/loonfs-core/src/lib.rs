@@ -219,8 +219,9 @@ pub mod publish {
 // Crate-root re-exports used by `loonfs` or required by public return types.
 pub use compaction::{
     refill_iterators, select_next_iterator, CompactionBuild, CompactionBuildOutcome,
-    CompactionBuildReport, CompactionUnitOutcome, InstallRefusal, InstallRefusedError,
-    MaintenanceCancellation, SegmentBlockLoader, SegmentRowIterator, VerifiedCompactionBuild,
+    CompactionBuildReport, CompactionBuildSummary, CompactionUnitOutcome, InstallRefusal,
+    InstallRefusedError, MaintenanceCancellation, SegmentBlockLoader, SegmentRowIterator,
+    VerifiedCompactionBuild,
 };
 pub use diff::DiffPage;
 pub use engine::{Administrator, RuntimeReadContext};

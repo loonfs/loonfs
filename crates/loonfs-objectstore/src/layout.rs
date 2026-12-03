@@ -10,7 +10,7 @@ use crate::keys::{
 };
 use crate::{ObjectStore, Result};
 use loonfs_types::{
-    ContentId, EffectiveLimit, ManifestNo, NamespaceId, PoolId, SpanObjectId, UploadId,
+    BuildId, ContentId, EffectiveLimit, ManifestNo, NamespaceId, PoolId, SpanObjectId, UploadId,
 };
 use std::num::NonZeroU32;
 
@@ -272,6 +272,14 @@ fn upload_id_in(key: &str, family: DurableObjectFamily) -> Option<UploadId> {
         .filter(|parsed| parsed.family() == family)
         .and_then(|parsed| parsed.identifier())
         .and_then(|identifier| UploadId::parse(identifier).ok())
+}
+
+/// Extracts and validates a build identity from the key of its result.
+pub fn build_id_of(key: &str) -> Option<BuildId> {
+    parse_object_key(key)
+        .filter(|parsed| parsed.family() == DurableObjectFamily::BuildResult)
+        .and_then(|parsed| parsed.identifier())
+        .and_then(|identifier| BuildId::parse(identifier).ok())
 }
 
 /// Extracts and validates a content identity from its durable key.

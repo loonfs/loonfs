@@ -78,7 +78,7 @@ struct ExecutionBudgetInner {
     reads: Arc<Permits>,
     publications: Permits,
     folds: Permits,
-    compactions: Permits,
+    compactions: Arc<Permits>,
     collections: Permits,
     max_compaction_input_bytes: NonZeroUsize,
     content_writes: Arc<Permits>,
@@ -225,9 +225,17 @@ impl ExecutionBudget {
         self.inner.folds.acquire().await
     }
 
-    /// Waits for a compaction permit. Every compaction unit takes one.
+    /// Waits for a compaction permit. Every compaction unit takes one, and
+    /// so does a builder's build and its write of the result.
     pub(crate) async fn compaction_permit(&self) -> BudgetPermit<'_> {
         self.inner.compactions.acquire().await
+    }
+
+    /// Waits for a compaction permit, as [`Self::compaction_permit`] does,
+    /// in a form that a caller keeps from its read of a build result until
+    /// the result's install returns.
+    pub(crate) async fn owned_compaction_permit(&self) -> loonfs_core::OwnedBudgetPermit {
+        self.inner.compactions.acquire_owned().await
     }
 
     /// Waits for a collection permit. Every garbage collection of a
@@ -397,7 +405,10 @@ impl ExecutionBudgetBuilder {
                 reads: Arc::new(Permits::new(self.max_concurrent_reads, Some(reads))),
                 publications: Permits::new(self.max_concurrent_publications, Some(publications)),
                 folds: Permits::new(self.max_concurrent_folds, Some(folds)),
-                compactions: Permits::new(self.max_concurrent_compactions, Some(compactions)),
+                compactions: Arc::new(Permits::new(
+                    self.max_concurrent_compactions,
+                    Some(compactions),
+                )),
                 collections: Permits::new(self.max_concurrent_collections, Some(collections)),
                 max_compaction_input_bytes: self.max_compaction_input_bytes,
                 content_writes: Arc::new(Permits::new(
