@@ -10,8 +10,8 @@ use crate::keys::{
 };
 use crate::{ObjectStore, Result};
 use loonfs_types::{
-    BuildId, ContentId, EffectiveLimit, ExtensionSegmentId, ManifestNo, MetadataSegmentId,
-    NamespaceId, PoolId, SpanObjectId, UploadId,
+    BuildId, ContentId, EffectiveLimit, ExtensionName, ExtensionSegmentId, ManifestNo,
+    MetadataSegmentId, NamespaceId, PoolId, SpanObjectId, UploadId,
 };
 use std::num::NonZeroU32;
 
@@ -292,12 +292,13 @@ pub fn metadata_segment_id_of(key: &str) -> Option<MetadataSegmentId> {
 }
 
 /// Extracts and validates an extension segment identity from its durable
-/// key.
+/// key, whose extension name must be valid too.
 pub fn extension_segment_id_of(key: &str) -> Option<ExtensionSegmentId> {
-    parse_object_key(key)
-        .filter(|parsed| parsed.family() == DurableObjectFamily::ExtensionSegment)
-        .and_then(|parsed| parsed.identifier())
-        .and_then(|identifier| ExtensionSegmentId::parse(identifier).ok())
+    let parsed = parse_object_key(key)
+        .filter(|parsed| parsed.family() == DurableObjectFamily::ExtensionSegment)?;
+    // The key is `namespaces/{namespace_id}/extensions/{extension_name}/segments/...`.
+    ExtensionName::parse(key.split('/').nth(3)?).ok()?;
+    ExtensionSegmentId::parse(parsed.identifier()?).ok()
 }
 
 /// Extracts and validates a content identity from its durable key.
@@ -636,6 +637,9 @@ mod tests {
             assert_eq!(super::metadata_segment_id_of(&foreign), None);
             assert_eq!(super::extension_segment_id_of(&foreign), None);
         }
+        let unnamed = extension_key.replace("/extensions/grep/", "/extensions/BAD/");
+        assert!(parse_object_key(&unnamed).is_some());
+        assert_eq!(super::extension_segment_id_of(&unnamed), None);
         assert_eq!(
             content_blob(&pool_id, &content_id),
             format!("pools/{pool_id}/content/{content_id}")

@@ -64,8 +64,9 @@ async fn collect(store: &LocalFsStore, namespace_id: &NamespaceId) -> GcResponse
 
 /// Checks that a collection keeps the extension segments that the current
 /// manifest or a snapshot's manifest lists, and the unrecognized keys under
-/// the extension's prefix, one of which has a segment's suffix on a name
-/// that isn't a segment ID, and deletes an aged segment once no root lists it,
+/// the extensions' prefix (one has a segment's suffix on a name that isn't a
+/// segment ID, and one has a segment's name under a name that no extension
+/// can have), and deletes an aged segment once no root lists it,
 /// including the segments of a tombstone, which lists none.
 #[tokio::test]
 async fn an_extension_segment_goes_once_no_root_lists_it() {
@@ -91,6 +92,7 @@ async fn an_extension_segment_goes_once_no_root_lists_it() {
             "{}hint.sst",
             extension_segment_prefix(&namespace_id, &grep())
         ),
+        orphan_key.replace("/extensions/grep/", "/extensions/BAD/"),
     ];
     for key in &unrecognized {
         store
@@ -126,7 +128,7 @@ async fn an_extension_segment_goes_once_no_root_lists_it() {
     let report = collect(&store, &namespace_id).await;
     assert_eq!(report.deleted.extension_segments, 1, "{report:?}");
     assert!(store.head(&second_key).await.expect("second").is_none());
-    assert_eq!(report.retained.unrecognized_key, 2, "{report:?}");
+    assert_eq!(report.retained.unrecognized_key, 3, "{report:?}");
     for key in &unrecognized {
         assert!(store.head(key).await.expect("unrecognized").is_some());
     }
