@@ -14,10 +14,15 @@ use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
 use crate::namespace::store::NamespaceStore;
 use crate::segment::runs::runs_newest_first;
+use bytes::Bytes;
 use loonfs_objectstore::ObjectStore;
+use loonfs_types::format::build_result::{
+    decode_build_result_json, encode_build_result_json, BuildResultPayload, StoredBuild,
+    MAX_BUILD_RESULT_BYTES,
+};
 use loonfs_types::format::control::ManifestRef;
 use loonfs_types::format::manifest::NamespaceManifestPayload;
-use loonfs_types::{InstallBuild, InstallJobOutcome, NamespaceId};
+use loonfs_types::{BuildId, InstallJobOutcome, NamespaceId};
 
 /// The result of a build, the work of a compaction unit or of an
 /// extension's steps, which an install publishes.
@@ -59,16 +64,16 @@ impl Build {
 }
 
 impl Build {
-    /// Returns the build result that `request`, an `install` job's build
-    /// result, records, or `invalid_request` for a compaction unit's result
+    /// Returns the build result that `stored`, the body of a build result
+    /// object, records, or `invalid_request` for a compaction unit's result
     /// without an input run or an input segment, for a result that lists a
     /// run twice or a segment twice among its inputs or the segments that it
     /// adds, and for an extension's result whose state has
     /// a member of the entry's own (see [`CompactionBuild::from_parts`] and
     /// [`ExtensionBuild::from_parts`]).
-    pub fn from_request(request: InstallBuild) -> Result<Self> {
-        Ok(match request {
-            InstallBuild::Compaction {
+    pub fn from_stored(stored: StoredBuild) -> Result<Self> {
+        Ok(match stored {
+            StoredBuild::Compaction {
                 planned_from,
                 group,
                 planned_tier,
@@ -83,7 +88,7 @@ impl Build {
                 input_segments,
                 output_segments,
             )?),
-            InstallBuild::Extension {
+            StoredBuild::Extension {
                 planned_from,
                 name,
                 started_from_change_no,
@@ -102,8 +107,8 @@ impl Build {
     }
 }
 
-impl From<&Build> for InstallBuild {
-    /// Returns `build` as an `install` job's build result, with no loss.
+impl From<&Build> for StoredBuild {
+    /// Returns `build` as a build result object stores it, with no loss.
     fn from(build: &Build) -> Self {
         match build {
             Build::Compaction(build) => Self::Compaction {
@@ -206,6 +211,70 @@ impl InstallTurnOutcome {
 }
 
 impl<S: ObjectStore> NamespaceStore<S> {
+    /// Writes `build` to this namespace as a build result object under a
+    /// fresh ID, with one put, and returns the ID, which an `install` job
+    /// takes.
+    ///
+    /// A build planned from another namespace's manifest, and a result whose
+    /// document is over [`MAX_BUILD_RESULT_BYTES`], return `invalid_request`
+    /// before any request. No manifest lists the object, so a collection
+    /// deletes it by its age, whether an install read it or not.
+    pub async fn put_build(&self, build: &Build) -> Result<BuildId> {
+        build.ensure_for(&self.namespace_id)?;
+        let build_id = BuildId::generate();
+        let encoded = encode_build_result_json(BuildResultPayload {
+            build_id: build_id.clone(),
+            build: StoredBuild::from(build),
+        })
+        .expect("a build result should encode");
+        // An install refuses a larger document, so no install could read it.
+        if encoded.document_bytes() > MAX_BUILD_RESULT_BYTES {
+            return Err(CoreError::InvalidBuild(format!(
+                "its result is a document of {} bytes, over the limit of {MAX_BUILD_RESULT_BYTES}",
+                encoded.document_bytes()
+            )));
+        }
+        let object_key = loonfs_objectstore::keys::build_result(&self.namespace_id, &build_id);
+        self.store
+            .put_immutable_verified(&object_key, Bytes::from(encoded.into_bytes()))
+            .await
+            .map_err(|error| CoreError::store(&object_key, &error))?;
+        Ok(build_id)
+    }
+
+    /// Reads the build result that a builder wrote to this namespace under
+    /// `build_id`, with one GET.
+    ///
+    /// A missing object returns `build_not_found`. An object that doesn't
+    /// decode as the build result of its key, and a result that
+    /// [`Build::from_stored`] or [`Build::ensure_for`] refuses, return
+    /// `invalid_request`.
+    pub async fn get_build(&self, build_id: &BuildId) -> Result<Build> {
+        let object_key = loonfs_objectstore::keys::build_result(&self.namespace_id, build_id);
+        let body = self
+            .store
+            .get(&object_key, None)
+            .await
+            .map_err(|error| CoreError::store(&object_key, &error))?
+            .ok_or_else(|| CoreError::BuildNotFound {
+                build_id: build_id.clone(),
+            })?;
+        let payload = decode_build_result_json(&body)
+            .map_err(|error| {
+                CoreError::InvalidBuild(format!("its object `{object_key}` is invalid: {error}"))
+            })?
+            .into_payload();
+        if &payload.build_id != build_id {
+            return Err(CoreError::InvalidBuild(format!(
+                "its object `{object_key}` records the ID `{}`",
+                payload.build_id
+            )));
+        }
+        let build = Build::from_stored(payload.build)?;
+        build.ensure_for(&self.namespace_id)?;
+        Ok(build)
+    }
+
     /// Checks that `build` is a build result of this namespace and checks its
     /// outputs with one HEAD request each, before the install's turn in the
     /// writer session's publication lane, and returns the result with the

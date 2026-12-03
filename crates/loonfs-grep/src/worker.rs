@@ -267,8 +267,10 @@ impl<S: ObjectStore + Clone> GrepWorker<S> {
     /// current manifest of `namespace_id` that the worker's read-only
     /// runtime loads, which also serves every other read of the step. It
     /// writes its segments to the worker's store and publishes nothing, so
-    /// it claims nothing and opens no writer session. The namespace's writer
-    /// installs the result with
+    /// it claims nothing and opens no writer session. The caller writes the
+    /// result to the store with
+    /// [`Namespace::put_build`](loonfs::Namespace::put_build), and the
+    /// namespace's writer installs it with
     /// [`Namespace::install`](loonfs::Namespace::install), which refuses it
     /// when grep's entry changed since the manifest that the step read.
     pub async fn build(

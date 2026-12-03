@@ -244,7 +244,9 @@ impl LiveSet {
                             .is_none_or(|number| wal_no_is_unfolded(number, folded_wal_no))
                     })
                 }
-                CandidateFamily::MetadataSegments | CandidateFamily::ExtensionSegments => false,
+                CandidateFamily::MetadataSegments
+                | CandidateFamily::ExtensionSegments
+                | CandidateFamily::BuildResults => false,
             }
     }
 

@@ -139,8 +139,10 @@ pub enum CoreError {
     PrefixForRangedRead,
     /// A build result that no install can publish: it planned from another
     /// namespace's manifest, a compaction unit's result lists no input, a
-    /// result lists a run or a segment twice, or an extension's state has a
-    /// member that core reads. The message says which.
+    /// result lists a run or a segment twice, an extension's state has a
+    /// member that core reads, its object doesn't decode as the build result
+    /// of its key, or its document is over the size limit. The message says
+    /// which.
     #[error("invalid build: {0}")]
     InvalidBuild(String),
     /// The requested range starts at or past the end of the file. No data
@@ -307,6 +309,10 @@ pub enum CoreError {
     CommitPreparationPanicked(String),
     #[error("upload session `{upload_id}` was not found")]
     UploadNotFound { upload_id: UploadId },
+    /// No build result is stored under this ID in the namespace: a builder
+    /// never wrote one, or a collection deleted the result by its age.
+    #[error("build result `{build_id}` was not found")]
+    BuildNotFound { build_id: loonfs_types::BuildId },
     #[error("upload session `{upload_id}` is already completed")]
     UploadAlreadyCompleted { upload_id: UploadId },
     #[error("upload session `{upload_id}` content conflicts with prior content")]
@@ -610,6 +616,7 @@ impl CoreError {
             // would reach the same bug again.
             CoreError::CommitPreparationPanicked(_) => ErrorCode::ServerError,
             CoreError::UploadNotFound { .. } => ErrorCode::UploadNotFound,
+            CoreError::BuildNotFound { .. } => ErrorCode::BuildNotFound,
             CoreError::UploadAlreadyCompleted { .. } => ErrorCode::UploadAlreadyCompleted,
             CoreError::UploadContentConflict { .. } => ErrorCode::UploadContentConflict,
             CoreError::BelowRetentionFloor { .. } => ErrorCode::BelowRetentionFloor,
@@ -793,6 +800,7 @@ impl CoreError {
             | CoreError::SnapshotNotFound { .. }
             | CoreError::MetadataPublicationBudgetExceeded { .. }
             | CoreError::UploadNotFound { .. }
+            | CoreError::BuildNotFound { .. }
             | CoreError::UploadAlreadyCompleted { .. }
             | CoreError::UploadContentConflict { .. }
             | CoreError::InvalidUploadContent(_)

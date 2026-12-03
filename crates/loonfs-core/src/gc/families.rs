@@ -3,7 +3,8 @@
 
 use super::deletes::Counter;
 use loonfs_objectstore::keys::{
-    extensions_prefix, metadata_manifest_prefix, metadata_segment_prefix, wal_prefix,
+    build_result_prefix, extensions_prefix, metadata_manifest_prefix, metadata_segment_prefix,
+    wal_prefix,
 };
 use loonfs_objectstore::layout::{manifest_no_of, parse_object_key, DurableObjectFamily};
 use loonfs_objectstore::ListedObject;
@@ -17,14 +18,18 @@ pub(super) enum CandidateFamily {
     MetadataSegments,
     /// The segments of every extension, which the extensions prefix lists.
     ExtensionSegments,
+    /// The build results, which no root protects, so a collection deletes
+    /// each of them by its age.
+    BuildResults,
 }
 
 impl CandidateFamily {
-    pub(super) const ALL: [Self; 4] = [
+    pub(super) const ALL: [Self; 5] = [
         Self::Manifests,
         Self::WalObjects,
         Self::MetadataSegments,
         Self::ExtensionSegments,
+        Self::BuildResults,
     ];
 
     pub(super) fn recognizes(self, key: &str) -> bool {
@@ -36,6 +41,7 @@ impl CandidateFamily {
             Self::WalObjects => loonfs_objectstore::layout::wal_no_of(key).is_some(),
             Self::MetadataSegments => family == DurableObjectFamily::MetadataSegment,
             Self::ExtensionSegments => family == DurableObjectFamily::ExtensionSegment,
+            Self::BuildResults => family == DurableObjectFamily::BuildResult,
         }
     }
 
@@ -54,6 +60,7 @@ impl CandidateFamily {
             Self::WalObjects => |report| &mut report.deleted.wal_objects,
             Self::MetadataSegments => |report| &mut report.deleted.metadata_segments,
             Self::ExtensionSegments => |report| &mut report.deleted.extension_segments,
+            Self::BuildResults => |report| &mut report.deleted.build_results,
         }
     }
 
@@ -63,6 +70,7 @@ impl CandidateFamily {
             Self::WalObjects => wal_prefix(namespace_id),
             Self::MetadataSegments => metadata_segment_prefix(namespace_id),
             Self::ExtensionSegments => extensions_prefix(namespace_id),
+            Self::BuildResults => build_result_prefix(namespace_id),
         }
     }
 }

@@ -4,8 +4,8 @@
 
 use loonfs_types::format::manifest::{ExtensionSegmentRef, MetadataSegmentRef};
 use loonfs_types::{
-    ContentId, ExtensionName, ExtensionSegmentId, ManifestNo, MetadataSegmentId, NamespaceId,
-    PoolId, ProbeId, SnapshotId, SpanObjectId, UploadId, WalNo,
+    BuildId, ContentId, ExtensionName, ExtensionSegmentId, ManifestNo, MetadataSegmentId,
+    NamespaceId, PoolId, ProbeId, SnapshotId, SpanObjectId, UploadId, WalNo,
 };
 
 /// Prefix for objects created by store probes.
@@ -24,6 +24,8 @@ pub(crate) const SEGMENT_DIRECTORY: &str = "segments";
 pub(crate) const SEGMENT_SUFFIX: &str = ".sst";
 pub(crate) const SNAPSHOT_DIRECTORY: &str = "snapshots";
 pub(crate) const SNAPSHOT_SUFFIX: &str = ".json";
+pub(crate) const BUILD_RESULT_DIRECTORY: &str = "builds";
+pub(crate) const BUILD_RESULT_SUFFIX: &str = ".json.zst";
 pub(crate) const UPLOAD_DIRECTORY: &str = "uploads";
 pub(crate) const UPLOAD_SESSION_SUFFIX: &str = ".json";
 pub(crate) const UPLOAD_OUTCOME_SUFFIX: &str = ".outcome.json";
@@ -140,6 +142,22 @@ pub fn snapshot_prefix(namespace_id: &NamespaceId) -> String {
     format!("{}{SNAPSHOT_DIRECTORY}/", namespace_prefix(namespace_id))
 }
 
+/// Builds the listing prefix containing the build results of one namespace.
+pub fn build_result_prefix(namespace_id: &NamespaceId) -> String {
+    format!(
+        "{}{BUILD_RESULT_DIRECTORY}/",
+        namespace_prefix(namespace_id)
+    )
+}
+
+/// Builds the immutable key of one build result.
+pub fn build_result(namespace_id: &NamespaceId, build_id: &BuildId) -> String {
+    format!(
+        "{}{build_id}{BUILD_RESULT_SUFFIX}",
+        build_result_prefix(namespace_id)
+    )
+}
+
 /// Builds the listing prefix containing every object that one pool stores.
 pub fn pool_prefix(pool_id: &PoolId) -> String {
     format!("{POOLS_DIRECTORY}/{pool_id}/")
@@ -245,18 +263,19 @@ pub fn probe_run_prefix(probe_id: &ProbeId) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        boundary, content_blob, content_blob_name, content_prefix, content_span, content_span_name,
-        extension_segment, metadata_manifest_object, metadata_segment, metadata_segment_object_key,
-        pool_member, pool_members_prefix, pool_prefix, probe_run_prefix, probe_runs_prefix,
-        snapshot_record, upload_outcome, upload_session, wal_object, wal_prefix,
+        boundary, build_result, build_result_prefix, content_blob, content_blob_name,
+        content_prefix, content_span, content_span_name, extension_segment,
+        metadata_manifest_object, metadata_segment, metadata_segment_object_key, pool_member,
+        pool_members_prefix, pool_prefix, probe_run_prefix, probe_runs_prefix, snapshot_record,
+        upload_outcome, upload_session, wal_object, wal_prefix,
     };
     use loonfs_types::format::manifest::{
         MetadataRowFamily, MetadataSegmentRef, METADATA_SEGMENT_FORMAT_VERSION,
     };
     use loonfs_types::format::segment_blocks::BlockHandle;
     use loonfs_types::{
-        ContentId, ExtensionName, ExtensionSegmentId, ManifestNo, MetadataSegmentId, NamespaceId,
-        PoolId, ProbeId, SnapshotId, SpanObjectId, UploadId, WalNo,
+        BuildId, ContentId, ExtensionName, ExtensionSegmentId, ManifestNo, MetadataSegmentId,
+        NamespaceId, PoolId, ProbeId, SnapshotId, SpanObjectId, UploadId, WalNo,
     };
 
     const CONTENT_ID: &str = "con_5bsqqg28t5cy4tqkff04hmasw9";
@@ -349,6 +368,7 @@ mod tests {
                 .replace("{wal_no:020}", &format!("{:020}", 42))
                 .replace("{manifest_no:020}", "00000000000000000400")
                 .replace("{snapshot_id}", "snp_0000000000000g000000000001")
+                .replace("{build_id}", "bld_00000000000000000000000001")
                 .replace("{extension_name}", "grep")
                 .replace("{segment_id}", segment_id)
                 .replace("{upload_id}", "upl_00000000000000000000000001")
@@ -365,6 +385,13 @@ mod tests {
             (
                 "Snapshot records",
                 snapshot_record(&namespace_id(), &snapshot_id()),
+            ),
+            (
+                "Build results",
+                build_result(
+                    &namespace_id(),
+                    &BuildId::parse("bld_00000000000000000000000001").expect("valid build id"),
+                ),
             ),
             (
                 "Metadata segments",
@@ -416,6 +443,10 @@ mod tests {
     fn listing_prefixes_match_their_keys() {
         assert_eq!(wal_prefix(&namespace_id()), "namespaces/ns-1/wal/");
         assert!(wal_object(&namespace_id(), &WalNo(42)).starts_with(&wal_prefix(&namespace_id())));
+        assert_eq!(
+            build_result_prefix(&namespace_id()),
+            "namespaces/ns-1/builds/"
+        );
         assert_eq!(probe_runs_prefix(), "probe-runs/");
         let probe_id = ProbeId::parse(PROBE_RUN_ID).expect("valid probe run id");
         assert!(probe_run_prefix(&probe_id).starts_with(&probe_runs_prefix()));

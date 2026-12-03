@@ -16,15 +16,13 @@ use crate::publish::WriterPosition;
 use crate::time::Observation;
 use loonfs_objectstore::keys::extension_segment_object_key;
 use loonfs_objectstore::ObjectStore;
+use loonfs_types::format::build_result::{ExtensionRunChange, ExtensionSegmentChange};
 use loonfs_types::format::control::ManifestRef;
 use loonfs_types::format::manifest::{
     ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef, NamespaceManifestPayload,
     EXTENSION_ENTRY_MEMBERS,
 };
-use loonfs_types::{
-    ExtensionChangeNo, ExtensionName, ExtensionRunChange, ExtensionSegmentChange,
-    ExtensionSegmentId, RunNo,
-};
+use loonfs_types::{ExtensionChangeNo, ExtensionName, ExtensionSegmentId, RunNo};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The manifest that an extension's change builds on, and when it was

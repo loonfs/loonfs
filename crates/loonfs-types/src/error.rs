@@ -155,6 +155,7 @@ error_codes! {
     ContentNotMaterialized => "content_not_materialized",
     MaintenanceRequired => "maintenance_required",
     UploadNotFound => "upload_not_found",
+    BuildNotFound => "build_not_found",
     UploadAlreadyCompleted => "upload_already_completed",
     UploadContentConflict => "upload_content_conflict",
     BelowRetentionFloor => "below_retention_floor",
@@ -195,6 +196,7 @@ impl ErrorCode {
             | ErrorCode::InodeNotFound
             | ErrorCode::RevisionNotFound
             | ErrorCode::UploadNotFound
+            | ErrorCode::BuildNotFound
             | ErrorCode::RouteNotFound => ErrorKind::NotFound,
             ErrorCode::MethodNotAllowed => ErrorKind::MethodNotAllowed,
             ErrorCode::NamespaceDeleted => ErrorKind::Gone,
@@ -297,6 +299,7 @@ impl ErrorCode {
             | ErrorCode::ContentNotMaterialized
             | ErrorCode::MaintenanceRequired
             | ErrorCode::UploadNotFound
+            | ErrorCode::BuildNotFound
             | ErrorCode::UploadAlreadyCompleted
             | ErrorCode::UploadContentConflict
             | ErrorCode::BelowRetentionFloor
@@ -358,6 +361,7 @@ impl ErrorCode {
             | ErrorCode::ContentNotMaterialized
             | ErrorCode::MaintenanceRequired
             | ErrorCode::UploadNotFound
+            | ErrorCode::BuildNotFound
             | ErrorCode::PoolNotFound
             | ErrorCode::UploadAlreadyCompleted
             | ErrorCode::UploadContentConflict

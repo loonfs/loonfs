@@ -17,6 +17,10 @@
 
 #![allow(clippy::panic, reason = "an integration test binary is test code")]
 
+use loonfs_types::format::build_result::{
+    decode_build_result_json, encode_build_result_json, BuildResultPayload, ExtensionRunChange,
+    ExtensionSegmentChange, StoredBuild,
+};
 use loonfs_types::format::control::{
     decode_control_object, BoundaryPayload, ControlObjectEnvelope, ControlObjectKind, ForkBasis,
     ManifestBoundary, ManifestRef, NamespaceStatus, PoolMemberPayload, RebasedFrom, SnapshotOwner,
@@ -38,8 +42,8 @@ use loonfs_types::format::wal::{
 use loonfs_types::ROOT_INODE_ID;
 use loonfs_types::{
     sha256_digest, AccessGrants, AccessRevisionNo, AccessRight, ActorId, AttributeKey,
-    AttributeValue, Attributes, AttributesRevisionNo, Checksum, ChecksumAlgorithm, ChecksumHex,
-    CommitFingerprint, CommitId, CommitSeq, ContentId, ContentRef, ContentRefKind,
+    AttributeValue, Attributes, AttributesRevisionNo, BuildId, Checksum, ChecksumAlgorithm,
+    ChecksumHex, CommitFingerprint, CommitId, CommitSeq, ContentId, ContentRef, ContentRefKind,
     ExtensionChangeNo, ExtensionName, ExtensionSegmentId, InodeId, InodeKind, ManifestNo,
     MetadataSegmentId, NameKey, NamespaceId, PayloadDigest, PrincipalId, RevisionNo, RunNo,
     SnapshotId, UploadId, WalNo, WriterEpoch,
@@ -911,6 +915,94 @@ fn namespace_manifest_golden_decodes_to_sample() {
         decode_namespace_manifest_json(&golden),
         Err(EnvelopeCodecError::Decompress(_))
     );
+}
+
+fn build_id() -> BuildId {
+    BuildId::parse("bld_014d2pf2dbsqqg28t5cy4tqkfk").expect("valid build id")
+}
+
+/// The result of a base compaction of the sample manifest's inode run, whose
+/// output is one segment.
+fn sample_compaction_build() -> StoredBuild {
+    let manifest = sample_manifest_payload();
+    let input_segments = vec![manifest.runs[0].segments[0].clone()];
+    let mut output = input_segments[0].clone();
+    output.segment_id =
+        MetadataSegmentId::parse("seg_014d2pf2dbsqqg28t5cy4tqkfm").expect("valid segment id");
+    StoredBuild::Compaction {
+        planned_from: sample_manifest_ref(2),
+        group: loonfs_types::MetadataFamilyGroup::Inodes,
+        planned_tier: RunTier::Base,
+        input_runs: vec![manifest.runs[0].run_no],
+        input_segments,
+        output_segments: vec![output],
+    }
+}
+
+/// The result of a grep build over the sample manifest's entry, which keeps
+/// the entry's run and adds a run of one kept segment and one added segment.
+fn sample_extension_build() -> StoredBuild {
+    let manifest = sample_extensions_manifest();
+    let name = ExtensionName::parse("grep").expect("valid extension name");
+    let entry = &manifest.extensions[&name];
+    let kept = &entry.runs[0].segments[0];
+    let mut added = kept.clone();
+    added.segment_id = ExtensionSegmentId::parse("xseg_014d2pf2dbsqqg28t5cy4tqkfn")
+        .expect("valid extension segment id");
+    StoredBuild::Extension {
+        planned_from: sample_manifest_ref(2),
+        name,
+        started_from_change_no: Some(entry.change_no),
+        format_version: entry.format_version,
+        state: serde_json::json!({"status": {"kind": "active", "built_through_seq": 2}})
+            .as_object()
+            .cloned()
+            .expect("a JSON object literal is an object"),
+        runs: vec![
+            ExtensionRunChange::Kept {
+                run_no: entry.runs[0].run_no,
+            },
+            ExtensionRunChange::Listed {
+                run_no: RunNo(2),
+                level: 1,
+                segments: vec![
+                    ExtensionSegmentChange::Kept {
+                        segment_id: kept.segment_id.clone(),
+                    },
+                    ExtensionSegmentChange::Added(added),
+                ],
+            },
+        ],
+    }
+}
+
+#[test]
+fn build_result_matches_golden_bytes_for_each_kind() {
+    for (name, build) in [
+        ("build_result.compaction.v1.json", sample_compaction_build()),
+        ("build_result.extension.v1.json", sample_extension_build()),
+    ] {
+        let payload = BuildResultPayload {
+            build_id: build_id(),
+            build,
+        };
+        let stored = encode_build_result_json(payload.clone())
+            .expect("encode")
+            .into_bytes();
+        assert_matches_golden(name, &unzstd(&stored));
+        let golden = read_golden(name);
+        assert_eq!(
+            decode_build_result_json(&rezstd(&golden))
+                .expect("decode golden build result")
+                .into_payload(),
+            payload
+        );
+        // Every build result object is compressed, so the bare document doesn't decode.
+        assert_matches!(
+            decode_build_result_json(&golden),
+            Err(EnvelopeCodecError::Decompress(_))
+        );
+    }
 }
 
 fn check_control_golden<T>(fixture: &str, kind: ControlObjectKind, state: T)

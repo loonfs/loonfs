@@ -1646,10 +1646,10 @@ enum Grep {
 /// number after it, a HEAD of the manifest number after it, and a read of
 /// the boundary, so it sends 6 requests before its own listings. The
 /// namespace's collection takes its roots from the manifest that its find
-/// returns, so it sends the 3 requests of the find and then 5 listings. The
+/// returns, so it sends the 3 requests of the find and then 6 listings. The
 /// pool's collection lists the upload sessions and the member entries before
 /// it reads the member, and then lists the member's snapshots and the
-/// content, so the two collections cost 8 and 10, which is 18 requests for
+/// content, so the two collections cost 9 and 10, which is 19 requests for
 /// the collection pass whether or not the host builds the grep index.
 ///
 /// The jobs add the due report, which finds and checks the manifest as
@@ -1662,19 +1662,19 @@ enum Grep {
 /// due for it. The pool's collection reads the member's roots from a
 /// discovery of the head, which reads every WAL object above the manifest,
 /// the fence and the two WAL numbers after it, to find the tip (12), so the
-/// collection pass costs 20. The first round's job opened each
+/// collection pass costs 21. The first round's job opened each
 /// namespace's session for its index work, and the session's index step
 /// built the index, so the session stays open. The due report reads the tail
 /// from the store all the same, so it costs 8, and the grep check finds the
 /// newest manifest and checks it with a HEAD of the next manifest number and
 /// a read of the boundary (5). The docs quote these numbers.
 const IDLE_ROUND_REQUESTS: [(Grep, Jobs, usize, usize); 6] = [
-    (Grep::NotMaintained, Jobs::Off, 18, 11),
-    (Grep::NotMaintained, Jobs::On, 24, 12),
-    (Grep::Maintained, Jobs::Off, 18, 11),
-    (Grep::Maintained, Jobs::On, 27, 13),
-    (Grep::Enabled, Jobs::Off, 20, 11),
-    (Grep::Enabled, Jobs::On, 33, 13),
+    (Grep::NotMaintained, Jobs::Off, 19, 12),
+    (Grep::NotMaintained, Jobs::On, 25, 13),
+    (Grep::Maintained, Jobs::Off, 19, 12),
+    (Grep::Maintained, Jobs::On, 28, 14),
+    (Grep::Enabled, Jobs::Off, 21, 12),
+    (Grep::Enabled, Jobs::On, 34, 14),
 ];
 
 /// Whether a test's rounds send jobs.
@@ -1916,7 +1916,7 @@ async fn a_retired_namespace_costs_a_round_a_fixed_number_of_requests_and_no_fai
 /// namespace without a session, and nothing is due, so the round sends no
 /// job, and the collections cost what they cost for any idle
 /// namespace that has a pool of its own.
-const OPEN_IDLE_ROUND_REQUESTS: usize = 24;
+const OPEN_IDLE_ROUND_REQUESTS: usize = 25;
 
 #[tokio::test(start_paused = true)]
 async fn a_round_over_an_open_idle_session_costs_the_due_report_and_the_collections() {

@@ -763,7 +763,8 @@ fn classify_key(key: &str) -> ObjectKeyKind {
         DurableObjectFamily::Snapshot => ObjectKeyKind::GcControl,
         DurableObjectFamily::UploadSession
         | DurableObjectFamily::UploadOutcome
-        | DurableObjectFamily::PoolMember => ObjectKeyKind::Metadata,
+        | DurableObjectFamily::PoolMember
+        | DurableObjectFamily::BuildResult => ObjectKeyKind::Metadata,
     }
 }
 

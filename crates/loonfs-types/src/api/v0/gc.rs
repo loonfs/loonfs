@@ -71,6 +71,9 @@ pub struct DeletedObjectCounts {
     pub extension_segments: u64,
     /// The unreferenced manifests that the collection deleted.
     pub manifests: u64,
+    /// The build results that the collection deleted because they were older than the grace
+    /// window.
+    pub build_results: u64,
 }
 
 impl DeletedObjectCounts {
@@ -81,11 +84,13 @@ impl DeletedObjectCounts {
             metadata_segments,
             extension_segments,
             manifests,
+            build_results,
         } = other;
         self.wal_objects += wal_objects;
         self.metadata_segments += metadata_segments;
         self.extension_segments += extension_segments;
         self.manifests += manifests;
+        self.build_results += build_results;
     }
 }
 

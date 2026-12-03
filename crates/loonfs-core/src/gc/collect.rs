@@ -20,8 +20,8 @@ use std::sync::atomic::AtomicU64;
 
 impl<S: ObjectStore> NamespaceStore<S> {
     /// Collects the namespace's manifests, WAL objects, metadata segments,
-    /// extension segments, and snapshots, and retires the namespace when its
-    /// tombstone is eligible.
+    /// extension segments, build results, and snapshots, and retires the
+    /// namespace when its tombstone is eligible.
     ///
     /// A retired namespace has no roots, so the collection reads no manifest
     /// and makes one listing of the namespace's prefix. It deletes every

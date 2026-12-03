@@ -6,8 +6,8 @@
 use loonfs::engine::InstallRefusal;
 use loonfs::{Build, ErrorCode, InstallOutcome, LoonFs, Namespace, ReadOnly, Writable};
 use loonfs_objectstore::keys::{
-    boundary, metadata_manifest_object, metadata_manifest_prefix, metadata_segment_object_key,
-    metadata_segment_prefix,
+    boundary, build_result, metadata_manifest_object, metadata_manifest_prefix,
+    metadata_segment_object_key, metadata_segment_prefix,
 };
 use loonfs_test_support::ids::{namespace_id, writer_id};
 use loonfs_test_support::stores::{
@@ -15,6 +15,7 @@ use loonfs_test_support::stores::{
 };
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
 use loonfs_types::{ChecksumAlgorithm, NamespaceId};
+use std::assert_matches;
 use std::sync::Arc;
 
 type Recorded = Arc<RecordingStore<Arc<MemoryStore>>>;
@@ -204,6 +205,46 @@ async fn a_reader_builds_a_unit_that_the_writer_installs() {
         compaction_due,
         "the backlog has more runs than one unit merges"
     );
+    fixture.writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a builder writes its result to the namespace's store with
+/// one put of a build result object and nothing else, so it claims nothing,
+/// that the writer's runtime reads the same build under the result's ID
+/// with one GET and installs it, and that an ID that no builder wrote
+/// returns `build_not_found`.
+#[tokio::test]
+async fn a_builder_writes_its_result_and_the_writers_runtime_reads_and_installs_it() {
+    let fixture = fixture("stored-result").await;
+    let build = fixture.build().await;
+    fixture.builder_store.reset();
+    let build_id = fixture
+        .builder
+        .put_build(&build)
+        .await
+        .expect("write the result");
+    let key = build_result(&fixture.namespace_id, &build_id);
+    assert_matches!(
+        fixture.builder_store.take().as_slice(),
+        [RecordedOperation::Put { key: put, .. }] if *put == key
+    );
+
+    let reader = fixture.writer.read_only().namespace(&fixture.namespace_id);
+    fixture.writer_store.reset();
+    let read = reader.get_build(&build_id).await.expect("read the result");
+    assert_eq!(read, build);
+    assert_matches!(
+        fixture.writer_store.take().as_slice(),
+        [RecordedOperation::Get { key: got, .. }] if *got == key
+    );
+    let missing = reader
+        .get_build(&loonfs::BuildId::generate())
+        .await
+        .expect_err("no result under a fresh ID");
+    assert_eq!(missing.code(), ErrorCode::BuildNotFound);
+
+    let installed = fixture.session.install(read).await.expect("install");
+    assert_matches!(installed, InstallOutcome::Installed { .. });
     fixture.writer.shutdown().await.expect("shutdown");
 }
 

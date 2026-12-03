@@ -488,10 +488,11 @@ Maintenance
     every family under the namespace's prefix from the beginning and
     sweeps each family to the end. The collection deletes the namespace's
     unreferenced manifests, WAL objects, metadata segments, extension
-    segments, and snapshots. For a deleted namespace whose grace window
+    segments, and snapshots, and its build results that are more than 24
+    hours old. For a deleted namespace whose grace window
     has passed and that has no snapshots, the collection retires the
     namespace. A later collection of a retired namespace deletes every
-    manifest, WAL object, segment, and snapshot under its prefix once the
+    manifest, WAL object, segment, build result, and snapshot under its prefix once the
     object is more than 24 hours old, and keeps the manifest boundary
     object. The namespace's content objects and upload records are stored
     in its pool, and this command doesn't delete them. `loonfs maintenance pool gc` collects them, and a
