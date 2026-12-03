@@ -142,9 +142,16 @@ pub(crate) fn verify_payload_digest(
 
 /// Compresses an envelope document into the bytes that a zstd-compressed
 /// family stores.
+///
+/// The frame records the document's length, so a reader allocates the
+/// document's buffer once.
 pub(crate) fn compress_document(document: &[u8]) -> Result<Vec<u8>, EnvelopeCodecError> {
-    zstd::stream::encode_all(document, crate::segment_blocks::ZSTD_LEVEL)
-        .map_err(|err| EnvelopeCodecError::Compress(err.to_string()))
+    zstd::compress_sized(
+        document,
+        crate::segment_blocks::ZSTD_LEVEL,
+        document.len() as u64,
+    )
+    .map_err(|err| EnvelopeCodecError::Compress(err.to_string()))
 }
 
 /// Decompresses stored bytes into an envelope document, or returns `None`
@@ -152,13 +159,23 @@ pub(crate) fn compress_document(document: &[u8]) -> Result<Vec<u8>, EnvelopeCode
 ///
 /// Decompression stops one byte past the limit, so a small object can't make
 /// a reader allocate more than `max_bytes + 1` bytes.
+///
+/// A frame that records its length gets a buffer of that length, allocated
+/// once. zstd fails a frame whose content isn't its recorded length, so a
+/// recorded length above the limit is refused before any decompression. A
+/// frame without a recorded length decodes into a buffer that grows.
 pub(crate) fn decompress_document(
     stored: &[u8],
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, EnvelopeCodecError> {
+    let recorded_bytes = zstd::decompressed_size(stored)
+        .map_or(0, |bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+    if recorded_bytes > max_bytes {
+        return Ok(None);
+    }
     let decoder = zstd::stream::read::Decoder::new(stored)
         .map_err(|err| EnvelopeCodecError::Decompress(err.to_string()))?;
-    let mut document = Vec::new();
+    let mut document = Vec::with_capacity(recorded_bytes);
     decoder
         .take(max_bytes as u64 + 1)
         .read_to_end(&mut document)
@@ -170,13 +187,17 @@ pub(crate) fn decompress_document(
 /// payload as a raw JSON fragment, kept inline so the document remains
 /// directly readable JSON while `payload_digest` covers the exact
 /// fragment bytes as stored.
+///
+/// A writer owns the fragment (`Box<RawValue>`). A reader borrows the
+/// fragment from the document's bytes (`&RawValue`), so it doesn't copy the
+/// payload before decoding it.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct JsonEnvelopeDocument {
+struct JsonEnvelopeDocument<P> {
     kind: String,
     format_version: u32,
     payload_digest: PayloadDigest,
-    payload: Box<RawValue>,
+    payload: P,
 }
 
 /// An envelope whose framing was verified on read or derived on write.
@@ -300,13 +321,13 @@ pub fn decode_json_envelope<T: DeserializeOwned>(
         .map_err(|err| EnvelopeCodecError::EnvelopeDecode(err.to_string()))?;
     classify_kind(&probe.kind)?;
     ensure_version(&probe.kind, probe.format_version, supported_version)?;
-    let document: JsonEnvelopeDocument = serde_json::from_slice(bytes)
+    let document: JsonEnvelopeDocument<&RawValue> = serde_json::from_slice(bytes)
         .map_err(|err| EnvelopeCodecError::EnvelopeDecode(err.to_string()))?;
     decode_json_envelope_payload(document, bytes.len())
 }
 
 fn decode_json_envelope_payload<T: DeserializeOwned>(
-    document: JsonEnvelopeDocument,
+    document: JsonEnvelopeDocument<&RawValue>,
     document_bytes: usize,
 ) -> Result<VerifiedEnvelope<T>, EnvelopeCodecError> {
     verify_payload_digest(&document.payload_digest, document.payload.get().as_bytes())?;
@@ -336,7 +357,7 @@ mod tests {
         }
         let calls = Cell::new(0);
         let encoded = encode_json_envelope("test", 1, CountedPayload(&calls)).expect("encode");
-        let document: JsonEnvelopeDocument =
+        let document: JsonEnvelopeDocument<&RawValue> =
             serde_json::from_slice(encoded.as_bytes()).expect("document");
         assert_eq!(calls.get(), 1);
         assert_eq!(document.payload.get(), "42");
@@ -344,6 +365,66 @@ mod tests {
         assert_eq!(
             &document.payload_digest,
             encoded.envelope().payload_digest()
+        );
+    }
+
+    #[test]
+    fn a_compressed_document_records_its_length_and_decodes_into_one_allocation() {
+        let document = vec![b'a'; 100_000];
+        let stored = compress_document(&document).expect("compress");
+        assert_eq!(
+            zstd::decompressed_size(&stored),
+            Some(document.len() as u64)
+        );
+        let decoded = decompress_document(&stored, document.len())
+            .expect("decompress")
+            .expect("within the limit");
+        assert_eq!(decoded, document);
+        assert_eq!(decoded.capacity(), document.len());
+    }
+
+    #[test]
+    fn a_recorded_length_above_the_limit_is_refused() {
+        let document = vec![b'a'; 100_000];
+        let stored = compress_document(&document).expect("compress");
+        assert_eq!(
+            decompress_document(&stored, document.len() - 1).expect("decompress"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_frame_whose_content_is_not_its_recorded_length_fails() {
+        let document = vec![b'a'; 100_000];
+        let stored = compress_document(&document).expect("compress");
+        let recorded = 100_000_u32.to_le_bytes();
+        let at = stored[..16]
+            .windows(recorded.len())
+            .position(|window| window == recorded)
+            .expect("the frame header records the length");
+        for wrong in [99_999_u32, 100_001] {
+            let mut changed = stored.clone();
+            changed[at..at + recorded.len()].copy_from_slice(&wrong.to_le_bytes());
+            assert_eq!(zstd::decompressed_size(&changed), Some(u64::from(wrong)));
+            assert!(matches!(
+                decompress_document(&changed, 200_000),
+                Err(EnvelopeCodecError::Decompress(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_frame_without_a_recorded_length_decodes_within_the_limit() {
+        let document = vec![b'a'; 100_000];
+        let stored = zstd::stream::encode_all(document.as_slice(), 3).expect("compress");
+        assert_eq!(zstd::decompressed_size(&stored), None);
+        assert_eq!(
+            decompress_document(&stored, document.len()).expect("decompress"),
+            Some(document.clone())
+        );
+        assert_eq!(
+            decompress_document(&stored, document.len() - 1).expect("decompress"),
+            None
         );
     }
 
