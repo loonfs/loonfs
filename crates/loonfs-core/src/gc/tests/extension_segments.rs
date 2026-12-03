@@ -5,7 +5,9 @@
 use super::*;
 use crate::limits::OPERATION_SNAPSHOT_TTL_MS;
 use crate::manifest::tests::extensions::{extension_run, write_extension_segment};
-use loonfs_objectstore::keys::{extension_prefix, extension_segment_object_key};
+use loonfs_objectstore::keys::{
+    extension_prefix, extension_segment_object_key, extension_segment_prefix,
+};
 use loonfs_types::format::manifest::ExtensionSegmentRef;
 use loonfs_types::{ExtensionName, RunNo};
 
@@ -61,8 +63,9 @@ async fn collect(store: &LocalFsStore, namespace_id: &NamespaceId) -> GcResponse
 }
 
 /// Checks that a collection keeps the extension segments that the current
-/// manifest or a snapshot's manifest lists, and an unrecognized key under the
-/// extension's prefix, and deletes an aged segment once no root lists it,
+/// manifest or a snapshot's manifest lists, and the unrecognized keys under
+/// the extension's prefix, one of which has a segment's suffix on a name
+/// that isn't a segment ID, and deletes an aged segment once no root lists it,
 /// including the segments of a tombstone, which lists none.
 #[tokio::test]
 async fn an_extension_segment_goes_once_no_root_lists_it() {
@@ -82,16 +85,24 @@ async fn an_extension_segment_goes_once_no_root_lists_it() {
     let (second, second_key) = write_segment(&store, &namespace_id, 2).await;
     publish_run(&fixture, second).await;
     let (_, orphan_key) = write_segment(&store, &namespace_id, 3).await;
-    let unrecognized = format!("{}hint.json", extension_prefix(&namespace_id, &grep()));
-    store
-        .put_if_absent(&unrecognized, Bytes::from_static(b"{}"))
-        .await
-        .expect("unrecognized key");
+    let unrecognized = [
+        format!("{}hint.json", extension_prefix(&namespace_id, &grep())),
+        format!(
+            "{}hint.sst",
+            extension_segment_prefix(&namespace_id, &grep())
+        ),
+    ];
+    for key in &unrecognized {
+        store
+            .put_if_absent(key, Bytes::from_static(b"{}"))
+            .await
+            .expect("unrecognized key");
+    }
 
     let report = collect(&store, &namespace_id).await;
     assert_eq!(report.deleted.extension_segments, 1, "{report:?}");
     assert!(store.head(&orphan_key).await.expect("orphan").is_none());
-    for kept in [&first_key, &second_key, &unrecognized] {
+    for kept in [&first_key, &second_key].into_iter().chain(&unrecognized) {
         assert!(store.head(kept).await.expect("kept").is_some(), "{kept}");
     }
 
@@ -115,11 +126,10 @@ async fn an_extension_segment_goes_once_no_root_lists_it() {
     let report = collect(&store, &namespace_id).await;
     assert_eq!(report.deleted.extension_segments, 1, "{report:?}");
     assert!(store.head(&second_key).await.expect("second").is_none());
-    assert!(store
-        .head(&unrecognized)
-        .await
-        .expect("unrecognized")
-        .is_some());
+    assert_eq!(report.retained.unrecognized_key, 2, "{report:?}");
+    for key in &unrecognized {
+        assert!(store.head(key).await.expect("unrecognized").is_some());
+    }
 }
 
 /// Checks that a fork's first manifest lists the segments of its source's
