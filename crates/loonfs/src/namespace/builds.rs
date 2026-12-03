@@ -99,10 +99,9 @@ impl Namespace<ReadOnly> {
     /// result stays in memory until its install returns, so the caller keeps
     /// the permit until then. The runtime's execution budget then limits the
     /// results that a host keeps in memory at once to its compaction
-    /// permits, as it limits the host's units and builds. With every permit
-    /// taken by an install of the largest result, the host keeps that many
-    /// decoded results, and each read also keeps the result's stored bytes
-    /// and its document until it has decoded them.
+    /// permits, as it limits the host's units and builds. In one
+    /// measurement, a read kept about 7 times its document's size at the
+    /// peak of its decode, and the decoded result took about 1.2 times.
     ///
     /// A missing object returns `build_not_found`, as a result does after a
     /// collection deleted it by its age. An object that

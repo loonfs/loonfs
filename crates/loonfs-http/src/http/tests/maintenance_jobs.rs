@@ -1292,6 +1292,7 @@ async fn an_install_job_installs_a_grep_builders_change() {
             (StatusCode::BAD_REQUEST, Some("invalid_request")),
             "{body}"
         );
+        assert_eq!(error["param"], "/build_id", "{error}");
         let message = error["message"].as_str().expect("an error message");
         assert!(message.contains(refused), "{message}");
         let requests = requests_after_the_result_get(&store);
