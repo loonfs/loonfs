@@ -10,7 +10,8 @@ use crate::keys::{
 };
 use crate::{ObjectStore, Result};
 use loonfs_types::{
-    BuildId, ContentId, EffectiveLimit, ManifestNo, NamespaceId, PoolId, SpanObjectId, UploadId,
+    BuildId, ContentId, EffectiveLimit, ExtensionName, ExtensionSegmentId, ManifestNo,
+    MetadataSegmentId, NamespaceId, PoolId, SpanObjectId, UploadId,
 };
 use std::num::NonZeroU32;
 
@@ -280,6 +281,24 @@ pub fn build_id_of(key: &str) -> Option<BuildId> {
         .filter(|parsed| parsed.family() == DurableObjectFamily::BuildResult)
         .and_then(|parsed| parsed.identifier())
         .and_then(|identifier| BuildId::parse(identifier).ok())
+}
+
+/// Extracts and validates a metadata segment identity from its durable key.
+pub fn metadata_segment_id_of(key: &str) -> Option<MetadataSegmentId> {
+    parse_object_key(key)
+        .filter(|parsed| parsed.family() == DurableObjectFamily::MetadataSegment)
+        .and_then(|parsed| parsed.identifier())
+        .and_then(|identifier| MetadataSegmentId::parse(identifier).ok())
+}
+
+/// Extracts and validates an extension segment identity from its durable
+/// key, whose extension name must be valid too.
+pub fn extension_segment_id_of(key: &str) -> Option<ExtensionSegmentId> {
+    let parsed = parse_object_key(key)
+        .filter(|parsed| parsed.family() == DurableObjectFamily::ExtensionSegment)?;
+    // The key is `namespaces/{namespace_id}/extensions/{extension_name}/segments/...`.
+    ExtensionName::parse(key.split('/').nth(3)?).ok()?;
+    ExtensionSegmentId::parse(parsed.identifier()?).ok()
 }
 
 /// Extracts and validates a content identity from its durable key.
@@ -591,6 +610,36 @@ mod tests {
             assert_eq!(parsed.prefix(), prefix);
             assert_eq!(parsed.identifier(), identifier);
         }
+        // A segment's key has a segment ID before the suffix. The parser
+        // classifies a key by its shape, and the extractors check the ID.
+        let metadata_key = metadata_segment(&namespace_id, &metadata_segment_id);
+        assert_eq!(
+            super::metadata_segment_id_of(&metadata_key),
+            Some(metadata_segment_id.clone())
+        );
+        let extension_key = extension_segment(
+            &namespace_id,
+            &ExtensionName::parse("grep").expect("extension name"),
+            &index_segment_id,
+        );
+        assert_eq!(
+            super::extension_segment_id_of(&extension_key),
+            Some(index_segment_id.clone())
+        );
+        assert_eq!(super::extension_segment_id_of(&metadata_key), None);
+        assert_eq!(super::metadata_segment_id_of(&extension_key), None);
+        for (key, id) in [
+            (&metadata_key, metadata_segment_id.as_str()),
+            (&extension_key, index_segment_id.as_str()),
+        ] {
+            let foreign = key.replace(id, "hint");
+            assert!(parse_object_key(&foreign).is_some());
+            assert_eq!(super::metadata_segment_id_of(&foreign), None);
+            assert_eq!(super::extension_segment_id_of(&foreign), None);
+        }
+        let unnamed = extension_key.replace("/extensions/grep/", "/extensions/BAD/");
+        assert!(parse_object_key(&unnamed).is_some());
+        assert_eq!(super::extension_segment_id_of(&unnamed), None);
         assert_eq!(
             content_blob(&pool_id, &content_id),
             format!("pools/{pool_id}/content/{content_id}")

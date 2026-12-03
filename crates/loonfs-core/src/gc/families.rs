@@ -7,7 +7,7 @@ use loonfs_objectstore::keys::{
     wal_prefix,
 };
 use loonfs_objectstore::layout::{
-    build_id_of, manifest_no_of, parse_object_key, DurableObjectFamily,
+    build_id_of, extension_segment_id_of, manifest_no_of, metadata_segment_id_of, wal_no_of,
 };
 use loonfs_objectstore::ListedObject;
 use loonfs_types::format::wal::MAX_FENCE_BYTES;
@@ -35,15 +35,15 @@ impl CandidateFamily {
         Self::BuildResults,
     ];
 
+    /// Reports whether `key` is a key of this family, which it is only when
+    /// it has the family's key shape and its number or ID is valid. A
+    /// collection leaves every other key alone.
     pub(super) fn recognizes(self, key: &str) -> bool {
-        let Some(family) = parse_object_key(key).map(|parsed| parsed.family()) else {
-            return false;
-        };
         match self {
             Self::Manifests => manifest_no_of(key).is_some(),
-            Self::WalObjects => loonfs_objectstore::layout::wal_no_of(key).is_some(),
-            Self::MetadataSegments => family == DurableObjectFamily::MetadataSegment,
-            Self::ExtensionSegments => family == DurableObjectFamily::ExtensionSegment,
+            Self::WalObjects => wal_no_of(key).is_some(),
+            Self::MetadataSegments => metadata_segment_id_of(key).is_some(),
+            Self::ExtensionSegments => extension_segment_id_of(key).is_some(),
             Self::BuildResults => build_id_of(key).is_some(),
         }
     }

@@ -1141,6 +1141,43 @@ async fn gc_retains_unrecognized_wal_keys() {
     }
 }
 
+/// Checks that a collection of an active namespace keeps the objects under
+/// the segment prefix whose keys don't parse as metadata segments, one of
+/// which has a segment's suffix on a name that isn't a segment ID, while it
+/// deletes an aged segment beside them that no root lists.
+#[tokio::test]
+async fn gc_retains_unrecognized_segment_keys() {
+    let temp_dir = tempdir().expect("tempdir");
+    let store = LocalFsStore::new(temp_dir.path()).expect("store");
+    let namespace_id = NamespaceId::parse("demo").expect("namespace id");
+    let setup = context(1_000);
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    fixture.create().await.expect("bootstrap");
+    write_test_file(&fixture, "/file", "data").await;
+    fixture.folded_manifest().await.expect("fold wal");
+
+    let prefix = metadata_segment_prefix(&namespace_id);
+    let foreign_keys = [format!("{prefix}notes.txt"), format!("{prefix}hint.sst")];
+    let orphan = metadata_segment(&namespace_id, &loonfs_types::MetadataSegmentId::generate());
+    for key in foreign_keys.iter().chain([&orphan]) {
+        store
+            .put_if_absent(key, Bytes::from_static(b"unused"))
+            .await
+            .expect("write a segment-prefix object");
+    }
+
+    let aged =
+        context(now_after_newest_object(&store, &namespace_id, GC_GRACE_WINDOW_MS + 1).await);
+    let report = collect(&store, &namespace_id, &aged).await;
+
+    assert_eq!(report.deleted.metadata_segments, 1, "{report:?}");
+    assert_eq!(report.retained.unrecognized_key, 2, "{report:?}");
+    assert!(store.head(&orphan).await.expect("orphan").is_none());
+    for key in foreign_keys {
+        assert!(store.head(&key).await.expect("foreign").is_some(), "{key}");
+    }
+}
+
 #[tokio::test]
 async fn gc_reclaims_manifests_superseded_by_wal_folds() {
     let temp_dir = tempdir().expect("tempdir");
