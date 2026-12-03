@@ -13,9 +13,10 @@ use crate::DeleteNamespaceOptions;
 use loonfs_objectstore::keys::{extension_segment_object_key, extension_segment_prefix};
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::stores::{MetadataMapStore, StoreCounts};
+use loonfs_types::format::build_result::{ExtensionRunChange, ExtensionSegmentChange};
 use loonfs_types::format::manifest::{ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef};
 use loonfs_types::format::segment_blocks::BlockHandle;
-use loonfs_types::{ExtensionName, ExtensionRunChange, ExtensionSegmentChange, ExtensionSegmentId};
+use loonfs_types::{ExtensionName, ExtensionSegmentId};
 
 fn grep() -> ExtensionName {
     ExtensionName::parse("grep").expect("extension name")

@@ -534,6 +534,17 @@ string_id! {
 }
 
 string_id! {
+    /// The random ID of one build result object, which a builder generates
+    /// when it writes the result.
+    BuildId,
+    prefix = "bld",
+    schema(
+        pattern = r"^bld_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+        example = "bld_5h2wq8n4k7x9c3v6m1r0t8b2zd"
+    )
+}
+
+string_id! {
     /// Durable id for one extension segment file.
     ExtensionSegmentId,
     prefix = "xseg"

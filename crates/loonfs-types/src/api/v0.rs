@@ -35,13 +35,12 @@ pub use gc::{
 };
 pub use maintenance::{
     AdvanceRetentionRequest, AdvanceRetentionResponse, CloseWriterSessionOutcome,
-    CloseWriterSessionResponse, DueMaintenance, DueMaintenanceResponse, ExtensionRunChange,
-    ExtensionSegmentChange, FoldDue, InstallBuild, InstallJobOutcome, InstallRefusal,
-    InstallRefusedError, InstallRequest, InstallResponse, MetadataMaintenanceOutcome,
-    MetadataMaintenanceRequest, MetadataMaintenanceResponse, MetadataSkippedWork,
-    RetentionAdvanceDue, RetentionTarget, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
-    RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse, SetRetentionWindowRequest,
-    SetRetentionWindowResponse,
+    CloseWriterSessionResponse, DueMaintenance, DueMaintenanceResponse, FoldDue, InstallJobOutcome,
+    InstallRefusal, InstallRefusedError, InstallRequest, InstallResponse,
+    MetadataMaintenanceOutcome, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
+    MetadataSkippedWork, RetentionAdvanceDue, RetentionTarget, RunMaintenanceJobRequest,
+    RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
+    SetRetentionWindowRequest, SetRetentionWindowResponse,
 };
 pub use merges::{
     ForkNamespaceForRebaseRequest, MergeBound, MergeConflict, MergeConflictKind,

@@ -233,9 +233,10 @@ impl NamespacePublisher {
             started_at_ms,
             report: report.clone(),
         };
+        let summary = build.summary();
         let installed = self
             .install_build(
-                Build::Compaction(build.clone()),
+                Build::Compaction(build),
                 account,
                 cancellation,
                 Confirmation::Unconfirmed,
@@ -243,7 +244,7 @@ impl NamespacePublisher {
             .instrument(unit_span)
             .await?;
         Ok(match installed {
-            TurnInstall::Ended(turn) => CompactionUnitOutcome::installed(&build, report, &turn),
+            TurnInstall::Ended(turn) => CompactionUnitOutcome::installed(summary, report, &turn),
             TurnInstall::Cancelled => CompactionUnitOutcome::Cancelled,
         })
     }

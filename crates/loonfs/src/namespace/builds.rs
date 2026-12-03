@@ -5,14 +5,35 @@
 //! A process that builds (a "builder") reads the namespace as any reader
 //! does, writes output segments that no manifest lists, and publishes
 //! nothing, so it needs no writer session. The namespace's writer installs
-//! the result. See [Building outside the
+//! the result. A builder in another process writes the result to the
+//! namespace's store as a build result object, and the writer's process
+//! reads the object by its ID. See [Building outside the
 //! writer](https://github.com/loonfs/loonfs/blob/main/docs/design/one-writer-per-namespace.md#building-outside-the-writer).
 
 use crate::trace::{self, operation_span};
 use crate::{Error, MaintenanceCancellation, Namespace, ReadOnly, Result, Writable};
+use loonfs_core::OwnedBudgetPermit;
 use loonfs_core::{
     Build, CompactionBuildOutcome, CompactionUnitOutcome, InstallOutcome, NamespaceReaderEngine,
 };
+use loonfs_types::BuildId;
+use std::fmt;
+
+/// The compaction permit that [`Namespace::get_build`] took before it read a
+/// build result. The caller keeps it until the result's install returns, and
+/// dropping it returns the permit.
+#[must_use = "dropping the permit lets another install read its result"]
+pub struct BuildPermit {
+    _permit: OwnedBudgetPermit,
+}
+
+impl fmt::Debug for BuildPermit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("BuildPermit")
+            .finish_non_exhaustive()
+    }
+}
 
 impl Namespace<ReadOnly> {
     /// Builds one metadata compaction unit of the namespace from its current
@@ -42,6 +63,61 @@ impl Namespace<ReadOnly> {
             operation_span!(self.core, "build_compaction_unit", self.namespace_id),
             self.core
                 .run_again_after_replaced_manifest(|| self.build_compaction_unit_once()),
+        )
+        .await
+    }
+
+    /// Writes `build`, a build result of either kind, to the namespace's
+    /// store as a build result object under a fresh ID, and returns the ID,
+    /// which the `install` job of the namespace's server takes.
+    ///
+    /// The write is one put under a compaction permit. It claims nothing and
+    /// opens no writer session. A build planned from another namespace
+    /// returns `invalid_request` before any request. No manifest lists the
+    /// object, so a collection deletes it once it is older than the grace
+    /// window, whether an install read it or not. A call that fails leaves
+    /// `build` as it was, so the caller can write it again.
+    pub async fn put_build(&self, build: &Build) -> Result<BuildId> {
+        trace::in_operation(
+            operation_span!(self.core, "put_build", self.namespace_id),
+            async {
+                let store = self.core.namespace_store(&self.namespace_id);
+                let _permit = self.core.compaction_permit().await;
+                store.put_build(build).await.map_err(Error::from)
+            },
+        )
+        .await
+    }
+
+    /// Reads the build result that a builder wrote to the namespace's store
+    /// under `build_id`, with one GET, and returns it with the compaction
+    /// permit that the read waited for before the GET.
+    ///
+    /// A result's document can be
+    /// [`MAX_BUILD_RESULT_BYTES`](loonfs_types::format::build_result::MAX_BUILD_RESULT_BYTES)
+    /// long, and the
+    /// result stays in memory until its install returns, so the caller keeps
+    /// the permit until then. The runtime's execution budget then limits the
+    /// results that a host keeps in memory at once to its compaction
+    /// permits, as it limits the host's units and builds. In one
+    /// measurement, a read kept about 7 times its document's size at the
+    /// peak of its decode, and the decoded result took about 1.2 times.
+    ///
+    /// A missing object returns `build_not_found`, as a result does after a
+    /// collection deleted it by its age. An object that
+    /// doesn't decode as the build result of its key, and a result that
+    /// planned from another namespace, return `invalid_request`.
+    pub async fn get_build(&self, build_id: &BuildId) -> Result<(Build, BuildPermit)> {
+        trace::in_operation(
+            operation_span!(self.core, "get_build", self.namespace_id),
+            async {
+                let store = self.core.namespace_store(&self.namespace_id);
+                let permit = BuildPermit {
+                    _permit: self.core.owned_compaction_permit().await,
+                };
+                let build = store.get_build(build_id).await?;
+                Ok((build, permit))
+            },
         )
         .await
     }

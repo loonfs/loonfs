@@ -237,11 +237,11 @@ Rewriting a window of runs within one family group (up to 8 runs by default) int
 
 ### Build
 
-The work of a [compaction](#compaction) unit or of an extension's steps, such as grep's, without its publication. A build reads the namespace as any reader does, plans from the manifest that it read, writes output segments with fresh IDs, and publishes nothing. Its "build result" lists the manifest that it planned from, its inputs (a family group's input runs with their segments, or the change number of the extension entry that the build started from) and its outputs (output segments, or the segments that the extension's change adds), and refers to no writer, so any process can build and the namespace's writer installs the result. See [Streaming compaction](format.md#104-streaming-compaction).
+The work of a [compaction](#compaction) unit or of an extension's steps, such as grep's, without its publication. A build reads the namespace as any reader does, plans from the manifest that it read, writes output segments with fresh IDs, and publishes nothing. Its "build result" lists the manifest that it planned from, its inputs (a family group's input runs with their segments, or the change number of the extension entry that the build started from) and its outputs (output segments, or the segments that the extension's change adds), and refers to no writer, so any process can build and the namespace's writer installs the result. A builder writes the result to the namespace's store as a "build result object" under a fresh `build_id`, and the writer's process reads the object by that ID. No manifest lists the object, and a collection deletes it by its age. See [Streaming compaction](format.md#104-streaming-compaction).
 
 ### Builder
 
-A process that builds outside the namespace's writer, through a read-only handle, and hands its build results to the writer to [install](#install). A builder claims nothing, opens no writer session, and puts no WAL object and no manifest. For example, a deployment can run builders that compact namespaces whose writers have `writer_builds` turned off. See [Building outside the writer](../design/one-writer-per-namespace.md#building-outside-the-writer).
+A process that builds outside the namespace's writer, through a read-only handle, and writes each build result to the namespace's store for the writer to [install](#install). A builder claims nothing, opens no writer session, and puts no WAL object and no manifest. For example, a deployment can run builders that compact namespaces whose writers have `writer_builds` turned off. See [Building outside the writer](../design/one-writer-per-namespace.md#building-outside-the-writer).
 
 ### Install
 
@@ -403,7 +403,7 @@ The maximum elapsed time allowed between starting a manifest publication and iss
 
 One complete, stateless garbage collection pass over a namespace or a [pool](#pool). It reads live roots, lists every object family in scope, and deletes unreferenced objects older than the [grace window](#grace-window) without saving progress between runs:
 
-- **Namespace collection** covers manifests, WAL commit objects (distinguishing fences by listed size and keeping them), metadata segments, extension segments, and snapshots.
+- **Namespace collection** covers manifests, WAL commit objects (distinguishing fences by listed size and keeping them), metadata segments, extension segments, build results, and snapshots.
 - **Pool collection** gathers roots from every pool member and covers content objects and upload records.
 
 See [One complete collection](format.md#111-one-complete-collection).

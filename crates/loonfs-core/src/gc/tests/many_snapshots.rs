@@ -2,7 +2,8 @@
 
 use super::*;
 use loonfs_objectstore::keys::{
-    content_prefix, extensions_prefix, snapshot_record, upload_outcome, upload_session_prefix,
+    build_result_prefix, content_prefix, extensions_prefix, snapshot_record, upload_outcome,
+    upload_session_prefix,
 };
 use loonfs_test_support::stores::RecordedOperation;
 use loonfs_types::format::control::UploadOutcome;
@@ -98,6 +99,7 @@ async fn one_collection_deletes_an_aged_upload_and_every_expired_snapshot_among_
             wal_prefix(&namespace_id),
             metadata_segment_prefix(&namespace_id),
             extensions_prefix(&namespace_id),
+            build_result_prefix(&namespace_id),
         ]
     );
     store.reset();

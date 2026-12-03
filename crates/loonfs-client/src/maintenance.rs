@@ -5,8 +5,8 @@ use crate::operations;
 use crate::transport::QueryBuilder;
 use crate::{Client, ClientError, Result};
 use loonfs_types::{
-    AdvanceRetentionRequest, AdvanceRetentionResponse, CloseWriterSessionResponse,
-    DueMaintenanceResponse, GcRequest, GcResponse, InstallBuild, InstallRequest, InstallResponse,
+    AdvanceRetentionRequest, AdvanceRetentionResponse, BuildId, CloseWriterSessionResponse,
+    DueMaintenanceResponse, GcRequest, GcResponse, InstallRequest, InstallResponse,
     ListSnapshotRecordsResponse, MetadataMaintenanceRequest, MetadataMaintenanceResponse,
     NamespaceDiagnostics, NamespaceId, PageRequest, Pager, PoolGcResponse, PoolId, RetentionWindow,
     RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
@@ -287,26 +287,31 @@ impl Client {
         job_response!(response, RunMaintenanceJobResponse::RetentionWindow)
     }
 
-    /// Installs `build`, a build result that a builder made outside the
-    /// namespace's writer, as the namespace's writer (maintenance API group).
+    /// Installs the build result that a builder wrote to the namespace's
+    /// store under `build_id`, as the namespace's writer (maintenance API
+    /// group).
     ///
     /// The server claims the namespace first when it isn't the writer. It
-    /// returns `installed` with the number of the manifest that it
-    /// published and whether a compaction unit is due on that manifest, or
-    /// `refused` with the reason. A result whose inputs are gone is refused,
-    /// including a result that an earlier attempt of this request installed,
-    /// so the caller plans again from the namespace's current manifest. The
-    /// request sends one HEAD for each output and, when it installs, one
-    /// manifest put. Retrying this request starts a distinct attempt.
+    /// reads the result with one GET, and returns `build_not_found` when
+    /// the store has no result under `build_id`. It returns `installed`
+    /// with the number of the manifest that it published and whether a
+    /// compaction unit is due on that manifest, or `refused` with the
+    /// reason. A result whose inputs are gone is refused, including a result
+    /// that an earlier attempt of this request installed, so the caller
+    /// plans again from the namespace's current manifest. The request sends
+    /// one HEAD for each output and, when it installs, one manifest put.
+    /// Retrying this request starts a distinct attempt.
     pub async fn install(
         &self,
         namespace_id: &NamespaceId,
-        build: InstallBuild,
+        build_id: &BuildId,
     ) -> Result<InstallResponse> {
         let response = self
             .run_maintenance_job(
                 namespace_id,
-                &RunMaintenanceJobRequest::Install(InstallRequest { build }),
+                &RunMaintenanceJobRequest::Install(InstallRequest {
+                    build_id: build_id.clone(),
+                }),
             )
             .await?;
         job_response!(response, RunMaintenanceJobResponse::Install)

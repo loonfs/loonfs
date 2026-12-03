@@ -241,6 +241,7 @@ namespaces/{namespace_id}/
 |-- wal/{wal_no:020}.cbor.zst
 |-- segments/{segment_id}.sst
 |-- snapshots/{snapshot_id}.json
+|-- builds/{build_id}.json.zst
 \-- extensions/{extension_name}/segments/{segment_id}.sst
 
 pools/{pool_id}/
@@ -262,6 +263,7 @@ Newly written metadata and extension segments (including compaction output) go u
 | Metadata segment | Sorted rows of one metadata row family | Immutable. |
 | Extension segment | Sorted rows of an extension's state | Immutable. |
 | Snapshot | Pin keeping one manifest for a user or fork | Created/deleted. User snapshot expiry and deletion updated via CAS. |
+| Build result | One build's result, which a builder writes for the writer to install | Immutable. Deleted by age. |
 | Upload session | One transfer and its verified content | Two write-once put-if-absent records (session + outcome). |
 | Member entry | Membership of one namespace in one pool | Write-once put-if-absent at create/fork, deleted at retirement. |
 | Content object (whole or span) | Chain bytes plus provider stored whole-object checksum | Immutable. |
@@ -276,7 +278,7 @@ Manifest numbers (`manifest_no`) and WAL numbers (`wal_no`) are separate 1-based
 
 Generated IDs use a prefix plus 26 lowercase Crockford base 32 characters (`0123456789abcdefghjkmnpqrstvwxyz`, encoding 2 leading zero bits + 128 bits, so the first character is `0`-`7`):
 
-- **Random UUIDv4 (128 bits):** content (`con_`), metadata segment (`seg_`), extension segment (`xseg_`), pool (`pool_`), upload (`upl_`), span object (`span_`), and manifest publication (`pub_`).
+- **Random UUIDv4 (128 bits):** content (`con_`), metadata segment (`seg_`), extension segment (`xseg_`), build result (`bld_`), pool (`pool_`), upload (`upl_`), span object (`span_`), and manifest publication (`pub_`).
 - **Inode (`ino_`):** High 64 bits = low 32 bits of creating `committed_seq` + 32-bit create number, low 64 bits = random (root is all zeros, `ino_00000000000000000000000000`).
 - **Snapshot (`snp_`):** High 64 bits = pinned `manifest_no`, low 64 bits = random (e.g. `snp_000000000000nb4mnetqkz2j0x` pins manifest 42).
 
@@ -1211,9 +1213,13 @@ Compaction MUST preserve visible metadata at every retained sequence. It publish
 
 The namespace's writer publishes every compaction, because only the writer publishes a namespace's manifests (see [Writer ownership](#61-writer-ownership)), and any process can build one, as the next paragraphs describe. Compaction rewrites its selected runs as a stream without keeping all rows in memory. It writes new segments with fresh IDs under `segments/`, then publishes them in the next manifest. Readers keep using the previous manifest until that publication succeeds.
 
-A compaction unit has two steps. Its "build" plans the unit from a manifest, writes the output segments, and publishes nothing. The build's result records the [manifest reference](#25-manifest-references) of the manifest that it planned from, the family group, the tier that the build planned its output for (a base when its window included the group's oldest run in that manifest, and otherwise a delta), the input runs with the segments that the build read from them, and the descriptors of the output segments, and no clock, retention floor or run number. Its "install" publishes the result, and the writer session's own units go through the same install. Any process can build, because a build reads the namespace as a reader does and puts no WAL object and no manifest, and a [builder](glossary.md#builder), a process other than the writer, hands its result to the writer. To install a result, the writer:
+A compaction unit has two steps. Its "build" plans the unit from a manifest, writes the output segments, and publishes nothing. The build's result records the [manifest reference](#25-manifest-references) of the manifest that it planned from, the family group, the tier that the build planned its output for (a base when its window included the group's oldest run in that manifest, and otherwise a delta), the input runs with the segments that the build read from them, and the descriptors of the output segments, and no clock, retention floor or run number. Its "install" publishes the result, and the writer session's own units go through the same install. Any process can build, because a build reads the namespace as a reader does and puts no WAL object and no manifest, and a [builder](glossary.md#builder), a process other than the writer, hands its result to the writer.
 
-1. Sends one HEAD for each output segment, before the install takes its turn in the session's [publication lane](glossary.md#publication-lane). Each output's descriptor MUST record the namespace as the segment's owner, and the HEAD MUST find the segment with the stored checksum that the descriptor records and with a modification time.
+A builder hands over its result as a "build result object". After it writes the output segments, it writes the result under a fresh `build_id` in the namespace's prefix (see [Object keys](#a8-object-keys)), with one put that MUST NOT replace an object. The object's body is the result (see [Control and manifest payloads](#a4-control-and-manifest-payloads)). The writer's process reads the object with one GET and installs the result that it records. A reader MUST refuse an object whose `build_id` isn't the ID in its key, and a result that planned from a manifest of another namespace. No manifest lists a build result object and nothing else refers to it, so it's never a root, and a collection deletes it by its age, whether an install read it or not (see [Candidate and age rules](#113-candidate-and-age-rules)). A build result document is at most `MAX_BUILD_RESULT_BYTES`, and a builder MUST NOT write a larger one.
+
+To install a result, the writer:
+
+1. Sends one HEAD for each output segment, before the install takes its turn in the session's [publication lane](glossary.md#publication-lane). The number of HEADs is the number of the unit's output segments, so it follows the unit's size. The manifest that the install publishes lists every output, so an install that publishes sends at most as many HEADs as a manifest within `MAX_NAMESPACE_MANIFEST_BYTES` lists segments, which is about 1.5 million. The HEADs come before the install's turn, so a result that lists more outputs costs a HEAD for each of them before the turn finds that the manifest would exceed its limit, and a result within `MAX_BUILD_RESULT_BYTES` lists at most about 3 million outputs. Each output's descriptor MUST record the namespace as the segment's owner, and the HEAD MUST find the segment with the stored checksum that the descriptor records and with a modification time.
 2. In its turn, checks the session's newest published manifest, which the install builds on (see [Publishing a manifest](#72-publishing-a-manifest)). That manifest MUST still list the input runs with the same segments, and its `head_seq` MUST NOT be below the `head_seq` of the manifest that the build planned from.
 3. Places the output as a base run at the planned manifest's `head_seq` when the window includes the group's oldest run in the manifest that the install builds on, and otherwise a delta run at its newest input's `run_seq`, with that manifest's `next_run_no` as its `run_no`. A result that planned a base MUST NOT be placed as a delta, because its build dropped rows that only a base may drop, so the install refuses it. An empty output drops the inputs and adds no run.
 4. Immediately before the put, MUST NOT put when the oldest provider timestamp among the outputs is more than `MAX_BUILD_OUTPUT_AGE_MS` (11 hours and 55 minutes) before the writer's clock, or when readers would refuse the manifest (see [Basis, collision, and boundary checks for every manifest publication](#basis-collision-and-boundary-checks-for-every-manifest-publication)), and otherwise puts once.
@@ -1245,7 +1251,7 @@ Unreferenced objects aren't deleted immediately because an in-flight publisher m
 
 LoonFS splits garbage collection into two separate jobs:
 
-- **Namespace collection** deletes a namespace's unreferenced manifests, data WAL objects, metadata and extension segments, and snapshots, while keeping fences. It retires the namespace once its tombstone is eligible (see [Retiring an eligible tombstone](#118-retiring-an-eligible-tombstone)) and writes a tombstone for an initializing namespace whose manifest 1 is older than the grace window (see [Deleting a namespace](#94-deleting-a-namespace)). Its only request under `pools/` is deleting the namespace's [member entry](glossary.md#member-entry) during retirement.
+- **Namespace collection** deletes a namespace's unreferenced manifests, data WAL objects, metadata and extension segments, and snapshots, and its build results by their age, while keeping fences. It retires the namespace once its tombstone is eligible (see [Retiring an eligible tombstone](#118-retiring-an-eligible-tombstone)) and writes a tombstone for an initializing namespace whose manifest 1 is older than the grace window (see [Deleting a namespace](#94-deleting-a-namespace)). Its only request under `pools/` is deleting the namespace's [member entry](glossary.md#member-entry) during retirement.
 - **Pool collection** deletes a [pool's](glossary.md#pool) unreferenced content objects and upload records using roots gathered across every member (see [Content roots](#119-content-roots)).
 
 A namespace collection begins by establishing roots:
@@ -1258,7 +1264,7 @@ If the current manifest is invalid or unreadable, the collection stops without d
 
 The collection reads no WAL objects and doesn't probe for a successor to step 1's manifest, because it protects every WAL number above `folded_wal_no` directly (see [Reference roots](#112-reference-roots) and [Replaying the visible WAL](#42-replaying-the-visible-wal)).
 
-If step 1 finds a [retired](#95-retirement) namespace, there are no roots and the collection reads no manifest, WAL object, or snapshot record. It lists `namespaces/{namespace_id}/` once, deletes every manifest, data WAL object, metadata segment, extension segment, and snapshot record that meets its family's age rule in [Candidate and age rules](#113-candidate-and-age-rules), and leaves the boundary object, fences, and unrecognized keys alone. It raises no boundary, deletes no fork snapshot, and returns a normal summary rather than `namespace_deleted`.
+If step 1 finds a [retired](#95-retirement) namespace, there are no roots and the collection reads no manifest, WAL object, or snapshot record. It lists `namespaces/{namespace_id}/` once, deletes every manifest, data WAL object, metadata segment, extension segment, build result, and snapshot record that meets its family's age rule in [Candidate and age rules](#113-candidate-and-age-rules), and leaves the boundary object, fences, and unrecognized keys alone. It raises no boundary, deletes no fork snapshot, and returns a normal summary rather than `namespace_deleted`.
 
 Each collection lists its candidate families completely from the start and keeps no durable progress, cursor, or reference table. A pool collection keeps exact root sets only for members' WAL tails and upload sessions, sharing its memory budget with extent filters (see [Content roots](#119-content-roots)). Snapshot cleanup reuses the root-gathering snapshot listing, and upload-session cleanup reuses the pool's session listing.
 
@@ -1298,6 +1304,7 @@ Being unreferenced makes an object a candidate, not immediately deletable. Provi
 | Data WAL object in a deleted or retired namespace | Provider age at least `T` (no current WAL object is protected). |
 | Fence | Never deleted, in any namespace. |
 | Metadata or extension segment | Listed by no root and provider age at least `T`. |
+| Build result | Provider age at least `T`, in any namespace. No root lists a build result. |
 | Snapshot record | Owner-specific rules in [Snapshot cleanup](#117-snapshot-cleanup), or provider age at least `T` for a user snapshot whose manifest is missing. |
 | Snapshot record in a retired namespace | Provider age at least `T`, regardless of owner. |
 | Upload session | Status-specific rules in [Upload-session cleanup](#116-upload-session-cleanup). |
@@ -1562,7 +1569,7 @@ Core handles extension entries in three ways:
 - **Validation.** Core checks that run numbers and segment IDs within an entry are unique and that each descriptor has positive row counts, valid key ranges, and valid block handles. Core never opens extension segments.
 - **Collection.** Garbage collection deletes unreferenced extension segments under the segment rule in [Candidate and age rules](#113-candidate-and-age-rules) and leaves unrecognized keys under an extension's prefix alone.
 
-An extension's build result is a change of the entry, stated against the change number of the entry that the build started from. The result records the extension's name, the manifest that the build read (`planned_from`), that change number (absent when that manifest has no entry), and the entry after the change without its change number: its `format_version`, its other members, and its runs in list order. Each run is either kept, by its `run_no` alone, when the starting entry lists the run unchanged, or listed, when the run is new or its level or segments changed. A listed run has its `run_no`, its `level`, and its segments in list order, each either kept, by its `segment_id` alone, from the starting entry's run with the same `run_no`, or added, with its whole descriptor. A run of the starting entry that the result doesn't mention is removed. So the starting entry and the result determine the entry after the change, and the result's size follows the segments that the change adds and the runs that it touches, not the entry. For example, a change that adds one segment to the last of 40 runs of 100 segments each keeps 39 runs by their numbers, and lists the last run with 100 segment IDs and one descriptor. The result's outputs are its added segments, so the HEADs that check them need no manifest. The install takes the same checks as a compaction unit's (see [Streaming compaction](#104-streaming-compaction)). To install a result, the writer:
+An extension's build result is a change of the entry, stated against the change number of the entry that the build started from. The result records the extension's name, the manifest that the build read (`planned_from`), that change number (absent when that manifest has no entry), and the entry after the change without its change number: its `format_version`, its other members, and its runs in list order. Each run is either kept, by its `run_no` alone, when the starting entry lists the run unchanged, or listed, when the run is new or its level or segments changed. A listed run has its `run_no`, its `level`, and its segments in list order, each either kept, by its `segment_id` alone, from the starting entry's run with the same `run_no`, or added, with its whole descriptor. A run of the starting entry that the result doesn't mention is removed. So the starting entry and the result determine the entry after the change, and the result's size follows the segments that the change adds and the runs that it touches, not the entry. For example, a change that adds one segment to the last of 40 runs of 100 segments each keeps 39 runs by their numbers, and lists the last run with 100 segment IDs and one descriptor. The result's outputs are its added segments, so the HEADs that check them need no manifest. A builder hands over an extension's result as a build result object, and the install takes the same checks as a compaction unit's (see [Streaming compaction](#104-streaming-compaction)). To install a result, the writer:
 
 1. Sends one HEAD for each output, before the install takes its turn in the writer session's [publication lane](glossary.md#publication-lane). Each output's descriptor MUST record the namespace as the segment's owner, and the HEAD MUST find the segment with the stored checksum that the descriptor records and with a modification time. A kept segment gets no HEAD, because the manifest that the install builds on lists it, and a change that adds no segment (such as an enable or a disable) sends none.
 2. In its turn, checks the session's newest published manifest, which the install builds on. That manifest's entry MUST have the change number that the build started from (including both lacking an entry), and it MUST list every run that the result keeps and, in the run with the same `run_no`, every segment that the result keeps. The writer builds each listed run from that entry's descriptors of the kept segments and the result's descriptors of the added ones. Folds, compactions, and window changes copy the entry verbatim, so only another change of the entry fails the first check, and only a malformed result fails the second.
@@ -1615,6 +1622,7 @@ The five control object kinds are `snapshot`, `upload_session`, `upload_outcome`
 | Upload outcome record | `upload_outcome` | Uncompressed JSON | 1 |
 | Member entry | `pool_member` | Uncompressed JSON | 1 |
 | Manifest boundary | `boundary` | Uncompressed JSON | 1 |
+| Build result | `build_result` | zstd-compressed JSON envelope with an inline JSON payload | 1 |
 | Content object | No envelope | Immutable extent bytes | Not versioned. A layout lists the whole and span objects for a `blob_v1` chain prefix. |
 | Grep segment | No envelope | Block sections with grep rows | Block layout 1, given by the segment descriptor's `format_version`. Rows 1, given by the grep entry's `format_version`. |
 
@@ -1692,6 +1700,7 @@ A content reference's checksum covers the prefix it identifies, and a multipart 
 | Upload outcome record | `namespace_id`, `upload_id`, `outcome` |
 | Member entry | `pool_id`, `namespace_id` |
 | Manifest boundary | `namespace_id`, `boundary` |
+| Build result | `build_id`, `build` |
 
 Namespace `status` is required and takes one of three forms: `{"kind":"initializing"}`, `{"kind":"active"}`, or `{"kind":"deleted","deleted_at_ms":...}`. Every manifest 1 is `initializing` (see [Creating a namespace](#91-creating-a-namespace) and [Forking a namespace](#92-forking-a-namespace)). The genesis commit ID is `cmt_00000000000000000000000000`.
 
@@ -1765,6 +1774,17 @@ Each [extension entry](#124-extensions) has its `format_version`, its `change_no
 `base_seq` isn't stored: it's the oldest non-empty core run's `run_seq`, or `head_seq` if none exist (extension runs don't count). Segments appear in list order within each family, and their object keys are derived directly from `owner_namespace_id` and `segment_id`.
 
 `MAX_NAMESPACE_MANIFEST_BYTES` is 512 MiB (536,870,912 bytes) for the complete decompressed manifest document including its envelope. Readers reject larger documents, and publications fail before putting a manifest that exceeds it, keeping decompression bounded. (A namespace of 1 million files written in large commits has roughly 700 segments and a 440 KiB manifest, so the 512 MiB limit corresponds to roughly 1.2 billion files.)
+
+A [build result](#104-streaming-compaction) object's `build_id` is the ID in its key (`bld_` prefix), and its `build` is the result, tagged by `kind`:
+
+| `kind` | Fields |
+| --- | --- |
+| `compaction` | `planned_from` (a manifest reference), `group` (the name of the family group that the unit compacted, see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)), `planned_tier` (`base` or `delta`), `input_runs` (run numbers in compaction order), and `input_segments` and `output_segments` (metadata segment descriptors) |
+| `extension` | `planned_from`, `name` (the extension's name), `started_from_change_no?`, `format_version`, `state` (the entry's members after the change other than `format_version`, `change_no`, and `runs`), and `runs` |
+
+Each of an extension result's `runs` is `{"kind":"kept","run_no":...}` or `{"kind":"listed","run_no":...,"level":...,"segments":[...]}`. Each segment of a listed run is `{"kind":"kept","segment_id":...}` or an extension segment descriptor with `"kind":"added"` beside its fields (see [Extensions](#124-extensions)).
+
+`MAX_BUILD_RESULT_BYTES` is 1 GiB (1,073,741,824 bytes), twice `MAX_NAMESPACE_MANIFEST_BYTES`, for the complete decompressed build result document including its envelope. A compaction unit's result lists input descriptors that one manifest lists and output descriptors that the next manifest lists, and an extension's result lists segments that the next manifest lists, so the result of a unit that an install can publish is within the limit. Readers reject larger documents, and a builder fails before it puts one.
 
 ### A.5 WAL records
 
@@ -2066,6 +2086,7 @@ These patterns define all core object families. [Storage layout](#21-storage-lay
 | WAL objects | `namespaces/{namespace_id}/wal/{wal_no:020}.cbor.zst` |
 | Namespace manifests | `namespaces/{namespace_id}/manifests/{manifest_no:020}.json.zst` |
 | Snapshot records | `namespaces/{namespace_id}/snapshots/{snapshot_id}.json` |
+| Build results | `namespaces/{namespace_id}/builds/{build_id}.json.zst` |
 | Metadata segments | `namespaces/{owner_namespace_id}/segments/{segment_id}.sst` |
 | Extension segments | `namespaces/{owner_namespace_id}/extensions/{extension_name}/segments/{segment_id}.sst` |
 | Upload sessions | `pools/{pool_id}/uploads/{upload_id}.json` |
@@ -2292,6 +2313,7 @@ Direct multipart uploads also follow provider limits (in the reference implement
 | `MAX_ATTRIBUTE_ENTRIES` | 100 |
 | `MAX_ATTRIBUTES_TOTAL_BYTES` | 65,536 logical UTF-8 bytes |
 | A merge's planned WAL record | 536,870,912 bytes (`MAX_WAL_OBJECT_BYTES`) |
+| A build result document | 1,073,741,824 bytes (`MAX_BUILD_RESULT_BYTES`) |
 | Inline and appended bytes in one commit (a larger commit returns `invalid_request`) | 4,194,304 bytes (`MAX_WAL_OBJECT_INLINE_CONTENT_BYTES`) |
 
 Attribute limits count raw UTF-8 bytes before JSON escaping or CBOR encoding. Path limits apply to canonical request paths.

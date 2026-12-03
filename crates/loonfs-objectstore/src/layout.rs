@@ -2,15 +2,15 @@
 //! namespace and pool listings built on it.
 
 use crate::keys::{
-    namespace_prefix, pool_prefix, BOUNDARY_NAME, CONTENT_DIRECTORY, EXTENSIONS_DIRECTORY,
-    MANIFEST_DIRECTORY, MANIFEST_SUFFIX, MEMBERS_DIRECTORY, MEMBER_ENTRY_SUFFIX,
-    NAMESPACES_DIRECTORY, POOLS_DIRECTORY, SEGMENT_DIRECTORY, SEGMENT_SUFFIX, SNAPSHOT_DIRECTORY,
-    SNAPSHOT_SUFFIX, UPLOAD_DIRECTORY, UPLOAD_OUTCOME_SUFFIX, UPLOAD_SESSION_SUFFIX, WAL_DIRECTORY,
-    WAL_SUFFIX,
+    namespace_prefix, pool_prefix, BOUNDARY_NAME, BUILD_RESULT_DIRECTORY, BUILD_RESULT_SUFFIX,
+    CONTENT_DIRECTORY, EXTENSIONS_DIRECTORY, MANIFEST_DIRECTORY, MANIFEST_SUFFIX,
+    MEMBERS_DIRECTORY, MEMBER_ENTRY_SUFFIX, NAMESPACES_DIRECTORY, POOLS_DIRECTORY,
+    SEGMENT_DIRECTORY, SEGMENT_SUFFIX, SNAPSHOT_DIRECTORY, SNAPSHOT_SUFFIX, UPLOAD_DIRECTORY,
+    UPLOAD_OUTCOME_SUFFIX, UPLOAD_SESSION_SUFFIX, WAL_DIRECTORY, WAL_SUFFIX,
 };
 use crate::{ObjectStore, Result};
 use loonfs_types::{
-    ContentId, EffectiveLimit, ManifestNo, NamespaceId, PoolId, SpanObjectId, UploadId,
+    BuildId, ContentId, EffectiveLimit, ManifestNo, NamespaceId, PoolId, SpanObjectId, UploadId,
 };
 use std::num::NonZeroU32;
 
@@ -50,6 +50,9 @@ pub enum DurableObjectFamily {
     ExtensionSegment,
     /// Classifies a snapshot to a numbered manifest.
     Snapshot,
+    /// Classifies an immutable build result, which a builder writes for the
+    /// namespace's writer to install.
+    BuildResult,
     /// Classifies the record that starts an upload session.
     UploadSession,
     /// Classifies the record of how an upload session ended.
@@ -66,8 +69,8 @@ pub enum DurableObjectFamily {
 pub enum KeyPrefix<'a> {
     /// The prefix of a namespace (`namespaces/{namespace_id}/`), which
     /// contains the namespace's WAL objects, manifests, manifest
-    /// boundary, snapshots, and the metadata and extension segments that the
-    /// namespace owns.
+    /// boundary, snapshots, build results, and the metadata and extension
+    /// segments that the namespace owns.
     Namespace(&'a str),
     /// The prefix of a pool (`pools/{pool_id}/`), which contains the pool's
     /// member entries, content objects, and upload records.
@@ -190,6 +193,15 @@ pub fn parse_object_key(key: &str) -> Option<ParsedObjectKey<'_>> {
                 )
             })
         }
+        [NAMESPACES_DIRECTORY, namespace, BUILD_RESULT_DIRECTORY, build] => {
+            build.strip_suffix(BUILD_RESULT_SUFFIX).map(|identifier| {
+                parsed(
+                    DurableObjectFamily::BuildResult,
+                    KeyPrefix::Namespace(namespace),
+                    Some(identifier),
+                )
+            })
+        }
         [POOLS_DIRECTORY, pool_id, UPLOAD_DIRECTORY, upload] => {
             match upload.strip_suffix(UPLOAD_OUTCOME_SUFFIX) {
                 Some(identifier) => Some(parsed(
@@ -260,6 +272,14 @@ fn upload_id_in(key: &str, family: DurableObjectFamily) -> Option<UploadId> {
         .filter(|parsed| parsed.family() == family)
         .and_then(|parsed| parsed.identifier())
         .and_then(|identifier| UploadId::parse(identifier).ok())
+}
+
+/// Extracts and validates a build identity from the key of its result.
+pub fn build_id_of(key: &str) -> Option<BuildId> {
+    parse_object_key(key)
+        .filter(|parsed| parsed.family() == DurableObjectFamily::BuildResult)
+        .and_then(|parsed| parsed.identifier())
+        .and_then(|identifier| BuildId::parse(identifier).ok())
 }
 
 /// Extracts and validates a content identity from its durable key.
@@ -430,14 +450,14 @@ fn parsed<'a>(
 mod tests {
     use super::{parse_object_key, DurableObjectFamily, KeyPrefix};
     use crate::keys::{
-        boundary, content_blob, extension_segment, metadata_manifest_object, metadata_segment,
-        metadata_segment_prefix, pool_member, snapshot_record, upload_outcome, upload_session,
-        wal_object, wal_prefix,
+        boundary, build_result, content_blob, extension_segment, metadata_manifest_object,
+        metadata_segment, metadata_segment_prefix, pool_member, snapshot_record, upload_outcome,
+        upload_session, wal_object, wal_prefix,
     };
     use loonfs_test_support::ids::numbered_pool_id;
     use loonfs_types::{
-        ContentId, ExtensionName, ExtensionSegmentId, ManifestNo, MetadataSegmentId, NamespaceId,
-        SnapshotId, SpanObjectId, UploadId, WalNo,
+        BuildId, ContentId, ExtensionName, ExtensionSegmentId, ManifestNo, MetadataSegmentId,
+        NamespaceId, SnapshotId, SpanObjectId, UploadId, WalNo,
     };
 
     #[test]
@@ -481,6 +501,7 @@ mod tests {
         let metadata_segment_id = MetadataSegmentId::parse("seg_00000000000000000000000001")
             .expect("metadata segment id");
         let snapshot_id = SnapshotId::parse("snp_0000000000000g000000000001").expect("snapshot id");
+        let build_id = BuildId::generate();
         let upload_id = UploadId::parse("upl_00000000000000000000000001").expect("upload id");
         let content_id = ContentId::parse("con_5bsqqg28t5cy4tqkff04hmasw9").expect("content id");
         let index_segment_id = ExtensionSegmentId::parse("xseg_00000000000000000000000001")
@@ -525,6 +546,12 @@ mod tests {
                 DurableObjectFamily::Snapshot,
                 namespace,
                 Some(snapshot_id.as_str()),
+            ),
+            (
+                build_result(&namespace_id, &build_id),
+                DurableObjectFamily::BuildResult,
+                namespace,
+                Some(build_id.as_str()),
             ),
             (
                 pool_member(&pool_id, &namespace_id),

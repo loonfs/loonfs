@@ -14,6 +14,7 @@ mod access;
 mod actor;
 mod attributes;
 mod base64_bytes;
+mod build_result;
 mod capability;
 mod civil_date;
 mod clock;
@@ -68,6 +69,12 @@ pub mod format {
         pub use crate::manifest::*;
         pub use crate::metadata_rows::*;
         pub use crate::row_keys::*;
+    }
+
+    pub mod build_result {
+        //! The build result object's envelope, payload, and codec.
+
+        pub use crate::build_result::*;
     }
 
     pub mod control {
@@ -147,8 +154,8 @@ pub use entropy::{install_entropy, installed_entropy, Entropy, OsEntropy, Seeded
 pub use error::{panic_message, ErrorCode, ErrorKind};
 pub use ids::{
     generated_id, generated_id_body_prefixes, next_public_ordinal, BindingVersion,
-    BindingVersionValidationError, CommitId, CommitIdValidationError, CommitSeq, ContentId,
-    ExtensionChangeNo, ExtensionName, ExtensionNameValidationError, ExtensionSegmentId,
+    BindingVersionValidationError, BuildId, CommitId, CommitIdValidationError, CommitSeq,
+    ContentId, ExtensionChangeNo, ExtensionName, ExtensionNameValidationError, ExtensionSegmentId,
     GeneratedIdValidationError, ManifestNo, MetadataCompactionId, MetadataSegmentId, NameKey,
     NameKeyValidationError, NamespaceId, NamespaceIdValidationError, PoolId, ProbeId,
     PublicOrdinalRangeError, PublicationId, RevisionNo, RunNo, SnapshotId, SpanObjectId, UploadId,

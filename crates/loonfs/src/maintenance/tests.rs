@@ -498,14 +498,14 @@ async fn an_idle_namespace_visit_costs_a_fixed_number_of_requests() {
     // namespace lists its manifests once, and a load of a retired namespace
     // reads its boundary and lists nothing. A collection of a live namespace reads no WAL object and
     // sends no HEAD request, because its roots come from the manifest that
-    // its find returns. It lists each of its five families once, the
+    // its find returns. It lists each of its six families once, the
     // snapshots included, and a collection of a retired
     // namespace lists the namespace's prefix once. Neither lists anything
     // under its pool's prefix. The live namespaces' manifests are in the
     // segment cache from the setup's folds and collections in this runtime,
     // so the collection sends no GET for a manifest.
     for (namespace, metadata_requests, metadata_error, gc_requests, gc_error) in [
-        (&idle, [0, 0, 0, 0], None, [2, 0, 6, 0], None),
+        (&idle, [0, 0, 0, 0], None, [2, 0, 7, 0], None),
         (
             &retired,
             [1, 0, 0, 0],

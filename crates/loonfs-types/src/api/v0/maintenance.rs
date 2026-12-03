@@ -1,13 +1,7 @@
 //! Maintenance job requests and responses for the v0 HTTP API.
 
 use super::{GcRequest, GcResponse, PoolGcResponse};
-use crate::control::ManifestRef;
-use crate::manifest::{ExtensionSegmentRef, MetadataSegmentRef, RunTier};
-use crate::metadata_rows::MetadataFamilyGroup;
-use crate::{
-    CommitSeq, ErrorCode, ExtensionChangeNo, ExtensionName, ExtensionSegmentId, ManifestNo,
-    NamespaceId, RetentionWindow, RunNo,
-};
+use crate::{BuildId, CommitSeq, ErrorCode, ManifestNo, NamespaceId, RetentionWindow};
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU64;
 
@@ -156,7 +150,8 @@ pub enum RunMaintenanceJobRequest {
     Retention(AdvanceRetentionRequest),
     /// A job that sets or clears the namespace's retention window.
     RetentionWindow(SetRetentionWindowRequest),
-    /// A job that installs a build result that another process built.
+    /// A job that installs a build result that another process built and wrote to the
+    /// namespace's store.
     Install(InstallRequest),
 }
 
@@ -167,117 +162,9 @@ pub enum RunMaintenanceJobRequest {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(deny_unknown_fields)]
 pub struct InstallRequest {
-    /// The build result to install.
-    pub build: InstallBuild,
-}
-
-/// A build result, which a builder makes outside the namespace's writer and an `install` job
-/// installs.
-///
-/// The result records the manifest that the build planned from, its inputs and its outputs. A
-/// compaction unit's result also records the tier that the build planned its output for. A
-/// result records no time, floor or run number.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum InstallBuild {
-    /// A metadata compaction unit's result.
-    Compaction {
-        /// The reference of the manifest that the build planned from, whose `head_seq` a base
-        /// output is placed at.
-        planned_from: ManifestRef,
-        /// The family group that the unit compacted.
-        group: MetadataFamilyGroup,
-        /// The tier that the build planned its output for. It's `base` when the build's window
-        /// included the group's oldest run in the manifest that the build planned from, so the
-        /// build dropped the rows that a base may drop, and `delta` otherwise.
-        planned_tier: RunTier,
-        /// The input runs, in compaction order.
-        input_runs: Vec<RunNo>,
-        /// The descriptors of the group's segments in the input runs, as the manifest that the
-        /// build planned from lists them, which the manifest that the install publishes over
-        /// must still list.
-        input_segments: Vec<MetadataSegmentRef>,
-        /// The descriptors of the output segments, which the build wrote with fresh IDs. Each
-        /// records the namespace as its owner.
-        output_segments: Vec<MetadataSegmentRef>,
-    },
-    /// An extension's result, such as grep's, which lists its changes to the extension's entry
-    /// against the change number of the entry that the build started from.
-    Extension {
-        /// The reference of the manifest that the build planned from.
-        planned_from: ManifestRef,
-        /// The extension's name, such as `grep`.
-        name: ExtensionName,
-        /// The change number of the extension's entry in the manifest that the build planned
-        /// from, which the entry of the manifest that the install publishes over must still
-        /// have. It's absent when that manifest has no entry for the extension, and then that
-        /// manifest must have none either.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(nullable = false))]
-        started_from_change_no: Option<ExtensionChangeNo>,
-        /// The version of the extension's format of the entry after the change.
-        format_version: u32,
-        /// The entry's members after the change other than `format_version`, `change_no` and `runs`,
-        /// which only the extension interprets.
-        #[cfg_attr(feature = "openapi", schema(value_type = Object))]
-        state: serde_json::Map<String, serde_json::Value>,
-        /// The entry's runs after the change, in the extension's list order. A run of the
-        /// starting entry that this list doesn't include is removed.
-        runs: Vec<ExtensionRunChange>,
-    },
-}
-
-/// One run of an extension's entry after a change, which the change either keeps as the
-/// starting entry lists it or lists segment by segment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ExtensionRunChange {
-    /// A run that the change leaves exactly as the starting entry lists it, by its number.
-    Kept {
-        /// The run's number in the starting entry.
-        run_no: RunNo,
-    },
-    /// A run that the change adds, or whose level or segments it changes.
-    Listed {
-        /// The run's number, which identifies the run among the entry's runs.
-        run_no: RunNo,
-        /// The run's level, which only the extension interprets.
-        level: u32,
-        /// The run's segments after the change, in the extension's list order. A kept segment
-        /// takes about 60 bytes, so a change to one run of about 34,000 segments is over the job
-        /// route's 2 MiB body limit even when it adds one segment.
-        segments: Vec<ExtensionSegmentChange>,
-    },
-}
-
-impl ExtensionRunChange {
-    /// Returns the number of the run.
-    pub fn run_no(&self) -> RunNo {
-        match self {
-            Self::Kept { run_no } | Self::Listed { run_no, .. } => *run_no,
-        }
-    }
-}
-
-/// One segment of a run that an extension's change lists, which the change either keeps from
-/// the starting entry's run of the same number or adds.
-///
-/// The added segments are the result's outputs, so an install checks each of them with a HEAD
-/// and no other segment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ExtensionSegmentChange {
-    /// A segment that the starting entry's run of the same number lists, by its ID.
-    Kept {
-        /// The segment's ID in the starting entry's run.
-        segment_id: ExtensionSegmentId,
-    },
-    /// A segment that the change adds to the run, which the build wrote with a fresh ID and
-    /// whose descriptor records the namespace as its owner.
-    Added(ExtensionSegmentRef),
+    /// The ID of the build result to install, which the builder wrote to the namespace's
+    /// store.
+    pub build_id: BuildId,
 }
 
 /// The result of one `install` maintenance job.
@@ -1002,118 +889,28 @@ mod tests {
         }
     }
 
-    /// A metadata segment descriptor as a manifest lists it.
-    fn descriptor(segment_id: &str) -> serde_json::Value {
-        serde_json::json!({
-            "owner_namespace_id": "demo",
-            "segment_id": segment_id,
-            "checksum": {"algorithm": "crc64nvme", "value": "11c3e7e0ee02a4d1"},
-            "family": "file_revisions",
-            "format_version": 1,
-            "row_count": 16,
-            "min_row_key": "a",
-            "max_row_key": "b",
-            "index_block": {"offset": 1166, "stored_bytes": 155, "decoded_bytes": 189, "crc32c": 1},
-            "filter_block": {"offset": 1132, "stored_bytes": 34, "decoded_bytes": 34, "crc32c": 2}
-        })
-    }
-
-    /// Checks that an `install` job's build result of each kind round trips,
-    /// and that the request rejects an unknown field at any depth, an unknown
-    /// build or run `kind`, and a build without its inputs or its state.
+    /// Checks that an `install` job's request is the ID of a build result and
+    /// nothing else.
     #[test]
     fn install_requests_round_trip_and_decode_strictly() {
-        let planned_from = serde_json::json!({
-            "owner_namespace_id": "demo",
-            "manifest_no": 43,
-            "head_seq": 5119,
-            "payload_digest": format!("sha256:{}", "a".repeat(64))
+        let body = serde_json::json!({
+            "kind": "install",
+            "build_id": "bld_0abyddpw169d8tkf93hd8tcxzr"
         });
-        let compaction = serde_json::json!({"kind": "install", "build": {
-            "kind": "compaction",
-            "planned_from": planned_from,
-            "group": "file_revisions",
-            "planned_tier": "delta",
-            "input_runs": [7, 8],
-            "input_segments": [descriptor("seg_0abyddpw169d8tkf93hd8tcxzr")],
-            "output_segments": [descriptor("seg_3s0drmj8em84yb4mnetqkz2j0x")]
-        }});
-        let extension = serde_json::json!({"kind": "install", "build": {
-            "kind": "extension",
-            "planned_from": planned_from,
-            "name": "grep",
-            "started_from_change_no": 4,
-            "format_version": 1,
-            "state": {"status": "backfilling"},
-            "runs": [
-                {"kind": "kept", "run_no": 2},
-                {"kind": "listed", "run_no": 3, "level": 0, "segments": [
-                    {"kind": "kept", "segment_id": "xseg_0abyddpw169d8tkf93hd8tcxzr"},
-                    {
-                        "kind": "added",
-                        "owner_namespace_id": "demo",
-                        "segment_id": "xseg_3s0drmj8em84yb4mnetqkz2j0x",
-                        "checksum": {"algorithm": "crc64nvme", "value": "11c3e7e0ee02a4d1"},
-                        "format_version": 1,
-                        "row_count": 16,
-                        "min_row_key": "a",
-                        "max_row_key": "b",
-                        "index_block": {
-                            "offset": 1166, "stored_bytes": 155, "decoded_bytes": 189, "crc32c": 1
-                        },
-                        "filter_block": {
-                            "offset": 1132, "stored_bytes": 34, "decoded_bytes": 34, "crc32c": 2
-                        }
-                    }
-                ]}
-            ]
-        }});
-        let first_extension = serde_json::json!({"kind": "install", "build": {
-            "kind": "extension",
-            "planned_from": planned_from,
-            "name": "grep",
-            "format_version": 1,
-            "state": {},
-            "runs": []
-        }});
-        for body in [&compaction, &extension, &first_extension] {
-            let decoded = serde_json::from_value::<RunMaintenanceJobRequest>(body.clone())
-                .expect("an install request decodes");
-            assert_eq!(
-                &serde_json::to_value(decoded).expect("encode an install request"),
-                body
-            );
-        }
-        let mut unknown_descriptor_field = compaction.clone();
-        unknown_descriptor_field["build"]["output_segments"][0]["bogus"] = serde_json::json!(1);
-        let mut unknown_build_field = compaction.clone();
-        unknown_build_field["build"]["bogus"] = serde_json::json!(1);
-        let mut without_inputs = compaction.clone();
-        without_inputs["build"]
-            .as_object_mut()
-            .expect("a build object")
-            .remove("input_segments");
-        let mut unknown_kept_run_field = extension.clone();
-        unknown_kept_run_field["build"]["runs"][0]["level"] = serde_json::json!(0);
-        let mut unknown_added_field = extension.clone();
-        unknown_added_field["build"]["runs"][1]["segments"][1]["bogus"] = serde_json::json!(1);
-        let mut unknown_run_kind = extension.clone();
-        unknown_run_kind["build"]["runs"][0]["kind"] = serde_json::json!("moved");
-        let mut without_state = extension.clone();
-        without_state["build"]
-            .as_object_mut()
-            .expect("a build object")
-            .remove("state");
+        let decoded = serde_json::from_value::<RunMaintenanceJobRequest>(body.clone())
+            .expect("an install request decodes");
+        assert_eq!(
+            serde_json::to_value(decoded).expect("encode an install request"),
+            body
+        );
         for body in [
-            unknown_descriptor_field,
-            unknown_build_field,
-            without_inputs,
-            unknown_kept_run_field,
-            unknown_added_field,
-            unknown_run_kind,
-            without_state,
-            serde_json::json!({"kind": "install", "build": {"kind": "vector_index"}}),
             serde_json::json!({"kind": "install"}),
+            serde_json::json!({"kind": "install", "build_id": "seg_0abyddpw169d8tkf93hd8tcxzr"}),
+            serde_json::json!({
+                "kind": "install",
+                "build_id": "bld_0abyddpw169d8tkf93hd8tcxzr",
+                "build": {"kind": "compaction"}
+            }),
         ] {
             serde_json::from_value::<RunMaintenanceJobRequest>(body.clone())
                 .expect_err(&format!("an invalid install request decoded: {body}"));

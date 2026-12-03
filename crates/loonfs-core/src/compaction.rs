@@ -16,6 +16,6 @@ pub use self::run_iterator::{
     refill_iterators, select_next_iterator, SegmentBlockLoader, SegmentRowIterator,
 };
 pub use self::step::{
-    CompactionBuild, CompactionBuildOutcome, CompactionBuildReport, CompactionUnitOutcome,
-    MaintenanceCancellation,
+    CompactionBuild, CompactionBuildOutcome, CompactionBuildReport, CompactionBuildSummary,
+    CompactionUnitOutcome, MaintenanceCancellation,
 };

@@ -143,7 +143,7 @@ pub(super) fn snapshot_record_owner_label(owner: &SnapshotRecordOwner) -> String
     }
 }
 
-fn gc_deleted_counts(report: &GcResponse) -> [(&'static str, u64); 6] {
+fn gc_deleted_counts(report: &GcResponse) -> [(&'static str, u64); 7] {
     let deleted = &report.deleted;
     let snapshots = &report.deleted_snapshots_by_owner;
     [
@@ -151,6 +151,7 @@ fn gc_deleted_counts(report: &GcResponse) -> [(&'static str, u64); 6] {
         ("metadata segments", deleted.metadata_segments),
         ("extension segments", deleted.extension_segments),
         ("manifests", deleted.manifests),
+        ("build results", deleted.build_results),
         ("fork snapshots", snapshots.fork),
         ("snapshots", snapshots.user),
     ]

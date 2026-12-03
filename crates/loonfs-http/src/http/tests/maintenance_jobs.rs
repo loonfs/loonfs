@@ -11,16 +11,17 @@ use loonfs_objectstore::layout::{parse_object_key, DurableObjectFamily};
 use loonfs_objectstore::ObjectStoreExtension as _;
 use loonfs_test_support::ids::writer_id;
 use loonfs_test_support::stores::{RecordedOperation, RecordingStore};
+use loonfs_types::format::build_result::{
+    encode_build_result_json, BuildResultPayload, ExtensionRunChange, ExtensionSegmentChange,
+    StoredBuild,
+};
 use loonfs_types::format::manifest::{
     ExtensionRunRef, ExtensionSegmentRef, MetadataSegmentRef, EXTENSION_SEGMENT_FORMAT_VERSION,
 };
 use loonfs_types::format::segment_blocks::BlockHandle;
 use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
-use loonfs_types::{Checksum, ChecksumAlgorithm, ExtensionSegmentId, RunNo};
-use loonfs_types::{
-    ExtensionRunChange, ExtensionSegmentChange, InstallBuild, InstallRequest,
-    RunMaintenanceJobRequest,
-};
+use loonfs_types::{BuildId, Checksum, ChecksumAlgorithm, ExtensionSegmentId, RunNo};
+use loonfs_types::{InstallRequest, RunMaintenanceJobRequest};
 use std::collections::BTreeSet;
 
 async fn run(
@@ -776,27 +777,78 @@ async fn builder(store: SharedObjectStore, namespace_id: &NamespaceId) -> Namesp
         .namespace(namespace_id)
 }
 
-/// The body of an `install` job of `build`.
-fn install_body(build: &Build) -> String {
+/// The body of an `install` job of the build result under `build_id`.
+fn install_job(build_id: &BuildId) -> String {
     serde_json::to_string(&RunMaintenanceJobRequest::Install(InstallRequest {
-        build: build.into(),
+        build_id: build_id.clone(),
     }))
     .expect("encode an install job")
 }
 
-/// The body of an `install` job of `build` after `edit` changes the build
-/// result's JSON.
-fn edited_install_body(build: &Build, edit: impl FnOnce(&mut serde_json::Value)) -> String {
-    let mut encoded = serde_json::to_value(InstallBuild::from(build)).expect("encode a build");
+/// Writes `build` to `namespace_id` in `store` as a builder does, and returns
+/// the body of an `install` job of the result.
+async fn install_body(
+    store: &Arc<RecordingStore<LocalFsStore>>,
+    namespace_id: &NamespaceId,
+    build: &Build,
+) -> String {
+    let build_id = builder(store.clone(), namespace_id)
+        .await
+        .put_build(build)
+        .await
+        .expect("write a build result");
+    install_job(&build_id)
+}
+
+/// Writes a build result object of `namespace_id` to `store` whose build is
+/// `build` after `edit` changes its JSON, and returns the body of an
+/// `install` job of the object. The object is written without a builder's
+/// checks, so it can record a build that no builder writes.
+async fn edited_install_body(
+    store: &RecordingStore<LocalFsStore>,
+    namespace_id: &NamespaceId,
+    build: &Build,
+    edit: impl FnOnce(&mut serde_json::Value),
+) -> String {
+    let mut encoded = serde_json::to_value(StoredBuild::from(build)).expect("encode a build");
     edit(&mut encoded);
-    serde_json::json!({"kind": "install", "build": encoded}).to_string()
+    let build_id = BuildId::generate();
+    let object = encode_build_result_json(BuildResultPayload {
+        build_id: build_id.clone(),
+        build: serde_json::from_value(encoded).expect("the edited build decodes"),
+    })
+    .expect("encode a build result");
+    store
+        .put(
+            &loonfs_objectstore::keys::build_result(namespace_id, &build_id),
+            Bytes::from(object.into_bytes()),
+            PutMode::CreateIfAbsent,
+        )
+        .await
+        .expect("write a build result");
+    install_job(&build_id)
+}
+
+/// The requests that `store` recorded after the first, which is checked to
+/// be an `install` job's GET of its build result.
+fn requests_after_the_result_get(store: &RecordingStore<LocalFsStore>) -> Vec<RecordedOperation> {
+    let mut requests = store.snapshot();
+    assert!(!requests.is_empty(), "the job reads its build result");
+    let first = requests.remove(0);
+    assert!(
+        matches!(first, RecordedOperation::Get { .. })
+            && parse_object_key(first.key()).map(|key| key.family())
+                == Some(DurableObjectFamily::BuildResult),
+        "the job's first request is a GET of its build result: {first:?}"
+    );
+    requests
 }
 
 /// The output segment descriptors of `build`, a compaction unit's result.
 fn output_segments(build: &Build) -> Vec<MetadataSegmentRef> {
-    let InstallBuild::Compaction {
+    let StoredBuild::Compaction {
         output_segments, ..
-    } = InstallBuild::from(build)
+    } = StoredBuild::from(build)
     else {
         panic!("a compaction unit's build result");
     };
@@ -878,24 +930,36 @@ async fn built_unit(
 }
 
 /// Checks that an `install` job of a builder's compaction unit, sent to a
-/// server that isn't the namespace's writer, claims the namespace (the
-/// writer epoch rises by one), sends one HEAD for each output and two
-/// manifest puts (the claim's and the install's), and returns `installed`
-/// with the manifest that readers then see, and that the same request
-/// again sends the HEADs and no put and returns `refused` because its
-/// inputs are gone.
+/// server that isn't the namespace's writer, reads the result that the
+/// builder wrote with one GET, claims the namespace (the writer epoch rises
+/// by one), sends one HEAD for each output and two manifest puts (the
+/// claim's and the install's), and returns `installed` with the manifest
+/// that readers then see, and that the same request again sends the GET and
+/// the HEADs and no put and returns `refused` because its inputs are gone.
+/// A job of an ID that no builder wrote returns `build_not_found` after its
+/// GET and claims nothing.
 #[tokio::test]
 async fn an_install_job_claims_installs_a_builders_unit_and_refuses_it_again() {
     let (_directory, store, namespace, router, state, build) = built_unit("installed").await;
     let outputs = output_segments(&build).len();
     let before = current_manifest(&store, &namespace).await;
-    let body = install_body(&build);
+    let body = install_body(&store, &namespace, &build).await;
+
+    store.reset();
+    let (status, error) = run(&router, &namespace, &install_job(&BuildId::generate())).await;
+    assert_eq!(
+        (status, error["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("build_not_found")),
+        "{error}"
+    );
+    assert_eq!(requests_after_the_result_get(&store), []);
 
     store.reset();
     let (status, installed) = run(&router, &namespace, &body).await;
     assert_eq!(status, StatusCode::OK, "{installed}");
     assert_eq!(installed["kind"], "install");
     assert_eq!(installed["outcome"]["kind"], "installed", "{installed}");
+    requests_after_the_result_get(&store);
     assert_eq!(segment_heads_and_manifest_puts(&store), (outputs, 2));
     let after = current_manifest(&store, &namespace).await;
     assert_eq!(installed["outcome"]["manifest_no"], after.manifest_no.0);
@@ -922,99 +986,157 @@ async fn an_install_job_claims_installs_a_builders_unit_and_refuses_it_again() {
         refused["outcome"],
         serde_json::json!({"kind": "refused", "reason": {"kind": "inputs_gone"}})
     );
+    requests_after_the_result_get(&store);
     assert_eq!(segment_heads_and_manifest_puts(&store), (outputs, 0));
     state.runtime.shutdown().await.expect("shutdown writer");
 }
 
-/// Checks that a body that doesn't decode, a build result of an unknown
-/// `kind`, a compaction result without an input run, a result that lists an
-/// input run or an output twice, a result planned from another namespace,
-/// and a body over the route's limit are refused before any store request,
-/// so before the job opens a session, and that an `install` job whose output
-/// is missing returns `refused` with `output_missing` and writes nothing.
+/// Checks that an `install` job keeps the compaction permit of its read of
+/// the result until it returns, so while the job waits for an output's HEAD
+/// the runtime's budget counts one compaction, and none once the job has
+/// returned.
 #[tokio::test]
-async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_body_before_any_request() {
+async fn an_install_job_keeps_a_compaction_permit_until_it_returns() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::metadata_segment(),
+        OperationSelector::Head,
+    ));
+    let namespace = namespace_id("install-permit");
+    write_delta_runs(store.clone(), &[&namespace]).await;
+    let mut options = test_options(directory.path(), "install-permit");
+    options.grep = GrepHandles::Disabled;
+    let (router, state) = test_app(
+        options,
+        TestAppOptions {
+            store: Some(store.clone()),
+            ..TestAppOptions::default()
+        },
+    )
+    .await
+    .expect("app");
+    let reader = builder(store.clone(), &namespace).await;
+    let build = reader
+        .build_compaction_unit()
+        .await
+        .expect("build")
+        .expect("a compaction unit is due");
+    let build_id = reader.put_build(&build).await.expect("write the result");
+    let running = || state.runtime.execution_budget().stats().compactions_running;
+    assert_eq!(running(), 0);
+
+    store.block_next();
+    let job = tokio::spawn({
+        let (router, namespace) = (router.clone(), namespace.clone());
+        async move { run(&router, &namespace, &install_job(&build_id)).await }
+    });
+    store.wait_until_blocked().await;
+    assert_eq!(running(), 1, "the install has its read's permit");
+    store.release();
+    let (status, installed) = job.await.expect("join");
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(installed["outcome"]["kind"], "installed", "{installed}");
+    assert_eq!(running(), 0);
+    state.runtime.shutdown().await.expect("shutdown writer");
+}
+
+/// Checks that a body that doesn't decode is refused before any store
+/// request, that an object that isn't a build result, a compaction result
+/// without an input run, a result that lists an input run or an output
+/// twice, and a result planned from another namespace are refused after the
+/// job's one GET, so before the job opens a session, and that an `install`
+/// job whose output is missing returns `refused` with `output_missing` and
+/// writes nothing. A result whose document is over the route's body limit
+/// is read like any other, and is refused here for the output that it
+/// repeats.
+#[tokio::test]
+async fn an_install_job_refuses_a_missing_output_and_rejects_a_bad_result_before_any_claim() {
     let (_directory, store, namespace, router, state, build) = built_unit("refused").await;
     let outputs = output_segments(&build);
     let missing = loonfs_objectstore::keys::metadata_segment_object_key(&outputs[0]);
     store.delete(&missing).await.expect("delete an output");
 
-    // A descriptor repeated until the body passes the route's limit.
+    for body in [
+        r#"{"kind":"install"}"#,
+        r#"{"kind":"install","build_id":"seg_3s0drmj8em84yb4mnetqkz2j0x"}"#,
+        r#"{"kind":"install","build_id":"bld_3s0drmj8em84yb4mnetqkz2j0x","build":{}}"#,
+    ] {
+        store.reset();
+        let (status, error) = run(&router, &namespace, body).await;
+        assert_eq!(
+            (status, error["code"].as_str()),
+            (StatusCode::BAD_REQUEST, Some("invalid_request")),
+            "{body}"
+        );
+        assert!(store.snapshot().is_empty(), "{body}: a store request");
+    }
+
+    // A descriptor repeated until the result passes the route's body limit.
     let descriptor = serde_json::to_string(&outputs[0]).expect("encode a descriptor");
-    let repeats = super::super::MAX_JSON_BODY_BYTES / descriptor.len() + 1;
+    let repeats = MAX_JSON_BODY_BYTES / descriptor.len() + 1;
     let output = serde_json::to_value(&outputs[0]).expect("encode a descriptor");
-    let large = edited_install_body(&build, |build| {
+    let large = edited_install_body(&store, &namespace, &build, |build| {
         build["output_segments"] = serde_json::Value::Array(vec![output.clone(); repeats]);
-    });
-    let without_inputs = edited_install_body(&build, |build| {
+    })
+    .await;
+    let without_inputs = edited_install_body(&store, &namespace, &build, |build| {
         build["input_runs"] = serde_json::json!([]);
-    });
-    let run_twice = edited_install_body(&build, |build| {
+    })
+    .await;
+    let run_twice = edited_install_body(&store, &namespace, &build, |build| {
         let first = build["input_runs"][0].clone();
         build["input_runs"]
             .as_array_mut()
             .expect("the input runs")
             .push(first);
-    });
-    let output_twice = edited_install_body(&build, |build| {
+    })
+    .await;
+    let output_twice = edited_install_body(&store, &namespace, &build, |build| {
         build["output_segments"] = serde_json::json!([output, output]);
-    });
+    })
+    .await;
+    let not_a_result = BuildId::generate();
+    store
+        .put(
+            &loonfs_objectstore::keys::build_result(&namespace, &not_a_result),
+            Bytes::from_static(b"not a build result"),
+            PutMode::CreateIfAbsent,
+        )
+        .await
+        .expect("write an object");
     let elsewhere = namespace_id("elsewhere");
-    for (route, body, expected) in [
-        (
-            &namespace,
-            r#"{"kind":"install","build":{"kind":"compaction"}}"#.to_owned(),
-            (StatusCode::BAD_REQUEST, "invalid_request"),
-        ),
-        (
-            &namespace,
-            r#"{"kind":"install","build":{"kind":"vector_index"}}"#.to_owned(),
-            (StatusCode::BAD_REQUEST, "invalid_request"),
-        ),
-        (
-            &namespace,
-            without_inputs,
-            (StatusCode::BAD_REQUEST, "invalid_request"),
-        ),
-        (
-            &namespace,
-            run_twice,
-            (StatusCode::BAD_REQUEST, "invalid_request"),
-        ),
-        (
-            &namespace,
-            output_twice,
-            (StatusCode::BAD_REQUEST, "invalid_request"),
-        ),
-        (
-            &elsewhere,
-            install_body(&build),
-            (StatusCode::BAD_REQUEST, "invalid_request"),
-        ),
-        (
-            &namespace,
-            large,
-            (StatusCode::PAYLOAD_TOO_LARGE, "content_too_large"),
-        ),
+    let planned_elsewhere = edited_install_body(&store, &elsewhere, &build, |_| {}).await;
+    for (route, body, refused) in [
+        (&namespace, install_job(&not_a_result), "is invalid"),
+        (&namespace, without_inputs, "input"),
+        (&namespace, run_twice, "twice"),
+        (&namespace, output_twice, "twice"),
+        (&namespace, large, "twice"),
+        (&elsewhere, planned_elsewhere, "namespace `refused`"),
     ] {
         store.reset();
         let (status, error) = run(&router, route, &body).await;
         assert_eq!(
             (status, error["code"].as_str()),
-            (expected.0, Some(expected.1))
+            (StatusCode::BAD_REQUEST, Some("invalid_request")),
+            "{refused}: {error}"
         );
-        assert!(
-            store.snapshot().is_empty(),
-            "{}: a store request",
-            expected.1
+        let message = error["message"].as_str().expect("an error message");
+        assert!(message.contains(refused), "{refused}: {message}");
+        assert_eq!(
+            requests_after_the_result_get(&store),
+            [],
+            "{refused}: a request after the GET"
         );
     }
 
     // The open claims the namespace, and the job's own writes are counted
     // after it.
     let _session = state.namespaces.open(&namespace).await.expect("open");
+    let body = install_body(&store, &namespace, &build).await;
     store.reset();
-    let (status, refused) = run(&router, &namespace, &install_body(&build)).await;
+    let (status, refused) = run(&router, &namespace, &body).await;
     assert_eq!(status, StatusCode::OK, "{refused}");
     assert_eq!(
         refused["outcome"],
@@ -1048,9 +1170,9 @@ const CONFIRMED_ENTRY_READ_REQUESTS: usize = 2;
 /// The job reads grep's entry from the session's position, which the
 /// session confirms with [`CONFIRMED_ENTRY_READ_REQUESTS`] requests, and
 /// sends no HEAD before a refusal, and an extension that the server doesn't
-/// build is refused with no request. The change sent to another namespace's
-/// route returns `invalid_request` with no request too, and not `inputs_gone`,
-/// which a builder would retry.
+/// build is refused with no request after the job's GET of the result. A
+/// change of another namespace returns `invalid_request` with no request
+/// after the GET too, and not `inputs_gone`, which a builder would retry.
 #[tokio::test]
 async fn an_install_job_installs_a_grep_builders_change() {
     let directory = tempdir().expect("tempdir");
@@ -1089,13 +1211,13 @@ async fn an_install_job_installs_a_grep_builders_change() {
         .await
         .expect("build")
         .expect("the backfill changes the entry");
-    let InstallBuild::Extension {
+    let StoredBuild::Extension {
         name,
         started_from_change_no,
         state: entry_state,
         runs,
         ..
-    } = InstallBuild::from(&build)
+    } = StoredBuild::from(&build)
     else {
         panic!("an extension's build result");
     };
@@ -1115,25 +1237,28 @@ async fn an_install_job_installs_a_grep_builders_change() {
 
     for (body, refused) in [
         (
-            edited_install_body(&build, |build| {
+            edited_install_body(&store, &namespace, &build, |build| {
                 build["format_version"] = serde_json::json!(2)
-            }),
+            })
+            .await,
             "version `2` is not supported",
         ),
         (
-            edited_install_body(&build, |build| {
+            edited_install_body(&store, &namespace, &build, |build| {
                 build["state"]["bogus"] = serde_json::json!(1)
-            }),
+            })
+            .await,
             "members don't decode",
         ),
         (
-            edited_install_body(&build, |build| {
+            edited_install_body(&store, &namespace, &build, |build| {
                 build["state"] = serde_json::json!({"status": {"kind": "disabled"}});
-            }),
+            })
+            .await,
             "disabled grep entry lists segments",
         ),
         (
-            edited_install_body(&build, |build| {
+            edited_install_body(&store, &namespace, &build, |build| {
                 build["state"]["reorganization"] = serde_json::json!({
                     "input_segment_ids": ["xseg_3s0drmj8em84yb4mnetqkz2j0x"],
                     "output_segment_ids": [],
@@ -1141,17 +1266,22 @@ async fn an_install_job_installs_a_grep_builders_change() {
                     "output_level": 1,
                     "output_run_no": 99
                 });
-            }),
+            })
+            .await,
             "reorganization input references missing segment",
         ),
         (
-            edited_install_body(&build, |build| {
+            edited_install_body(&store, &namespace, &build, |build| {
                 build["state"]["status"]["captured_seq"] = serde_json::json!(0);
-            }),
+            })
+            .await,
             "can't follow",
         ),
         (
-            edited_install_body(&build, |build| build["name"] = serde_json::json!("vectors")),
+            edited_install_body(&store, &namespace, &build, |build| {
+                build["name"] = serde_json::json!("vectors")
+            })
+            .await,
             "extension `vectors`",
         ),
     ] {
@@ -1162,9 +1292,10 @@ async fn an_install_job_installs_a_grep_builders_change() {
             (StatusCode::BAD_REQUEST, Some("invalid_request")),
             "{body}"
         );
+        assert_eq!(error["param"], "/build_id", "{error}");
         let message = error["message"].as_str().expect("an error message");
         assert!(message.contains(refused), "{message}");
-        let requests = store.snapshot();
+        let requests = requests_after_the_result_get(&store);
         let expected = if refused.starts_with("extension") {
             0
         } else {
@@ -1172,35 +1303,38 @@ async fn an_install_job_installs_a_grep_builders_change() {
         };
         assert_eq!(requests.len(), expected, "{body}: {requests:?}");
     }
-    let stale = edited_install_body(&build, |build| {
+    let stale = edited_install_body(&store, &namespace, &build, |build| {
         build["started_from_change_no"] = serde_json::json!(99);
-    });
+    })
+    .await;
     store.reset();
     let (status, refused) = run(&router, &namespace, &stale).await;
     assert_eq!(status, StatusCode::OK, "{refused}");
     assert_eq!(refused["outcome"]["reason"]["kind"], "inputs_gone");
-    let requests = store.snapshot();
+    let requests = requests_after_the_result_get(&store);
     assert_eq!(
         requests.len(),
         CONFIRMED_ENTRY_READ_REQUESTS,
         "{requests:?}"
     );
 
+    let of_another_namespace = edited_install_body(&store, &other, &build, |_| {}).await;
     store.reset();
-    let (status, error) = run(&router, &other, &install_body(&build)).await;
+    let (status, error) = run(&router, &other, &of_another_namespace).await;
     assert_eq!(
         (status, error["code"].as_str()),
         (StatusCode::BAD_REQUEST, Some("invalid_request")),
         "{error}"
     );
-    let requests = store.snapshot();
+    let requests = requests_after_the_result_get(&store);
     assert!(
         requests.is_empty(),
-        "a change of another namespace is rejected before any request: {requests:?}"
+        "a change of another namespace is rejected before any claim: {requests:?}"
     );
 
+    let body = install_body(&store, &namespace, &build).await;
     store.reset();
-    let (status, installed) = run(&router, &namespace, &install_body(&build)).await;
+    let (status, installed) = run(&router, &namespace, &body).await;
     assert_eq!(status, StatusCode::OK, "{installed}");
     assert_eq!(installed["outcome"]["kind"], "installed", "{installed}");
     let heads = store
@@ -1279,13 +1413,13 @@ async fn write_grep_segments(
     segments
 }
 
-/// Checks that an `install` job of a change that adds one segment to an
-/// existing run of a grep entry larger than half the job route's body limit
-/// sends a body far below the limit, because the result keeps the entry's
-/// other runs by their numbers and the run's other segments by their IDs.
-/// The install sends one HEAD, for the added segment, and one manifest put.
+/// Checks that the result of a change that adds one segment to an existing
+/// run of a grep entry of more than 1 MiB takes less than 16 KiB, because
+/// the result keeps the entry's other runs by their numbers and the run's
+/// other segments by their IDs. The install sends one HEAD, for the added
+/// segment, and one manifest put.
 #[tokio::test]
-async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
+async fn an_install_job_of_a_change_to_a_large_entry_reads_a_small_result() {
     const RUNS: u64 = 40;
     const SEGMENTS_PER_RUN: u64 = 100;
     let directory = tempdir().expect("tempdir");
@@ -1340,7 +1474,7 @@ async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
         current_manifest(&store, &namespace).await.extensions[&grep_extension_name()].clone();
     let large_bytes = serde_json::to_vec(&large).expect("encode the entry").len();
     assert!(
-        large_bytes > MAX_JSON_BODY_BYTES / 2,
+        large_bytes > 1024 * 1024,
         "the entry takes {large_bytes} bytes"
     );
 
@@ -1356,11 +1490,13 @@ async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
         runs.clone(),
         grep_state,
     ));
-    let body = install_body(&build);
+    let body = install_body(&store, &namespace, &build).await;
+    let result_bytes = serde_json::to_vec(&StoredBuild::from(&build))
+        .expect("encode the result")
+        .len();
     assert!(
-        body.len() < 16 * 1024,
-        "the change of one segment takes {} bytes",
-        body.len()
+        result_bytes < 16 * 1024,
+        "the change of one segment takes {result_bytes} bytes"
     );
     let (router, state) = test_app(
         test_options(directory.path(), "large-entry"),
@@ -1374,14 +1510,15 @@ async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
     // The open claims the namespace, and the jobs' own requests are counted
     // after it.
     let _session = state.namespaces.open(&namespace).await.expect("open");
-    let stale = edited_install_body(&build, |build| {
+    let stale = edited_install_body(&store, &namespace, &build, |build| {
         build["started_from_change_no"] = serde_json::json!(7);
-    });
+    })
+    .await;
     store.reset();
     let (status, refused) = run(&router, &namespace, &stale).await;
     assert_eq!(status, StatusCode::OK, "{refused}");
     assert_eq!(refused["outcome"]["reason"]["kind"], "inputs_gone");
-    let requests = store.snapshot();
+    let requests = requests_after_the_result_get(&store);
     assert!(
         requests.iter().all(
             |operation| !matches!(operation, RecordedOperation::Head { .. })
@@ -1425,15 +1562,17 @@ async fn an_install_job_of_a_change_to_a_large_entry_sends_a_small_body() {
 
 /// Checks that an `install` job whose output records another namespace as
 /// its owner returns `refused` with `output_of_another_namespace` and sends
-/// no HEAD, that one to a namespace that doesn't exist returns
-/// `namespace_not_found` from its session's open, and that one to a deleted
-/// namespace whose outputs exist returns `namespace_deleted` from the open.
+/// no HEAD, that one to a namespace that doesn't exist, under whose prefix
+/// a result is stored, returns `namespace_not_found` from its session's
+/// open, and that one to a deleted namespace whose result and outputs exist
+/// returns `namespace_deleted` from the open.
 #[tokio::test]
 async fn an_install_job_refuses_foreign_outputs_and_meets_a_missing_or_deleted_namespace() {
     let (_directory, store, namespace, router, state, build) = built_unit("foreign").await;
-    let foreign = edited_install_body(&build, |build| {
+    let foreign = edited_install_body(&store, &namespace, &build, |build| {
         build["output_segments"][0]["owner_namespace_id"] = serde_json::json!("elsewhere");
-    });
+    })
+    .await;
     // The open claims the namespace, and the job's own requests are counted
     // after it.
     let session = state.namespaces.open(&namespace).await.expect("open");
@@ -1447,7 +1586,7 @@ async fn an_install_job_refuses_foreign_outputs_and_meets_a_missing_or_deleted_n
     assert_eq!(segment_heads_and_manifest_puts(&store), (0, 0));
 
     let missing = namespace_id("missing");
-    let to_missing = edited_install_body(&build, |build| {
+    let to_missing = edited_install_body(&store, &missing, &build, |build| {
         build["planned_from"]["owner_namespace_id"] = serde_json::json!("missing");
         for output in build["output_segments"]
             .as_array_mut()
@@ -1455,7 +1594,8 @@ async fn an_install_job_refuses_foreign_outputs_and_meets_a_missing_or_deleted_n
         {
             output["owner_namespace_id"] = serde_json::json!("missing");
         }
-    });
+    })
+    .await;
     let (status, error) = run(&router, &missing, &to_missing).await;
     assert_eq!(
         (status, error["code"].as_str()),
@@ -1463,8 +1603,9 @@ async fn an_install_job_refuses_foreign_outputs_and_meets_a_missing_or_deleted_n
         "{error}"
     );
 
+    let body = install_body(&store, &namespace, &build).await;
     session.delete().await.expect("delete namespace");
-    let (status, error) = run(&router, &namespace, &install_body(&build)).await;
+    let (status, error) = run(&router, &namespace, &body).await;
     assert_eq!(
         (status, error["code"].as_str()),
         (StatusCode::GONE, Some("namespace_deleted")),

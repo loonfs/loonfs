@@ -1238,7 +1238,7 @@ impl<S: ObjectStore> NamespaceWriterEngine<S> {
         );
         let installed = self.namespace.install_in_turn(turn, &verified).await?;
         Ok(crate::CompactionUnitOutcome::installed(
-            &build,
+            build.summary(),
             report,
             &installed.value,
         ))
@@ -1278,7 +1278,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .install_in_lane(lane, crate::Build::Compaction(build.clone()))
             .await?;
         Ok(crate::CompactionUnitOutcome::installed(
-            &build,
+            build.summary(),
             report,
             &installed.value,
         ))

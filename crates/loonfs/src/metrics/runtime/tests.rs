@@ -433,7 +433,7 @@ fn a_collection_counts_what_it_reclaimed_and_retained() {
     assert_eq!(counter(&snapshot, "loonfs.gc.retained", &[]), 4);
     // Every family registers at construction, so a scrape names the
     // whole reclaimable vocabulary rather than only what has happened.
-    assert_eq!(snapshot.by_name("loonfs.gc.reclaimed").count(), 8);
+    assert_eq!(snapshot.by_name("loonfs.gc.reclaimed").count(), 9);
     for (category, expected) in [
         ("deleted_fork_snapshots", 4),
         ("deleted_expired_snapshots", 6),

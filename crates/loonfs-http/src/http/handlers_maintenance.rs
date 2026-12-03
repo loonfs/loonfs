@@ -19,9 +19,9 @@ use loonfs::{
 use loonfs_types::ErrorResponse;
 use loonfs_types::{
     CloseWriterSessionOutcome, CloseWriterSessionResponse, Context, DueMaintenanceResponse,
-    ErrorCode, GcRequest, InstallBuild, InstallJobOutcome, InstallRefusal, InstallRequest,
-    InstallResponse, PoolId, RunMaintenanceJobRequest, RunMaintenanceJobResponse,
-    RunPoolMaintenanceJobRequest, RunPoolMaintenanceJobResponse,
+    ErrorCode, GcRequest, InstallJobOutcome, InstallRefusal, InstallRequest, InstallResponse,
+    PoolId, RunMaintenanceJobRequest, RunMaintenanceJobResponse, RunPoolMaintenanceJobRequest,
+    RunPoolMaintenanceJobResponse,
 };
 use std::sync::Arc;
 
@@ -91,14 +91,14 @@ pub(super) async fn get_due_maintenance(
         path = "/v0/maintenance/namespaces/{namespace_id}/jobs",
         tag = "maintenance",
         summary = "Run one maintenance job",
-        description = "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the `target` that the body sets, which is a sequence (`seq`), a time (`cutoff`), or the namespace's own retention window (`window`). A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs `build`, a build result that a builder made outside the namespace's writer (a compaction unit's `compaction` result, or an extension's `extension` result, which lists its change of the extension's entry against the change number of the entry that the build started from, keeps each unchanged run by its number and each unchanged segment by its ID, and lists each added segment in full). It sends one HEAD for each output (each output segment, or each segment that an extension's result adds) and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a run or a segment twice, an extension's result whose `state` has a member that core reads, and an extension other than `grep` on a server that builds the grep index return `invalid_request` before any store request. For an extension's result, the job then reads the extension's current entry through the writer session (2 requests in a session that has a position, or a load of the current manifest in one without), returns `refused` with `inputs_gone` when the result doesn't apply to that entry, and returns `invalid_request` when the extension can't read the entry after the change or that entry moves the index back, before any HEAD. A body within the 2 MiB limit lists at most about 6,000 segment descriptors, inputs and outputs together, so one install sends at most about 6,000 HEADs. An extension's result keeps a run in about 30 bytes and a segment in about 60, so its size follows its change, not the entry.",
+        description = "Runs one maintenance job for the namespace. The body's `kind` selects the job, which is one of `metadata`, `gc`, `retention`, `retention_window`, or `install`. The response includes the same `kind` and the job's result. A deleted namespace accepts only `gc`. The `metadata`, `retention`, `retention_window`, and `install` jobs publish as the namespace's writer, so a server that isn't the namespace's writer claims the namespace first, and a writer in another process is fenced and its next request is retried. A `metadata` job folds the WAL tail and compacts metadata until nothing is due, or until it publishes 16 compaction units. On a server whose `writer_builds` setting is off, the job folds the tail when a fold is due and runs no compaction unit. A compaction unit can take minutes, so the call can too. When the result's `outcome` is `due`, another `metadata` run continues the work. A `gc` job reads the current manifest, lists the snapshots, and then sweeps every object family under the namespace's prefix to the end, including the segments of extensions such as the grep index. The collection of the namespace's pool, which deletes content objects and upload records, is a job of the pool. Each listing starts at the beginning, and the job doesn't keep a position to continue from. A `retention` job advances the retention floor to the folded manifest head, or to the `target` that the body sets, which is a sequence (`seq`), a time (`cutoff`), or the namespace's own retention window (`window`). A `retention_window` job sets the namespace's retention window to `retention_window_ms`, or clears it when the body doesn't include that field. An `install` job installs the build result that a builder wrote to the namespace's store, and `build_id` is the ID that the builder's write returned. A builder makes a result outside the namespace's writer, either a compaction unit's result or an extension's result, and the body doesn't include the result. The job reads the result's object with one GET before the writer session opens. It then sends one HEAD for each output (each output segment, or each segment that an extension's result adds) and, when it installs, one manifest put, and returns `installed` with the number of the manifest that it published (`manifest_no`) and whether a compaction unit is due on it (`compaction_due`), or `refused` with the `reason`, which shows whether the builder plans again from the current manifest or builds again. A body that doesn't decode returns `invalid_request` before any store request. When the namespace's store has no result under `build_id`, the job returns `build_not_found`. A collection deletes a result that is older than the grace window, whether a job installed it or not, so a job that is sent after that returns `build_not_found` too. An object that doesn't decode as the build result of its key, a result planned from another namespace, a compaction unit's result without an input run or with an input run listed twice, a result that lists a run or a segment twice, an extension's result whose `state` has a member that core reads, and an extension other than `grep` on a server that builds the grep index return `invalid_request` after the GET and before any other store request. For an extension's result, the job then reads the extension's current entry through the writer session (2 requests in a session that has a position, or a load of the current manifest in one without), returns `refused` with `inputs_gone` when the result doesn't apply to that entry, and returns `invalid_request` when the extension can't read the entry after the change or that entry moves the index back, before any HEAD. The request's size doesn't depend on the result's. A result's document is at most 1 GiB, twice the limit of a manifest, because a result lists descriptors of one manifest as its inputs and descriptors of the next manifest as its outputs. The server reads the whole document into memory and keeps the decoded result until the job returns. The job waits for a compaction permit before the GET and keeps the permit until it returns, so the server keeps at most as many results in memory at once as its runtime has compaction permits (2 by default). The number of HEADs is the number of the result's outputs, so it follows the size of the unit that the builder built. A manifest within its 512 MiB limit lists at most about 1.5 million segment descriptors, so an install that publishes sends at most about 1.5 million HEADs. The HEADs come before the install's turn finds that a manifest would exceed that limit, and a result within its 1 GiB limit lists at most about 3 million outputs, so one install sends at most about 3 million HEADs.",
         params(("namespace_id" = loonfs_types::NamespaceId, Path, description = "The namespace ID.")),
         request_body(content = RunMaintenanceJobRequest, description = "The maintenance job to run"),
         responses(
             (status = 200, description = "Maintenance job completed", body = RunMaintenanceJobResponse),
             (status = 400, description = "Invalid namespace ID or options", body = ErrorResponse),
             (status = 401, description = "Unauthorized", body = ErrorResponse),
-            (status = 404, description = "Namespace not found", body = ErrorResponse),
+            (status = 404, description = "Namespace not found, or for an `install` job, no build result under `build_id`, which returns `build_not_found`", body = ErrorResponse),
             (status = 410, description = "Namespace deleted", body = ErrorResponse),
             (status = 413, description = "JSON body exceeds the 2 MiB limit", body = ErrorResponse),
             crate::http::openapi::UnavailableResponses
@@ -171,25 +171,31 @@ pub(super) async fn run_maintenance_job(
             )
             .await;
         }
-        RunMaintenanceJobRequest::Install(InstallRequest { build }) => {
-            ensure_extension_built_here(&state, &build)?;
-            let build = Build::from_request(build)
-                .map_err(|error| ApiResponseError::runtime(error.into()))?;
+        RunMaintenanceJobRequest::Install(InstallRequest { build_id }) => {
+            // The read checks that the result planned from this namespace.
             // An extension's result is read against the namespace's entry
             // before its install, so a result of another namespace is
             // rejected here, before the session opens. Without this check,
             // that read would report the result as one whose inputs are gone.
-            build
-                .ensure_for(&namespace_id)
-                .map_err(|error| ApiResponseError::runtime(error.into()))?;
-            let build = &build;
+            //
+            // The read waits for a compaction permit before its GET, and the
+            // permit stays until the install returns, so the server's
+            // compaction permits limit the results that it keeps in memory.
+            let (build, _permit) = state
+                .runtime
+                .read_only()
+                .namespace(&namespace_id)
+                .get_build(&build_id)
+                .await
+                .map_err(ApiResponseError::runtime)?;
+            ensure_extension_built_here(&state, &build)?;
             let namespace_id = &namespace_id;
             return run_as_writer(
                 &state.namespaces,
                 namespace_id,
                 Context::Service,
                 |namespace| async move {
-                    if let Build::Extension(change) = build {
+                    if let Build::Extension(change) = &build {
                         if let Some(reason) = validate_extension_change(&namespace, change).await? {
                             return Ok(Json(RunMaintenanceJobResponse::Install(InstallResponse {
                                 namespace_id: namespace_id.clone(),
@@ -198,7 +204,7 @@ pub(super) async fn run_maintenance_job(
                         }
                     }
                     namespace
-                        .install(build.clone())
+                        .install(build)
                         .await
                         .map(|outcome| {
                             Json(RunMaintenanceJobResponse::Install(InstallResponse {
@@ -218,19 +224,17 @@ pub(super) async fn run_maintenance_job(
 /// Returns `invalid_request` for an extension's result that this server
 /// doesn't install: a result of an extension other than grep, and a result
 /// of grep on a server that doesn't build the grep index.
-fn ensure_extension_built_here(
-    state: &HttpState,
-    build: &InstallBuild,
-) -> Result<(), ApiResponseError> {
-    let InstallBuild::Extension { name, .. } = build else {
+fn ensure_extension_built_here(state: &HttpState, build: &Build) -> Result<(), ApiResponseError> {
+    let Build::Extension(build) = build else {
         return Ok(());
     };
+    let name = build.name();
     if *name != grep_extension_name() || state.grep_indexing.is_none() {
         return Err(ApiResponseError::new(
             ErrorCode::InvalidRequest,
             &format!("this server doesn't install results of extension `{name}`"),
         )
-        .with_param("/build/name"));
+        .with_param("/build_id"));
     }
     Ok(())
 }
@@ -271,7 +275,7 @@ async fn validate_extension_change(
             ErrorCode::InvalidRequest,
             &format!("invalid grep change: {error}"),
         )
-        .with_param("/build")
+        .with_param("/build_id")
     })?;
     Ok(None)
 }
