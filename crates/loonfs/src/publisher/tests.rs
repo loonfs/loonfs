@@ -2283,8 +2283,8 @@ async fn the_queue_depth_sums_the_queues_of_every_namespace() {
 }
 
 /// Checks that `loonfs.publisher.sessions_open` reads the open sessions of
-/// every runtime on one recorder, and that a runtime that shuts down, or is
-/// dropped, takes its sessions out of the count.
+/// every runtime on one recorder, and that a runtime that shuts down, or
+/// whose writer is dropped, takes its sessions out of the count.
 #[tokio::test]
 async fn open_sessions_of_runtimes_on_one_recorder_add_up() {
     let recorder = Arc::new(DefaultMetricsRecorder::new());
@@ -2325,10 +2325,13 @@ async fn open_sessions_of_runtimes_on_one_recorder_add_up() {
     first.shutdown().await.expect("shutdown");
     assert_eq!(sessions_open(), 1);
 
-    // The second runtime goes away without a shutdown, with its session in
-    // its table.
+    // The second writer goes away without a shutdown, with its session in
+    // its table. A read-only view of it stays, which keeps the runtime's
+    // instruments and not the session table.
+    let reader = runtimes[0].0.read_only();
     drop(runtimes);
     assert_eq!(sessions_open(), 0);
+    drop(reader);
 }
 
 /// A recorder whose publisher queue depth counter reads the namespace's

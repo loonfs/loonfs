@@ -436,11 +436,7 @@ impl NamespacePublisher {
         self.read_position.clear();
         registry.sessions.remove(&self.namespace_id);
         drop(registry);
-        self.context
-            .runtime_core
-            .instruments()
-            .publisher
-            .session_removed();
+        shared.sessions_open.add(-1);
     }
 
     /// Whether the table drops the session, which a handle refers to when
@@ -747,13 +743,13 @@ impl NamespacePublisher {
         change
     }
 
-    /// Reports a change that [`Self::count_queued`] returned.
+    /// Reports a change that [`Self::count_queued`] returned. A session
+    /// whose table is gone reports nothing, because the table's drop took
+    /// the table's whole share back.
     pub(super) fn report_queued(&self, change: i64) {
-        self.context
-            .runtime_core
-            .instruments()
-            .publisher
-            .queued_candidates(change);
+        if let Some(shared) = self.shared.upgrade() {
+            shared.queued_candidates.add(change);
+        }
     }
 
     pub(super) fn elapsed_ms_since(&self, started_at_ms: u64) -> u64 {
