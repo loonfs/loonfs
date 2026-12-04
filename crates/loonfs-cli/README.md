@@ -189,8 +189,9 @@ Namespace management
                         [--all] [--jsonl]
     List the store's namespaces in object-key order: namespace ID order,
     except that an ID sorts after the longer IDs that extend it with - or .
-    Deleted namespaces and namespaces whose creation hasn't finished are
-    left out. Without --page-size, each request lists up to 100 namespaces
+    A deleted namespace is listed with the status deleted, and namespaces
+    whose creation hasn't finished are left out. Without --page-size, each
+    request lists up to 100 namespaces
 
   loonfs namespace fork <source> [new-namespace] [--snapshot-id <id>]
                         [--actor-id <stable-id>]

@@ -1310,20 +1310,26 @@ A retry with the same ID and matching options finishes an initializing namespace
 
 ### Listing namespaces
 
-`GET /v0/namespaces?limit=100&cursor=...` lists active namespaces in object-key order, returning each item as the same `NamespaceMetadata` object returned by `GET /v0/namespaces/{ns}`, along with `next_cursor` when another page remains:
+`GET /v0/namespaces?limit=100&cursor=...` lists namespaces in object-key order, along with `next_cursor` when another page remains. Each item has a `status`:
+
+- `active`: the item has the fields of the `NamespaceMetadata` object returned by `GET /v0/namespaces/{ns}`.
+- `deleted`: the namespace was deleted, and the item has only its `namespace_id`. Every other request to the namespace returns `410 namespace_deleted`, and no create or fork can use its ID.
 
 ```json
 {
   "namespaces": [
-    {"namespace_id": "demo", "created_at_ms": 1752623000000, "created_by": "usr_8f3c", "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x", "head_seq": 418, "retention_floor_seq": 0},
-    {"namespace_id": "ns_01jcd8z6b4r8v7w4a6ygqz0d1k", "created_at_ms": 1752700000000, "created_by": "usr_8f3c", "pool_id": "pool_7h2m9kq4xw1c0bz5trnp8e3vfy", "head_seq": 0, "retention_floor_seq": 0}
+    {"status": "active", "namespace_id": "demo", "created_at_ms": 1752623000000, "created_by": "usr_8f3c", "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x", "head_seq": 418, "retention_floor_seq": 0},
+    {"status": "deleted", "namespace_id": "draft"},
+    {"status": "active", "namespace_id": "ns_01jcd8z6b4r8v7w4a6ygqz0d1k", "created_at_ms": 1752700000000, "created_by": "usr_8f3c", "pool_id": "pool_7h2m9kq4xw1c0bz5trnp8e3vfy", "head_seq": 0, "retention_floor_seq": 0}
   ]
 }
 ```
 
-Each page reads up to `limit` namespace prefixes from object storage and loads each namespace's newest manifest as an `eventual` read does. Because object storage still retains tombstones for deleted namespaces and boundary objects for retired ones ([Retirement](format.md#95-retirement)), reading each manifest is required just to filter out non-live IDs, so returning full metadata adds no extra reads. That per-namespace manifest read is also why `limit` defaults to 100 here (rather than `pagination.default_limit`, though `pagination.max_limit` still caps it).
+A newer server can return a status that isn't listed here, and clients should skip an item whose status they don't recognize.
 
-Deleted, retired, and initializing namespaces (and any stray non-namespace objects under `namespaces/`) are omitted from `namespaces` while still consuming slots in the object-storage page. As a result, a page can return fewer items than `limit` (even zero) and still include `next_cursor`. Callers listing all namespaces MUST follow `next_cursor` until it's absent.
+Each page reads up to `limit` namespace prefixes from object storage and loads each namespace's newest manifest as an `eventual` read does. Object storage still lists the ID of a deleted namespace, before and after its [retirement](format.md#95-retirement), and the page reads each listed namespace to learn its status, so returning the full metadata of an active namespace adds no extra reads. That per-namespace read is also why `limit` defaults to 100 here (rather than `pagination.default_limit`, though `pagination.max_limit` still caps it).
+
+Initializing namespaces (and any stray non-namespace objects under `namespaces/`) are omitted from `namespaces` while still consuming slots in the object-storage page. As a result, a page can return fewer items than `limit` (even zero) and still include `next_cursor`. Callers listing all namespaces MUST follow `next_cursor` until it's absent.
 
 Object-key order matches namespace ID order with one quirk: IDs extending a shorter ID with `-` or `.` sort before the shorter ID (for example, `a-b` and `a.b` precede `a`), because the prefix key `namespaces/a/` ends in `/`, which sorts after `-` and `.` (and before letters, digits, and `_`, so `a` still precedes `a0` and `ab`).
 

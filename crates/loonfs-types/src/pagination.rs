@@ -234,7 +234,7 @@ string_cursor_response!(
 string_cursor_response!(crate::ListSnapshotsResponse, crate::Snapshot, snapshots);
 string_cursor_response!(
     crate::ListNamespacesResponse,
-    crate::NamespaceMetadata,
+    crate::ListedNamespace,
     namespaces
 );
 

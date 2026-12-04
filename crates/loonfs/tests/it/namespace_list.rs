@@ -4,10 +4,10 @@ use crate::common::*;
 use bytes::Bytes;
 use loonfs::{
     CommitSeq, EffectiveLimit, ErrorCode, ExecutionBudget, InodeId, ListNamespacesResponse,
-    NamespaceId, NamespacesPager, SharedObjectStore,
+    ListedNamespace, NamespaceId, NamespacesPager, SharedObjectStore,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
-use loonfs_objectstore::{ObjectStore as _, PutMode};
+use loonfs_objectstore::{ObjectStore as _, ObjectStoreExtension as _, PutMode};
 use loonfs_test_support::ids::namespace_id;
 use loonfs_test_support::stores::{FailStore, InjectedError, KeyPredicate, OperationSelector};
 use loonfs_types::{NamespacesPageCursor, TrashPageCursor};
@@ -27,10 +27,16 @@ async fn pages(mut pager: NamespacesPager) -> Vec<ListNamespacesResponse> {
 
 /// Returns the IDs of a page's namespaces.
 fn ids(page: &ListNamespacesResponse) -> Vec<&str> {
-    page.namespaces
-        .iter()
-        .map(|namespace| namespace.namespace_id.as_str())
-        .collect()
+    page.namespaces.iter().map(id).collect()
+}
+
+/// Returns a listed namespace's ID.
+fn id(namespace: &ListedNamespace) -> &str {
+    match namespace {
+        ListedNamespace::Active(metadata) => metadata.namespace_id.as_str(),
+        ListedNamespace::Deleted { namespace_id } => namespace_id.as_str(),
+        ListedNamespace::Unknown => panic!("the runtime lists no namespace without a status"),
+    }
 }
 
 async fn create(fs: &TestRuntime, names: &[&str]) -> Vec<NamespaceId> {
@@ -63,29 +69,27 @@ async fn namespaces_are_listed_in_key_order_with_their_metadata() {
         .flat_map(|page| page.namespaces.clone())
         .collect();
     assert_eq!(
-        listed
-            .iter()
-            .map(|namespace| namespace.namespace_id.as_str())
-            .collect::<Vec<_>>(),
+        listed.iter().map(id).collect::<Vec<_>>(),
         ["a-b", "a", "a_b", "alpha"]
     );
-    for namespace in &listed {
+    for namespace in listed {
         let metadata = fs
             .writer
-            .namespace(&namespace.namespace_id)
+            .namespace(&namespace_id(id(&namespace)))
             .load_metadata()
             .await
             .expect("namespace metadata");
-        assert_eq!(namespace, &metadata);
+        assert_eq!(namespace, ListedNamespace::Active(metadata));
     }
 }
 
-/// Checks that a deleted namespace is left out of its page but still ends
-/// the page it was listed on, so the page after it resumes past it.
+/// Checks that a deleted namespace is listed with the status `deleted` in
+/// its place in the order, before its retirement and after it.
 #[tokio::test]
-async fn a_deleted_namespace_is_left_out_and_keeps_its_place_in_the_page() {
+async fn a_deleted_namespace_is_listed_as_deleted_before_and_after_its_retirement() {
     let temp_dir = tempdir().expect("tempdir");
-    let fs = open_runtime_async(store(temp_dir.path()), "namespace-list-deleted").await;
+    let store = store(temp_dir.path());
+    let fs = open_runtime_async(store.clone(), "namespace-list-deleted").await;
     let [_, bravo, _] =
         <[NamespaceId; 3]>::try_from(create(&fs, &["alpha", "bravo", "charlie"]).await)
             .expect("three namespaces");
@@ -96,23 +100,41 @@ async fn a_deleted_namespace_is_left_out_and_keeps_its_place_in_the_page() {
         .delete()
         .await
         .expect("delete namespace");
+    let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&bravo);
+    let maintenance = loonfs::test_support::maintenance_past_the_grace_window(store.clone()).await;
 
-    let paged = pages(fs.reader.list_namespaces().page_limit(page_limit(1))).await;
-    assert_eq!(
-        paged
-            .iter()
-            .map(|page| (ids(page), page.next_cursor.is_some()))
-            .collect::<Vec<_>>(),
-        [
-            (vec!["alpha"], true),
-            (vec![], true),
-            (vec!["charlie"], false),
-        ]
-    );
+    for retired in [false, true] {
+        if retired {
+            // The first collection retires the namespace, and a later one
+            // deletes the tombstone.
+            for _ in 0..4 {
+                maintenance.gc(&bravo).await.expect("collect");
+            }
+        }
+        let tombstones = store.list_prefix(&manifests).await.expect("list manifests");
+        assert_eq!(tombstones.is_empty(), retired, "{tombstones:?}");
 
-    let page = fs.reader.list_namespaces().page().await.expect("one page");
-    assert_eq!(ids(&page), ["alpha", "charlie"]);
-    assert_eq!(page.next_cursor, None);
+        let paged = pages(fs.reader.list_namespaces().page_limit(page_limit(1))).await;
+        assert_eq!(
+            paged
+                .iter()
+                .map(|page| (ids(page), page.next_cursor.is_some()))
+                .collect::<Vec<_>>(),
+            [
+                (vec!["alpha"], true),
+                (vec!["bravo"], true),
+                (vec!["charlie"], false),
+            ],
+            "retired: {retired}"
+        );
+        assert_eq!(
+            paged[1].namespaces,
+            [ListedNamespace::Deleted {
+                namespace_id: bravo.clone()
+            }],
+            "retired: {retired}"
+        );
+    }
 }
 
 /// Checks that a namespace whose creation stopped after its first manifest,

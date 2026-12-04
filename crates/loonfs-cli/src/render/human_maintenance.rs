@@ -8,7 +8,7 @@ use loonfs_merge::{
 use loonfs_types::{
     CommitSeq, DeleteNamespaceResponse, DeleteSnapshotResponse, DueMaintenance,
     DueMaintenanceResponse, FoldDue, GrepIndex, InstallJobOutcome, ListChangesResponse,
-    ListNamespacesResponse, ListSnapshotRecordsResponse, ListSnapshotsResponse,
+    ListNamespacesResponse, ListSnapshotRecordsResponse, ListSnapshotsResponse, ListedNamespace,
     MetadataMaintenanceOutcome, MetadataSkippedWork, NamespaceMetadata, ProbeStoreResponse,
     RetentionAdvanceDue, RunMaintenanceJobResponse, RunPoolMaintenanceJobResponse, Snapshot,
 };
@@ -45,17 +45,23 @@ fn retention_window(retention_window_ms: Option<u64>) -> String {
 }
 
 pub(super) fn human_namespaces_listed(response: &ListNamespacesResponse) -> String {
-    let mut lines = vec!["NAMESPACE\tSEQ\tFLOOR\tWINDOW_MS\tCREATED_BY\tPOOL".to_owned()];
+    let mut lines = vec!["NAMESPACE\tSTATUS\tSEQ\tFLOOR\tWINDOW_MS\tCREATED_BY\tPOOL".to_owned()];
     for namespace in &response.namespaces {
-        lines.push(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}",
-            namespace.namespace_id,
-            namespace.head_seq.0,
-            namespace.retention_floor_seq.0,
-            retention_window(namespace.retention_window_ms),
-            namespace.created_by,
-            namespace.pool_id,
-        ));
+        lines.push(match namespace {
+            ListedNamespace::Active(namespace) => format!(
+                "{}\tactive\t{}\t{}\t{}\t{}\t{}",
+                namespace.namespace_id,
+                namespace.head_seq.0,
+                namespace.retention_floor_seq.0,
+                retention_window(namespace.retention_window_ms),
+                namespace.created_by,
+                namespace.pool_id,
+            ),
+            ListedNamespace::Deleted { namespace_id } => {
+                format!("{namespace_id}\tdeleted\t-\t-\t-\t-\t-")
+            }
+            ListedNamespace::Unknown => "-\tunknown\t-\t-\t-\t-\t-".to_owned(),
+        });
     }
     if response.namespaces.is_empty() {
         lines.push("(none)".to_owned());

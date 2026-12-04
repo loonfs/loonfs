@@ -22,9 +22,9 @@ pub(crate) enum NamespaceCommand {
     /// List the store's namespaces in object-key order: namespace ID order,
     /// except that an ID sorts after the longer IDs that extend it with - or .
     ///
-    /// Deleted namespaces and namespaces whose creation hasn't finished are
-    /// left out. Without --page-size, each request lists up to 100
-    /// namespaces.
+    /// A deleted namespace is listed with the status deleted, and namespaces
+    /// whose creation hasn't finished are left out. Without --page-size,
+    /// each request lists up to 100 namespaces.
     List(NamespaceListArgs),
     /// Delete a namespace. The deletion can't be undone.
     Delete(NamespaceDeleteArgs),

@@ -1,9 +1,11 @@
-//! The namespace listing: one page of namespace IDs from the store, and the
-//! metadata of each namespace that is live.
+//! The namespace listing: one page of namespace IDs from the store, with the
+//! metadata of each active namespace and the ID of each deleted one.
 
 use crate::pagers::NamespacesPager;
 use crate::trace::{self, operation_span};
-use crate::{Error, ErrorCode, ListNamespacesResponse, LoonFs, Mode, ReadOnly, Result};
+use crate::{
+    Error, ErrorCode, ListNamespacesResponse, ListedNamespace, LoonFs, Mode, ReadOnly, Result,
+};
 use futures::{StreamExt as _, TryStreamExt as _};
 use loonfs_core::CoreError;
 use loonfs_objectstore::layout::{list_namespace_ids, NamespacePageCursor, NAMESPACES_PREFIX};
@@ -20,16 +22,18 @@ const MAX_CONCURRENT_METADATA_READS: usize = 16;
 impl<M: Mode> LoonFs<M> {
     /// Lists the store's namespaces in object-key order, which is namespace
     /// ID order except that an ID sorts after the longer IDs that extend it
-    /// with `-` or `.`, with each namespace's metadata as
+    /// with `-` or `.`, with each active namespace's metadata as
     /// [`crate::Namespace::metadata`] returns it.
     ///
-    /// A deleted or retired namespace, and a namespace whose creation hasn't
-    /// finished, are left out, so a page can have fewer namespaces than its
-    /// limit, even none, and still have a next cursor. So can a page of the
-    /// store listing with no namespace in it. Each page lists one page of
-    /// namespace IDs from the store and reads each listed namespace's
-    /// metadata, [`MAX_CONCURRENT_METADATA_READS`] at a time. Without a page
-    /// limit, a page lists [`DEFAULT_NAMESPACE_PAGE_LIMIT`] IDs.
+    /// A deleted namespace is listed as [`ListedNamespace::Deleted`], before
+    /// and after its retirement, for as long as the store lists its ID. A
+    /// namespace whose creation hasn't finished is left out, so a page can
+    /// have fewer namespaces than its limit, even none, and still have a
+    /// next cursor. So can a page of the store listing with no namespace in
+    /// it. Each page lists one page of namespace IDs from the store and
+    /// reads each listed namespace's metadata,
+    /// [`MAX_CONCURRENT_METADATA_READS`] at a time. Without a page limit, a
+    /// page lists [`DEFAULT_NAMESPACE_PAGE_LIMIT`] IDs.
     ///
     /// [`DEFAULT_NAMESPACE_PAGE_LIMIT`]: crate::DEFAULT_NAMESPACE_PAGE_LIMIT
     pub fn list_namespaces(&self) -> NamespacesPager {
@@ -71,20 +75,16 @@ impl LoonFs<ReadOnly> {
             let namespaces = futures::stream::iter(page.namespace_ids)
                 .map(|namespace_id| async move {
                     match self.namespace(&namespace_id).metadata().await {
-                        Ok(metadata) => Ok(Some(metadata)),
-                        Err(error)
-                            if matches!(
-                                error.code(),
-                                ErrorCode::NamespaceDeleted | ErrorCode::NamespaceNotFound
-                            ) =>
-                        {
-                            Ok(None)
+                        Ok(metadata) => Ok(Some(ListedNamespace::Active(metadata))),
+                        Err(error) if error.code() == ErrorCode::NamespaceDeleted => {
+                            Ok(Some(ListedNamespace::Deleted { namespace_id }))
                         }
+                        Err(error) if error.code() == ErrorCode::NamespaceNotFound => Ok(None),
                         Err(error) => Err(error),
                     }
                 })
                 .buffered(MAX_CONCURRENT_METADATA_READS)
-                .try_filter_map(|metadata| async move { Ok(metadata) })
+                .try_filter_map(|namespace| async move { Ok(namespace) })
                 .try_collect::<Vec<_>>()
                 .await?;
             Ok(ListNamespacesResponse {

@@ -25,11 +25,11 @@ async fn app(directory: &Path) -> axum::Router {
     router
 }
 
-/// Checks that the listing pages in namespace ID order, that a deleted
-/// namespace keeps its place in a page without being returned, and that each
-/// item is the namespace's own metadata.
+/// Checks that the listing pages in namespace ID order, that an active
+/// namespace is its own metadata with the status `active`, and that a deleted
+/// namespace is its ID with the status `deleted`.
 #[tokio::test]
-async fn the_listing_pages_through_live_namespaces_in_key_order() {
+async fn the_listing_pages_through_namespaces_in_key_order_with_their_status() {
     let directory = tempdir().expect("tempdir");
     let router = app(directory.path()).await;
     for namespace_id in ["alpha", "bravo", "charlie"] {
@@ -54,8 +54,11 @@ async fn the_listing_pages_through_live_namespaces_in_key_order() {
     for namespace_id in ["alpha", "charlie"] {
         let (status, body) = get(&router, &format!("/v0/namespaces/{namespace_id}")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        metadata.insert(namespace_id, body);
+        let mut listed = body;
+        listed["status"] = json!("active");
+        metadata.insert(namespace_id, listed);
     }
+    let deleted = json!({ "status": "deleted", "namespace_id": "bravo" });
 
     let mut pages = Vec::new();
     let mut uri = "/v0/namespaces?limit=1".to_owned();
@@ -72,7 +75,7 @@ async fn the_listing_pages_through_live_namespaces_in_key_order() {
         pages,
         [
             json!([metadata["alpha"]]),
-            json!([]),
+            json!([deleted]),
             json!([metadata["charlie"]]),
         ]
     );
@@ -81,7 +84,7 @@ async fn the_listing_pages_through_live_namespaces_in_key_order() {
     assert_eq!(status, StatusCode::OK, "{page}");
     assert_eq!(
         page,
-        json!({ "namespaces": [metadata["alpha"], metadata["charlie"]] })
+        json!({ "namespaces": [metadata["alpha"], deleted, metadata["charlie"]] })
     );
 }
 
