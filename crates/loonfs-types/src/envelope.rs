@@ -345,6 +345,7 @@ fn decode_json_envelope_payload<T: DeserializeOwned>(
 mod tests {
     use super::*;
     use std::cell::Cell;
+    use std::io::Write;
 
     #[test]
     fn encoding_serializes_the_payload_once_and_digests_those_bytes() {
@@ -416,7 +417,14 @@ mod tests {
     #[test]
     fn a_frame_without_a_recorded_length_decodes_within_the_limit() {
         let document = vec![b'a'; 100_000];
-        let stored = zstd::stream::encode_all(document.as_slice(), 3).expect("compress");
+        // The encoder is told not to record the length, because some zstd
+        // versions record the length of a short source on their own.
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 3).expect("encoder");
+        encoder
+            .include_contentsize(false)
+            .expect("leave the length out");
+        encoder.write_all(&document).expect("compress");
+        let stored = encoder.finish().expect("finish the frame");
         assert_eq!(zstd::decompressed_size(&stored), None);
         assert_eq!(
             decompress_document(&stored, document.len()).expect("decompress"),
