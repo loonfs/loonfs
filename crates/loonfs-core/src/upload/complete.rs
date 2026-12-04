@@ -403,9 +403,24 @@ async fn assemble_multipart_upload<S: ObjectStore + ?Sized>(
 /// A confirmed absence, length mismatch, or checksum mismatch rejects the
 /// completion claim. A storage access failure is returned unchanged. Neither
 /// changes the session, so completion can be retried.
+///
+/// The rejection's message goes to the caller, so it leaves out the content
+/// object's key, which names the pool.
 fn content_failure(error: DurableContentValidationError) -> CoreError {
-    match error {
-        DurableContentValidationError::Store { .. } => CoreError::DurableContent(error),
-        error => CoreError::InvalidUploadContent(error.to_string()),
-    }
+    let message = match error {
+        DurableContentValidationError::Store { .. } => return CoreError::DurableContent(error),
+        DurableContentValidationError::MissingContentObject { .. } => {
+            "the content object is missing".to_owned()
+        }
+        DurableContentValidationError::ContentLengthMismatch {
+            expected, actual, ..
+        } => format!("content length mismatch: expected {expected}, actual {actual}"),
+        DurableContentValidationError::ContentChecksumMismatch {
+            expected, actual, ..
+        } => format!("content checksum mismatch: expected `{expected}`, actual `{actual}`"),
+        DurableContentValidationError::StoredChecksumMissing { .. } => {
+            "the content object has no stored checksum".to_owned()
+        }
+    };
+    CoreError::InvalidUploadContent(message)
 }

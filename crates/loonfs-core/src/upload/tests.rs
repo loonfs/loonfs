@@ -842,7 +842,13 @@ async fn a_mismatched_direct_put_claim_is_rejected_and_a_matching_one_completes(
     )
     .await
     .expect_err("a claim the object does not match cannot complete");
-    assert_matches!(error, CoreError::InvalidUploadContent(_));
+    assert_matches!(
+        &error,
+        CoreError::InvalidUploadContent(message)
+            if message.starts_with("content checksum mismatch: expected")
+                && !message.contains(&begin.object_key)
+                && !message.contains("pools/")
+    );
     let state = load_session_state(&store, &namespace_id, &begin.session.upload_id)
         .await
         .expect("session remains readable");
