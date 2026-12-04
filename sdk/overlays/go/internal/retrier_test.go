@@ -13,10 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A response from LoonFS has X-Request-Id, and it is sent again only when it
-// has Retry-After. Any other response, such as one from a proxy or a load
-// balancer, is sent again when its status is 408, 429, 500, 502, 503 or 504.
+// An error response from LoonFS has the error envelope, and it is sent again
+// only when it has Retry-After. Any other error response, such as one from a
+// proxy or a load balancer, is sent again when its status is 408, 429, 500,
+// 502, 503 or 504, with or without a request ID of its own.
 func TestRetrierFollowsTheRetryRule(t *testing.T) {
+	const (
+		loonfsError = `{"code":"server_busy","message":"busy","request_id":"req_test"}`
+		otherError  = "upstream unavailable"
+	)
 	tests := []struct {
 		description string
 		statusCodes []int
@@ -95,12 +100,23 @@ func TestRetrierFollowsTheRetryRule(t *testing.T) {
 				if status != http.StatusOK && test.retryAfter != "" {
 					w.Header().Set("Retry-After", test.retryAfter)
 				}
-				if test.fromLoonFS {
+				switch {
+				case status == http.StatusOK:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					require.NoError(t, json.NewEncoder(w).Encode(&InternalTestResponse{Id: "1"}))
+				case test.fromLoonFS:
+					w.Header().Set("Content-Type", "application/json")
 					w.Header().Set("X-Request-Id", "req_test")
+					w.WriteHeader(status)
+					_, err := w.Write([]byte(loonfsError))
+					require.NoError(t, err)
+				default:
+					w.Header().Set("X-Request-Id", "edge-123")
+					w.WriteHeader(status)
+					_, err := w.Write([]byte(otherError))
+					require.NoError(t, err)
 				}
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				require.NoError(t, json.NewEncoder(w).Encode(&InternalTestResponse{Id: "1"}))
 			}))
 			defer server.Close()
 
@@ -126,6 +142,12 @@ func TestRetrierFollowsTheRetryRule(t *testing.T) {
 			}
 			require.IsType(t, &core.APIError{}, err)
 			assert.Equal(t, test.wantStatus, err.(*core.APIError).StatusCode)
+			// The retry rule read the body, and the error still has all of it.
+			wantBody := otherError
+			if test.fromLoonFS {
+				wantBody = loonfsError
+			}
+			assert.ErrorContains(t, err, wantBody)
 		})
 	}
 }

@@ -173,12 +173,18 @@ source = replace_once(
     "\t\tresponse.StatusCode == http.StatusRequestTimeout ||\n"
     "\t\tresponse.StatusCode >= http.StatusInternalServerError\n"
     "}\n",
-    "// shouldRetry reports whether the request is sent again. A response from\n"
-    "// LoonFS has the X-Request-Id header, and it asks for a resend with\n"
-    "// Retry-After. Any other response, such as one from a proxy or a load\n"
-    "// balancer, is resent by its status.\n"
+    "// maxErrorEnvelopeBytes is more than a LoonFS error envelope takes.\n"
+    "const maxErrorEnvelopeBytes = 1 << 20\n"
+    "\n"
+    "// shouldRetry reports whether the request is sent again. An error response\n"
+    "// with the LoonFS error envelope is from LoonFS, and it asks for a resend\n"
+    "// with Retry-After. Any other error response, such as one from a proxy or a\n"
+    "// load balancer, is resent by its status.\n"
     "func (r *Retrier) shouldRetry(response *http.Response) bool {\n"
-    '\tif response.Header.Get("X-Request-Id") != "" {\n'
+    "\tif response.StatusCode < http.StatusBadRequest {\n"
+    "\t\treturn false\n"
+    "\t}\n"
+    "\tif hasErrorEnvelope(response) {\n"
     '\t\treturn response.Header.Get("Retry-After") != ""\n'
     "\t}\n"
     "\tswitch response.StatusCode {\n"
@@ -191,7 +197,41 @@ source = replace_once(
     "\t\treturn true\n"
     "\t}\n"
     "\treturn false\n"
+    "}\n"
+    "\n"
+    "// hasErrorEnvelope reports whether the response's body is the LoonFS error\n"
+    "// envelope, a JSON object with a code and a message. It reads the start of\n"
+    "// the body and puts those bytes back in front of the bytes it didn't read,\n"
+    "// so the caller can still read the response.\n"
+    "func hasErrorEnvelope(response *http.Response) bool {\n"
+    "\trest := response.Body\n"
+    "\tstart, err := io.ReadAll(io.LimitReader(rest, maxErrorEnvelopeBytes))\n"
+    "\tresponse.Body = struct {\n"
+    "\t\tio.Reader\n"
+    "\t\tio.Closer\n"
+    "\t}{io.MultiReader(bytes.NewReader(start), rest), rest}\n"
+    "\tif err != nil {\n"
+    "\t\treturn false\n"
+    "\t}\n"
+    "\tbody, err := decompressedResponseBody(&http.Response{\n"
+    "\t\tHeader:       response.Header,\n"
+    "\t\tUncompressed: response.Uncompressed,\n"
+    "\t\tBody:         io.NopCloser(bytes.NewReader(start)),\n"
+    "\t})\n"
+    "\tif err != nil {\n"
+    "\t\treturn false\n"
+    "\t}\n"
+    "\tvar envelope struct {\n"
+    '\t\tCode    *string `json:"code"`\n'
+    '\t\tMessage *string `json:"message"`\n'
+    "\t}\n"
+    "\treturn json.NewDecoder(body).Decode(&envelope) == nil && envelope.Code != nil && envelope.Message != nil\n"
     "}\n",
+)
+source = replace_once(
+    source,
+    'import (\n\t"crypto/rand"\n',
+    'import (\n\t"bytes"\n\t"crypto/rand"\n\t"encoding/json"\n\t"io"\n',
 )
 retrier_path.write_text(source)
 

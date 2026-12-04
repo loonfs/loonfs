@@ -83,14 +83,70 @@ source = replace_once(
     source,
     "def _should_retry(response: httpx.Response) -> bool:\n"
     "    return response.status_code >= 500 or response.status_code in [429, 408, 409]\n",
+    "def _has_error_envelope(response: httpx.Response) -> bool:\n"
+    "    # LoonFS returns an error as a JSON object with a code and a message.\n"
+    "    try:\n"
+    "        body = response.json()\n"
+    "    except ValueError:\n"
+    "        return False\n"
+    '    return isinstance(body, dict) and isinstance(body.get("code"), str) and isinstance(body.get("message"), str)\n'
+    "\n"
+    "\n"
     "def _should_retry(response: httpx.Response) -> bool:\n"
-    "    # A response from LoonFS has the x-request-id header, and it asks for a\n"
-    "    # resend with Retry-After. Any other response, such as one from a proxy\n"
-    "    # or a load balancer, is resent by its status.\n"
-    '    if "x-request-id" in response.headers:\n'
+    "    # An error response with the LoonFS error envelope is from LoonFS, and\n"
+    "    # it asks for a resend with Retry-After. Any other error response, such\n"
+    "    # as one from a proxy or a load balancer, is resent by its status.\n"
+    "    if response.status_code < 400:\n"
+    "        return False\n"
+    "    if _has_error_envelope(response):\n"
     '        return "retry-after" in response.headers\n'
     "    return response.status_code in [408, 429, 500, 502, 503, 504]\n",
 )
+# The generated stream methods send a request once. A file read goes through
+# them, so the patch resends a streamed request by the same rule, before the
+# caller reads any of the response.
+stream_arguments = (
+    "            method=method,\n"
+    "            url=_request_url,\n"
+    "            headers=_request_headers,\n"
+    "            params=_encoded_params if _encoded_params else None,\n"
+    "            json=json_body,\n"
+    "            data=data_body,\n"
+    "            content=content,\n"
+    "            files=request_files,\n"
+    "            timeout=timeout,\n"
+)
+for enter, read, sleep in (
+    ("with", "stream.read()", "time.sleep(delay)"),
+    ("async with", "await stream.aread()", "await asyncio.sleep(delay)"),
+):
+    source = replace_once(
+        source,
+        f"        {enter} self.httpx_client.stream(\n"
+        + stream_arguments
+        + "        ) as stream:\n"
+        "            yield stream\n",
+        "        max_retries: int = (\n"
+        '            request_options.get("max_retries", self.base_max_retries)\n'
+        "            if request_options is not None\n"
+        "            else self.base_max_retries\n"
+        "        )\n"
+        "        # The SDK resends a streamed request before the caller reads any of\n"
+        "        # the response, and never after.\n"
+        "        while True:\n"
+        f"            {enter} self.httpx_client.stream(\n"
+        + stream_arguments.replace("            ", "                ")
+        + "            ) as stream:\n"
+        "                if stream.status_code >= 400:\n"
+        "                    # The retry rule decodes an error's body, which is small.\n"
+        f"                    {read}\n"
+        "                if retries >= max_retries or not _should_retry(response=stream):\n"
+        "                    yield stream\n"
+        "                    return\n"
+        "                delay = _retry_timeout(response=stream, retries=retries)\n"
+        f"            {sleep}\n"
+        "            retries += 1\n",
+    )
 source = replace_exact(
     source,
     "        base_max_retries: int = 2,\n",

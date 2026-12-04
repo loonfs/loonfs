@@ -63,11 +63,25 @@ source = replace_once(
     "function isRetryableStatusCode(statusCode: number): boolean {\n"
     "    return [408, 429].includes(statusCode) || statusCode >= 500;\n"
     "}\n",
-    "// A response from LoonFS has the x-request-id header, and it asks for a\n"
-    "// resend with Retry-After. Any other response, such as one from a proxy or a\n"
-    "// load balancer, is resent by its status.\n"
-    "function isRetryableResponse(response: Response): boolean {\n"
-    '    if (response.headers.has("x-request-id")) {\n'
+    "// LoonFS returns an error as a JSON object with a code and a message. The\n"
+    "// check reads a copy of the body, so the caller can still read the response.\n"
+    "async function hasErrorEnvelope(response: Response): Promise<boolean> {\n"
+    "    try {\n"
+    "        const body = await response.clone().json();\n"
+    '        return typeof body?.code === "string" && typeof body?.message === "string";\n'
+    "    } catch {\n"
+    "        return false;\n"
+    "    }\n"
+    "}\n"
+    "\n"
+    "// An error response with the LoonFS error envelope is from LoonFS, and it\n"
+    "// asks for a resend with Retry-After. Any other error response, such as one\n"
+    "// from a proxy or a load balancer, is resent by its status.\n"
+    "async function isRetryableResponse(response: Response): Promise<boolean> {\n"
+    "    if (response.status < 400) {\n"
+    "        return false;\n"
+    "    }\n"
+    "    if (await hasErrorEnvelope(response)) {\n"
     '        return response.headers.has("retry-after");\n'
     "    }\n"
     "    return [408, 429, 500, 502, 503, 504].includes(response.status);\n"
@@ -76,7 +90,7 @@ source = replace_once(
 source = replace_once(
     source,
     "        if (isRetryableStatusCode(response.status)) {\n",
-    "        if (isRetryableResponse(response)) {\n",
+    "        if (await isRetryableResponse(response)) {\n",
 )
 source = replace_once(
     source,

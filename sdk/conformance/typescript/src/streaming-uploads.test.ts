@@ -158,7 +158,7 @@ for (const fixture of cases) {
                         checksum: claim.checksum,
                     });
                 if (fixture.fault === "completion_error") {
-                    return new Response(null, { status: 503, headers: { "x-request-id": "req_test" } });
+                    return Response.json({ code: "server_busy", message: "completion unavailable" }, { status: 503 });
                 }
                 value = {
                     ...session,

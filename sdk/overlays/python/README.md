@@ -197,12 +197,15 @@ See the [generated API reference](https://github.com/loonfs/loonfs-sdk-python/bl
 
 ## Retries
 
-The SDK retries connection failures. It retries a response from LoonFS only
-when the response has `Retry-After`. It retries a response from another
-server, such as a proxy or a load balancer in front of LoonFS, when the status
-is 408, 429, 500, 502, 503, or 504. It never retries operations that LoonFS
-marks `not_idempotent`. It retries a request up to five times, and the
-`max_retries` client or request option sets another count.
+The SDK retries connection failures. It retries an error response from LoonFS
+only when the response has `Retry-After`. It takes an error response without
+the LoonFS error envelope to come from another server, such as a proxy or a
+load balancer in front of LoonFS, and retries it when the status is 408, 429,
+500, 502, 503, or 504. It retries a file read before it returns any of the
+file's bytes, and never after. It never retries operations that LoonFS marks
+`not_idempotent`, and it never retries `uploads.put_content`, because it can't
+read the content from an iterator twice. It retries a request up to five
+times, and the `max_retries` client or request option sets another count.
 
 For publication retries, call `client.files.prepare(namespace_id,
 content=payload)` once and retain its `PreparedFile`. Pass it to
