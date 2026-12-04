@@ -17,6 +17,8 @@ const cases: Fixture[] = [
     { name: "other 429", fromLoonFS: false, status: 429, calls: 2 },
     { name: "other 501", fromLoonFS: false, status: 501, calls: 1 },
     { name: "other 409", fromLoonFS: false, status: 409, calls: 1 },
+    { name: "loonfs 409 with retry-after", fromLoonFS: true, status: 409, retryAfter: "1", calls: 2 },
+    { name: "other 409 with retry-after", fromLoonFS: false, status: 409, retryAfter: "1", calls: 1 },
 ];
 
 function respond(fixture: Pick<Fixture, "fromLoonFS" | "status" | "retryAfter">): Response {
@@ -47,6 +49,46 @@ for (const fixture of cases) {
         assert.equal(calls, fixture.calls);
     });
 }
+
+// A 503 with Retry-After is resent whichever server it is from, so the client
+// doesn't read its body.
+test("a resend that the status and the header decide does not read the body", async () => {
+    let calls = 0;
+    let bodyWasRead = false;
+    const send: typeof fetch = async () => {
+        calls += 1;
+        if (calls > 1) {
+            return respond({ fromLoonFS: true, status: 404 });
+        }
+        const body = new ReadableStream<Uint8Array>(
+            {
+                pull(controller) {
+                    bodyWasRead = true;
+                    controller.close();
+                },
+            },
+            { highWaterMark: 0 },
+        );
+        return new Response(body, { status: 503, headers: { "retry-after": "1" } });
+    };
+    const client = new LoonFSClient({ baseUrl: "http://api.test", token: "token", fetch: send });
+    await assert.rejects(client.capabilities.retrieve({ maxRetries: 1 }));
+    assert.equal(calls, 2);
+    assert.equal(bodyWasRead, false);
+});
+
+// The client reads the start of a body to look for the error envelope. A body
+// past that length is not from LoonFS, whatever it starts with.
+test("a body longer than an error envelope is from another server", async () => {
+    let calls = 0;
+    const send: typeof fetch = async () => {
+        calls += 1;
+        return Response.json({ code: "server_busy", message: "a".repeat(2 << 20) }, { status: 503 });
+    };
+    const client = new LoonFSClient({ baseUrl: "http://api.test", token: "token", fetch: send });
+    await assert.rejects(client.capabilities.retrieve({ maxRetries: 1 }));
+    assert.equal(calls, 2);
+});
 
 // A raw upload can read its bytes from a stream, and the first attempt reads
 // the stream to its end, so the client never resends the request.

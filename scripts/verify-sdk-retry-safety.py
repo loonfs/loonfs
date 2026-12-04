@@ -54,7 +54,8 @@ def verify_retry_predicate(
 ) -> None:
     """Checks that the SDK resends an error response with the LoonFS error
     envelope only when it has Retry-After, resends any other error response
-    on 408, 429, 500, 502, 503 or 504, and makes six attempts by default."""
+    on 408, 429, 500, 502, 503 or 504, reads the body only when the two rules
+    differ, and makes six attempts by default."""
     source = path.read_text()
     for predicate in predicates:
         actual = source.count(predicate)
@@ -82,10 +83,14 @@ def verify_group(group: str) -> None:
                 "    if (response.status < 400) {\n"
                 "        return false;\n"
                 "    }\n"
-                "    if (await hasErrorEnvelope(response)) {\n"
-                '        return response.headers.has("retry-after");\n'
+                '    const hasRetryAfter = response.headers.has("retry-after");\n'
+                "    const hasResentStatus = [408, 429, 500, 502, 503, 504].includes(response.status);\n"
+                "    if (hasRetryAfter !== hasResentStatus && (await hasErrorEnvelope(response))) {\n"
+                "        return hasRetryAfter;\n"
                 "    }\n"
-                "    return [408, 429, 500, 502, 503, 504].includes(response.status);\n",
+                "    return hasResentStatus;\n",
+                "            if (size > MAX_ERROR_ENVELOPE_BYTES) {\n"
+                "                return false;\n",
                 '        return typeof body?.code === "string" && typeof body?.message === "string";\n',
                 "        if (await isRetryableResponse(response)) {\n",
             ),
@@ -105,9 +110,11 @@ def verify_group(group: str) -> None:
             (
                 "    if response.status_code < 400:\n"
                 "        return False\n"
-                "    if _has_error_envelope(response):\n"
+                "    if _retry_rule_reads_the_body(response) and _has_error_envelope(response):\n"
                 '        return "retry-after" in response.headers\n'
+                "    return _has_resent_status(response)\n",
                 "    return response.status_code in [408, 429, 500, 502, 503, 504]\n",
+                "    return response.status_code >= 400 and has_retry_after != _has_resent_status(response)\n",
                 '    return isinstance(body, dict) and isinstance(body.get("code"), str) and isinstance(body.get("message"), str)\n',
             ),
             ("status_code >= 500",),
@@ -115,14 +122,25 @@ def verify_group(group: str) -> None:
             expected_budgets=2,
         )
         # A file read goes through the synchronous or the asynchronous stream
-        # method, and each resends by the same rule.
-        streamed = (generated / "core" / "http_client.py").read_text().count(
-            "                if retries >= max_retries or not _should_retry(response=stream):\n"
-            "                    yield stream\n"
-            "                    return\n"
-        )
-        if streamed != 2:
-            raise SystemExit(f"python resends a streamed request in {streamed} stream methods; expected 2")
+        # method. Each resends by the same rule, and resends a connection
+        # failure, until the caller has the response.
+        http_client = (generated / "core" / "http_client.py").read_text()
+        for stream_check in (
+            "                    if retries >= max_retries or not _should_retry(response=stream):\n"
+            "                        caller_has_response = True\n"
+            "                        yield stream\n"
+            "                        return\n",
+            "            except (httpx.ConnectError, httpx.RemoteProtocolError):\n"
+            "                # An error from the caller's own read of the response\n"
+            "                # arrives here too, and it is final.\n"
+            "                if caller_has_response or retries >= max_retries:\n"
+            "                    raise\n",
+        ):
+            streamed = http_client.count(stream_check)
+            if streamed != 2:
+                raise SystemExit(
+                    f"python has {streamed} of the stream retry check {stream_check!r}; expected 2"
+                )
         actual = count_token(generated, ".py", "_request_options_with_retries_disabled:")
         expected_call_sites = expected * 2  # Synchronous and asynchronous clients.
         if actual != expected_call_sites:
@@ -137,11 +155,14 @@ def verify_group(group: str) -> None:
                 "\tif response.StatusCode < http.StatusBadRequest {\n"
                 "\t\treturn false\n"
                 "\t}\n"
-                "\tif hasErrorEnvelope(response) {\n"
-                '\t\treturn response.Header.Get("Retry-After") != ""\n'
-                "\t}\n"
+                '\thasRetryAfter := response.Header.Get("Retry-After") != ""\n'
+                "\thasResentStatus := false\n"
                 "\tswitch response.StatusCode {\n"
                 "\tcase http.StatusRequestTimeout,\n",
+                "\tif hasRetryAfter != hasResentStatus && hasErrorEnvelope(response) {\n"
+                "\t\treturn hasRetryAfter\n"
+                "\t}\n"
+                "\treturn hasResentStatus\n",
                 "\treturn json.NewDecoder(body).Decode(&envelope) == nil && envelope.Code != nil && envelope.Message != nil\n",
             ),
             ("response.StatusCode >= http.StatusInternalServerError",),

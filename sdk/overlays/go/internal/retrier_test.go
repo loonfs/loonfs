@@ -3,8 +3,10 @@ package internal
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -84,6 +86,21 @@ func TestRetrierFollowsTheRetryRule(t *testing.T) {
 			wantStatus:  http.StatusConflict,
 			wantCalls:   1,
 		},
+		{
+			description: "a LoonFS 409 with Retry-After is retried",
+			statusCodes: []int{http.StatusConflict, http.StatusOK},
+			fromLoonFS:  true,
+			retryAfter:  "1",
+			wantStatus:  http.StatusOK,
+			wantCalls:   2,
+		},
+		{
+			description: "another server's 409 with Retry-After is final",
+			statusCodes: []int{http.StatusConflict, http.StatusOK},
+			retryAfter:  "1",
+			wantStatus:  http.StatusConflict,
+			wantCalls:   1,
+		},
 	}
 
 	for _, tc := range tests {
@@ -148,6 +165,48 @@ func TestRetrierFollowsTheRetryRule(t *testing.T) {
 				wantBody = loonfsError
 			}
 			assert.ErrorContains(t, err, wantBody)
+		})
+	}
+}
+
+// countedBody counts the reads of a response body.
+type countedBody struct {
+	io.Reader
+	reads int
+}
+
+func (b *countedBody) Read(p []byte) (int, error) {
+	b.reads++
+	return b.Reader.Read(p)
+}
+
+func (b *countedBody) Close() error { return nil }
+
+// The rule for a LoonFS error and the rule for another server's error decide
+// the same way when a response has both Retry-After and a retried status, or
+// neither, so the retrier reads no body for them.
+func TestRetrierReadsTheBodyOnlyWhenTheRulesDiffer(t *testing.T) {
+	tests := []struct {
+		description string
+		status      int
+		retryAfter  string
+		wantRetry   bool
+		wantRead    bool
+	}{
+		{description: "a 503 with Retry-After", status: http.StatusServiceUnavailable, retryAfter: "1", wantRetry: true},
+		{description: "a 404 without Retry-After", status: http.StatusNotFound},
+		{description: "a 503 without Retry-After", status: http.StatusServiceUnavailable, wantRetry: true, wantRead: true},
+		{description: "a 404 with Retry-After", status: http.StatusNotFound, retryAfter: "1", wantRead: true},
+	}
+	for _, test := range tests {
+		t.Run(test.description, func(t *testing.T) {
+			body := &countedBody{Reader: strings.NewReader("upstream unavailable")}
+			response := &http.Response{StatusCode: test.status, Header: http.Header{}, Body: body}
+			if test.retryAfter != "" {
+				response.Header.Set("Retry-After", test.retryAfter)
+			}
+			assert.Equal(t, test.wantRetry, NewRetrier().shouldRetry(response))
+			assert.Equal(t, test.wantRead, body.reads > 0)
 		})
 	}
 }

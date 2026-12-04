@@ -33,6 +33,8 @@ CASES = [
     ("other_429", from_another_server, 429, {}, 2),
     ("other_501", from_another_server, 501, {}, 1),
     ("other_409", from_another_server, 409, {}, 1),
+    ("loonfs_409_with_retry_after", from_loonfs, 409, RETRY_AFTER, 2),
+    ("other_409_with_retry_after", from_another_server, 409, RETRY_AFTER, 1),
 ]
 
 
@@ -109,6 +111,94 @@ def test_an_asynchronous_file_read_follows_the_retry_rule(monkeypatch, response,
 
     asyncio.run(read())
     assert len(requests) == expected
+
+
+class Body(httpx.SyncByteStream):
+    """A response body that records whether the client read it, and that can
+    fail after its chunks."""
+
+    def __init__(self, chunks, error=None):
+        self.chunks = chunks
+        self.error = error
+        self.was_read = False
+
+    def __iter__(self):
+        self.was_read = True
+        yield from self.chunks
+        if self.error is not None:
+            raise self.error
+
+
+def read_file(monkeypatch, respond):
+    """Reads a file from a server that answers request number `n` with
+    `respond(n)`, and returns the file's bytes and the number of requests."""
+    monkeypatch.setattr(http_client.time, "sleep", lambda seconds: None)
+    requests = []
+
+    def handle(request):
+        requests.append(request.url.path)
+        return respond(len(requests))
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        client = LoonFS(base_url="http://api.test", token="token", httpx_client=http)
+        chunks = client.files.content("demo", path="/file", request_options={"max_retries": 1})
+        return b"".join(chunks), len(requests)
+
+
+def test_a_file_read_resends_a_connection_failure(monkeypatch):
+    def respond(request_number):
+        if request_number == 1:
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(200, content=b"abc")
+
+    assert read_file(monkeypatch, respond) == (b"abc", 2)
+
+
+def test_an_asynchronous_file_read_resends_a_connection_failure(monkeypatch):
+    monkeypatch.setattr(http_client, "_retry_timeout_from_retries", lambda retries: 0)
+    requests = []
+
+    def handle(request):
+        requests.append(request.url.path)
+        if len(requests) == 1:
+            raise httpx.ConnectError("connection refused")
+        return httpx.Response(200, content=b"abc")
+
+    async def read():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+            client = AsyncLoonFS(base_url="http://api.test", token="token", httpx_client=http)
+            chunks = client.files.content("demo", path="/file", request_options={"max_retries": 1})
+            return b"".join([chunk async for chunk in chunks])
+
+    assert asyncio.run(read()) == b"abc"
+    assert len(requests) == 2
+
+
+def test_a_file_read_does_not_resend_after_the_caller_has_the_response(monkeypatch):
+    body = Body([b"ab"], error=httpx.RemoteProtocolError("connection closed"))
+    requests = []
+
+    def respond(request_number):
+        requests.append(request_number)
+        return httpx.Response(200, stream=body)
+
+    with pytest.raises(httpx.RemoteProtocolError):
+        read_file(monkeypatch, respond)
+    assert requests == [1]
+
+
+def test_a_file_read_resends_without_the_body_when_the_status_and_the_header_decide(monkeypatch):
+    """A 503 with Retry-After is resent whichever server it is from, so the
+    client doesn't read its body."""
+    unavailable = Body([b"unavailable"])
+
+    def respond(request_number):
+        if request_number == 1:
+            return httpx.Response(503, headers=RETRY_AFTER, stream=unavailable)
+        return httpx.Response(200, content=b"abc")
+
+    assert read_file(monkeypatch, respond) == (b"abc", 2)
+    assert not unavailable.was_read
 
 
 def test_a_raw_upload_is_sent_once(monkeypatch):
