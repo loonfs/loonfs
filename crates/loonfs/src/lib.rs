@@ -239,11 +239,11 @@ pub use options::{
     AccessState, AdvanceRetentionFloorOptions, AppendFileByInodeOptions, AppendFileOptions,
     AttributeChanges, CommitOptions, Consistency, CopyOptions, CreateDirectoryOptions,
     CreateSnapshotOptions, DeleteByInodeOptions, DeleteOptions, DirectMultipartUploadOptions,
-    DownloadOptions, ForkNamespaceOptions, ListChangesOptions, ListDiffOptions, ListOptions,
-    MaintainMetadataOptions, MergeForkOptions, MoveOptions, PutFileOptions, ReadFileStreamOptions,
-    ReadRange, RestoreDeletedDestination, RestoreDeletedOptions, StatOptions,
-    UpdateAccessByInodeOptions, UpdateAccessOptions, UpdateAttributesByInodeOptions,
-    UpdateAttributesOptions,
+    DownloadOptions, ForkNamespaceOptions, ListChangesOptions, ListDiffOptions,
+    ListNamespacesOptions, ListOptions, MaintainMetadataOptions, MergeForkOptions, MoveOptions,
+    PutFileOptions, ReadFileStreamOptions, ReadRange, RestoreDeletedDestination,
+    RestoreDeletedOptions, StatOptions, UpdateAccessByInodeOptions, UpdateAccessOptions,
+    UpdateAttributesByInodeOptions, UpdateAttributesOptions,
 };
 pub use pagers::{
     ChangesPager, FileRevisionsPager, InodeChildrenPager, NamespacesPager, PathEntriesPager,

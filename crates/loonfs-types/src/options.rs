@@ -100,6 +100,13 @@ pub struct ListOptions {
     pub recursive: bool,
 }
 
+/// Options for listing the store's namespaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ListNamespacesOptions {
+    /// Whether to list deleted namespaces too, disabled by default.
+    pub include_deleted: bool,
+}
+
 /// A byte range of a file that a ranged read returns.
 ///
 /// The read returns the bytes from `start_offset` up to `length` bytes or to

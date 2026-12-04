@@ -2,12 +2,13 @@
 
 use crate::engine::{NamespaceEngine, RuntimeReadContext};
 use crate::error::Result;
+use crate::namespace::control::NewestManifest;
 use crate::namespace::read_anchor::NamespaceReadAnchor;
 use crate::namespace::state::NamespaceReadState;
 use crate::namespace::store::NamespaceStore;
 use crate::time::Observation;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::format::control::ForkBasis;
+use loonfs_types::format::control::{ForkBasis, NamespaceStatus};
 use loonfs_types::format::manifest::NamespaceManifestPayload;
 use loonfs_types::{
     ActorId, CommitSeq, ManifestNo, NamespaceForkBasis, NamespaceId, NamespaceMetadata,
@@ -50,6 +51,39 @@ impl<S: ObjectStore> NamespaceStore<S> {
             anchor.read_state,
             anchor.held.manifest().payload(),
         ))
+    }
+
+    /// Loads the metadata of a deleted namespace with one find of its newest
+    /// manifest: from its tombstone, or after its retirement from its retired
+    /// boundary. Returns `None` for a namespace that isn't deleted.
+    pub async fn load_deleted_metadata(&self) -> Result<Option<NamespaceMetadata>> {
+        let observed = Observation::now(Arc::clone(&self.timer));
+        match self.find_newest_manifest(observed).await? {
+            NewestManifest::Retired(retired) => Ok(Some(NamespaceMetadata {
+                namespace_id: self.namespace_id.clone(),
+                created_at_ms: retired.created_at_ms,
+                created_by: retired.created_by,
+                fork_basis: fork_basis(retired.fork_basis),
+                pool_id: retired.pool_id,
+                head_seq: retired.head_seq,
+                retention_floor_seq: retired.retention_floor_seq,
+                retention_window_ms: retired
+                    .retention_window_ms
+                    .map(loonfs_types::RetentionWindow::get),
+                deleted_at_ms: Some(retired.deleted_at_ms),
+            })),
+            NewestManifest::Manifest(newest) => {
+                let payload = newest.manifest().payload();
+                let NamespaceStatus::Deleted { deleted_at_ms } = payload.status else {
+                    return Ok(None);
+                };
+                Ok(Some(NamespaceMetadata {
+                    deleted_at_ms: Some(deleted_at_ms),
+                    ..namespace_metadata(NamespaceReadState::from(payload), payload)
+                }))
+            }
+            NewestManifest::Absent => Ok(None),
+        }
     }
 }
 
@@ -118,6 +152,7 @@ fn namespace_metadata(
         retention_window_ms: manifest
             .retention_window_ms
             .map(loonfs_types::RetentionWindow::get),
+        deleted_at_ms: None,
     }
 }
 

@@ -704,7 +704,7 @@ The table below lists every v0 operation, its retry class, and its representativ
 | Check server readiness | `get_readiness` | `idempotent` | `GET /readiness` |
 | Read deployment capabilities | `get_capabilities` | `idempotent` | `GET /v0/capabilities` |
 | Create a namespace | `create_namespace` | `not_idempotent` | `POST /v0/namespaces`. Requires `Loonfs-Actor`, optional `namespace_id` and `retention_window_ms`. Re-sending with matching options finishes an initializing namespace (see [Creating and forking namespaces](#creating-and-forking-namespaces)). |
-| List namespaces | `list_namespaces` | `idempotent` | `GET /v0/namespaces?limit=100&cursor=...` (`limit` defaults to 100, see [Listing namespaces](#listing-namespaces)) |
+| List namespaces | `list_namespaces` | `idempotent` | `GET /v0/namespaces?limit=100&cursor=...&include_deleted=true` (`limit` defaults to 100, and `include_deleted` defaults to `false`, see [Listing namespaces](#listing-namespaces)) |
 | Read a namespace | `get_namespace` | `idempotent` | `GET /v0/namespaces/{ns}?consistency=strong` (`consistency` is optional) |
 | Read a path entry | `get_path_entry` | `idempotent` | `GET /v0/namespaces/{ns}/filesystem/entry?path=/docs/report.txt&include_attributes=true&snapshot_id=...` (`include_attributes` defaults to `false`, `snapshot_id` is optional) |
 | Read an inode | `get_inode` | `idempotent` | `GET /v0/namespaces/{ns}/inodes/{inode_id}?include_attributes=true&snapshot_id=...` (`include_attributes` defaults to `false`, `snapshot_id` is optional) |
@@ -1310,20 +1310,22 @@ A retry with the same ID and matching options finishes an initializing namespace
 
 ### Listing namespaces
 
-`GET /v0/namespaces?limit=100&cursor=...` lists active namespaces in object-key order, returning each item as the same `NamespaceMetadata` object returned by `GET /v0/namespaces/{ns}`, along with `next_cursor` when another page remains:
+`GET /v0/namespaces?limit=100&cursor=...&include_deleted=true` lists namespaces in object-key order, returning each item as the same `NamespaceMetadata` object returned by `GET /v0/namespaces/{ns}`, along with `next_cursor` when another page remains.
+
+By default, the listing leaves out deleted namespaces. With `include_deleted=true`, it also lists each deleted namespace, with the fields that the namespace had when it was deleted and the time of the deletion (`deleted_at_ms`). A deleted namespace's item is the same before and after its [retirement](format.md#95-retirement), because retirement copies the tombstone's fields into the namespace's manifest boundary. Every other request to a deleted namespace, `GET /v0/namespaces/{ns}` included, returns `410 namespace_deleted`. For example, this page lists the active namespace `demo` and the deleted namespace `draft`:
 
 ```json
 {
   "namespaces": [
     {"namespace_id": "demo", "created_at_ms": 1752623000000, "created_by": "usr_8f3c", "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x", "head_seq": 418, "retention_floor_seq": 0},
-    {"namespace_id": "ns_01jcd8z6b4r8v7w4a6ygqz0d1k", "created_at_ms": 1752700000000, "created_by": "usr_8f3c", "pool_id": "pool_7h2m9kq4xw1c0bz5trnp8e3vfy", "head_seq": 0, "retention_floor_seq": 0}
+    {"namespace_id": "draft", "created_at_ms": 1752700000000, "created_by": "usr_8f3c", "pool_id": "pool_7h2m9kq4xw1c0bz5trnp8e3vfy", "head_seq": 12, "retention_floor_seq": 0, "deleted_at_ms": 1752800000000}
   ]
 }
 ```
 
-Each page reads up to `limit` namespace prefixes from object storage and loads each namespace's newest manifest as an `eventual` read does. Because object storage still retains tombstones for deleted namespaces and boundary objects for retired ones ([Retirement](format.md#95-retirement)), reading each manifest is required just to filter out non-live IDs, so returning full metadata adds no extra reads. That per-namespace manifest read is also why `limit` defaults to 100 here (rather than `pagination.default_limit`, though `pagination.max_limit` still caps it).
+Each page reads up to `limit` namespace prefixes from object storage and loads each namespace's newest manifest as an `eventual` read does. Because object storage still retains tombstones for deleted namespaces and boundary objects for retired ones ([Retirement](format.md#95-retirement)), reading each manifest is required just to learn whether a namespace is live, so returning full metadata adds no extra reads. A deleted namespace that the page lists costs one more find of its newest manifest. That per-namespace manifest read is also why `limit` defaults to 100 here (rather than `pagination.default_limit`, though `pagination.max_limit` still caps it).
 
-Deleted, retired, and initializing namespaces (and any stray non-namespace objects under `namespaces/`) are omitted from `namespaces` while still consuming slots in the object-storage page. As a result, a page can return fewer items than `limit` (even zero) and still include `next_cursor`. Callers listing all namespaces MUST follow `next_cursor` until it's absent.
+Initializing namespaces, deleted namespaces when `include_deleted` isn't `true`, and any stray non-namespace objects under `namespaces/` are omitted from `namespaces` while still consuming slots in the object-storage page. As a result, a page can return fewer items than `limit` (even zero) and still include `next_cursor`. Callers listing all namespaces MUST follow `next_cursor` until it's absent.
 
 Object-key order matches namespace ID order with one quirk: IDs extending a shorter ID with `-` or `.` sort before the shorter ID (for example, `a-b` and `a.b` precede `a`), because the prefix key `namespaces/a/` ends in `/`, which sorts after `-` and `.` (and before letters, digits, and `_`, so `a` still precedes `a0` and `ab`).
 
@@ -1360,6 +1362,7 @@ Returns the metadata of one namespace without listing all namespaces. A missing 
 | `head_seq` | Current visible commit sequence. |
 | `retention_floor_seq` | Current retention floor. Change-feed requests with `after_seq >= retention_floor_seq` succeed. |
 | `retention_window_ms` | Present only when set. The namespace's [retention window](glossary.md#retention-window) in milliseconds (at least the 24-hour [grace window](glossary.md#grace-window)). |
+| `deleted_at_ms` | Present only on a deleted namespace, which only [Listing namespaces](#listing-namespaces) with `include_deleted=true` returns. The time the namespace was deleted, in Unix milliseconds. |
 
 A newly created namespace starts with no access rows, so requests with principals have no rights until the application installs initial administrators via `update_access` on `/` in the service context ([`POST /commits`](#68-post-commits)). Create requests can pass `retention_window_ms` (values under 24 hours, including 0, return `invalid_request` with `param` `/retention_window_ms`). When omitted, the server applies its default window if it has one. Later `retention_window` jobs can update or clear it ([Retention jobs](#retention-jobs)), and forks copy their source's window.
 

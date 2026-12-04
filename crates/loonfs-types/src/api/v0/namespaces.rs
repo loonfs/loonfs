@@ -76,6 +76,11 @@ pub struct NamespaceMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub retention_window_ms: Option<u64>,
+    /// The time the namespace was deleted, in Unix milliseconds. Only a deleted namespace has this
+    /// field, and only the namespace listing returns a deleted namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub deleted_at_ms: Option<u64>,
 }
 
 /// One page of the namespaces in a store.
@@ -183,6 +188,7 @@ mod tests {
             head_seq: CommitSeq(11),
             retention_floor_seq: CommitSeq(4),
             retention_window_ms: None,
+            deleted_at_ms: None,
         };
         assert_eq!(
             serde_json::to_value(namespace.clone()).expect("serialize namespace"),
@@ -197,13 +203,36 @@ mod tests {
         );
         let windowed = NamespaceMetadata {
             retention_window_ms: Some(86_400_000),
-            ..namespace
+            ..namespace.clone()
         };
         assert_eq!(
             serde_json::to_value(windowed).expect("serialize namespace")["retention_window_ms"],
             86_400_000,
             "the metadata of a namespace with its own window includes retention_window_ms"
         );
+    }
+
+    #[test]
+    fn only_a_deleted_namespace_has_deleted_at_ms_on_the_wire() {
+        let active = serde_json::json!({
+            "namespace_id": "demo",
+            "created_at_ms": 1000,
+            "created_by": "test",
+            "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
+            "head_seq": 11,
+            "retention_floor_seq": 4
+        });
+        let mut deleted = active.clone();
+        deleted["deleted_at_ms"] = serde_json::json!(2000);
+        for (wire, deleted_at_ms) in [(active, None), (deleted, Some(2_000))] {
+            let namespace = serde_json::from_value::<NamespaceMetadata>(wire.clone())
+                .expect("decode namespace");
+            assert_eq!(namespace.deleted_at_ms, deleted_at_ms);
+            assert_eq!(
+                serde_json::to_value(&namespace).expect("serialize namespace"),
+                wire
+            );
+        }
     }
 
     #[test]
@@ -217,6 +246,7 @@ mod tests {
             head_seq: CommitSeq(11),
             retention_floor_seq: CommitSeq(4),
             retention_window_ms: None,
+            deleted_at_ms: None,
         };
         let last_page = ListNamespacesResponse {
             namespaces: vec![namespace.clone()],

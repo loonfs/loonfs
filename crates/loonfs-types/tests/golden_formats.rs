@@ -23,9 +23,9 @@ use loonfs_types::format::build_result::{
 };
 use loonfs_types::format::control::{
     decode_control_object, BoundaryPayload, ControlObjectEnvelope, ControlObjectKind, ForkBasis,
-    ManifestBoundary, ManifestRef, NamespaceStatus, PoolMemberPayload, RebasedFrom, SnapshotOwner,
-    SnapshotPayload, UploadOutcome, UploadOutcomePayload, UploadSessionMode, UploadSessionPayload,
-    WriterBlock,
+    ManifestBoundary, ManifestRef, NamespaceStatus, PoolMemberPayload, RebasedFrom,
+    RetiredNamespace, SnapshotOwner, SnapshotPayload, UploadOutcome, UploadOutcomePayload,
+    UploadSessionMode, UploadSessionPayload, WriterBlock,
 };
 use loonfs_types::format::envelope::EnvelopeCodecError;
 use loonfs_types::format::manifest::{
@@ -1317,8 +1317,63 @@ fn control_objects_match_golden_bytes() {
         ControlObjectKind::Boundary,
         BoundaryPayload {
             namespace_id: namespace_id(),
-            boundary: ManifestBoundary::Retired {},
+            boundary: ManifestBoundary::Retired(Box::new(sample_retired_namespace())),
         },
+    );
+}
+
+/// The fields that a retired boundary keeps, for a namespace with a 30-day
+/// retention window and no fork basis.
+fn sample_retired_namespace() -> RetiredNamespace {
+    RetiredNamespace {
+        created_at_ms: 1_000,
+        created_by: actor(),
+        retention_window_ms: loonfs_types::RetentionWindow::new(2_592_000_000).ok(),
+        fork_basis: None,
+        pool_id: loonfs_types::PoolId::parse("pool_3s0drmj8em84yb4mnetqkz2j0x")
+            .expect("valid pool id"),
+        head_seq: CommitSeq(42),
+        retention_floor_seq: CommitSeq(40),
+        deleted_at_ms: 9_000,
+    }
+}
+
+#[test]
+fn a_retired_boundary_rejects_a_stray_field_and_a_missing_field() {
+    let message = assert_control_payload_edit_is_corrupt::<BoundaryPayload>(
+        "control_boundary_retired.v1.json",
+        ControlObjectKind::Boundary,
+        |payload| payload["boundary"]["field_from_the_future"] = serde_json::Value::from(true),
+    );
+    assert!(
+        message.contains("unknown field `field_from_the_future`"),
+        "unexpected refusal: {message}"
+    );
+    for field in ["created_by", "deleted_at_ms"] {
+        let message = assert_control_payload_edit_is_corrupt::<BoundaryPayload>(
+            "control_boundary_retired.v1.json",
+            ControlObjectKind::Boundary,
+            |payload| {
+                payload["boundary"]
+                    .as_object_mut()
+                    .expect("boundary object")
+                    .remove(field)
+                    .expect("the fixture writes the field");
+            },
+        );
+        assert!(
+            message.contains(&format!("missing field `{field}`")),
+            "unexpected refusal: {message}"
+        );
+    }
+    let message = assert_control_payload_edit_is_corrupt::<BoundaryPayload>(
+        "control_boundary_retired.v1.json",
+        ControlObjectKind::Boundary,
+        |payload| payload["boundary"] = serde_json::json!({ "kind": "retired" }),
+    );
+    assert!(
+        message.contains("missing field"),
+        "unexpected refusal: {message}"
     );
 }
 

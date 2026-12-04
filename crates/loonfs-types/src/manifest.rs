@@ -2,7 +2,7 @@
 //! metadata segment runs that store one version of a namespace's metadata
 //! ([manifest format](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#71-manifests-runs-and-segments)).
 
-use crate::control::{ForkBasis, NamespaceStatus, WriterBlock};
+use crate::control::{ForkBasis, NamespaceStatus, RetiredNamespace, WriterBlock};
 use crate::envelope::EnvelopeCodecError;
 use crate::metadata_rows::MetadataRowFamily;
 use crate::segment_blocks::BlockHandle;
@@ -405,6 +405,22 @@ impl NamespaceManifestPayload {
             .map(|run| run.run_seq)
             .min()
             .unwrap_or(self.head_seq)
+    }
+
+    /// Returns the fields that retirement copies into the boundary for a
+    /// tombstone, and `None` for a manifest of any other status.
+    pub fn retired_namespace(&self) -> Option<RetiredNamespace> {
+        let deleted_at_ms = self.status.deleted_at_ms()?;
+        Some(RetiredNamespace {
+            created_at_ms: self.created_at_ms,
+            created_by: self.created_by.clone(),
+            retention_window_ms: self.retention_window_ms,
+            fork_basis: self.fork_basis.clone(),
+            pool_id: self.pool_id.clone(),
+            head_seq: self.head_seq,
+            retention_floor_seq: self.retention_floor_seq,
+            deleted_at_ms,
+        })
     }
 
     /// Constructs manifest 1 of a namespace without a source, with the status

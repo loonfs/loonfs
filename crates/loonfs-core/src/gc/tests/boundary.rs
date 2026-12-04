@@ -52,7 +52,7 @@ async fn stored_boundary<S: ObjectStore>(store: &S, namespace_id: &NamespaceId) 
         .expect("load the boundary")
         .map(|loaded| match loaded.state.boundary {
             ManifestBoundary::Manifest { manifest_no } => manifest_no.0,
-            ManifestBoundary::Retired {} => panic!("the boundary is retired"),
+            ManifestBoundary::Retired(_) => panic!("the boundary is retired"),
         })
 }
 
@@ -427,9 +427,9 @@ async fn retirement_deletes_the_fork_snapshot_and_then_retires_the_boundary() {
     store.clear();
     let report = collect(&store, &target, &eligible).await;
     assert_eq!(report.deleted_snapshots_by_owner.fork, 0);
-    assert_eq!(
+    assert_matches!(
         boundary_state(&store, &target).await,
-        Some(ManifestBoundary::Retired {})
+        Some(ManifestBoundary::Retired(_))
     );
 }
 
@@ -447,9 +447,9 @@ async fn a_retired_boundary_stays_retired() {
     );
     let (_, eligible) = deleted_fork(&store, &source, &target).await;
     collect(&store, &target, &eligible).await;
-    assert_eq!(
+    assert_matches!(
         boundary_state(&store, &target).await,
-        Some(ManifestBoundary::Retired {})
+        Some(ManifestBoundary::Retired(_))
     );
 
     store.reset();
@@ -460,9 +460,9 @@ async fn a_retired_boundary_stays_retired() {
     let later = context(now_after_newest_object(&store, &target, GC_GRACE_WINDOW_MS + 1).await);
     collect(&store, &target, &later).await;
     assert_eq!(store.count(OperationSelector::Put), 0);
-    assert_eq!(
+    assert_matches!(
         boundary_state(&store, &target).await,
-        Some(ManifestBoundary::Retired {})
+        Some(ManifestBoundary::Retired(_))
     );
 }
 
@@ -531,9 +531,9 @@ async fn every_request_to_a_retired_namespace_returns_namespace_deleted() {
         .expect("delete the target");
     let eligible = context(setup.now_ms + GC_GRACE_WINDOW_MS);
     collect(&store, &target, &eligible).await;
-    assert_eq!(
+    assert_matches!(
         boundary_state(&store, &target).await,
-        Some(ManifestBoundary::Retired {})
+        Some(ManifestBoundary::Retired(_))
     );
 
     let prefix = namespace_prefix(&target);
@@ -603,8 +603,8 @@ async fn the_pool_deletes_a_deleted_members_content_at_its_retirement_deadline()
     assert!(store.head(&entry).await.expect("member entry").is_some());
     collect(&store, &namespace_id, &deadline).await;
     assert!(store.head(&entry).await.expect("member entry").is_none());
-    assert_eq!(
+    assert_matches!(
         boundary_state(&store, &namespace_id).await,
-        Some(ManifestBoundary::Retired {})
+        Some(ManifestBoundary::Retired(_))
     );
 }

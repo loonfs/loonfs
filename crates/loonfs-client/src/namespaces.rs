@@ -5,7 +5,8 @@ use crate::operations::{self};
 use crate::transport::QueryBuilder;
 use crate::{Client, ClientError, Result};
 use loonfs_types::options::{
-    CreateNamespaceOptions, DeleteNamespaceOptions, ForkNamespaceOptions, MergeForkOptions,
+    CreateNamespaceOptions, DeleteNamespaceOptions, ForkNamespaceOptions, ListNamespacesOptions,
+    MergeForkOptions,
 };
 use loonfs_types::{
     headers, Commit, CommitId, CreateNamespaceRequest, DeleteNamespaceResponse, EffectiveLimit,
@@ -63,27 +64,41 @@ impl Client {
         }
     }
 
+    /// Lists the store's live namespaces, as
+    /// [`Self::list_namespaces_with_options`] does with the default options.
+    pub fn list_namespaces(&self) -> NamespacesPager {
+        self.list_namespaces_with_options(&ListNamespacesOptions::default())
+    }
+
     /// Lists the store's namespaces in object-key order, which is namespace
     /// ID order except that an ID sorts after the longer IDs that extend it
     /// with `-` or `.`.
     ///
-    /// Deleted namespaces and namespaces whose creation hasn't finished are
-    /// left out, so a page can have fewer namespaces than its limit, even
-    /// none, and still have a next cursor. Without a page limit, each request
-    /// asks for `DEFAULT_NAMESPACE_PAGE_LIMIT` namespaces.
-    pub fn list_namespaces(&self) -> NamespacesPager {
-        Pager::with_state(self.clone(), |client, request| async move {
-            client.namespaces_page(request).await
-        })
+    /// Deleted namespaces are left out unless `options` asks for them, and
+    /// then each one has `deleted_at_ms`. Namespaces whose creation hasn't
+    /// finished are left out, so a page can have fewer namespaces than its
+    /// limit, even none, and still have a next cursor. Without a page limit,
+    /// each request asks for `DEFAULT_NAMESPACE_PAGE_LIMIT` namespaces.
+    pub fn list_namespaces_with_options(&self, options: &ListNamespacesOptions) -> NamespacesPager {
+        Pager::with_state(
+            (self.clone(), *options),
+            |(client, options), request| async move {
+                client.namespaces_page(request, options).await
+            },
+        )
         .page_limit(EffectiveLimit::NAMESPACE_DEFAULT)
     }
 
     async fn namespaces_page(
         &self,
         request: PageRequest<String>,
+        options: ListNamespacesOptions,
     ) -> Result<ListNamespacesResponse> {
         let mut query = QueryBuilder::new(format!("{}/v0/namespaces", self.base_url));
         query.page(&request);
+        if options.include_deleted {
+            query.push("include_deleted", true);
+        }
         self.send_json(self.request(operations::LIST_NAMESPACES, &query.build()))
             .await
     }
@@ -298,6 +313,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use crate::scripted_transport::{self, Outcome};
+    use loonfs_types::options::ListNamespacesOptions;
     use loonfs_types::{ErrorCode, NamespaceId};
 
     /// Checks that a namespace read and a next-range query send
@@ -366,5 +382,33 @@ mod tests {
                 "http://example.invalid/v0/namespaces?limit=100&cursor=c",
             ]
         );
+    }
+
+    /// Checks that the namespace listing sends `include_deleted=true` only
+    /// when the options ask for deleted namespaces.
+    #[tokio::test]
+    async fn the_namespace_listing_sends_include_deleted_only_when_it_is_set() {
+        for (include_deleted, url) in [
+            (false, "http://example.invalid/v0/namespaces?limit=100"),
+            (
+                true,
+                "http://example.invalid/v0/namespaces?limit=100&include_deleted=true",
+            ),
+        ] {
+            let transport =
+                scripted_transport::script([Outcome::Success(br#"{"namespaces":[]}"#.to_vec())]);
+            let client = scripted_transport::client(&transport);
+            client
+                .list_namespaces_with_options(&ListNamespacesOptions { include_deleted })
+                .page()
+                .await
+                .expect("page");
+            let urls: Vec<_> = transport
+                .sent()
+                .into_iter()
+                .map(|request| request.url)
+                .collect();
+            assert_eq!(urls, [url]);
+        }
     }
 }

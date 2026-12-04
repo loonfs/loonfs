@@ -13,7 +13,9 @@ use crate::profiles::{resolve_profile, set_default_namespace, NamedProfile};
 use crate::prompt::prompt_line;
 use crate::render::{write_stderr_progress, OutputFormat};
 use crate::resolve::resolve_namespace;
-use loonfs_client::{CreateNamespaceOptions, DeleteNamespaceOptions, ForkNamespaceOptions};
+use loonfs_client::{
+    CreateNamespaceOptions, DeleteNamespaceOptions, ForkNamespaceOptions, ListNamespacesOptions,
+};
 use loonfs_types::NamespaceId;
 
 pub(crate) async fn run_namespace_command(
@@ -58,7 +60,9 @@ async fn run_namespace_list(
         context
             .target
             .client
-            .list_namespaces()
+            .list_namespaces_with_options(&ListNamespacesOptions {
+                include_deleted: args.include_deleted,
+            })
             .cursor(args.pagination.cursor),
         &args.pagination.page_limits,
         |_: &loonfs_types::ListNamespacesResponse| {},

@@ -22,9 +22,9 @@ pub(crate) enum NamespaceCommand {
     /// List the store's namespaces in object-key order: namespace ID order,
     /// except that an ID sorts after the longer IDs that extend it with - or .
     ///
-    /// Deleted namespaces and namespaces whose creation hasn't finished are
-    /// left out. Without --page-size, each request lists up to 100
-    /// namespaces.
+    /// Deleted namespaces are left out unless --include-deleted is set, and
+    /// namespaces whose creation hasn't finished are left out. Without
+    /// --page-size, each request lists up to 100 namespaces.
     List(NamespaceListArgs),
     /// Delete a namespace. The deletion can't be undone.
     Delete(NamespaceDeleteArgs),
@@ -47,6 +47,9 @@ pub(crate) struct NamespaceShowArgs {
 pub(crate) struct NamespaceListArgs {
     #[command(flatten)]
     pub pagination: PaginationArgs,
+    /// List deleted namespaces too, each with the time it was deleted.
+    #[arg(long)]
+    pub include_deleted: bool,
 }
 
 #[derive(Debug, Args)]

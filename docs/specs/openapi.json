@@ -4404,6 +4404,12 @@
             "$ref": "#/components/schemas/ActorId",
             "description": "The actor that created the namespace, as the application supplied it."
           },
+          "deleted_at_ms": {
+            "description": "The time the namespace was deleted, in Unix milliseconds. Only a deleted namespace has this\nfield, and only the namespace listing returns a deleted namespace.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "fork_basis": {
             "$ref": "#/components/schemas/NamespaceForkBasis",
             "description": "The namespace and sequence this namespace was forked from. Only a forked namespace has this\nfield."
@@ -7840,7 +7846,7 @@
     },
     "/v0/namespaces": {
       "get": {
-        "description": "Lists the store's namespaces in object-key order (namespace ID order, except that an ID sorts after the longer IDs that extend it with `-` or `.`), and returns for each one the object that `GET /v0/namespaces/{namespace_id}` returns. The list leaves out deleted namespaces and namespaces whose creation hasn't finished, so a page can have fewer namespaces than `limit`, even none, and still include `next_cursor`. Without `limit`, a page lists up to 100 namespaces.",
+        "description": "Lists the store's namespaces in object-key order (namespace ID order, except that an ID sorts after the longer IDs that extend it with `-` or `.`), and returns for each one the object that `GET /v0/namespaces/{namespace_id}` returns. The list leaves out deleted namespaces unless `include_deleted` is `true`. A deleted namespace has `deleted_at_ms`, and every other request to a deleted namespace returns `namespace_deleted`. The list leaves out namespaces whose creation hasn't finished, so a page can have fewer namespaces than `limit`, even none, and still include `next_cursor`. Without `limit`, a page lists up to 100 namespaces.",
         "operationId": "list_namespaces",
         "parameters": [
           {
@@ -7863,6 +7869,16 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Whether the page lists deleted namespaces too. The default is `false`.",
+            "in": "query",
+            "name": "include_deleted",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
             }
           }
         ],
@@ -7890,7 +7906,7 @@
                 }
               }
             },
-            "description": "Invalid limit or cursor",
+            "description": "Invalid limit, cursor, or include_deleted",
             "headers": {
               "x-request-id": {
                 "$ref": "#/components/headers/RequestId"

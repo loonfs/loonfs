@@ -12,7 +12,8 @@ use crate::path::write::{CommitIntent, FilesystemOperation};
 use crate::storage::content_admission::ContentTokenError;
 use crate::storage::inline_content::InlineContent;
 use loonfs_types::format::control::{
-    ForkBasis, ManifestRef, RebasedFrom, SnapshotOwner, SnapshotPayload, WriterBlock,
+    ForkBasis, ManifestRef, RebasedFrom, RetiredNamespace, SnapshotOwner, SnapshotPayload,
+    WriterBlock,
 };
 use loonfs_types::format::envelope::VerifiedEnvelope;
 use loonfs_types::format::manifest::{
@@ -773,6 +774,12 @@ impl HeapBytes for ForkBasis {
             + self.forked_from_snapshot_id.heap_bytes()
             + self.fork_point_snapshot_id.heap_bytes()
             + self.rebased_from.heap_bytes()
+    }
+}
+
+impl HeapBytes for RetiredNamespace {
+    fn heap_bytes(&self) -> usize {
+        self.created_by.heap_bytes() + self.fork_basis.heap_bytes() + self.pool_id.heap_bytes()
     }
 }
 

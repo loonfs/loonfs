@@ -30,7 +30,7 @@ The boundary is stored in one control object for each namespace, inside the name
 namespaces/{namespace_id}/boundary.json
 ```
 
-The object is uncompressed JSON of envelope kind `boundary`, like a [member entry](../specs/glossary.md#member-entry). Its payload is the namespace ID (`namespace_id`), which a reader checks against the key, and the boundary (`boundary`), a tagged value like a manifest's `status`: `{"kind":"manifest","manifest_no":44}` for a number, or `{"kind":"retired"}`. The object follows four rules:
+The object is uncompressed JSON of envelope kind `boundary`, like a [member entry](../specs/glossary.md#member-entry). Its payload is the namespace ID (`namespace_id`), which a reader checks against the key, and the boundary (`boundary`), a tagged value like a manifest's `status`: `{"kind":"manifest","manifest_no":44}` for a number, or `{"kind":"retired",...}` with a copy of the tombstone's fields (see [Retiring a namespace](#retiring-a-namespace)). The object follows four rules:
 
 1. A missing object reads as `B = 0`.
 2. `B` never decreases. A write of the object is a put-if-absent when the object is missing, or a compare-and-swap that raises the number.
@@ -130,7 +130,7 @@ Why does the call look for the namespace before its first write? Publishing mani
 
 1. If the namespace is a fork, deletes its fork snapshot on its source.
 2. Deletes the namespace's member entry in its pool (see [Retiring a namespace](namespace-creation.md#retiring-a-namespace)).
-3. Raises the boundary to retired.
+3. Raises the boundary to retired, and copies the tombstone's fields into the boundary: `created_at_ms`, `created_by`, `retention_window_ms`, `fork_basis`, `pool_id`, `head_seq`, `retention_floor_seq` and `deleted_at_ms`.
 
 After step 3, the namespace has no roots, so every manifest (the tombstone included), data WAL object, segment, and snapshot record under its prefix is a candidate. Later collections delete each candidate under the ordinary age rules, in any order, including an object that a provider writes late (see [Candidate and age rules](../specs/format.md#113-candidate-and-age-rules)). A collection keeps `boundary.json` and the namespace's fences (see [Keeping fences](kept-fences.md)), and it keeps an unrecognized key, as every collection does. A collection that stops before step 3 starts again at step 1, because deleting a missing object succeeds.
 
@@ -143,6 +143,8 @@ Why is the fork snapshot deleted before the boundary is raised? The tombstone's 
 Why is the boundary raised to retired, and not to the tombstone's number? A boundary at the tombstone's number would leave no manifest above the boundary, and a reader would report a corrupt store.
 
 Why is the boundary object kept? It's the record that the ID was used, which a create or a late publication finds when it reads the boundary.
+
+Why does the retired boundary keep the tombstone's fields? A later collection deletes the tombstone, and the namespace listing still shows a deleted namespace's fields when the caller asks for deleted namespaces. The listing reads the fields from the tombstone before the retirement and from the boundary after it, so a deleted namespace is listed the same way before and after its retirement. No rule of the format reads the copies.
 
 ### The pool's collection
 

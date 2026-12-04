@@ -12,7 +12,9 @@ use futures::{stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::keys::{metadata_manifest_object, metadata_manifest_prefix};
 use loonfs_objectstore::layout::manifest_no_of;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::format::control::{ManifestBoundary, ManifestRef, NamespaceStatus};
+use loonfs_types::format::control::{
+    ManifestBoundary, ManifestRef, NamespaceStatus, RetiredNamespace,
+};
 use loonfs_types::format::manifest::{NamespaceManifestEnvelope, NamespaceManifestPayload};
 use loonfs_types::{ManifestNo, NamespaceId, MAX_PUBLIC_INTEGER};
 use std::sync::Arc;
@@ -58,8 +60,9 @@ impl LoadedManifest {
 pub(crate) enum NewestManifest {
     /// No namespace has the ID.
     Absent,
-    /// The namespace's boundary is retired.
-    Retired,
+    /// The namespace's boundary is retired, with the fields of the namespace
+    /// that the boundary keeps.
+    Retired(RetiredNamespace),
     /// The namespace's newest manifest, with the boundary of the last read,
     /// checked at the observation that the caller passed.
     Manifest(Held<LoadedManifest>),
@@ -129,7 +132,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ) -> crate::error::Result<Held<LoadedManifest>> {
         match self.find_newest_manifest(observed).await? {
             NewestManifest::Absent => Err(self.namespace_not_found()),
-            NewestManifest::Retired => Err(self.namespace_deleted()),
+            NewestManifest::Retired(_) => Err(self.namespace_deleted()),
             NewestManifest::Manifest(current) => Ok(current),
         }
     }
@@ -165,7 +168,8 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// (format spec, "Resolving the metadata basis").
     ///
     /// Each attempt reads the boundary, and the call returns
-    /// [`NewestManifest::Retired`] when the boundary is retired. Otherwise
+    /// [`NewestManifest::Retired`] with the boundary's fields when the
+    /// boundary is retired. Otherwise
     /// the attempt lists the manifests numbered above the boundary, loads the
     /// highest-numbered manifest in the listing through the segment cache,
     /// and reads the boundary again. That manifest is the newest when it's
@@ -190,9 +194,11 @@ impl<S: ObjectStore> NamespaceStore<S> {
         let prefix = metadata_manifest_prefix(&self.namespace_id);
         for _attempt in 0..MAX_CONTENTION_ATTEMPTS {
             let boundary = self.load_boundary().await?;
-            let boundary_no = match boundary.as_ref().map(|loaded| loaded.state.boundary) {
-                Some(ManifestBoundary::Retired {}) => return Ok(NewestManifest::Retired),
-                Some(ManifestBoundary::Manifest { manifest_no }) => Some(manifest_no),
+            let boundary_no = match boundary.as_ref().map(|loaded| &loaded.state.boundary) {
+                Some(ManifestBoundary::Retired(retired)) => {
+                    return Ok(NewestManifest::Retired(retired.as_ref().clone()))
+                }
+                Some(ManifestBoundary::Manifest { manifest_no }) => Some(*manifest_no),
                 None => None,
             };
             let start_after = boundary_no
