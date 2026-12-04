@@ -24,13 +24,16 @@ impl NamespacePublisher {
         mut fold_published: watch::Receiver<()>,
     ) {
         let oldest_enqueued_at = waiting.candidates[0].enqueued_at;
-        let fold_task = {
+        let (fold_task, change) = {
             let mut state = self.lock_state();
             state.queue.push_front(waiting);
-            self.count_queued(&mut state);
-            state.fold.as_ref().map(|fold| fold.liveness.clone())
+            let change = self.count_queued(&mut state);
+            (
+                state.fold.as_ref().map(|fold| fold.liveness.clone()),
+                change,
+            )
         };
-        self.report_queue_depth();
+        self.report_queued(change);
         let started_at_ms = self.context.runtime_core.timer().monotonic_now_ms();
         let remaining_ms = oldest_enqueued_at
             .saturating_add(self.context.admission.write_stop_wait_budget_ms())
@@ -61,7 +64,7 @@ impl NamespacePublisher {
         let mut first_waits = 0;
         let mut refused = Vec::new();
         let mut reasons = Vec::new();
-        {
+        let change = {
             let mut state = self.lock_state();
             for batch in &mut state.queue {
                 batch.candidates.retain_mut(|candidate| {
@@ -81,9 +84,9 @@ impl NamespacePublisher {
                 });
             }
             state.queue.retain(|batch| !batch.candidates.is_empty());
-            self.count_queued(&mut state);
-        }
-        self.report_queue_depth();
+            self.count_queued(&mut state)
+        };
+        self.report_queued(change);
         let instruments = self.context.runtime_core.instruments();
         instruments
             .publisher

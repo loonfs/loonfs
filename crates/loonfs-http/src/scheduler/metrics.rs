@@ -3,7 +3,7 @@
 use crate::scheduler::retries::MaintenanceCall;
 
 use loonfs::metrics::{
-    CounterHandle, GaugeHandle, HistogramHandle, MetricsRecorder, RESULT_ERROR, RESULT_OK,
+    CountShare, CounterHandle, HistogramHandle, MetricsRecorder, RESULT_ERROR, RESULT_OK,
 };
 use std::sync::Arc;
 
@@ -17,7 +17,9 @@ pub(super) struct SchedulerMetrics {
     pub(super) round_seconds: Arc<dyn HistogramHandle>,
     pub(super) call_failures: [Arc<dyn CounterHandle>; MaintenanceCall::ALL.len()],
     pub(super) panics: Arc<dyn CounterHandle>,
-    pub(super) namespaces: Arc<dyn GaugeHandle>,
+    /// The namespaces that this scheduler's last round listed, as its share
+    /// of the count that every scheduler on the recorder reports.
+    pub(super) namespaces: CountShare,
 }
 
 impl SchedulerMetrics {
@@ -50,11 +52,11 @@ impl SchedulerMetrics {
                 "Maintenance calls that panicked",
                 &[],
             ),
-            namespaces: recorder.register_gauge(
+            namespaces: CountShare::new(recorder.register_up_down_counter(
                 "loonfs.maintenance.round_namespaces",
                 "Namespaces that the last maintenance round with finished listings listed",
                 &[],
-            ),
+            )),
         }
     }
 }

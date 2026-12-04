@@ -29,7 +29,7 @@ fn a_counter_renders_with_the_total_suffix_and_its_labels() {
         .increment(3);
 
     assert_eq!(
-        render_snapshot(&recorder.snapshot()),
+        render_metrics_snapshot(&recorder.snapshot()),
         "# HELP loonfs_object_store_operations_total Object-store calls by operation and outcome\n\
          # TYPE loonfs_object_store_operations_total counter\n\
          loonfs_object_store_operations_total{operation=\"put\",result=\"ok\"} 3\n"
@@ -40,14 +40,34 @@ fn a_counter_renders_with_the_total_suffix_and_its_labels() {
 fn a_gauge_renders_without_a_suffix() {
     let recorder = DefaultMetricsRecorder::new();
     recorder
-        .register_gauge("loonfs.publisher.queue_depth", "Queued candidates", &[])
+        .register_gauge(
+            "loonfs.execution_budget.reads_running",
+            "Running reads",
+            &[],
+        )
         .set(7);
 
     assert_eq!(
-        render_snapshot(&recorder.snapshot()),
-        "# HELP loonfs_publisher_queue_depth Queued candidates\n\
-         # TYPE loonfs_publisher_queue_depth gauge\n\
-         loonfs_publisher_queue_depth 7\n"
+        render_metrics_snapshot(&recorder.snapshot()),
+        "# HELP loonfs_execution_budget_reads_running Running reads\n\
+         # TYPE loonfs_execution_budget_reads_running gauge\n\
+         loonfs_execution_budget_reads_running 7\n"
+    );
+}
+
+#[test]
+fn an_up_down_counter_renders_as_a_gauge() {
+    let recorder = DefaultMetricsRecorder::new();
+    let counter =
+        recorder.register_up_down_counter("loonfs.publisher.sessions_open", "Open sessions", &[]);
+    counter.increment(3);
+    counter.increment(-1);
+
+    assert_eq!(
+        render_metrics_snapshot(&recorder.snapshot()),
+        "# HELP loonfs_publisher_sessions_open Open sessions\n\
+         # TYPE loonfs_publisher_sessions_open gauge\n\
+         loonfs_publisher_sessions_open 2\n"
     );
 }
 
@@ -66,7 +86,7 @@ fn a_histogram_renders_cumulative_buckets_ending_at_infinity() {
     histogram.record(9.0);
 
     assert_eq!(
-        render_snapshot(&recorder.snapshot()),
+        render_metrics_snapshot(&recorder.snapshot()),
         "# HELP loonfs_server_request_seconds Time to serve one request\n\
          # TYPE loonfs_server_request_seconds histogram\n\
          loonfs_server_request_seconds_bucket{route=\"/health\",le=\"1.0\"} 1\n\
@@ -90,7 +110,7 @@ fn label_sets_of_one_name_share_a_single_header_pair() {
             .increment(1);
     }
 
-    let rendered = render_snapshot(&recorder.snapshot());
+    let rendered = render_metrics_snapshot(&recorder.snapshot());
     assert_eq!(rendered.matches("# HELP").count(), 1);
     assert_eq!(rendered.matches("# TYPE").count(), 1);
     assert_eq!(
@@ -123,8 +143,8 @@ fn rendering_the_same_readings_twice_produces_the_same_bytes() {
         )
         .record(0.02);
 
-    let first = render_snapshot(&recorder.snapshot());
-    assert_eq!(first, render_snapshot(&recorder.snapshot()));
+    let first = render_metrics_snapshot(&recorder.snapshot());
+    assert_eq!(first, render_metrics_snapshot(&recorder.snapshot()));
     // Names ascend, so a reader scanning the output finds a metric where it
     // expects to.
     let names: Vec<&str> = first

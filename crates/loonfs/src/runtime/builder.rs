@@ -215,6 +215,13 @@ impl<M> LoonFsBuilder<M> {
     /// [`MetadataCache::stats`]. The private execution budget that a runtime
     /// creates without [`Self::execution_budget`] also reports here, and a
     /// budget given to that setting reports to its own recorder instead.
+    ///
+    /// Runtimes that share a recorder report to the same instruments, so
+    /// each counter, histogram, and up-down counter reads the total of those
+    /// runtimes. A gauge is the value of one object, so the private budgets
+    /// of two runtimes overwrite each other's gauges. A host that wants one
+    /// set of budget gauges for the process gives every runtime the same
+    /// budget with [`Self::execution_budget`].
     pub fn metrics_recorder(mut self, recorder: Arc<dyn MetricsRecorder>) -> Self {
         self.core.metrics_recorder = Some(recorder);
         self

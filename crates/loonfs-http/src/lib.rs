@@ -21,7 +21,7 @@ pub use http::request_limit::RequestLimit;
 pub use http::usage::{UsageRecorder, UsageReport};
 pub use http::{
     authenticate_routes, error_response, metrics_routes, observe_routes, panic_message,
-    probe_routes, render_metrics, router, METRICS_CONTENT_TYPE,
+    probe_routes, render_metrics, render_metrics_snapshot, router, METRICS_CONTENT_TYPE,
 };
 pub use scheduler::{
     CollectionReport, GrepIndexing, RunningScheduler, Scheduler, SchedulerConfig, SchedulerState,

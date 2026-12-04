@@ -4,6 +4,7 @@
 use super::admission::{AdmissionPermit, PublicationAdmission};
 use super::maintenance::AdmittedClose;
 use super::{lock_state, NamespacePublisher, PublisherContext};
+use crate::metrics::CountShare;
 use crate::publish::CommitCandidate;
 use crate::runtime_core::{HeadPositions, ReadPositionSlot, RuntimeCore};
 use crate::trace::phase_event;
@@ -131,10 +132,21 @@ pub(crate) struct PublisherRegistry {
 }
 
 /// State shared by all publishers in this registry: their context, the
-/// session table, and the count of contained panics.
+/// session table, the table's shares of the publisher's counts, and the
+/// count of contained panics.
 pub(super) struct RegistryShared {
     pub(super) context: Arc<PublisherContext>,
     state: Mutex<RegistryState>,
+    /// The sessions in this table, as its share of the open sessions of
+    /// every runtime on the recorder. The share is here and not with the
+    /// runtime's instruments, which a read-only view of the runtime keeps
+    /// after the table is gone.
+    pub(super) sessions_open: CountShare,
+    /// The candidates queued at this table's sessions and not yet taken, as
+    /// its share of those of every runtime on the recorder. Changes from
+    /// different threads reach the counter in any order, so a reading can be
+    /// briefly without a change that is on its way.
+    pub(super) queued_candidates: CountShare,
     /// Publication and deletion units whose panic a task survived. Tasks
     /// contain panics to keep the registry usable, so this (not a task
     /// join error) is what a drain reports.
@@ -380,8 +392,13 @@ impl PublisherRegistry {
             runtime_core.config().publication.clone(),
             runtime_core.execution_budget().clone(),
         ));
+        let instruments = &runtime_core.instruments().publisher;
+        let sessions_open = instruments.sessions_open_share();
+        let queued_candidates = instruments.queued_candidates_share();
         Self {
             shared: Arc::new(RegistryShared {
+                sessions_open,
+                queued_candidates,
                 context: Arc::new(PublisherContext {
                     runtime_core,
                     writer: Arc::downgrade(writer),
@@ -475,6 +492,8 @@ impl PublisherRegistry {
         if state.closed {
             return Err(CoreError::ShuttingDown);
         }
+        // An open that replaces an ended session leaves the count as it is.
+        let mut replaces = false;
         if let Some(live) = state.sessions.get_mut(namespace_id) {
             match live.publisher.status() {
                 NamespaceSessionStatus::Open => {
@@ -501,6 +520,7 @@ impl PublisherRegistry {
                 NamespaceSessionStatus::Ended(_) => {
                     live.publisher.read_position.clear();
                     state.sessions.remove(namespace_id);
+                    replaces = true;
                 }
             }
         }
@@ -515,14 +535,10 @@ impl PublisherRegistry {
                 session: Arc::downgrade(&session),
             },
         );
-        let sessions = state.sessions.len();
         drop(state);
-        self.shared
-            .context
-            .runtime_core
-            .instruments()
-            .publisher
-            .sessions(sessions);
+        if !replaces {
+            self.shared.sessions_open.add(1);
+        }
         Ok(Entry::Session(session))
     }
 

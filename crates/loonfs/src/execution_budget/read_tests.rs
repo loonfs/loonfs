@@ -3,6 +3,7 @@
 use super::ExecutionBudget;
 use crate::metrics::{
     CounterHandle, DefaultMetricsRecorder, GaugeHandle, HistogramHandle, MetricsRecorder,
+    UpDownCounterHandle,
 };
 use crate::{
     InlineContentPolicy, ListOptions, LoonFs, Namespace, ReadFileStreamOptions, ReadRange,
@@ -61,6 +62,16 @@ impl MetricsRecorder for ReadRecorder {
         } else {
             inner
         }
+    }
+
+    fn register_up_down_counter(
+        &self,
+        name: &'static str,
+        description: &'static str,
+        labels: &[(&'static str, &'static str)],
+    ) -> Arc<dyn UpDownCounterHandle> {
+        self.inner
+            .register_up_down_counter(name, description, labels)
     }
 
     fn register_histogram(

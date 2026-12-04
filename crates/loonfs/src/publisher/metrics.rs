@@ -2,8 +2,9 @@
 
 use crate::metrics::labels::{LabeledCounters, MetricLabel};
 use crate::metrics::{
-    seconds_from_ms, CountGauge, CounterHandle, GaugeHandle, HistogramHandle, MetricsRecorder,
-    LATENCY_SECONDS_BOUNDARIES, RESULT_ERROR, RESULT_OK, SMALL_COUNT_BOUNDARIES,
+    seconds_from_ms, CountShare, CounterHandle, HistogramHandle, MetricsRecorder,
+    UpDownCounterHandle, LATENCY_SECONDS_BOUNDARIES, RESULT_ERROR, RESULT_OK,
+    SMALL_COUNT_BOUNDARIES,
 };
 use std::sync::Arc;
 
@@ -64,9 +65,8 @@ pub(crate) struct PublisherInstruments {
     write_stop_refusals: Arc<dyn CounterHandle>,
     tail_replays: Arc<dyn CounterHandle>,
     batch_size: Arc<dyn HistogramHandle>,
-    /// The candidates queued at every namespace publisher of the runtime.
-    queued_candidates: CountGauge,
-    sessions_open: Arc<dyn GaugeHandle>,
+    queued_candidates: Arc<dyn UpDownCounterHandle>,
+    sessions_open: Arc<dyn UpDownCounterHandle>,
     panics: Arc<dyn CounterHandle>,
     sessions_fenced: Arc<dyn CounterHandle>,
     publishes: LabeledCounters<PublishOutcome>,
@@ -124,12 +124,12 @@ impl PublisherInstruments {
                 &[],
                 SMALL_COUNT_BOUNDARIES,
             ),
-            queued_candidates: CountGauge::new(recorder.register_gauge(
+            queued_candidates: recorder.register_up_down_counter(
                 "loonfs.publisher.queue_depth",
                 "Candidates queued at every namespace publisher and not yet taken",
                 &[],
-            )),
-            sessions_open: recorder.register_gauge(
+            ),
+            sessions_open: recorder.register_up_down_counter(
                 "loonfs.publisher.sessions_open",
                 "Namespace writer sessions that a handle holds or whose admitted work is still running",
                 &[],
@@ -154,26 +154,17 @@ impl PublisherInstruments {
         }
     }
 
-    /// Moves one namespace's share of the queued candidates from `before`
-    /// to `after`. The caller holds the namespace's state lock, so the
-    /// namespace's changes apply in order and the total never falls below
-    /// zero, and reports with [`Self::queue_depth`] once the lock is released.
-    pub(crate) fn move_queued_candidates(&self, before: usize, after: usize) {
-        if after >= before {
-            self.queued_candidates.add(after - before);
-        } else {
-            self.queued_candidates.sub(before - after);
-        }
+    /// Returns a share of zero of the candidates queued at every namespace
+    /// publisher and not yet taken. A session table keeps the share, so the
+    /// table's drop takes its part back.
+    pub(crate) fn queued_candidates_share(&self) -> CountShare {
+        CountShare::new(Arc::clone(&self.queued_candidates))
     }
 
-    /// Reports the candidates queued at every namespace and not yet taken.
-    pub(crate) fn queue_depth(&self) {
-        self.queued_candidates.report();
-    }
-
-    pub(crate) fn sessions(&self, open: usize) {
-        self.sessions_open
-            .set(i64::try_from(open).unwrap_or(i64::MAX));
+    /// Returns a share of zero of the open writer sessions. A session table
+    /// keeps the share, so the table's drop takes its part back.
+    pub(crate) fn sessions_open_share(&self) -> CountShare {
+        CountShare::new(Arc::clone(&self.sessions_open))
     }
 
     /// Reports one publisher task that panicked.
