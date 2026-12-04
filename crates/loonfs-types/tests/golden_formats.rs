@@ -879,9 +879,10 @@ fn wal_object_padded_matches_golden_bytes() {
 }
 
 // The golden is the decompressed document. The stored object is that document
-// compressed at the writer's zstd level, 3, and comparing it with this build's
-// compression of the golden pins the stored bytes without a binary golden that
-// a zstd upgrade could change.
+// compressed at the writer's zstd level, 3, in a frame that records the
+// document's length, and comparing it with this build's compression of the
+// golden pins the stored bytes without a binary golden that a zstd upgrade
+// could change.
 fn assert_manifest_matches_golden(name: &str, payload: NamespaceManifestPayload) {
     let stored = encode_namespace_manifest_json(payload.clone())
         .expect("encode")
@@ -890,7 +891,7 @@ fn assert_manifest_matches_golden(name: &str, payload: NamespaceManifestPayload)
     let golden = read_golden(name);
     assert_eq!(
         stored,
-        zstd::stream::encode_all(golden.as_slice(), 3).expect("compress golden")
+        zstd::compress_sized(golden.as_slice(), 3, golden.len() as u64).expect("compress golden")
     );
     assert_eq!(
         decode_namespace_manifest_json(&stored)

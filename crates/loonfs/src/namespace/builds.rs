@@ -100,7 +100,7 @@ impl Namespace<ReadOnly> {
     /// the permit until then. The runtime's execution budget then limits the
     /// results that a host keeps in memory at once to its compaction
     /// permits, as it limits the host's units and builds. In one
-    /// measurement, a read kept about 7 times its document's size at the
+    /// measurement, a read kept about 5.4 times its document's size at the
     /// peak of its decode, and the decoded result took about 1.2 times.
     ///
     /// A missing object returns `build_not_found`, as a result does after a

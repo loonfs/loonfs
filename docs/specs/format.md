@@ -1643,11 +1643,11 @@ To encode an enveloped object, a writer:
 1. Serializes the payload (JSON for JSON families, CBOR for WAL objects).
 2. Computes `payload_digest` as the SHA-256 of those exact payload bytes.
 3. Wraps those payload bytes in the envelope (as an inline JSON fragment or a CBOR byte string).
-4. Compresses the entire document with zstd if it's a manifest or WAL object. Control objects are under 1 KiB and stay uncompressed, whereas manifests and WAL objects grow with the namespace (for example, 193 KiB of manifest JSON compresses to 36 KiB).
+4. Compresses the entire document with zstd if it's a manifest or WAL object, and records the document's length in the zstd frame header. Control objects are under 1 KiB and stay uncompressed, whereas manifests and WAL objects grow with the namespace (for example, 193 KiB of manifest JSON compresses to 36 KiB).
 
 `payload_digest` hashes the exact payload bytes in the document (including JSON whitespace and key spelling), not the outer envelope or compressed bytes, and neither writer nor reader re-serializes to check it.
 
-Readers unconditionally zstd-decompress every manifest and WAL object (accepting any zstd level, with level 3 used by the reference writer) and reject any decompressed document exceeding `MAX_NAMESPACE_MANIFEST_BYTES` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)) or `MAX_WAL_OBJECT_BYTES` (see [WAL records](#a5-wal-records)). After verifying `kind`, `format_version`, and `payload_digest`, readers decode and validate all field and protocol invariants.
+Readers unconditionally zstd-decompress every manifest and WAL object (accepting any zstd level and a frame with or without a recorded length, with level 3 used by the reference writer) and reject any decompressed document exceeding `MAX_NAMESPACE_MANIFEST_BYTES` (see [Control and manifest payloads](#a4-control-and-manifest-payloads)) or `MAX_WAL_OBJECT_BYTES` (see [WAL records](#a5-wal-records)). After verifying `kind`, `format_version`, and `payload_digest`, readers decode and validate all field and protocol invariants.
 
 ### A.3 Content references and checksums
 
