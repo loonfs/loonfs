@@ -76,7 +76,7 @@ pub use loonfs_types::options::{
     Consistency, CopyOptions, CreateDirectoryOptions, CreateNamespaceOptions,
     CreateSnapshotOptions, DeleteByInodeOptions, DeleteNamespaceOptions, DeleteOptions,
     DirectMultipartUploadOptions, DownloadOptions, ForkNamespaceOptions, ListChangesOptions,
-    ListOptions, MergeForkOptions, MoveOptions, PutFileOptions, ReadRange,
+    ListNamespacesOptions, ListOptions, MergeForkOptions, MoveOptions, PutFileOptions, ReadRange,
     RestoreDeletedDestination, RestoreDeletedOptions, StatOptions, UpdateAccessByInodeOptions,
     UpdateAccessOptions, UpdateAttributesByInodeOptions, UpdateAttributesOptions,
 };

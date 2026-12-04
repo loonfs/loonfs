@@ -4,6 +4,32 @@ use super::*;
 use crate::gc::families::CandidateFamily;
 use crate::namespace::control::LoadedManifest;
 use loonfs_types::format::control::ManifestBoundary;
+use loonfs_types::options::CreateNamespaceOptions;
+
+/// Returns the namespace's manifest boundary, or `None` when it has no
+/// boundary object.
+async fn boundary_of<S: ObjectStore>(
+    store: &S,
+    namespace_id: &NamespaceId,
+) -> Option<ManifestBoundary> {
+    crate::test_support::namespace_store(store, namespace_id)
+        .load_boundary()
+        .await
+        .expect("boundary")
+        .map(|loaded| loaded.state.boundary)
+}
+
+/// Returns the metadata that the namespace listing returns for a deleted
+/// namespace.
+async fn deleted_metadata<S: ObjectStore>(
+    store: &S,
+    namespace_id: &NamespaceId,
+) -> Option<loonfs_types::NamespaceMetadata> {
+    crate::test_support::namespace_store(store, namespace_id)
+        .load_deleted_metadata()
+        .await
+        .expect("deleted metadata")
+}
 
 /// Returns the earliest provider timestamp among the objects that a
 /// collection of a deleted namespace, whose current manifest is `tombstone`,
@@ -87,18 +113,89 @@ async fn deleted_namespace_uses_its_deletion_clock_without_publishing_a_manifest
     // stays.
     assert_eq!(store.counts().puts, 1);
     assert_eq!(
-        crate::test_support::namespace_store(&store, &namespace_id)
-            .load_boundary()
-            .await
-            .expect("boundary")
-            .map(|loaded| loaded.state.boundary),
-        Some(ManifestBoundary::Retired {})
+        boundary_of(&store, &namespace_id).await,
+        Some(ManifestBoundary::Retired(Box::new(
+            before.payload().retired_namespace().expect("a tombstone")
+        )))
     );
     assert!(store
         .head(&before.object_key)
         .await
         .expect("tombstone")
         .is_some());
+}
+
+/// Checks that the retired boundary of a namespace with a retention window
+/// keeps the tombstone's fields, and that the deleted namespace's metadata is
+/// the same from the tombstone and from the retired boundary. An active
+/// namespace has no deleted metadata.
+#[tokio::test]
+async fn a_retired_boundary_keeps_the_tombstone_fields_of_a_namespace_with_a_window() {
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let namespace_id = NamespaceId::parse("retired-window").expect("namespace");
+    let setup = context(1_000);
+    let fixture = crate::test_support::NamespaceFixture::new(&store, &namespace_id, &setup);
+    let created = fixture
+        .create_with_options(&CreateNamespaceOptions {
+            retention_window_ms: loonfs_types::RetentionWindow::new(2 * GC_GRACE_WINDOW_MS).ok(),
+            ..CreateNamespaceOptions::default()
+        })
+        .await
+        .expect("create");
+    write_test_file(&fixture, "/kept.txt", "kept").await;
+    assert_eq!(deleted_metadata(&store, &namespace_id).await, None);
+    let active = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_metadata()
+        .await
+        .expect("metadata");
+    assert_eq!(active.retention_window_ms, Some(2 * GC_GRACE_WINDOW_MS));
+    assert!(active.head_seq > created.head_seq);
+
+    fixture
+        .engine()
+        .delete_namespace(
+            &crate::test_support::administrator_of(&store, &namespace_id),
+            Default::default(),
+        )
+        .await
+        .expect("delete");
+    let tombstone = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("tombstone");
+    let retired = tombstone
+        .payload()
+        .retired_namespace()
+        .expect("a tombstone");
+    let from_tombstone = deleted_metadata(&store, &namespace_id)
+        .await
+        .expect("the tombstone's metadata");
+    assert_eq!(
+        from_tombstone,
+        loonfs_types::NamespaceMetadata {
+            deleted_at_ms: Some(retired.deleted_at_ms),
+            ..active
+        }
+    );
+
+    let report = crate::test_support::namespace_store(&store, &namespace_id)
+        .gc(&setup.clock())
+        .await
+        .expect("wait for the deadline");
+    let deadline = context(report.retires_at_ms.expect("deadline"));
+    crate::test_support::namespace_store(&store, &namespace_id)
+        .gc(&deadline.clock())
+        .await
+        .expect("retire");
+    assert_eq!(
+        boundary_of(&store, &namespace_id).await,
+        Some(ManifestBoundary::Retired(Box::new(retired)))
+    );
+    assert_eq!(
+        deleted_metadata(&store, &namespace_id).await,
+        Some(from_tombstone)
+    );
 }
 
 #[tokio::test]
@@ -151,6 +248,12 @@ async fn retired_fork_reclaims_without_reading_inherited_segments() {
         .await
         .expect("target tombstone");
     let payload = tombstone.payload();
+    let retired = payload.retired_namespace().expect("a tombstone");
+    assert!(retired.fork_basis.is_some());
+    let from_tombstone = deleted_metadata(&inner, &target)
+        .await
+        .expect("the tombstone's metadata");
+    assert!(from_tombstone.fork_basis.is_some());
     let source_snapshot = &payload
         .fork_basis
         .as_ref()
@@ -182,6 +285,16 @@ async fn retired_fork_reclaims_without_reading_inherited_segments() {
         [loonfs_test_support::stores::RecordedOperation::Delete {
             key: loonfs_objectstore::keys::pool_member(&pool_id, &target)
         }]
+    );
+    // The retired boundary keeps the tombstone's fields, fork basis included,
+    // and the deleted metadata is the same as the tombstone's.
+    assert_eq!(
+        boundary_of(store.inner(), &target).await,
+        Some(ManifestBoundary::Retired(Box::new(retired)))
+    );
+    assert_eq!(
+        deleted_metadata(store.inner(), &target).await,
+        Some(from_tombstone)
     );
     assert!(!snapshot_record_exists(&store, &source, source_snapshot).await);
     assert!(read_upload_session(&store, &pool_id, &upload.upload_id)

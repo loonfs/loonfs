@@ -158,6 +158,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "head_seq",
     "idle_session_close_after_ms",
     "include_attributes",
+    "include_deleted",
     "inode_binding",
     "inode_id",
     "inode_kind",

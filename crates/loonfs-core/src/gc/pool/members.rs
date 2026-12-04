@@ -351,7 +351,7 @@ async fn load_member_roots<S: ObjectStore>(
             return Ok(Some(status));
         }
         NewestManifest::Manifest(_) => "other_pool",
-        NewestManifest::Retired => "retired",
+        NewestManifest::Retired(_) => "retired",
         NewestManifest::Absent => "absent",
     };
     member.delete_member_entry(pool_id).await?;

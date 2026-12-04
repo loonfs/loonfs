@@ -72,13 +72,13 @@ async fn the_collection_tombstones_an_abandoned_namespace_creation_after_the_gra
         &context(created_at_ms + 2 * GC_GRACE_WINDOW_MS),
     )
     .await;
-    assert_eq!(
+    assert_matches!(
         crate::test_support::namespace_store(&store, &target)
             .load_boundary()
             .await
             .expect("load the boundary")
             .map(|loaded| loaded.state.boundary),
-        Some(ManifestBoundary::Retired {})
+        Some(ManifestBoundary::Retired(_))
     );
     assert!(!snapshot_record_exists(&store, &source, &fork_snapshot_id).await);
 }

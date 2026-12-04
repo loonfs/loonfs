@@ -391,13 +391,13 @@ async fn a_retired_namespace_keeps_its_boundary_fences_and_unrecognized_keys() {
     // The retirement raised the boundary to retired and left the tombstone,
     // which is still younger than the grace window, as it was.
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
-    assert_eq!(
+    assert_matches!(
         namespace
             .load_boundary()
             .await
             .expect("boundary")
             .map(|loaded| loaded.state.boundary),
-        Some(ManifestBoundary::Retired {})
+        Some(ManifestBoundary::Retired(_))
     );
     let manifests = store
         .list_prefix(&metadata_manifest_prefix(&namespace_id))

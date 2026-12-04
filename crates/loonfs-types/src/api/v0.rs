@@ -50,8 +50,7 @@ pub use merges::{
 };
 pub use namespaces::{
     CreateNamespaceRequest, DeleteNamespaceResponse, ForkNamespaceRequest, ListNamespacesResponse,
-    ListedNamespace, NamespaceDiagnostics, NamespaceForkBasis, NamespaceMetadata,
-    NamespaceRebasedFrom,
+    NamespaceDiagnostics, NamespaceForkBasis, NamespaceMetadata, NamespaceRebasedFrom,
 };
 pub use operations::{DeleteDirectoryBehavior, FileContent, FilesystemOperation};
 pub use preconditions::{DestinationBehavior, DestinationPrecondition};

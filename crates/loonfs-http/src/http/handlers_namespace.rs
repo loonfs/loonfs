@@ -11,8 +11,8 @@ use axum::extract::State;
 use axum::Json;
 use futures::FutureExt;
 use loonfs::{
-    Consistency, CreateNamespaceOptions, DeleteNamespaceOptions, MergeForkOptions, Namespace,
-    Writable,
+    Consistency, CreateNamespaceOptions, DeleteNamespaceOptions, ListNamespacesOptions,
+    MergeForkOptions, Namespace, Writable,
 };
 #[cfg(feature = "openapi")]
 use loonfs_types::ErrorResponse;
@@ -264,6 +264,9 @@ pub(super) struct ListNamespacesQuery {
     pub(super) limit: Option<u32>,
     /// The opaque cursor that the previous page returned.
     pub(super) cursor: Option<String>,
+    /// Whether the page lists deleted namespaces too. The default is `false`.
+    #[cfg_attr(feature = "openapi", param(default = false))]
+    pub(super) include_deleted: Option<bool>,
 }
 
 #[cfg_attr(
@@ -281,11 +284,11 @@ pub(super) struct ListNamespacesQuery {
         path = "/v0/namespaces",
         tag = "namespaces",
         summary = "List namespaces",
-        description = "Lists the store's namespaces in object-key order (namespace ID order, except that an ID sorts after the longer IDs that extend it with `-` or `.`). An active namespace has the status `active` and the fields that `GET /v0/namespaces/{namespace_id}` returns. A deleted namespace has the status `deleted` and its ID. The list leaves out namespaces whose creation hasn't finished, so a page can have fewer namespaces than `limit`, even none, and still include `next_cursor`. Without `limit`, a page lists up to 100 namespaces.",
+        description = "Lists the store's namespaces in object-key order (namespace ID order, except that an ID sorts after the longer IDs that extend it with `-` or `.`), and returns for each one the object that `GET /v0/namespaces/{namespace_id}` returns. The list leaves out deleted namespaces unless `include_deleted` is `true`. A deleted namespace has `deleted_at_ms`, and every other request to a deleted namespace returns `namespace_deleted`. The list leaves out namespaces whose creation hasn't finished, so a page can have fewer namespaces than `limit`, even none, and still include `next_cursor`. Without `limit`, a page lists up to 100 namespaces.",
         params(ListNamespacesQuery),
         responses(
             (status = 200, description = "Namespaces", body = ListNamespacesResponse),
-            (status = 400, description = "Invalid limit or cursor", body = ErrorResponse),
+            (status = 400, description = "Invalid limit, cursor, or include_deleted", body = ErrorResponse),
             (status = 401, description = "Unauthorized", body = ErrorResponse),
             crate::http::openapi::UnavailableResponses
         )
@@ -299,9 +302,15 @@ pub(super) async fn list_namespaces(
         None => EffectiveLimit::NAMESPACE_DEFAULT,
         Some(limit) => effective_page_limit(Some(limit))?,
     };
+    // An absent parameter leaves the option type's own default in place, so
+    // the HTTP surface and the in-process one can't return different results.
+    let mut options = ListNamespacesOptions::default();
+    if let Some(include_deleted) = query.include_deleted {
+        options.include_deleted = include_deleted;
+    }
     let response = state
         .runtime
-        .list_namespaces()
+        .list_namespaces_with_options(&options)
         .page_limit(page_limit)
         .cursor(query.cursor)
         .page()

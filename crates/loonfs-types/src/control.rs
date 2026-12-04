@@ -91,7 +91,7 @@ pub struct BoundaryPayload {
 }
 
 /// The value of a manifest boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ManifestBoundary {
     /// Every manifest numbered `manifest_no` or lower has been replaced by a
@@ -101,11 +101,41 @@ pub enum ManifestBoundary {
         manifest_no: ManifestNo,
     },
     /// The namespace is retired, and every manifest number is at or below the
-    /// boundary. The boundary never leaves this state.
-    ///
-    /// The braces make serde reject a stray field, which a unit variant would
-    /// accept and discard.
-    Retired {},
+    /// boundary. The boundary never leaves this state, and it keeps a copy of
+    /// the tombstone's fields that describe the namespace. The copy is
+    /// boxed, so a boundary at a manifest number stays small in every cached
+    /// head.
+    Retired(Box<RetiredNamespace>),
+}
+
+/// The fields of a retired namespace that its boundary keeps.
+///
+/// Retirement copies them from the namespace's tombstone when it raises the
+/// boundary. No rule of the format reads them. The namespace listing returns
+/// them, because a later collection deletes the tombstone.
+///
+/// See [Retirement](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#95-retirement).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetiredNamespace {
+    /// The tombstone's namespace creation stamp in Unix milliseconds.
+    pub created_at_ms: u64,
+    /// The tombstone's creating actor.
+    pub created_by: ActorId,
+    /// The tombstone's retention window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_window_ms: Option<crate::RetentionWindow>,
+    /// The tombstone's fork basis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_basis: Option<ForkBasis>,
+    /// The tombstone's pool.
+    pub pool_id: PoolId,
+    /// The tombstone's head, which is the namespace's final sequence.
+    pub head_seq: CommitSeq,
+    /// The tombstone's retention floor.
+    pub retention_floor_seq: CommitSeq,
+    /// The deletion stamp from the tombstone's status, in Unix milliseconds.
+    pub deleted_at_ms: u64,
 }
 
 /// A reference to one namespace manifest.

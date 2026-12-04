@@ -1,1 +1,1 @@
-{"kind":"boundary","format_version":1,"payload_digest":"sha256:f7815f628bb8d8133ae5d58c890927dd69a0006245133c73cc3b9973d6329375","payload":{"namespace_id":"demo","boundary":{"kind":"retired"}}}
+{"kind":"boundary","format_version":1,"payload_digest":"sha256:13b748876f38204bf4726d96a325458f30e8c530bb3049a99527f2a50a888c45","payload":{"namespace_id":"demo","boundary":{"kind":"retired","created_at_ms":1000,"created_by":"loonfs-golden","retention_window_ms":2592000000,"pool_id":"pool_3s0drmj8em84yb4mnetqkz2j0x","head_seq":42,"retention_floor_seq":40,"deleted_at_ms":9000}}}

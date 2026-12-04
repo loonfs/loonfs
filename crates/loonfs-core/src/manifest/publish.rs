@@ -247,7 +247,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ) -> Result<Option<ExistingNamespace>> {
         let current = match self.find_newest_manifest(observed).await? {
             NewestManifest::Absent => return Ok(None),
-            NewestManifest::Retired => return Err(self.namespace_deleted()),
+            NewestManifest::Retired(_) => return Err(self.namespace_deleted()),
             NewestManifest::Manifest(current) => current,
         };
         match current.manifest().payload().status {
@@ -601,7 +601,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             }
             None => match self.find_newest_manifest(clock.origin()).await? {
                 NewestManifest::Absent => return Ok(ManifestKind::Installable),
-                NewestManifest::Retired => return Err(self.namespace_deleted()),
+                NewestManifest::Retired(_) => return Err(self.namespace_deleted()),
                 NewestManifest::Manifest(current) => current,
             },
         };

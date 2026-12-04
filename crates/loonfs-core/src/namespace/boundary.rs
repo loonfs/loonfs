@@ -14,7 +14,7 @@ use loonfs_objectstore::{
     GetIfChangedOutcome, ObjectStore, ObjectStoreError, ObjectStoreExtension,
 };
 use loonfs_types::format::control::{
-    encode_control_state, BoundaryPayload, ControlObjectKind, ManifestBoundary,
+    encode_control_state, BoundaryPayload, ControlObjectKind, ManifestBoundary, RetiredNamespace,
 };
 use loonfs_types::{ManifestNo, NamespaceId};
 
@@ -23,7 +23,16 @@ pub type LoadedBoundary = LoadedControl<BoundaryPayload>;
 
 impl HeapBytes for LoadedBoundary {
     fn heap_bytes(&self) -> usize {
-        self.object_key.heap_bytes() + self.etag.heap_bytes() + self.state.namespace_id.heap_bytes()
+        let retired = match &self.state.boundary {
+            ManifestBoundary::Manifest { .. } => 0,
+            ManifestBoundary::Retired(retired) => {
+                std::mem::size_of::<RetiredNamespace>() + retired.heap_bytes()
+            }
+        };
+        self.object_key.heap_bytes()
+            + self.etag.heap_bytes()
+            + self.state.namespace_id.heap_bytes()
+            + retired
     }
 }
 
@@ -57,7 +66,7 @@ impl KeptBoundary {
     /// retired boundary is above every manifest number, and nothing kept is
     /// below every manifest number.
     pub(crate) fn covers(&self, manifest_no: ManifestNo) -> bool {
-        reaches(self.object(), ManifestBoundary::Manifest { manifest_no })
+        reaches(self.object(), &ManifestBoundary::Manifest { manifest_no })
     }
 
     /// Returns the higher of this boundary and `other`, two boundaries of one
@@ -76,7 +85,7 @@ impl KeptBoundary {
     pub(crate) fn is_below(&self, other: &Self) -> bool {
         other
             .object()
-            .is_some_and(|other| !reaches(self.object(), other.state.boundary))
+            .is_some_and(|other| !reaches(self.object(), &other.state.boundary))
     }
 }
 
@@ -89,16 +98,16 @@ impl HeapBytes for KeptBoundary {
 /// Returns whether `boundary` is at or above `target`, where a missing
 /// boundary object is below every target and a retired boundary is above
 /// every manifest number.
-fn reaches(boundary: Option<&LoadedBoundary>, target: ManifestBoundary) -> bool {
-    match (boundary.map(|loaded| loaded.state.boundary), target) {
-        (Some(ManifestBoundary::Retired {}), _) => true,
+fn reaches(boundary: Option<&LoadedBoundary>, target: &ManifestBoundary) -> bool {
+    match (boundary.map(|loaded| &loaded.state.boundary), target) {
+        (Some(ManifestBoundary::Retired(_)), _) => true,
         (
             Some(ManifestBoundary::Manifest {
                 manifest_no: stored,
             }),
             ManifestBoundary::Manifest { manifest_no },
         ) => manifest_no <= stored,
-        (None, _) | (Some(ManifestBoundary::Manifest { .. }), ManifestBoundary::Retired {}) => {
+        (None, _) | (Some(ManifestBoundary::Manifest { .. }), ManifestBoundary::Retired(_)) => {
             false
         }
     }
@@ -213,8 +222,15 @@ impl<S: ObjectStore> NamespaceStore<S> {
 
     /// Raises the namespace's manifest boundary to retired (format spec,
     /// "Retiring an eligible tombstone"), with [`Self::raise_boundary_to`].
-    pub(crate) async fn retire_boundary(&self) -> crate::error::Result<()> {
-        self.raise_boundary_to(ManifestBoundary::Retired {}).await
+    ///
+    /// The boundary keeps `retired`, the fields of the namespace's
+    /// tombstone. A boundary that is already retired is left as it is.
+    pub(crate) async fn retire_boundary(
+        &self,
+        retired: RetiredNamespace,
+    ) -> crate::error::Result<()> {
+        self.raise_boundary_to(ManifestBoundary::Retired(Box::new(retired)))
+            .await
     }
 
     /// Raises the namespace's manifest boundary to at least `target`.
@@ -238,7 +254,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         retry_while_contended(|| async {
             let written = match self.load_boundary().await? {
                 Some(loaded) => {
-                    if reaches(Some(&loaded), target) {
+                    if reaches(Some(&loaded), &raised.boundary) {
                         return Ok(CasOutcome::Settled(()));
                     }
                     self.store
@@ -278,7 +294,7 @@ mod tests {
             .expect("load the boundary")
             .and_then(|loaded| match loaded.state.boundary {
                 ManifestBoundary::Manifest { manifest_no } => Some(manifest_no),
-                ManifestBoundary::Retired {} => None,
+                ManifestBoundary::Retired(_) => None,
             })
     }
 
@@ -337,7 +353,7 @@ mod tests {
             .expect("check without a kept boundary");
         assert!(above);
         assert_eq!(
-            kept.object().map(|loaded| loaded.state.boundary),
+            kept.object().map(|loaded| loaded.state.boundary.clone()),
             Some(ManifestBoundary::Manifest {
                 manifest_no: ManifestNo(2)
             })
@@ -363,7 +379,7 @@ mod tests {
             .expect("check above the kept boundary");
         assert!(!above);
         assert_eq!(
-            raised.object().map(|loaded| loaded.state.boundary),
+            raised.object().map(|loaded| loaded.state.boundary.clone()),
             Some(ManifestBoundary::Manifest {
                 manifest_no: ManifestNo(4)
             })

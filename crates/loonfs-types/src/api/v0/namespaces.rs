@@ -76,27 +76,11 @@ pub struct NamespaceMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub retention_window_ms: Option<u64>,
-}
-
-/// One namespace in a namespace listing.
-///
-/// A newer server can return a status that isn't listed here.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ListedNamespace {
-    /// An active namespace, with the metadata that `GET /v0/namespaces/{namespace_id}` returns.
-    Active(NamespaceMetadata),
-    /// A deleted namespace. Every other request to the namespace returns `namespace_deleted`,
-    /// and no create or fork can use its ID.
-    #[cfg_attr(feature = "openapi", schema(title = "ListedNamespaceDeleted"))]
-    Deleted {
-        /// The namespace ID.
-        namespace_id: NamespaceId,
-    },
-    /// A status from a newer server. This variant doesn't include the namespace's fields.
-    #[serde(other)]
-    Unknown,
+    /// The time the namespace was deleted, in Unix milliseconds. Only a deleted namespace has this
+    /// field, and only the namespace listing returns a deleted namespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "openapi", schema(nullable = false))]
+    pub deleted_at_ms: Option<u64>,
 }
 
 /// One page of the namespaces in a store.
@@ -104,10 +88,10 @@ pub enum ListedNamespace {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ListNamespacesResponse {
     /// The namespaces, in object-key order, which is namespace ID order except that an ID sorts
-    /// after the longer IDs that extend it with `-` or `.`. A deleted namespace is listed with the
-    /// status `deleted`. Namespaces whose creation hasn't finished are left out, so a page can
-    /// have fewer namespaces than its limit, even none, and still have a `next_cursor`.
-    pub namespaces: Vec<ListedNamespace>,
+    /// after the longer IDs that extend it with `-` or `.`. Deleted namespaces and namespaces whose
+    /// creation hasn't finished are left out, so a page can have fewer namespaces than its limit,
+    /// even none, and still have a `next_cursor`.
+    pub namespaces: Vec<NamespaceMetadata>,
     /// An opaque cursor for the next page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
@@ -204,6 +188,7 @@ mod tests {
             head_seq: CommitSeq(11),
             retention_floor_seq: CommitSeq(4),
             retention_window_ms: None,
+            deleted_at_ms: None,
         };
         assert_eq!(
             serde_json::to_value(namespace.clone()).expect("serialize namespace"),
@@ -218,7 +203,7 @@ mod tests {
         );
         let windowed = NamespaceMetadata {
             retention_window_ms: Some(86_400_000),
-            ..namespace
+            ..namespace.clone()
         };
         assert_eq!(
             serde_json::to_value(windowed).expect("serialize namespace")["retention_window_ms"],
@@ -227,11 +212,31 @@ mod tests {
         );
     }
 
-    /// Checks the listing's wire shape: an active namespace is its metadata with the status
-    /// `active`, a deleted namespace is its ID with the status `deleted`, and a status that this
-    /// build doesn't list decodes as unknown.
     #[test]
-    fn a_namespace_listing_tags_each_namespace_with_its_status() {
+    fn only_a_deleted_namespace_has_deleted_at_ms_on_the_wire() {
+        let active = serde_json::json!({
+            "namespace_id": "demo",
+            "created_at_ms": 1000,
+            "created_by": "test",
+            "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
+            "head_seq": 11,
+            "retention_floor_seq": 4
+        });
+        let mut deleted = active.clone();
+        deleted["deleted_at_ms"] = serde_json::json!(2000);
+        for (wire, deleted_at_ms) in [(active, None), (deleted, Some(2_000))] {
+            let namespace = serde_json::from_value::<NamespaceMetadata>(wire.clone())
+                .expect("decode namespace");
+            assert_eq!(namespace.deleted_at_ms, deleted_at_ms);
+            assert_eq!(
+                serde_json::to_value(&namespace).expect("serialize namespace"),
+                wire
+            );
+        }
+    }
+
+    #[test]
+    fn a_namespace_listing_includes_next_cursor_only_when_another_page_exists() {
         let namespace = NamespaceMetadata {
             namespace_id: NamespaceId::parse("demo").expect("namespace id"),
             created_at_ms: 1_000,
@@ -241,45 +246,17 @@ mod tests {
             head_seq: CommitSeq(11),
             retention_floor_seq: CommitSeq(4),
             retention_window_ms: None,
+            deleted_at_ms: None,
         };
         let last_page = ListNamespacesResponse {
-            namespaces: vec![
-                ListedNamespace::Active(namespace),
-                ListedNamespace::Deleted {
-                    namespace_id: NamespaceId::parse("gone").expect("namespace id"),
-                },
-            ],
+            namespaces: vec![namespace.clone()],
             next_cursor: None,
         };
-        let wire = serde_json::json!({
-            "namespaces": [
-                {
-                    "status": "active",
-                    "namespace_id": "demo",
-                    "created_at_ms": 1000,
-                    "created_by": "test",
-                    "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
-                    "head_seq": 11,
-                    "retention_floor_seq": 4
-                },
-                {"status": "deleted", "namespace_id": "gone"}
-            ]
-        });
         assert_eq!(
             serde_json::to_value(&last_page).expect("serialize listing"),
-            wire
-        );
-        assert_eq!(
-            serde_json::from_value::<ListNamespacesResponse>(wire).expect("decode listing"),
-            last_page
-        );
-        assert_eq!(
-            serde_json::from_value::<ListedNamespace>(serde_json::json!({
-                "status": "archived",
-                "namespace_id": "demo"
-            }))
-            .expect("decode a later status"),
-            ListedNamespace::Unknown
+            serde_json::json!({
+                "namespaces": [serde_json::to_value(&namespace).expect("serialize namespace")]
+            })
         );
         let page = ListNamespacesResponse {
             next_cursor: Some("c".to_owned()),

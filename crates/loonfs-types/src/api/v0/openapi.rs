@@ -20,7 +20,6 @@ use utoipa::ToSchema;
 pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     let mut named = NamedSchemas::default();
     named.tagged::<CreateUploadBody>("mode", None);
-    named.tagged::<ListedNamespace>("status", Some("unknown"));
     named.tagged::<SnapshotRecordOwner>("kind", Some("unknown"));
     named.tagged::<FoldDue>("due", Some("unknown"));
     named.tagged::<RetentionAdvanceDue>("due", Some("unknown"));
@@ -56,11 +55,6 @@ pub fn register(schemas: &mut BTreeMap<String, RefOr<Schema>>) {
     named.object::<ErrorDetails>();
     named.object::<DueMaintenanceResponse>();
     named.object::<MergeConflictVersion>();
-
-    // The active variant of `ListedNamespace` has the fields of
-    // `NamespaceMetadata`, which is also the response of the routes that
-    // return one namespace, so it stays a component.
-    named.flattened.remove("NamespaceMetadata");
 
     // These are implementation fields flattened into the named payloads. The
     // document's reference-integrity test catches accidental independent reuse.

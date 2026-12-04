@@ -25,11 +25,13 @@ async fn app(directory: &Path) -> axum::Router {
     router
 }
 
-/// Checks that the listing pages in namespace ID order, that an active
-/// namespace is its own metadata with the status `active`, and that a deleted
-/// namespace is its ID with the status `deleted`.
+/// Checks that the listing pages in namespace ID order, that a deleted
+/// namespace keeps its place in a page without being returned, and that each
+/// item is the namespace's own metadata. With `include_deleted=true`, the
+/// deleted namespace is listed with its metadata from before the deletion
+/// and `deleted_at_ms`.
 #[tokio::test]
-async fn the_listing_pages_through_namespaces_in_key_order_with_their_status() {
+async fn the_listing_pages_through_live_namespaces_in_key_order() {
     let directory = tempdir().expect("tempdir");
     let router = app(directory.path()).await;
     for namespace_id in ["alpha", "bravo", "charlie"] {
@@ -48,17 +50,16 @@ async fn the_listing_pages_through_namespaces_in_key_order_with_their_status() {
             String::from_utf8_lossy(&bytes)
         );
     }
+    let (status, mut deleted) = get(&router, "/v0/namespaces/bravo").await;
+    assert_eq!(status, StatusCode::OK, "{deleted}");
     let request = fixtures::request("DELETE", "/v0/namespaces/bravo", None, &[]);
     assert_eq!(fixtures::send(&router, request).await.0, StatusCode::OK);
     let mut metadata = BTreeMap::new();
     for namespace_id in ["alpha", "charlie"] {
         let (status, body) = get(&router, &format!("/v0/namespaces/{namespace_id}")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        let mut listed = body;
-        listed["status"] = json!("active");
-        metadata.insert(namespace_id, listed);
+        metadata.insert(namespace_id, body);
     }
-    let deleted = json!({ "status": "deleted", "namespace_id": "bravo" });
 
     let mut pages = Vec::new();
     let mut uri = "/v0/namespaces?limit=1".to_owned();
@@ -75,13 +76,26 @@ async fn the_listing_pages_through_namespaces_in_key_order_with_their_status() {
         pages,
         [
             json!([metadata["alpha"]]),
-            json!([deleted]),
+            json!([]),
             json!([metadata["charlie"]]),
         ]
     );
 
-    let (status, page) = get(&router, "/v0/namespaces").await;
+    for query in ["", "?include_deleted=false"] {
+        let (status, page) = get(&router, &format!("/v0/namespaces{query}")).await;
+        assert_eq!(status, StatusCode::OK, "{query}: {page}");
+        assert_eq!(
+            page,
+            json!({ "namespaces": [metadata["alpha"], metadata["charlie"]] }),
+            "{query}"
+        );
+    }
+
+    let (status, page) = get(&router, "/v0/namespaces?include_deleted=true").await;
     assert_eq!(status, StatusCode::OK, "{page}");
+    let deleted_at_ms = &page["namespaces"][1]["deleted_at_ms"];
+    assert!(deleted_at_ms.is_u64(), "{page}");
+    deleted["deleted_at_ms"] = deleted_at_ms.clone();
     assert_eq!(
         page,
         json!({ "namespaces": [metadata["alpha"], deleted, metadata["charlie"]] })
@@ -112,7 +126,7 @@ async fn the_listing_reads_no_identity_headers() {
 }
 
 #[tokio::test]
-async fn an_invalid_limit_or_cursor_is_rejected() {
+async fn an_invalid_limit_cursor_or_include_deleted_is_rejected() {
     let directory = tempdir().expect("tempdir");
     let router = app(directory.path()).await;
     for (query, param) in [
@@ -120,6 +134,7 @@ async fn an_invalid_limit_or_cursor_is_rejected() {
         ("limit=1001", Some("limit")),
         ("cursor=not-a-cursor", None),
         ("limitt=1", None),
+        ("include_deleted=yes", None),
     ] {
         let (status, body) = get(&router, &format!("/v0/namespaces?{query}")).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");

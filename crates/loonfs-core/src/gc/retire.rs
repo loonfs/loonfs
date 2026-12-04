@@ -12,7 +12,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// snapshot on the source and the fork point snapshot that the
     /// tombstone's fork basis refers to, deletes the namespace's member entry,
     /// and then raises the manifest boundary to retired. A namespace created
-    /// without a source has no fork snapshots.
+    /// without a source has no fork snapshots. The retired boundary keeps a
+    /// copy of the tombstone's fields, which the namespace listing returns
+    /// after a later collection deletes the tombstone.
     ///
     /// The tombstone records the pool ID and the fork basis, which can't
     /// change after manifest 1, and the tombstone stays until the boundary is
@@ -35,6 +37,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
             report.deleted_snapshots_by_owner.fork += self.delete_fork_snapshots(basis).await?;
         }
         self.delete_member_entry(&tombstone.pool_id).await?;
-        self.retire_boundary().await
+        let retired = tombstone
+            .retired_namespace()
+            .expect("a tombstone should have the status deleted");
+        self.retire_boundary(retired).await
     }
 }

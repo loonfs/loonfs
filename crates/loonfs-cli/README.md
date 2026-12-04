@@ -186,12 +186,13 @@ Namespace management
     pool ID
 
   loonfs namespace list [--limit <n>] [--page-size <n>] [--cursor <cursor>]
-                        [--all] [--jsonl]
+                        [--all] [--jsonl] [--include-deleted]
     List the store's namespaces in object-key order: namespace ID order,
     except that an ID sorts after the longer IDs that extend it with - or .
-    A deleted namespace is listed with the status deleted, and namespaces
-    whose creation hasn't finished are left out. Without --page-size, each
-    request lists up to 100 namespaces
+    Deleted namespaces are left out unless --include-deleted is set, and
+    then each one shows the time it was deleted. Namespaces whose creation
+    hasn't finished are left out. Without --page-size, each request lists
+    up to 100 namespaces
 
   loonfs namespace fork <source> [new-namespace] [--snapshot-id <id>]
                         [--actor-id <stable-id>]

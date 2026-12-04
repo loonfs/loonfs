@@ -3692,9 +3692,9 @@
         "description": "One page of the namespaces in a store.",
         "properties": {
           "namespaces": {
-            "description": "The namespaces, in object-key order, which is namespace ID order except that an ID sorts\nafter the longer IDs that extend it with `-` or `.`. A deleted namespace is listed with the\nstatus `deleted`. Namespaces whose creation hasn't finished are left out, so a page can\nhave fewer namespaces than its limit, even none, and still have a `next_cursor`.",
+            "description": "The namespaces, in object-key order, which is namespace ID order except that an ID sorts\nafter the longer IDs that extend it with `-` or `.`. Deleted namespaces and namespaces whose\ncreation hasn't finished are left out, so a page can have fewer namespaces than its limit,\neven none, and still have a `next_cursor`.",
             "items": {
-              "$ref": "#/components/schemas/ListedNamespace"
+              "$ref": "#/components/schemas/NamespaceMetadata"
             },
             "type": "array"
           },
@@ -3820,101 +3820,6 @@
           "namespace_id",
           "head_seq",
           "entries"
-        ],
-        "type": "object"
-      },
-      "ListedNamespace": {
-        "description": "One namespace in a namespace listing.\n\nA newer server can return a status that isn't listed here.",
-        "discriminator": {
-          "mapping": {
-            "active": "#/components/schemas/ListedNamespaceActive",
-            "deleted": "#/components/schemas/ListedNamespaceDeleted"
-          },
-          "propertyName": "status"
-        },
-        "oneOf": [
-          {
-            "$ref": "#/components/schemas/ListedNamespaceActive"
-          },
-          {
-            "$ref": "#/components/schemas/ListedNamespaceDeleted"
-          }
-        ]
-      },
-      "ListedNamespaceActive": {
-        "description": "An active namespace, with the metadata that `GET /v0/namespaces/{namespace_id}` returns.",
-        "properties": {
-          "created_at_ms": {
-            "description": "The time the namespace was created, in Unix milliseconds.",
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "created_by": {
-            "$ref": "#/components/schemas/ActorId",
-            "description": "The actor that created the namespace, as the application supplied it."
-          },
-          "fork_basis": {
-            "$ref": "#/components/schemas/NamespaceForkBasis",
-            "description": "The namespace and sequence this namespace was forked from. Only a forked namespace has this\nfield."
-          },
-          "head_seq": {
-            "$ref": "#/components/schemas/CommitSeq",
-            "description": "The sequence of the namespace's newest visible commit."
-          },
-          "namespace_id": {
-            "$ref": "#/components/schemas/NamespaceId",
-            "description": "The namespace ID."
-          },
-          "pool_id": {
-            "$ref": "#/components/schemas/PoolId",
-            "description": "The pool that stores the namespace's content objects and upload records. A fork has the\nsame pool as its source."
-          },
-          "retention_floor_seq": {
-            "$ref": "#/components/schemas/CommitSeq",
-            "description": "The namespace's retention floor. A change feed request can set `after_seq` to this sequence\nor any later one, and the feed returns the changes committed after it."
-          },
-          "retention_window_ms": {
-            "description": "The namespace's retention window, in milliseconds. Only a namespace with a window has this\nfield. An advance under the namespace's window, such as the reference server's\nmaintenance round sends, doesn't move the floor of a namespace without a window.",
-            "format": "int64",
-            "minimum": 0,
-            "type": "integer"
-          },
-          "status": {
-            "enum": [
-              "active"
-            ],
-            "type": "string"
-          }
-        },
-        "required": [
-          "namespace_id",
-          "created_at_ms",
-          "created_by",
-          "pool_id",
-          "head_seq",
-          "retention_floor_seq",
-          "status"
-        ],
-        "type": "object"
-      },
-      "ListedNamespaceDeleted": {
-        "description": "A deleted namespace. Every other request to the namespace returns `namespace_deleted`,\nand no create or fork can use its ID.",
-        "properties": {
-          "namespace_id": {
-            "$ref": "#/components/schemas/NamespaceId",
-            "description": "The namespace ID."
-          },
-          "status": {
-            "enum": [
-              "deleted"
-            ],
-            "type": "string"
-          }
-        },
-        "required": [
-          "namespace_id",
-          "status"
         ],
         "type": "object"
       },
@@ -4498,6 +4403,12 @@
           "created_by": {
             "$ref": "#/components/schemas/ActorId",
             "description": "The actor that created the namespace, as the application supplied it."
+          },
+          "deleted_at_ms": {
+            "description": "The time the namespace was deleted, in Unix milliseconds. Only a deleted namespace has this\nfield, and only the namespace listing returns a deleted namespace.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "fork_basis": {
             "$ref": "#/components/schemas/NamespaceForkBasis",
@@ -7935,7 +7846,7 @@
     },
     "/v0/namespaces": {
       "get": {
-        "description": "Lists the store's namespaces in object-key order (namespace ID order, except that an ID sorts after the longer IDs that extend it with `-` or `.`). An active namespace has the status `active` and the fields that `GET /v0/namespaces/{namespace_id}` returns. A deleted namespace has the status `deleted` and its ID. The list leaves out namespaces whose creation hasn't finished, so a page can have fewer namespaces than `limit`, even none, and still include `next_cursor`. Without `limit`, a page lists up to 100 namespaces.",
+        "description": "Lists the store's namespaces in object-key order (namespace ID order, except that an ID sorts after the longer IDs that extend it with `-` or `.`), and returns for each one the object that `GET /v0/namespaces/{namespace_id}` returns. The list leaves out deleted namespaces unless `include_deleted` is `true`. A deleted namespace has `deleted_at_ms`, and every other request to a deleted namespace returns `namespace_deleted`. The list leaves out namespaces whose creation hasn't finished, so a page can have fewer namespaces than `limit`, even none, and still include `next_cursor`. Without `limit`, a page lists up to 100 namespaces.",
         "operationId": "list_namespaces",
         "parameters": [
           {
@@ -7958,6 +7869,16 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "description": "Whether the page lists deleted namespaces too. The default is `false`.",
+            "in": "query",
+            "name": "include_deleted",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
             }
           }
         ],
@@ -7985,7 +7906,7 @@
                 }
               }
             },
-            "description": "Invalid limit or cursor",
+            "description": "Invalid limit, cursor, or include_deleted",
             "headers": {
               "x-request-id": {
                 "$ref": "#/components/headers/RequestId"

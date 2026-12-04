@@ -8,7 +8,7 @@ use loonfs_merge::{
 use loonfs_types::{
     CommitSeq, DeleteNamespaceResponse, DeleteSnapshotResponse, DueMaintenance,
     DueMaintenanceResponse, FoldDue, GrepIndex, InstallJobOutcome, ListChangesResponse,
-    ListNamespacesResponse, ListSnapshotRecordsResponse, ListSnapshotsResponse, ListedNamespace,
+    ListNamespacesResponse, ListSnapshotRecordsResponse, ListSnapshotsResponse,
     MetadataMaintenanceOutcome, MetadataSkippedWork, NamespaceMetadata, ProbeStoreResponse,
     RetentionAdvanceDue, RunMaintenanceJobResponse, RunPoolMaintenanceJobResponse, Snapshot,
 };
@@ -33,35 +33,31 @@ pub(super) fn human_namespace_status(namespace: &NamespaceMetadata) -> String {
         namespace.head_seq.0,
         namespace.retention_floor_seq.0,
         namespace.created_by,
-        retention_window(namespace.retention_window_ms),
+        optional_ms(namespace.retention_window_ms),
         namespace.pool_id,
     )
 }
 
-/// Formats a namespace's retention window, or `-` when the namespace has no
-/// window.
-fn retention_window(retention_window_ms: Option<u64>) -> String {
-    retention_window_ms.map_or_else(|| "-".to_owned(), |window_ms| window_ms.to_string())
+/// Formats a number of milliseconds, such as a namespace's retention window,
+/// or `-` when the value is absent.
+fn optional_ms(value_ms: Option<u64>) -> String {
+    value_ms.map_or_else(|| "-".to_owned(), |value_ms| value_ms.to_string())
 }
 
 pub(super) fn human_namespaces_listed(response: &ListNamespacesResponse) -> String {
-    let mut lines = vec!["NAMESPACE\tSTATUS\tSEQ\tFLOOR\tWINDOW_MS\tCREATED_BY\tPOOL".to_owned()];
+    let mut lines =
+        vec!["NAMESPACE\tSEQ\tFLOOR\tWINDOW_MS\tCREATED_BY\tPOOL\tDELETED_AT_MS".to_owned()];
     for namespace in &response.namespaces {
-        lines.push(match namespace {
-            ListedNamespace::Active(namespace) => format!(
-                "{}\tactive\t{}\t{}\t{}\t{}\t{}",
-                namespace.namespace_id,
-                namespace.head_seq.0,
-                namespace.retention_floor_seq.0,
-                retention_window(namespace.retention_window_ms),
-                namespace.created_by,
-                namespace.pool_id,
-            ),
-            ListedNamespace::Deleted { namespace_id } => {
-                format!("{namespace_id}\tdeleted\t-\t-\t-\t-\t-")
-            }
-            ListedNamespace::Unknown => "-\tunknown\t-\t-\t-\t-\t-".to_owned(),
-        });
+        lines.push(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            namespace.namespace_id,
+            namespace.head_seq.0,
+            namespace.retention_floor_seq.0,
+            optional_ms(namespace.retention_window_ms),
+            namespace.created_by,
+            namespace.pool_id,
+            optional_ms(namespace.deleted_at_ms),
+        ));
     }
     if response.namespaces.is_empty() {
         lines.push("(none)".to_owned());

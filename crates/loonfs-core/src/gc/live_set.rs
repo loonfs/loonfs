@@ -72,7 +72,7 @@ impl LiveSet {
         let now_ms = clock.request_at_ms();
         let current = match namespace.find_newest_manifest(clock.origin()).await? {
             NewestManifest::Absent => return Err(namespace.namespace_not_found()),
-            NewestManifest::Retired => return Ok(None),
+            NewestManifest::Retired(_) => return Ok(None),
             NewestManifest::Manifest(current) => current,
         };
         let found = NamespaceRoots::new(namespace, current.manifest().payload(), now_ms).status;
