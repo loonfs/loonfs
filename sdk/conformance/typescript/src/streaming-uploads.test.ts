@@ -157,7 +157,9 @@ for (const fixture of cases) {
                         size_bytes: fixture.size_bytes,
                         checksum: claim.checksum,
                     });
-                if (fixture.fault === "completion_error") return new Response(null, { status: 503 });
+                if (fixture.fault === "completion_error") {
+                    return new Response(null, { status: 503, headers: { "x-request-id": "req_test" } });
+                }
                 value = {
                     ...session,
                     status: "completed",

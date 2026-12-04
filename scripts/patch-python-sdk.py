@@ -20,6 +20,14 @@ def replace_once(source, old, new):
     return source.replace(old, new)
 
 
+def replace_exact(source, old, new, expected_count, label):
+    actual_count = source.count(old)
+    assert actual_count == expected_count, (
+        f"expected {expected_count} {label}, found {actual_count}"
+    )
+    return source.replace(old, new)
+
+
 path = pathlib.Path("generated/python/core/pydantic_utilities.py")
 source = path.read_text()
 import_block = 'if TYPE_CHECKING:\n    from .http_sse._models import ServerSentEvent\n\n'
@@ -76,9 +84,39 @@ source = replace_once(
     "def _should_retry(response: httpx.Response) -> bool:\n"
     "    return response.status_code >= 500 or response.status_code in [429, 408, 409]\n",
     "def _should_retry(response: httpx.Response) -> bool:\n"
-    '    return "retry-after" in response.headers\n',
+    "    # A response from LoonFS has the x-request-id header, and it asks for a\n"
+    "    # resend with Retry-After. Any other response, such as one from a proxy\n"
+    "    # or a load balancer, is resent by its status.\n"
+    '    if "x-request-id" in response.headers:\n'
+    '        return "retry-after" in response.headers\n'
+    "    return response.status_code in [408, 429, 500, 502, 503, 504]\n",
+)
+source = replace_exact(
+    source,
+    "        base_max_retries: int = 2,\n",
+    "        base_max_retries: int = 5,\n",
+    2,
+    "http client default retry counts",
 )
 http_client_path.write_text(source)
+
+client_path = pathlib.Path("generated/python/client.py")
+source = client_path.read_text()
+source = replace_exact(
+    source,
+    "max_retries if max_retries is not None else 2\n",
+    "max_retries if max_retries is not None else 5\n",
+    2,
+    "client default retry counts",
+)
+source = replace_exact(
+    source,
+    "The default maximum number of retries for failed requests. Defaults to 2.",
+    "The default maximum number of retries for failed requests. Defaults to 5.",
+    2,
+    "client default retry count docs",
+)
+client_path.write_text(source)
 
 api_error_path = pathlib.Path("generated/python/core/api_error.py")
 source = api_error_path.read_text()

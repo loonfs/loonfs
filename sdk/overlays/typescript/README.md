@@ -155,9 +155,12 @@ by `authorize`.
 
 ## Retries
 
-Generated clients retry connection failures and responses with `Retry-After`.
-They do not retry on status alone or retry operations marked `not_idempotent`.
-Payload requests are never retried. Set `maxRetries` to control generated retries.
+Generated clients retry connection failures. They retry a response from LoonFS
+only when the response has `Retry-After`. They retry a response from another
+server, such as a proxy or a load balancer in front of LoonFS, when the status
+is 408, 429, 500, 502, 503, or 504. They never retry operations marked
+`not_idempotent` or payload requests. They retry a request up to five times,
+and `maxRetries` sets another count.
 
 ## Generated API
 

@@ -173,8 +173,24 @@ source = replace_once(
     "\t\tresponse.StatusCode == http.StatusRequestTimeout ||\n"
     "\t\tresponse.StatusCode >= http.StatusInternalServerError\n"
     "}\n",
+    "// shouldRetry reports whether the request is sent again. A response from\n"
+    "// LoonFS has the X-Request-Id header, and it asks for a resend with\n"
+    "// Retry-After. Any other response, such as one from a proxy or a load\n"
+    "// balancer, is resent by its status.\n"
     "func (r *Retrier) shouldRetry(response *http.Response) bool {\n"
-    '\treturn response.Header.Get("Retry-After") != ""\n'
+    '\tif response.Header.Get("X-Request-Id") != "" {\n'
+    '\t\treturn response.Header.Get("Retry-After") != ""\n'
+    "\t}\n"
+    "\tswitch response.StatusCode {\n"
+    "\tcase http.StatusRequestTimeout,\n"
+    "\t\thttp.StatusTooManyRequests,\n"
+    "\t\thttp.StatusInternalServerError,\n"
+    "\t\thttp.StatusBadGateway,\n"
+    "\t\thttp.StatusServiceUnavailable,\n"
+    "\t\thttp.StatusGatewayTimeout:\n"
+    "\t\treturn true\n"
+    "\t}\n"
+    "\treturn false\n"
     "}\n",
 )
 retrier_path.write_text(source)

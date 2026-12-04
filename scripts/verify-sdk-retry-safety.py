@@ -42,20 +42,24 @@ def count_token(root: Path, suffix: str, token: str) -> int:
 
 def verify_retry_predicate(
     path: Path,
-    predicate: str,
-    status_checks: tuple[str, ...],
+    predicates: tuple[str, ...],
+    other_checks: tuple[str, ...],
     retry_budget: str,
     expected_budgets: int = 1,
 ) -> None:
+    """Checks that the SDK resends a response from LoonFS only when it has
+    Retry-After, resends any other response on 408, 429, 500, 502, 503 or 504,
+    and makes six attempts by default."""
     source = path.read_text()
-    actual = source.count(predicate)
-    if actual != 1:
-        raise SystemExit(f"{path} has {actual} Retry-After predicates; expected 1")
-    for status_check in status_checks:
-        if status_check in source:
-            raise SystemExit(f"{path} still retries on status alone: {status_check}")
+    for predicate in predicates:
+        actual = source.count(predicate)
+        if actual != 1:
+            raise SystemExit(f"{path} has {actual} of the retry check {predicate!r}; expected 1")
+    for other_check in other_checks:
+        if other_check in source:
+            raise SystemExit(f"{path} still decides a retry another way: {other_check}")
     if len(re.findall(retry_budget, source, re.MULTILINE)) != expected_budgets:
-        raise SystemExit(f"{path} does not default to exactly three HTTP attempts")
+        raise SystemExit(f"{path} does not default to exactly six HTTP attempts")
 
 
 def verify_group(group: str) -> None:
@@ -69,9 +73,14 @@ def verify_group(group: str) -> None:
     if group == "typescript":
         verify_retry_predicate(
             generated / "core" / "fetcher" / "requestWithRetries.ts",
-            'response.headers.has("retry-after")',
-            ("statusCode >= 500", "[408, 429]"),
-            r"^\s*const DEFAULT_MAX_RETRIES\s*=\s*2;\s*$",
+            (
+                '    if (response.headers.has("x-request-id")) {\n'
+                '        return response.headers.has("retry-after");\n',
+                "    return [408, 429, 500, 502, 503, 504].includes(response.status);\n",
+                "        if (isRetryableResponse(response)) {\n",
+            ),
+            ("statusCode >= 500",),
+            r"^\s*const DEFAULT_MAX_RETRIES\s*=\s*5;\s*$",
         )
         # Only generated endpoint clients correspond to operations in the spec.
         # Handwritten transfer helpers independently disable payload retries.
@@ -83,9 +92,13 @@ def verify_group(group: str) -> None:
     elif group == "python":
         verify_retry_predicate(
             generated / "core" / "http_client.py",
-            'return "retry-after" in response.headers',
+            (
+                '    if "x-request-id" in response.headers:\n'
+                '        return "retry-after" in response.headers\n',
+                "    return response.status_code in [408, 429, 500, 502, 503, 504]\n",
+            ),
             ("status_code >= 500",),
-            r"^\s*base_max_retries:\s*int\s*=\s*2,\s*$",
+            r"^\s*base_max_retries:\s*int\s*=\s*5,\s*$",
             expected_budgets=2,
         )
         actual = count_token(generated, ".py", "_request_options_with_retries_disabled:")
@@ -98,9 +111,13 @@ def verify_group(group: str) -> None:
         retrier_path = generated / "internal" / "retrier.go"
         verify_retry_predicate(
             retrier_path,
-            'response.Header.Get("Retry-After") != ""',
-            ("http.StatusInternalServerError",),
-            r"^\s*defaultRetryAttempts\s*=\s*3\s*$",
+            (
+                '\tif response.Header.Get("X-Request-Id") != "" {\n'
+                '\t\treturn response.Header.Get("Retry-After") != ""\n',
+                "\tcase http.StatusRequestTimeout,\n",
+            ),
+            ("response.StatusCode >= http.StatusInternalServerError",),
+            r"^\s*defaultRetryAttempts\s*=\s*6\s*$",
         )
         actual = sum(
             len(re.findall(r"\bDisableRetries:[ \t]+true,", path.read_text()))

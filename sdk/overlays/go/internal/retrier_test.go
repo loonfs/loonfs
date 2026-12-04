@@ -13,19 +13,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The server marks a retryable answer with Retry-After. Every other answer is
-// final, whatever its status code.
-func TestRetrierFollowsRetryAfter(t *testing.T) {
+// A response from LoonFS has X-Request-Id, and it is sent again only when it
+// has Retry-After. Any other response, such as one from a proxy or a load
+// balancer, is sent again when its status is 408, 429, 500, 502, 503 or 504.
+func TestRetrierFollowsTheRetryRule(t *testing.T) {
 	tests := []struct {
 		description string
 		statusCodes []int
+		fromLoonFS  bool
 		retryAfter  string
 		wantStatus  int
 		wantCalls   int32
 	}{
 		{
-			description: "a 503 with Retry-After is retried until it succeeds",
+			description: "a LoonFS 503 with Retry-After is retried until it succeeds",
 			statusCodes: []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusOK},
+			fromLoonFS:  true,
 			retryAfter:  "1",
 			wantStatus:  http.StatusOK,
 			wantCalls:   3,
@@ -33,26 +36,47 @@ func TestRetrierFollowsRetryAfter(t *testing.T) {
 		{
 			description: "attempts stop at the cap",
 			statusCodes: []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusServiceUnavailable, http.StatusOK},
+			fromLoonFS:  true,
 			retryAfter:  "1",
 			wantStatus:  http.StatusServiceUnavailable,
 			wantCalls:   3,
 		},
 		{
-			description: "a 503 without Retry-After is final",
+			description: "a LoonFS 503 without Retry-After is final",
 			statusCodes: []int{http.StatusServiceUnavailable, http.StatusOK},
+			fromLoonFS:  true,
 			wantStatus:  http.StatusServiceUnavailable,
 			wantCalls:   1,
 		},
 		{
-			description: "a 429 without Retry-After is final",
-			statusCodes: []int{http.StatusTooManyRequests, http.StatusOK},
-			wantStatus:  http.StatusTooManyRequests,
+			description: "a LoonFS 500 without Retry-After is final",
+			statusCodes: []int{http.StatusInternalServerError, http.StatusOK},
+			fromLoonFS:  true,
+			wantStatus:  http.StatusInternalServerError,
 			wantCalls:   1,
 		},
 		{
-			description: "a 500 without Retry-After is final",
-			statusCodes: []int{http.StatusInternalServerError, http.StatusOK},
-			wantStatus:  http.StatusInternalServerError,
+			description: "another server's 503 is retried",
+			statusCodes: []int{http.StatusServiceUnavailable, http.StatusOK},
+			wantStatus:  http.StatusOK,
+			wantCalls:   2,
+		},
+		{
+			description: "another server's 429 is retried",
+			statusCodes: []int{http.StatusTooManyRequests, http.StatusOK},
+			wantStatus:  http.StatusOK,
+			wantCalls:   2,
+		},
+		{
+			description: "another server's 501 is final",
+			statusCodes: []int{http.StatusNotImplemented, http.StatusOK},
+			wantStatus:  http.StatusNotImplemented,
+			wantCalls:   1,
+		},
+		{
+			description: "another server's 409 is final",
+			statusCodes: []int{http.StatusConflict, http.StatusOK},
+			wantStatus:  http.StatusConflict,
 			wantCalls:   1,
 		},
 	}
@@ -70,6 +94,9 @@ func TestRetrierFollowsRetryAfter(t *testing.T) {
 				status := test.statusCodes[index]
 				if status != http.StatusOK && test.retryAfter != "" {
 					w.Header().Set("Retry-After", test.retryAfter)
+				}
+				if test.fromLoonFS {
+					w.Header().Set("X-Request-Id", "req_test")
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(status)

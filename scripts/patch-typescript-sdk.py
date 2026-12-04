@@ -62,13 +62,26 @@ source = replace_once(
     source,
     "function isRetryableStatusCode(statusCode: number): boolean {\n"
     "    return [408, 429].includes(statusCode) || statusCode >= 500;\n"
-    "}\n\n",
-    "",
+    "}\n",
+    "// A response from LoonFS has the x-request-id header, and it asks for a\n"
+    "// resend with Retry-After. Any other response, such as one from a proxy or a\n"
+    "// load balancer, is resent by its status.\n"
+    "function isRetryableResponse(response: Response): boolean {\n"
+    '    if (response.headers.has("x-request-id")) {\n'
+    '        return response.headers.has("retry-after");\n'
+    "    }\n"
+    "    return [408, 429, 500, 502, 503, 504].includes(response.status);\n"
+    "}\n",
 )
 source = replace_once(
     source,
     "        if (isRetryableStatusCode(response.status)) {\n",
-    '        if (response.headers.has("retry-after")) {\n',
+    "        if (isRetryableResponse(response)) {\n",
+)
+source = replace_once(
+    source,
+    "const DEFAULT_MAX_RETRIES = 2;\n",
+    "const DEFAULT_MAX_RETRIES = 5;\n",
 )
 retry_path.write_text(source)
 
