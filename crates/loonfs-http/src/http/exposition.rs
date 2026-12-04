@@ -7,7 +7,8 @@ mod prometheus;
 use self::caches::{
     render_grep_block_cache, render_grep_worker_block_cache, render_metadata_cache,
 };
-use self::prometheus::{render_snapshot, write_counter, write_gauge};
+pub use self::prometheus::render_metrics_snapshot;
+use self::prometheus::{write_counter, write_gauge};
 use crate::{GrepIndexing, HttpState, RequestLimit};
 use loonfs::PermitCounts;
 use loonfs_grep::GrepPublicationStats;
@@ -26,11 +27,12 @@ pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4";
 /// metadata cache and of grep's caches, the grep steps that are running and
 /// waiting, the process's resident set size on Linux, and the free transfer
 /// slots. A host without grep gets no grep series, because zeros would
-/// suggest an idle cache. A host that serves several states in one process
-/// calls this for each state and combines the texts itself.
+/// suggest an idle cache. The snapshot is the recorder's, so a host whose
+/// states report to one recorder gets the same snapshot from each state, and
+/// renders it once with [`render_metrics_snapshot`].
 pub fn render_metrics(state: &HttpState) -> String {
     let http = state;
-    let mut rendered = render_snapshot(&http.metrics.snapshot());
+    let mut rendered = render_metrics_snapshot(&http.metrics.snapshot());
     render_metadata_cache(&mut rendered, &http.runtime.metadata_cache().stats());
     // A host that doesn't serve grep has no grep cache. Reporting zeros
     // would incorrectly suggest that the cache is idle.

@@ -166,7 +166,7 @@ async fn run_due_steps_closes_an_idle_session_when_the_host_makes_no_round() {
                 .snapshot()
                 .by_name("loonfs.publisher.sessions_open")
                 .find_map(|entry| match entry.value {
-                    MetricValue::Gauge(value) => Some(value),
+                    MetricValue::UpDownCounter(value) => Some(value),
                     _ => None,
                 })
                 .unwrap_or(0)

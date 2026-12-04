@@ -2195,7 +2195,7 @@ async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_co
 /// at every namespace's publisher together, and falls to zero once both
 /// queues are taken.
 #[tokio::test]
-async fn the_queue_depth_gauge_sums_the_queues_of_every_namespace() {
+async fn the_queue_depth_sums_the_queues_of_every_namespace() {
     let temp_dir = tempdir().expect("tempdir");
     let store = Arc::new(BlockingStore::matching(
         LocalFsStore::new(temp_dir.path()).expect("store"),
@@ -2222,8 +2222,13 @@ async fn the_queue_depth_gauge_sums_the_queues_of_every_namespace() {
                 .expect("open namespace"),
         );
     }
-    let queue_depth =
-        || crate::test_support::gauge(&recorder.snapshot(), "loonfs.publisher.queue_depth", &[]);
+    let queue_depth = || {
+        crate::test_support::up_down_counter(
+            &recorder.snapshot(),
+            "loonfs.publisher.queue_depth",
+            &[],
+        )
+    };
 
     // Each namespace's worker takes its first commit and parks at the WAL
     // put, so each namespace's second commit stays in its queue.
@@ -2277,24 +2282,73 @@ async fn the_queue_depth_gauge_sums_the_queues_of_every_namespace() {
     writer.shutdown().await.expect("shutdown");
 }
 
-/// A recorder whose publisher queue depth gauge reads the namespace's
-/// session status each time it is set, as a host's recorder may.
+/// Checks that `loonfs.publisher.sessions_open` reads the open sessions of
+/// every runtime on one recorder, and that a runtime that shuts down, or is
+/// dropped, takes its sessions out of the count.
+#[tokio::test]
+async fn open_sessions_of_runtimes_on_one_recorder_add_up() {
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let sessions_open = || {
+        crate::test_support::up_down_counter(
+            &recorder.snapshot(),
+            "loonfs.publisher.sessions_open",
+            &[],
+        )
+    };
+    let namespace_id = NamespaceId::parse("counted").expect("valid namespace id");
+    let mut runtimes = Vec::new();
+    let mut temp_dirs = Vec::new();
+    for _ in 0..2 {
+        let temp_dir = tempdir().expect("tempdir");
+        let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
+        let writer = test_writer_with_cache(
+            store as SharedStore,
+            MetadataCache::default(),
+            recorder.clone(),
+        )
+        .await;
+        writer
+            .create_namespace(&namespace_id)
+            .await
+            .expect("bootstrap");
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace");
+        runtimes.push((writer, namespace));
+        temp_dirs.push(temp_dir);
+    }
+    assert_eq!(sessions_open(), 2);
+
+    let (first, first_namespace) = runtimes.remove(0);
+    drop(first_namespace);
+    first.shutdown().await.expect("shutdown");
+    assert_eq!(sessions_open(), 1);
+
+    // The second runtime goes away without a shutdown, with its session in
+    // its table.
+    drop(runtimes);
+    assert_eq!(sessions_open(), 0);
+}
+
+/// A recorder whose publisher queue depth counter reads the namespace's
+/// session status each time it changes, as a host's recorder may.
 struct SessionStatusRecorder {
     inner: DefaultMetricsRecorder,
     namespace: Arc<std::sync::Mutex<Option<crate::Namespace<crate::Writable>>>>,
 }
 
-struct SessionStatusGauge {
-    inner: Arc<dyn crate::metrics::GaugeHandle>,
+struct SessionStatusCounter {
+    inner: Arc<dyn crate::metrics::UpDownCounterHandle>,
     namespace: Arc<std::sync::Mutex<Option<crate::Namespace<crate::Writable>>>>,
 }
 
-impl crate::metrics::GaugeHandle for SessionStatusGauge {
-    fn set(&self, value: i64) {
+impl crate::metrics::UpDownCounterHandle for SessionStatusCounter {
+    fn increment(&self, value: i64) {
         if let Some(namespace) = self.namespace.lock().expect("namespace lock").as_ref() {
             let _ = namespace.session_status();
         }
-        self.inner.set(value);
+        self.inner.increment(value);
     }
 }
 
@@ -2314,11 +2368,22 @@ impl crate::metrics::MetricsRecorder for SessionStatusRecorder {
         description: &'static str,
         labels: &[(&'static str, &'static str)],
     ) -> Arc<dyn crate::metrics::GaugeHandle> {
-        let inner = self.inner.register_gauge(name, description, labels);
+        self.inner.register_gauge(name, description, labels)
+    }
+
+    fn register_up_down_counter(
+        &self,
+        name: &'static str,
+        description: &'static str,
+        labels: &[(&'static str, &'static str)],
+    ) -> Arc<dyn crate::metrics::UpDownCounterHandle> {
+        let inner = self
+            .inner
+            .register_up_down_counter(name, description, labels);
         if name != "loonfs.publisher.queue_depth" {
             return inner;
         }
-        Arc::new(SessionStatusGauge {
+        Arc::new(SessionStatusCounter {
             inner,
             namespace: Arc::clone(&self.namespace),
         })

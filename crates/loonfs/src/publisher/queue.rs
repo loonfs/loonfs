@@ -249,12 +249,12 @@ impl NamespacePublisher {
         }
         state.in_flight.insert(request, vec![waiter]);
         self.spawn_worker_if_idle(&mut state);
-        self.count_queued(&mut state);
+        let change = self.count_queued(&mut state);
         // The report runs host code, which may read this session's status,
         // so both locks are released first.
         drop(session);
         drop(state);
-        self.report_queue_depth();
+        self.report_queued(change);
         Ok(AdmittedSubmission {
             queue_depth: queued + 1,
             reason: "new",

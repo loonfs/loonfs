@@ -213,7 +213,7 @@ impl SchedulerServer {
             let open = snapshot
                 .by_name("loonfs.publisher.sessions_open")
                 .find_map(|entry| match entry.value {
-                    MetricValue::Gauge(value) => Some(value),
+                    MetricValue::UpDownCounter(value) => Some(value),
                     _ => None,
                 })
                 .unwrap_or(0);

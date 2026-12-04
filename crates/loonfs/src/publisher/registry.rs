@@ -475,6 +475,8 @@ impl PublisherRegistry {
         if state.closed {
             return Err(CoreError::ShuttingDown);
         }
+        // An open that replaces an ended session leaves the count as it is.
+        let mut replaces = false;
         if let Some(live) = state.sessions.get_mut(namespace_id) {
             match live.publisher.status() {
                 NamespaceSessionStatus::Open => {
@@ -501,6 +503,7 @@ impl PublisherRegistry {
                 NamespaceSessionStatus::Ended(_) => {
                     live.publisher.read_position.clear();
                     state.sessions.remove(namespace_id);
+                    replaces = true;
                 }
             }
         }
@@ -515,14 +518,15 @@ impl PublisherRegistry {
                 session: Arc::downgrade(&session),
             },
         );
-        let sessions = state.sessions.len();
         drop(state);
-        self.shared
-            .context
-            .runtime_core
-            .instruments()
-            .publisher
-            .sessions(sessions);
+        if !replaces {
+            self.shared
+                .context
+                .runtime_core
+                .instruments()
+                .publisher
+                .session_opened();
+        }
         Ok(Entry::Session(session))
     }
 

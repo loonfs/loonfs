@@ -139,9 +139,9 @@ impl NamespacePublisher {
             .pop_front()
             .expect("a queue that the worker found not empty should still have a batch");
         self.reserve_next_publish_slot(&mut state);
-        self.count_queued(&mut state);
+        let change = self.count_queued(&mut state);
         drop(state);
-        self.report_queue_depth();
+        self.report_queued(change);
         batch
     }
 

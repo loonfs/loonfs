@@ -215,6 +215,9 @@ impl<M> LoonFsBuilder<M> {
     /// [`MetadataCache::stats`]. The private execution budget that a runtime
     /// creates without [`Self::execution_budget`] also reports here, and a
     /// budget given to that setting reports to its own recorder instead.
+    ///
+    /// Runtimes that share a recorder report to the same instruments, so
+    /// each instrument reads the total of those runtimes.
     pub fn metrics_recorder(mut self, recorder: Arc<dyn MetricsRecorder>) -> Self {
         self.core.metrics_recorder = Some(recorder);
         self

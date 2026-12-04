@@ -31,7 +31,7 @@ pub(crate) mod usage;
 
 pub use self::error::error_response;
 pub(crate) use self::error::ApiResponseError;
-pub use self::exposition::{render_metrics, METRICS_CONTENT_TYPE};
+pub use self::exposition::{render_metrics, render_metrics_snapshot, METRICS_CONTENT_TYPE};
 pub use self::middleware::{authenticate_routes, observe_routes, panic_message};
 #[cfg(feature = "openapi")]
 pub use self::openapi::openapi_document;

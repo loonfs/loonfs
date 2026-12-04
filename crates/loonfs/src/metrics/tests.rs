@@ -150,60 +150,70 @@ fn a_snapshot_orders_entries_by_name_then_labels() {
     );
 }
 
-/// A gauge that keeps every value set on it, in order.
-#[derive(Default)]
-struct RecordingGauge {
-    values: Mutex<Vec<i64>>,
-}
-
-impl RecordingGauge {
-    fn last(&self) -> Option<i64> {
-        self.values.lock().expect("values lock").last().copied()
-    }
-}
-
-impl GaugeHandle for RecordingGauge {
-    fn set(&self, value: i64) {
-        self.values.lock().expect("values lock").push(value);
-    }
+fn up_down_counter_value(recorder: &DefaultMetricsRecorder, name: &str) -> i64 {
+    crate::test_support::up_down_counter(&recorder.snapshot(), name, &[])
 }
 
 #[test]
-fn a_count_gauge_reports_the_count_after_each_change() {
-    let gauge = Arc::new(RecordingGauge::default());
-    let count = CountGauge::new(Arc::clone(&gauge) as Arc<dyn GaugeHandle>);
+fn an_up_down_counter_reports_the_sum_of_its_changes() {
+    let recorder = DefaultMetricsRecorder::new();
+    let counter = recorder.register_up_down_counter("loonfs.test.open", "Open", &[]);
 
-    count.add(3);
-    count.report();
-    count.sub(1);
-    count.report();
-    count.add(2);
-    count.report();
-    count.sub(4);
-    count.report();
+    counter.increment(5);
+    counter.increment(-2);
 
-    assert_eq!(*gauge.values.lock().expect("values lock"), vec![3, 2, 4, 0]);
+    assert_eq!(
+        recorder
+            .snapshot()
+            .by_name("loonfs.test.open")
+            .next()
+            .expect("entry")
+            .value,
+        MetricValue::UpDownCounter(3)
+    );
 }
 
 #[test]
-fn a_count_gauge_ends_at_zero_after_concurrent_changes_cancel_out() {
-    let gauge = Arc::new(RecordingGauge::default());
-    let count = CountGauge::new(Arc::clone(&gauge) as Arc<dyn GaugeHandle>);
+fn count_shares_of_one_counter_add_up_and_a_dropped_share_takes_its_part_back() {
+    let recorder = DefaultMetricsRecorder::new();
+    let register = || recorder.register_up_down_counter("loonfs.test.open", "Open", &[]);
+    let first = CountShare::new(register());
+    let second = CountShare::new(register());
+    let open = || up_down_counter_value(&recorder, "loonfs.test.open");
+
+    first.add(3);
+    second.add(2);
+    assert_eq!(open(), 5);
+    first.add(-1);
+    assert_eq!(open(), 4);
+    second.set(7);
+    assert_eq!(open(), 9);
+    second.set(7);
+    assert_eq!(open(), 9);
+
+    drop(first);
+    assert_eq!(open(), 7);
+    drop(second);
+    assert_eq!(open(), 0);
+}
+
+#[test]
+fn a_count_share_ends_at_zero_after_concurrent_changes_cancel_out() {
+    let recorder = DefaultMetricsRecorder::new();
+    let count = CountShare::new(recorder.register_up_down_counter("loonfs.test.open", "Open", &[]));
 
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
                 for _ in 0..300 {
                     count.add(1);
-                    count.report();
                 }
                 for _ in 0..300 {
-                    count.sub(1);
-                    count.report();
+                    count.add(-1);
                 }
             });
         }
     });
 
-    assert_eq!(gauge.last(), Some(0));
+    assert_eq!(up_down_counter_value(&recorder, "loonfs.test.open"), 0);
 }

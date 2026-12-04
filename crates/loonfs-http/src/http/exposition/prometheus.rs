@@ -4,14 +4,19 @@
 use loonfs::metrics::{MetricEntry, MetricValue, MetricsSnapshot};
 use std::fmt::Write as _;
 
-/// Renders a snapshot as Prometheus text exposition format 0.0.4.
+/// Renders a recorder's snapshot in the Prometheus text exposition format
+/// 0.0.4, the first part of [`render_metrics`](crate::render_metrics)'s text.
+///
+/// A host whose states report to one recorder renders that recorder's
+/// snapshot once with this function.
 ///
 /// Dotted names become underscored ones, counters take the `_total` suffix
-/// the format expects, and histograms emit cumulative buckets with the
+/// the format expects, an up-down counter is a gauge in the format, and
+/// histograms emit cumulative buckets with the
 /// `+Inf` bucket the format requires. Entries arrive ordered by name and
 /// then labels, so one `# HELP`/`# TYPE` pair per name is enough and the
 /// output is byte-identical for identical readings.
-pub(super) fn render_snapshot(snapshot: &MetricsSnapshot) -> String {
+pub fn render_metrics_snapshot(snapshot: &MetricsSnapshot) -> String {
     let mut rendered = String::new();
     let mut current_name = None;
     for entry in snapshot.all() {
@@ -28,7 +33,7 @@ pub(super) fn render_snapshot(snapshot: &MetricsSnapshot) -> String {
 fn write_metric_header(rendered: &mut String, name: &str, entry: &MetricEntry) {
     let kind = match entry.value {
         MetricValue::Counter(_) => "counter",
-        MetricValue::Gauge(_) => "gauge",
+        MetricValue::Gauge(_) | MetricValue::UpDownCounter(_) => "gauge",
         MetricValue::Histogram { .. } => "histogram",
     };
     let _ = writeln!(rendered, "# HELP {name} {}", escape_help(entry.description));
@@ -40,7 +45,7 @@ fn write_entry(rendered: &mut String, name: &str, entry: &MetricEntry) {
         MetricValue::Counter(value) => {
             let _ = writeln!(rendered, "{name}{} {value}", labels(&entry.labels, None));
         }
-        MetricValue::Gauge(value) => {
+        MetricValue::Gauge(value) | MetricValue::UpDownCounter(value) => {
             let _ = writeln!(rendered, "{name}{} {value}", labels(&entry.labels, None));
         }
         MetricValue::Histogram {

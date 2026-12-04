@@ -2,7 +2,7 @@
 
 use crate::metrics::labels::{LabeledCounters, MetricLabel};
 use crate::metrics::{
-    seconds_from_ms, CountGauge, CounterHandle, GaugeHandle, HistogramHandle, MetricsRecorder,
+    seconds_from_ms, CountShare, CounterHandle, HistogramHandle, MetricsRecorder,
     LATENCY_SECONDS_BOUNDARIES, RESULT_ERROR, RESULT_OK, SMALL_COUNT_BOUNDARIES,
 };
 use std::sync::Arc;
@@ -64,9 +64,12 @@ pub(crate) struct PublisherInstruments {
     write_stop_refusals: Arc<dyn CounterHandle>,
     tail_replays: Arc<dyn CounterHandle>,
     batch_size: Arc<dyn HistogramHandle>,
-    /// The candidates queued at every namespace publisher of the runtime.
-    queued_candidates: CountGauge,
-    sessions_open: Arc<dyn GaugeHandle>,
+    /// The runtime's share of the candidates queued at every namespace
+    /// publisher of every runtime on the recorder.
+    queued_candidates: CountShare,
+    /// The runtime's share of the open writer sessions of every runtime on
+    /// the recorder.
+    sessions_open: CountShare,
     panics: Arc<dyn CounterHandle>,
     sessions_fenced: Arc<dyn CounterHandle>,
     publishes: LabeledCounters<PublishOutcome>,
@@ -124,16 +127,16 @@ impl PublisherInstruments {
                 &[],
                 SMALL_COUNT_BOUNDARIES,
             ),
-            queued_candidates: CountGauge::new(recorder.register_gauge(
+            queued_candidates: CountShare::new(recorder.register_up_down_counter(
                 "loonfs.publisher.queue_depth",
                 "Candidates queued at every namespace publisher and not yet taken",
                 &[],
             )),
-            sessions_open: recorder.register_gauge(
+            sessions_open: CountShare::new(recorder.register_up_down_counter(
                 "loonfs.publisher.sessions_open",
                 "Namespace writer sessions that a handle holds or whose admitted work is still running",
                 &[],
-            ),
+            )),
             panics: recorder.register_counter(
                 "loonfs.publisher.panics",
                 "Publisher tasks that panicked",
@@ -154,26 +157,22 @@ impl PublisherInstruments {
         }
     }
 
-    /// Moves one namespace's share of the queued candidates from `before`
-    /// to `after`. The caller holds the namespace's state lock, so the
-    /// namespace's changes apply in order and the total never falls below
-    /// zero, and reports with [`Self::queue_depth`] once the lock is released.
-    pub(crate) fn move_queued_candidates(&self, before: usize, after: usize) {
-        if after >= before {
-            self.queued_candidates.add(after - before);
-        } else {
-            self.queued_candidates.sub(before - after);
-        }
+    /// Reports a change in the candidates queued at one namespace and not
+    /// yet taken. Changes from different threads reach the counter in any
+    /// order, so a reading can be briefly without a change that is on its
+    /// way.
+    pub(crate) fn queued_candidates(&self, change: i64) {
+        self.queued_candidates.add(change);
     }
 
-    /// Reports the candidates queued at every namespace and not yet taken.
-    pub(crate) fn queue_depth(&self) {
-        self.queued_candidates.report();
+    /// Reports one writer session that entered the runtime's table.
+    pub(crate) fn session_opened(&self) {
+        self.sessions_open.add(1);
     }
 
-    pub(crate) fn sessions(&self, open: usize) {
-        self.sessions_open
-            .set(i64::try_from(open).unwrap_or(i64::MAX));
+    /// Reports one writer session that left the runtime's table.
+    pub(crate) fn session_removed(&self) {
+        self.sessions_open.add(-1);
     }
 
     /// Reports one publisher task that panicked.

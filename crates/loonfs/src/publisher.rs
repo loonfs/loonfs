@@ -278,9 +278,9 @@ struct NamespacePublisherState {
     /// The seq of the newest commit this session published, and `None`
     /// before its first.
     last_published_seq: Option<CommitSeq>,
-    /// The candidates this namespace last added to the runtime's count of
-    /// queued candidates, which [`NamespacePublisher::count_queued`] keeps
-    /// equal to the candidates in `queue`.
+    /// The candidates of this namespace that the queue depth metric counts,
+    /// which [`NamespacePublisher::count_queued`] keeps equal to the
+    /// candidates in `queue`.
     counted_candidates: usize,
 }
 
@@ -435,13 +435,12 @@ impl NamespacePublisher {
         // ends here and becomes the namespace's cached head.
         self.read_position.clear();
         registry.sessions.remove(&self.namespace_id);
-        let sessions = registry.sessions.len();
         drop(registry);
         self.context
             .runtime_core
             .instruments()
             .publisher
-            .sessions(sessions);
+            .session_removed();
     }
 
     /// Whether the table drops the session, which a handle refers to when
@@ -734,27 +733,27 @@ impl NamespacePublisher {
         self.context.runtime_core.instruments().publisher.panic();
     }
 
-    /// Brings this namespace's share of the runtime's count of queued
-    /// candidates up to the candidates in its queue. Call it with the state
-    /// locked after a change to the queue, and call
-    /// [`Self::report_queue_depth`] once the lock is released.
-    pub(super) fn count_queued(&self, state: &mut NamespacePublisherState) {
+    /// Counts the candidates in this namespace's queue, and returns the
+    /// change since the last count. Call it with the state locked after a
+    /// change to the queue, and pass the change to
+    /// [`Self::report_queued`] once the lock is released, because the
+    /// report runs host code.
+    #[must_use = "the queue depth metric misses a change that isn't reported"]
+    pub(super) fn count_queued(&self, state: &mut NamespacePublisherState) -> i64 {
         let queued = queue::queued_candidates(state);
-        self.context
-            .runtime_core
-            .instruments()
-            .publisher
-            .move_queued_candidates(state.counted_candidates, queued);
+        let change = i64::try_from(queued).unwrap_or(i64::MAX)
+            - i64::try_from(state.counted_candidates).unwrap_or(i64::MAX);
         state.counted_candidates = queued;
+        change
     }
 
-    /// Reports the candidates queued at every namespace of the runtime.
-    pub(super) fn report_queue_depth(&self) {
+    /// Reports a change that [`Self::count_queued`] returned.
+    pub(super) fn report_queued(&self, change: i64) {
         self.context
             .runtime_core
             .instruments()
             .publisher
-            .queue_depth();
+            .queued_candidates(change);
     }
 
     pub(super) fn elapsed_ms_since(&self, started_at_ms: u64) -> u64 {

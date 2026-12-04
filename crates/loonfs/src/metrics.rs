@@ -22,7 +22,7 @@ pub(crate) use object_store::fan_out_object_store_recorder;
 pub(crate) use runtime::{ReadHeadSource, RuntimeInstruments};
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 /// `result` label for a successful operation.
@@ -58,6 +58,11 @@ pub(crate) fn seconds_from_ms(milliseconds: u64) -> f64 {
 ///
 /// Static names and labels prevent unbounded runtime values from increasing
 /// metric cardinality.
+///
+/// Several runtimes may report to one recorder. A count that each of them
+/// has a part of is an up-down counter, which every runtime changes by its
+/// own part, so the counter reads their sum. A gauge is the value of one
+/// object, and two objects that set one gauge overwrite each other.
 pub trait MetricsRecorder: Send + Sync + 'static {
     /// Registers a monotonically increasing count.
     fn register_counter(
@@ -67,13 +72,21 @@ pub trait MetricsRecorder: Send + Sync + 'static {
         labels: &[(&'static str, &'static str)],
     ) -> Arc<dyn CounterHandle>;
 
-    /// Registers a value that rises and falls.
+    /// Registers a value that its one owner sets.
     fn register_gauge(
         &self,
         name: &'static str,
         description: &'static str,
         labels: &[(&'static str, &'static str)],
     ) -> Arc<dyn GaugeHandle>;
+
+    /// Registers a count that rises and falls by the changes reported to it.
+    fn register_up_down_counter(
+        &self,
+        name: &'static str,
+        description: &'static str,
+        labels: &[(&'static str, &'static str)],
+    ) -> Arc<dyn UpDownCounterHandle>;
 
     /// Registers a distribution over `boundaries`, which are inclusive
     /// bucket upper bounds in ascending order.
@@ -98,49 +111,67 @@ pub trait GaugeHandle: Send + Sync {
     fn set(&self, value: i64);
 }
 
-/// A count that several threads change, and the gauge that reports it.
-///
-/// A change and its report are separate calls, so a count changed under a
-/// lock is reported after the lock is released, because the gauge is caller
-/// code. A report that races a concurrent change repeats until the gauge
-/// shows the count, so the gauge never stays behind the count once changes
-/// stop.
-pub(crate) struct CountGauge {
-    count: AtomicUsize,
-    gauge: Arc<dyn GaugeHandle>,
+/// A registered up-down counter.
+pub trait UpDownCounterHandle: Send + Sync {
+    /// Adds `value`, which may be negative, to the count.
+    fn increment(&self, value: i64);
 }
 
-impl CountGauge {
-    /// Creates a count of zero reported to `gauge`.
-    pub(crate) fn new(gauge: Arc<dyn GaugeHandle>) -> Self {
+/// One owner's share of a count that several owners report to one up-down
+/// counter, such as one runtime's open sessions among those of every runtime
+/// on a recorder.
+///
+/// The counter reads the sum of the shares. Dropping a share subtracts what
+/// is left of it, so an owner that goes away takes its part out of the sum.
+///
+/// The counter is caller code, so call [`Self::add`] and [`Self::set`]
+/// without a lock that the counter's code could take.
+pub struct CountShare {
+    share: AtomicI64,
+    counter: Arc<dyn UpDownCounterHandle>,
+}
+
+impl CountShare {
+    /// Creates a share of zero of `counter`.
+    pub fn new(counter: Arc<dyn UpDownCounterHandle>) -> Self {
         Self {
-            count: AtomicUsize::new(0),
-            gauge,
+            share: AtomicI64::new(0),
+            counter,
         }
     }
 
-    /// Adds `value` to the count.
-    pub(crate) fn add(&self, value: usize) {
-        self.count.fetch_add(value, Ordering::SeqCst);
-    }
-
-    /// Subtracts `value` from the count.
-    pub(crate) fn sub(&self, value: usize) {
-        self.count.fetch_sub(value, Ordering::SeqCst);
-    }
-
-    /// Sets the gauge to the count, and sets it again while the count moved
-    /// between the read and the set.
-    pub(crate) fn report(&self) {
-        let mut reported = self.count.load(Ordering::SeqCst);
-        loop {
-            self.gauge.set(i64::try_from(reported).unwrap_or(i64::MAX));
-            let now = self.count.load(Ordering::SeqCst);
-            if now == reported {
-                return;
-            }
-            reported = now;
+    /// Adds `change`, which may be negative, to the share and to the counter.
+    pub fn add(&self, change: i64) {
+        if change != 0 {
+            self.share.fetch_add(change, Ordering::Relaxed);
+            self.counter.increment(change);
         }
+    }
+
+    /// Moves the share to `value`, and the counter by the difference.
+    pub fn set(&self, value: i64) {
+        let before = self.share.swap(value, Ordering::Relaxed);
+        if value != before {
+            self.counter.increment(value - before);
+        }
+    }
+}
+
+impl Drop for CountShare {
+    fn drop(&mut self) {
+        let left = *self.share.get_mut();
+        if left != 0 {
+            self.counter.increment(-left);
+        }
+    }
+}
+
+impl std::fmt::Debug for CountShare {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CountShare")
+            .field("share", &self.share)
+            .finish_non_exhaustive()
     }
 }
 
@@ -177,6 +208,15 @@ impl MetricsRecorder for NoopMetricsRecorder {
         Arc::clone(&NOOP_GAUGE)
     }
 
+    fn register_up_down_counter(
+        &self,
+        _name: &'static str,
+        _description: &'static str,
+        _labels: &[(&'static str, &'static str)],
+    ) -> Arc<dyn UpDownCounterHandle> {
+        Arc::clone(&NOOP_UP_DOWN_COUNTER)
+    }
+
     fn register_histogram(
         &self,
         _name: &'static str,
@@ -191,6 +231,8 @@ impl MetricsRecorder for NoopMetricsRecorder {
 /// The handles that every registration with [`NoopMetricsRecorder`] returns.
 static NOOP_COUNTER: LazyLock<Arc<dyn CounterHandle>> = LazyLock::new(|| Arc::new(NoopInstrument));
 static NOOP_GAUGE: LazyLock<Arc<dyn GaugeHandle>> = LazyLock::new(|| Arc::new(NoopInstrument));
+static NOOP_UP_DOWN_COUNTER: LazyLock<Arc<dyn UpDownCounterHandle>> =
+    LazyLock::new(|| Arc::new(NoopInstrument));
 static NOOP_HISTOGRAM: LazyLock<Arc<dyn HistogramHandle>> =
     LazyLock::new(|| Arc::new(NoopInstrument));
 
@@ -202,6 +244,10 @@ impl CounterHandle for NoopInstrument {
 
 impl GaugeHandle for NoopInstrument {
     fn set(&self, _value: i64) {}
+}
+
+impl UpDownCounterHandle for NoopInstrument {
+    fn increment(&self, _value: i64) {}
 }
 
 impl HistogramHandle for NoopInstrument {
@@ -236,6 +282,7 @@ pub struct DefaultMetricsRecorder {
 enum RegisteredInstrument {
     Counter(Arc<CounterValue>),
     Gauge(Arc<GaugeValue>),
+    UpDownCounter(Arc<UpDownCounterValue>),
     Histogram(Arc<HistogramValue>),
 }
 
@@ -311,6 +358,13 @@ impl RegisteredInstrument {
         }
     }
 
+    fn up_down_counter(self) -> Option<Arc<UpDownCounterValue>> {
+        match self {
+            Self::UpDownCounter(counter) => Some(counter),
+            _ => None,
+        }
+    }
+
     fn histogram(self) -> Option<Arc<HistogramValue>> {
         match self {
             Self::Histogram(histogram) => Some(histogram),
@@ -322,6 +376,7 @@ impl RegisteredInstrument {
         match self {
             Self::Counter(_) => "counter",
             Self::Gauge(_) => "gauge",
+            Self::UpDownCounter(_) => "up-down counter",
             Self::Histogram(_) => "histogram",
         }
     }
@@ -330,6 +385,7 @@ impl RegisteredInstrument {
         match self {
             Self::Counter(counter) => counter.description,
             Self::Gauge(gauge) => gauge.description,
+            Self::UpDownCounter(counter) => counter.description,
             Self::Histogram(histogram) => histogram.description,
         }
     }
@@ -338,6 +394,9 @@ impl RegisteredInstrument {
         match self {
             Self::Counter(counter) => MetricValue::Counter(counter.value.load(Ordering::Relaxed)),
             Self::Gauge(gauge) => MetricValue::Gauge(gauge.value.load(Ordering::Relaxed)),
+            Self::UpDownCounter(counter) => {
+                MetricValue::UpDownCounter(counter.value.load(Ordering::Relaxed))
+            }
             Self::Histogram(histogram) => histogram.value(),
         }
     }
@@ -365,6 +424,19 @@ impl MetricsRecorder for DefaultMetricsRecorder {
         let fresh = RegisteredInstrument::Gauge(Arc::new(GaugeValue::new(description)));
         self.register(name, labels, fresh)
             .gauge()
+            .expect("`register` checked the instrument's kind")
+    }
+
+    fn register_up_down_counter(
+        &self,
+        name: &'static str,
+        description: &'static str,
+        labels: &[(&'static str, &'static str)],
+    ) -> Arc<dyn UpDownCounterHandle> {
+        let fresh =
+            RegisteredInstrument::UpDownCounter(Arc::new(UpDownCounterValue::new(description)));
+        self.register(name, labels, fresh)
+            .up_down_counter()
             .expect("`register` checked the instrument's kind")
     }
 
@@ -422,6 +494,27 @@ impl GaugeValue {
 impl GaugeHandle for GaugeValue {
     fn set(&self, value: i64) {
         self.value.store(value, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct UpDownCounterValue {
+    description: &'static str,
+    value: AtomicI64,
+}
+
+impl UpDownCounterValue {
+    fn new(description: &'static str) -> Self {
+        Self {
+            description,
+            value: AtomicI64::new(0),
+        }
+    }
+}
+
+impl UpDownCounterHandle for UpDownCounterValue {
+    fn increment(&self, value: i64) {
+        self.value.fetch_add(value, Ordering::Relaxed);
     }
 }
 
@@ -493,8 +586,10 @@ impl HistogramHandle for HistogramValue {
 pub enum MetricValue {
     /// A monotonically increasing count.
     Counter(u64),
-    /// A value that rises and falls.
+    /// A value that its one owner sets.
     Gauge(i64),
+    /// A count that rises and falls by the changes reported to it.
+    UpDownCounter(i64),
     /// A fixed-boundary distribution.
     Histogram {
         /// Inclusive bucket upper bounds, ascending.

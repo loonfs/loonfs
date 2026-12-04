@@ -238,6 +238,14 @@ pub fn gauge(snapshot: &MetricsSnapshot, name: &str, labels: &[(&str, &str)]) ->
     }
 }
 
+/// Returns the up-down counter `name` with exactly `labels` in `snapshot`.
+pub fn up_down_counter(snapshot: &MetricsSnapshot, name: &str, labels: &[(&str, &str)]) -> i64 {
+    match entry(snapshot, name, labels).value {
+        MetricValue::UpDownCounter(value) => value,
+        ref other => panic!("expected `{name}` to be an up-down counter, found {other:?}"),
+    }
+}
+
 /// Returns how many observations the histogram `name` holds over all its
 /// label sets in `snapshot`, or 0 if `name` is not registered.
 pub fn histogram_count(snapshot: &MetricsSnapshot, name: &str) -> u64 {
