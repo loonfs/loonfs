@@ -1280,7 +1280,9 @@ Namespace creation addresses namespaces directly by ID (v0 has no namespace alia
   "created_by": "usr_8f3c",
   "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
   "head_seq": 0,
-  "retention_floor_seq": 0
+  "retention_floor_seq": 0,
+  "activity": {"content_bytes": 0, "file_revisions": 0, "mutations": 0},
+  "inode_count": 0
 }
 ```
 
@@ -1312,13 +1314,13 @@ A retry with the same ID and matching options finishes an initializing namespace
 
 `GET /v0/namespaces?limit=100&cursor=...&include_deleted=true` lists namespaces in object-key order, returning each item as the same `NamespaceMetadata` object returned by `GET /v0/namespaces/{ns}`, along with `next_cursor` when another page remains.
 
-By default, the listing leaves out deleted namespaces. With `include_deleted=true`, it also lists each deleted namespace, with the fields that the namespace had when it was deleted and the time of the deletion (`deleted_at_ms`). A deleted namespace's item is the same before and after its [retirement](format.md#95-retirement), because retirement copies the tombstone's fields into the namespace's manifest boundary. Every other request to a deleted namespace, `GET /v0/namespaces/{ns}` included, returns `410 namespace_deleted`. For example, this page lists the active namespace `demo` and the deleted namespace `draft`:
+By default, the listing leaves out deleted namespaces. With `include_deleted=true`, it also lists each deleted namespace, with the fields that the namespace had when it was deleted and the time of the deletion (`deleted_at_ms`). A deletion folds the namespace's WAL tail first, so a deleted namespace's `activity` and `inode_count` include every commit before the deletion. A deleted namespace's item is the same before and after its [retirement](format.md#95-retirement), because retirement copies the tombstone's fields into the namespace's manifest boundary. Every other request to a deleted namespace, `GET /v0/namespaces/{ns}` included, returns `410 namespace_deleted`. For example, this page lists the active namespace `demo` and the deleted namespace `draft`:
 
 ```json
 {
   "namespaces": [
-    {"namespace_id": "demo", "created_at_ms": 1752623000000, "created_by": "usr_8f3c", "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x", "head_seq": 418, "retention_floor_seq": 0},
-    {"namespace_id": "draft", "created_at_ms": 1752700000000, "created_by": "usr_8f3c", "pool_id": "pool_7h2m9kq4xw1c0bz5trnp8e3vfy", "head_seq": 12, "retention_floor_seq": 0, "deleted_at_ms": 1752800000000}
+    {"namespace_id": "demo", "created_at_ms": 1752623000000, "created_by": "usr_8f3c", "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x", "head_seq": 418, "retention_floor_seq": 0, "activity": {"content_bytes": 73400320, "file_revisions": 1920, "mutations": 2511}, "inode_count": 1304},
+    {"namespace_id": "draft", "created_at_ms": 1752700000000, "created_by": "usr_8f3c", "pool_id": "pool_7h2m9kq4xw1c0bz5trnp8e3vfy", "head_seq": 12, "retention_floor_seq": 0, "activity": {"content_bytes": 20480, "file_revisions": 9, "mutations": 12}, "inode_count": 7, "deleted_at_ms": 1752800000000}
   ]
 }
 ```
@@ -1346,7 +1348,13 @@ Returns the metadata of one namespace without listing all namespaces. A missing 
   "created_by": "usr_8f3c",
   "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
   "head_seq": 418,
-  "retention_floor_seq": 120
+  "retention_floor_seq": 120,
+  "activity": {
+    "content_bytes": 73400320,
+    "file_revisions": 1920,
+    "mutations": 2511
+  },
+  "inode_count": 1304
 }
 ```
 
@@ -1362,6 +1370,8 @@ Returns the metadata of one namespace without listing all namespaces. A missing 
 | `head_seq` | Current visible commit sequence. |
 | `retention_floor_seq` | Current retention floor. Change-feed requests with `after_seq >= retention_floor_seq` succeed. |
 | `retention_window_ms` | Present only when set. The namespace's [retention window](glossary.md#retention-window) in milliseconds (at least the 24-hour [grace window](glossary.md#grace-window)). |
+| `activity` | The activity committed in the namespace, as three counters: `content_bytes` (the bytes of the committed file revisions), `file_revisions` (the number of committed file revisions), and `mutations` (the number of committed operations). Each counter is an integer from 0 through 9007199254740991 that starts at 0 and doesn't decrease, and a fork's counters start at 0 ([Statistics](format.md#74-statistics)). The counters are as of the namespace's last fold, so commits that aren't folded yet aren't counted. |
+| `inode_count` | The number of files and directories with a stored inode record, including a deleted file or directory whose rows a base compaction hasn't removed yet. The implicit root of a namespace with no inode row counts as 0. The count is as of the namespace's last fold, so commits that aren't folded yet aren't counted. |
 | `deleted_at_ms` | Present only on a deleted namespace, which only [Listing namespaces](#listing-namespaces) with `include_deleted=true` returns. The time the namespace was deleted, in Unix milliseconds. |
 
 A newly created namespace starts with no access rows, so requests with principals have no rights until the application installs initial administrators via `update_access` on `/` in the service context ([`POST /commits`](#68-post-commits)). Create requests can pass `retention_window_ms` (values under 24 hours, including 0, return `invalid_request` with `param` `/retention_window_ms`). When omitted, the server applies its default window if it has one. Later `retention_window` jobs can update or clear it ([Retention jobs](#retention-jobs)), and forks copy their source's window.
@@ -1423,7 +1433,7 @@ When an `eventual` request supplies a sequence learned from a fresher read (a li
 
 #### Namespace statistics
 
-In the embedded runtime, `NamespaceStore::load_statistics` and `NamespaceStore::load_snapshot_statistics` return `NamespaceStatistics` as of a manifest's folded head (excluding newer WAL commits). The observation includes the manifest reference, creation time, lifecycle status, folded WAL number, activity counters (starting at 0, integers from 0 through 9007199254740991, comparable only within the same namespace), referenced inode and metadata totals, and any fork basis ([Statistics](format.md#74-statistics)).
+In the embedded runtime, `NamespaceStore::load_statistics` and `NamespaceStore::load_snapshot_statistics` return `NamespaceStatistics` as of a manifest's folded head (excluding newer WAL commits). The observation includes the manifest reference, creation time, lifecycle status, folded WAL number, activity counters (starting at 0, integers from 0 through 9007199254740991, comparable only within the same namespace), referenced inode and metadata totals, and any fork basis ([Statistics](format.md#74-statistics)). The HTTP API returns two of these values in `NamespaceMetadata`: `activity` and `inode_count` of the current manifest. The other values are returned only by the embedded runtime.
 
 ### 6.3 `DELETE /v0/namespaces/{ns}`
 
@@ -2556,7 +2566,9 @@ Loonfs-Context: service
   },
   "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
   "head_seq": 418,
-  "retention_floor_seq": 418
+  "retention_floor_seq": 418,
+  "activity": {"content_bytes": 0, "file_revisions": 0, "mutations": 0},
+  "inode_count": 1304
 }
 ```
 
@@ -2807,7 +2819,9 @@ Loonfs-Context: service
   },
   "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
   "head_seq": 431,
-  "retention_floor_seq": 431
+  "retention_floor_seq": 431,
+  "activity": {"content_bytes": 0, "file_revisions": 0, "mutations": 0},
+  "inode_count": 1310
 }
 ```
 
@@ -2876,7 +2890,9 @@ Loonfs-Context: service
     },
     "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
     "head_seq": 432,
-    "retention_floor_seq": 431
+    "retention_floor_seq": 431,
+    "activity": {"content_bytes": 0, "file_revisions": 0, "mutations": 0},
+    "inode_count": 1310
   },
   "commit": {
     "namespace_id": "demo-branch-2",

@@ -1,5 +1,6 @@
 //! Namespace requests and responses for the v0 HTTP API.
 
+use crate::manifest::ManifestActivity;
 use crate::{ActorId, CommitSeq, ManifestNo, NamespaceId, PoolId, RetentionWindow, SnapshotId};
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +77,15 @@ pub struct NamespaceMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub retention_window_ms: Option<u64>,
+    /// The activity committed in the namespace: the bytes of the file revisions, the number of
+    /// file revisions, and the number of mutations. The counters are as of the namespace's last
+    /// fold, so commits that aren't folded yet aren't counted. A fork's counters start at 0.
+    pub activity: NamespaceActivity,
+    /// The number of files and directories with a stored inode record, including a deleted file
+    /// or directory whose rows a base compaction hasn't removed yet. The implicit root of a
+    /// namespace with no inode row counts as 0. The count is as of the namespace's last fold, so
+    /// commits that aren't folded yet aren't counted.
+    pub inode_count: u64,
     /// The time the namespace was deleted, in Unix milliseconds. Only a deleted namespace has this
     /// field, and only the namespace listing returns a deleted namespace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -96,6 +106,29 @@ pub struct ListNamespacesResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub next_cursor: Option<String>,
+}
+
+/// The activity committed in one namespace, as counters that start at 0 and don't decrease.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct NamespaceActivity {
+    /// The bytes of every committed file revision. A revision that appends to a file counts the
+    /// bytes that it appends.
+    pub content_bytes: u64,
+    /// The number of committed file revisions, including empty revisions.
+    pub file_revisions: u64,
+    /// The number of committed operations.
+    pub mutations: u64,
+}
+
+impl From<ManifestActivity> for NamespaceActivity {
+    fn from(activity: ManifestActivity) -> Self {
+        Self {
+            content_bytes: activity.content_bytes.get(),
+            file_revisions: activity.file_revisions.get(),
+            mutations: activity.mutations.get(),
+        }
+    }
 }
 
 /// The parent namespace and sequence that a forked namespace started from.
@@ -177,9 +210,8 @@ pub struct DeleteNamespaceResponse {
 mod tests {
     use super::*;
 
-    #[test]
-    fn namespace_wire_shape_has_only_core_state() {
-        let namespace = NamespaceMetadata {
+    fn sample_namespace() -> NamespaceMetadata {
+        NamespaceMetadata {
             namespace_id: NamespaceId::parse("demo").expect("namespace id"),
             created_at_ms: 1_000,
             created_by: crate::ActorId::parse("test").expect("actor"),
@@ -188,19 +220,55 @@ mod tests {
             head_seq: CommitSeq(11),
             retention_floor_seq: CommitSeq(4),
             retention_window_ms: None,
+            activity: NamespaceActivity {
+                content_bytes: 4_096,
+                file_revisions: 3,
+                mutations: 5,
+            },
+            inode_count: 7,
             deleted_at_ms: None,
-        };
+        }
+    }
+
+    fn sample_namespace_wire() -> serde_json::Value {
+        serde_json::json!({
+            "namespace_id": "demo",
+            "created_at_ms": 1000,
+            "created_by": "test",
+            "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
+            "head_seq": 11,
+            "retention_floor_seq": 4,
+            "activity": {
+                "content_bytes": 4096,
+                "file_revisions": 3,
+                "mutations": 5
+            },
+            "inode_count": 7
+        })
+    }
+
+    #[test]
+    fn namespace_wire_shape_has_core_state_activity_and_inode_count() {
+        let namespace = sample_namespace();
         assert_eq!(
             serde_json::to_value(namespace.clone()).expect("serialize namespace"),
-            serde_json::json!({
-                "namespace_id": "demo",
-                "created_at_ms": 1000,
-                "created_by": "test",
-                "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
-                "head_seq": 11,
-                "retention_floor_seq": 4
-            })
+            sample_namespace_wire()
         );
+        for field in ["activity", "inode_count"] {
+            let mut wire = sample_namespace_wire();
+            wire.as_object_mut()
+                .expect("an object")
+                .remove(field)
+                .expect("a field of the sample");
+            let error = serde_json::from_value::<NamespaceMetadata>(wire)
+                .expect_err("namespace metadata without a required field");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("missing field `{field}`")),
+                "{field}: {error}"
+            );
+        }
         let windowed = NamespaceMetadata {
             retention_window_ms: Some(86_400_000),
             ..namespace.clone()
@@ -214,14 +282,7 @@ mod tests {
 
     #[test]
     fn only_a_deleted_namespace_has_deleted_at_ms_on_the_wire() {
-        let active = serde_json::json!({
-            "namespace_id": "demo",
-            "created_at_ms": 1000,
-            "created_by": "test",
-            "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
-            "head_seq": 11,
-            "retention_floor_seq": 4
-        });
+        let active = sample_namespace_wire();
         let mut deleted = active.clone();
         deleted["deleted_at_ms"] = serde_json::json!(2000);
         for (wire, deleted_at_ms) in [(active, None), (deleted, Some(2_000))] {
@@ -237,17 +298,7 @@ mod tests {
 
     #[test]
     fn a_namespace_listing_includes_next_cursor_only_when_another_page_exists() {
-        let namespace = NamespaceMetadata {
-            namespace_id: NamespaceId::parse("demo").expect("namespace id"),
-            created_at_ms: 1_000,
-            created_by: crate::ActorId::parse("test").expect("actor"),
-            fork_basis: None,
-            pool_id: crate::PoolId::parse("pool_3s0drmj8em84yb4mnetqkz2j0x").expect("pool id"),
-            head_seq: CommitSeq(11),
-            retention_floor_seq: CommitSeq(4),
-            retention_window_ms: None,
-            deleted_at_ms: None,
-        };
+        let namespace = sample_namespace();
         let last_page = ListNamespacesResponse {
             namespaces: vec![namespace.clone()],
             next_cursor: None,

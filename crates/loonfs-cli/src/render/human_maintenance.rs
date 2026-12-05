@@ -28,13 +28,18 @@ pub(super) fn human_current(profile: &str, namespace: Option<&str>) -> String {
 pub(super) fn human_namespace_status(namespace: &NamespaceMetadata) -> String {
     format!(
         "{} @ seq {} (retention floor {})\ncreated_by: {}\n\
-         retention_window_ms: {}\npool: {}",
+         retention_window_ms: {}\npool: {}\ninode_count: {}\ncontent_bytes: {}\n\
+         file_revisions: {}\nmutations: {}",
         namespace.namespace_id,
         namespace.head_seq.0,
         namespace.retention_floor_seq.0,
         namespace.created_by,
         optional_ms(namespace.retention_window_ms),
         namespace.pool_id,
+        namespace.inode_count,
+        namespace.activity.content_bytes,
+        namespace.activity.file_revisions,
+        namespace.activity.mutations,
     )
 }
 

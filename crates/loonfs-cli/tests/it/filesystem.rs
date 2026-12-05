@@ -1134,7 +1134,11 @@ fn embedded_profile_namespace_fork_reads_shared_content_and_diverges() {
             },
             "pool_id": json_data(&fork)["pool_id"],
             "head_seq": 1,
-            "retention_floor_seq": 1
+            "retention_floor_seq": 1,
+            // The fork has no activity of its own, and it has the inode rows
+            // of its source: the root, `/docs` and the file.
+            "activity": {"content_bytes": 0, "file_revisions": 0, "mutations": 0},
+            "inode_count": 3
         })
     );
 

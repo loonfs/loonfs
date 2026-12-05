@@ -115,7 +115,11 @@ async fn deleted_namespace_uses_its_deletion_clock_without_publishing_a_manifest
     assert_eq!(
         boundary_of(&store, &namespace_id).await,
         Some(ManifestBoundary::Retired(Box::new(
-            before.payload().retired_namespace().expect("a tombstone")
+            before
+                .payload()
+                .retired_namespace()
+                .expect("inode count")
+                .expect("a tombstone")
         )))
     );
     assert!(store
@@ -126,9 +130,10 @@ async fn deleted_namespace_uses_its_deletion_clock_without_publishing_a_manifest
 }
 
 /// Checks that the retired boundary of a namespace with a retention window
-/// keeps the tombstone's fields, and that the deleted namespace's metadata is
-/// the same from the tombstone and from the retired boundary. An active
-/// namespace has no deleted metadata.
+/// and a committed file keeps the tombstone's fields, its activity and inode
+/// count included, and that the deleted namespace's metadata is the same from
+/// the tombstone and from the retired boundary. An active namespace has no
+/// deleted metadata.
 #[tokio::test]
 async fn a_retired_boundary_keeps_the_tombstone_fields_of_a_namespace_with_a_window() {
     let directory = tempdir().expect("directory");
@@ -144,6 +149,7 @@ async fn a_retired_boundary_keeps_the_tombstone_fields_of_a_namespace_with_a_win
         .await
         .expect("create");
     write_test_file(&fixture, "/kept.txt", "kept").await;
+    fixture.folded_manifest().await.expect("fold");
     assert_eq!(deleted_metadata(&store, &namespace_id).await, None);
     let active = crate::test_support::namespace_store(&store, &namespace_id)
         .load_metadata()
@@ -151,6 +157,10 @@ async fn a_retired_boundary_keeps_the_tombstone_fields_of_a_namespace_with_a_win
         .expect("metadata");
     assert_eq!(active.retention_window_ms, Some(2 * GC_GRACE_WINDOW_MS));
     assert!(active.head_seq > created.head_seq);
+    // The root and the file each have an inode row.
+    assert_eq!(active.inode_count, 2);
+    assert_eq!(active.activity.file_revisions, 1);
+    assert_eq!(active.activity.content_bytes, 5);
 
     fixture
         .engine()
@@ -167,7 +177,12 @@ async fn a_retired_boundary_keeps_the_tombstone_fields_of_a_namespace_with_a_win
     let retired = tombstone
         .payload()
         .retired_namespace()
+        .expect("inode count")
         .expect("a tombstone");
+    assert_eq!(
+        (retired.activity.into(), retired.inode_count),
+        (active.activity, active.inode_count)
+    );
     let from_tombstone = deleted_metadata(&store, &namespace_id)
         .await
         .expect("the tombstone's metadata");
@@ -248,8 +263,15 @@ async fn retired_fork_reclaims_without_reading_inherited_segments() {
         .await
         .expect("target tombstone");
     let payload = tombstone.payload();
-    let retired = payload.retired_namespace().expect("a tombstone");
+    let retired = payload
+        .retired_namespace()
+        .expect("inode count")
+        .expect("a tombstone");
     assert!(retired.fork_basis.is_some());
+    // The fork's write is its own activity, and its inode rows include the
+    // source's rows that the fork lists.
+    assert_eq!(retired.activity.file_revisions.get(), 1);
+    assert!(retired.inode_count > 0);
     let from_tombstone = deleted_metadata(&inner, &target)
         .await
         .expect("the tombstone's metadata");

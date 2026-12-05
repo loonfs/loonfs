@@ -14,7 +14,7 @@ A numbered, immutable object describing a namespace: its identity and status (`i
 
 ### Manifest boundary
 
-A small control object (`namespaces/{namespace_id}/boundary.json`) storing either a manifest number or the terminal state `retired`, which also records a copy of the namespace tombstone's fields. Every manifest numbered at or below the boundary is dead (no process publishes there or treats it as newest, even if a snapshot or pending GC still keeps the object on disk).
+A small control object (`namespaces/{namespace_id}/boundary.json`) storing either a manifest number or the terminal state `retired`, which also records a copy of the namespace tombstone's fields and the tombstone's inode count. Every manifest numbered at or below the boundary is dead (no process publishes there or treats it as newest, even if a snapshot or pending GC still keeps the object on disk).
 
 Only a namespace [collection](#collection) raises the boundary, right before deleting old manifests, and [namespace retirement](#namespace-retirement) raises it to `retired` (which sorts above every manifest number and is never deleted, preserving the tombstone of the namespace ID). Cold readers list manifests strictly above the boundary and re-read it after loading, while publishers and cached readers re-check it to discard obsolete state. See [Resolving the metadata basis](format.md#41-resolving-the-metadata-basis) and [One complete collection](format.md#111-one-complete-collection).
 

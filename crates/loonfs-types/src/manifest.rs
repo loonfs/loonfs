@@ -377,6 +377,19 @@ pub struct NamespaceManifestPayload {
     pub extensions: BTreeMap<ExtensionName, ExtensionEntry>,
 }
 
+/// The sum of `row_count` over a manifest's `inodes` segments is above
+/// `u64::MAX`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InodeCountOverflowError;
+
+impl fmt::Display for InodeCountOverflowError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("inode count overflow")
+    }
+}
+
+impl std::error::Error for InodeCountOverflowError {}
+
 /// A manifest breaks a rule of the namespace's manifest chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestChainError {
@@ -407,11 +420,24 @@ impl NamespaceManifestPayload {
             .unwrap_or(self.head_seq)
     }
 
+    /// Returns the sum of `row_count` over the manifest's `inodes` segments
+    /// (format spec, "Statistics").
+    pub fn inode_count(&self) -> Result<u64, InodeCountOverflowError> {
+        self.runs
+            .iter()
+            .flat_map(|run| &run.segments)
+            .filter(|segment| segment.family == MetadataRowFamily::Inodes)
+            .try_fold(0_u64, |count, segment| count.checked_add(segment.row_count))
+            .ok_or(InodeCountOverflowError)
+    }
+
     /// Returns the fields that retirement copies into the boundary for a
     /// tombstone, and `None` for a manifest of any other status.
-    pub fn retired_namespace(&self) -> Option<RetiredNamespace> {
-        let deleted_at_ms = self.status.deleted_at_ms()?;
-        Some(RetiredNamespace {
+    pub fn retired_namespace(&self) -> Result<Option<RetiredNamespace>, InodeCountOverflowError> {
+        let Some(deleted_at_ms) = self.status.deleted_at_ms() else {
+            return Ok(None);
+        };
+        Ok(Some(RetiredNamespace {
             created_at_ms: self.created_at_ms,
             created_by: self.created_by.clone(),
             retention_window_ms: self.retention_window_ms,
@@ -419,8 +445,10 @@ impl NamespaceManifestPayload {
             pool_id: self.pool_id.clone(),
             head_seq: self.head_seq,
             retention_floor_seq: self.retention_floor_seq,
+            activity: self.activity,
+            inode_count: self.inode_count()?,
             deleted_at_ms,
-        })
+        }))
     }
 
     /// Constructs manifest 1 of a namespace without a source, with the status

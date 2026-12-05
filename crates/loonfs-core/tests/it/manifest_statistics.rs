@@ -46,10 +46,7 @@ async fn a_folds_activity_counts_each_commit_once_and_reads_use_only_manifests()
             MetadataRowFamily::ALL.len()
         );
         assert!(initial.segments_by_family.values().all(|count| *count == 0));
-        assert_eq!(
-            (initial.inode_record_count, initial.metadata_stored_bytes),
-            (0, 0)
-        );
+        assert_eq!((initial.inode_count, initial.metadata_stored_bytes), (0, 0));
         let content = namespace_store(&store, &ns)
             .store_bytes_as_content(b"hello")
             .await
@@ -158,7 +155,7 @@ async fn a_folds_activity_counts_each_commit_once_and_reads_use_only_manifests()
             .expect("folded activity");
         assert_eq!(folded.activity, expected);
         assert_eq!(folded.manifest.head_seq, CommitSeq(4));
-        assert_eq!(folded.inode_record_count, 5); // Root, two directories, two files.
+        assert_eq!(folded.inode_count, 5); // Root, two directories, two files.
 
         // The session's next fold starts from its position, which the first
         // fold's manifest covers, so it publishes nothing and doesn't count
@@ -352,7 +349,7 @@ async fn forks_start_activity_at_zero_and_inherit_the_selected_snapshot_footprin
         inherited.fork_basis.as_ref().expect("fork basis").manifest,
         baseline.manifest
     );
-    assert_eq!(inherited.inode_record_count, baseline.inode_record_count);
+    assert_eq!(inherited.inode_count, baseline.inode_count);
     assert_eq!(
         inherited.metadata_stored_bytes,
         baseline.metadata_stored_bytes
@@ -398,7 +395,7 @@ async fn forks_start_activity_at_zero_and_inherit_the_selected_snapshot_footprin
         .await
         .expect("nested activity");
     assert_eq!(nested.activity, ManifestActivity::default());
-    assert_eq!(nested.inode_record_count, observed.inode_record_count);
+    assert_eq!(nested.inode_count, observed.inode_count);
     assert_eq!(nested.metadata_stored_bytes, observed.metadata_stored_bytes);
     assert_eq!(
         nested.fork_basis.as_ref().expect("fork basis").manifest,
@@ -479,11 +476,7 @@ async fn deleting_and_restoring_a_subtree_preserves_retained_inodes() {
         .await
         .expect("activity");
     assert_eq!(
-        (
-            before.inode_record_count,
-            during.inode_record_count,
-            after.inode_record_count
-        ),
+        (before.inode_count, during.inode_count, after.inode_count),
         (4, 4, 4)
     );
     assert_eq!(
@@ -640,4 +633,53 @@ async fn failed_and_unacknowledged_fold_publications_do_not_double_count() {
             }
         );
     }
+}
+
+/// Checks that the namespace metadata returns the activity and the inode
+/// count of the statistics after a fold, and that a commit in the unfolded
+/// tail moves the metadata's head and neither count.
+#[tokio::test]
+async fn namespace_metadata_returns_the_activity_and_inode_count_of_the_last_fold() {
+    let dir = tempdir().expect("tempdir");
+    let ns = namespace_id("metadata-counts");
+    let context = default_writer();
+    let store = LocalFsStore::new(dir.path()).expect("store");
+    let fixture = NamespaceFixture::new(&store, &ns, &context);
+    fixture.create().await.expect("bootstrap");
+    fixture
+        .write_file_bytes("/folded", b"data", None)
+        .await
+        .expect("write");
+    namespace_engine(&store, &ns, &context)
+        .fold_in_new_session()
+        .await
+        .expect("fold");
+    let statistics = namespace_store(&store, &ns)
+        .load_statistics()
+        .await
+        .expect("statistics");
+    let folded = namespace_store(&store, &ns)
+        .load_metadata()
+        .await
+        .expect("metadata");
+    assert_eq!(
+        (folded.activity, folded.inode_count),
+        (statistics.activity.into(), statistics.inode_count)
+    );
+    assert_eq!(folded.activity.file_revisions, 1);
+    assert_eq!(folded.inode_count, 2); // The root and one file.
+
+    NamespaceFixture::new(&store, &ns, &context)
+        .write_file_bytes("/unfolded", b"more", None)
+        .await
+        .expect("write");
+    let unfolded = namespace_store(&store, &ns)
+        .load_metadata()
+        .await
+        .expect("metadata");
+    assert!(unfolded.head_seq > folded.head_seq);
+    assert_eq!(
+        (unfolded.activity, unfolded.inode_count),
+        (folded.activity, folded.inode_count)
+    );
 }

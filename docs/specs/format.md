@@ -880,7 +880,7 @@ Folds add only activity after the predecessor's position. Uploads, fences, snaps
 
 Footprint metrics derived from the manifest alone (zero extra reads, extension segments excluded):
 
-- `inode_record_count`: sum of `row_count` across `inodes` segments (includes retained deleted rows, implicit root counts as 0).
+- `inode_count`: sum of `row_count` across `inodes` segments (includes retained deleted rows, implicit root counts as 0). The namespace metadata in the API returns it with `activity`.
 - `metadata_stored_bytes`: sum of `index_block.offset + index_block.stored_bytes` across all listed metadata segments (shared segments count in every referencing manifest).
 - `manifest_bytes`: stored compressed size of the manifest object.
 - `segments_by_family`: descriptor count per metadata family (0 when absent).
@@ -1024,7 +1024,7 @@ Namespace collection retires an eligible tombstone in strict order ([Retiring an
 
 1. Delete both fork snapshots recorded in `fork_basis` (if a fork): the source fork snapshot and its own fork point snapshot (must precede step 3 so a crash never loses the tombstone that names them).
 2. Delete `pools/{pool_id}/members/{namespace_id}.json`.
-3. Raise `boundary.json` to `retired` (distinct from a numeric boundary so readers never mistake an empty manifest listing for corruption, and kept permanently so the ID is never reused and late manifest puts count as lost). The raise copies the tombstone's `created_at_ms`, `created_by`, `retention_window_ms`, `fork_basis`, `pool_id`, `head_seq`, `retention_floor_seq` and `deleted_at_ms` into the boundary. No rule reads the copies, and the namespace listing returns them after a later collection deletes the tombstone.
+3. Raise `boundary.json` to `retired` (distinct from a numeric boundary so readers never mistake an empty manifest listing for corruption, and kept permanently so the ID is never reused and late manifest puts count as lost). The raise copies the tombstone's `created_at_ms`, `created_by`, `retention_window_ms`, `fork_basis`, `pool_id`, `head_seq`, `retention_floor_seq`, `activity` and `deleted_at_ms` into the boundary, and records the tombstone's `inode_count` ([Statistics](#74-statistics)). No rule reads the copies, and the namespace listing returns them after a later collection deletes the tombstone.
 
 Later collections delete every object under the retired namespace prefix (including the tombstone) past the age rules while keeping `boundary.json`, fences, and unrecognized keys. Because each fork keeps a fork snapshot on its source, descendants always retire before ancestors. Once every pool member retires, normal pool collection reclaims all content and upload records under standard age rules.
 
@@ -1405,7 +1405,7 @@ After sweeping its candidate families, a namespace collection retires the namesp
 
 1. If the tombstone has a fork basis, delete the fork snapshot on the source and the namespace's own fork point snapshot, adding each to `deleted_snapshots_by_owner.fork` only if it was present.
 2. Delete the namespace's [member entry](glossary.md#member-entry) at `pools/{pool_id}/members/{namespace_id}.json`.
-3. Raise the namespace's [manifest boundary](glossary.md#manifest-boundary) to retired, creating it with put-if-absent if missing or updating it with compare-and-swap (retrying on conflict). The raise copies the tombstone's `created_at_ms`, `created_by`, `retention_window_ms`, `fork_basis`, `pool_id`, `head_seq`, `retention_floor_seq` and `deleted_at_ms` into the boundary, and no rule reads the copies. If it's already retired, do nothing.
+3. Raise the namespace's [manifest boundary](glossary.md#manifest-boundary) to retired, creating it with put-if-absent if missing or updating it with compare-and-swap (retrying on conflict). The raise copies the tombstone's `created_at_ms`, `created_by`, `retention_window_ms`, `fork_basis`, `pool_id`, `head_seq`, `retention_floor_seq`, `activity` and `deleted_at_ms` into the boundary, and records the tombstone's `inode_count` ([Statistics](#74-statistics)). No rule reads the copies. If it's already retired, do nothing.
 
 If any step fails, the collection fails and the tombstone stays the newest manifest so the next collection retries from step 1. Because deleting a missing object succeeds and absent snapshots aren't counted, every step is safely idempotent without any progress journal. Later collections see the retired boundary and sweep the namespace prefix as [One complete collection](#111-one-complete-collection) describes.
 
@@ -1714,7 +1714,7 @@ Both upload records are stored under the creating namespace's pool prefix (see [
 A manifest boundary is stored under its namespace prefix, and its `namespace_id` MUST match the key. Its `boundary` is either:
 
 - `{"kind":"manifest","manifest_no":N}` (`N >= 1`): every manifest numbered `N` or lower is dead.
-- `{"kind":"retired","created_at_ms":...,"created_by":"...","retention_window_ms":...,"fork_basis":{...},"pool_id":"...","head_seq":...,"retention_floor_seq":...,"deleted_at_ms":...}`: the namespace is [retired](#95-retirement), every manifest is dead, and the boundary never changes again. The other fields are copies of the tombstone's fields of the same name, with `deleted_at_ms` from the tombstone's status. `retention_window_ms` and `fork_basis` are present only when the tombstone has them, and every other field is required. No rule reads the copies.
+- `{"kind":"retired","created_at_ms":...,"created_by":"...","retention_window_ms":...,"fork_basis":{...},"pool_id":"...","head_seq":...,"retention_floor_seq":...,"activity":{...},"inode_count":...,"deleted_at_ms":...}`: the namespace is [retired](#95-retirement), every manifest is dead, and the boundary never changes again. The other fields are copies of the tombstone's fields of the same name, with `deleted_at_ms` from the tombstone's status and `inode_count` the sum of `row_count` over the tombstone's `inodes` segments ([Statistics](#74-statistics)). `retention_window_ms` and `fork_basis` are present only when the tombstone has them, and every other field is required. No rule reads the copies.
 
 An absent boundary object means no manifest is at or below the boundary.
 

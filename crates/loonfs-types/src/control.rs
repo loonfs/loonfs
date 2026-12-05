@@ -3,6 +3,7 @@
 //! ([Appendix A.4](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a4-control-and-manifest-payloads)).
 
 use crate::envelope::EnvelopeCodecError;
+use crate::manifest::ManifestActivity;
 use crate::WriterId;
 use crate::{
     ActorId, ChecksumAlgorithm, CommitId, CommitSeq, ContentId, ContentRef, ManifestNo,
@@ -134,6 +135,10 @@ pub struct RetiredNamespace {
     pub head_seq: CommitSeq,
     /// The tombstone's retention floor.
     pub retention_floor_seq: CommitSeq,
+    /// The tombstone's activity counters.
+    pub activity: ManifestActivity,
+    /// The sum of `row_count` over the tombstone's `inodes` segments.
+    pub inode_count: u64,
     /// The deletion stamp from the tombstone's status, in Unix milliseconds.
     pub deleted_at_ms: u64,
 }

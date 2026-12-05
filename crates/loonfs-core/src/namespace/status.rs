@@ -47,10 +47,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         let anchor = self
             .load_live_read_anchor(Observation::now(Arc::clone(&self.timer)))
             .await?;
-        Ok(namespace_metadata(
-            anchor.read_state,
-            anchor.held.manifest().payload(),
-        ))
+        namespace_metadata(anchor.read_state, anchor.held.manifest().payload())
     }
 
     /// Loads the metadata of a deleted namespace with one find of its newest
@@ -70,6 +67,8 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 retention_window_ms: retired
                     .retention_window_ms
                     .map(loonfs_types::RetentionWindow::get),
+                activity: retired.activity.into(),
+                inode_count: retired.inode_count,
                 deleted_at_ms: Some(retired.deleted_at_ms),
             })),
             NewestManifest::Manifest(newest) => {
@@ -79,7 +78,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 };
                 Ok(Some(NamespaceMetadata {
                     deleted_at_ms: Some(deleted_at_ms),
-                    ..namespace_metadata(NamespaceReadState::from(payload), payload)
+                    ..namespace_metadata(NamespaceReadState::from(payload), payload)?
                 }))
             }
             NewestManifest::Absent => Ok(None),
@@ -122,26 +121,26 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         context: &RuntimeReadContext,
     ) -> Result<NamespaceMetadata> {
         let decoded = self.namespace.load_context_manifest(context).await?;
-        Ok(namespace_metadata(
+        namespace_metadata(
             self.namespace.context_read_basis(context).head.clone(),
             decoded.manifest.payload(),
-        ))
+        )
     }
 }
 
 /// Returns the state of a namespace that this call created with `manifest`.
-pub(crate) fn created_namespace(manifest: &NamespaceManifestPayload) -> NamespaceMetadata {
+pub(crate) fn created_namespace(manifest: &NamespaceManifestPayload) -> Result<NamespaceMetadata> {
     namespace_metadata(NamespaceReadState::from(manifest), manifest)
 }
 
-/// Combines the head with the retention floor and the retention window of
-/// `manifest`, the manifest below that head. A view's floor is its
-/// manifest's floor.
+/// Combines the head with the retention floor, the retention window, the
+/// activity and the inode count of `manifest`, the manifest below that head.
+/// A view's floor is its manifest's floor.
 fn namespace_metadata(
     head: NamespaceReadState,
     manifest: &NamespaceManifestPayload,
-) -> NamespaceMetadata {
-    NamespaceMetadata {
+) -> Result<NamespaceMetadata> {
+    Ok(NamespaceMetadata {
         created_at_ms: head.created_at_ms,
         created_by: head.created_by,
         fork_basis: fork_basis(head.fork_basis),
@@ -152,8 +151,10 @@ fn namespace_metadata(
         retention_window_ms: manifest
             .retention_window_ms
             .map(loonfs_types::RetentionWindow::get),
+        activity: manifest.activity.into(),
+        inode_count: manifest.inode_count()?,
         deleted_at_ms: None,
-    }
+    })
 }
 
 impl From<&NamespaceReadAnchor> for NamespaceStorageDiagnostics {

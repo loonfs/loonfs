@@ -4295,6 +4295,35 @@
         "example": "report.txt",
         "type": "string"
       },
+      "NamespaceActivity": {
+        "description": "The activity committed in one namespace, as counters that start at 0 and don't decrease.",
+        "properties": {
+          "content_bytes": {
+            "description": "The bytes of every committed file revision. A revision that appends to a file counts the\nbytes that it appends.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "file_revisions": {
+            "description": "The number of committed file revisions, including empty revisions.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mutations": {
+            "description": "The number of committed operations.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "content_bytes",
+          "file_revisions",
+          "mutations"
+        ],
+        "type": "object"
+      },
       "NamespaceDiagnostics": {
         "description": "A namespace's state and the storage details that maintenance uses.",
         "properties": {
@@ -4394,6 +4423,10 @@
       "NamespaceMetadata": {
         "description": "The current state of one namespace.",
         "properties": {
+          "activity": {
+            "$ref": "#/components/schemas/NamespaceActivity",
+            "description": "The activity committed in the namespace: the bytes of the file revisions, the number of\nfile revisions, and the number of mutations. The counters are as of the namespace's last\nfold, so commits that aren't folded yet aren't counted. A fork's counters start at 0."
+          },
           "created_at_ms": {
             "description": "The time the namespace was created, in Unix milliseconds.",
             "format": "int64",
@@ -4417,6 +4450,12 @@
           "head_seq": {
             "$ref": "#/components/schemas/CommitSeq",
             "description": "The sequence of the namespace's newest visible commit."
+          },
+          "inode_count": {
+            "description": "The number of files and directories with a stored inode record, including a deleted file\nor directory whose rows a base compaction hasn't removed yet. The implicit root of a\nnamespace with no inode row counts as 0. The count is as of the namespace's last fold, so\ncommits that aren't folded yet aren't counted.",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "namespace_id": {
             "$ref": "#/components/schemas/NamespaceId",
@@ -4443,7 +4482,9 @@
           "created_by",
           "pool_id",
           "head_seq",
-          "retention_floor_seq"
+          "retention_floor_seq",
+          "activity",
+          "inode_count"
         ],
         "type": "object"
       },

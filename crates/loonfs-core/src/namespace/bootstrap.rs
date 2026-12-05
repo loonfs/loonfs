@@ -101,9 +101,7 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
             .namespace
             .publish_active_manifest(manifest_1, clock)
             .await?;
-        Ok(super::status::created_namespace(
-            active.manifest().payload(),
-        ))
+        super::status::created_namespace(active.manifest().payload())
     }
 }
 

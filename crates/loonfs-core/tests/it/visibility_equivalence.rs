@@ -256,7 +256,7 @@ impl VisibilityHarness {
             .load_statistics()
             .await
             .expect("load the namespace's statistics")
-            .inode_record_count
+            .inode_count
     }
 
     async fn inode_id(&self, path: &str) -> InodeId {

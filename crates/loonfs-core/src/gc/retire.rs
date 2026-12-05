@@ -38,7 +38,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         }
         self.delete_member_entry(&tombstone.pool_id).await?;
         let retired = tombstone
-            .retired_namespace()
+            .retired_namespace()?
             .expect("a tombstone should have the status deleted");
         self.retire_boundary(retired).await
     }

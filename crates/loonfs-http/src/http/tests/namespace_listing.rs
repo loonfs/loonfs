@@ -28,8 +28,8 @@ async fn app(directory: &Path) -> axum::Router {
 /// Checks that the listing pages in namespace ID order, that a deleted
 /// namespace keeps its place in a page without being returned, and that each
 /// item is the namespace's own metadata. With `include_deleted=true`, the
-/// deleted namespace is listed with its metadata from before the deletion
-/// and `deleted_at_ms`.
+/// deleted namespace is listed with its metadata from before the deletion,
+/// the inode count of its tombstone, and `deleted_at_ms`.
 #[tokio::test]
 async fn the_listing_pages_through_live_namespaces_in_key_order() {
     let directory = tempdir().expect("tempdir");
@@ -52,6 +52,13 @@ async fn the_listing_pages_through_live_namespaces_in_key_order() {
     }
     let (status, mut deleted) = get(&router, "/v0/namespaces/bravo").await;
     assert_eq!(status, StatusCode::OK, "{deleted}");
+    // A new namespace has no activity and no inode row.
+    assert_eq!(
+        deleted["activity"],
+        json!({"content_bytes": 0, "file_revisions": 0, "mutations": 0}),
+        "{deleted}"
+    );
+    assert_eq!(deleted["inode_count"], 0, "{deleted}");
     let request = fixtures::request("DELETE", "/v0/namespaces/bravo", None, &[]);
     assert_eq!(fixtures::send(&router, request).await.0, StatusCode::OK);
     let mut metadata = BTreeMap::new();
@@ -96,6 +103,9 @@ async fn the_listing_pages_through_live_namespaces_in_key_order() {
     let deleted_at_ms = &page["namespaces"][1]["deleted_at_ms"];
     assert!(deleted_at_ms.is_u64(), "{page}");
     deleted["deleted_at_ms"] = deleted_at_ms.clone();
+    // The deletion folds the namespace first, and the first fold of a new
+    // namespace writes the root's inode row, so the tombstone counts the root.
+    deleted["inode_count"] = json!(1);
     assert_eq!(
         page,
         json!({ "namespaces": [metadata["alpha"], deleted, metadata["charlie"]] })

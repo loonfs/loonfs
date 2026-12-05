@@ -1396,7 +1396,9 @@ fn external_remote_profile_executes_through_http() {
             "created_by": "loonfs-cli",
             "pool_id": json_data(&create)["pool_id"],
             "head_seq": 0,
-            "retention_floor_seq": 0
+            "retention_floor_seq": 0,
+            "activity": {"content_bytes": 0, "file_revisions": 0, "mutations": 0},
+            "inode_count": 0
         })
     );
     let fork = harness.run(&["--json", "namespace", "fork", "demo", "clone"]);
@@ -1415,7 +1417,9 @@ fn external_remote_profile_executes_through_http() {
             },
             "pool_id": json_data(&create)["pool_id"],
             "head_seq": 0,
-            "retention_floor_seq": 0
+            "retention_floor_seq": 0,
+            "activity": {"content_bytes": 0, "file_revisions": 0, "mutations": 0},
+            "inode_count": 0
         })
     );
 
