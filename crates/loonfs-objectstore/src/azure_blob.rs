@@ -61,6 +61,9 @@ const BLOB_TYPE_HEADER: &str = "x-ms-blob-type";
 const COPY_SOURCE_HEADER: &str = "x-ms-copy-source";
 const SOURCE_RANGE_HEADER: &str = "x-ms-source-range";
 const VERSION_ID_HEADER: &str = "x-ms-version-id";
+/// The header that names why the service failed a request, such as
+/// `InvalidResourceName`. Only a failed request's response has it.
+const ERROR_CODE_HEADER: &str = "x-ms-error-code";
 
 /// Supplies the account, the container, and key scoping for Azure Blob
 /// Storage.
@@ -228,7 +231,7 @@ impl AzureRequestSigner {
         body: HttpRequestBody,
     ) -> Result<SignedResponse> {
         let response = self.send(key, request, body).await?;
-        ensure_succeeded(key, &response, None)?;
+        ensure_succeeded(key, &response, error_code(&response))?;
         Ok(response)
     }
 
@@ -457,6 +460,14 @@ impl SourceReader for AzureRequestSigner {
 /// Every block of one blob needs an ID of one length, and two uploads of one
 /// key must not share IDs, or one upload's block list would commit the
 /// other's bytes.
+/// The service's error code for a failed request.
+fn error_code(response: &SignedResponse) -> Option<&str> {
+    response
+        .headers
+        .get(ERROR_CODE_HEADER)
+        .and_then(|value| value.to_str().ok())
+}
+
 fn block_id(upload: &str, index: usize) -> String {
     base64::engine::general_purpose::STANDARD.encode(format!("{upload}-{index:05}"))
 }
@@ -795,6 +806,30 @@ mod tests {
             key_scope: KeyScope::default(),
             retry: Arc::new(TransportRetry::new(Arc::new(TokioClock::start()))),
         }
+    }
+
+    /// Checks that a failed request's error names the service's error code.
+    #[test]
+    fn a_failed_requests_error_names_the_services_error_code() {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            ERROR_CODE_HEADER,
+            http::HeaderValue::from_static("InvalidResourceName"),
+        );
+        let response = SignedResponse {
+            status: http::StatusCode::BAD_REQUEST,
+            headers,
+            body: Bytes::new(),
+        };
+
+        let error = ensure_succeeded("namespaces/demo/wal/1", &response, error_code(&response))
+            .expect_err("a failed request");
+
+        assert_matches!(
+            error,
+            ObjectStoreError::Transport { message, retryable: false, .. }
+                if message == "provider request failed: InvalidResourceName"
+        );
     }
 
     #[tokio::test]

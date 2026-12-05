@@ -1062,12 +1062,21 @@ async fn assert_assembly<S: ObjectStore>(
     }
 }
 
-/// Checks that the only object under the chain whose whole-object key is
+/// Checks that the only object of the chain whose whole-object key is
 /// `chain` is `key`, so an assembly of `key` left no unlisted span object of
-/// the chain behind.
+/// the chain behind. Lists the directory that holds the chain, because a
+/// listing's prefix ends with `/`.
 async fn assert_chain_lists_only<S: ObjectStore>(store: &S, chain: &str, key: &str) {
+    let (directory, _) = chain.rsplit_once('/').expect("a content key");
+    let listed: Vec<String> = store
+        .list_prefix(&format!("{directory}/"))
+        .await
+        .expect("list the content prefix")
+        .into_iter()
+        .filter(|listed| listed.starts_with(chain))
+        .collect();
     assert_eq!(
-        store.list_prefix(chain).await.expect("list the chain"),
+        listed,
         vec![key.to_owned()],
         "an assembly deletes the intermediates it wrote"
     );
