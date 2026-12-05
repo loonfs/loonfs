@@ -14109,6 +14109,9 @@
         "tags": [
           "uploads"
         ],
+        "x-fern-retries": {
+          "disabled": true
+        },
         "x-fern-sdk-group-name": [
           "uploads"
         ],

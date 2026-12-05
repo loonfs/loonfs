@@ -134,7 +134,9 @@ def test_streaming_uploads(fixture, source_type):
                     "checksum": claim["checksum"],
                 }
             if fault == "completion_error":
-                return httpx.Response(503)
+                return httpx.Response(
+                    503, json={"code": "server_busy", "message": "completion unavailable"}
+                )
             value = {
                 **session,
                 "status": "completed",

@@ -605,8 +605,11 @@ fn every_operation_publishes_its_sdk_name_unless_ignored() {
     }
 }
 
+/// Checks that the generated SDKs make one attempt at exactly the operations
+/// that are `not_idempotent` or take raw bytes as the request body, which
+/// only `put_upload_content` does.
 #[test]
-fn non_idempotent_operations_disable_generated_sdk_retries() {
+fn non_idempotent_and_raw_body_operations_disable_generated_sdk_retries() {
     let generated =
         openapi_postprocess::document::openapi_json_pretty(&loonfs_http::openapi_document())
             .expect("generate openapi json");
@@ -618,16 +621,20 @@ fn non_idempotent_operations_disable_generated_sdk_retries() {
             .get("x-loonfs-retry")
             .and_then(Value::as_str)
             .expect("operation retry class");
-        let fern_retries = operation.get("x-fern-retries");
-        match retry_class {
-            "not_idempotent" => {
-                assert_eq!(fern_retries, Some(&serde_json::json!({"disabled": true})));
-            }
-            "idempotent" | "replayable" => assert_eq!(fern_retries, None),
-            retry_class => {
-                panic!("operation `{operation_id}` has invalid retry class `{retry_class}`")
-            }
-        }
+        assert!(
+            ["not_idempotent", "idempotent", "replayable"].contains(&retry_class),
+            "operation `{operation_id}` has invalid retry class `{retry_class}`"
+        );
+        let raw_body = operation
+            .pointer("/requestBody/content/application~1octet-stream")
+            .is_some();
+        assert_eq!(raw_body, operation_id == "put_upload_content");
+        let disabled = serde_json::json!({"disabled": true});
+        assert_eq!(
+            operation.get("x-fern-retries"),
+            (retry_class == "not_idempotent" || raw_body).then_some(&disabled),
+            "{operation_id}"
+        );
     }
 }
 

@@ -20,6 +20,14 @@ def replace_once(source, old, new):
     return source.replace(old, new)
 
 
+def replace_exact(source, old, new, expected_count, label):
+    actual_count = source.count(old)
+    assert actual_count == expected_count, (
+        f"expected {expected_count} {label}, found {actual_count}"
+    )
+    return source.replace(old, new)
+
+
 path = pathlib.Path("generated/python/core/pydantic_utilities.py")
 source = path.read_text()
 import_block = 'if TYPE_CHECKING:\n    from .http_sse._models import ServerSentEvent\n\n'
@@ -75,10 +83,116 @@ source = replace_once(
     source,
     "def _should_retry(response: httpx.Response) -> bool:\n"
     "    return response.status_code >= 500 or response.status_code in [429, 408, 409]\n",
+    "def _has_error_envelope(response: httpx.Response) -> bool:\n"
+    "    # LoonFS returns an error as a JSON object with a code and a message.\n"
+    "    try:\n"
+    "        body = response.json()\n"
+    "    except ValueError:\n"
+    "        return False\n"
+    '    return isinstance(body, dict) and isinstance(body.get("code"), str) and isinstance(body.get("message"), str)\n'
+    "\n"
+    "\n"
+    "def _has_resent_status(response: httpx.Response) -> bool:\n"
+    "    return response.status_code in [408, 429, 500, 502, 503, 504]\n"
+    "\n"
+    "\n"
+    "def _retry_rule_reads_the_body(response: httpx.Response) -> bool:\n"
+    "    # The rule for a LoonFS error and the rule for another server's error\n"
+    "    # differ when one of Retry-After and a resent status is present without\n"
+    "    # the other.\n"
+    '    has_retry_after = "retry-after" in response.headers\n'
+    "    return response.status_code >= 400 and has_retry_after != _has_resent_status(response)\n"
+    "\n"
+    "\n"
     "def _should_retry(response: httpx.Response) -> bool:\n"
-    '    return "retry-after" in response.headers\n',
+    "    # An error response with the LoonFS error envelope is from LoonFS, and\n"
+    "    # it asks for a resend with Retry-After. Any other error response, such\n"
+    "    # as one from a proxy or a load balancer, is resent by its status.\n"
+    "    if response.status_code < 400:\n"
+    "        return False\n"
+    "    if _retry_rule_reads_the_body(response) and _has_error_envelope(response):\n"
+    '        return "retry-after" in response.headers\n'
+    "    return _has_resent_status(response)\n",
+)
+# The generated stream methods send a request once. A file read goes through
+# them, so the patch resends a streamed request by the same rule, before the
+# caller reads any of the response.
+stream_arguments = (
+    "            method=method,\n"
+    "            url=_request_url,\n"
+    "            headers=_request_headers,\n"
+    "            params=_encoded_params if _encoded_params else None,\n"
+    "            json=json_body,\n"
+    "            data=data_body,\n"
+    "            content=content,\n"
+    "            files=request_files,\n"
+    "            timeout=timeout,\n"
+)
+for enter, read, sleep in (
+    ("with", "stream.read()", "time.sleep(delay)"),
+    ("async with", "await stream.aread()", "await asyncio.sleep(delay)"),
+):
+    source = replace_once(
+        source,
+        f"        {enter} self.httpx_client.stream(\n"
+        + stream_arguments
+        + "        ) as stream:\n"
+        "            yield stream\n",
+        "        max_retries: int = (\n"
+        '            request_options.get("max_retries", self.base_max_retries)\n'
+        "            if request_options is not None\n"
+        "            else self.base_max_retries\n"
+        "        )\n"
+        "        # The SDK resends a streamed request before the caller has the\n"
+        "        # response, and never after.\n"
+        "        caller_has_response = False\n"
+        "        while True:\n"
+        "            try:\n"
+        f"                {enter} self.httpx_client.stream(\n"
+        + stream_arguments.replace("            ", "                    ")
+        + "                ) as stream:\n"
+        "                    if retries < max_retries and _retry_rule_reads_the_body(stream):\n"
+        f"                        {read}\n"
+        "                    if retries >= max_retries or not _should_retry(response=stream):\n"
+        "                        caller_has_response = True\n"
+        "                        yield stream\n"
+        "                        return\n"
+        "                    delay = _retry_timeout(response=stream, retries=retries)\n"
+        "            except (httpx.ConnectError, httpx.RemoteProtocolError):\n"
+        "                # An error from the caller's own read of the response\n"
+        "                # arrives here too, and it is final.\n"
+        "                if caller_has_response or retries >= max_retries:\n"
+        "                    raise\n"
+        "                delay = _retry_timeout_from_retries(retries=retries)\n"
+        f"            {sleep}\n"
+        "            retries += 1\n",
+    )
+source = replace_exact(
+    source,
+    "        base_max_retries: int = 2,\n",
+    "        base_max_retries: int = 5,\n",
+    2,
+    "http client default retry counts",
 )
 http_client_path.write_text(source)
+
+client_path = pathlib.Path("generated/python/client.py")
+source = client_path.read_text()
+source = replace_exact(
+    source,
+    "max_retries if max_retries is not None else 2\n",
+    "max_retries if max_retries is not None else 5\n",
+    2,
+    "client default retry counts",
+)
+source = replace_exact(
+    source,
+    "The default maximum number of retries for failed requests. Defaults to 2.",
+    "The default maximum number of retries for failed requests. Defaults to 5.",
+    2,
+    "client default retry count docs",
+)
+client_path.write_text(source)
 
 api_error_path = pathlib.Path("generated/python/core/api_error.py")
 source = api_error_path.read_text()

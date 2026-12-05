@@ -40,7 +40,7 @@ prune_generated() {
         done
         rm -r generated/go/*/*_test generated/go/*/*/*_test generated/go/*/*/*/*_test
         # The generator's retrier test pins the generator's retry policy; the
-        # overlay replaces it with one that pins the Retry-After contract.
+        # overlay replaces it with one that pins the LoonFS retry rule.
         rm generated/go/internal/retrier_test.go
         python3 ../scripts/patch-go-sdk.py
         ;;

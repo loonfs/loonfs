@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -104,5 +106,31 @@ func TestRetryBackoffRespectsContext(t *testing.T) {
 				t.Errorf("made %d requests, want 1", calls.Load())
 			}
 		})
+	}
+}
+
+// A raw upload reads its bytes from a reader, and the first attempt reads the
+// reader to its end, so the client never resends the request.
+func TestARawUploadIsSentOnce(t *testing.T) {
+	var calls atomic.Int32
+	local := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "abc" {
+			t.Errorf("read the body %q: %v", body, err)
+		}
+		http.Error(w, "upstream unavailable", http.StatusServiceUnavailable)
+	}))
+	defer local.Close()
+	client := server.NewClient(option.WithBaseURL(local.URL))
+	// The reader has no other methods, so the client can't read it twice.
+	content := struct{ io.Reader }{strings.NewReader("abc")}
+	_, err := client.Uploads.PutContent(context.Background(), "demo", "upl_test", content)
+	var apiError *core.APIError
+	if !errors.As(err, &apiError) || apiError.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected the HTTP error, got %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Errorf("made %d requests, want 1", calls.Load())
 	}
 }

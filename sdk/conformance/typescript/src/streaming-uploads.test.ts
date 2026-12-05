@@ -157,7 +157,9 @@ for (const fixture of cases) {
                         size_bytes: fixture.size_bytes,
                         checksum: claim.checksum,
                     });
-                if (fixture.fault === "completion_error") return new Response(null, { status: 503 });
+                if (fixture.fault === "completion_error") {
+                    return Response.json({ code: "server_busy", message: "completion unavailable" }, { status: 503 });
+                }
                 value = {
                     ...session,
                     status: "completed",

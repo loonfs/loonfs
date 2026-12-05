@@ -171,7 +171,9 @@ func TestStreamingUploads(t *testing.T) {
 						t.Error("wrong completion checksum/size")
 					}
 					if fixture.Fault == "completion_error" {
-						http.Error(w, "completion unavailable", 503)
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(503)
+						fmt.Fprint(w, `{"code":"server_busy","message":"completion unavailable"}`)
 						return
 					}
 					session["status"] = "completed"

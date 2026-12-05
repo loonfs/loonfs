@@ -198,9 +198,14 @@ return proxy.Authorization{ActorID: user.ID, Service: true}, nil
 
 ## Retries
 
-The SDK retries responses that carry `Retry-After` and does not retry on
-status alone. It never retries operations that LoonFS marks `not_idempotent`.
-Use `option.WithMaxAttempts` to tune the attempt count.
+The SDK retries an error response from LoonFS only when the response has
+`Retry-After`. It takes an error response without the LoonFS error envelope to
+come from another server, such as a proxy or a load balancer in front of
+LoonFS, and retries it when the status is 408, 429, 500, 502, 503, or 504. It
+never retries operations that LoonFS marks `not_idempotent`, and it never
+retries `Uploads.PutContent`, because it can't read the content from an
+`io.Reader` twice. It makes up to six attempts, and `option.WithMaxAttempts`
+sets another count.
 
 For publication retries, call `client.Files.Prepare(ctx, namespaceID,
 payload)` once and retain the returned `files.PreparedFile`. Publish it

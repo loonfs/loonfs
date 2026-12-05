@@ -5,13 +5,17 @@ use super::OpenapiPostprocessError;
 use serde_json::{Map, Value};
 
 /// Checks that every operation has a retry class, and disables the
-/// generated SDK retries of every `not_idempotent` operation.
+/// generated SDK retries of every `not_idempotent` operation and of every
+/// operation whose request body is raw bytes.
+///
+/// An SDK can read a raw body from a stream, and the first attempt reads the
+/// stream to its end, so a resend would send other bytes.
 pub(crate) fn add_retry_metadata(document: &mut Value) -> Result<(), OpenapiPostprocessError> {
     for (operation_id, operation) in operations_mut(document)? {
         let Some(retry_class) = operation.get("x-loonfs-retry").and_then(Value::as_str) else {
             return Err(OpenapiPostprocessError::MissingRetryClassification { operation_id });
         };
-        if retry_class == "not_idempotent" {
+        if retry_class == "not_idempotent" || has_raw_request_body(operation) {
             operation.insert(
                 "x-fern-retries".to_owned(),
                 serde_json::json!({"disabled": true}),
@@ -161,6 +165,15 @@ fn attach_header_ref(response: &mut Value, name: &str, reference: &str) {
             .entry(name.to_owned())
             .or_insert_with(|| serde_json::json!({ "$ref": reference }));
     }
+}
+
+/// Returns whether the operation's request body is raw bytes.
+fn has_raw_request_body(operation: &Map<String, Value>) -> bool {
+    operation
+        .get("requestBody")
+        .and_then(|body| body.get("content"))
+        .and_then(Value::as_object)
+        .is_some_and(|content| content.contains_key("application/octet-stream"))
 }
 
 fn has_query_parameter(operation: &Map<String, Value>, parameter_name: &str) -> bool {
