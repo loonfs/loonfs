@@ -1689,7 +1689,7 @@ checksum = "5e5032e24019045c762d3c0f28f5b6b8bbf38563a65908389bf7978758920897"
 
 [[package]]
 name = "loonfs"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1711,7 +1711,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-cli"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytes",
  "clap",
@@ -1742,7 +1742,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-client"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bytes",
  "form_urlencoded",
@@ -1767,7 +1767,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-conformance"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1788,7 +1788,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1810,7 +1810,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-grep"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1835,7 +1835,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-http"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "axum",
@@ -1868,7 +1868,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-merge"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "loonfs-client",
  "loonfs-test-support",
@@ -1881,7 +1881,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-model"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "loonfs-types",
  "thiserror 2.0.18",
@@ -1889,7 +1889,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-objectstore"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "aws-config",
@@ -1919,7 +1919,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-server"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "axum",
  "clap",
@@ -1940,7 +1940,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-sim"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1954,7 +1954,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-test-support"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "loonfs-types"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "base64 0.22.1",
  "ciborium",
