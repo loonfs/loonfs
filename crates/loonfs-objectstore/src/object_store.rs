@@ -611,6 +611,9 @@ pub trait ObjectStore: Send + Sync + Debug {
     /// Streams objects under `prefix` strictly after `start_after` in ascending
     /// key order, including modification times when the provider reports them.
     ///
+    /// A caller's `prefix` ends with `/`. The Azure Blob Storage adapter
+    /// leaves out an object whose key is `prefix` itself.
+    ///
     /// A listed modification time differs from HEAD for the same unchanged
     /// object by less than one second. Collectors use the listed time.
     ///
