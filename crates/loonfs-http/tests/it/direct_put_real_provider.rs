@@ -13,7 +13,6 @@ use loonfs_types::{
     UploadContentClaim, UploadMode, UploadSession, UploadSessionStatus,
 };
 use std::fmt;
-use std::io::Read as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const AUTH_TOKEN: &str = "test-token";
@@ -193,17 +192,21 @@ async fn assert_direct_get_capability_serves_only_its_range(
         .create_download(target)
         .await
         .expect("begin download");
-    let ObjectTransfer::PresignedUrl { url, headers, .. } = &grant.ranges[0].transfer else {
+    let ObjectTransfer::PresignedUrl { headers, .. } = &grant.ranges[0].transfer else {
         panic!("expected a presigned URL");
     };
     let whole = format!("bytes=0-{}", bytes.len() - 1);
     assert_eq!(headers.get("range"), Some(&whole));
-    assert_eq!(fetch_range(url, 0, bytes.len() - 1), bytes);
-    raw_agent()
-        .get(url)
-        .set("range", &format!("bytes=1-{}", bytes.len() - 1))
-        .call()
-        .expect_err("a range the grant does not sign was served");
+
+    let mut other_range = grant.clone();
+    let ObjectTransfer::PresignedUrl { headers, .. } = &mut other_range.ranges[0].transfer else {
+        panic!("expected a presigned URL");
+    };
+    headers.insert("range".to_owned(), format!("bytes=1-{}", bytes.len() - 1));
+    expect_provider_refusal(
+        client.open_direct_download(&other_range).await,
+        "a read of a range that the grant doesn't sign",
+    );
 
     let split = bytes.len() / 2;
     let rest = client
@@ -215,31 +218,32 @@ async fn assert_direct_get_capability_serves_only_its_range(
         )
         .await
         .expect("a grant from the resume offset");
-    let ObjectTransfer::PresignedUrl { url, .. } = &rest.ranges[0].transfer else {
-        panic!("expected a presigned URL");
-    };
-    assert_eq!(fetch_range(url, split, bytes.len() - 1), &bytes[split..]);
+    let mut download = client
+        .open_direct_download(&rest)
+        .await
+        .expect("open the grant from the resume offset");
+    download
+        .fold_resumed_prefix(&bytes[..split])
+        .expect("fold the bytes below the resume offset");
+    let mut received = Vec::new();
+    while let Some(chunk) = download.next_chunk().await.expect("read the granted range") {
+        received.extend_from_slice(&chunk);
+    }
+    assert_eq!(received, &bytes[split..]);
 }
 
-/// Reads one inclusive byte range from a presigned URL with the `Range`
-/// header its signature covers.
-fn fetch_range(url: &str, first: usize, last: usize) -> Vec<u8> {
-    let response = raw_agent()
-        .get(url)
-        .set("range", &format!("bytes={first}-{last}"))
-        .call()
-        .expect("ranged read of a presigned capability");
-    assert_eq!(
-        response.status(),
-        206,
-        "a provider that served the whole object ignored the range"
-    );
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .read_to_end(&mut bytes)
-        .expect("read ranged body");
-    bytes
+/// Passes only when the provider answered a presigned request with a client
+/// error status. A request that never reached the provider is no refusal, so
+/// these requests go through the client, which connects to the provider over
+/// TLS.
+fn expect_provider_refusal<T>(result: Result<T, ClientError>, context: &str) {
+    match result {
+        Ok(_) => panic!("{context} unexpectedly succeeded"),
+        Err(ClientError::HttpStatus {
+            status: 400..=499, ..
+        }) => {}
+        Err(error) => panic!("{context} failed without the provider's refusal: {error}"),
+    }
 }
 
 async fn assert_wrong_direct_put_bytes_rejected(
@@ -769,17 +773,31 @@ async fn assert_gcs_expired_capability_is_refused(client: &Client, namespace_id:
         .await
         .expect("begin direct put");
     let (_, access) = direct_put_of(&begin);
-    let ObjectTransfer::PresignedUrl { url, .. } = access else {
+    let ObjectTransfer::PresignedUrl {
+        method,
+        url,
+        headers,
+        expires_at_ms,
+    } = access
+    else {
         panic!("expected a presigned URL");
     };
 
     // Rewrite the capability's own lifetime to one already spent. The
     // signature covered the original, so this is refused twice over. Neither
     // the expiry nor the signature can be edited in flight.
-    let expired = url.replace("X-Goog-Expires=900", "X-Goog-Expires=1");
-    assert_ne!(&expired, url, "the capability did not carry an expiry");
-    let response = raw_agent().put(&expired).send_bytes(bytes);
-    response.expect_err("a capability with an edited lifetime was accepted");
+    let expired_url = url.replace("X-Goog-Expires=900", "X-Goog-Expires=1");
+    assert_ne!(&expired_url, url, "the capability did not carry an expiry");
+    let expired = ObjectTransfer::PresignedUrl {
+        method: method.clone(),
+        url: expired_url,
+        headers: headers.clone(),
+        expires_at_ms: *expires_at_ms,
+    };
+    expect_provider_refusal(
+        client.upload_via_presigned_url(&expired, bytes).await,
+        "a write through a capability with an edited lifetime",
+    );
 }
 
 /// An object past the deployment's proxy caps moves only directly, in both
