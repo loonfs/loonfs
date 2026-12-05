@@ -103,6 +103,16 @@ fn maintenance_gc_retires_a_deleted_namespace_instead_of_refusing() {
     assert_success(&harness.run(&["put", payload.to_str().expect("utf-8 path"), "/doc.txt"]));
     // Fold the WAL so the deleted namespace has segments to retire.
     assert_success(&harness.run(&["maintenance", "fold"]));
+    // The fold counts the root and the file, and the one put's activity.
+    let shown = stdout_string(&harness.run(&["namespace", "show"]));
+    for line in [
+        "inode_count: 2",
+        "content_bytes: 4",
+        "file_revisions: 1",
+        "mutations: 1",
+    ] {
+        assert!(shown.lines().any(|shown| shown == line), "{line}: {shown}");
+    }
     assert_success(&harness.run(&["--json", "namespace", "delete", "demo", "--yes"]));
 
     // GC is the retirement path for a tombstoned namespace: it must run

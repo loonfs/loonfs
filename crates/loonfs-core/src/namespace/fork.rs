@@ -445,7 +445,7 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     ) -> Result<NamespaceMetadata> {
         let payload = newest.manifest().payload();
         if payload.status.is_active() {
-            return Ok(crate::namespace::status::created_namespace(payload));
+            return crate::namespace::status::created_namespace(payload);
         }
         deadline.ensure_before(clock)?;
         target.write_fork_point_snapshot(&newest, clock).await?;
@@ -463,17 +463,13 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
                 Ok(NewestManifest::Manifest(current))
                     if current.manifest().payload().status.is_active() =>
                 {
-                    Ok(crate::namespace::status::created_namespace(
-                        current.manifest().payload(),
-                    ))
+                    crate::namespace::status::created_namespace(current.manifest().payload())
                 }
                 _ => Err(error),
             };
         }
         let active = target.publish_active_manifest(newest, clock).await?;
-        Ok(crate::namespace::status::created_namespace(
-            active.manifest().payload(),
-        ))
+        crate::namespace::status::created_namespace(active.manifest().payload())
     }
 
     /// Takes the snapshot that a new fork is built from, and publishes the

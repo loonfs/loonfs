@@ -34,7 +34,7 @@ pub struct NamespaceStatistics {
     /// Activity committed in this namespace.
     pub activity: ManifestActivity,
     /// Explicit retained inode records. An implicit genesis root counts as zero.
-    pub inode_record_count: u64,
+    pub inode_count: u64,
     /// Stored lengths of referenced metadata segments. Shared objects count in
     /// each referencing manifest; this is not unique physical storage.
     pub metadata_stored_bytes: u64,
@@ -82,7 +82,6 @@ fn manifest_statistics(
 ) -> Result<NamespaceStatistics> {
     let payload = manifest.payload();
     // Both loaders validate descriptor uniqueness and byte ranges before this call.
-    let mut inode_record_count = 0_u64;
     let mut metadata_stored_bytes = 0_u64;
     let mut segments_by_family: BTreeMap<_, _> = MetadataRowFamily::ALL
         .into_iter()
@@ -95,13 +94,6 @@ fn manifest_statistics(
             .ok_or_else(|| {
                 CoreError::NamespaceCorrupt("metadata byte count overflow".to_owned())
             })?;
-        if segment.family == MetadataRowFamily::Inodes {
-            inode_record_count = inode_record_count
-                .checked_add(segment.row_count)
-                .ok_or_else(|| {
-                    CoreError::NamespaceCorrupt("inode record count overflow".to_owned())
-                })?;
-        }
     }
     Ok(NamespaceStatistics {
         manifest: manifest_ref_for(manifest),
@@ -111,7 +103,7 @@ fn manifest_statistics(
         status: payload.status,
         folded_wal_no: payload.folded_wal_no,
         activity: payload.activity,
-        inode_record_count,
+        inode_count: payload.inode_count()?,
         metadata_stored_bytes,
         fork_basis: payload.fork_basis.clone(),
     })

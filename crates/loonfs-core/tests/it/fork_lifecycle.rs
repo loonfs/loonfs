@@ -1146,7 +1146,7 @@ async fn inode_rows<S: ObjectStore + ?Sized>(store: &S, namespace_id: &Namespace
         .load_statistics()
         .await
         .expect("load the namespace's statistics")
-        .inode_record_count
+        .inode_count
 }
 
 /// Checks that a fork's base compactions remove the rows of a deletion that

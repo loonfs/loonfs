@@ -130,7 +130,7 @@ Why does the call look for the namespace before its first write? Publishing mani
 
 1. If the namespace is a fork, deletes its fork snapshot on its source.
 2. Deletes the namespace's member entry in its pool (see [Retiring a namespace](namespace-creation.md#retiring-a-namespace)).
-3. Raises the boundary to retired, and copies the tombstone's fields into the boundary: `created_at_ms`, `created_by`, `retention_window_ms`, `fork_basis`, `pool_id`, `head_seq`, `retention_floor_seq` and `deleted_at_ms`.
+3. Raises the boundary to retired, and copies the tombstone's fields into the boundary: `created_at_ms`, `created_by`, `retention_window_ms`, `fork_basis`, `pool_id`, `head_seq`, `retention_floor_seq`, `activity` and `deleted_at_ms`. The boundary also records the tombstone's `inode_count`, the sum of `row_count` over the tombstone's `inodes` segments.
 
 After step 3, the namespace has no roots, so every manifest (the tombstone included), data WAL object, segment, and snapshot record under its prefix is a candidate. Later collections delete each candidate under the ordinary age rules, in any order, including an object that a provider writes late (see [Candidate and age rules](../specs/format.md#113-candidate-and-age-rules)). A collection keeps `boundary.json` and the namespace's fences (see [Keeping fences](kept-fences.md)), and it keeps an unrecognized key, as every collection does. A collection that stops before step 3 starts again at step 1, because deleting a missing object succeeds.
 

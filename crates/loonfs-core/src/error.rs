@@ -15,6 +15,7 @@ use crate::wal::WalPublishError;
 use crate::wal::{WalObjectError, WalTailLoadError};
 use loonfs_objectstore::ObjectStoreError;
 use loonfs_types::format::control::WriterBlock;
+use loonfs_types::format::manifest::InodeCountOverflowError;
 pub use loonfs_types::MergeBound;
 use loonfs_types::{ActiveWriter, CommittedReceipt, MergeConflict};
 use loonfs_types::{
@@ -459,6 +460,12 @@ impl MetadataProjectionLoadError {
 impl From<ManifestLoadError> for CoreError {
     fn from(error: ManifestLoadError) -> Self {
         Self::MetadataProjection(MetadataProjectionLoadError::ManifestLoad(error))
+    }
+}
+
+impl From<InodeCountOverflowError> for CoreError {
+    fn from(error: InodeCountOverflowError) -> Self {
+        Self::NamespaceCorrupt(error.to_string())
     }
 }
 

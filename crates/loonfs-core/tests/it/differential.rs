@@ -1461,9 +1461,9 @@ async fn reads_at_or_above_the_retention_floor_match_the_model_after_compaction(
         // row too (the low bits of an inode ID are random), so the count is
         // within that bound.
         assert!(
-            (kept_rows..=kept_rows + expired_inodes).contains(&statistics.inode_record_count),
+            (kept_rows..=kept_rows + expired_inodes).contains(&statistics.inode_count),
             "inode rows at head {head_seq}: {} outside {kept_rows}..={}",
-            statistics.inode_record_count,
+            statistics.inode_count,
             kept_rows + expired_inodes
         );
         assert_head_reads_match_model(&store, &namespace_id, CommitSeq(head_seq)).await;

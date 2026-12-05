@@ -1323,7 +1323,7 @@ fn control_objects_match_golden_bytes() {
 }
 
 /// The fields that a retired boundary keeps, for a namespace with a 30-day
-/// retention window and no fork basis.
+/// retention window, no fork basis, and committed files.
 fn sample_retired_namespace() -> RetiredNamespace {
     RetiredNamespace {
         created_at_ms: 1_000,
@@ -1334,6 +1334,15 @@ fn sample_retired_namespace() -> RetiredNamespace {
             .expect("valid pool id"),
         head_seq: CommitSeq(42),
         retention_floor_seq: CommitSeq(40),
+        activity: loonfs_types::format::manifest::ManifestActivity {
+            content_bytes: loonfs_types::format::manifest::ActivityCounter::parse(73_400_320)
+                .expect("valid counter"),
+            file_revisions: loonfs_types::format::manifest::ActivityCounter::parse(1_920)
+                .expect("valid counter"),
+            mutations: loonfs_types::format::manifest::ActivityCounter::parse(2_511)
+                .expect("valid counter"),
+        },
+        inode_count: 1_304,
         deleted_at_ms: 9_000,
     }
 }
@@ -1349,7 +1358,7 @@ fn a_retired_boundary_rejects_a_stray_field_and_a_missing_field() {
         message.contains("unknown field `field_from_the_future`"),
         "unexpected refusal: {message}"
     );
-    for field in ["created_by", "deleted_at_ms"] {
+    for field in ["created_by", "activity", "inode_count", "deleted_at_ms"] {
         let message = assert_control_payload_edit_is_corrupt::<BoundaryPayload>(
             "control_boundary_retired.v1.json",
             ControlObjectKind::Boundary,

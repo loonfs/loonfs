@@ -44,6 +44,17 @@ async fn create(fs: &TestRuntime, names: &[&str]) -> Vec<NamespaceId> {
     created
 }
 
+/// Puts the file `/kept` in the namespace and folds the namespace's WAL tail.
+async fn put_folded_file(fs: &TestRuntime, namespace_id: &NamespaceId) {
+    let namespace = fs
+        .writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace");
+    namespace.put_file("/kept", b"kept").await.expect("put");
+    namespace.fold_wal().await.expect("fold");
+}
+
 fn page_limit(limit: u32) -> EffectiveLimit {
     EffectiveLimit::new(NonZeroU32::new(limit).expect("nonzero limit"))
 }
@@ -82,12 +93,12 @@ async fn namespaces_are_listed_in_key_order_with_their_metadata() {
 }
 
 /// A runtime whose store has the namespaces `alpha`, `bravo` and `charlie`,
-/// with `bravo` deleted.
+/// with `bravo` deleted after a folded write of one file.
 struct DeletedBravo {
     fs: TestRuntime,
     store: SharedObjectStore,
     bravo: NamespaceId,
-    /// The metadata that `bravo` had before its deletion.
+    /// The metadata that `bravo` had before its deletion, after the fold.
     metadata: NamespaceMetadata,
 }
 
@@ -98,6 +109,7 @@ impl DeletedBravo {
         let [_, bravo, _] =
             <[NamespaceId; 3]>::try_from(create(&fs, &["alpha", "bravo", "charlie"]).await)
                 .expect("three namespaces");
+        put_folded_file(&fs, &bravo).await;
         let metadata = fs
             .writer
             .namespace(&bravo)
@@ -188,7 +200,8 @@ async fn a_deleted_namespace_is_left_out_by_default_before_and_after_its_retirem
 
 /// Checks that with `include_deleted`, a deleted namespace is listed with the
 /// metadata it had before its deletion and the time of the deletion, and that
-/// the item is the same before and after the namespace's retirement.
+/// the item, its activity and inode count included, is the same before and
+/// after the namespace's retirement.
 #[tokio::test]
 async fn a_deleted_namespace_is_listed_with_include_deleted_before_and_after_its_retirement() {
     let temp_dir = tempdir().expect("tempdir");
@@ -219,6 +232,10 @@ async fn a_deleted_namespace_is_listed_with_include_deleted_before_and_after_its
         listed.push(item);
     }
 
+    // The root and the file each have an inode row.
+    assert_eq!(deleted.metadata.inode_count, 2);
+    assert_eq!(deleted.metadata.activity.file_revisions, 1);
+    assert_eq!(deleted.metadata.activity.content_bytes, 4);
     let deleted_at_ms = listed[0].deleted_at_ms.expect("a deletion time");
     assert_eq!(
         listed[0],
@@ -231,6 +248,42 @@ async fn a_deleted_namespace_is_listed_with_include_deleted_before_and_after_its
         listed[1], listed[0],
         "the item is the same after retirement"
     );
+}
+
+/// Checks that a fork's item has no activity and the inode count of its
+/// source, whose tail is folded before the fork.
+#[tokio::test]
+async fn a_forks_item_has_no_activity_and_the_inode_count_of_its_source() {
+    let temp_dir = tempdir().expect("tempdir");
+    let fs = open_runtime_async(store(temp_dir.path()), "namespace-list-fork").await;
+    let [source] =
+        <[NamespaceId; 1]>::try_from(create(&fs, &["source"]).await).expect("one namespace");
+    put_folded_file(&fs, &source).await;
+    let fork = namespace_id("source-fork");
+    let forked = fs
+        .writer
+        .fork_namespace(&source, &fork)
+        .await
+        .expect("fork namespace");
+
+    let page = fs.writer.list_namespaces().page().await.expect("one page");
+
+    // `source-fork` comes first, because `-` sorts before the `/` that ends
+    // `source`'s key.
+    let [fork_item, source_item] =
+        <[NamespaceMetadata; 2]>::try_from(page.namespaces).expect("two namespaces");
+    assert_eq!(
+        (
+            fork_item.namespace_id.as_str(),
+            source_item.namespace_id.as_str()
+        ),
+        ("source-fork", "source")
+    );
+    assert_eq!(fork_item, forked);
+    assert_eq!(source_item.activity.file_revisions, 1);
+    assert_eq!(fork_item.activity, Default::default());
+    assert_eq!(source_item.inode_count, 2);
+    assert_eq!(fork_item.inode_count, source_item.inode_count);
 }
 
 /// Checks that a namespace whose creation stopped after its first manifest,

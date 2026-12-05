@@ -484,6 +484,8 @@ fn namespace(
         "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
         "head_seq": 10,
         "retention_floor_seq": 10,
+        "activity": {"content_bytes": 0, "file_revisions": 0, "mutations": 0},
+        "inode_count": 0,
     }))
     .expect("a namespace should decode")
 }

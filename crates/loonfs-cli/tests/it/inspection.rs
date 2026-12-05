@@ -208,7 +208,9 @@ fn remote_doctor_checks_transport_auth_health_and_capabilities() {
             "created_by": "loonfs-cli",
             "pool_id": "pool_3s0drmj8em84yb4mnetqkz2j0x",
             "wal_tail_objects": 0,
-            "retention_floor_seq": 0
+            "retention_floor_seq": 0,
+            "activity": {"content_bytes": 0, "file_revisions": 0, "mutations": 0},
+            "inode_count": 0
         }),
     ]);
     harness.write_remote_listing_config(&server_url);
