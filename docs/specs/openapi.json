@@ -8111,7 +8111,7 @@
         "x-fern-sdk-method-name": "create",
         "x-loonfs-actor": "required",
         "x-loonfs-retry": "not_idempotent",
-        "x-loonfs-scope": "write"
+        "x-loonfs-scope": "admin"
       }
     },
     "/v0/namespaces/{namespace_id}": {
@@ -10303,7 +10303,7 @@
         "x-loonfs-actor": "required",
         "x-loonfs-authority": "required",
         "x-loonfs-retry": "not_idempotent",
-        "x-loonfs-scope": "write"
+        "x-loonfs-scope": "admin"
       }
     },
     "/v0/namespaces/{namespace_id}/grep": {
@@ -12491,7 +12491,7 @@
         "x-loonfs-actor": "required",
         "x-loonfs-authority": "required",
         "x-loonfs-retry": "not_idempotent",
-        "x-loonfs-scope": "write"
+        "x-loonfs-scope": "admin"
       }
     },
     "/v0/namespaces/{namespace_id}/replays": {

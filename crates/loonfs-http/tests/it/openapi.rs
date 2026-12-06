@@ -659,6 +659,12 @@ fn every_operation_states_its_scope() {
                 (_, path) if path.starts_with("/v0/maintenance/") => Some("admin"),
                 ("delete", _) => Some("admin"),
                 ("post", path) if path.contains("/snapshots") => Some("admin"),
+                (
+                    "post",
+                    "/v0/namespaces"
+                    | "/v0/namespaces/{namespace_id}/forks"
+                    | "/v0/namespaces/{namespace_id}/rebases",
+                ) => Some("admin"),
                 ("get", path) if path.ends_with("/uploads/{upload_id}") => Some("write"),
                 ("get", _) => Some("read"),
                 ("post", path) if path.ends_with("/downloads") => Some("read"),
