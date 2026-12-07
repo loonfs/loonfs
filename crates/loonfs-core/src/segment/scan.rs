@@ -26,7 +26,7 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{
     MetadataRow, MetadataRowFamily, MetadataSegmentRef, NamespaceManifestEnvelope,
 };
-use loonfs_types::format::segment_blocks::{key_range_may_intersect, string_prefix_upper_bound};
+use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
 use loonfs_types::format::segment_blocks::{DecodedDataBlock, SegmentIndexEntry};
 use loonfs_types::CommitSeq;
 use std::collections::BTreeMap;
@@ -556,18 +556,8 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         let family_segments =
             manifest_segment_for_family(&self.manifest_object_key, &run.segments, family)?;
         candidates.extend(
-            family_segments
-                .segments
+            segments_in_key_range(&family_segments.segments, lower_bound, upper_bound)
                 .iter()
-                .filter(|descriptor| {
-                    key_range_may_intersect(
-                        &descriptor.min_row_key,
-                        &descriptor.max_row_key,
-                        descriptor.row_count,
-                        lower_bound,
-                        upper_bound,
-                    )
-                })
                 .map(|descriptor| ScanDescriptor {
                     descriptor,
                     max_seq: run.run_seq,
@@ -755,6 +745,25 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
     }
 }
 
+/// Returns the segments of one run and family whose key range meets
+/// `[lower_bound, upper_bound)`, in key order.
+///
+/// The function finds the segments with two binary searches.
+/// `validate_segment_key_ranges` rejects a manifest in which a segment of a
+/// run and family has no rows or starts at or below the previous segment's
+/// last key, so both the first keys and the last keys of `segments` rise.
+fn segments_in_key_range<'a>(
+    segments: &'a [MetadataSegmentRef],
+    lower_bound: &str,
+    upper_bound: Option<&str>,
+) -> &'a [MetadataSegmentRef] {
+    let first = segments.partition_point(|segment| segment.max_row_key.as_str() < lower_bound);
+    let end = upper_bound.map_or(segments.len(), |upper_bound| {
+        segments.partition_point(|segment| segment.min_row_key.as_str() < upper_bound)
+    });
+    &segments[first.min(end)..end]
+}
+
 pub(crate) fn ordered_manifest_segments<'a>(
     manifest_object_key: &str,
     segments_by_family: &'a [MetadataFamilySegments],
@@ -795,4 +804,100 @@ pub(super) fn manifest_segment_for_family<'a>(
             object_key: manifest_object_key.to_owned(),
             family,
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::segments_in_key_range;
+    use loonfs_types::format::manifest::{MetadataRowFamily, MetadataSegmentRef};
+    use loonfs_types::format::segment_blocks::{key_range_may_intersect, BlockHandle};
+    use loonfs_types::{Checksum, MetadataSegmentId, NamespaceId};
+
+    /// Returns a descriptor of an `inodes` segment whose rows run from
+    /// `min_row_key` to `max_row_key`, for a test that reads only the key
+    /// range of the segment.
+    fn segment(min_row_key: &str, max_row_key: &str) -> MetadataSegmentRef {
+        let handle = BlockHandle {
+            offset: 0,
+            stored_bytes: 1,
+            decoded_bytes: 1,
+            crc32c: 0,
+        };
+        MetadataSegmentRef {
+            owner_namespace_id: NamespaceId::parse("main").expect("namespace"),
+            segment_id: MetadataSegmentId::generate(),
+            checksum: Checksum::crc64nvme(b"segment"),
+            family: MetadataRowFamily::Inodes,
+            format_version: 1,
+            row_count: if min_row_key == max_row_key { 1 } else { 2 },
+            min_row_key: min_row_key.to_owned(),
+            max_row_key: max_row_key.to_owned(),
+            index_block: handle,
+            filter_block: handle,
+            filter_inline: None,
+            extent_filter_block: None,
+        }
+    }
+
+    #[test]
+    fn a_binary_search_finds_the_segments_that_a_key_range_filter_finds() {
+        let lists: [&[(&str, &str)]; 8] = [
+            &[],
+            &[("d", "d")],
+            &[("d", "h")],
+            &[("d", "d"), ("f", "f")],
+            &[("b", "d"), ("f", "h")],
+            &[("b", "d"), ("dm", "f")],
+            &[("b", "b"), ("d", "f"), ("h", "h"), ("j", "l")],
+            &[
+                ("b", "c"),
+                ("cm", "cm"),
+                ("e", "g"),
+                ("gm", "h"),
+                ("k", "l"),
+            ],
+        ];
+        // Each letter is a segment key or a key between two segment keys,
+        // and the letter followed by `m` sorts just above the letter and
+        // below the next letter.
+        let mut bounds = vec![String::new()];
+        for letter in 'a'..='m' {
+            bounds.push(letter.to_string());
+            bounds.push(format!("{letter}m"));
+        }
+        for ranges in lists {
+            assert!(
+                ranges.iter().all(|(min, max)| min <= max)
+                    && ranges.windows(2).all(|pair| pair[0].1 < pair[1].0),
+                "the ranges {ranges:?} rise"
+            );
+            let segments: Vec<_> = ranges.iter().map(|&(min, max)| segment(min, max)).collect();
+            for lower_bound in &bounds {
+                let upper_bounds =
+                    std::iter::once(None).chain(bounds.iter().map(|bound| Some(bound.as_str())));
+                for upper_bound in upper_bounds {
+                    let expected: Vec<&MetadataSegmentRef> = segments
+                        .iter()
+                        .filter(|segment| {
+                            key_range_may_intersect(
+                                &segment.min_row_key,
+                                &segment.max_row_key,
+                                segment.row_count,
+                                lower_bound,
+                                upper_bound,
+                            )
+                        })
+                        .collect();
+                    let actual: Vec<&MetadataSegmentRef> =
+                        segments_in_key_range(&segments, lower_bound, upper_bound)
+                            .iter()
+                            .collect();
+                    assert_eq!(
+                        actual, expected,
+                        "ranges {ranges:?}, lower bound {lower_bound:?}, upper bound {upper_bound:?}"
+                    );
+                }
+            }
+        }
+    }
 }
