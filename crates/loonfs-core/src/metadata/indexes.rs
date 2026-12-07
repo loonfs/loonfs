@@ -2,11 +2,14 @@
 //! incrementally as deltas apply so head reads skip the row scans.
 
 use super::{
-    CommitReceiptRecord, ContentLayoutRecord, DirentryBindingRecord, InodeRecord, MetadataState,
-    SubtreeTombstoneRecord,
+    AccessRevisionRecord, AttributesRevisionRecord, CommitReceiptRecord, ContentLayoutRecord,
+    DirentryBindingRecord, InodeRecord, MetadataState, RevisionRecord, SubtreeTombstoneRecord,
 };
 use crate::heap_bytes::{hash_map_table_bytes, HeapBytes};
-use loonfs_types::{CommitId, CommitSeq, InodeId, NameKey};
+use loonfs_types::{
+    AccessRevisionNo, AttributesRevisionNo, CommitId, CommitSeq, ContentId, InodeId, NameKey,
+    RevisionNo,
+};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,6 +21,11 @@ pub(super) struct MetadataIndexes {
     tombstone_by_root: HashMap<InodeId, SubtreeTombstoneRecord>,
     commit_receipt_by_id: HashMap<CommitId, CommitReceiptRecord>,
     content_layout_by_id: HashMap<loonfs_types::ContentId, ContentLayoutRecord>,
+    latest_revision_by_inode: HashMap<InodeId, RevisionRecord>,
+    latest_attributes_by_inode: HashMap<InodeId, AttributesRevisionRecord>,
+    latest_access_by_inode: HashMap<InodeId, AccessRevisionRecord>,
+    /// The largest `size_bytes` of the state's revisions of each content ID.
+    revision_size_by_content: HashMap<ContentId, u64>,
     /// What the indexed keys and records own, since each index keeps its
     /// own copy of a row.
     owned_heap_bytes: usize,
@@ -33,6 +41,10 @@ impl Default for MetadataIndexes {
             tombstone_by_root: HashMap::new(),
             commit_receipt_by_id: HashMap::new(),
             content_layout_by_id: HashMap::new(),
+            latest_revision_by_inode: HashMap::new(),
+            latest_attributes_by_inode: HashMap::new(),
+            latest_access_by_inode: HashMap::new(),
+            revision_size_by_content: HashMap::new(),
             owned_heap_bytes: 0,
         }
     }
@@ -51,7 +63,7 @@ impl MetadataIndexes {
         }
 
         for revision in &state.revisions {
-            indexes.record_seq(revision.committed_seq);
+            indexes.record_revision(revision);
         }
 
         for tombstone in &state.subtree_tombstones {
@@ -66,11 +78,11 @@ impl MetadataIndexes {
         }
 
         for attributes_revision in &state.attributes_revisions {
-            indexes.record_seq(attributes_revision.committed_seq);
+            indexes.record_attributes_revision(attributes_revision);
         }
 
         for access_revision in &state.access_revisions {
-            indexes.record_seq(access_revision.committed_seq);
+            indexes.record_access_revision(access_revision);
         }
 
         indexes
@@ -88,6 +100,10 @@ impl MetadataIndexes {
             + hash_map_table_bytes(&self.tombstone_by_root)
             + hash_map_table_bytes(&self.commit_receipt_by_id)
             + hash_map_table_bytes(&self.content_layout_by_id)
+            + hash_map_table_bytes(&self.latest_revision_by_inode)
+            + hash_map_table_bytes(&self.latest_attributes_by_inode)
+            + hash_map_table_bytes(&self.latest_access_by_inode)
+            + hash_map_table_bytes(&self.revision_size_by_content)
             + self.owned_heap_bytes
     }
 
@@ -194,12 +210,68 @@ impl MetadataIndexes {
         }
     }
 
-    /// Records the sequence of a revision, an attribute revision, or an
-    /// access revision. These rows have no index, because their lookups scan
-    /// the rows in memory, which stay small because the manifest segments
-    /// store the bulk.
-    pub(super) fn record_seq(&mut self, committed_seq: CommitSeq) {
-        self.indexed_seq = self.indexed_seq.max(committed_seq);
+    pub(super) fn record_revision(&mut self, record: &RevisionRecord) {
+        self.indexed_seq = self.indexed_seq.max(record.committed_seq);
+        replace_if_newer(
+            &mut self.latest_revision_by_inode,
+            &mut self.owned_heap_bytes,
+            record.inode_id,
+            record.clone(),
+            revision_order_key,
+        );
+        replace_if_newer(
+            &mut self.revision_size_by_content,
+            &mut self.owned_heap_bytes,
+            record.content_ref.content_id.clone(),
+            record.content_ref.size_bytes,
+            |size_bytes| *size_bytes,
+        );
+    }
+
+    pub(super) fn record_attributes_revision(&mut self, record: &AttributesRevisionRecord) {
+        self.indexed_seq = self.indexed_seq.max(record.committed_seq);
+        replace_if_newer(
+            &mut self.latest_attributes_by_inode,
+            &mut self.owned_heap_bytes,
+            record.inode_id,
+            record.clone(),
+            attributes_order_key,
+        );
+    }
+
+    pub(super) fn record_access_revision(&mut self, record: &AccessRevisionRecord) {
+        self.indexed_seq = self.indexed_seq.max(record.committed_seq);
+        replace_if_newer(
+            &mut self.latest_access_by_inode,
+            &mut self.owned_heap_bytes,
+            record.inode_id,
+            record.clone(),
+            access_order_key,
+        );
+    }
+
+    pub(super) fn latest_revision(&self, inode_id: InodeId) -> Option<&RevisionRecord> {
+        self.latest_revision_by_inode.get(&inode_id)
+    }
+
+    pub(super) fn latest_attributes_revision(
+        &self,
+        inode_id: InodeId,
+    ) -> Option<&AttributesRevisionRecord> {
+        self.latest_attributes_by_inode.get(&inode_id)
+    }
+
+    pub(super) fn latest_access_revision(
+        &self,
+        inode_id: InodeId,
+    ) -> Option<&AccessRevisionRecord> {
+        self.latest_access_by_inode.get(&inode_id)
+    }
+
+    /// Returns the largest `size_bytes` of the state's revisions of
+    /// `content_id`.
+    pub(super) fn revision_size(&self, content_id: &ContentId) -> Option<u64> {
+        self.revision_size_by_content.get(content_id).copied()
     }
 
     pub(super) fn record_tombstone(&mut self, record: &SubtreeTombstoneRecord) {
@@ -272,13 +344,186 @@ fn tombstone_order_key(record: &SubtreeTombstoneRecord) -> (CommitSeq, u32) {
     (record.committed_seq, record.delta_index)
 }
 
+/// Returns the key that orders an inode's revisions, with the newest row largest.
+pub(super) fn revision_order_key(record: &RevisionRecord) -> (RevisionNo, CommitSeq, u32) {
+    (record.revision_no, record.committed_seq, record.delta_index)
+}
+
+/// Returns the key that orders an inode's attributes revisions, with the newest row largest.
+pub(super) fn attributes_order_key(
+    record: &AttributesRevisionRecord,
+) -> (AttributesRevisionNo, CommitSeq, u32) {
+    (
+        record.attributes_revision_no,
+        record.committed_seq,
+        record.delta_index,
+    )
+}
+
+/// Returns the key that orders an inode's access revisions, with the newest row largest.
+pub(super) fn access_order_key(
+    record: &AccessRevisionRecord,
+) -> (AccessRevisionNo, CommitSeq, u32) {
+    (
+        record.access_revision_no,
+        record.committed_seq,
+        record.delta_index,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use loonfs_types::NameKey;
+    use loonfs_types::{AccessGrants, Attributes, ChecksumAlgorithm, ContentRef, NameKey};
 
     fn bind(parent: u64, name: &str, child: u64, seq: u64) -> DirentryBindingRecord {
         crate::test_support::binding_row(parent, name, child, seq)
+    }
+
+    fn content_id(number: u64) -> ContentId {
+        ContentId::parse(format!("con_{number:026}")).expect("content id")
+    }
+
+    fn revision(revision_no: u64, seq: u64, delta_index: u32, size_bytes: usize) -> RevisionRecord {
+        RevisionRecord {
+            inode_id: InodeId(7),
+            revision_no: RevisionNo(revision_no),
+            committed_seq: CommitSeq(seq),
+            commit_id: CommitId::parse(format!("c_{seq}")).expect("commit id"),
+            committed_by: loonfs_test_support::test_actor(),
+            committed_at_ms: 0,
+            delta_index,
+            content_ref: ContentRef::blob_v1(
+                content_id(1),
+                &vec![0; size_bytes],
+                ChecksumAlgorithm::Crc64nvme,
+            ),
+        }
+    }
+
+    fn attributes(
+        revision_no: u64,
+        seq: u64,
+        delta_index: u32,
+        value: &str,
+    ) -> AttributesRevisionRecord {
+        AttributesRevisionRecord {
+            inode_id: InodeId(7),
+            attributes_revision_no: AttributesRevisionNo(revision_no),
+            committed_seq: CommitSeq(seq),
+            commit_id: CommitId::parse(format!("c_{seq}")).expect("commit id"),
+            delta_index,
+            committed_by: loonfs_test_support::test_actor(),
+            committed_at_ms: 0,
+            attributes: Attributes::new(
+                [(
+                    loonfs_types::AttributeKey::parse("owner").expect("attribute key"),
+                    loonfs_types::AttributeValue::parse(value).expect("attribute value"),
+                )]
+                .into_iter()
+                .collect(),
+            )
+            .expect("attributes"),
+        }
+    }
+
+    fn access(revision_no: u64, seq: u64, delta_index: u32) -> AccessRevisionRecord {
+        AccessRevisionRecord {
+            inode_id: InodeId(7),
+            access_revision_no: AccessRevisionNo(revision_no),
+            committed_seq: CommitSeq(seq),
+            commit_id: CommitId::parse(format!("c_{seq}")).expect("commit id"),
+            delta_index,
+            committed_by: loonfs_test_support::test_actor(),
+            committed_at_ms: 0,
+            boundary: false,
+            grants: AccessGrants::default(),
+        }
+    }
+
+    /// Each family's rows arrive out of order: a larger revision number at
+    /// an earlier sequence, a smaller one at a later sequence, and two rows
+    /// of one commit in reverse delta order.
+    #[test]
+    fn each_inode_index_keeps_the_newest_row_when_rows_arrive_out_of_order() {
+        let mut indexes = MetadataIndexes::default();
+        for (revision_no, seq, delta_index) in [(2, 30, 0), (1, 40, 0), (2, 30, 1), (1, 20, 0)] {
+            indexes.record_revision(&revision(revision_no, seq, delta_index, 4));
+            indexes.record_attributes_revision(&attributes(revision_no, seq, delta_index, "ada"));
+            indexes.record_access_revision(&access(revision_no, seq, delta_index));
+        }
+
+        let newest = (RevisionNo(2), CommitSeq(30), 1);
+        assert_eq!(
+            indexes.latest_revision(InodeId(7)).map(revision_order_key),
+            Some(newest)
+        );
+        assert_eq!(
+            indexes
+                .latest_attributes_revision(InodeId(7))
+                .map(attributes_order_key),
+            Some((AttributesRevisionNo(2), CommitSeq(30), 1))
+        );
+        assert_eq!(
+            indexes
+                .latest_access_revision(InodeId(7))
+                .map(access_order_key),
+            Some((AccessRevisionNo(2), CommitSeq(30), 1))
+        );
+        assert_eq!(indexes.latest_revision(InodeId(8)), None);
+        assert_eq!(indexes.indexed_seq(), CommitSeq(40));
+    }
+
+    #[test]
+    fn the_content_index_keeps_the_largest_revision_size_when_a_shorter_revision_follows() {
+        let mut indexes = MetadataIndexes::default();
+        for (revision_no, size_bytes) in [(1, 3), (2, 9), (3, 5)] {
+            indexes.record_revision(&revision(revision_no, revision_no, 0, size_bytes));
+        }
+
+        assert_eq!(indexes.revision_size(&content_id(1)), Some(9));
+        assert_eq!(indexes.revision_size(&content_id(2)), None);
+    }
+
+    /// A newer row with a longer value replaces the indexed row and raises
+    /// the heap by the difference, an older row changes nothing, and a newer
+    /// row with a shorter value lowers the heap again.
+    #[test]
+    fn index_heap_bytes_rise_and_fall_with_a_replaced_row() {
+        let mut indexes = MetadataIndexes::default();
+        let empty = indexes.heap_bytes();
+        let short = attributes(1, 10, 0, "ada");
+        indexes.record_attributes_revision(&short);
+        let one_row = indexes.heap_bytes();
+        assert!(one_row >= empty + short.heap_bytes());
+
+        let long = attributes(2, 20, 0, &"v".repeat(4_096));
+        indexes.record_attributes_revision(&long);
+        assert_eq!(
+            indexes.heap_bytes(),
+            one_row + long.heap_bytes() - short.heap_bytes()
+        );
+        indexes.record_attributes_revision(&attributes(1, 5, 0, &"v".repeat(2_048)));
+        assert_eq!(
+            indexes.heap_bytes(),
+            one_row + long.heap_bytes() - short.heap_bytes()
+        );
+        indexes.record_attributes_revision(&attributes(3, 30, 0, "ada"));
+        assert_eq!(indexes.heap_bytes(), one_row);
+
+        let before_revisions = indexes.heap_bytes();
+        let first = revision(1, 10, 0, 4);
+        indexes.record_revision(&first);
+        let with_revision = indexes.heap_bytes();
+        assert!(
+            with_revision >= before_revisions + first.heap_bytes() + content_id(1).heap_bytes()
+        );
+        indexes.record_revision(&revision(2, 20, 0, 9));
+        assert_eq!(indexes.heap_bytes(), with_revision);
+        indexes.record_access_revision(&access(1, 10, 0));
+        let with_access = indexes.heap_bytes();
+        indexes.record_access_revision(&access(2, 20, 0));
+        assert_eq!(indexes.heap_bytes(), with_access);
     }
 
     #[test]

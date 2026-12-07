@@ -1,6 +1,7 @@
 //! [`MetadataView`] lookups of file revisions,
 //! attributes and access revisions, and content layouts.
 
+use super::indexes::{access_order_key, attributes_order_key, revision_order_key};
 use super::manifest_index;
 use super::manifest_tail_combiner::{ManifestPage, ManifestTailCombiner, TieOrder};
 use crate::error::{CoreError, Result};
@@ -14,9 +15,10 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::lookup_keys;
 use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
 use loonfs_types::{
-    AccessRevisionNo, AttributesProjection, AttributesRevisionNo, CommitSeq, InodeId, InodeKind,
-    NamespaceId, RevisionNo,
+    AccessRevisionNo, AttributesProjection, AttributesRevisionNo, InodeId, InodeKind, NamespaceId,
+    RevisionNo,
 };
+use std::cmp::Ordering;
 
 /// Returns the attributes revision of an inode whose latest attributes row
 /// is `row`.
@@ -192,11 +194,21 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         inode_id: InodeId,
         blocks_per_refill: BlocksPerRefill,
     ) -> Result<Option<AttributesRevisionRecord>> {
+        let visible_seq = self.visible_seq();
         let row_record = self
             .row_states()
-            .flat_map(|state| state.attributes_revisions())
-            .filter(|record| {
-                record.inode_id == inode_id && record.committed_seq <= self.visible_seq()
+            .filter_map(|state| {
+                if state.indexed_seq() <= visible_seq {
+                    state.indexes.latest_attributes_revision(inode_id)
+                } else {
+                    state
+                        .attributes_revisions()
+                        .iter()
+                        .filter(|record| {
+                            record.inode_id == inode_id && record.committed_seq <= visible_seq
+                        })
+                        .max_by_key(|record| attributes_order_key(record))
+                }
             })
             .max_by_key(|record| attributes_order_key(record))
             .cloned();
@@ -229,11 +241,21 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         inode_id: InodeId,
         blocks_per_refill: BlocksPerRefill,
     ) -> Result<Option<AccessRevisionRecord>> {
+        let visible_seq = self.visible_seq();
         let row_record = self
             .row_states()
-            .flat_map(|state| state.access_revisions())
-            .filter(|record| {
-                record.inode_id == inode_id && record.committed_seq <= self.visible_seq()
+            .filter_map(|state| {
+                if state.indexed_seq() <= visible_seq {
+                    state.indexes.latest_access_revision(inode_id)
+                } else {
+                    state
+                        .access_revisions()
+                        .iter()
+                        .filter(|record| {
+                            record.inode_id == inode_id && record.committed_seq <= visible_seq
+                        })
+                        .max_by_key(|record| access_order_key(record))
+                }
             })
             .max_by_key(|record| access_order_key(record))
             .cloned();
@@ -273,13 +295,24 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         &self,
         content_id: &loonfs_types::ContentId,
     ) -> Result<Option<ContentHead>> {
+        let visible_seq = self.visible_seq();
         let tail_size = self
             .row_states()
-            .flat_map(|state| state.revisions())
-            .filter(|row| {
-                &row.content_ref.content_id == content_id && row.committed_seq <= self.visible_seq()
+            .filter_map(|state| {
+                if state.indexed_seq() <= visible_seq {
+                    state.indexes.revision_size(content_id)
+                } else {
+                    state
+                        .revisions()
+                        .iter()
+                        .filter(|row| {
+                            &row.content_ref.content_id == content_id
+                                && row.committed_seq <= visible_seq
+                        })
+                        .map(|row| row.content_ref.size_bytes)
+                        .max()
+                }
             })
-            .map(|row| row.content_ref.size_bytes)
             .max();
         let layout = self.content_layout(content_id).await?;
         let Some(size_bytes) = tail_size
@@ -299,10 +332,15 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         &self,
         content_id: &loonfs_types::ContentId,
     ) -> Result<bool> {
+        let visible_seq = self.visible_seq();
         if self.row_states().any(|state| {
-            state.revisions().iter().any(|row| {
-                &row.content_ref.content_id == content_id && row.committed_seq <= self.visible_seq()
-            })
+            if state.indexed_seq() <= visible_seq {
+                state.indexes.revision_size(content_id).is_some()
+            } else {
+                state.revisions().iter().any(|row| {
+                    &row.content_ref.content_id == content_id && row.committed_seq <= visible_seq
+                })
+            }
         }) {
             return Ok(true);
         }
@@ -337,51 +375,71 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         ))
     }
 
+    /// Returns the inode's newest revision in the row states at the visible
+    /// sequence.
+    ///
+    /// The lookup reads the row from the index of a row state whose rows are
+    /// all visible, and scans the visible rows of any other row state.
     fn row_latest_revision_by_inode(&self, inode_id: InodeId) -> Option<RevisionRecord> {
+        let visible_seq = self.visible_seq();
         self.row_states()
-            .flat_map(|state| state.revisions())
-            .filter(|revision| {
-                revision.inode_id == inode_id && revision.committed_seq <= self.visible_seq()
+            .filter_map(|state| {
+                if state.indexed_seq() <= visible_seq {
+                    state.indexes.latest_revision(inode_id)
+                } else {
+                    state
+                        .revisions()
+                        .iter()
+                        .filter(|revision| {
+                            revision.inode_id == inode_id && revision.committed_seq <= visible_seq
+                        })
+                        .max_by_key(|revision| revision_order_key(revision))
+                }
             })
             .max_by_key(|revision| revision_order_key(revision))
             .cloned()
     }
 
+    /// Returns the newest row of the inode's revision `revision_no` in the
+    /// row states at the visible sequence.
+    ///
+    /// The order key starts with the revision number, so in a row state whose
+    /// rows are all visible, the newest revision in the state's index shows
+    /// whether the lookup needs a scan. If that revision's number is
+    /// `revision_no`, the revision is the state's newest row of `revision_no`.
+    /// If its number is smaller, the state has no row of `revision_no`. The
+    /// lookup scans the state's rows when the number is larger, or when some
+    /// of the state's rows are above the visible sequence.
     fn row_revision_by_inode_no(
         &self,
         inode_id: InodeId,
         revision_no: RevisionNo,
     ) -> Option<RevisionRecord> {
+        let visible_seq = self.visible_seq();
         self.row_states()
-            .flat_map(|state| state.revisions())
-            .filter(|revision| {
-                revision.inode_id == inode_id
-                    && revision.revision_no == revision_no
-                    && revision.committed_seq <= self.visible_seq()
+            .filter_map(|state| {
+                let scan = || {
+                    state
+                        .revisions()
+                        .iter()
+                        .filter(|revision| {
+                            revision.inode_id == inode_id
+                                && revision.revision_no == revision_no
+                                && revision.committed_seq <= visible_seq
+                        })
+                        .max_by_key(|revision| revision_order_key(revision))
+                };
+                if state.indexed_seq() > visible_seq {
+                    return scan();
+                }
+                let latest = state.indexes.latest_revision(inode_id)?;
+                match latest.revision_no.cmp(&revision_no) {
+                    Ordering::Less => None,
+                    Ordering::Equal => Some(latest),
+                    Ordering::Greater => scan(),
+                }
             })
             .max_by_key(|revision| revision_order_key(revision))
             .cloned()
     }
-}
-
-fn attributes_order_key(
-    record: &AttributesRevisionRecord,
-) -> (AttributesRevisionNo, CommitSeq, u32) {
-    (
-        record.attributes_revision_no,
-        record.committed_seq,
-        record.delta_index,
-    )
-}
-
-fn access_order_key(record: &AccessRevisionRecord) -> (AccessRevisionNo, CommitSeq, u32) {
-    (
-        record.access_revision_no,
-        record.committed_seq,
-        record.delta_index,
-    )
-}
-
-fn revision_order_key(record: &RevisionRecord) -> (RevisionNo, loonfs_types::CommitSeq, u32) {
-    (record.revision_no, record.committed_seq, record.delta_index)
 }

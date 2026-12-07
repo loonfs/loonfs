@@ -757,8 +757,8 @@ fn attribute_row_accounting_counts_key_and_value_bytes() {
     assert_eq!(large.row_count(), 1);
     assert_eq!(
         large.decoded_bytes() - small.decoded_bytes(),
-        large_value.len() - 1,
-        "the difference is exactly the extra value bytes"
+        2 * (large_value.len() - 1),
+        "the row and the index's copy of the row each add exactly the extra value bytes"
     );
 }
 
@@ -1090,6 +1090,222 @@ async fn view_binding_lookups_match_a_row_scan_at_every_seq() {
                     .expect("parent binding"),
                 all_rows.latest_parent_binding_for_child_at_seq(child, seq),
                 "{child:?} at {seq:?}"
+            );
+        }
+    }
+}
+
+fn file_revision(inode_id: u128, revision_no: u64, content: u64, size_bytes: usize) -> WalDelta {
+    crate::test_support::file_revision_delta(
+        InodeId(inode_id),
+        RevisionNo(revision_no),
+        ContentRef::blob_v1(
+            ContentId::parse(format!("con_{content:026}")).expect("content id"),
+            &vec![0; size_bytes],
+            ChecksumAlgorithm::Crc64nvme,
+        ),
+        None,
+    )
+}
+
+fn attributes_revision(inode_id: u128, revision_no: u64, owner: &str) -> WalDelta {
+    WalDelta::AppendAttributesRevision {
+        inode_id: InodeId(inode_id),
+        attributes_revision_no: AttributesRevisionNo(revision_no),
+        attributes: attribute_map(&[("owner", owner)]),
+    }
+}
+
+fn access_revision(inode_id: u128, revision_no: u64, boundary: bool) -> WalDelta {
+    WalDelta::AppendAccessRevision {
+        inode_id: InodeId(inode_id),
+        access_revision_no: AccessRevisionNo(revision_no),
+        boundary,
+        grants: AccessGrants::default(),
+    }
+}
+
+fn numbered_deltas(deltas: Vec<WalDelta>) -> Vec<WalCommitDelta> {
+    (0..)
+        .zip(deltas)
+        .map(|(delta_index, delta)| WalCommitDelta {
+            semantic_operation_index: delta_index,
+            delta_index,
+            delta,
+        })
+        .collect()
+}
+
+/// Returns a tail of three chunks (commits 1 and 2, commits 3 and 4, and
+/// commit 5), the batch's earlier commit 6, and the validated commit 7. An
+/// inode's revisions, attribute rows and access rows spread across the
+/// chunks and repeat within one chunk and within one commit.
+fn revision_row_sources() -> (crate::wal::ProjectedWalTail, MetadataState, MetadataState) {
+    use loonfs_types::format::wal::{WalCommits, WalObjectBody};
+    let commits = [
+        vec![
+            file_revision(7, 1, 1, 3),
+            attributes_revision(7, 1, "a"),
+            access_revision(7, 1, false),
+        ],
+        vec![
+            file_revision(7, 2, 1, 6),
+            file_revision(8, 1, 2, 4),
+            attributes_revision(7, 2, "b"),
+            attributes_revision(7, 3, "c"),
+            access_revision(8, 1, true),
+        ],
+        vec![
+            file_revision(7, 3, 1, 3),
+            file_revision(9, 1, 3, 2),
+            access_revision(7, 2, true),
+        ],
+        vec![
+            file_revision(9, 1, 3, 5),
+            attributes_revision(8, 1, "d"),
+            access_revision(7, 3, false),
+        ],
+        vec![file_revision(8, 2, 2, 1), attributes_revision(7, 4, "e")],
+    ]
+    .map(numbered_deltas);
+    let record = |seq: u64, deltas: &[WalCommitDelta]| WalCommitPayload {
+        committed_seq: CommitSeq(seq),
+        commit_id: commit_id(seq),
+        committed_by: actor(),
+        semantic_commit_fingerprint: loonfs_test_support::ids::commit_fingerprint("rows"),
+        committed_at_ms: 4_200,
+        message: None,
+        merge: None,
+        deltas: deltas.to_vec(),
+        inline_content: Vec::new(),
+    };
+    let namespace = loonfs_types::NamespaceId::parse("demo").expect("namespace");
+    let mut tail = crate::wal::ProjectedWalTail::default();
+    for chunk in [&[1_u64, 2][..], &[3, 4], &[5]] {
+        let records = chunk
+            .iter()
+            .map(|seq| record(*seq, &commits[usize::try_from(*seq).expect("seq") - 1]))
+            .collect();
+        let body = WalObjectBody::Commits(WalCommits::new(records).expect("commits"));
+        tail.push_object(&namespace, &body, 100).expect("chunk");
+    }
+    let mut batch = MetadataState::default();
+    let mut overlay = MetadataState::default();
+    for (state, seq, deltas) in [
+        (
+            &mut batch,
+            6,
+            vec![file_revision(7, 4, 1, 8), access_revision(9, 1, true)],
+        ),
+        (
+            &mut overlay,
+            7,
+            vec![
+                file_revision(9, 2, 3, 9),
+                attributes_revision(9, 1, "f"),
+                file_revision(8, 3, 4, 1),
+            ],
+        ),
+    ] {
+        state.apply_committed_wal_deltas_mut(
+            CommitSeq(seq),
+            &commit_id(seq),
+            &actor(),
+            4_200,
+            &numbered_deltas(deltas),
+        );
+    }
+    (tail, batch, overlay)
+}
+
+/// A view reads a row state's newest revision, attribute row and access row
+/// of an inode, and the largest revision size of a content ID, from the
+/// state's index when every row of the state is visible, and scans the
+/// state's rows otherwise. Either way, the view has to return what a scan
+/// of every row returns, at every sequence from below the first chunk to
+/// the validated commit.
+#[tokio::test]
+async fn view_revision_lookups_match_a_row_scan_at_every_seq() {
+    let store = MemoryStore::new(ChecksumAlgorithm::Crc64nvme);
+    let manifest = VerifiedMetadataSegments::initial(&store);
+    let (tail, batch, overlay) = revision_row_sources();
+    let states: Vec<&MetadataState> = tail
+        .row_states(CommitSeq(7))
+        .chain([&batch, &overlay])
+        .collect();
+    for seq in (0..=7).map(CommitSeq) {
+        let base = MetadataView::in_memory(&manifest, &tail, None, seq);
+        let view = base.with_overlay(Some(&overlay), &batch, seq);
+        let all_rows = || states.iter().copied();
+        let revisions = || {
+            all_rows()
+                .flat_map(MetadataState::revisions)
+                .filter(move |row| row.committed_seq <= seq)
+        };
+        for inode_id in (7..=10).map(InodeId) {
+            let rows = || revisions().filter(move |row| row.inode_id == inode_id);
+            assert_eq!(
+                view.latest_revision_record(inode_id)
+                    .await
+                    .expect("revision"),
+                rows()
+                    .max_by_key(|row| super::indexes::revision_order_key(row))
+                    .cloned(),
+                "{inode_id:?} at {seq:?}"
+            );
+            for revision_no in (0..=4).map(RevisionNo) {
+                assert_eq!(
+                    view.revision_at_head(inode_id, revision_no)
+                        .await
+                        .expect("revision"),
+                    rows()
+                        .filter(|row| row.revision_no == revision_no)
+                        .max_by_key(|row| super::indexes::revision_order_key(row))
+                        .cloned(),
+                    "{inode_id:?} {revision_no:?} at {seq:?}"
+                );
+            }
+            assert_eq!(
+                view.latest_attributes_revision(inode_id)
+                    .await
+                    .expect("attributes"),
+                all_rows()
+                    .flat_map(MetadataState::attributes_revisions)
+                    .filter(|row| row.inode_id == inode_id && row.committed_seq <= seq)
+                    .max_by_key(|row| super::indexes::attributes_order_key(row))
+                    .cloned(),
+                "{inode_id:?} at {seq:?}"
+            );
+            assert_eq!(
+                view.latest_access_revision(inode_id).await.expect("access"),
+                all_rows()
+                    .flat_map(MetadataState::access_revisions)
+                    .filter(|row| row.inode_id == inode_id && row.committed_seq <= seq)
+                    .max_by_key(|row| super::indexes::access_order_key(row))
+                    .cloned(),
+                "{inode_id:?} at {seq:?}"
+            );
+        }
+        for content in 1..=5_u64 {
+            let content_id = ContentId::parse(format!("con_{content:026}")).expect("content id");
+            let size = revisions()
+                .filter(|row| row.content_ref.content_id == content_id)
+                .map(|row| row.content_ref.size_bytes)
+                .max();
+            assert_eq!(
+                view.content_head(&content_id)
+                    .await
+                    .expect("content head")
+                    .map(|head| head.size_bytes),
+                size,
+                "{content_id} at {seq:?}"
+            );
+            assert_eq!(
+                view.content_published(&content_id)
+                    .await
+                    .expect("content published"),
+                size.is_some(),
+                "{content_id} at {seq:?}"
             );
         }
     }
