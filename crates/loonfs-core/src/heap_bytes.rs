@@ -201,6 +201,12 @@ impl HeapBytes for CommitSeq {
     }
 }
 
+impl HeapBytes for u64 {
+    fn heap_bytes(&self) -> usize {
+        0
+    }
+}
+
 impl HeapBytes for Checksum {
     fn heap_bytes(&self) -> usize {
         self.value().heap_bytes()
