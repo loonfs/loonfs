@@ -286,6 +286,30 @@ async fn planless_scan_deduplicates_an_inode_revised_across_materialization() {
 }
 
 #[tokio::test]
+async fn a_word_boundary_query_returns_the_whole_word_and_not_a_longer_word() {
+    let fixture = planless_boundary_fixture("grep-word-boundary").await;
+    let namespace = fixture
+        .writer
+        .open_namespace(&fixture.namespace_id)
+        .await
+        .expect("open namespace");
+    namespace
+        .put_file("/words.txt", b"needles\na needle b\n")
+        .await
+        .expect("write file");
+
+    let harness = ServiceHarness::new(fixture.store.clone(), fixture.namespace_id.clone()).await;
+    let response = harness
+        .success("word boundary", &request(r"\bneedle\b"))
+        .await;
+    assert_eq!(response.matches.len(), 1);
+    assert_eq!(response.matches[0].line_number, 2);
+    assert_eq!(response.matches[0].line, "a needle b");
+
+    fixture.writer.shutdown().await.expect("writer shutdown");
+}
+
+#[tokio::test]
 async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
     let temp_dir = tempdir().expect("tempdir");
     let store: SharedObjectStore =

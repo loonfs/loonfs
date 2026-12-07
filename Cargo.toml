@@ -68,8 +68,7 @@ futures = "0.3"
 fs4 = "0.13"
 getrandom = "0.3"
 object_store = { version = "0.14.2", default-features = false, features = ["aws", "azure", "gcp"] }
-# Self-signed certificates for the TLS tests.
-regex = { version = "1.11", default-features = false, features = ["std", "perf"] }
+regex = "1.11"
 # `rustls-no-provider` because the client builds its own TLS configuration
 # (`reqwest_transport.rs`), and reqwest's `rustls` feature would add the
 # aws-lc-rs provider.
