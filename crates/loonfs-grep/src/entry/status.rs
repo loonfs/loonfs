@@ -126,7 +126,7 @@ pub struct GrepReorganizeState {
     /// reorganization into the base level keeps. Its first step records
     /// them, builds the pruning filters from one scan of them, and writes the
     /// output run's value table and revision filter, which later steps read
-    /// back. Absent for a reorganization into a lower level, which drops
+    /// back. Absent for a reorganization into the delta level, which drops
     /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pruning: Option<GrepPruning>,

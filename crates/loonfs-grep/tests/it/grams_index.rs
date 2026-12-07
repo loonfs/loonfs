@@ -193,7 +193,8 @@ async fn a_thousand_file_commit_is_byte_bounded_query_complete_and_crash_resumab
         max_files_per_step: nonzero_usize(FILES),
         max_content_bytes_per_step: NonZeroU64::new(max_content_bytes_per_step)
             .expect("content budget should be nonzero"),
-        max_delta_runs: nonzero_usize(usize::MAX),
+        max_runs: nonzero_usize(usize::MAX),
+        min_reorganize_runs: nonzero_usize(usize::MAX),
         ..GramIndexBuildPolicy::default()
     };
     let mut operations = Vec::with_capacity(FILES);
@@ -437,7 +438,7 @@ async fn grep_answers_identically_across_tiered_reorganizations() {
     let grams_levels: Vec<u32> = manifest.runs().iter().map(|run| run.level).collect();
     assert!(
         grams_levels.contains(&1),
-        "ten one-delta rounds must reorganize at least once into a mid run, got levels {grams_levels:?}"
+        "ten one-delta rounds must reorganize at least once into the base, got levels {grams_levels:?}"
     );
 
     writer.shutdown().await.expect("writer shutdown");
@@ -815,9 +816,9 @@ async fn a_cold_reorganization_fans_out_its_segment_opens_within_the_io_cap() {
     host.enable_grep_index(&namespace_id).await.expect("enable");
 
     // Each round writes one file, and its build step writes one delta run,
-    // until the delta level has enough runs to reorganize.
+    // until the entry has enough runs to reorganize.
     let policy = GramIndexBuildPolicy::default();
-    for round in 0..policy.max_delta_runs.get() {
+    for round in 0..policy.max_runs.get() {
         namespace
             .put_file(
                 &format!("/notes/needle-{round:02}.txt"),
@@ -866,14 +867,14 @@ async fn a_cold_reorganization_fans_out_its_segment_opens_within_the_io_cap() {
         "the reorganization's fan-out must respect the maintenance IO cap, got {peak}"
     );
 
-    // Confirm that the observed reads produced a mid-level run.
+    // Confirm that the observed reads produced a base run.
     let manifest = crate::common::control::grep_entry(&store, &namespace_id)
         .await
         .expect("grep entry exists");
     let grams: Vec<u32> = manifest.runs().iter().map(|run| run.level).collect();
     assert!(
         grams.contains(&1),
-        "the observed reorganization must have left a mid run behind, got {grams:?}"
+        "the observed reorganization must have left a base run behind, got {grams:?}"
     );
 
     writer.shutdown().await.expect("writer shutdown");

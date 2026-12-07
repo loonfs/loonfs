@@ -157,23 +157,23 @@ Building and reorganizing the index don't collect garbage. Grep garbage collecti
 
 ## Reorganization
 
-Reorganization rewrites the index's runs across three tiers: delta, mid, and base. Delta runs are rewritten into mid runs, and accumulated mid runs are rewritten with the base into a new base.
+Reorganization rewrites a window of the index's runs into one run. Reorganization picks the window by the sizes of the runs, with the rule that metadata compaction uses (see [Compaction windows](../specs/format.md#102-compaction-windows)). A run's size is the stored bytes of its segments. A reorganization unions its inputs, so the runs have no order of their own, and grep orders them by size alone, from the largest to the smallest. A window that includes the largest run prunes values that the namespace no longer retains, and writes a base-level run. Any other window doesn't prune and writes a delta-level run, as build steps do.
 
-A reorganization starts when a tier reaches its run limit, eight delta runs or eight mid runs by default. The scheduler and the CLI run a reorganization step instead of a build step whenever a reorganization is in progress or a tier is at its limit, so the delta tier has at most eight runs while the index is behind a writer. Every build step looks up its content values' `texts` rows in the index's segments, so a build step's cost grows with the number of runs. A reorganization that waited for a build step to find the index up to date might never run while a writer keeps committing, and the build steps would keep getting slower.
+A reorganization starts when a window is due. By default, that's four runs of similar size (each at most four times the smallest of them), or eight runs of any level when no four runs are similar. In the second case, the window starts with the two smallest runs and adds each next larger run while that run is at most four times the size of the runs already in the window, so the number of runs drops by at least one. The scheduler and the CLI run a reorganization step instead of a build step whenever a reorganization is in progress or a window is due, so the index has at most eight runs while it's behind a writer. Every build step looks up its content values' `texts` rows in the index's segments, so a build step's cost grows with the number of runs. A reorganization that waited for a build step to find the index up to date might never run while a writer keeps committing, and the build steps would keep getting slower.
 
-The thresholds count logical runs, not physical segments. Every build step that writes rows adds one run for its batch, whose `run_no` is one above the largest run number in the pending entry. A run can contain several segments, and it still counts as one run toward reorganization. Separate backfill batches stay separate runs, even though they share the same captured target sequence.
+The run counts are of logical runs, not physical segments. Every build step that writes rows adds one run for its batch, whose `run_no` is one above the largest run number in the pending entry. A run can contain several segments, and it still counts as one run toward reorganization. Separate backfill batches stay separate runs, even though they share the same captured target sequence.
 
-With eight delta runs per mid run, and eight mid runs per base rewrite, a simplified sequence of full batches rewrites the base about once every 64 build runs. A two-tier scheme that rewrote the base after every eight delta runs would rewrite it eight times as often in that example. This is a constant-factor reduction. Because the structure always has three tiers, it doesn't provide logarithmic cumulative write amplification as the corpus grows.
+Picking windows by size means that a run is rewritten about once for each fourfold growth of the index, so the cost of a reorganization follows the size of the runs that it merges. The largest run is rewritten when the other runs have grown to about a quarter of its size (for example, a 1 GiB run joins a tier once three other runs are each at least 256 MiB, and it joins the window at the run limit once the smaller runs in that window total at least 256 MiB). A namespace with a large index and steady small writes merges its small runs among themselves, and doesn't rewrite the largest run for each batch of them. The rule has two costs. A query and a build step read up to eight runs (plus the output of a reorganization in progress), and values that the namespace no longer retains stay in the index until a reorganization includes the largest run, because only that reorganization drops them (see [Old postings](#old-postings)).
 
 ### Processing a reorganization in steps
 
-A reorganization first records the exact set of input segments that it will rewrite. It then scans the gram key space in steps that each process a bounded number of rows. Each step writes output segments at the selected tier and records its progress in the pending entry.
+A reorganization first records the exact set of input segments that it will rewrite. It then scans the gram key space in steps that each process a bounded number of rows. Each step writes output segments at the reorganization's output level and records its progress in the pending entry.
 
 Until the scan completes, both the inputs and the completed outputs stay referenced and visible to queries. Segments published after the reorganization selected its inputs aren't part of that reorganization, and they stay referenced when it completes. The final step removes the selected inputs, and keeps the completed outputs and the unrelated segments.
 
 The row budget can be exceeded for rows with equal keys. All the rows with the same key are processed together before the cursor moves past that key.
 
-Grep's entry records each run's `level` (`0`, `1`, or `2`) and `run_no`. An in-progress reorganization records its `output_level`, its `output_run_no` (which grep assigns when the reorganization starts, and which doesn't change after that), its selected inputs, its outputs, and its cursor. A replacement worker resumes from the last entry that was published successfully.
+Grep's entry records each run's `level` (`0` for a delta run, `1` for a base run that a pruning reorganization wrote) and `run_no`. An in-progress reorganization records its `output_level`, its `output_run_no` (which grep assigns when the reorganization starts, and which doesn't change after that), its selected inputs, its outputs, and its cursor. A replacement worker resumes from the last entry that was published successfully.
 
 Why can queries see both the inputs and the outputs? A reorganization's output has no posting that its inputs lack, and readers take the union of the batches, so a posting that appears twice doesn't cause a missed candidate. This isn't a general rule for replacing metadata rows that have different retention semantics.
 
@@ -263,7 +263,7 @@ These distinctions matter for compatibility and tuning:
 | --- | --- |
 | Versioned search semantics | ASCII-folded byte trigrams, the eligibility cap and sample rule, posting keys, and the packed posting encoding. |
 | Build defaults | 256 files or 64 MiB per step. |
-| Reorganization defaults | Eight delta runs and eight mid runs per trigger, with a bounded row target for each step. |
+| Reorganization defaults | Four runs of similar size, or eight runs of any level, per trigger, at most eight input runs, and a bounded row target for each step. |
 | Posting writer target | About 256 postings per row. |
 | Serving limits | Match count, candidate verification, matching-line length, content-read concurrency, and unindexed-tail budgets. |
 

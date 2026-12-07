@@ -166,7 +166,7 @@ async fn no_more_grep_steps_hold_content_than_the_limit() {
     }
     // The backfill run and the incremental run make a reorganize step due.
     let policy = GramIndexBuildPolicy {
-        max_delta_runs: NonZeroUsize::new(2).expect("two delta runs"),
+        max_runs: NonZeroUsize::new(2).expect("two delta runs"),
         ..GramIndexBuildPolicy::default()
     };
     watch.reset_peak();

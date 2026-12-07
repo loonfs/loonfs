@@ -2402,15 +2402,21 @@ A fork's manifest 1 copies its source's `grep` entry verbatim (see [Forking a na
 
 An optional `reorganization` object contains `input_segment_ids`, `output_segment_ids`, inclusive `cursor_row_key`, `output_level`, and `output_run_no` (plus `pruning` for base-level reorganizations, see [Pruning the index](#d5-pruning-the-index)). Input and output segment IDs MUST be unique, disjoint, and present in `runs`. Every output MUST belong to the run with `output_run_no` and `output_level`, and all run numbers in `runs` MUST be distinct.
 
-Grep organizes runs into three levels instead of core's base/delta tiers:
+Grep organizes runs into two levels:
 
-- **Level 0:** delta output from backfill and build steps.
-- **Level 1:** intermediate reorganization output.
-- **Level 2:** base run.
+- **Level 0:** a delta run, which a backfill or build step writes, or a reorganization that doesn't prune.
+- **Level 1:** a base run, which a reorganization that prunes writes.
 
-An entry with a run above level 2 is invalid. A reorganization's `output_level` is 1 or 2, and only a reorganization into level 2 has `pruning`. A reorganization into level 2 has `pruning` exactly when its `cursor_row_key` isn't empty, because its first step records `pruning` and moves the cursor.
+An entry with a run above level 1 is invalid. A reorganization's `output_level` is 0 or 1, and only a reorganization into level 1 has `pruning`. A reorganization into level 1 has `pruning` exactly when its `cursor_row_key` isn't empty, because its first step records `pruning` and moves the cursor.
 
-Assigning `output_run_no` and `output_level` when a reorganization starts lets resumed steps keep appending to the same run while ensuring concurrent runs get higher numbers. A reorganization triggers whenever level 0 reaches 8 runs (rewritten into level 1) or level 1 reaches 8 runs (rewritten with level 2 into a new base). (8 is a worker default, not a format constraint.) Within a run of steps, reorganization always takes priority over backfill/build whenever a reorganization is active or a level hits its limit. Otherwise, a continuously busy namespace could accumulate unbounded level-0 runs, driving up `texts` lookups on every build step.
+Assigning `output_run_no` and `output_level` when a reorganization starts lets resumed steps keep appending to the same run while ensuring concurrent runs get higher numbers.
+
+A reorganization unions its inputs, so grep's runs have no order of their own. To pick the runs that a reorganization rewrites, grep orders them by size alone:
+
+1. The run with more stored bytes comes first. A run's stored bytes are the sum over its segments of the index block's offset plus its stored bytes.
+2. Runs with equal stored bytes are ordered by `run_no`, lower first.
+
+A run's level plays no part in the order. Grep then picks a window of runs with steps 2 to 5 of [Compaction windows](#102-compaction-windows) over this order, with the last run of the order standing where the newest run stands. A tier needs `min_reorganize_runs` runs (4 by default) instead of 4, and step 5 applies when the entry has at least `max_runs` runs (8 by default) of any level. (These are worker defaults, not format constraints.) A window that includes the first run of the order, the largest run, prunes and writes a base-level run. Any other window writes a delta-level run, whatever the levels of its inputs, because a reorganization that doesn't prune is a plain union of its inputs. A window of one run is valid only when that run is the entry's only run and it's at the delta level, so a lone run is pruned once. Within a run of steps, reorganization always takes priority over backfill/build whenever a reorganization is active or a window is due. Otherwise, a continuously busy namespace could accumulate unbounded level-0 runs, driving up `texts` lookups on every build step.
 
 ### D.3 Tokenization and postings
 
@@ -2450,7 +2456,7 @@ Two helper families let build steps skip already-examined content and let querie
 
 ### D.5 Pruning the index
 
-A reorganization into the base level (level 2) drops postings, `texts` rows, and `content_revisions` rows for content values and revisions that the namespace no longer retains. Its first step records `pruning` with two sequences: `filter_seq` (the current head) and `retention_floor_seq` (the namespace's retention floor at that time, at or below `filter_seq`).
+A reorganization into the base level (level 1), which is a reorganization whose window includes the largest run, drops postings, `texts` rows, and `content_revisions` rows for content values and revisions that the namespace no longer retains. Its first step records `pruning` with two sequences: `filter_seq` (the current head) and `retention_floor_seq` (the namespace's retention floor at that time, at or below `filter_seq`).
 
 The reorganization keeps every file revision at or below `filter_seq` that's above `retention_floor_seq`, plus each file's newest revision at or below `retention_floor_seq` (including deleted files). Applying the floor rule excludes revisions already replaced at or below the floor even if core `file_revisions` compaction hasn't dropped them yet.
 

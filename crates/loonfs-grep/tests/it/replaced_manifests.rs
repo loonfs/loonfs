@@ -188,7 +188,7 @@ async fn a_query_at_a_cached_head_whose_index_segment_was_deleted_reads_the_newe
         .expect("commit the second file");
     writer.drain().await.expect("drain");
     let policy = GramIndexBuildPolicy {
-        max_delta_runs: nonzero_usize(1),
+        max_runs: nonzero_usize(1),
         ..GramIndexBuildPolicy::default()
     };
     drive_worker_to_current(&host, &namespace_id, policy).await;

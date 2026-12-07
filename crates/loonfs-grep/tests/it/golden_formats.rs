@@ -81,9 +81,9 @@ fn unzstd(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// An active index with a reorganization into the base level running over
-/// its runs. The reorganization rewrites the two level-1 runs into the
-/// level-2 run, so every id the reorganize state lists is a segment this
-/// entry lists, and it records the revisions its pruning keeps.
+/// its runs. The reorganization rewrites the two delta runs (level 0) into
+/// the base run (level 1), so every id the reorganize state lists is a
+/// segment this entry lists, and it records the revisions its pruning keeps.
 pub(crate) fn sample_active_entry(
     built_through_seq: CommitSeq,
     next_event_index: u32,
@@ -92,7 +92,7 @@ pub(crate) fn sample_active_entry(
         input_segment_ids: vec![segment_id(1), segment_id(2)],
         output_segment_ids: vec![segment_id(3)],
         cursor_row_key: "gram-6d6e6f-00000000000000000026".to_owned(),
-        output_level: 2,
+        output_level: 1,
         output_run_no: RunNo(3),
         pruning: Some(GrepPruning {
             filter_seq: CommitSeq(9),
@@ -107,9 +107,9 @@ pub(crate) fn sample_active_entry(
         },
         Some(reorganize),
         vec![
-            run_ref(1, 1, &[1]),
-            run_ref(2, 1, &[2]),
-            run_ref(3, 2, &[3]),
+            run_ref(1, 0, &[1]),
+            run_ref(2, 0, &[2]),
+            run_ref(3, 1, &[3]),
         ],
     )
     .expect("valid active entry")

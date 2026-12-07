@@ -4,10 +4,13 @@
 
 use crate::common::{control, writable_namespace, GrepHost};
 use loonfs::publish::{CommitIntent, FilesystemOperation};
-use loonfs::{CommitId, DestinationBehavior, Namespace, SharedObjectStore, Writable};
+use loonfs::{
+    CommitId, DestinationBehavior, Namespace, PutFileOptions, SharedObjectStore, Writable,
+};
 use loonfs_grep::entry::{grep_extension_name, GrepIndexStatus};
 use loonfs_grep::{
     GramIndexBuildPolicy, GrepBuildOutcome, GrepEnableOutcome, GrepProgress, GrepReorganizeOutcome,
+    GrepSteps,
 };
 use loonfs_objectstore::keys::extension_segment_prefix;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
@@ -19,8 +22,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use tempfile::TempDir;
 
-/// The level of a delta run in grep's entry.
-const DELTA_LEVEL: u32 = 0;
+/// The level of a base run in grep's entry.
+const BASE_LEVEL: u32 = 1;
 
 /// A namespace with a grep host whose store records the reads of the
 /// namespace's grep segments.
@@ -122,17 +125,21 @@ impl StepsFixture {
             .expect("commit the copies");
     }
 
-    /// Returns the published entry's status and its number of delta runs.
+    /// Returns the published entry's status and its number of runs, without
+    /// the output run of a reorganization in progress.
     async fn published(&self) -> (GrepIndexStatus, usize) {
         let entry = control::grep_entry(&self.store, &self.namespace_id)
             .await
             .expect("grep's entry");
-        let delta_runs = entry
+        let output = entry
+            .reorganization()
+            .map(|reorganize| reorganize.output_run_no);
+        let runs = entry
             .runs()
             .iter()
-            .filter(|run| run.level == DELTA_LEVEL)
+            .filter(|run| Some(run.run_no) != output)
             .count();
-        (entry.status().clone(), delta_runs)
+        (entry.status().clone(), runs)
     }
 }
 
@@ -159,12 +166,12 @@ fn words(seed: usize) -> String {
     text
 }
 
-/// Checks that a run of steps runs a reorganize step as soon as the delta
-/// level is full, while the backfill still has files to index, so the entry
-/// never lists more delta runs than the policy's limit.
+/// Checks that a run of steps runs a reorganize step as soon as the entry is
+/// at its run limit, while the backfill still has files to index, so the
+/// entry never lists more runs than the policy's limit.
 #[tokio::test]
-async fn a_run_of_steps_reorganizes_a_full_delta_level_while_builds_are_due() {
-    let fixture = StepsFixture::new("full-delta-level").await;
+async fn a_run_of_steps_reorganizes_at_the_run_limit_while_builds_are_due() {
+    let fixture = StepsFixture::new("run-limit").await;
     fixture.commit_files(0, 8).await;
     assert_matches!(
         fixture.host.enable_of(&fixture.namespace_id).await,
@@ -172,7 +179,7 @@ async fn a_run_of_steps_reorganizes_a_full_delta_level_while_builds_are_due() {
     );
     let policy = GramIndexBuildPolicy {
         max_files_per_step: nonzero_usize(1),
-        max_delta_runs: nonzero_usize(2),
+        max_runs: nonzero_usize(2),
         ..GramIndexBuildPolicy::default()
     };
     let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0).await;
@@ -189,8 +196,8 @@ async fn a_run_of_steps_reorganizes_a_full_delta_level_while_builds_are_due() {
             }
             other => panic!("unexpected step outcome {other:?}"),
         }
-        let (_, delta_runs) = fixture.published().await;
-        assert!(delta_runs <= 2, "{delta_runs} delta runs");
+        let (_, runs) = fixture.published().await;
+        assert!(runs <= 2, "{runs} runs");
     }
     assert!(
         reorganized_while_backfilling >= 3,
@@ -198,13 +205,13 @@ async fn a_run_of_steps_reorganizes_a_full_delta_level_while_builds_are_due() {
     );
     assert_matches!(
         fixture.published().await,
-        (GrepIndexStatus::Active { .. }, 0)
+        (GrepIndexStatus::Active { .. }, 1)
     );
 }
 
 /// Checks that a build step's reads of the index's segments stay bounded
-/// while a writer keeps committing. The run of steps reorganizes the delta
-/// level when it's full, and a build step reads each of the entry's
+/// while a writer keeps committing. The run of steps reorganizes the entry's
+/// runs when a window is due, and a build step reads each of the entry's
 /// segments about once, so the reads don't grow with the runs that the
 /// build steps wrote.
 #[tokio::test]
@@ -219,8 +226,7 @@ async fn build_step_index_reads_stay_bounded_while_a_writer_keeps_committing() {
         .expect("enable grep");
     let policy = GramIndexBuildPolicy {
         max_files_per_step: nonzero_usize(FILES),
-        max_delta_runs: nonzero_usize(4),
-        max_mid_runs: nonzero_usize(4),
+        max_runs: nonzero_usize(4),
         ..GramIndexBuildPolicy::default()
     };
     let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0).await;
@@ -306,4 +312,126 @@ async fn two_build_steps_over_the_same_runs_read_each_texts_block_once() {
         Vec::new(),
         "the second build step reads the same blocks from the worker's cache"
     );
+}
+
+/// Checks that small build steps beside a large run leave the large run
+/// alone. A run of steps under the default policy reorganizes the small runs
+/// among themselves, so the large run's segments stay the same after 72
+/// builds, and the entry never lists more than `max_runs` runs.
+#[tokio::test]
+async fn small_builds_beside_a_large_run_leave_the_large_run_alone() {
+    let fixture = StepsFixture::new("large-run").await;
+    // The backfill indexes the 256 files in one step, which writes one run.
+    fixture.commit_files(0, 256).await;
+    fixture
+        .host
+        .enable_grep_index(&fixture.namespace_id)
+        .await
+        .expect("enable grep");
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0).await;
+    steps_until_up_to_date(&fixture, &mut steps, GramIndexBuildPolicy::default()).await;
+    let large = control::grep_entry(&fixture.store, &fixture.namespace_id)
+        .await
+        .expect("grep's entry")
+        .runs()
+        .to_vec();
+    assert_matches!(&large[..], [_]);
+
+    for round in 0..72 {
+        fixture
+            .namespace
+            .put_file(
+                &format!("/small-{round:03}.txt"),
+                format!("small {round}\n").as_bytes(),
+            )
+            .await
+            .expect("write a small file");
+        steps_until_up_to_date(&fixture, &mut steps, GramIndexBuildPolicy::default()).await;
+    }
+    let entry = control::grep_entry(&fixture.store, &fixture.namespace_id)
+        .await
+        .expect("grep's entry");
+    assert!(
+        entry.runs().contains(&large[0]),
+        "the large run is the same run"
+    );
+}
+
+/// Checks that a reorganization still prunes while a writer keeps rewriting
+/// a namespace's files. The rewrites add runs, and the runs grow until a
+/// window includes the largest run, which writes a new base-level run.
+#[tokio::test]
+async fn rewrites_of_the_same_files_lead_to_a_pruning_reorganization() {
+    const FILES: usize = 16;
+    let fixture = StepsFixture::new("rewrites").await;
+    fixture.commit_files(0, FILES).await;
+    fixture
+        .host
+        .enable_grep_index(&fixture.namespace_id)
+        .await
+        .expect("enable grep");
+    let mut steps = fixture.host.steps_of(&fixture.namespace_id, 0).await;
+    let policy = GramIndexBuildPolicy::default();
+    steps_until_up_to_date(&fixture, &mut steps, policy).await;
+    let first_runs = control::grep_entry(&fixture.store, &fixture.namespace_id)
+        .await
+        .expect("grep's entry")
+        .runs()
+        .iter()
+        .map(|run| run.run_no)
+        .collect::<BTreeSet<_>>();
+    // Each round rewrites a quarter of the files.
+    for round in 1..=16 {
+        for index in (round % 4..FILES).step_by(4) {
+            fixture
+                .namespace
+                .put_file_with_options(
+                    &format!("/dir-000/file-{index:03}.txt"),
+                    words(round * FILES + index).as_bytes(),
+                    &PutFileOptions {
+                        behavior: DestinationBehavior::Replace,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("rewrite a file");
+        }
+        steps_until_up_to_date(&fixture, &mut steps, policy).await;
+    }
+    let entry = control::grep_entry(&fixture.store, &fixture.namespace_id)
+        .await
+        .expect("grep's entry");
+    assert!(
+        entry
+            .runs()
+            .iter()
+            .any(|run| run.level == BASE_LEVEL && !first_runs.contains(&run.run_no)),
+        "a reorganization that includes the largest run wrote a base-level run: {:?}",
+        entry
+            .runs()
+            .iter()
+            .map(|run| (run.run_no, run.level))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Runs steps under `policy` until a build step finds the index up to date,
+/// and checks after each step that the entry lists at most `max_runs` runs.
+async fn steps_until_up_to_date(
+    fixture: &StepsFixture,
+    steps: &mut GrepSteps<'_, SharedObjectStore>,
+    policy: GramIndexBuildPolicy,
+) {
+    for _ in 0..64 {
+        let progress = steps.step(policy).await.expect("step");
+        let (_, runs) = fixture.published().await;
+        assert!(runs <= policy.max_runs.get(), "{runs} runs");
+        if matches!(
+            progress,
+            GrepProgress::Built(GrepBuildOutcome::UpToDate { .. })
+        ) {
+            return;
+        }
+    }
+    panic!("the steps should bring the index up to date");
 }

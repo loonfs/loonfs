@@ -22,13 +22,13 @@ pub enum GrepEntryError {
     DisabledHasReorganize,
     #[error("grep entry lists run number `{run_no}` twice")]
     DuplicateRunNo { run_no: RunNo },
-    #[error("grep run `{run_no}` has level `{level}`, and the highest level is 2")]
+    #[error("grep run `{run_no}` has level `{level}`, and the highest level is 1")]
     UnknownRunLevel { run_no: RunNo, level: u32 },
-    #[error("grep reorganization has output level `{output_level}`, and a reorganization writes level 1 or 2")]
+    #[error("grep reorganization has output level `{output_level}`, and a reorganization writes level 0 or 1")]
     UnknownReorganizeOutputLevel { output_level: u32 },
-    #[error("grep reorganization into level `{output_level}` records pruning, which only a reorganization into level 2 does")]
+    #[error("grep reorganization into level `{output_level}` records pruning, which only a reorganization into level 1 does")]
     PruningBelowBaseLevel { output_level: u32 },
-    #[error("grep reorganization into level 2 has a cursor and no pruning, which its first step records")]
+    #[error("grep reorganization into level 1 has a cursor and no pruning, which its first step records")]
     MissingPruning,
     #[error("grep reorganization records pruning with an empty cursor, and the first step that records pruning moves the cursor")]
     PruningBeforeFirstStep,

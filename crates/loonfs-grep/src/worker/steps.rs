@@ -307,16 +307,16 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
     }
 
     /// Runs the run's next step, which is a reorganize step when the pending
-    /// entry has a reorganization in progress or a level at its run limit
-    /// (`max_delta_runs` delta runs, or `max_mid_runs` mid runs), and a build
-    /// step otherwise.
+    /// entry has a reorganization in progress or a window of runs due (a
+    /// tier of `min_reorganize_runs` runs of similar size, or `max_runs`
+    /// runs), and a build step otherwise.
     ///
     /// A build step looks up its content values' `texts` rows in the
     /// segments that the entry lists, and each build step that indexes
     /// something adds a delta run, so a build step's cost grows with the
-    /// entry's runs. The run reorganizes a full level before its next build
-    /// step, so the delta level has at most `max_delta_runs` runs however far
-    /// the index is behind.
+    /// entry's runs. The run finishes a due reorganization before its next
+    /// build step, so the entry has at most `max_runs` runs (plus the output
+    /// of a reorganization in progress) however far the index is behind.
     pub async fn step(&mut self, policy: GramIndexBuildPolicy) -> Result<GrepProgress> {
         let due = self
             .pending()
