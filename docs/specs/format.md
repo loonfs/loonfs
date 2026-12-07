@@ -1140,7 +1140,7 @@ oldest                                       newest
 | Includes the group's oldest run (bottom-anchored) | `base`, replacing the existing base run | The manifest's `head_seq` |
 | Skips the oldest run | `delta` | The newest input's sequence |
 
-A group has at most one base run. Base runs always sort before delta runs regardless of sequence stamp, and a delta-only compaction stays in the same position in the group. A delta-only compaction MUST rewrite at least two runs, so once a group has a single delta run above a much larger base, the next compaction includes the base.
+A group has at most one base run. Base runs always sort before delta runs regardless of sequence stamp, and a delta-only compaction stays in the same position in the group. A delta-only compaction MUST rewrite at least two runs, so a compaction of a group that has a single delta run includes the base.
 
 LoonFS selects windows by size tier to avoid rewriting a large base every time a small fold arrives. A size tier is a contiguous set of runs whose stored segment sizes are within 4x of each other. In a tier, each byte is rewritten roughly once per 4x size growth, and every compaction of four or more runs removes at least three runs.
 
@@ -1150,15 +1150,17 @@ To pick a window, LoonFS:
 2. Starts a tier at the newest run and adds each next older run while its size is at most 4x the smallest run already in the tier.
 3. Compacts the tier if it has at least 4 runs. If the tier has more than 8 runs, it compacts the oldest 8 and leaves the newer ones for later.
 4. Otherwise starts a new tier at the next older run and repeats step 2 until no older run remains.
-5. If no tier reaches 4 runs and the group has at least 8 delta runs, compacts a window starting with the 2 newest runs and adding each next older run while that run is at most 4x the combined size of the runs already in the window, up to 8 runs.
+5. If no tier reaches 4 runs and the group has at least 7 delta runs, compacts a window starting with the 2 newest runs and adding each next older run while that run is at most 4x the combined size of the runs already in the window, up to 8 runs.
 
 Step 5 caps the number of delta runs a lookup must probe when run sizes grow steeply (for instance, each run more than 4x the next newer one). Following the 4x ratio rather than a set count keeps write amplification proportional to group size instead of the arrival rate of small runs, while always taking at least 2 runs so the run count drops.
 
+The delta run limit of step 5 is below the compaction limit, so the window at the delta run limit can take every delta run and the base. A group whose delta runs have grown to about a quarter of its base therefore compacts the base, which is when row retention drops the rows below the floor. With a delta run limit as large as the compaction limit, the window would fill before it reached the base, and a group that receives steady folds would stop compacting the base.
+
 For example, suppose a group's runs from oldest to newest are a 300 MiB base and delta runs of 90, 100, 110, and 2 MiB. The tier starting at 2 MiB stops before 110 MiB (more than 4x 2). The tier starting at 110 MiB adds 100, 90, and the 300 MiB base (300 <= 4 * 90), giving 4 runs that compact into a new base while the 2 MiB run waits.
 
-For step 5, suppose a group with 8 delta runs and no 4-run tier has newest runs of 400, 40, 2, 1, and 1 MiB (oldest to newest). The window takes 1, 1, and 2 MiB and stops before 40 MiB (more than 4x 4 MiB). With 400, 40, 30, and 1 MiB instead, it takes 1, 30, and 40 MiB (40 <= 4 * 31).
+For step 5, suppose a group with 7 delta runs and no 4-run tier has newest runs of 400, 40, 2, 1, and 1 MiB (oldest to newest). The window takes 1, 1, and 2 MiB and stops before 40 MiB (more than 4x 4 MiB). With 400, 40, 30, and 1 MiB instead, it takes 1, 30, and 40 MiB (40 <= 4 * 31).
 
-The tier size of 4 runs, 4x ratio, 8-delta-run cap, and 8-run compaction limit are implementation defaults, not format requirements. Any compaction window following the structural rules above is valid.
+The tier size of 4 runs, 4x ratio, 7-delta-run cap, and 8-run compaction limit are implementation defaults, not format requirements. Any compaction window following the structural rules above is valid.
 
 ### 10.3 Row retention during a base compaction
 

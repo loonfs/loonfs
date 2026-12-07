@@ -16,7 +16,11 @@ use xxhash_rust::xxh64::xxh64;
 /// Target uncompressed size of one data block.
 pub const DEFAULT_TARGET_BLOCK_BYTES: NonZeroUsize = NonZeroUsize::new(64 * 1024).unwrap();
 /// Number of delta runs at which a compaction is due, whatever the runs' sizes.
-pub const DEFAULT_MAX_DELTA_RUNS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+///
+/// It's one less than [`DEFAULT_MAX_COMPACTION_INPUT_RUNS`], so a group at
+/// rest has at most this many delta runs and the base, and one compaction
+/// unit can take the whole group.
+pub const DEFAULT_MAX_DELTA_RUNS: NonZeroUsize = NonZeroUsize::new(7).unwrap();
 /// Number of similar-size metadata runs in one family group that makes a
 /// compaction due.
 pub const DEFAULT_MIN_COMPACTION_RUNS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
@@ -29,11 +33,16 @@ pub const DEFAULT_TARGET_SEGMENT_BYTES: usize = 8 * 1024 * 1024;
 /// Maximum number of runs read by one compaction unit.
 pub const DEFAULT_MAX_COMPACTION_INPUT_RUNS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 // A compaction above a group's oldest run needs two runs, and a group at the delta
-// run limit has enough delta runs for one unit to compact the minimum.
+// run limit has enough delta runs for one unit to compact the minimum. The delta
+// run limit is below the compaction limit, so the window at the delta run limit
+// can take every delta run and the base. Otherwise a window that starts at the
+// newest run would fill before it reached the base, and a group whose oldest delta
+// run grew away from the base would never compact the base again.
 const _: () = assert!(
     2 <= DEFAULT_MIN_COMPACTION_RUNS.get()
         && DEFAULT_MIN_COMPACTION_RUNS.get() <= DEFAULT_MAX_DELTA_RUNS.get()
         && DEFAULT_MIN_COMPACTION_RUNS.get() <= DEFAULT_MAX_COMPACTION_INPUT_RUNS.get()
+        && DEFAULT_MAX_DELTA_RUNS.get() < DEFAULT_MAX_COMPACTION_INPUT_RUNS.get()
 );
 /// Maximum decoded input that one build or compaction keeps in memory at once.
 pub const DEFAULT_MAX_COMPACTION_INPUT_BYTES: NonZeroUsize =

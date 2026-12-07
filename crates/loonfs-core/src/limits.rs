@@ -95,7 +95,7 @@ pub const MAX_SCAN_DECODED_BYTES: usize = 2 * 1024 * 1024;
 /// 64 KiB target, whose index entries take about 72 KiB when the rows have
 /// 200-byte names, and a segment of 65,536 rows has an 80 KiB filter at 10
 /// bits for each key. So the memo keeps those blocks for about 12 segments,
-/// which covers a lookup in each of 8 delta runs of a family and a few base
+/// which covers a lookup in each of 7 delta runs of a family and a few base
 /// runs. The memo evicts its oldest blocks past this budget, but keeps its
 /// newest block even when that block alone is larger. A read inserts every
 /// block that it fetches into the block cache too, so a block that the memo
