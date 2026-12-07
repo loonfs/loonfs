@@ -97,9 +97,14 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
             < 8 * 1024 * 1024
     );
 
+    // Eight delta runs of one segment each, and a base run of five copies of
+    // the segment, which is more than four times the size of a delta run,
+    // so the reorganization's window leaves out the base, the largest run,
+    // and doesn't prune.
     let mut segments = Vec::new();
-    for run in 0..8 {
-        let segment_id = ExtensionSegmentId::parse(format!("xseg_{run:026}")).expect("segment id");
+    for number in 0..13 {
+        let segment_id =
+            ExtensionSegmentId::parse(format!("xseg_{number:026}")).expect("segment id");
         store
             .put(
                 &extension_segment(&namespace_id, &grep_extension_name(), &segment_id),
@@ -126,32 +131,44 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
         .create_namespace(&namespace_id)
         .await
         .expect("create the namespace");
-    let entry = GrepEntry::new(
-        GrepIndexStatus::Active {
-            captured_seq: CommitSeq(0),
-            built_through_seq: CommitSeq(0),
-            next_event_index: 0,
-        },
-        None,
-        segments
-            .iter()
-            .zip(0..)
-            .map(|(segment, run_no)| ExtensionRunRef {
-                run_no: RunNo(run_no),
-                level: 0,
-                segments: vec![segment.clone()],
-            })
-            .collect(),
-    )
-    .expect("valid entry");
-    crate::common::publish_grep_entry(
-        &host.maintenance,
-        &namespace_id,
-        loonfs_grep::entry::GREP_ENTRY_FORMAT_VERSION,
-        entry.runs().to_vec(),
-        entry.encode_state(),
-    )
-    .await;
+    let base = segments.split_off(8);
+    let base = ExtensionRunRef {
+        run_no: RunNo(8),
+        level: 1,
+        segments: base,
+    };
+    let mut runs = segments
+        .iter()
+        .zip(0..)
+        .map(|(segment, run_no)| ExtensionRunRef {
+            run_no: RunNo(run_no),
+            level: 0,
+            segments: vec![segment.clone()],
+        })
+        .collect::<Vec<_>>();
+    runs.push(base.clone());
+    // The base is published first, so that the install that adds the delta
+    // runs doesn't send more HEADs at once than the reorganization reads.
+    for runs in [vec![base.clone()], runs] {
+        let entry = GrepEntry::new(
+            GrepIndexStatus::Active {
+                captured_seq: CommitSeq(0),
+                built_through_seq: CommitSeq(0),
+                next_event_index: 0,
+            },
+            None,
+            runs,
+        )
+        .expect("valid entry");
+        crate::common::publish_grep_entry(
+            &host.maintenance,
+            &namespace_id,
+            loonfs_grep::entry::GREP_ENTRY_FORMAT_VERSION,
+            entry.runs().to_vec(),
+            entry.encode_state(),
+        )
+        .await;
+    }
     let cache_before = host.block_cache.stats();
     assert_eq!(cache_before.inserts, 0);
     assert_eq!(cache_before.evictions, 0);
@@ -160,7 +177,7 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
         .steps_of(&namespace_id, 0)
         .await
         .reorganize_step(GramIndexBuildPolicy {
-            max_delta_runs: nonzero_usize(8),
+            max_runs: nonzero_usize(8),
             max_decoded_input_rows_per_step: nonzero_usize(65_536),
             ..Default::default()
         })
@@ -217,8 +234,12 @@ async fn reorganization_reads_one_span_per_refill_and_preserves_rows() {
         .await
         .expect("output manifest");
     let mut actual_rows = Vec::new();
-    assert!(current.runs().iter().all(|run| run.level == 1));
-    for segment in current.segments() {
+    let [kept, output] = current.runs() else {
+        panic!("the base and the output run: {:?}", current.runs());
+    };
+    assert_eq!(kept, &base);
+    assert_eq!(output.level, 0);
+    for segment in &output.segments {
         let bytes = store
             .get(
                 &extension_segment(&namespace_id, &grep_extension_name(), &segment.segment_id),

@@ -292,9 +292,11 @@ async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
         Arc::new(LocalFsStore::new(temp_dir.path()).expect("local store"));
     let namespace_id = NamespaceId::parse("grep-service-differential").expect("namespace id");
     let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
+    // Every seventh run reorganizes the runs into the base level, and no size
+    // tier is ever due, so the large batch below stays a delta-level run.
     let policy = GramIndexBuildPolicy {
-        max_delta_runs: nonzero_usize(2),
-        max_mid_runs: nonzero_usize(2),
+        max_runs: nonzero_usize(7),
+        min_reorganize_runs: nonzero_usize(usize::MAX),
         ..GramIndexBuildPolicy::default()
     };
     let host = GrepHost::new(&store).await;
@@ -323,8 +325,8 @@ async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
     }
 
     // Every file adds a delta run, because each one writes `content_revisions`
-    // and `texts` rows. Leave one mid-level run, then leave the large batch
-    // below at the delta level.
+    // and `texts` rows. Reorganize the filler into the base, then leave the
+    // large batch below at the delta level.
     for round in 10..14u32 {
         namespace
             .put_file(
@@ -332,13 +334,13 @@ async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
                 format!("reorganize filler {round}\n").as_bytes(),
             )
             .await
-            .expect("write mid-run filler");
+            .expect("write filler");
         drive_worker_step(&host, &namespace_id, policy).await;
     }
 
     // One final indexed delta supplies enough false-positive candidates to
-    // force the 256-file verification budget while preserving delta, mid,
-    // and base levels in the same caller-provided snapshot.
+    // force the 256-file verification budget while preserving the delta and
+    // base levels in the same caller-provided snapshot.
     publish_same_content_files(
         &namespace,
         "budget/candidate",
@@ -349,8 +351,8 @@ async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
     drive_worker_step(&host, &namespace_id, policy).await;
     assert_eq!(
         gram_segment_levels(&store, &namespace_id).await,
-        BTreeSet::from([0, 1, 2]),
-        "the service snapshot must exercise delta, mid, and base segments"
+        BTreeSet::from([0, 1]),
+        "the service snapshot must exercise delta and base segments"
     );
 
     namespace

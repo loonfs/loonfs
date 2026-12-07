@@ -223,14 +223,14 @@ async fn a_publication_sends_one_head_for_each_segment_that_it_adds() {
     }
 
     let reorganize = GramIndexBuildPolicy {
-        max_delta_runs: NonZeroUsize::MIN.saturating_add(1),
+        max_runs: NonZeroUsize::MIN.saturating_add(1),
         ..one_file_steps()
     };
     let GrepReorganizeOutcome::UnitWritten {
         segments_written, ..
     } = steps.reorganize_step(reorganize).await.expect("reorganize")
     else {
-        panic!("the delta level is past its limit of two runs");
+        panic!("the entry is past its limit of two runs");
     };
     recording.reset();
     assert_eq!(

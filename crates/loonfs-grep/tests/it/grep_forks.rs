@@ -354,7 +354,7 @@ async fn a_forks_first_step_clears_an_inherited_reorganization() {
     fixture.put("/b.txt", b"reorganized needle two\n").await;
     fixture.build_step().await;
     let small_steps = GramIndexBuildPolicy {
-        max_delta_runs: nonzero_usize(1),
+        max_runs: nonzero_usize(1),
         max_decoded_input_rows_per_step: nonzero_usize(4),
         ..GramIndexBuildPolicy::default()
     };
@@ -429,7 +429,7 @@ async fn a_forks_restart_publishes_after_clearing_an_inherited_reorganization() 
     fixture.put("/b.txt", b"both needle two\n").await;
     fixture.build_step().await;
     let small_steps = GramIndexBuildPolicy {
-        max_delta_runs: nonzero_usize(1),
+        max_runs: nonzero_usize(1),
         max_decoded_input_rows_per_step: nonzero_usize(4),
         ..GramIndexBuildPolicy::default()
     };

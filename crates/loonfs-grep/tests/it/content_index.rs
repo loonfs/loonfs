@@ -573,12 +573,10 @@ async fn the_backfill_writes_a_content_revisions_row_for_every_file() {
         .is_empty());
 }
 
-/// A policy that reorganizes each delta run into the mid level and each mid
-/// run into the base, in small steps.
+/// A policy that reorganizes each delta run into the base, in small steps.
 fn reorganize_into_the_base(max_rows: usize) -> GramIndexBuildPolicy {
     GramIndexBuildPolicy {
-        max_delta_runs: nonzero_usize(1),
-        max_mid_runs: nonzero_usize(1),
+        max_runs: nonzero_usize(1),
         max_decoded_input_rows_per_step: nonzero_usize(max_rows),
         ..GramIndexBuildPolicy::default()
     }
@@ -613,7 +611,7 @@ async fn a_base_reorganization_drops_a_dead_value_and_keeps_a_referenced_one() {
     }
 
     let manifest = fixture.manifest().await;
-    assert!(manifest.runs().iter().all(|run| run.level == 2));
+    assert!(manifest.runs().iter().all(|run| run.level == 1));
     assert!(
         fixture.text_rows(&dead).await.is_empty(),
         "the dead value's row is dropped"
@@ -660,24 +658,9 @@ async fn start_a_pruning_base_reorganization(
         .expect("append to a");
     fixture.build_step().await;
     fixture.advance_retention_floor().await;
-    // Move the delta runs into the mid level, then start a reorganization into
-    // the base in steps small enough that the first one doesn't finish it.
-    let to_mid = GramIndexBuildPolicy {
-        max_delta_runs: nonzero_usize(1),
-        ..GramIndexBuildPolicy::default()
-    };
-    assert_matches!(
-        fixture.reorganize_step(to_mid).await,
-        GrepReorganizeOutcome::UnitWritten {
-            completed: true,
-            ..
-        }
-    );
-    let to_base = GramIndexBuildPolicy {
-        max_mid_runs: nonzero_usize(1),
-        max_decoded_input_rows_per_step: nonzero_usize(4),
-        ..GramIndexBuildPolicy::default()
-    };
+    // Start a reorganization of the delta runs into the base in steps small
+    // enough that the first one doesn't finish it.
+    let to_base = reorganize_into_the_base(4);
     assert_matches!(
         fixture.reorganize_step(to_base).await,
         GrepReorganizeOutcome::UnitWritten {
@@ -745,7 +728,7 @@ async fn the_re_reference_check_abandons_a_reorganization_whose_dropped_value_co
     );
     let manifest = fixture.manifest().await;
     assert!(manifest.reorganization().is_none());
-    assert!(manifest.runs().iter().all(|run| run.level != 2));
+    assert!(manifest.runs().iter().all(|run| run.level == 0));
     assert_eq!(
         fixture
             .grep_paths("comeback needle")
@@ -777,5 +760,5 @@ async fn a_reorganization_whose_pruning_falls_below_the_retention_floor_is_aband
     );
     let manifest = fixture.manifest().await;
     assert!(manifest.reorganization().is_none());
-    assert!(manifest.runs().iter().all(|run| run.level != 2));
+    assert!(manifest.runs().iter().all(|run| run.level == 0));
 }

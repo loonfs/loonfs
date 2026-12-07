@@ -15,12 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 /// governs grep's entry and the rows of its segments.
 pub const GREP_ENTRY_FORMAT_VERSION: u32 = 1;
 
-/// The level of a run that a backfill or build step writes.
+/// The level of a delta run, which a backfill or build step writes, and a
+/// reorganization that doesn't prune.
 pub(crate) const INDEX_GRAMS_DELTA_LEVEL: u32 = 0;
-/// The level of a run that a reorganization of delta runs writes.
-pub(crate) const INDEX_GRAMS_MID_LEVEL: u32 = 1;
-/// The level of the base run, which is the highest level.
-pub(crate) const INDEX_GRAMS_BASE_LEVEL: u32 = 2;
+/// The level of a base run, which a reorganization that prunes writes, and
+/// the highest level.
+pub(crate) const INDEX_GRAMS_BASE_LEVEL: u32 = 1;
 
 /// Returns the name of grep's entry in a namespace manifest, which is also
 /// part of the key of each grep segment.
@@ -319,7 +319,7 @@ fn validate_reorganize(
     segments: &BTreeMap<&ExtensionSegmentId, &ExtensionRunRef>,
 ) -> Result<(), GrepEntryError> {
     let output_level = reorganization.output_level;
-    if output_level != INDEX_GRAMS_MID_LEVEL && output_level != INDEX_GRAMS_BASE_LEVEL {
+    if output_level > INDEX_GRAMS_BASE_LEVEL {
         return Err(GrepEntryError::UnknownReorganizeOutputLevel { output_level });
     }
     let base = output_level == INDEX_GRAMS_BASE_LEVEL;

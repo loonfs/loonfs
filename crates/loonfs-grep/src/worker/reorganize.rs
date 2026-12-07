@@ -1,10 +1,10 @@
-//! Grep index reorganization: bounded rewrites of index runs into a run at the
-//! next level.
+//! Grep index reorganization: bounded rewrites of a window of index runs,
+//! picked by size, into one run.
 //!
-//! Reorganization publishes bounded rewrites like metadata compaction.
-//! Grep uses delta, mid, and base levels because each file contributes to
-//! many gram posting lists. The mid level absorbs frequent delta reorganizations
-//! without rewriting most of the base on every step.
+//! Reorganization picks its windows by the rule of metadata compaction
+//! ([Compaction windows](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#102-compaction-windows)),
+//! over the runs ordered by size, so the cost of a reorganization follows
+//! the size of the runs that it merges and not the size of the index.
 
 use super::index_rows::IndexRows;
 use super::pruning::{first_step_filters, re_reference_check_fails, RetainedReferences};
@@ -15,7 +15,6 @@ use super::{GramIndexBuildPolicy, GrepReorganizeOutcome, GrepSteps};
 use crate::codec::{lookup, IndexRow, TextRow};
 use crate::entry::{
     GrepEntry, GrepReorganizeState, INDEX_GRAMS_BASE_LEVEL, INDEX_GRAMS_DELTA_LEVEL,
-    INDEX_GRAMS_MID_LEVEL,
 };
 use crate::reads::NamespaceReads;
 use crate::segments::{GrepSegments, RunWriter};
@@ -28,29 +27,39 @@ use loonfs_types::format::manifest::lookup_keys::after_row_key;
 use loonfs_types::format::manifest::{ExtensionRunRef, ExtensionSegmentRef};
 use loonfs_types::format::segment_blocks::{
     DecodedDataBlock, SegmentIndexEntry, DEFAULT_MAX_COMPACTION_INPUT_BYTES,
+    DEFAULT_MAX_COMPACTION_INPUT_RUNS,
 };
 use loonfs_types::{ExtensionSegmentId, RunNo};
+use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
+use std::ops::Range;
 use std::sync::Arc;
 
-/// The reorganization one step continues or starts, or the run counts that
-/// call for none.
+/// The size ratio within which a run joins a reorganization window.
+///
+/// A run joins a size tier when its stored bytes are at most this many times
+/// the smallest run already in the tier. At the run limit, a run before the
+/// window's last two runs joins the window when its stored bytes are at most
+/// this many times the total of the runs already in the window.
+const REORGANIZE_SIZE_RATIO: u64 = 4;
+
+/// The reorganization one step continues or starts, or the run count of an
+/// entry that needs none.
 enum ReorganizePlan {
     Continue(GrepReorganizeState),
     /// A new reorganization, whose run number the step takes from the
     /// entry.
     Start(GrepReorganizeState),
     NotNeeded {
-        delta_runs: usize,
-        mid_runs: usize,
+        runs: usize,
     },
 }
 
 impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
-    /// Runs one partitioned delta-to-mid or mid-plus-base reorganize step,
-    /// from the entry that the run's earlier steps left pending.
+    /// Runs one partitioned reorganize step, from the entry that the run's
+    /// earlier steps left pending.
     ///
     /// A step that has runs to reorganize waits for a step permit before it reads
     /// index segments, and keeps it until it writes its output. A step with
@@ -83,16 +92,10 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
                 output_run_no: entry.next_run_no()?,
                 ..start
             },
-            ReorganizePlan::NotNeeded {
-                delta_runs,
-                mid_runs,
-            } => {
+            ReorganizePlan::NotNeeded { runs } => {
                 return self
                     .finish_step(
-                        GrepReorganizeOutcome::NotNeeded {
-                            delta_runs,
-                            mid_runs,
-                        },
+                        GrepReorganizeOutcome::NotNeeded { runs },
                         GrepReorganizeOutcome::Refused,
                     )
                     .await
@@ -275,8 +278,8 @@ async fn step_tables<S: ObjectStore>(
 }
 
 /// Returns whether the next step over `entry` is a reorganize step, which
-/// it is when the entry records a reorganization or a level has reached its
-/// run limit under `policy`.
+/// it is when the entry records a reorganization or a window of its runs is
+/// due under `policy`.
 pub(super) fn reorganize_due(entry: &GrepEntry, policy: GramIndexBuildPolicy) -> bool {
     !matches!(
         plan_reorganize(entry, policy),
@@ -284,36 +287,29 @@ pub(super) fn reorganize_due(entry: &GrepEntry, policy: GramIndexBuildPolicy) ->
     )
 }
 
-/// Continues the reorganization that `entry` records, or picks the inputs
-/// of a new one when a level has reached its run limit.
+/// Continues the reorganization that `entry` records, or starts one over the
+/// window of runs that is due.
+///
+/// A window that includes the first run of the reorganization order, the
+/// largest run, prunes and writes a base-level run. Any other window writes a
+/// delta-level run, whatever the levels of its inputs, because a
+/// reorganization that doesn't prune unions its inputs.
 fn plan_reorganize(entry: &GrepEntry, policy: GramIndexBuildPolicy) -> ReorganizePlan {
     if let Some(reorganize) = entry.reorganization() {
         return ReorganizePlan::Continue(reorganize.clone());
     }
-    let delta_runs = runs_at_level(entry.runs(), INDEX_GRAMS_DELTA_LEVEL);
-    let mid_runs = runs_at_level(entry.runs(), INDEX_GRAMS_MID_LEVEL);
-    let (is_input, output_level): (fn(&ExtensionRunRef) -> bool, u32) =
-        if delta_runs >= policy.max_delta_runs.get() {
-            (
-                |run| run.level == INDEX_GRAMS_DELTA_LEVEL,
-                INDEX_GRAMS_MID_LEVEL,
-            )
-        } else if mid_runs >= policy.max_mid_runs.get() {
-            (
-                |run| run.level != INDEX_GRAMS_DELTA_LEVEL,
-                INDEX_GRAMS_BASE_LEVEL,
-            )
-        } else {
-            return ReorganizePlan::NotNeeded {
-                delta_runs,
-                mid_runs,
-            };
-        };
-    let input_segment_ids = entry
-        .runs()
+    let runs = runs_in_reorganize_order(entry.runs());
+    let Some(window) = select_reorganize_window(&runs, policy) else {
+        return ReorganizePlan::NotNeeded { runs: runs.len() };
+    };
+    let output_level = if window.start == 0 {
+        INDEX_GRAMS_BASE_LEVEL
+    } else {
+        INDEX_GRAMS_DELTA_LEVEL
+    };
+    let input_segment_ids = runs[window]
         .iter()
-        .filter(|run| is_input(run))
-        .flat_map(|run| &run.segments)
+        .flat_map(|(run, _)| &run.segments)
         .map(|segment| segment.segment_id.clone())
         .collect();
     ReorganizePlan::Start(GrepReorganizeState {
@@ -327,8 +323,107 @@ fn plan_reorganize(entry: &GrepEntry, policy: GramIndexBuildPolicy) -> Reorganiz
     })
 }
 
-fn runs_at_level(runs: &[ExtensionRunRef], level: u32) -> usize {
-    runs.iter().filter(|run| run.level == level).count()
+/// Returns `runs` with their stored bytes, in reorganization order: the run
+/// with more stored bytes first, and then the lower run number. A run's
+/// level plays no part.
+///
+/// A reorganization unions its inputs, so grep's runs have no order of
+/// their own. The first run of this order stands where metadata
+/// compaction's oldest run stands, and the last run where its newest run
+/// stands.
+fn runs_in_reorganize_order(runs: &[ExtensionRunRef]) -> Vec<(&ExtensionRunRef, u64)> {
+    let mut ordered = runs
+        .iter()
+        .map(|run| (run, run_stored_bytes(run)))
+        .collect::<Vec<_>>();
+    ordered.sort_by_key(|(run, stored_bytes)| (Reverse(*stored_bytes), run.run_no));
+    ordered
+}
+
+/// Returns the bytes that `run`'s segment objects store, from their
+/// descriptors, so planning reads no data.
+fn run_stored_bytes(run: &ExtensionRunRef) -> u64 {
+    run.segments.iter().fold(0, |total, segment| {
+        total.saturating_add(
+            segment
+                .index_block
+                .offset
+                .saturating_add(u64::from(segment.index_block.stored_bytes)),
+        )
+    })
+}
+
+/// Selects the window of `runs`, which are in reorganization order, that a
+/// new reorganization rewrites, or `None` when no window is due.
+fn select_reorganize_window(
+    runs: &[(&ExtensionRunRef, u64)],
+    policy: GramIndexBuildPolicy,
+) -> Option<Range<usize>> {
+    let stored_bytes = runs.iter().map(|(_, bytes)| *bytes).collect::<Vec<_>>();
+    let max_input_runs = DEFAULT_MAX_COMPACTION_INPUT_RUNS.get();
+    // A reorganization of one run that isn't the entry's only run wouldn't
+    // change the entry, so a minimum of one acts as two.
+    let min_runs = policy.min_reorganize_runs.get().max(2);
+    let window = tiered_window(&stored_bytes, min_runs, max_input_runs).or_else(|| {
+        (runs.len() >= policy.max_runs.get()).then(|| capped_window(&stored_bytes, max_input_runs))
+    })?;
+    window_is_valid(runs, &window).then_some(window)
+}
+
+/// Returns the size tier nearest the end of `stored_bytes` that has at least
+/// `min_runs` runs.
+///
+/// A tier starts at one run and grows toward the front while the next run's
+/// stored bytes are at most [`REORGANIZE_SIZE_RATIO`] times the smallest run
+/// already in it. A tier longer than `max_runs` reorganizes its first runs,
+/// and the later ones wait for the next reorganization.
+fn tiered_window(stored_bytes: &[u64], min_runs: usize, max_runs: usize) -> Option<Range<usize>> {
+    (1..=stored_bytes.len()).rev().find_map(|end| {
+        let mut start = end - 1;
+        let mut smallest = stored_bytes[start];
+        while start > 0 && stored_bytes[start - 1] <= smallest.saturating_mul(REORGANIZE_SIZE_RATIO)
+        {
+            start -= 1;
+            smallest = smallest.min(stored_bytes[start]);
+        }
+        (end - start >= min_runs).then(|| start..end.min(start.saturating_add(max_runs)))
+    })
+}
+
+/// Returns the window of an entry at the run limit with no size tier ready,
+/// so the number of runs that a query and a build step read stays bounded.
+///
+/// The window starts with the last two runs, because reorganizing one run
+/// wouldn't reduce the entry's run count. It grows toward the front while
+/// the next run's stored bytes are at most [`REORGANIZE_SIZE_RATIO`] times
+/// the total stored bytes of the runs already in it, up to `max_runs`.
+fn capped_window(stored_bytes: &[u64], max_runs: usize) -> Range<usize> {
+    let end = stored_bytes.len();
+    let mut start = end
+        .checked_sub(1)
+        .expect("an entry at the run limit should have a run");
+    let mut window_bytes = stored_bytes[start];
+    while start > 0
+        && end - start < max_runs
+        && (end - start == 1
+            || stored_bytes[start - 1] <= window_bytes.saturating_mul(REORGANIZE_SIZE_RATIO))
+    {
+        start -= 1;
+        window_bytes = window_bytes.saturating_add(stored_bytes[start]);
+    }
+    start..end
+}
+
+/// Checks that a window rewrites at least two runs, or rewrites the entry's
+/// only run from the delta level into the base level, so a lone run is
+/// pruned once. A reorganization of one other run would rewrite the run
+/// without changing the entry.
+fn window_is_valid(runs: &[(&ExtensionRunRef, u64)], window: &Range<usize>) -> bool {
+    match window.len() {
+        0 => false,
+        1 => runs.len() == 1 && runs[0].0.level == INDEX_GRAMS_DELTA_LEVEL,
+        _ => true,
+    }
 }
 
 /// Returns the segments of `reorganize`'s inputs that `entry` lists, by the
@@ -654,4 +749,244 @@ fn current_segment<S: ObjectStore + ?Sized>(
         .current_segment()
         .expect("an iterator with a row should have a current segment");
     (segments.object_key(segment), *iterator.sort_key())
+}
+
+#[cfg(test)]
+mod planning_tests {
+    use super::*;
+    use crate::entry::GrepIndexStatus;
+    use loonfs_test_support::ids::nonzero_usize;
+    use loonfs_types::format::manifest::EXTENSION_SEGMENT_FORMAT_VERSION;
+    use loonfs_types::format::segment_blocks::BlockHandle;
+    use loonfs_types::{Checksum, ChecksumAlgorithm, CommitSeq, NamespaceId};
+
+    const BASE: u32 = INDEX_GRAMS_BASE_LEVEL;
+    const DELTA: u32 = INDEX_GRAMS_DELTA_LEVEL;
+    const MIB: u64 = 1024 * 1024;
+
+    /// Returns run `run_no` at `level`, with one segment whose descriptor
+    /// gives the run `size_mib` stored MiB. The planner reads only
+    /// descriptors, so the segment has no object.
+    fn run(run_no: u64, level: u32, size_mib: u64) -> ExtensionRunRef {
+        let index_block_bytes = 48;
+        ExtensionRunRef {
+            run_no: RunNo(run_no),
+            level,
+            segments: vec![ExtensionSegmentRef {
+                owner_namespace_id: NamespaceId::parse("docs").expect("namespace id"),
+                segment_id: ExtensionSegmentId::parse(format!("xseg_{run_no:026}"))
+                    .expect("segment id"),
+                checksum: Checksum::compute(ChecksumAlgorithm::Crc64nvme, &[]),
+                format_version: EXTENSION_SEGMENT_FORMAT_VERSION,
+                row_count: 1,
+                min_row_key: "gram-616263-00000000000000000000".to_owned(),
+                max_row_key: "value-00000000000000000000".to_owned(),
+                index_block: BlockHandle {
+                    offset: size_mib * MIB - u64::from(index_block_bytes),
+                    stored_bytes: index_block_bytes,
+                    decoded_bytes: index_block_bytes,
+                    crc32c: 0,
+                },
+                filter_block: BlockHandle {
+                    offset: 0,
+                    stored_bytes: 16,
+                    decoded_bytes: 16,
+                    crc32c: 0,
+                },
+                filter_inline: None,
+            }],
+        }
+    }
+
+    /// Returns an active entry with a base run of each size in `base_mib`
+    /// and a delta run of each size in `delta_mib`, numbered in that order
+    /// from 0.
+    fn entry(base_mib: &[u64], delta_mib: &[u64]) -> GrepEntry {
+        let levels = base_mib
+            .iter()
+            .map(|size| (BASE, *size))
+            .chain(delta_mib.iter().map(|size| (DELTA, *size)));
+        let runs = levels
+            .enumerate()
+            .map(|(run_no, (level, size))| run(run_no as u64, level, size))
+            .collect();
+        GrepEntry::new(
+            GrepIndexStatus::Active {
+                captured_seq: CommitSeq(1),
+                built_through_seq: CommitSeq(1),
+                next_event_index: 0,
+            },
+            None,
+            runs,
+        )
+        .expect("a valid entry")
+    }
+
+    /// Returns the numbers of the runs that a new reorganization of `entry`
+    /// rewrites, in reorganization order, and its output level.
+    fn planned(entry: &GrepEntry, policy: GramIndexBuildPolicy) -> Option<(Vec<u64>, u32)> {
+        let ReorganizePlan::Start(start) = plan_reorganize(entry, policy) else {
+            return None;
+        };
+        let inputs = runs_in_reorganize_order(entry.runs())
+            .into_iter()
+            .filter(|(run, _)| {
+                run.segments
+                    .iter()
+                    .all(|segment| start.input_segment_ids.contains(&segment.segment_id))
+            })
+            .map(|(run, _)| run.run_no.0)
+            .collect::<Vec<_>>();
+        // Each run has one segment.
+        assert_eq!(
+            inputs.len(),
+            start.input_segment_ids.len(),
+            "a window rewrites whole runs"
+        );
+        Some((inputs, start.output_level))
+    }
+
+    #[test]
+    fn runs_order_by_stored_bytes_then_by_run_no_whatever_their_level() {
+        let runs = vec![
+            run(0, DELTA, 2),
+            run(1, BASE, 1),
+            run(2, DELTA, 5),
+            run(3, DELTA, 2),
+            run(4, BASE, 9),
+        ];
+        let ordered = runs_in_reorganize_order(&runs)
+            .into_iter()
+            .map(|(run, _)| run.run_no.0)
+            .collect::<Vec<_>>();
+        assert_eq!(ordered, [4, 2, 0, 3, 1]);
+    }
+
+    #[test]
+    fn a_tier_writes_a_delta_run_until_the_largest_run_is_within_the_ratio() {
+        let policy = GramIndexBuildPolicy::default();
+        for (base, deltas, expected) in [
+            // Four similar runs beside a much larger run leave it out.
+            (
+                vec![1024],
+                vec![1, 1, 1, 1],
+                Some((vec![1, 2, 3, 4], DELTA)),
+            ),
+            // One run fewer is no tier.
+            (vec![1024], vec![1, 1, 1], None),
+            // The largest run joins at four times the tier's smallest run.
+            (vec![4], vec![1, 1, 1, 1], Some((vec![0, 1, 2, 3, 4], BASE))),
+            (vec![5], vec![1, 1, 1, 1], Some((vec![1, 2, 3, 4], DELTA))),
+            // Format spec, "Compaction windows": the tier starting at 110 MiB
+            // takes 100, 90 and 300 MiB, and the 2 MiB run waits.
+            (
+                vec![300],
+                vec![90, 100, 110, 2],
+                Some((vec![0, 3, 2, 1], BASE)),
+            ),
+            // A tier of more than eight runs reorganizes its first eight,
+            // and runs of equal size order by run number.
+            (vec![1024], vec![1; 10], Some(((1..=8).collect(), DELTA))),
+            // A base-level run that isn't the largest run is an input like
+            // any other run.
+            (
+                vec![1],
+                vec![1024, 1, 1, 1],
+                Some((vec![0, 2, 3, 4], DELTA)),
+            ),
+        ] {
+            let entry = entry(&base, &deltas);
+            assert_eq!(planned(&entry, policy), expected, "{base:?} {deltas:?}");
+        }
+    }
+
+    #[test]
+    fn at_the_run_limit_the_window_takes_the_smallest_runs_within_the_ratio() {
+        let policy = GramIndexBuildPolicy::default();
+        let limit = policy.max_runs.get();
+        // Each run is five times the next, so no two runs form a tier.
+        let sizes = (0..u32::try_from(limit).expect("the limit fits a u32"))
+            .rev()
+            .map(|power| 5_u64.pow(power))
+            .collect::<Vec<_>>();
+        assert_eq!(planned(&entry(&[], &sizes[1..]), policy), None);
+        let last = limit as u64 - 1;
+        assert_eq!(
+            planned(&entry(&[], &sizes), policy),
+            Some((vec![last - 1, last], DELTA)),
+            "the two smallest runs, 5 and 1 MiB, and not 25 MiB"
+        );
+        // Format spec, "Compaction windows": the window takes 1, 1 and 2 MiB
+        // and stops before 40 MiB, and with 400, 40, 30 and 1 MiB instead,
+        // it takes 1, 30 and 40 MiB.
+        for sizes in [
+            vec![50_000, 10_000, 2_000, 400, 40, 2, 1, 1],
+            vec![250_000, 50_000, 10_000, 2_000, 400, 40, 30, 1],
+        ] {
+            assert_eq!(
+                planned(&entry(&[], &sizes), policy),
+                Some((vec![5, 6, 7], DELTA)),
+                "{sizes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn at_the_run_limit_the_largest_run_joins_within_the_ratio_of_the_window() {
+        let policy = GramIndexBuildPolicy {
+            max_runs: nonzero_usize(4),
+            ..GramIndexBuildPolicy::default()
+        };
+        // 280 MiB is at most four times the other runs' 71 MiB, and 300 MiB
+        // isn't.
+        assert_eq!(
+            planned(&entry(&[], &[280, 40, 30, 1]), policy),
+            Some((vec![0, 1, 2, 3], BASE))
+        );
+        assert_eq!(
+            planned(&entry(&[], &[300, 40, 30, 1]), policy),
+            Some((vec![1, 2, 3], DELTA))
+        );
+    }
+
+    #[test]
+    fn a_lone_delta_run_is_rewritten_into_the_base_level_and_a_lone_base_run_is_not() {
+        let at_the_limit = GramIndexBuildPolicy {
+            max_runs: NonZeroUsize::MIN,
+            ..GramIndexBuildPolicy::default()
+        };
+        assert_eq!(
+            planned(&entry(&[], &[64]), at_the_limit),
+            Some((vec![0], BASE))
+        );
+        assert_eq!(
+            planned(&entry(&[], &[64]), GramIndexBuildPolicy::default()),
+            None
+        );
+        assert_eq!(planned(&entry(&[64], &[]), at_the_limit), None);
+    }
+
+    #[test]
+    fn several_base_level_runs_end_in_one_base_level_run() {
+        let policy = GramIndexBuildPolicy {
+            max_runs: nonzero_usize(3),
+            ..GramIndexBuildPolicy::default()
+        };
+        assert_eq!(planned(&entry(&[1000, 90], &[]), policy), None);
+        // The window leaves out the largest run, so its output is at the
+        // delta level, and the next window takes both runs into the base
+        // level.
+        assert_eq!(
+            planned(&entry(&[1000, 90], &[1]), policy),
+            Some((vec![1, 2], DELTA))
+        );
+        let policy = GramIndexBuildPolicy {
+            max_runs: nonzero_usize(2),
+            ..policy
+        };
+        assert_eq!(
+            planned(&entry(&[1000], &[91]), policy),
+            Some((vec![0, 1], BASE))
+        );
+    }
 }

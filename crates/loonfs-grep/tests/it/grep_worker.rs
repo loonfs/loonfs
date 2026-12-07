@@ -258,7 +258,7 @@ async fn exhausted_run_numbers_fail_as_index_corruption_without_writing_the_mani
         host.steps_of(&namespace_id, 0)
             .await
             .reorganize_step(GramIndexBuildPolicy {
-                max_delta_runs: NonZeroUsize::MIN,
+                max_runs: NonZeroUsize::MIN,
                 ..GramIndexBuildPolicy::default()
             })
             .await
@@ -1259,9 +1259,10 @@ async fn grep_worker_pins_reorganized_tail_and_pagination_results() {
     let namespace_id = NamespaceId::parse("worker-results").expect("namespace id");
     let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
     let host = GrepHost::new(&store).await;
+    // The first four rounds' runs form a tier that is reorganized into the
+    // base, and the last two rounds' runs stay delta runs.
     let policy = GramIndexBuildPolicy {
-        max_delta_runs: nonzero_usize(2),
-        max_mid_runs: nonzero_usize(2),
+        max_runs: nonzero_usize(4),
         ..GramIndexBuildPolicy::default()
     };
     host.enable_of(&namespace_id).await.expect("enable");
@@ -1297,10 +1298,7 @@ async fn grep_worker_pins_reorganized_tail_and_pagination_results() {
         .await
         .expect("manifest exists");
     let levels: BTreeSet<u32> = manifest.runs().iter().map(|run| run.level).collect();
-    assert!(
-        levels.contains(&1) && levels.contains(&2),
-        "levels: {levels:?}"
-    );
+    assert_eq!(levels, BTreeSet::from([0, 1]), "levels");
 
     let shared = new_query(&store, &namespace_id, &request("shared needle"))
         .await

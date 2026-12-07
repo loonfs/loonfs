@@ -322,7 +322,7 @@ async fn session_steps_finish_a_backfill_without_a_local_commit_before_closing()
             .await
             .expect("status")
             .reorganize_pending,
-        "the index steps reorganized each full delta level before the next build step"
+        "the index steps reorganized at the run limit before the next build step"
     );
     assert!(
         held_ids(&server.scheduler.inner.namespaces).is_empty(),
@@ -351,7 +351,7 @@ async fn pending_reorganization_keeps_an_idle_session_open() {
         .as_mut()
         .expect("grep")
         .policy;
-    policy.max_delta_runs = NonZeroUsize::new(2).expect("positive");
+    policy.max_runs = NonZeroUsize::new(2).expect("positive");
     policy.max_decoded_input_rows_per_step = NonZeroUsize::new(1).expect("positive");
     let namespace_id = namespace_id("pending-reorganization");
     server

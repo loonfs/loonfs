@@ -22,7 +22,7 @@ use loonfs::engine::{ExtensionBasis, InstallRefusal};
 use loonfs::{Build, CoreError, LoonFs, Namespace, ReadOnly, Writable};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::segment_blocks::{
-    DEFAULT_MAX_DELTA_RUNS, DEFAULT_MAX_ROWS_PER_SEGMENT, DEFAULT_TARGET_BLOCK_BYTES,
+    DEFAULT_MAX_ROWS_PER_SEGMENT, DEFAULT_MIN_COMPACTION_RUNS, DEFAULT_TARGET_BLOCK_BYTES,
 };
 use loonfs_types::GrepIndex;
 use loonfs_types::{CommitSeq, NamespaceId};
@@ -46,8 +46,10 @@ pub(crate) const GREP_WORKER_REQUESTS_IN_FLIGHT: usize = 8;
 /// the blocks of a small segment that a lookup loads whole until the lookup
 /// reads them.
 const GREP_WORKER_BLOCK_CACHE_DECODED_BYTES: usize = 256 * DEFAULT_TARGET_BLOCK_BYTES.get();
-// Keep grep's fold threshold independent of metadata reorganization limits.
-const GREP_MAX_MID_RUNS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
+/// Runs at which the index reorganizes its smallest runs when no size tier is
+/// ready. It counts runs of every level, so it's grep's own and not core's
+/// limit on delta runs.
+const GREP_MAX_RUNS: NonZeroUsize = NonZeroUsize::new(8).unwrap();
 /// Rows one reorganize step rewrites before it publishes and yields.
 const GREP_REORGANIZE_MAX_INPUT_ROWS_PER_STEP: NonZeroUsize = NonZeroUsize::new(131_072).unwrap();
 
@@ -61,10 +63,12 @@ pub struct GramIndexBuildPolicy {
     pub max_content_bytes_per_step: NonZeroU64,
     /// Rows per written grep segment.
     pub max_rows_per_segment: NonZeroUsize,
-    /// Delta-level runs that trigger a reorganization into a fresh mid run.
-    pub max_delta_runs: NonZeroUsize,
-    /// Mid-level runs that trigger a reorganization into a fresh base run.
-    pub max_mid_runs: NonZeroUsize,
+    /// Runs at which the index reorganizes its smallest runs, even when no
+    /// size tier is ready.
+    pub max_runs: NonZeroUsize,
+    /// Runs of similar size that the index needs before they're
+    /// reorganized. A minimum of one acts as two.
+    pub min_reorganize_runs: NonZeroUsize,
     /// Rows one reorganize step rewrites before publishing and yielding.
     pub max_decoded_input_rows_per_step: NonZeroUsize,
 }
@@ -75,8 +79,8 @@ impl Default for GramIndexBuildPolicy {
             max_files_per_step: const { NonZeroUsize::new(256).unwrap() },
             max_content_bytes_per_step: GREP_BACKFILL_MAX_CONTENT_BYTES_PER_STEP,
             max_rows_per_segment: DEFAULT_MAX_ROWS_PER_SEGMENT,
-            max_delta_runs: DEFAULT_MAX_DELTA_RUNS,
-            max_mid_runs: GREP_MAX_MID_RUNS,
+            max_runs: GREP_MAX_RUNS,
+            min_reorganize_runs: DEFAULT_MIN_COMPACTION_RUNS,
             max_decoded_input_rows_per_step: GREP_REORGANIZE_MAX_INPUT_ROWS_PER_STEP,
         }
     }
@@ -143,9 +147,10 @@ pub enum GrepBuildOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrepReorganizeOutcome {
     NotEnabled,
+    /// No reorganization is in progress or due. `runs` is the entry's run
+    /// count.
     NotNeeded {
-        delta_runs: usize,
-        mid_runs: usize,
+        runs: usize,
     },
     /// The step wrote one bounded unit of the reorganization's output, and
     /// its change to grep's entry is pending or published.

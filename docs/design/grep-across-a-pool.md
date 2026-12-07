@@ -123,7 +123,7 @@ The inherited watermark can be below the fork point, because the source's index 
 
 A merge into main appears in main's change feed as the merge's events, whose content references are the fork's. Main's `texts` rows don't record those values, because the fork's segments aren't listed in main's manifest, so grep indexes the merged content in main, at the cost of reading what the merge brought in. A rebase's new fork inherits main's grep index at the head that the new fork was created from, and grep indexes the replayed content in the new fork the same way.
 
-Reorganization keeps its shape: three levels, bounded steps, a recorded input set, and inputs and outputs that stay visible until the final step. A fork's reorganization rewrites inherited runs together with the fork's own runs into fork-owned output. The inherited inputs stay where they are, kept for the source by the source's manifest, and for the fork by the fork snapshot until the fork is retired.
+Reorganization keeps its shape: windows picked by size, bounded steps, a recorded input set, and inputs and outputs that stay visible until the final step. A fork's reorganization rewrites inherited runs together with the fork's own runs into fork-owned output. The inherited inputs stay where they are, kept for the source by the source's manifest, and for the fork by the fork snapshot until the fork is retired.
 
 ## Querying
 

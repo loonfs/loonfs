@@ -335,8 +335,7 @@ async fn a_base_reorganization_of_an_acl_namespace_scans_as_the_service() {
     pages.put("/team/a", b"reorganize needle\n").await;
     pages.enable().await;
     let to_base = loonfs_grep::GramIndexBuildPolicy {
-        max_delta_runs: loonfs_test_support::ids::nonzero_usize(1),
-        max_mid_runs: loonfs_test_support::ids::nonzero_usize(1),
+        max_runs: loonfs_test_support::ids::nonzero_usize(1),
         ..loonfs_grep::GramIndexBuildPolicy::default()
     };
     let mut levels = BTreeSet::new();
@@ -362,7 +361,7 @@ async fn a_base_reorganization_of_an_acl_namespace_scans_as_the_service() {
         );
     }
     assert!(
-        levels.contains(&2),
+        levels.contains(&1),
         "the index reached the base level: {levels:?}"
     );
 }
