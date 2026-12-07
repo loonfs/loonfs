@@ -28,6 +28,7 @@ pub(crate) struct CommitSession<'a, S: ObjectStore + ?Sized> {
     namespace_id: &'a NamespaceId,
     proofs: HashMap<&'a ContentRef, &'a PreparedContent>,
     appended: Vec<AppendedContent>,
+    appended_positions: HashMap<ContentRef, usize>,
     deltas: Vec<WalCommitDelta>,
 }
 
@@ -53,6 +54,7 @@ impl<'a, S: ObjectStore + ?Sized> CommitSession<'a, S> {
             namespace_id,
             proofs: candidate.proofs_by_reference(),
             appended: Vec::new(),
+            appended_positions: HashMap::new(),
             deltas: Vec::new(),
         }
     }
@@ -74,6 +76,9 @@ impl<'a, S: ObjectStore + ?Sized> CommitSession<'a, S> {
     /// Records the bytes that an append adds, so that the revision that
     /// refers to `value.content_ref` includes `value.layout`.
     pub(crate) fn record_appended(&mut self, value: AppendedContent) {
+        self.appended_positions
+            .entry(value.content_ref.clone())
+            .or_insert(self.appended.len());
         self.appended.push(value);
     }
 
@@ -84,6 +89,7 @@ impl<'a, S: ObjectStore + ?Sized> CommitSession<'a, S> {
 
     /// Moves the recorded appends out of the session, for the commit's plan.
     pub(crate) fn take_appended(&mut self) -> Vec<AppendedContent> {
+        self.appended_positions.clear();
         std::mem::take(&mut self.appended)
     }
 
@@ -128,12 +134,8 @@ impl<'a, S: ObjectStore + ?Sized> CommitSession<'a, S> {
     /// layout of the content that this commit appended under that reference,
     /// or else the layout that the reference's preparation proof records.
     fn revision_layout(&self, content_ref: &ContentRef) -> Option<ContentLayout> {
-        if let Some(value) = self
-            .appended
-            .iter()
-            .find(|value| value.content_ref == *content_ref)
-        {
-            return value.layout.clone();
+        if let Some(&position) = self.appended_positions.get(content_ref) {
+            return self.appended[position].layout.clone();
         }
         self.proofs
             .get(content_ref)

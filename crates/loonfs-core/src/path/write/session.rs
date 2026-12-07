@@ -15,8 +15,8 @@ use crate::storage::tail_content::{cut_layout, materialize_content_layout, Conte
 use crate::wal::{inline_content_refs, ProjectedContent, ProjectedWalTail};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::{WalCommitPayload, WalDelta, WalInlineContent};
-use loonfs_types::{next_public_ordinal, CommitSeq, ContentRef, NamespaceId};
-use std::collections::BTreeSet;
+use loonfs_types::{next_public_ordinal, CommitSeq, ContentId, ContentRef, NamespaceId};
+use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
 /// Working view of one publish attempt.
@@ -272,6 +272,17 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
         operation_indexes: &[usize],
         plan: &mut CommitPlan,
     ) -> Result<()> {
+        let mut first_offsets: HashMap<&ContentId, u64> = candidate
+            .inline_content()
+            .iter()
+            .map(|value| (&value.content_ref().content_id, 0))
+            .collect();
+        for piece in &plan.appended {
+            let first_offset = first_offsets
+                .entry(&piece.content_id)
+                .or_insert(piece.offset);
+            *first_offset = (*first_offset).min(piece.offset);
+        }
         let mut revision_content_ids = BTreeSet::new();
         for (delta, &index) in plan.deltas.iter_mut().zip(operation_indexes) {
             let WalDelta::AppendFileRevision {
@@ -283,18 +294,7 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
                 continue;
             };
             let earlier_revision = !revision_content_ids.insert(content_ref.content_id.clone());
-            let first_offset = candidate
-                .inline_content()
-                .iter()
-                .filter(|value| value.content_ref().content_id == content_ref.content_id)
-                .map(|_| 0)
-                .chain(
-                    plan.appended
-                        .iter()
-                        .filter(|piece| piece.content_id == content_ref.content_id)
-                        .map(|piece| piece.offset),
-                )
-                .min();
+            let first_offset = first_offsets.get(&content_ref.content_id).copied();
             if first_offset == Some(0) {
                 *layout = None;
                 continue;

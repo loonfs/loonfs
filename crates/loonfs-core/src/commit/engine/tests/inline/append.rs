@@ -287,6 +287,93 @@ async fn an_append_to_a_restored_revision_starts_a_new_chain_from_it() {
 }
 
 #[tokio::test]
+async fn each_fresh_chain_in_one_commit_carries_the_layout_of_its_own_base() {
+    let (_directory, store, mut engine, context) = setup().await;
+    let namespace_id = engine.namespace.namespace_id.clone();
+    let originals = [
+        inline(Bytes::from_static(b"one")),
+        inline(Bytes::from_static(b"four")),
+    ];
+    publish(&mut engine, &context, candidate("file", originals.to_vec()))
+        .await
+        .expect("files");
+    engine.fold().await.expect("fold");
+    engine.invalidate_projection();
+    let paths = ["/file-0", "/file-1"];
+    let restore = |path| FilesystemOperation::RestoreRevision {
+        path: AbsolutePath::parse(path).expect("path"),
+        source_revision_no: RevisionNo(1),
+    };
+    for (commit_id, operations) in [
+        ("two", paths.map(|path| append(path, b"two"))),
+        ("restore", paths.map(restore)),
+    ] {
+        publish(
+            &mut engine,
+            &context,
+            request(commit_id, Vec::from(operations)),
+        )
+        .await
+        .expect(commit_id);
+    }
+    let value = inline(Bytes::from_static(b"new"));
+    let mut both = request(
+        "both",
+        vec![
+            append("/file-0", b"!"),
+            append("/file-1", b"?"),
+            put("/new", value.content_ref()),
+        ],
+    );
+    both.inline_content.push(value.clone());
+    publish(&mut engine, &context, both).await.expect("both");
+
+    let key = store
+        .list_prefix(&wal_prefix(&namespace_id))
+        .await
+        .expect("list WAL")
+        .pop()
+        .expect("WAL key");
+    let bytes = store.get(&key, None).await.expect("get").expect("WAL");
+    let wal = decode_wal_object_envelope_zstd(&bytes).expect("decode WAL");
+    let layouts = wal.payload().records()[0]
+        .deltas
+        .iter()
+        .filter_map(|delta| match &delta.delta {
+            WalDelta::AppendFileRevision {
+                content_ref,
+                layout,
+                ..
+            } => Some((content_ref.clone(), layout.clone())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(layouts.len(), 3);
+    for (path, original, appended) in [
+        ("/file-0", &originals[0], "one!"),
+        ("/file-1", &originals[1], "four?"),
+    ] {
+        let fresh = current_ref(&store, &namespace_id, path).await;
+        assert_ne!(fresh.content_id, original.content_ref().content_id);
+        let (_, layout) = layouts
+            .iter()
+            .find(|(content_ref, _)| *content_ref == fresh)
+            .expect("a revision of the fresh chain");
+        let layout = layout.as_ref().expect("a carried layout");
+        assert_eq!(layout.size_bytes(), original.content_ref().size_bytes);
+        assert!(layout
+            .extents
+            .iter()
+            .all(|extent| extent.content_id == original.content_ref().content_id));
+        assert_eq!(
+            revision_bytes(&store, &namespace_id, path, 4).await,
+            appended.as_bytes()
+        );
+    }
+    assert!(layouts.contains(&(value.content_ref().clone(), None)));
+}
+
+#[tokio::test]
 async fn append_guards_name_the_inode_and_revision_they_require() {
     let (_directory, store, mut engine, context) = setup().await;
     let (inode_id, _) = folded_file(&store, &mut engine, &context, b"log").await;

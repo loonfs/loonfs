@@ -447,19 +447,23 @@ pub(crate) fn inline_piece_bytes(records: &WalCommits) -> usize {
 pub(crate) fn inline_content_refs(
     record: &WalCommitPayload,
 ) -> impl Iterator<Item = (&ContentRef, &WalInlineContent)> + '_ {
+    let mut largest_refs: HashMap<&ContentId, &ContentRef> = HashMap::new();
+    for delta in &record.deltas {
+        let WalDelta::AppendFileRevision { content_ref, .. } = &delta.delta else {
+            continue;
+        };
+        let largest = largest_refs
+            .entry(&content_ref.content_id)
+            .or_insert(content_ref);
+        // Of several references with the largest size, the last one wins.
+        if content_ref.size_bytes >= largest.size_bytes {
+            *largest = content_ref;
+        }
+    }
     record.inline_content.iter().map(move |entry| {
-        let content_ref = record
-            .deltas
-            .iter()
-            .filter_map(|delta| match &delta.delta {
-                WalDelta::AppendFileRevision { content_ref, .. }
-                    if content_ref.content_id == entry.content_id =>
-                {
-                    Some(content_ref)
-                }
-                _ => None,
-            })
-            .max_by_key(|content_ref| content_ref.size_bytes)
+        let content_ref = largest_refs
+            .get(&entry.content_id)
+            .copied()
             .expect("`validate_wal_inline_content` should reject inline content without a same-commit reference");
         (content_ref, entry)
     })
@@ -590,6 +594,49 @@ mod tests {
                 .map(|record| record.committed_seq)
                 .collect::<Vec<_>>(),
             [CommitSeq(1)]
+        );
+    }
+
+    #[test]
+    fn inline_pieces_pair_with_the_largest_reference_to_their_content() {
+        let content_id = ContentId::parse(format!("con_{:026}", 1)).expect("content id");
+        let WalObjectBody::Commits(commits) = commit(1, &content_id, b"value", 0) else {
+            panic!("expected commits");
+        };
+        let mut record = commits.oldest().clone();
+        let reference = |bytes: &[u8]| {
+            ContentRef::blob_v1(
+                content_id.clone(),
+                bytes,
+                loonfs_types::ChecksumAlgorithm::Crc64nvme,
+            )
+        };
+        let longest = reference(b"value appended");
+        record.deltas = [b"value".as_slice(), b"value appended", b"value"]
+            .into_iter()
+            .zip(1..)
+            .map(|(bytes, revision_no)| WalCommitDelta {
+                semantic_operation_index: 0,
+                delta_index: revision_no - 1,
+                delta: crate::test_support::file_revision_delta(
+                    InodeId(2),
+                    RevisionNo(u64::from(revision_no)),
+                    reference(bytes),
+                    None,
+                ),
+            })
+            .collect();
+        record.inline_content.push(WalInlineContent {
+            content_id: content_id.clone(),
+            offset: 5,
+            bytes: b" appended".to_vec(),
+        });
+
+        assert_eq!(
+            super::inline_content_refs(&record)
+                .map(|(content_ref, piece)| (content_ref, piece.offset))
+                .collect::<Vec<_>>(),
+            [(&longest, 0), (&longest, 5)]
         );
     }
 }

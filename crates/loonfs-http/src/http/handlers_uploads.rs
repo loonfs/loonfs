@@ -27,6 +27,7 @@ use loonfs_types::{
     UploadSession, UploadSessionStatus, FEATURE_UPLOADS_DIRECT_MULTIPART,
     FEATURE_UPLOADS_DIRECT_PUT, LIMIT_UPLOAD_DIRECT_PUT_MAX_CONTENT_BYTES,
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -344,9 +345,10 @@ pub(super) async fn content_preparation_for_puts(
 ) -> Result<Result<Vec<PreparedContent>, Vec<RejectedToken>>, ApiResponseError> {
     let mut prepared_content = Vec::new();
     let mut rejections = Vec::new();
+    let content_refs: HashSet<&ContentRef> = content_refs.iter().copied().collect();
     for token in tokens
         .iter()
-        .filter(|token| content_refs.contains(&&token.content_ref))
+        .filter(|token| content_refs.contains(&token.content_ref))
     {
         match namespace
             .prepare_content_token(secret, token)
