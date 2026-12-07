@@ -34,10 +34,15 @@ struct LineMatch {
 /// one scan of its bytes, never a repeated scan per match.
 fn line_matches(content: &[u8], pattern: &regex::bytes::Regex) -> Vec<LineMatch> {
     let mut matches = Vec::new();
+    // The start and number of the first line that isn't emitted yet.
     let mut line_start = 0usize;
     let mut line_number = 1u64;
-    let mut emitted_line_start = usize::MAX;
     for found in pattern.find_iter(content) {
+        // A match that starts before `line_start` is on a line that is
+        // already emitted, so the walk skips it without a newline search.
+        if found.start() < line_start {
+            continue;
+        }
         // Advance the line window forward to the one that contains this match.
         while let Some(newline) = content[line_start..found.start()]
             .iter()
@@ -46,10 +51,6 @@ fn line_matches(content: &[u8], pattern: &regex::bytes::Regex) -> Vec<LineMatch>
             line_start += newline + 1;
             line_number += 1;
         }
-        if line_start == emitted_line_start {
-            continue;
-        }
-        emitted_line_start = line_start;
         let line_end = content[found.start()..]
             .iter()
             .position(|byte| *byte == b'\n')
@@ -63,6 +64,8 @@ fn line_matches(content: &[u8], pattern: &regex::bytes::Regex) -> Vec<LineMatch>
             line: String::from_utf8_lossy(line_bytes).into_owned(),
             line_truncated,
         });
+        line_start = line_end + 1;
+        line_number += 1;
     }
     matches
 }
@@ -698,6 +701,103 @@ mod tests {
         assert_eq!(matches[0].line, "needle one needle");
         assert_eq!(matches[1].line_number, 3);
         assert_eq!(matches[1].line, "omega needle");
+    }
+
+    /// Returns the lines that `line_matches` should report, found by splitting
+    /// the content on newlines.
+    ///
+    /// Each match in order reports the line that contains its start, the
+    /// first time the line is seen. A line spans its bytes and the newline
+    /// that ends it, so a match that starts at a newline is on the line that
+    /// the newline ends.
+    fn reference_line_matches(content: &[u8], pattern: &regex::bytes::Regex) -> Vec<LineMatch> {
+        let mut lines = Vec::new();
+        let mut start = 0usize;
+        for line in content.split(|byte| *byte == b'\n') {
+            lines.push((start, line));
+            start += line.len() + 1;
+        }
+        let mut seen = vec![false; lines.len()];
+        let mut matches = Vec::new();
+        for found in pattern.find_iter(content) {
+            let index = lines
+                .iter()
+                .position(|(start, line)| {
+                    *start <= found.start() && found.start() <= start + line.len()
+                })
+                .expect("every match start should be inside a line");
+            if seen[index] {
+                continue;
+            }
+            seen[index] = true;
+            let line = lines[index].1;
+            matches.push(LineMatch {
+                line_number: index as u64 + 1,
+                byte_offset: found.start() as u64,
+                line: String::from_utf8_lossy(&line[..line.len().min(GREP_LINE_CAP_BYTES)])
+                    .into_owned(),
+                line_truncated: line.len() > GREP_LINE_CAP_BYTES,
+            });
+        }
+        matches
+    }
+
+    #[test]
+    fn line_matches_equal_a_reference_that_splits_lines() {
+        let patterns: Vec<regex::bytes::Regex> = [
+            "a", "ab", "a+", "\n", "a\nb", r"\s+", "[^b]+", "x*", "^", "$", "^a", "b$",
+        ]
+        .iter()
+        .map(|text| {
+            regex::bytes::RegexBuilder::new(text)
+                .multi_line(true)
+                .build()
+                .expect("pattern")
+        })
+        .collect();
+        let alphabet = *b"ab\n";
+        let mut inputs: Vec<Vec<u8>> = Vec::new();
+        for length in 0..=7u32 {
+            for mut index in 0..alphabet.len().pow(length) {
+                let mut input = Vec::new();
+                for _ in 0..length {
+                    input.push(alphabet[index % alphabet.len()]);
+                    index /= alphabet.len();
+                }
+                inputs.push(input);
+            }
+        }
+        let long_line = "ab".repeat(GREP_LINE_CAP_BYTES);
+        inputs.push(long_line.clone().into_bytes());
+        inputs.push(format!("a\n{long_line}\nb").into_bytes());
+        inputs.push(format!("{long_line}\n\nba{long_line}\n").into_bytes());
+        let mut truncated_lines = 0;
+        for input in &inputs {
+            for pattern in &patterns {
+                let expected = reference_line_matches(input, pattern);
+                truncated_lines += expected.iter().filter(|line| line.line_truncated).count();
+                assert_eq!(
+                    line_matches(input, pattern),
+                    expected,
+                    "pattern {:?} over {:?}",
+                    pattern.as_str(),
+                    String::from_utf8_lossy(input)
+                );
+            }
+        }
+        assert!(truncated_lines > 0, "the inputs cover a truncated line");
+    }
+
+    #[test]
+    fn line_matches_scan_a_line_full_of_matches_once() {
+        // The test finishes only if a later match on the same line doesn't
+        // search the line again.
+        let content = "ab".repeat(2 * 1024 * 1024).into_bytes();
+        let matches = line_matches(&content, &pattern("a"));
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].line_number, 1);
+        assert_eq!(matches[0].byte_offset, 0);
+        assert!(matches[0].line_truncated);
     }
 
     #[test]
