@@ -279,15 +279,18 @@ fn single_folded_byte(class: &Class) -> Option<u8> {
 mod tests {
     use super::*;
 
-    fn plan_pattern(pattern: &str, case_insensitive: bool) -> Result<GramPlanOutcome> {
-        let request = GrepRequest {
+    fn compile(pattern: &str, case_insensitive: bool) -> Result<CompiledPattern> {
+        compile_pattern(&GrepRequest {
             pattern: pattern.to_owned(),
             case_insensitive,
             scope: loonfs_types::GrepScope::Namespace,
             allow_stale: false,
             allow_scan: false,
-        };
-        compile_pattern(&request).map(|compiled| compiled.plan)
+        })
+    }
+
+    fn plan_pattern(pattern: &str, case_insensitive: bool) -> Result<GramPlanOutcome> {
+        compile(pattern, case_insensitive).map(|compiled| compiled.plan)
     }
 
     fn grams(plan: &GramPlanOutcome) -> Vec<Vec<String>> {
@@ -310,6 +313,33 @@ mod tests {
         let sets = grams(&plan);
         assert!(sets.contains(&vec![gram(b"nee")]));
         assert!(sets.contains(&vec![gram(b"dle")]));
+    }
+
+    #[test]
+    fn word_boundaries_require_the_grams_of_their_literal() {
+        let literal = plan_pattern("needle", false).expect("plan");
+        for pattern in [
+            r"\bneedle\b",
+            r"\Bneedle\B",
+            r"\b{start}needle\b{end}",
+            r"\<needle\>",
+        ] {
+            assert_eq!(
+                plan_pattern(pattern, false).expect(pattern),
+                literal,
+                "{pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_boundary_is_unicode_aware() {
+        let unicode = compile(r"\bneedle\b", false).expect("compile").regex;
+        assert!(unicode.is_match(b"a needle b"));
+        assert!(!unicode.is_match(b"needles"));
+        assert!(!unicode.is_match("éneedle".as_bytes()));
+        let ascii = compile(r"(?-u:\b)needle", false).expect("compile").regex;
+        assert!(ascii.is_match("éneedle".as_bytes()));
     }
 
     #[test]
