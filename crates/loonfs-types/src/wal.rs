@@ -12,7 +12,7 @@ use crate::{
 use ciborium::{de::from_reader, ser::into_writer};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use thiserror::Error;
 
 /// Why a WAL object can't be encoded or decoded.
@@ -865,6 +865,13 @@ fn validate_wal_inline_content(payload: &WalObjectPayload) -> Result<(), WalCode
 
 fn validate_wal_revision_layouts(payload: &WalObjectPayload) -> Result<(), WalCodecError> {
     for record in payload.records() {
+        let mut first_offsets: HashMap<&ContentId, u64> = HashMap::new();
+        for piece in &record.inline_content {
+            let first_offset = first_offsets
+                .entry(&piece.content_id)
+                .or_insert(piece.offset);
+            *first_offset = (*first_offset).min(piece.offset);
+        }
         for delta in &record.deltas {
             let WalDelta::AppendFileRevision {
                 content_ref,
@@ -879,12 +886,7 @@ fn validate_wal_revision_layouts(payload: &WalObjectPayload) -> Result<(), WalCo
                 content_id: content_ref.content_id.clone(),
                 reason,
             };
-            let first_offset = record
-                .inline_content
-                .iter()
-                .filter(|piece| piece.content_id == content_ref.content_id)
-                .map(|piece| piece.offset)
-                .min();
+            let first_offset = first_offsets.get(&content_ref.content_id).copied();
             if first_offset == Some(0) {
                 if layout.is_some() {
                     return Err(invalid("a whole value carries no layout"));

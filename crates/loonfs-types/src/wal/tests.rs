@@ -449,6 +449,11 @@ fn revision_layouts_equal_the_reference_size_or_first_piece_offset() {
             assert_matches!(encoded, Err(WalCodecError::InvalidWalRevisionLayout { .. }));
         }
     }
+    // The layout covers the bytes before the smallest offset, whatever the
+    // order of the pieces in the record.
+    let mut reversed = appended_wal_object();
+    commits_mut(&mut reversed)[0].inline_content.reverse();
+    assert_inline_content_accepted(reversed);
 }
 
 /// Checks that encoding and decoding refuse a merge record when one of the
