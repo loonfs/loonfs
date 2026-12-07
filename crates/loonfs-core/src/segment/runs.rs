@@ -39,6 +39,12 @@ pub struct MetadataRunManifest {
 pub struct MetadataRunPolicy {
     /// Delta runs at which a family group compacts its newest runs, even when
     /// no size tier is ready.
+    ///
+    /// It must be less than `max_input_runs_per_step`, so the window at the
+    /// limit can take every delta run and the base. With a limit as large as
+    /// the window, the window fills before it reaches the base, and a group
+    /// whose oldest delta run has grown away from the base stops compacting
+    /// the base, so row retention stops dropping its rows.
     pub max_delta_runs: NonZeroUsize,
     /// Runs of similar size that a family group needs before they're compacted.
     /// A minimum of one acts as two.

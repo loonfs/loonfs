@@ -1953,7 +1953,9 @@ async fn snapshots_append_past_the_threshold_and_compaction_drains() {
         .await
         .expect("bootstrap");
 
-    let rounds = DEFAULT_MAX_DELTA_RUNS.get() + 2;
+    // Ten rounds, so the drain's last unit takes every remaining run of each
+    // group into its base. Nine would leave one delta run under the limit of two.
+    let rounds = DEFAULT_MAX_DELTA_RUNS.get() + 3;
     for index in 1..=u64::try_from(rounds).expect("round count fits") {
         write_file_and_create_snapshot(&store, &namespace_id, &context, index).await;
     }

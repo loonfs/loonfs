@@ -591,4 +591,90 @@ mod planning_tests {
         sizes.extend([1; 100]);
         assert_eq!(tiered(&sizes), Some(1..1 + fan_in));
     }
+
+    /// What a sequence of folds did to a group, from [`fold_and_compact`].
+    struct FoldOutcome {
+        /// The largest total size of the group's runs after a fold and the
+        /// compactions that it made due.
+        peak_stored: u64,
+        /// The folds, counted from one, after which a compaction included
+        /// the base.
+        base_compaction_folds: Vec<usize>,
+    }
+
+    /// Replaces the runs of `window` in `sizes`, a group's run sizes in
+    /// compaction order, with the output of a compaction of them, and returns
+    /// whether the compaction included the base.
+    ///
+    /// A delta-only compaction keeps every row, so its output is the
+    /// window's total. A base compaction drops the rows that the retention
+    /// floor lets go, which `live` stands for: the output is at most `live`,
+    /// the size of the rows that every retained view needs.
+    fn compact(sizes: &mut Vec<u64>, window: Range<u64>, live: u64) -> bool {
+        let window = usize::try_from(window.start).expect("a run position fits a usize")
+            ..usize::try_from(window.end).expect("a run position fits a usize");
+        let base = window.start == 0;
+        let total = sizes[window.clone()].iter().sum::<u64>();
+        sizes.splice(window, [if base { total.min(live) } else { total }]);
+        base
+    }
+
+    /// Adds a delta run of each size in `folds` to `sizes`, a group's run
+    /// sizes in compaction order, and after each one runs the compactions
+    /// that the default policy makes due until none is.
+    fn fold_and_compact(
+        sizes: &mut Vec<u64>,
+        live: u64,
+        folds: impl IntoIterator<Item = u64>,
+    ) -> FoldOutcome {
+        let mut outcome = FoldOutcome {
+            peak_stored: 0,
+            base_compaction_folds: Vec::new(),
+        };
+        for (fold, size) in (1..).zip(folds) {
+            sizes.push(size);
+            while let Some(window) = planned(&manifest(sizes), MetadataRunPolicy::default()) {
+                if compact(sizes, window, live) {
+                    outcome.base_compaction_folds.push(fold);
+                }
+            }
+            outcome.peak_stored = outcome.peak_stored.max(sizes.iter().sum());
+        }
+        outcome
+    }
+
+    /// Checks that a group that starts empty and receives equal folds keeps
+    /// compacting its base, so the group stays within twice the size that
+    /// a base compaction keeps (the measured peak is 1.27 times), and the
+    /// last base compaction is among the last 256 folds (they run about
+    /// every 70 folds).
+    #[test]
+    fn a_group_that_receives_equal_folds_keeps_compacting_its_base() {
+        let (live, folds) = (256, 4_000);
+        let outcome = fold_and_compact(&mut Vec::new(), live, std::iter::repeat_n(1, folds));
+        assert!(outcome.peak_stored <= 2 * live, "{}", outcome.peak_stored);
+        let last = outcome.base_compaction_folds.last();
+        assert!(
+            last.is_some_and(|last| *last > folds - 256),
+            "{:?}",
+            outcome.base_compaction_folds
+        );
+    }
+
+    /// Checks that a group whose oldest delta run has grown far past its base,
+    /// as steady folds leave it with a delta run limit as large as the
+    /// compaction limit, compacts its base once newer folds build up, and
+    /// keeps compacting it after that. The first base compaction is at fold
+    /// 3,427 and the later ones are about 260 folds apart.
+    #[test]
+    fn a_group_with_a_large_delta_above_a_small_base_compacts_its_base() {
+        let mut sizes = vec![46, 41_398, 7_223, 1_261, 60, 10, 1, 1];
+        let outcome = fold_and_compact(&mut sizes, 1_000, std::iter::repeat_n(1, 5_000));
+        let folds = &outcome.base_compaction_folds;
+        assert!(
+            folds.first().is_some_and(|first| *first <= 4_500),
+            "{folds:?}"
+        );
+        assert!(folds.last().is_some_and(|last| *last > 4_500), "{folds:?}");
+    }
 }

@@ -10,13 +10,13 @@ This section describes how the planner chooses which runs to compact.
 
 Compaction works on family groups, which [Metadata rows and row keys](../specs/format.md#a6-metadata-rows-and-row-keys) lists. The planner ranks the groups that have delta rows by their delta row count, and it picks the first group that has a window due. A group whose only run is a base isn't selected.
 
-Within a group, the automatic size-tiered policy looks for a size tier, as [Compaction windows](../specs/format.md#102-compaction-windows) describes. A tier starts at a run and grows toward older runs while each older run is at most four times the size of the smallest run already in it. The newest tier of at least four runs (`MetadataRunPolicy::min_compaction_runs`) is due, and the unit compacts the whole tier, up to eight runs. A tier reaches the base when the base is at most four times the tier's smallest run, so the base is rewritten after newer runs of at least a quarter of its size build up. A group with eight delta runs (`MetadataRunPolicy::max_delta_runs`) and no tier compacts a window of its newest runs. The window starts with the two newest runs and grows toward older runs while each older run is at most four times the total size of the runs already in it. Stored bytes and row counts come from the manifest's descriptors, so planning reads no segment.
+Within a group, the automatic size-tiered policy looks for a size tier, as [Compaction windows](../specs/format.md#102-compaction-windows) describes. A tier starts at a run and grows toward older runs while each older run is at most four times the size of the smallest run already in it. The newest tier of at least four runs (`MetadataRunPolicy::min_compaction_runs`) is due, and the unit compacts the whole tier, up to eight runs. A tier reaches the base when the base is at most four times the tier's smallest run, so the base is rewritten after newer runs of at least a quarter of its size build up. A group with seven delta runs (`MetadataRunPolicy::max_delta_runs`) and no tier compacts a window of its newest runs. The window starts with the two newest runs and grows toward older runs while each older run is at most four times the total size of the runs already in it. The limit is one below the eight runs a unit compacts, so the window can take every delta run and the base, and a group whose delta runs have grown to about a quarter of its base compacts the base. Stored bytes and row counts come from the manifest's descriptors, so planning reads no segment.
 
 The unit compacts the whole window it selects, whatever its size.
 
 | Rule or bound | Behavior |
 | --- | --- |
-| Size tiering | Compacts a tier of at least four runs of similar size, or a window of a group's newest runs once the group has eight delta runs. |
+| Size tiering | Compacts a tier of at least four runs of similar size, or a window of a group's newest runs once the group has seven delta runs. |
 | Eight-run limit | Applies to every unit. |
 | Compaction input | At most 64 MiB of decoded data-block input in memory at once. |
 
