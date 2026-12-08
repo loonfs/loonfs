@@ -89,7 +89,7 @@ A load whose store read fails keeps the answers it already has and stops. The pl
 
 Why does a request keep only the manifest's answers, and not everything the load saw? The tail's rows can change with every WAL publish between the load and the plan. The manifest's answers change only when the manifest does, and the manifest's identity shows when that happened, so the worker can check, for each request, whether the loaded rows still apply.
 
-Why does a load take a read permit only if one is free? A load reads the same rows that a stat reads, so it counts against the same budget of store requests. But a caller can keep a read permit while it commits. For example, `read_through_view_at_snapshot` keeps one permit for the whole closure that reads through its view, and that closure can commit. If the load waited for a permit, a caller that commits inside such a closure would wait for a permit that it keeps itself, and every commit would wait behind reads.
+Why does a load take a read permit only if one is free? A load reads the same rows that a stat reads, so it counts against the same budget of store requests. But a caller can keep a read permit while it commits. For example, `read_through_view_at_snapshot` keeps one permit for the whole closure that reads through its view, and that closure can commit. If the load waited for a permit, callers that commit inside such closures could each wait for a permit while keeping one, and none of them would ever get one. Every other commit would also wait behind reads.
 
 Why does the load stop at the resolution? Past the resolution, what a plan looks up depends on what it found, and on the earlier commits of the batch. The resolution is the part of every plan that a caller can predict from the request alone, and it's the part that the lab's runs spend their GETs on.
 
@@ -121,4 +121,4 @@ Warm the block cache from the caller, and keep the plan as it is. This needs no 
 
 Load inside the batch only. This keeps admission as it is today. But the loads then run while the engine is locked and no WAL put is in flight.
 
-Load in the caller, and load again inside the batch for what the requests didn't bring. This adds a second place that loads, and it runs under the engine's lock, to help the one batch after each manifest publication, whose callers have usually just read the same blocks into the cache.
+Load in the caller, and load again inside the batch for the keys that the requests have no answer for. This adds a second place that loads, and it runs under the engine's lock, to help the one batch after each manifest publication, whose callers have usually just read the same blocks into the cache.
