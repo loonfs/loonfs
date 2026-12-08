@@ -60,7 +60,9 @@ The loaded rows include no rows from the WAL tail, because the tail grows betwee
 
 The type of the loaded rows is defined in `loonfs-core`. The publisher in the `loonfs` crate keeps the loaded rows with the request and doesn't look inside them. The loaded rows are a field of the request that's always present, and a request that didn't load has an empty set.
 
-A request keeps at most 64 KiB of loaded rows. An answer that doesn't fit isn't kept, and the plan reads that key in order, as it does today. The bound is needed because a name that was bound and unbound many times has a row for each binding edge, so one answer can be large, and up to 1,024 requests wait in a namespace's queue by default (`max_requests_per_namespace`). With the bound, one namespace's queue keeps at most 64 MiB of loaded rows.
+A request keeps at most 64 KiB of loaded rows. An answer that doesn't fit isn't kept, and the plan reads that key in order, as it does today. The bound is needed because a name that was bound and unbound many times has a row for each binding edge, so one answer can be large.
+
+The rows that the load kept are charged to the request's admission (the bytes that its admission permit charges to the namespace and to the execution budget), beside the request's own estimate. So the namespace's byte limit (`max_estimated_bytes_per_namespace`, 8 MiB by default) and the budget's byte total include them. The charge is returned when the request's admission is released. If the namespace or the budget has no room for the rows, LoonFS drops them, and the request enters the queue with no loaded rows, as a request whose caller found no free read permit does. A request is never refused because of its own loaded rows.
 
 ### The plan uses each request's own rows
 
@@ -80,7 +82,7 @@ A load whose store read fails keeps the answers it already has and stops. The pl
 
 ## What changes for a caller
 
-- **When a request is admitted.** Today, the first poll of a commit admits the request, and from then on the worker publishes it even if the caller goes away. With this design, the request is admitted when its load ends. A caller that goes away during its load has published nothing, and a caller that goes away after admission is published, as today. A caller that retries with the same commit ID is safe in both cases, as today.
+- **When a request is queued.** Today, the first poll of a commit admits the request and queues it, and from then on the worker publishes it even if the caller goes away. With this design, the first poll admits the request and starts its load, and the request enters the queue when its load ends. A caller that goes away during its load has published nothing, and its admission is released. If a caller goes away after its request enters the queue, the worker still publishes the request, as today. A caller that retries with the same commit ID is safe in both cases, as today.
 - **Order between concurrent requests.** Two requests in flight at the same time enter the queue in the order their loads end, which can differ from the order their calls began. Requests that one caller awaits one after another keep their order. LoonFS doesn't promise an order between concurrent requests today.
 - **A commit's latency includes its own load.** It does today too, but today the reads happen later, one request at a time, while the engine is locked.
 - **A commit's load can be skipped under heavy reads.** Under heavy reads, a commit's load can find no free read permit (an execution budget has 64 by default). The worker then reads that request's rows in order, as today. A commit never waits for a read permit.
@@ -97,7 +99,7 @@ Why does the load stop at the resolution? Past the resolution, what a plan looks
 
 - A refused request (a stale revision or a missing parent, for example) has still loaded its rows. Today it pays for those reads too, but while the engine is locked.
 - A retry of a commit that's already published pays for a load that it doesn't need.
-- A queued request keeps its loaded rows in memory until its batch, up to 64 KiB. A replace of a file at depth 3 keeps about 2 to 3 KB (three bindings by name, three bindings by child, and the newest revision, with no tombstones). This is an estimate from the sizes of the record types, not a measurement.
+- A queued request keeps its loaded rows in memory until its batch, up to 64 KiB, and the rows are charged to its admission. So a namespace whose queue is close to its byte limit queues more of its requests without rows, and refuses a new request with `commit_queue_full` sooner than it would without the rows. A replace of a file at depth 3 keeps about 2 to 3 KB (three bindings by name, three bindings by child, and the newest revision, with no tombstones). This is an estimate from the sizes of the record types, not a measurement.
 - After the session publishes a manifest, the requests already in the queue have rows for the old manifest, and the worker reads their rows in order, as today. Their callers read the same blocks moments earlier, so most of those reads are block-cache hits unless the cache has evicted the blocks.
 - A request's content evidence ages while the request loads. The plan checks the evidence as it does today.
 - Lookups past the resolution still read the store in order while the engine is locked, and an append's validation can still write a span object there (see [Validation](../specs/format.md#62-validation)). Both stay as they are.
