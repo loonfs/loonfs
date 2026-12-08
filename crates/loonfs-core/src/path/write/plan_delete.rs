@@ -31,7 +31,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                 .ensure_binding_version(target.resolved(), expected)?;
         }
         let resolved = target.resolved();
-        let source_binding = self.view().source_binding(resolved).await?;
+        let source_binding = self.view().source_binding(resolved)?;
         if resolved.inode_kind == InodeKind::Directory
             && behavior == DeleteDirectoryBehavior::NonRecursive
             && self

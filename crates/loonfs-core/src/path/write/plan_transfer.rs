@@ -97,7 +97,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
         let parent_inode_id = destination.parent_inode_id();
         let name = destination.name();
         let path = destination.path();
-        let current_source_binding = self.view().source_binding(source).await?;
+        let current_source_binding = self.view().source_binding(source)?;
         // A merge's move through a temporary name changes the inode's rights
         // once, from the directory that it leaves in the first leg to the
         // directory that it enters in the second.
@@ -125,7 +125,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                 )?;
                 self.ensure_expected_destination_revision(existing, expected_destination)
                     .await?;
-                let existing_binding = self.view().source_binding(existing).await?;
+                let existing_binding = self.view().source_binding(existing)?;
                 self.commit.delete(existing_binding).await?;
                 // The delete unbinds the file, so the destination is vacant
                 // in the state that the delete left.
@@ -220,8 +220,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
         let path = destination.path();
         let revision = self
             .view()
-            .metadata
-            .latest_revision_head(source.inode_id)
+            .latest_revision(source)
             .await?
             .ok_or_else(|| CoreError::PathNotFound(source.absolute_path.to_string()))?;
         match replaced {
@@ -240,14 +239,13 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                 )?;
                 let existing_revision = self
                     .view()
-                    .metadata
-                    .latest_revision_head(existing.inode_id)
+                    .latest_revision(existing)
                     .await?
                     .ok_or_else(|| CoreError::PathNotFound(path.to_owned()))?;
                 if let Some(expected) = expected_destination {
                     expected.ensure_revision(Some(existing_revision.revision_no))?;
                 }
-                let binding = self.view().source_binding(existing).await?;
+                let binding = self.view().source_binding(existing)?;
                 self.commit
                     .replace_file(binding, &revision.content_ref, None)
                     .await
@@ -301,7 +299,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
         else {
             return Ok(());
         };
-        let actual = self.view().current_revision_no(existing.inode_id).await?;
-        expected.ensure_revision(actual)
+        let actual = self.view().latest_revision(existing).await?;
+        expected.ensure_revision(actual.map(|revision| revision.revision_no))
     }
 }

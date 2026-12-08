@@ -197,9 +197,9 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
             .resolve_authorized_target(Target::Inode(inode_id), AccessRight::Write.into())
             .await?;
         target.ensure_file()?;
-        let actual = self.view().current_revision_no(inode_id).await?;
-        expected.ensure_revision(actual)?;
-        let binding = self.view().source_binding(target.resolved()).await?;
+        let actual = self.view().latest_revision(target.resolved()).await?;
+        expected.ensure_revision(actual.map(|revision| revision.revision_no))?;
+        let binding = self.view().source_binding(target.resolved())?;
         self.commit.replace_file(binding, &content_ref, None).await
     }
 
@@ -239,14 +239,13 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                 ensure_file(&existing, absolute_path.as_str())?;
                 let revision = self
                     .view()
-                    .metadata
-                    .latest_revision_head(existing.inode_id)
+                    .latest_revision(&existing)
                     .await?
                     .ok_or_else(|| CoreError::PathNotFound(absolute_path.as_str().to_owned()))?;
                 if let Some(expected) = expected_file_state {
                     expected.ensure_revision(Some(revision.revision_no))?;
                 }
-                let binding = self.view().source_binding(&existing).await?;
+                let binding = self.view().source_binding(&existing)?;
                 return self.commit.replace_file(binding, &content_ref, None).await;
             }
             VisiblePathWalk::Found(existing) => {
