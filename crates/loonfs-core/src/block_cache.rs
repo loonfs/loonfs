@@ -220,12 +220,14 @@ impl<K: DecodedBlockKey, V: DecodedBlock> DecodedBlockCache<K, V> {
     /// Returns the value under `cache_key`, or loads it with `load` and
     /// caches it.
     ///
-    /// Concurrent callers of one key share one load, so a caller that
-    /// arrives while a load is in flight takes the value of that load and
-    /// records no lookup. A load that fails shares nothing, and the next
-    /// caller loads again. A load during which an invalidation or an
-    /// eviction dropped the key caches nothing, and returns its value to its
-    /// callers uncached.
+    /// A caller that finds the value in the cache returns it without waiting
+    /// for a load of the key in flight, because the value under the key of
+    /// an immutable object can't change. Concurrent callers of a missing key
+    /// share one load, so a caller that arrives while a load is in flight
+    /// takes the value of that load and records no lookup. A load that fails
+    /// shares nothing, and the next caller loads again. A load during which
+    /// an invalidation or an eviction dropped the key caches nothing, and
+    /// returns its value to its callers uncached.
     pub async fn get_or_load<E, F, Fut>(&self, cache_key: &K, load: F) -> Result<V, E>
     where
         F: FnOnce() -> Fut,
@@ -250,6 +252,10 @@ impl<K: DecodedBlockKey, V: DecodedBlock> DecodedBlockCache<K, V> {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<V, E>>,
     {
+        if let Some(value) = self.find_hit(cache_key) {
+            hit(&value);
+            return Ok(value);
+        }
         let guard = self.join(cache_key);
         guard
             .join()
@@ -358,18 +364,29 @@ impl<K: DecodedBlockKey, V: DecodedBlock> DecodedBlockCache<K, V> {
     ///
     /// A disabled cache returns `None` and records neither a hit nor a miss.
     pub fn get(&self, key: &K) -> Option<V> {
+        let value = self.find_hit(key);
+        if value.is_none() {
+            self.record_miss();
+        }
+        value
+    }
+
+    /// Returns the value under `key`, marks it recently used, and records a
+    /// hit, or returns `None` and records nothing.
+    ///
+    /// [`Self::get_or_load_with_hit`] looks here before it joins the key's
+    /// load, and a lookup that misses records its miss when it looks again
+    /// with [`Self::get`] under the key's in-flight entry, so it records one
+    /// miss.
+    fn find_hit(&self, key: &K) -> Option<V> {
         if self.disabled() {
             return None;
         }
         let mut inner = self.lock();
-        let Some((key, block)) = inner
+        let (key, block) = inner
             .entries
             .get_key_value(key)
-            .map(|(key, slot)| (Arc::clone(key), slot.block.clone()))
-        else {
-            self.stats.misses.fetch_add(1, Ordering::Relaxed);
-            return None;
-        };
+            .map(|(key, slot)| (Arc::clone(key), slot.block.clone()))?;
         inner.touch(&key);
         self.stats.hits.fetch_add(1, Ordering::Relaxed);
         Some(block)
@@ -823,7 +840,7 @@ mod tests {
     };
     use crate::heap_bytes::HeapBytes;
     use bytes::Bytes;
-    use futures::poll;
+    use futures::{poll, FutureExt};
     use loonfs_objectstore::local_fs_store::LocalFsStore;
     use loonfs_objectstore::ObjectStore;
     use loonfs_objectstore::ObjectStoreExtension;
@@ -927,6 +944,37 @@ mod tests {
             assert_eq!(cache.stats().misses - misses, waiter_misses);
             assert_eq!(cache.in_flight_len(), 0);
         }
+    }
+
+    /// Checks that a lookup of a cached key returns the value on its first
+    /// poll and records one hit, however many lookups the task has run
+    /// without yielding, and that the load of a missing key records one
+    /// miss.
+    ///
+    /// A lookup that waited for the lock of the key's in-flight entry would
+    /// spend the task's cooperative budget (128 operations between yields),
+    /// and past that budget it would return pending even though no other
+    /// caller had the lock.
+    #[tokio::test]
+    async fn a_cached_value_is_returned_without_waiting() {
+        const LOOKUPS: usize = 4_096;
+        let cache = DecodedBlockCache::new(DecodedBlockCacheConfig::new(1_024));
+        let key = "a".to_owned();
+        let loaded = cache
+            .get_or_load(&key, || async { Ok::<_, String>(Block(7)) })
+            .await;
+        assert_eq!(loaded.expect("the load").0, 7);
+        for lookup in 0..LOOKUPS {
+            let found = cache
+                .get_or_load(&key, || async {
+                    Err::<Block, _>("a cached key loads nothing".to_owned())
+                })
+                .now_or_never()
+                .unwrap_or_else(|| panic!("lookup {lookup} returned pending"));
+            assert_eq!(found.expect("the cached value").0, 7);
+        }
+        let stats = cache.stats();
+        assert_eq!((stats.hits, stats.misses), (LOOKUPS, 1));
     }
 
     /// Checks that a load during which an invalidation or an eviction drops
