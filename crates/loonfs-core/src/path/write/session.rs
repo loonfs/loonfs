@@ -86,7 +86,10 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
         authorizer: Authorizer<'_>,
         semantic_identity: CommitFingerprint,
     ) -> Result<CommitPlan> {
-        let base_view = self.base_view.with_durable_cache(&self.durable_cache);
+        let base_view = self
+            .base_view
+            .with_durable_cache(&self.durable_cache)
+            .with_loaded_rows(candidate.loaded_rows());
         let pre_state = base_view.with_overlay(None, &self.accepted_rows, self.head.seq);
         if let Some(merge) = candidate.merge() {
             ensure_merge_is_admissible(&pre_state, &self.head, merge).await?;

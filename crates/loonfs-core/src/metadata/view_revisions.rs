@@ -75,15 +75,23 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         inode_id: InodeId,
         blocks_per_refill: BlocksPerRefill,
     ) -> Result<Option<RevisionRecord>> {
+        let manifest = self
+            .manifest_answer(
+                |answers| &mut answers.revisions,
+                inode_id,
+                move || {
+                    manifest_index::latest_revision_by_inode(
+                        self.manifest_segments(),
+                        inode_id,
+                        self.visible_seq(),
+                        blocks_per_refill,
+                    )
+                },
+            )
+            .await?;
         Ok(newest(
             self.row_latest_revision_by_inode(inode_id),
-            manifest_index::latest_revision_by_inode(
-                self.manifest_segments(),
-                inode_id,
-                self.visible_seq(),
-                blocks_per_refill,
-            )
-            .await?,
+            manifest,
             revision_order_key,
         ))
     }

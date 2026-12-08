@@ -144,7 +144,9 @@ async fn commit_through_the_stale_session(
 /// session reads the manifest first. After the retirement the collection has
 /// deleted the manifest, so the read finds nothing and the session reads the
 /// boundary instead of putting. Before the retirement the manifest is there,
-/// and the session puts as it does with the manifest cached.
+/// and the session puts as it does with the manifest cached. With the
+/// manifest evicted, the caller's load of the commit's rows, before the
+/// commit is queued, reads the manifest as the session does.
 #[tokio::test]
 async fn a_commit_through_a_session_older_than_the_deletion_is_refused_after_retirement() {
     for stage in [Stage::Deleted, Stage::Retired] {
@@ -166,6 +168,14 @@ async fn a_commit_through_a_session_older_than_the_deletion_is_refused_after_ret
                 Vec::new()
             } else {
                 vec![line("get {ns} MetadataManifest 00000000000000000003")]
+            };
+            // The caller's load reads the evicted manifest too, and after
+            // the retirement it reads the boundary twice to find the
+            // manifest gone, as the session's load then does.
+            let caller_load = match stage {
+                _ if cached => Vec::new(),
+                Stage::Deleted => load.clone(),
+                Stage::Retired => [load.clone(), vec![line("get {ns} Boundary"); 2]].concat(),
             };
             // Before retirement, the tombstone records the deleting runtime's
             // writer epoch, so the session's writer anchor returns
@@ -198,7 +208,11 @@ async fn a_commit_through_a_session_older_than_the_deletion_is_refused_after_ret
                 Err(expected),
                 "{stage:?}, cached={cached}"
             );
-            assert_eq!(lines, [load, rest].concat(), "{stage:?}, cached={cached}");
+            assert_eq!(
+                lines,
+                [caller_load, load, rest].concat(),
+                "{stage:?}, cached={cached}"
+            );
         }
     }
 }

@@ -171,6 +171,15 @@ impl ExecutionBudget {
         self.inner.admission.grow_merge_reservation(from, to)
     }
 
+    /// Grows an admitted request's charge to the byte total from `from`
+    /// bytes to `to` bytes. A growth past the byte total is refused, so the
+    /// change is [`AdmissionChange::Rejected`] and the totals stay as they
+    /// were. Pass an admitted change to [`Self::report_admission`] once the
+    /// caller has unlocked every lock.
+    pub(crate) fn grow_request_charge(&self, from: usize, to: usize) -> AdmissionChange {
+        self.inner.admission.grow_request_charge(from, to)
+    }
+
     /// Returns what [`Self::charge_admission`] charged, once the request's
     /// work settles. Pass the change to [`Self::report_admission`] once the
     /// caller has unlocked every lock.
@@ -204,6 +213,12 @@ impl ExecutionBudget {
 
     pub(crate) async fn read_permit(&self) -> BudgetPermit<'_> {
         self.inner.reads.acquire().await
+    }
+
+    /// Takes a read permit if one is free now, and otherwise returns `None`
+    /// without waiting.
+    pub(crate) fn try_read_permit(&self) -> Option<BudgetPermit<'_>> {
+        self.inner.reads.try_acquire()
     }
 
     /// Waits for a read permit, as [`Self::read_permit`] does, in a form
@@ -562,6 +577,16 @@ impl AdmittedTotals {
             return AdmissionChange::MergeAllowanceInUse;
         }
         admitted.merge_bytes = others + to;
+        AdmissionChange::Admitted(*admitted)
+    }
+
+    fn grow_request_charge(&self, from: usize, to: usize) -> AdmissionChange {
+        let mut admitted = self.lock();
+        let others = admitted.bytes - from;
+        if to > self.max_bytes.get().saturating_sub(others) {
+            return AdmissionChange::Rejected;
+        }
+        admitted.bytes = others + to;
         AdmissionChange::Admitted(*admitted)
     }
 

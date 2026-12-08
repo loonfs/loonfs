@@ -7,6 +7,7 @@ use super::{NamespacePublisher, NamespacePublisherState};
 use crate::publish::CommitCandidate;
 use crate::trace::phase_event;
 use crate::{CoreError, Result};
+use futures::future::BoxFuture;
 use loonfs_core::commit::CommitFingerprint;
 use loonfs_core::publish::WalPublishError;
 use loonfs_core::Phase;
@@ -92,16 +93,65 @@ pub(super) struct AdmittedSubmission {
 }
 
 impl NamespacePublisher {
-    /// Admits the candidate before awaiting its result.
+    /// Admits the candidate, loads the rows that its plan reads first, and
+    /// queues it before awaiting its result.
     ///
-    /// Once the candidate enters the queue, cancelling the caller only drops
-    /// result delivery; the worker still owns and publishes the request.
+    /// The rows that the load kept are charged to the candidate's admission
+    /// for as long as the admission lasts. When the namespace's byte limit or
+    /// the budget's byte total has no room for them, the rows are dropped
+    /// and the candidate is queued without rows, as a candidate whose caller
+    /// found no free read permit is.
+    ///
+    /// Cancelling the caller during the load queues nothing and releases
+    /// the admission. Once the candidate enters the queue, cancelling the
+    /// caller only drops result delivery; the worker still owns and publishes
+    /// the request.
     pub(super) async fn submit_candidate(&self, candidate: CommitCandidate) -> Result<Commit> {
         drop(self.admitted_session(&self.lock_state())?);
         let candidate = PreparedCandidate::new(candidate);
         let permit = self.acquire_candidate(&candidate)?;
         PublicationAdmission::validate_candidate(&candidate)?;
+        self.load_rows(&candidate.candidate).await;
+        let rows = candidate.candidate.loaded_rows();
+        if !permit.grow_request(rows.bytes()) {
+            rows.clear();
+        }
         self.submit_admitted(candidate, &permit).await
+    }
+
+    /// Loads the manifest rows that planning `candidate` reads first, at the
+    /// session's position, into the candidate, so that the worker's plan
+    /// doesn't read them (see [`loonfs_core::NamespaceEngine::load_commit_rows`]).
+    ///
+    /// The load runs under a read permit that is free now, and a candidate
+    /// is queued without rows when none is, or when the session keeps no
+    /// position. It never waits for a permit, because a caller that keeps a
+    /// read view keeps a permit, and a commit through that caller would then
+    /// wait for the permit that it keeps. The permit is returned before the
+    /// candidate is queued.
+    ///
+    /// The load is a `BoxFuture`, so a commit's future holds the load behind
+    /// one pointer, not the read path's futures, and the compiler proves the
+    /// read path `Send` here, not in each caller that spawns a commit.
+    fn load_rows<'a>(&'a self, candidate: &'a CommitCandidate) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let runtime_core = &self.context.runtime_core;
+            let Some(_permit) = runtime_core.execution_budget().try_read_permit() else {
+                return;
+            };
+            let Some(position) = self.current_position() else {
+                return;
+            };
+            let Ok(context) =
+                runtime_core.read_context(position.basis(), Some(Arc::clone(position.tail())))
+            else {
+                return;
+            };
+            runtime_core
+                .reader_engine(&self.namespace_id)
+                .load_commit_rows(&context, candidate)
+                .await;
+        })
     }
 
     /// Admits the request before awaiting its result.

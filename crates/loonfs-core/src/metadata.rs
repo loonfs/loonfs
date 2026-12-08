@@ -9,6 +9,7 @@ mod apply;
 mod children_page;
 mod durable_cache;
 mod indexes;
+mod loaded_rows;
 pub(crate) mod manifest_index;
 mod manifest_tail_combiner;
 mod queries;
@@ -32,6 +33,7 @@ pub use loonfs_types::format::manifest::{
 
 pub(crate) use self::children_page::VisibleChildEntry;
 pub(crate) use self::durable_cache::DurableVisibilityCache;
+pub use self::loaded_rows::LoadedRows;
 /// Newest-event-wins tombstone selection used by differential tests.
 #[cfg(test)]
 pub(crate) use self::rows::hiding_tombstone_from_records;

@@ -448,6 +448,17 @@ async fn wait_for_queued_candidates(publisher: &NamespacePublisher, expected: us
     }
 }
 
+/// Returns the weight of the loaded rows that the queued candidates keep.
+/// Their admissions are charged this weight beside their own estimates.
+fn queued_rows_bytes(publisher: &NamespacePublisher) -> usize {
+    publisher_state(publisher)
+        .queue
+        .iter()
+        .flat_map(|batch| &batch.candidates)
+        .map(|queued| queued.candidate.loaded_rows().bytes())
+        .sum()
+}
+
 async fn wait_for_fold_waiters(writer: &crate::LoonFs<crate::Writable>, expected: usize) {
     bounded(Duration::from_secs(10), async {
         while writer.execution_budget().stats().folds_waiting != expected {
@@ -3958,6 +3969,7 @@ async fn current_manifest_no(
 }
 
 mod basis_publications;
+mod caller_loads;
 mod deletion;
 mod fenced_session;
 mod head_positions;

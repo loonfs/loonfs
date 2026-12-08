@@ -68,6 +68,17 @@ impl Permits {
         permit
     }
 
+    /// Takes a permit if one is free now, and otherwise returns `None`
+    /// without waiting.
+    pub fn try_acquire(&self) -> Option<BudgetPermit<'_>> {
+        let acquired = self.permits.try_acquire().ok()?;
+        self.update(|counts| counts.running += 1);
+        Some(BudgetPermit {
+            permits: self,
+            permit: Some(acquired),
+        })
+    }
+
     /// Waits for a permit, as [`Self::acquire`] does, and returns it in a
     /// form that keeps these permits alive, so it can outlive the borrow
     /// and be shared.

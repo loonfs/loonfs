@@ -233,7 +233,9 @@ pub(super) struct AdmissionPermit {
     admission: Arc<PublicationAdmission>,
     namespace_id: NamespaceId,
     /// What the request is charged, to its namespace's limits and to the
-    /// budget's totals alike.
+    /// budget's totals alike. A merge's reservation grows as the merge
+    /// plans, and a request's charge includes the rows that its caller's
+    /// load kept, until the permit is dropped.
     charge: Mutex<AdmissionCharge>,
 }
 
@@ -247,6 +249,60 @@ impl AdmissionPermit {
             peak_per_planned_byte: MERGE_PEAK_PER_PLANNED_BYTE,
             reservation: Arc::clone(self) as Arc<dyn MergeReservation>,
         }
+    }
+
+    /// Grows the charge of the request that this permit admits by
+    /// `loaded_bytes`, the weight of the rows that the request's caller
+    /// loaded, and returns whether the namespace's byte limit and the
+    /// budget's byte total had room for them. A growth without room charges
+    /// nothing, and the request isn't refused, so the refusal counter doesn't
+    /// record it.
+    pub(super) fn grow_request(&self, loaded_bytes: usize) -> bool {
+        if loaded_bytes == 0 {
+            return true;
+        }
+        let change = {
+            let mut namespaces = self.admission.lock_namespaces();
+            let mut charge = self
+                .charge
+                .lock()
+                .expect("the admission charge lock should not be poisoned");
+            assert!(
+                matches!(*charge, AdmissionCharge::Request { .. }),
+                "only a request's permit should grow by its loaded rows"
+            );
+            let namespace = namespaces
+                .get_mut(&self.namespace_id)
+                .expect("an admitted request's namespace should be charged");
+            if loaded_bytes
+                > self
+                    .admission
+                    .limits
+                    .max_estimated_bytes_per_namespace
+                    .get()
+                    .saturating_sub(namespace.estimated_bytes)
+            {
+                return false;
+            }
+            let estimated_bytes = charge.estimated_bytes();
+            let grown_bytes = estimated_bytes + loaded_bytes;
+            let change = self
+                .admission
+                .budget
+                .grow_request_charge(estimated_bytes, grown_bytes);
+            if matches!(change, AdmissionChange::Admitted(_)) {
+                namespace.estimated_bytes += loaded_bytes;
+                *charge = AdmissionCharge::Request {
+                    estimated_bytes: grown_bytes,
+                };
+            }
+            change
+        };
+        let grown = matches!(change, AdmissionChange::Admitted(_));
+        if grown {
+            self.admission.budget.report_admission(change);
+        }
+        grown
     }
 }
 

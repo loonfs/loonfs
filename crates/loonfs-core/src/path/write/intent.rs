@@ -1,5 +1,7 @@
 //! [`CommitIntent`]: the one filesystem commit language, before planning.
 
+use super::publish_path_planning::Target;
+use loonfs_types::options::RestoreDeletedDestination;
 use loonfs_types::{ActorId, CommitId, CommitPrecondition, Subject};
 
 /// The operation language a commit is written in, owned by `loonfs-types` and
@@ -75,5 +77,98 @@ impl CommitIntent {
             operations: vec![operation],
             preconditions: Vec::new(),
         }
+    }
+}
+
+impl CommitIntent {
+    /// Returns each path and inode that the request's preconditions and
+    /// operations refer to, whose resolution the request's load reads before
+    /// the request is queued (see [`super::load_commit_rows`]).
+    ///
+    /// The deleted inode of a restore isn't a target, because no resolution
+    /// finds it, and neither is the parent and name that the deletion
+    /// recorded.
+    pub(super) fn named_targets(&self) -> Vec<Target<'_>> {
+        let mut targets = Vec::new();
+        for precondition in &self.preconditions {
+            match precondition {
+                CommitPrecondition::NamespaceHead { .. } => {}
+                CommitPrecondition::PathBinding { path, .. }
+                | CommitPrecondition::PathAbsence { path } => {
+                    targets.push(Target::path(path, None))
+                }
+                CommitPrecondition::FileRevision { inode_id, .. }
+                | CommitPrecondition::InodeBinding { inode_id, .. }
+                | CommitPrecondition::AttributesRevision { inode_id, .. }
+                | CommitPrecondition::AccessRevision { inode_id, .. }
+                | CommitPrecondition::NameAbsence {
+                    parent_inode_id: inode_id,
+                    ..
+                } => targets.push(Target::Inode(*inode_id)),
+            }
+        }
+        for operation in &self.operations {
+            match operation {
+                FilesystemOperation::CreateDirectory { path, .. }
+                | FilesystemOperation::PutFile { path, .. }
+                | FilesystemOperation::AppendFile { path, .. }
+                | FilesystemOperation::DeletePath { path, .. }
+                | FilesystemOperation::RestoreRevision { path, .. }
+                | FilesystemOperation::UpdateAttributes { path, .. }
+                | FilesystemOperation::UpdateAccess { path, .. } => {
+                    targets.push(Target::path(path, None));
+                }
+                FilesystemOperation::CreateDirectoryByInode {
+                    parent_inode_id: inode_id,
+                    ..
+                }
+                | FilesystemOperation::CreateFileByInode {
+                    parent_inode_id: inode_id,
+                    ..
+                }
+                | FilesystemOperation::PutFileRevisionByInode { inode_id, .. }
+                | FilesystemOperation::AppendFileByInode { inode_id, .. }
+                | FilesystemOperation::DeleteByInode { inode_id, .. }
+                | FilesystemOperation::RestoreRevisionByInode { inode_id, .. }
+                | FilesystemOperation::UpdateAttributesByInode { inode_id, .. }
+                | FilesystemOperation::UpdateAccessByInode { inode_id, .. } => {
+                    targets.push(Target::Inode(*inode_id));
+                }
+                FilesystemOperation::MovePath {
+                    source_path,
+                    destination_path,
+                    ..
+                }
+                | FilesystemOperation::CopyPath {
+                    source_path,
+                    destination_path,
+                    ..
+                } => {
+                    targets.push(Target::path(source_path, None));
+                    targets.push(Target::path(destination_path, None));
+                }
+                FilesystemOperation::MoveByInode {
+                    inode_id,
+                    destination_parent_inode_id,
+                    ..
+                }
+                | FilesystemOperation::CopyByInode {
+                    inode_id,
+                    destination_parent_inode_id,
+                    ..
+                } => {
+                    targets.push(Target::Inode(*inode_id));
+                    targets.push(Target::Inode(*destination_parent_inode_id));
+                }
+                FilesystemOperation::RestoreDeleted { destination, .. } => match destination {
+                    RestoreDeletedDestination::Recorded => {}
+                    RestoreDeletedDestination::Path(path) => targets.push(Target::path(path, None)),
+                    RestoreDeletedDestination::Name {
+                        parent_inode_id, ..
+                    } => targets.push(Target::Inode(*parent_inode_id)),
+                },
+            }
+        }
+        targets
     }
 }
