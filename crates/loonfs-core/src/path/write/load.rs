@@ -32,15 +32,14 @@ pub(crate) async fn load_commit_rows<S: ObjectStore + ?Sized>(
     view: MetadataView<'_, '_, S>,
     candidate: &CommitCandidate,
 ) {
-    let view = view.with_loaded_rows(candidate.loaded_rows());
-    let resolutions: Vec<_> = candidate
-        .intent()
-        .named_targets()
-        .into_iter()
-        .map(|target| resolve(view, target))
-        .collect();
-    let mut resolutions =
-        futures::stream::iter(resolutions).buffer_unordered(STORE_READS_IN_FLIGHT);
+    let view = view.with_rows_to_load(candidate.loaded_rows());
+    let targets = candidate.intent().named_targets();
+    // The closure takes an index, not a `Target`, because the compiler can't
+    // prove that the caller's boxed load is `Send` when the closure's
+    // argument has a lifetime.
+    let mut resolutions = futures::stream::iter(0..targets.len())
+        .map(|index| resolve(view, targets[index]))
+        .buffer_unordered(STORE_READS_IN_FLIGHT);
     while resolutions.next().await.is_some() {}
 }
 
@@ -312,8 +311,8 @@ mod tests {
 
     /// Rows loaded at one manifest answer nothing after a fold publishes
     /// the next, so the plan reads the new manifest's segments and plans as
-    /// it would without the rows, and the rows then keep only the new
-    /// manifest's answers.
+    /// it would without the rows, and the plan leaves the rows as the load
+    /// kept them.
     #[tokio::test]
     async fn rows_of_a_replaced_manifest_answer_nothing() {
         let (_directory, store, namespace_id) = folded_namespace().await;
@@ -329,6 +328,7 @@ mod tests {
         };
         let loaded = replace();
         load(&store, &namespace_id, &loaded).await;
+        let kept = loaded.loaded_rows().clone();
         let fixture = fixture(&store, &namespace_id);
         fixture
             .write_file_bytes("/docs/b.txt", b"b", None)
@@ -339,16 +339,31 @@ mod tests {
 
         let (with_rows, reads) = plan(&store, &namespace_id, &loaded).await;
         assert!(resolution_reads(&reads, &segments) > 0, "{reads:?}");
-        let unloaded = replace();
-        let (without_rows, _) = plan(&store, &namespace_id, &unloaded).await;
+        let (without_rows, _) = plan(&store, &namespace_id, &replace()).await;
         assert_eq!(with_rows, without_rows);
         assert!(with_rows.is_ok());
-        let new_answers = unloaded.loaded_rows().bytes();
-        assert!(
-            0 < new_answers && loaded.loaded_rows().bytes() <= new_answers,
-            "{} > {new_answers}",
-            loaded.loaded_rows().bytes()
+        assert_eq!(*loaded.loaded_rows(), kept);
+    }
+
+    /// A plan keeps none of the answers that it reads, so a request planned
+    /// without a load still has no rows after its plan.
+    #[tokio::test]
+    async fn a_plan_keeps_no_rows() {
+        let (_directory, store, namespace_id) = folded_namespace().await;
+        let segments = resolution_segments(&store, &namespace_id).await;
+        let content_ref = staged(&store, &namespace_id).await;
+        let unloaded = put(
+            "replace",
+            "/docs/a.txt",
+            &content_ref,
+            DestinationBehavior::Replace,
+            None,
         );
+
+        let (planned, reads) = plan(&store, &namespace_id, &unloaded).await;
+        assert!(planned.is_ok(), "{planned:?}");
+        assert!(resolution_reads(&reads, &segments) > 0, "{reads:?}");
+        assert_eq!(unloaded.loaded_rows().bytes(), 0);
     }
 
     /// A commit in the WAL tail after the load is composed on top of the

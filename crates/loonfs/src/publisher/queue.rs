@@ -96,6 +96,12 @@ impl NamespacePublisher {
     /// Admits the candidate, loads the rows that its plan reads first, and
     /// queues it before awaiting its result.
     ///
+    /// The rows that the load kept are charged to the candidate's admission
+    /// for as long as the admission lasts. When the namespace's byte limit or
+    /// the budget's byte total has no room for them, the rows are dropped
+    /// and the candidate is queued without rows, as a candidate whose caller
+    /// found no free read permit is.
+    ///
     /// Cancelling the caller during the load queues nothing and releases
     /// the admission. Once the candidate enters the queue, cancelling the
     /// caller only drops result delivery; the worker still owns and publishes
@@ -106,6 +112,10 @@ impl NamespacePublisher {
         let permit = self.acquire_candidate(&candidate)?;
         PublicationAdmission::validate_candidate(&candidate)?;
         self.load_rows(&candidate.candidate).await;
+        let rows = candidate.candidate.loaded_rows();
+        if !permit.grow_request(rows.bytes()) {
+            rows.clear();
+        }
         self.submit_admitted(candidate, &permit).await
     }
 

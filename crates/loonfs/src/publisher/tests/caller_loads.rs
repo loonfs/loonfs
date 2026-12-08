@@ -1,6 +1,7 @@
 //! A commit's caller loads the rows that the commit's plan reads first,
 //! before the commit is queued, under a read permit that is free at once.
 
+use super::super::admission::estimated_admission_bytes;
 use super::*;
 use loonfs_types::format::manifest::MetadataRowFamily;
 use std::collections::BTreeSet;
@@ -199,4 +200,106 @@ async fn a_commit_dropped_during_its_load_is_never_queued() {
     );
     let file = namespace.read_file("/a.txt").await.expect("read");
     assert_eq!(file.bytes, b"queued");
+}
+
+/// Returns a commit that creates the directory `/b`, and the bytes that
+/// admission charges for the commit before its load.
+fn create_b() -> (CommitCandidate, usize) {
+    let candidate = CommitCandidate::new(create_directory_request("create-b", "b"));
+    let charge = estimated_admission_bytes(&namespace_id(), candidate.estimated_retained_bytes());
+    (candidate, charge)
+}
+
+/// Waits until every admission of the writer is refunded.
+async fn wait_for_refunds(writer: &crate::LoonFs<crate::Writable>) {
+    bounded(Duration::from_secs(10), async {
+        while writer.execution_budget().stats().admitted_requests != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("every admission is refunded");
+}
+
+/// A commit is charged the rows that its caller's load kept, beside its own
+/// estimate, to its namespace and to the budget, and the refund after the
+/// commit publishes returns both charges.
+#[tokio::test]
+async fn a_commit_is_charged_its_loaded_rows_until_it_publishes() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let (writer, namespace) = folded_writer(store, ExecutionBudget::default()).await;
+    let publisher = namespace.session().publisher.clone();
+    let (candidate, charge) = create_b();
+    let permits = hold_every_publication_permit(&writer).await;
+    let create = tokio::spawn({
+        let publisher = publisher.clone();
+        async move { publisher.submit_candidate(candidate).await }
+    });
+    bounded(
+        Duration::from_secs(10),
+        wait_for_queued_candidates(&publisher, 1),
+    )
+    .await
+    .expect("the commit is queued");
+    let rows = queued_rows_bytes(&publisher);
+    assert!(rows > 0, "the load keeps rows");
+    assert_eq!(
+        publisher.context.admission.namespace_usage(&namespace_id()),
+        (1, charge + rows)
+    );
+    let stats = writer.execution_budget().stats();
+    assert_eq!(
+        (stats.admitted_requests, stats.admitted_bytes),
+        (1, charge + rows)
+    );
+    drop(permits);
+    create.await.expect("task").expect("create");
+    wait_for_refunds(&writer).await;
+    assert_eq!(
+        publisher.context.admission.namespace_usage(&namespace_id()),
+        (0, 0)
+    );
+    assert_eq!(writer.execution_budget().stats().admitted_bytes, 0);
+}
+
+/// A commit whose namespace has room for the commit's own estimate and none
+/// for the rows that its caller's load kept is queued without the rows,
+/// is charged its own estimate, and commits.
+#[tokio::test]
+async fn a_commit_without_room_for_its_rows_is_queued_without_them() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let (writer, namespace) = folded_writer(store, ExecutionBudget::default()).await;
+    let publisher = namespace.session().publisher.clone();
+    let admission = &publisher.context.admission;
+    let (candidate, charge) = create_b();
+    let max_bytes = crate::PublicationPolicy::default()
+        .max_estimated_bytes_per_namespace
+        .get();
+    let others = admission
+        .acquire(
+            &namespace_id(),
+            max_bytes - charge - estimated_admission_bytes(&namespace_id(), 0),
+        )
+        .expect("a request that leaves room for the commit's estimate");
+    let permits = hold_every_publication_permit(&writer).await;
+    let create = tokio::spawn({
+        let publisher = publisher.clone();
+        async move { publisher.submit_candidate(candidate).await }
+    });
+    bounded(
+        Duration::from_secs(10),
+        wait_for_queued_candidates(&publisher, 1),
+    )
+    .await
+    .expect("the commit is queued");
+    assert_eq!(queued_rows_bytes(&publisher), 0);
+    assert_eq!(admission.namespace_usage(&namespace_id()), (2, max_bytes));
+    drop(others);
+    drop(permits);
+    create.await.expect("task").expect("create");
+    namespace.stat("/b").await.expect("the directory exists");
+    wait_for_refunds(&writer).await;
+    assert_eq!(admission.namespace_usage(&namespace_id()), (0, 0));
 }

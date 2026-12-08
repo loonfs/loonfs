@@ -771,7 +771,8 @@ async fn retained_receipts_answer_retries_when_content_writes_fail() {
 
 /// Checks that a commit whose inline value stays inline is charged, while it
 /// waits in the queue, the admission bytes of its own weight, which counts the
-/// inline vector's capacity as well as its values.
+/// inline vector's capacity as well as its values, and of the rows that its
+/// caller's load kept.
 #[tokio::test]
 async fn a_commit_whose_values_stay_inline_is_charged_its_own_weight() {
     let (_directory, _store, writer, namespace, namespace_writer) =
@@ -805,6 +806,7 @@ async fn a_commit_whose_values_stay_inline_is_charged_its_own_weight() {
         )
         .await
         .expect("the inline commit is queued");
+        let expected = expected + queued_rows_bytes(&publisher);
         assert_eq!(
             publisher.context.admission.namespace_usage(&namespace),
             (1, expected)

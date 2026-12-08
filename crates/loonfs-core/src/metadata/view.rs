@@ -34,7 +34,22 @@ pub(crate) struct MetadataSourceStack<'a, 'store, S: ObjectStore + ?Sized> {
     wal_tail: Option<&'a ProjectedWalTail>,
     manifest: &'a VerifiedMetadataSegments<'store, S>,
     durable_cache: Option<&'a DurableVisibilityCache>,
-    loaded_rows: Option<&'a LoadedRows>,
+    loaded_rows: LoadedRowsUse<'a>,
+}
+
+/// The use that a view makes of a request's loaded rows (see [`LoadedRows`]).
+#[derive(Clone, Copy)]
+enum LoadedRowsUse<'a> {
+    /// The view has no loaded rows.
+    NoRows,
+    /// A manifest lookup through the view uses the rows' answer for its key
+    /// when the rows have one, and the view keeps nothing in the rows. A
+    /// request's plan reads its rows this way.
+    Read(&'a LoadedRows),
+    /// A manifest lookup through the view uses the rows' answer for its key
+    /// when the rows have one, and otherwise keeps the answer that it reads
+    /// in the rows. A request's load fills its rows this way.
+    Fill(&'a LoadedRows),
 }
 
 pub(crate) struct MetadataView<'a, 'store, S: ObjectStore + ?Sized> {
@@ -88,7 +103,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                 wal_tail: Some(base),
                 manifest,
                 durable_cache: None,
-                loaded_rows: None,
+                loaded_rows: LoadedRowsUse::NoRows,
             },
         }
     }
@@ -110,7 +125,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                 wal_tail: Some(wal_tail),
                 manifest: segments,
                 durable_cache: None,
-                loaded_rows: None,
+                loaded_rows: LoadedRowsUse::NoRows,
             },
         }
     }
@@ -133,7 +148,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                 wal_tail: None,
                 manifest: segments,
                 durable_cache: None,
-                loaded_rows: None,
+                loaded_rows: LoadedRowsUse::NoRows,
             },
         }
     }
@@ -178,7 +193,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                 wal_tail: self.sources.wal_tail,
                 manifest: self.sources.manifest,
                 durable_cache: None,
-                loaded_rows: None,
+                loaded_rows: LoadedRowsUse::NoRows,
             },
         }
     }
@@ -212,44 +227,68 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         self
     }
 
-    /// Attaches a request's loaded rows, which answer the manifest lookups
-    /// that the rows have an answer for, and keep the answers of the others
-    /// (see [`LoadedRows`]).
+    /// Attaches a request's loaded rows for the request's plan. A manifest
+    /// lookup through the view uses the rows' answer for its key when the
+    /// rows have one, and the view keeps nothing in the rows (see
+    /// [`LoadedRows`]).
     pub(crate) fn with_loaded_rows(
-        mut self,
+        self,
         loaded_rows: &'a LoadedRows,
     ) -> MetadataView<'a, 'store, S> {
+        self.attach_loaded_rows(LoadedRowsUse::Read(loaded_rows))
+    }
+
+    /// Attaches a request's loaded rows for the request's load. A manifest
+    /// lookup through the view uses the rows' answer for its key when the
+    /// rows have one, and otherwise keeps the answer that it reads in the
+    /// rows (see [`LoadedRows`]).
+    pub(crate) fn with_rows_to_load(
+        self,
+        loaded_rows: &'a LoadedRows,
+    ) -> MetadataView<'a, 'store, S> {
+        self.attach_loaded_rows(LoadedRowsUse::Fill(loaded_rows))
+    }
+
+    fn attach_loaded_rows(mut self, loaded_rows: LoadedRowsUse<'a>) -> MetadataView<'a, 'store, S> {
         assert!(
             self.visible_seq >= self.sources.manifest.manifest().payload().head_seq,
             "a view with loaded rows is at or above its manifest's head"
         );
-        self.sources.loaded_rows = Some(loaded_rows);
+        self.sources.loaded_rows = loaded_rows;
         self
     }
 
-    /// Returns the answer that the manifest's segments give for `key`: the
-    /// view's loaded answer when the view has loaded rows with one, and
-    /// otherwise the answer that `read` reads from the segments, which the
-    /// loaded rows then keep.
-    pub(super) async fn manifest_answer<K, V>(
+    /// Returns the answer for `key` in the manifest's segments. When the
+    /// view's loaded rows have the answer, the function returns it, and
+    /// otherwise it returns the answer that `read()` reads from the segments,
+    /// which a view that fills its rows keeps in them.
+    ///
+    /// The function takes a closure that makes the read, because an async
+    /// function that takes a future as an argument stores that future twice
+    /// in its own future.
+    pub(super) async fn manifest_answer<K, V, F>(
         &self,
         answers_of: AnswersOf<K, V>,
         key: K,
-        read: impl Future<Output = Result<V>>,
+        read: impl FnOnce() -> F,
     ) -> Result<V>
     where
         K: Eq + std::hash::Hash + HeapBytes,
         V: Clone + HeapBytes,
+        F: Future<Output = Result<V>>,
     {
-        let Some(loaded_rows) = self.sources.loaded_rows else {
-            return read.await;
-        };
         let manifest = self.sources.manifest.manifest();
-        if let Some(answer) = loaded_rows.answer(manifest, answers_of, &key) {
-            return Ok(answer);
+        if let LoadedRowsUse::Read(loaded_rows) | LoadedRowsUse::Fill(loaded_rows) =
+            self.sources.loaded_rows
+        {
+            if let Some(answer) = loaded_rows.answer(manifest, answers_of, &key) {
+                return Ok(answer);
+            }
         }
-        let answer = read.await?;
-        loaded_rows.keep(manifest, answers_of, key, answer.clone());
+        let answer = read().await?;
+        if let LoadedRowsUse::Fill(loaded_rows) = self.sources.loaded_rows {
+            loaded_rows.keep(manifest, answers_of, key, answer.clone());
+        }
         Ok(answer)
     }
 
@@ -464,12 +503,14 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                 .manifest_answer(
                     |answers| &mut answers.inodes,
                     inode_id,
-                    manifest_index::inode_at_seq(
-                        self.manifest_segments(),
-                        inode_id,
-                        self.visible_seq(),
-                        blocks_per_refill,
-                    ),
+                    move || {
+                        manifest_index::inode_at_seq(
+                            self.manifest_segments(),
+                            inode_id,
+                            self.visible_seq(),
+                            blocks_per_refill,
+                        )
+                    },
                 )
                 .await?;
         }

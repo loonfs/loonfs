@@ -192,7 +192,7 @@ impl CommitCandidate {
     }
 
     /// Returns the rows that the caller's load kept for the request's plan.
-    pub(crate) fn loaded_rows(&self) -> &LoadedRows {
+    pub fn loaded_rows(&self) -> &LoadedRows {
         &self.loaded_rows
     }
 

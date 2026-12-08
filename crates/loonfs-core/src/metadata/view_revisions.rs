@@ -79,12 +79,14 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             .manifest_answer(
                 |answers| &mut answers.revisions,
                 inode_id,
-                manifest_index::latest_revision_by_inode(
-                    self.manifest_segments(),
-                    inode_id,
-                    self.visible_seq(),
-                    blocks_per_refill,
-                ),
+                move || {
+                    manifest_index::latest_revision_by_inode(
+                        self.manifest_segments(),
+                        inode_id,
+                        self.visible_seq(),
+                        blocks_per_refill,
+                    )
+                },
             )
             .await?;
         Ok(newest(

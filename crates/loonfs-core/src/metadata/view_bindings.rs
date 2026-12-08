@@ -125,12 +125,14 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             Box::pin(self.manifest_answer(
                 |answers| &mut answers.binds_for_parent_name,
                 cache_key,
-                manifest_index::direntry_bindings_for_parent_name(
-                    self.manifest_segments(),
-                    parent_inode_id,
-                    name_key,
-                    self.visible_seq(),
-                ),
+                move || {
+                    manifest_index::direntry_bindings_for_parent_name(
+                        self.manifest_segments(),
+                        parent_inode_id,
+                        name_key,
+                        self.visible_seq(),
+                    )
+                },
             )),
             MetadataState::direntry_bindings,
             |direntry| {
@@ -152,12 +154,14 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             Box::pin(self.manifest_answer(
                 |answers| &mut answers.binds_for_child,
                 child_inode_id,
-                manifest_index::direntry_bindings_for_child(
-                    self.manifest_segments(),
-                    child_inode_id,
-                    self.visible_seq(),
-                    blocks_per_refill,
-                ),
+                move || {
+                    manifest_index::direntry_bindings_for_child(
+                        self.manifest_segments(),
+                        child_inode_id,
+                        self.visible_seq(),
+                        blocks_per_refill,
+                    )
+                },
             )),
             MetadataState::direntry_bindings,
             |direntry| direntry.child_inode_id == child_inode_id && direntry.is_binding_event(),
@@ -244,12 +248,14 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                     .manifest_answer(
                         |answers| &mut answers.tombstones_for_root,
                         root_inode_id,
-                        manifest_index::newest_tombstone_for_root(
-                            segments,
-                            root_inode_id,
-                            visible_seq,
-                            blocks_per_refill,
-                        ),
+                        move || {
+                            manifest_index::newest_tombstone_for_root(
+                                segments,
+                                root_inode_id,
+                                visible_seq,
+                                blocks_per_refill,
+                            )
+                        },
                     )
                     .await?
                     .into_iter()

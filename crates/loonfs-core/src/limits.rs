@@ -118,8 +118,10 @@ pub const MAX_COLLECTION_BYTES: usize = 64 * 1024 * 1024;
 ///
 /// The request's caller loads the rows before the request is queued (see
 /// [`crate::metadata::LoadedRows`]). An answer past the limit isn't kept,
-/// and the request's plan reads that answer from the segments. A namespace's
-/// 1,024 queued requests, the default limit, keep at most 64 MiB.
+/// and the request's plan reads that answer from the segments. The rows that
+/// the load kept are charged to the request's admission, so the namespace's
+/// byte limit and the budget's byte total include them, and a request whose
+/// namespace or budget has no room for its rows is queued without them.
 pub const MAX_LOADED_ROWS_BYTES: usize = 64 * 1024;
 
 /// Maximum semantic operations in one explicit commit, bounding how long one

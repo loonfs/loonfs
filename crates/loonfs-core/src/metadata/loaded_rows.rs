@@ -19,21 +19,21 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 /// found no row is an answer too.
 ///
 /// A request starts with no answers, so its rows match no manifest. The
-/// caller's load fills them before the request is queued (see
-/// [`crate::NamespaceEngine::load_commit_rows`]), and a lookup through a view
-/// of the manifest that the rows have answers of uses the answer for its key
-/// in place of reading the segments, and keeps the answer that it reads
-/// otherwise. A manifest's segments never change, and a view at or above the
-/// manifest's head finds every one of the manifest's rows of a key, so an
-/// answer is the same for every such view of the manifest, whatever the
-/// WAL tail and the commits above it contain. The view composes those on
-/// top of the answer, as it composes them on top of the segments.
+/// caller's load fills them, through one view of one manifest, before the
+/// request is queued (see [`crate::NamespaceEngine::load_commit_rows`]).
+/// The request's plan then reads them. A lookup through a view of the same
+/// manifest uses the answer for its key in place of reading the segments,
+/// and a lookup without an answer reads the segments and keeps nothing. A
+/// manifest's segments never change, and a view at or above the manifest's
+/// head finds every one of the manifest's rows of a key, so an answer is the
+/// same for every such view of the manifest, whatever the WAL tail and the
+/// commits above it contain. The view composes those on top of the answer,
+/// as it composes them on top of the segments. A plan at a newer manifest
+/// finds no answers in the rows.
 ///
-/// The rows keep the answers of the manifest that they last kept an answer
-/// of. The writer's position only moves forward, so a plan never uses an
-/// older manifest again, and an answer of a newer manifest drops the older
-/// manifest's answers. The answers weigh at most [`MAX_LOADED_ROWS_BYTES`],
-/// and an answer past that isn't kept.
+/// The answers weigh at most [`MAX_LOADED_ROWS_BYTES`], and an answer past
+/// that isn't kept. Their weight is charged to the request's admission, for
+/// as long as the admission lasts.
 #[derive(Default)]
 pub struct LoadedRows {
     inner: Mutex<Option<ManifestAnswers>>,
@@ -77,8 +77,7 @@ impl LoadedRows {
     }
 
     /// Keeps `answer`, found for `key` in the segments of `manifest`, unless
-    /// it would take the rows past [`MAX_LOADED_ROWS_BYTES`]. The answers of
-    /// another manifest are dropped first.
+    /// it would take the rows past [`MAX_LOADED_ROWS_BYTES`].
     pub(super) fn keep<K: Eq + Hash + HeapBytes, V: HeapBytes>(
         &self,
         manifest: &NamespaceManifestEnvelope,
@@ -87,10 +86,11 @@ impl LoadedRows {
         answer: V,
     ) {
         let mut inner = self.lock();
-        let answers = match &mut *inner {
-            Some(answers) if is_manifest(&answers.manifest, manifest) => answers,
-            other => other.insert(ManifestAnswers::new(manifest)),
-        };
+        let answers = inner.get_or_insert_with(|| ManifestAnswers::new(manifest));
+        assert!(
+            is_manifest(&answers.manifest, manifest),
+            "a request's rows are loaded through one view of one manifest"
+        );
         let total = answers
             .bytes
             .saturating_add(size_of::<(K, V)>() + key.heap_bytes() + answer.heap_bytes());
@@ -99,14 +99,15 @@ impl LoadedRows {
         }
     }
 
-    /// Drops every answer, for a load that panicked.
-    pub(crate) fn clear(&self) {
+    /// Drops every answer, after a load panics or when the request's
+    /// namespace or budget has no room for the rows.
+    pub fn clear(&self) {
         *self.lock() = None;
     }
 
-    /// Returns the weight of the answers that these rows keep.
-    #[cfg(test)]
-    pub(crate) fn bytes(&self) -> usize {
+    /// Returns the weight of the answers that these rows keep. The request's
+    /// admission is charged this weight.
+    pub fn bytes(&self) -> usize {
         self.lock().as_ref().map_or(0, |answers| answers.bytes)
     }
 }
