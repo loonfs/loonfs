@@ -114,6 +114,14 @@ pub const MAX_BLOCK_MEMO_BYTES: usize = 2 * 1024 * 1024;
 /// a pool at 20 bits for each object name.
 pub const MAX_COLLECTION_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum weight of the rows that one commit request keeps from its load.
+///
+/// The request's caller loads the rows before the request is queued (see
+/// [`crate::metadata::LoadedRows`]). An answer past the limit isn't kept,
+/// and the request's plan reads that answer from the segments. A namespace's
+/// 1,024 queued requests, the default limit, keep at most 64 MiB.
+pub const MAX_LOADED_ROWS_BYTES: usize = 64 * 1024;
+
 /// Maximum semantic operations in one explicit commit, bounding how long one
 /// request can occupy the serialized publisher during planning and
 /// content writes.

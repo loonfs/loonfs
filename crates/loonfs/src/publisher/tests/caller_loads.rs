@@ -1,0 +1,202 @@
+//! A commit's caller loads the rows that the commit's plan reads first,
+//! before the commit is queued, under a read permit that is free at once.
+
+use super::*;
+use loonfs_types::format::manifest::MetadataRowFamily;
+use std::collections::BTreeSet;
+
+const NAMESPACE: &str = "loads";
+
+fn namespace_id() -> NamespaceId {
+    NamespaceId::parse(NAMESPACE).expect("valid namespace id")
+}
+
+/// Returns a writer over `store` with `budget` and no metadata segment
+/// cache, so that every segment lookup reads the store, and its namespace,
+/// whose manifest holds `/a.txt`.
+async fn folded_writer<S: ObjectStore + 'static>(
+    store: Arc<S>,
+    budget: ExecutionBudget,
+) -> (
+    crate::LoonFs<crate::Writable>,
+    crate::Namespace<crate::Writable>,
+) {
+    let writer = crate::LoonFs::builder_with_store(store, crate::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+        .execution_budget(budget)
+        .metadata_cache(MetadataCache::builder().max_segment_bytes(0).build())
+        .build()
+        .await
+        .expect("build writer")
+        .with_actor(loonfs_test_support::test_actor());
+    writer
+        .create_namespace(&namespace_id())
+        .await
+        .expect("create namespace");
+    let namespace = writer
+        .open_namespace(&namespace_id())
+        .await
+        .expect("open namespace");
+    namespace.put_file("/a.txt", b"one").await.expect("write");
+    namespace.fold_wal().await.expect("fold");
+    (writer, namespace)
+}
+
+/// Replaces `/a.txt` with `bytes`.
+async fn replace(
+    namespace: &crate::Namespace<crate::Writable>,
+    bytes: &[u8],
+) -> crate::Result<Commit> {
+    let options = crate::PutFileOptions {
+        behavior: DestinationBehavior::Replace,
+        ..crate::PutFileOptions::default()
+    };
+    namespace
+        .put_file_with_options("/a.txt", bytes, &options)
+        .await
+}
+
+/// Returns the keys of the current manifest's segments of the families
+/// that resolution reads.
+async fn resolution_segments<S: ObjectStore>(store: &S) -> BTreeSet<String> {
+    loonfs_core::test_support::namespace_store(store, &namespace_id())
+        .load_current_manifest()
+        .await
+        .expect("manifest")
+        .payload()
+        .runs
+        .iter()
+        .flat_map(|run| &run.segments)
+        .filter(|segment| {
+            matches!(
+                segment.family,
+                MetadataRowFamily::Inodes
+                    | MetadataRowFamily::DirentryBindings
+                    | MetadataRowFamily::DirentryBindingsByChild
+                    | MetadataRowFamily::FileRevisions
+                    | MetadataRowFamily::Tombstones
+            )
+        })
+        .map(loonfs_objectstore::keys::metadata_segment_object_key)
+        .collect()
+}
+
+/// A replace through the public API reads its resolution rows before it is
+/// queued, and its batch reads none of them.
+#[tokio::test]
+async fn a_replace_reads_its_resolution_rows_before_it_is_queued() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::metadata_segments(
+        LocalFsStore::new(directory.path()).expect("store"),
+    ));
+    let (writer, namespace) = folded_writer(store.clone(), ExecutionBudget::default()).await;
+    let segments = resolution_segments(store.as_ref()).await;
+    let publisher = namespace.session().publisher.clone();
+    let permits = hold_every_publication_permit(&writer).await;
+    store.reset();
+    let replace = tokio::spawn({
+        let namespace = namespace.clone();
+        async move { replace(&namespace, b"two").await }
+    });
+    bounded(
+        Duration::from_secs(10),
+        wait_for_queued_candidates(&publisher, 1),
+    )
+    .await
+    .expect("the replace is queued");
+    let loaded = store.take_get_keys();
+    drop(permits);
+    replace.await.expect("task").expect("replace");
+    let planned = store.take_get_keys();
+    assert!(
+        loaded.iter().any(|key| segments.contains(key)),
+        "{loaded:?}"
+    );
+    assert!(
+        planned.iter().all(|key| !segments.contains(key)),
+        "{planned:?}"
+    );
+}
+
+/// A commit whose caller finds no free read permit, because a kept view
+/// has the only one, is queued without rows and doesn't wait, and its plan
+/// reads the rows.
+#[tokio::test]
+async fn a_commit_with_every_read_permit_taken_is_queued_without_rows() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::metadata_segments(
+        LocalFsStore::new(directory.path()).expect("store"),
+    ));
+    let budget = ExecutionBudget::builder()
+        .max_concurrent_reads(NonZeroUsize::MIN)
+        .build();
+    let (writer, namespace) = folded_writer(store.clone(), budget).await;
+    let segments = resolution_segments(store.as_ref()).await;
+    let kept_view = writer.execution_budget().read_permit().await;
+    store.reset();
+    bounded(Duration::from_secs(10), replace(&namespace, b"two"))
+        .await
+        .expect("the commit doesn't wait for a read permit")
+        .expect("replace");
+    let reads = store.take_get_keys();
+    assert!(reads.iter().any(|key| segments.contains(key)), "{reads:?}");
+    drop(kept_view);
+}
+
+/// A commit whose caller is dropped during the load is never queued and
+/// returns its admission, and one dropped after it was queued publishes.
+#[tokio::test]
+async fn a_commit_dropped_during_its_load_is_never_queued() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::metadata_segment(),
+        OperationSelector::Read,
+    ));
+    let (writer, namespace) = folded_writer(store.clone(), ExecutionBudget::default()).await;
+    let publisher = namespace.session().publisher.clone();
+    let head_seq = namespace.metadata().await.expect("metadata").head_seq;
+
+    store.block_next();
+    let dropped = tokio::spawn({
+        let namespace = namespace.clone();
+        async move { replace(&namespace, b"dropped").await }
+    });
+    bounded(Duration::from_secs(10), store.wait_until_blocked())
+        .await
+        .expect("the load reads a segment");
+    dropped.abort();
+    let _ = dropped.await;
+    assert_eq!(queued_candidates(&publisher_state(&publisher)), 0);
+    assert_eq!(publisher.context.admission.used_requests(), 0);
+    assert_eq!(writer.execution_budget().stats().admitted_requests, 0);
+    store.release();
+
+    let permits = hold_every_publication_permit(&writer).await;
+    let queued = tokio::spawn({
+        let namespace = namespace.clone();
+        async move { replace(&namespace, b"queued").await }
+    });
+    bounded(
+        Duration::from_secs(10),
+        wait_for_queued_candidates(&publisher, 1),
+    )
+    .await
+    .expect("the commit is queued");
+    queued.abort();
+    let _ = queued.await;
+    drop(permits);
+    bounded(Duration::from_secs(10), async {
+        while namespace.metadata().await.expect("metadata").head_seq == head_seq {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the queued commit publishes");
+    assert_eq!(
+        namespace.metadata().await.expect("metadata").head_seq,
+        CommitSeq(head_seq.0 + 1)
+    );
+    let file = namespace.read_file("/a.txt").await.expect("read");
+    assert_eq!(file.bytes, b"queued");
+}

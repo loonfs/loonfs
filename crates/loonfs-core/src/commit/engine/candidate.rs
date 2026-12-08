@@ -6,6 +6,7 @@ use super::super::CommitFingerprint;
 use crate::authorize::Authorizer;
 use crate::error::{CoreError, Result};
 use crate::heap_bytes::{btree_map_node_bytes, HeapBytes};
+use crate::metadata::LoadedRows;
 use crate::path::write::{
     commit_fingerprint, merge_fingerprint, CommitIntent, FilesystemOperation,
 };
@@ -32,6 +33,10 @@ pub struct CommitCandidate {
     pub(crate) content: ContentPreparation,
     pub(crate) inline_content: Vec<InlineContent>,
     inline_content_identities: BTreeMap<ContentId, InlineContentIdentity>,
+    /// The answers that the caller's load found in the manifest's segments
+    /// before the request was queued, which the request's plan uses in place
+    /// of reading the segments again. A request with no load has none.
+    loaded_rows: LoadedRows,
 }
 
 /// A merge's record, the fork point that the merge's range is checked
@@ -136,6 +141,7 @@ impl CommitCandidate {
             content: ContentPreparation::Ready(Vec::new()),
             inline_content: Vec::new(),
             inline_content_identities: BTreeMap::new(),
+            loaded_rows: LoadedRows::default(),
         }
     }
 
@@ -183,6 +189,11 @@ impl CommitCandidate {
             merge.temporary_moves = temporary_moves;
         }
         self
+    }
+
+    /// Returns the rows that the caller's load kept for the request's plan.
+    pub(crate) fn loaded_rows(&self) -> &LoadedRows {
+        &self.loaded_rows
     }
 
     /// The merge that the commit is, if it's one.

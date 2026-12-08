@@ -63,6 +63,7 @@ mod runtime_config;
 mod session_folds;
 mod snapshot_requests;
 mod snapshots;
+mod spawned_commit;
 mod staged_content_reclamation;
 mod standalone_maintenance;
 mod streamed_put;

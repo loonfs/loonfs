@@ -206,6 +206,12 @@ impl ExecutionBudget {
         self.inner.reads.acquire().await
     }
 
+    /// Takes a read permit if one is free now, and otherwise returns `None`
+    /// without waiting.
+    pub(crate) fn try_read_permit(&self) -> Option<BudgetPermit<'_>> {
+        self.inner.reads.try_acquire()
+    }
+
     /// Waits for a read permit, as [`Self::read_permit`] does, in a form
     /// that read views can share.
     pub(crate) async fn owned_read_permit(&self) -> loonfs_core::OwnedBudgetPermit {

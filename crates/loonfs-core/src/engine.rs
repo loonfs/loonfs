@@ -22,6 +22,7 @@ use crate::segment::KeptBy;
 use crate::storage::content::DurableContentValidationError;
 use crate::storage::content_stream::{FileContentStream, StreamRange};
 use crate::wal::ProjectedWalTail;
+use futures::FutureExt as _;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::options::{CommitSplitting, ListDiffOptions, ListOptions, StatOptions};
 use loonfs_types::ListChangesResponse;
@@ -355,6 +356,37 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// otherwise.
     pub async fn ensure_retained(&self, context: &RuntimeReadContext) -> Result<()> {
         self.namespace.load_metadata_view(context).await.map(drop)
+    }
+
+    /// Loads the rows that planning `candidate` reads first, from the
+    /// manifest's segments at `context`, a context at the writer's position,
+    /// into the candidate, so that the candidate's plan doesn't read them
+    /// again (see [`crate::metadata::LoadedRows`]).
+    ///
+    /// The load determines nothing, so it returns nothing. Its resolutions run
+    /// at once, and one that fails stops only itself, while the others run on
+    /// and every answer found stays. A view that fails to load loads nothing.
+    /// A panic in the load is logged, and leaves the candidate without rows,
+    /// as a candidate that its caller didn't load is.
+    pub async fn load_commit_rows(
+        &self,
+        context: &RuntimeReadContext,
+        candidate: &crate::commit::engine::CommitCandidate,
+    ) {
+        let load = async {
+            if let Ok(view) = self.namespace.load_metadata_view(context).await {
+                crate::path::write::load_commit_rows(view.metadata_view(), candidate).await;
+            }
+        };
+        if let Err(payload) = std::panic::AssertUnwindSafe(load).catch_unwind().await {
+            tracing::error!(
+                namespace_id = %self.namespace.namespace_id,
+                commit_id = %candidate.commit_id(),
+                panic = loonfs_types::panic_message(payload.as_ref()),
+                "a commit's row load panicked; the commit is planned without its rows"
+            );
+            candidate.loaded_rows().clear();
+        }
     }
 
     /// Returns the subject whose rights this engine checks, or `None` when

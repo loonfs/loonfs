@@ -121,12 +121,16 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         let slot = (parent_inode_id, name_key.clone());
         self.shared_rows(
             |inner| &mut inner.binds_for_parent_name,
-            cache_key,
-            Box::pin(manifest_index::direntry_bindings_for_parent_name(
-                self.manifest_segments(),
-                parent_inode_id,
-                name_key,
-                self.visible_seq(),
+            cache_key.clone(),
+            Box::pin(self.manifest_answer(
+                |answers| &mut answers.binds_for_parent_name,
+                cache_key,
+                manifest_index::direntry_bindings_for_parent_name(
+                    self.manifest_segments(),
+                    parent_inode_id,
+                    name_key,
+                    self.visible_seq(),
+                ),
             )),
             MetadataState::direntry_bindings,
             |direntry| {
@@ -145,11 +149,15 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         self.shared_rows(
             |inner| &mut inner.binds_for_child,
             child_inode_id,
-            Box::pin(manifest_index::direntry_bindings_for_child(
-                self.manifest_segments(),
+            Box::pin(self.manifest_answer(
+                |answers| &mut answers.binds_for_child,
                 child_inode_id,
-                self.visible_seq(),
-                blocks_per_refill,
+                manifest_index::direntry_bindings_for_child(
+                    self.manifest_segments(),
+                    child_inode_id,
+                    self.visible_seq(),
+                    blocks_per_refill,
+                ),
             )),
             MetadataState::direntry_bindings,
             |direntry| direntry.child_inode_id == child_inode_id && direntry.is_binding_event(),
@@ -232,15 +240,20 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             |inner| &mut inner.tombstones_for_root,
             root_inode_id,
             Box::pin(async move {
-                Ok(manifest_index::newest_tombstone_for_root(
-                    segments,
-                    root_inode_id,
-                    visible_seq,
-                    blocks_per_refill,
-                )
-                .await?
-                .into_iter()
-                .collect())
+                Ok(self
+                    .manifest_answer(
+                        |answers| &mut answers.tombstones_for_root,
+                        root_inode_id,
+                        manifest_index::newest_tombstone_for_root(
+                            segments,
+                            root_inode_id,
+                            visible_seq,
+                            blocks_per_refill,
+                        ),
+                    )
+                    .await?
+                    .into_iter()
+                    .collect())
             }),
             MetadataState::subtree_tombstones,
             |tombstone| tombstone.root_inode_id == root_inode_id,
