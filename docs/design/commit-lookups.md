@@ -1,6 +1,6 @@
 # Loading a commit's rows before the in-order plan
 
-This note proposes that a commit's caller loads the metadata rows that its request will look up before the request enters the namespace's queue, and that the namespace's worker plans the request from those rows instead of reading them from the store while the commit engine is locked. The rule behind the change is that the reads a request's plan can predict from the request alone are sent by the request's caller, in the caller's own task, before the in-order plan. Planning order, validation order, errors and every result stay as they are today.
+This note proposes that a commit's caller loads the metadata rows that its request will look up before the request enters the namespace's queue, and that the namespace's worker plans the request from those rows instead of reading them from the store while the commit engine is locked. The rule behind the change is that the reads that can be predicted from the request alone are sent by the request's caller, in the caller's own task, before the in-order plan. Planning order, validation order, errors and every result stay as they are today.
 
 ## The problem
 
@@ -8,12 +8,12 @@ A namespace's [writer session](../specs/glossary.md#writer-session) publishes co
 
 Planning a request looks up rows in the [manifest](../specs/glossary.md#manifest)'s [metadata segments](../specs/glossary.md#metadata-segment). A replace of `/a/b/c.txt`, for example, walks the path from the root, which looks up the [directory binding](../specs/glossary.md#directory-binding-direntry) of each name and the tombstone of each directory on the way, and then looks up the newest [revision](../specs/glossary.md#revision) of `c.txt` to check the request's [precondition](../specs/glossary.md#precondition). Each lookup whose block isn't in the [block cache](block-cache.md) is a store GET. Those GETs run one request after another while the engine is locked, so no other commit of the namespace makes progress in the meantime.
 
-The lab measured both ends of this on a host in the bucket's region, at LoonFS commit `321907cf6` (the runs are recorded in the lab repository):
+The lab measured the cost of those GETs at a large namespace and at a high client count, on a host in the bucket's region, at LoonFS commit `321907cf6` (the runs are recorded in the lab repository):
 
 - Run `20261208T020708Z-bench-s3-closed-loop-reads-1m` uses a namespace of 900,000 files of 400 bytes, the default 256 MiB block cache and 64 clients, and 5% of its operations replace a file. The namespace commits 15 replaces a second, at a p50 latency of 3.8 s. One WAL put covers about 32 commits and is sent every 2.1 s. One store GET takes 23.6 ms at p50, and planning a replace waits for about 2.3 of them in turn. The same clients' stats, which run in their own tasks, complete 1,580 a second at 1.58 GETs each.
 - Run `20261208T013016Z-bench-s3-closed-loop-transactions` uses a namespace of 100,000 files, where each transaction stats five files out of 10,000 and then replaces all five if none of them changed. 64 clients commit 228 transactions a second at a p50 of 206 ms. 1,024 clients commit about 10 a second, because a batch of 524 commits takes about 53 s to plan, at 94 GETs a second and 0.16 cores.
 
-In both runs, neither the store nor the CPU is the limit. The worker waits for one GET at a time, so the store's latency and the number of rows that planning misses set the namespace's commit rate.
+In both runs, neither the store nor the CPU is the limit. The worker waits for one GET at a time, so the store's latency and the number of planning's lookups that miss the block cache set the namespace's commit rate.
 
 ## Why loading early changes no result
 
@@ -21,22 +21,22 @@ The rows that the manifest's segments return for a key don't change while the ma
 
 Each manifest lookup returns the manifest's rows at or below the reading view's visible sequence. Every row of a manifest is at or below the manifest's head, so any two views at or above that head get the same rows for a key.
 
-What can change between the load and the plan is the [WAL tail](../specs/glossary.md#wal-tail) and the batch's own earlier commits. The plan keeps composing both on top of the manifest's rows exactly as it does today.
+What can change between the load and the plan is the [WAL tail](../specs/glossary.md#wal-tail) and the batch's own earlier commits. The plan composes both on top of the manifest's rows exactly as it does today.
 
 ## How a commit is submitted and planned
 
 ### The queue and admission
 
-The namespace's queue is where a request gets its place in the publication order, and where the worker takes the request over. Today, `NamespacePublisher::submit_candidate` checks that the session accepts commits, takes the request's admission permit (which charges the namespace's admission limits and returns `commit_queue_full` when they're reached), checks that the request fits one WAL object, and adds the request to the queue. All of that happens on the first poll of the caller's future, so once that poll returns, the worker publishes the request even if the caller goes away. (A merge is submitted through a path of its own, which this note doesn't change.)
+The namespace's queue is where a request gets its place in the publication order, and where the worker takes the request over. Today, `NamespacePublisher::submit_candidate` checks that the session accepts commits, takes the request's admission permit (taking the permit charges the namespace's admission limits, and LoonFS returns `commit_queue_full` when they're reached), checks that the request fits one WAL object, and adds the request to the queue. All of that happens on the first poll of the caller's future, so once that poll returns, the worker publishes the request even if the caller goes away. (A merge is submitted through a path of its own, which this note doesn't change.)
 
-With this design, the caller's task runs a "load" after it has the admission permit, and the request enters the queue when its load ends. The rest of admission happens at that moment as it does today. The session check still runs under the queue's lock, so a request whose session was fenced during its load is refused, and a request identical to one already in flight (the same commit ID and the same request) joins that request. Two identical requests in flight therefore both load. The [write-stop wait](write-stop-wait.md) counts from when the request enters the queue.
+With this design, once the caller's task has the admission permit, it runs a "load", which reads from the manifest the rows that the request's plan will look up. The request enters the queue when its load ends. The rest of admission happens at that moment as it does today. The session check still runs under the queue's lock, so a request whose session was fenced during its load is refused, and a request identical to one already in flight (the same commit ID and the same request) joins that request. Two identical requests in flight therefore both load. The [write-stop wait](write-stop-wait.md) is measured from when the request enters the queue.
 
 ### The caller loads
 
 To run the load, the caller:
 
 1. Takes a read permit from the runtime's execution budget if one is free at that moment. If none is free, the caller doesn't load, and its request enters the queue with no rows.
-2. Takes the writer session's current position (`NamespacePublisher::current_position`), the head that the session will plan its next batch against. This takes the position slot's short lock and doesn't wait for the commit engine. If the session has no position (before its first publication, for example), the caller doesn't load.
+2. Takes the writer session's current position (`NamespacePublisher::current_position`), the head that the session will plan its next batch against. Reading the position takes the position slot's short lock and doesn't wait for the commit engine. If the session has no position (before its first publication, for example), the caller doesn't load.
 3. Builds a metadata view at that position, the way reads build one (`load_metadata_view`).
 4. Resolves the targets of the request, as the next section describes.
 5. Releases the read permit, and then adds the request to the queue.
@@ -48,19 +48,19 @@ A retried request loads like any other request, and the worker finds its [commit
 A request's "resolution" is the set of lookups that a stat of each of its targets makes. For every target that the request's preconditions and operations refer to:
 
 - For a path, the binding of each name, and the tombstone and the binding by child (the row that records a directory's own parent and name) of each directory on the way from the root, and the newest revision of the last component. These are the lookups of `MetadataViewSession::resolve_visible_path` with `LeafRevisionPreload::Preload`, which a stat uses.
-- For an inode ID, the resolve of the inode up to the root, and the inode's newest revision.
+- For an inode ID, the lookups that resolve the inode's path up to the root, and the inode's newest revision.
 
 A load stops at the resolution. It doesn't look up content layouts for an append, attributes, or access rows, and it doesn't look up rows keyed by an ID that the plan generates, such as a new inode's.
 
 ### What a request keeps
 
-For each key that the load looked up, the request keeps the manifest's answer for that key, and "no row" is an answer. (A load that found a name unbound keeps that, so the plan doesn't look the name up again.) The request also keeps the identity of the manifest that the load read, its `ManifestRef` (the owner namespace, the manifest number, the manifest's head sequence, and its payload digest). The functions in `metadata/manifest_index.rs` already return exactly these answers, because they read the manifest's segments and nothing else. Together, the answers and the identity are the request's "loaded rows".
+For each key that the load looked up, the request keeps the manifest's "answer" for that key, which is the list of rows that the manifest's segments return for the key. An answer can be empty, when the manifest has no row for the key. (A load that found a name unbound keeps that empty answer, so the plan doesn't look the name up again.) The request also keeps the identity of the manifest that the load read, its `ManifestRef` (the owner namespace, the manifest number, the manifest's head sequence, and its payload digest). The functions in `metadata/manifest_index.rs` already return exactly these answers, because they read the manifest's segments and nothing else. Together, the answers and the identity are the request's "loaded rows".
 
 The loaded rows include no rows from the WAL tail, because the tail grows between the load and the plan, so a tail row that the load saw can be out of date by the time of the plan.
 
-The type of the loaded rows belongs to `loonfs-core`. The publisher in the `loonfs` crate keeps the loaded rows with the request and doesn't look inside them. The loaded rows are a field of the request that's always present, and a request that didn't load has an empty set.
+The type of the loaded rows is defined in `loonfs-core`. The publisher in the `loonfs` crate keeps the loaded rows with the request and doesn't look inside them. The loaded rows are a field of the request that's always present, and a request that didn't load has an empty set.
 
-A request keeps at most 64 KiB of loaded rows. An answer that doesn't fit isn't kept, and the plan reads that key in order, as it does today. Why a bound? A name that was bound and unbound many times has a row for each binding edge, so one answer can be large, and up to 1,024 requests wait in a namespace's queue by default (`max_requests_per_namespace`). With the bound, one namespace's queue keeps at most 64 MiB of loaded rows.
+A request keeps at most 64 KiB of loaded rows. An answer that doesn't fit isn't kept, and the plan reads that key in order, as it does today. The bound is needed because a name that was bound and unbound many times has a row for each binding edge, so one answer can be large, and up to 1,024 requests wait in a namespace's queue by default (`max_requests_per_namespace`). With the bound, one namespace's queue keeps at most 64 MiB of loaded rows.
 
 ### The plan uses each request's own rows
 
@@ -72,24 +72,24 @@ A lookup with no loaded answer reads the manifest's segments in order, as every 
 
 Planning order, validation order, errors and every result are what they are today. [Validation](../specs/format.md#62-validation) and [Publication and group commit](../specs/format.md#63-publication-and-group-commit) in the format specification stay true as written.
 
-### A load determines nothing
+### A load doesn't change a result
 
-The contract is about values: a loaded answer is what the lookup it replaces would have read. The read path's preloads already state the same contract (see `MetadataViewSession::preload_attributes`).
+The contract is that a loaded answer is the value that the lookup it replaces would have read. The read path's preloads follow the same contract (see `MetadataViewSession::preload_attributes`).
 
-A load whose store read fails keeps the answers it already has and stops. The plan reads the rest itself and reports whatever it meets, which can be success where the load failed. A panic in a load is logged, and the request brings no rows. A load reads no content and writes nothing.
+A load whose store read fails keeps the answers it already has and stops. The plan reads the remaining keys itself and returns whatever result those reads produce, which can be success where the load failed. A panic in a load is logged, and the request enters the queue with no loaded rows. A load reads no content and writes nothing.
 
 ## What changes for a caller
 
 - **When a request is admitted.** Today, the first poll of a commit admits the request, and from then on the worker publishes it even if the caller goes away. With this design, the request is admitted when its load ends. A caller that goes away during its load has published nothing, and a caller that goes away after admission is published, as today. A caller that retries with the same commit ID is safe in both cases, as today.
 - **Order between concurrent requests.** Two requests in flight at the same time enter the queue in the order their loads end, which can differ from the order their calls began. Requests that one caller awaits one after another keep their order. LoonFS doesn't promise an order between concurrent requests today.
 - **A commit's latency includes its own load.** It does today too, but today the reads happen later, one request at a time, while the engine is locked.
-- **Heavy reads can skip a commit's load.** Under heavy reads, a commit's load can find no free read permit (an execution budget has 64 by default). The worker then reads that request's rows in order, as today. A commit never waits for a read.
+- **A commit's load can be skipped under heavy reads.** Under heavy reads, a commit's load can find no free read permit (an execution budget has 64 by default). The worker then reads that request's rows in order, as today. A commit never waits for a read permit.
 
-## Why each part of the design?
+## Reasons for each part of the design
 
-Why only the manifest's answers, and not everything the load saw? The tail's rows can change with every WAL publish between the load and the plan. The manifest's answers change only when the manifest does, and the manifest's identity shows when that happened, so the plan can tell, for each request, whether the loaded rows still apply.
+Why does a request keep only the manifest's answers, and not everything the load saw? The tail's rows can change with every WAL publish between the load and the plan. The manifest's answers change only when the manifest does, and the manifest's identity shows when that happened, so the worker can check, for each request, whether the loaded rows still apply.
 
-Why take a read permit only if one is free? A load reads the same rows that a stat reads, so it counts against the same budget of store requests. But a caller can keep a read permit while it commits: `read_through_view_at_snapshot` keeps one permit for the whole closure that reads through its view, and that closure can commit. If the load waited for a permit, a caller that commits inside such a closure would wait for a permit that it keeps itself, and every commit would wait behind reads.
+Why does a load take a read permit only if one is free? A load reads the same rows that a stat reads, so it counts against the same budget of store requests. But a caller can keep a read permit while it commits. For example, `read_through_view_at_snapshot` keeps one permit for the whole closure that reads through its view, and that closure can commit. If the load waited for a permit, a caller that commits inside such a closure would wait for a permit that it keeps itself, and every commit would wait behind reads.
 
 Why does the load stop at the resolution? Past the resolution, what a plan looks up depends on what it found, and on the earlier commits of the batch. The resolution is the part of every plan that a caller can predict from the request alone, and it's the part that the lab's runs spend their GETs on.
 
@@ -98,17 +98,16 @@ Why does the load stop at the resolution? Past the resolution, what a plan looks
 - A refused request (a stale revision or a missing parent, for example) has still loaded its rows. Today it pays for those reads too, but while the engine is locked.
 - A retry of a commit that's already published pays for a load that it doesn't need.
 - A queued request keeps its loaded rows in memory until its batch, up to 64 KiB. A replace of a file at depth 3 keeps about 2 to 3 KB (three bindings by name, three bindings by child, and the newest revision, with no tombstones). This is an estimate from the sizes of the record types, not a measurement.
-- After the session publishes a manifest, the requests already in the queue have rows for the old manifest, and their batch reads in order, as today. Their callers read the same blocks moments earlier, so most of those reads are block-cache hits unless the cache has evicted the blocks.
+- After the session publishes a manifest, the requests already in the queue have rows for the old manifest, and the worker reads their rows in order, as today. Their callers read the same blocks moments earlier, so most of those reads are block-cache hits unless the cache has evicted the blocks.
 - A request's content evidence ages while the request loads. The plan checks the evidence as it does today.
 - Lookups past the resolution still read the store in order while the engine is locked, and an append's validation can still write a span object there (see [Validation](../specs/format.md#62-validation)). Both stay as they are.
 
 ## Measurements
 
-The lab's closed-loop runs described in [The problem](#the-problem) are the check, repeated on a build with this design. The runs also record the store reads that the worker sends during plans, by row family, and the commit latency at p99 across folds. The expected results are:
+The check is to repeat the lab's closed-loop runs described in [The problem](#the-problem) on a build with this design. For each run, the lab records the metadata segment GETs per accepted commit, and the commit latency at p50, p99 and the maximum. The runs don't split store reads between a caller's load and the worker's plan, so the tests of the implementation check that split by counting the reads in each. Those tests expect the worker's plan to read nothing for the resolution of a request whose loaded rows match the planning view's manifest. The expected results of the runs are:
 
 - The 5% replace mix on the 900,000-file namespace commits several times more replaces a second, at a p50 near the sum of one load and one WAL put.
-- At 1,024 clients, the transactions scenario no longer stalls for tens of seconds per batch.
-- Between manifest publications, the worker's reads for the resolution fall to near zero.
+- At 1,024 clients, the transactions scenario doesn't stall for tens of seconds per batch.
 - A namespace whose metadata fits in the block cache isn't slower at any client count.
 - The stats in the same runs aren't slower.
 
@@ -116,7 +115,7 @@ The design isn't worth its cost if the replace mix on the 900,000-file namespace
 
 ## Alternatives considered
 
-Have the caller plan the whole commit, and have the worker check only what the caller read. In this design, the caller plans the commit against its own snapshot and records every key and range that it read, and the worker accepts the plan if no newer commit wrote any of them, or sends the request back to plan again. It would also move planning's CPU out of the worker. But a LoonFS request is an intent (replace this path if its revision is 7), not a set of writes. The rows that the request writes, such as the new revision number and the binding that the request replaces, depend on what the plan read, so any write to a key that the plan read forces a second plan. Many writers of one file would then commit one per batch, where today one batch publishes them all in order. Correctness would also depend on the recorded set being complete, including absent keys and ranges such as a directory's children and every ancestor's tombstone, so a lookup that forgot to record its key would lose an update without an error. And the retries would need a bound, and an answer for a request that reaches it. With loaded rows, a missing answer is a store read, and no request is sent back.
+Have the caller plan the whole commit, and have the worker check only what the caller read. In this design, the caller plans the commit against its own snapshot and records every key and range that it read, and the worker accepts the plan if no newer commit wrote any of them, or sends the request back to plan again. It would also move planning's CPU out of the worker. But a LoonFS request is an intent (replace this path if its revision is 7), not a set of writes. The rows that the request writes, such as the new revision number and the binding that the request replaces, depend on what the plan read, so any write to a key that the plan read forces a second plan. Many writers of one file would then commit one per batch, where today one batch publishes them all in order. Correctness would also depend on the recorded set being complete, including absent keys and ranges such as a directory's children and every ancestor's tombstone, so a lookup that didn't record its key would lose an update without an error. And the retries would need a bound, and a result to return to a request that reaches it. With loaded rows, a missing answer is a store read, and no request is sent back.
 
 Warm the block cache from the caller, and keep the plan as it is. This needs no new field on the request. But the block cache can evict a block between the load and the plan, and it does when the namespace's metadata is larger than the cache (the first run above evicted 455,000 blocks in three minutes). The plan would then read those blocks from the store again, in order.
 
