@@ -22,7 +22,7 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::DeltaPosition;
 use loonfs_types::{
     AbsolutePath, ActorId, BindingVersion as BindingVersionToken, DestinationBehavior, DisplayName,
-    InodeId, InodeKind, NameKey, NamespaceId, RevisionNo, ROOT_INODE_ID,
+    InodeId, InodeKind, NameKey, NamespaceId, ROOT_INODE_ID,
 };
 use loonfs_types::{AccessRight, AccessRights};
 
@@ -153,9 +153,9 @@ pub(super) struct AccessUpdateTarget<'a> {
 }
 
 /// The current binding of a visible inode other than the root, as
-/// [`PlanningView::source_binding`] read it. Only that function makes one,
-/// so the binding was current in the commit's state when the value was
-/// made.
+/// [`PlanningView::source_binding`] built it from a resolution. Only that
+/// function makes one, so the binding was current in the commit's state when
+/// the value was made.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedBinding {
     parent_inode_id: InodeId,
@@ -457,25 +457,19 @@ impl<S: ObjectStore + ?Sized> PlanningView<'_, S> {
         })
     }
 
-    /// Returns the latest revision of a resolved file target.
-    pub(super) async fn latest_file_revision(
+    /// Returns the newest revision of `resolved`, which a resolution through
+    /// this view returned, or `None` for a directory.
+    ///
+    /// The read doesn't check the inode's visibility again, because the
+    /// resolution found it visible at the same sequence, as a stat's read
+    /// does (see [`crate::metadata::MetadataViewSession::latest_revision_head_of_visible`]).
+    pub(super) async fn latest_revision(
         &self,
-        target: &ResolvedTarget<'_>,
-    ) -> Result<RevisionRecord> {
+        resolved: &ResolvedVisiblePath,
+    ) -> Result<Option<RevisionRecord>> {
         self.metadata
-            .latest_revision_head(target.inode_id())
-            .await?
-            .ok_or_else(|| target.not_found())
-    }
-
-    /// Returns the number of a file's current revision, or `None` when the
-    /// file isn't visible.
-    pub(super) async fn current_revision_no(
-        &self,
-        inode_id: InodeId,
-    ) -> Result<Option<RevisionNo>> {
-        let revision = self.metadata.latest_revision_head(inode_id).await?;
-        Ok(revision.map(|revision| revision.revision_no))
+            .latest_revision_record(resolved.inode_id)
+            .await
     }
 
     /// Resolves `destination` to its parent directory, its name, and the
@@ -673,32 +667,35 @@ impl<S: ObjectStore + ?Sized> PlanningView<'_, S> {
         })
     }
 
-    /// Returns the current binding of `resolved`, a visible inode other than
-    /// the root. The root has no binding.
-    pub(super) async fn source_binding(
-        &self,
-        resolved: &ResolvedVisiblePath,
-    ) -> Result<ResolvedBinding> {
-        let binding = self
-            .metadata
-            .current_parent_binding_for_child(resolved.inode_id)
-            .await?
-            .ok_or_else(|| CoreError::PathNotFound(resolved.absolute_path.to_string()))?;
-        if Some(binding.parent_inode_id) != resolved.parent_inode_id {
+    /// Returns the current binding of `resolved`, which a resolution through
+    /// this view returned, or `PathNotFound` for the root, which has no
+    /// binding.
+    ///
+    /// The binding is built from the resolution without a read, as a stat
+    /// builds its answer. A resolution read the inode's one current binding:
+    /// a walk takes it from the parent's slot, and a resolution by inode from
+    /// the child's bindings. The resolution's path ends in the binding's
+    /// stored display name, whose fold is the binding's name key (format
+    /// section 1.4), and the inode's creator is the one that every binding of
+    /// the inode records.
+    pub(super) fn source_binding(&self, resolved: &ResolvedVisiblePath) -> Result<ResolvedBinding> {
+        let (Some(parent_inode_id), Some(bind_position), Some(name)) = (
+            resolved.parent_inode_id,
+            resolved.binding_version,
+            resolved.absolute_path.final_component(),
+        ) else {
             return Err(CoreError::PathNotFound(resolved.absolute_path.to_string()));
-        }
+        };
+        let display_name = name.to_display_name();
         Ok(ResolvedBinding {
-            parent_inode_id: binding.parent_inode_id,
-            name_key: binding.name_key.clone(),
-            display_name: binding
-                .display_name()
-                .expect("visible binding should be bound")
-                .clone(),
-            child_inode_id: binding.child_inode_id,
-            child_kind: binding.child_kind,
-            bind_position: binding.bind_position,
-            child_created_by: binding.child_created_by.clone(),
-            child_created_at_ms: binding.child_created_at_ms,
+            parent_inode_id,
+            name_key: NameKey::for_display_name(&display_name),
+            display_name,
+            child_inode_id: resolved.inode_id,
+            child_kind: resolved.inode_kind,
+            bind_position,
+            child_created_by: resolved.created_by.clone(),
+            child_created_at_ms: resolved.created_at_ms,
         })
     }
 

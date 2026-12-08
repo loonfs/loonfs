@@ -162,8 +162,8 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
                 kind: resolved.inode_kind,
             });
         }
-        self.metadata_view()
-            .latest_revision_head(inode_id)
+        session
+            .latest_revision_head_of_visible(inode_id)
             .await?
             .ok_or(CoreError::InodeNotFound(inode_id))
     }

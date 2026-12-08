@@ -106,11 +106,13 @@ impl<S: ObjectStore + ?Sized> PlanningView<'_, S> {
     ) -> Result<Option<CoreError>> {
         self.authorize(inode_id, AccessRight::Read.into(), Absence::Inode)
             .await?;
-        let actual = self
-            .visible_value(inode_id, self.metadata.latest_revision_head(inode_id))
-            .await?
-            .flatten()
-            .map(|revision| revision.revision_no);
+        let actual = match self.find_visible_inode(inode_id).await? {
+            Some(resolved) => self
+                .latest_revision(&resolved)
+                .await?
+                .map(|revision| revision.revision_no),
+            None => None,
+        };
         Ok(ensure_expected_revision(inode_id, expected, actual).err())
     }
 
@@ -289,8 +291,17 @@ impl<S: ObjectStore + ?Sized> PlanningView<'_, S> {
         inode_id: InodeId,
         read: impl Future<Output = Result<T>>,
     ) -> Result<Option<T>> {
+        match self.find_visible_inode(inode_id).await? {
+            Some(_) => read.await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns `inode_id` resolved to its visible inode, or `None` when it
+    /// isn't visible.
+    async fn find_visible_inode(&self, inode_id: InodeId) -> Result<Option<ResolvedVisiblePath>> {
         match self.resolve_visible_inode(inode_id).await {
-            Ok(_) => read.await.map(Some),
+            Ok(resolved) => Ok(Some(resolved)),
             Err(CoreError::InodeNotFound(_)) => Ok(None),
             Err(error) => Err(error),
         }

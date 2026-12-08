@@ -384,6 +384,26 @@ mod tests {
         crate::test_support::created_namespace("demo", test_context()).await
     }
 
+    fn put_file_intent(
+        commit_id: &str,
+        absolute_path: &str,
+        content_ref: loonfs_types::ContentRef,
+        behavior: DestinationBehavior,
+    ) -> CommitIntent {
+        CommitIntent::single(
+            CommitId::parse(commit_id).expect("valid commit id"),
+            loonfs_test_support::test_actor(),
+            None,
+            FilesystemOperation::PutFile {
+                path: AbsolutePath::parse(absolute_path).expect("path"),
+                content: loonfs_types::FileContent::Ref(content_ref),
+                behavior,
+                expected_inode_id: None,
+                expected_revision_no: None,
+            },
+        )
+    }
+
     fn put_file_candidate(
         commit_id: &str,
         absolute_path: &str,
@@ -394,17 +414,11 @@ mod tests {
             content_ref.clone(),
         );
         CommitCandidate::prepared(
-            CommitIntent::single(
-                CommitId::parse(commit_id).expect("valid commit id"),
-                loonfs_test_support::test_actor(),
-                None,
-                FilesystemOperation::PutFile {
-                    path: AbsolutePath::parse(absolute_path).expect("path"),
-                    content: loonfs_types::FileContent::Ref(content_ref.clone()),
-                    behavior: DestinationBehavior::NoReplace,
-                    expected_inode_id: None,
-                    expected_revision_no: None,
-                },
+            put_file_intent(
+                commit_id,
+                absolute_path,
+                content_ref,
+                DestinationBehavior::NoReplace,
             ),
             vec![admission],
         )
@@ -588,6 +602,88 @@ mod tests {
         assert!(
             after_second.misses < after_first.misses * 2,
             "shared path components should not re-scan per plan: {after_first:?} -> {after_second:?}"
+        );
+    }
+
+    /// Planning a replace reads the revision and the binding of the file that
+    /// its walk of the path resolved without reading the file's inode row or
+    /// its bindings by child, as a stat of the path reads neither.
+    #[tokio::test]
+    async fn planning_a_replace_reads_no_inode_or_child_binding_row_of_the_resolved_file() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store = loonfs_test_support::stores::RecordingStore::metadata_segments(
+            LocalFsStore::new(directory.path()).expect("store"),
+        );
+        let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+        let fixture =
+            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &test_context());
+        fixture.create().await.expect("bootstrap");
+        fixture
+            .write_file_bytes("/docs/a.txt", b"one", None)
+            .await
+            .expect("write file");
+        fixture.folded_manifest().await.expect("fold the tail");
+
+        let namespace =
+            crate::test_support::namespace_store_with_segment_cache(&store, &namespace_id);
+        let skipped_segments: BTreeSet<String> = namespace
+            .load_current_manifest()
+            .await
+            .expect("manifest")
+            .payload()
+            .runs
+            .iter()
+            .flat_map(|run| &run.segments)
+            .filter(|segment| {
+                matches!(
+                    segment.family,
+                    loonfs_types::format::manifest::MetadataRowFamily::Inodes
+                        | loonfs_types::format::manifest::MetadataRowFamily::DirentryBindingsByChild
+                )
+            })
+            .map(loonfs_objectstore::keys::metadata_segment_object_key)
+            .collect();
+        assert_eq!(skipped_segments.len(), 2);
+        let staged = namespace
+            .store_bytes_as_content(b"two")
+            .await
+            .expect("stage");
+        let view = namespace
+            .load_current_metadata_view()
+            .await
+            .expect("load metadata view");
+        let content_writes = crate::test_support::content_writes();
+        let session = PublishPlanningSession::new(
+            view.head(),
+            view.wal_tail(),
+            view.metadata_view(),
+            ContentWrites::new(&namespace.store, &content_writes, view.head()),
+            1,
+        );
+        store.reset();
+        session
+            .prepare_commit(
+                &CommitCandidate::prepared(
+                    put_file_intent(
+                        "replace",
+                        "/docs/a.txt",
+                        staged.content_ref().clone(),
+                        DestinationBehavior::Replace,
+                    ),
+                    vec![PreparedContent::for_durable_content_write(
+                        namespace_id.clone(),
+                        staged.content_ref().clone(),
+                    )],
+                ),
+                Authorizer::Service,
+                test_fingerprint(),
+            )
+            .await
+            .expect("plan the replace");
+        let reads = store.take_get_keys();
+        assert!(
+            reads.iter().all(|key| !skipped_segments.contains(key)),
+            "planning a replace read an inode or child binding segment: {reads:?}"
         );
     }
 

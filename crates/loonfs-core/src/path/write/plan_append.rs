@@ -26,7 +26,11 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
             .resolve_authorized_target(target, AccessRight::Write.into())
             .await?;
         target.ensure_file()?;
-        let revision = self.view().latest_file_revision(&target).await?;
+        let revision = self
+            .view()
+            .latest_revision(target.resolved())
+            .await?
+            .ok_or_else(|| target.not_found())?;
         if let Some(expected) = expected {
             expected.ensure_revision(Some(revision.revision_no))?;
         }
@@ -37,7 +41,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
         }
         let content_ref = appended.content_ref.clone();
         self.commit.record_appended(appended);
-        let binding = self.view().source_binding(target.resolved()).await?;
+        let binding = self.view().source_binding(target.resolved())?;
         self.commit
             .replace_file(binding, &content_ref, Some(revision.content_ref.size_bytes))
             .await
