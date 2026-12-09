@@ -479,7 +479,7 @@ pub mod lookup_keys {
     }
 
     /// Builds a bytes row key, which orders one chain's rows by offset.
-    pub(super) fn chain_bytes_row_key(content_id: &ContentId, offset: u64) -> String {
+    pub fn chain_bytes_row_key(content_id: &ContentId, offset: u64) -> String {
         format!("{}{offset:020}", chain_bytes_prefix(content_id))
     }
 

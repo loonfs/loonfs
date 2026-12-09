@@ -7,6 +7,7 @@ mod layouts;
 mod read;
 mod retention;
 mod retry_gc;
+mod rows_extents;
 
 use super::*;
 use crate::manifest::FoldWalOutcome;

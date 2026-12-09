@@ -1,17 +1,21 @@
-//! Resolves a reference through its layout and visible WAL pieces.
+//! Resolves a reference through its layout and visible WAL pieces, and
+//! reads the reference's bytes from objects, bytes rows, and pieces.
 
 use super::content::{
     content_object_key_for_ref, describe_checksum, DurableContentValidationError,
 };
 use crate::error::{CoreError, Result};
 use crate::in_flight::STORE_READS_IN_FLIGHT;
+use crate::metadata::manifest_index;
 use crate::object_cache::ObjectCache;
+use crate::segment::VerifiedMetadataSegments;
 use crate::wal::ProjectedContent;
 use bytes::Bytes;
 use futures::{stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::keys::{content_blob, content_blob_name, content_span, content_span_name};
 use loonfs_objectstore::{ByteRange, ObjectStore};
-use loonfs_types::format::manifest::ContentLayoutRecord;
+use loonfs_types::format::manifest::{lookup_keys, ContentLayoutRecord};
+use loonfs_types::format::wal::MAX_WAL_INLINE_CONTENT_BYTES;
 use loonfs_types::{
     Checksum, ContentExtent, ContentId, ContentRef, ExtentObject, NamespaceId, PoolId,
 };
@@ -55,11 +59,38 @@ pub(crate) fn extent_object_name(extent: &ContentExtent) -> String {
     }
 }
 
-/// Objects and resident pieces needed to read a reference.
+/// The part of a layout's rows extent that a location reads, and the bytes
+/// that a read loaded from the chain's bytes rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocatedRows {
+    /// The chain whose bytes rows store the rows extent.
+    content_id: ContentId,
+    /// The offset where the rows extent starts, which is where the layout's
+    /// extents end.
+    start: u64,
+    /// The offset after the last byte of the rows extent that the location
+    /// reads.
+    end: u64,
+    /// The bytes that [`ContentLocation::load_rows`] loaded, or `None` before
+    /// a read loads them.
+    loaded: Option<LoadedRowBytes>,
+}
+
+/// Bytes of a rows extent from offset `start`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoadedRowBytes {
+    start: u64,
+    bytes: Bytes,
+}
+
+/// Objects, bytes rows, and resident pieces needed to read a reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContentLocation {
     object_key: String,
     pub(crate) extents: Vec<LocatedExtent>,
+    /// The part of the layout's rows extent that the reference reads, after
+    /// the extents, or `None` when the reference reads no bytes rows.
+    rows: Option<LocatedRows>,
     pieces: Vec<Bytes>,
     /// The chain's creator, as the layout row that the extents came from
     /// records it, or `None` when the location read no layout row.
@@ -70,6 +101,10 @@ impl ContentLocation {
     /// Truncates the layout at the lowest tail offset, then takes the pieces.
     /// A nonzero folded prefix without a layout is corruption. Every key is
     /// under the prefix of `pool_id`, the reading namespace's pool.
+    ///
+    /// The location reads the layout row and no bytes rows, because the
+    /// commit path resolves locations and reads no file bytes. A read loads
+    /// the bytes rows of its range with [`Self::load_rows`].
     pub(crate) async fn resolve<L: LayoutLookup>(
         lookup: &L,
         pool_id: &PoolId,
@@ -104,6 +139,7 @@ impl ContentLocation {
             end = content.pieces[0].offset;
         }
         let mut extents = Vec::new();
+        let mut rows = None;
         let mut creator_namespace_id = None;
         if end > 0 {
             let row = lookup
@@ -132,15 +168,104 @@ impl ContentLocation {
                 remaining -= extent.length;
                 extents.push(LocatedExtent { object_key, extent });
             }
+            // The layout covers `end`, so the bytes after its extents are in
+            // its rows extent.
+            if remaining > 0 {
+                rows = Some(LocatedRows {
+                    content_id: content_ref.content_id.clone(),
+                    start: end - remaining,
+                    end,
+                    loaded: None,
+                });
+            }
         } else if content_ref.size_bytes == 0 && content.is_none() {
             return Ok(Self::whole(pool_id, content_ref));
         }
         Ok(Self {
             object_key,
             extents,
+            rows,
             pieces,
             creator_namespace_id,
         })
+    }
+
+    /// Loads, from `segments`, the bytes rows that a read of `[start, end)`
+    /// of the reference needs. A range that ends before the rows extent, or
+    /// starts after it, loads nothing.
+    ///
+    /// Bytes rows are only in the segments of the reader's basis, so the WAL
+    /// tail isn't read. The scan starts at the row key of the offset where
+    /// the layout's extents end, so it never reads a row below that offset.
+    /// The rows from there must be contiguous and reach the smaller of `end`
+    /// and the end of the rows extent. A row can extend past that point,
+    /// because the reference can be shorter than the layout.
+    pub(crate) async fn load_rows<S: ObjectStore + ?Sized>(
+        &mut self,
+        segments: &VerifiedMetadataSegments<'_, S>,
+        start: u64,
+        end: u64,
+    ) -> Result<()> {
+        let Some(rows) = &mut self.rows else {
+            return Ok(());
+        };
+        let (first, last) = (start.max(rows.start), end.min(rows.end));
+        if first >= last {
+            return Ok(());
+        }
+        let content_id = &rows.content_id;
+        let corrupt = |message: String| {
+            CoreError::NamespaceCorrupt(format!("content `{content_id}` {message}"))
+        };
+        let mut next = rows.start;
+        let mut lower_bound = lookup_keys::chain_bytes_row_key(content_id, next);
+        let mut parts = Vec::new();
+        // Each page moves `lower_bound` past its last key, and the scan's
+        // keys are the offsets from `rows.start` to `last`, which are at most
+        // `MAX_WAL_INLINE_CONTENT_BYTES` apart. A page of the needed rows of
+        // a valid layout is at most that many bytes and one row.
+        while next < last {
+            let page = manifest_index::chain_bytes_page(
+                segments,
+                content_id,
+                &lower_bound,
+                last,
+                MAX_WAL_INLINE_CONTENT_BYTES,
+            )
+            .await?;
+            let Some((last_key, _)) = page.last() else {
+                return Err(corrupt(format!("has no bytes row at offset {next}")));
+            };
+            lower_bound = lookup_keys::after_row_key(last_key);
+            for (_, row) in page {
+                if row.offset > next {
+                    return Err(corrupt(format!("has no bytes row at offset {next}")));
+                }
+                if row.offset < next {
+                    return Err(corrupt(format!(
+                        "has a bytes row at offset {} inside the row that ends at offset {next}",
+                        row.offset
+                    )));
+                }
+                let row_end = next + row.bytes.len() as u64;
+                if row_end > first {
+                    let bytes = Bytes::from(row.bytes);
+                    parts.push(bytes.slice(
+                        loonfs_types::usize_from_u64(first.max(next) - next)
+                            ..loonfs_types::usize_from_u64(last.min(row_end) - next),
+                    ));
+                }
+                next = row_end;
+            }
+        }
+        rows.loaded = Some(LoadedRowBytes {
+            start: first,
+            bytes: match parts.len() {
+                1 => parts.remove(0),
+                _ => parts.concat().into(),
+            },
+        });
+        Ok(())
     }
 
     /// Returns the location of a reference whose bytes are the whole object
@@ -149,6 +274,7 @@ impl ContentLocation {
     pub(crate) fn whole(pool_id: &PoolId, content_ref: &ContentRef) -> Self {
         let object_key = content_object_key_for_ref(pool_id, content_ref);
         Self {
+            rows: None,
             extents: vec![LocatedExtent {
                 object_key: object_key.clone(),
                 extent: ContentExtent {
@@ -172,8 +298,10 @@ impl ContentLocation {
     pub(crate) fn has_pieces(&self) -> bool {
         !self.pieces.is_empty()
     }
+    /// Returns whether the location reads no folded bytes: no object and no
+    /// bytes row.
     pub(crate) fn is_resident(&self) -> bool {
-        self.extents.is_empty()
+        self.extents.is_empty() && self.rows.is_none()
     }
     pub(crate) fn extents_length(&self) -> u64 {
         self.extents.iter().map(|extent| extent.extent.length).sum()
@@ -183,12 +311,14 @@ impl ContentLocation {
     }
 
     /// The key of the object this location reads from that object's first
-    /// byte, when the location reads one object and no WAL pieces. A read
-    /// of the whole reference then reads exactly the first bytes of that
-    /// object.
+    /// byte, when the location reads one object, no bytes rows, and no WAL
+    /// pieces. A read of the whole reference then reads exactly the first
+    /// bytes of that object.
     pub(crate) fn single_object_key(&self) -> Option<&str> {
         match self.extents.as_slice() {
-            [located] if located.extent.offset == 0 && self.pieces.is_empty() => {
+            [located]
+                if located.extent.offset == 0 && self.rows.is_none() && self.pieces.is_empty() =>
+            {
                 Some(&located.object_key)
             }
             _ => None,
@@ -196,7 +326,9 @@ impl ContentLocation {
     }
 
     /// Reads `[start, end)` of the reference, from `object_cache` where it
-    /// has the first bytes of an object and from the store otherwise.
+    /// has the first bytes of an object and from the store otherwise. The
+    /// caller loads the bytes rows of the range with [`Self::load_rows`]
+    /// first.
     ///
     /// When those bytes are one whole object that one GET fetched, the read
     /// also returns their checksum, which it computed to check them against
@@ -266,6 +398,13 @@ impl ContentLocation {
             .buffered(STORE_READS_IN_FLIGHT)
             .try_collect()
             .await?;
+        if let Some(rows) = &self.rows {
+            let (first, last) = (start.max(rows.start), end.min(rows.end));
+            if first < last {
+                parts.push((rows.loaded_bytes(first, last), None));
+            }
+            offset = rows.end;
+        }
         for piece in &self.pieces {
             let piece_end = offset + piece.len() as u64;
             if offset < end && piece_end > start {
@@ -320,6 +459,25 @@ impl ContentLocation {
             object_cache.insert_content(object_key, &bytes);
         }
         Ok(bytes.to_vec())
+    }
+}
+
+impl LocatedRows {
+    /// Returns the loaded bytes from offset `first` to offset `last`.
+    fn loaded_bytes(&self, first: u64, last: u64) -> Bytes {
+        let loaded = self
+            .loaded
+            .as_ref()
+            .expect("a read loads the bytes rows of its range before it reads them");
+        let loaded_end = loaded.start + loaded.bytes.len() as u64;
+        assert!(
+            loaded.start <= first && last <= loaded_end,
+            "a read loads the bytes rows of its range before it reads them"
+        );
+        loaded.bytes.slice(
+            loonfs_types::usize_from_u64(first - loaded.start)
+                ..loonfs_types::usize_from_u64(last - loaded.start),
+        )
     }
 }
 

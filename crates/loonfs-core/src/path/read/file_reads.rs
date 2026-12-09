@@ -110,7 +110,7 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
     ) -> Result<FileBytes> {
         ensure_within_read_limit(content_ref.size_bytes, max_content_bytes)?;
         let bytes = self
-            .resolve_content_location(&content_ref)
+            .resolve_content_location_for_range(&content_ref, 0..content_ref.size_bytes)
             .await?
             .read_bytes(self.segments.store(), Some(self.object_cache), &content_ref)
             .await?;
@@ -168,6 +168,21 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
             content_ref,
         )
         .await
+    }
+
+    /// Resolves the location of `content_ref`, as
+    /// [`Self::resolve_content_location`] does, and loads the bytes rows that
+    /// a read of `range` of the reference needs from this view's basis.
+    pub(crate) async fn resolve_content_location_for_range(
+        &self,
+        content_ref: &ContentRef,
+        range: std::ops::Range<u64>,
+    ) -> Result<ContentLocation> {
+        let mut location = self.resolve_content_location(content_ref).await?;
+        location
+            .load_rows(&self.segments, range.start, range.end)
+            .await?;
+        Ok(location)
     }
 
     async fn download_ranges(
