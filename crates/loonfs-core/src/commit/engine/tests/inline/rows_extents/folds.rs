@@ -6,6 +6,7 @@
 use super::*;
 use crate::authorize::{Authorizer, ReadAccess};
 use crate::storage::content_admission::PreparedContent;
+use crate::ObjectRange;
 use loonfs_test_support::stores::{write_keys, MetadataMapStore};
 
 /// The inline threshold at which the tests' folds run, the default.
@@ -120,6 +121,36 @@ impl Namespace {
             bytes,
         )
         .await
+    }
+
+    /// Moves the retention floor to the head, compacts every run of the
+    /// revisions group, checks that no revision in the basis refers to the
+    /// chain of `file` afterwards, and claims the namespace again.
+    async fn drop_revisions_of(&mut self, file: &RowsFile) {
+        let namespace_id = self.namespace_id();
+        crate::test_support::NamespaceFixture::new(
+            self.store.as_ref(),
+            &namespace_id,
+            &crate::test_support::writer_at(
+                "test-writer",
+                crate::test_support::grace_elapsed_after(1_000),
+            ),
+        )
+        .advance_retention_floor(loonfs_types::RetentionTarget::Head {})
+        .await
+        .expect("advance the floor");
+        compact_every_revision_run(file).await;
+        let current = crate::test_support::namespace_store(&self.store, &namespace_id)
+            .load_current_manifest()
+            .await
+            .expect("the current manifest");
+        assert!(
+            !super::super::layouts::revision_content_ids(&self.store, &current)
+                .await
+                .contains(&file.content_ref.content_id),
+            "no revision in the basis refers to the chain"
+        );
+        self.claim_again().await;
     }
 
     /// Replaces the commit engine with one that claims the namespace again,
@@ -282,7 +313,8 @@ async fn three_folds_write_small_files_and_appends_to_bytes_rows() {
 /// 65th fold and at the 130th. Each object stores the chain's bytes rows
 /// and the new bytes, and the chain's rows start again after it.
 #[tokio::test]
-async fn a_file_that_grows_at_each_fold_gets_an_object_each_time_its_rows_reach_the_threshold() {
+async fn a_file_that_grows_at_each_fold_gets_an_object_each_time_its_rows_would_pass_the_threshold()
+{
     let mut namespace = Namespace::new().await;
     let mut bytes = Vec::new();
     let mut objects = Vec::new();
@@ -371,6 +403,41 @@ async fn a_zero_byte_file_gets_no_object_and_no_row() {
     assert_eq!(bytes_rows(&file.chain_rows_by_layout_run().await), []);
     file.assert_read_bytes(&[]).await;
 
+    // A direct download writes the empty whole object, which no fold
+    // writes, and signs one empty range of it.
+    let whole_key = loonfs_objectstore::keys::content_blob(
+        &pool_id(&namespace.store).await,
+        &file.content_ref.content_id,
+    );
+    assert!(namespace
+        .store
+        .head(&whole_key)
+        .await
+        .expect("head")
+        .is_none());
+    let download = file
+        .engine()
+        .direct_download_target(&file.path, None, 0, &file.context().await)
+        .await
+        .expect("download");
+    assert_eq!(
+        download.ranges,
+        [ObjectRange {
+            object_key: whole_key.clone(),
+            object_start: 0,
+            length: 0,
+        }]
+    );
+    assert_eq!(
+        namespace
+            .store
+            .head(&whole_key)
+            .await
+            .expect("head")
+            .map(|stored| stored.size_bytes),
+        Some(0)
+    );
+
     namespace
         .commit("copy", vec![copy("/empty", "/copy")], Vec::new())
         .await;
@@ -380,19 +447,6 @@ async fn a_zero_byte_file_gets_no_object_and_no_row() {
         .await
         .assert_read_bytes(&[])
         .await;
-    let download = file
-        .engine()
-        .direct_download_target(&file.path, None, 0, &file.context().await)
-        .await
-        .expect("download");
-    assert_eq!(
-        download
-            .ranges
-            .iter()
-            .map(|range| range.length)
-            .sum::<u64>(),
-        0
-    );
 }
 
 /// Checks that a fold writes nothing for a chain when a copy in the fold's
@@ -757,32 +811,10 @@ async fn an_unreferenced_chains_rows_stay_with_their_layout_so_an_append_to_a_re
 
     // d. The floor moves to the head, and a compaction of the revisions
     // group drops every revision that refers to C.
-    crate::test_support::NamespaceFixture::new(
-        namespace.store.as_ref(),
-        &namespace.namespace_id(),
-        &crate::test_support::writer_at(
-            "test-writer",
-            crate::test_support::grace_elapsed_after(1_000),
-        ),
-    )
-    .advance_retention_floor(loonfs_types::RetentionTarget::Head {})
-    .await
-    .expect("advance the floor");
-    compact_every_revision_run(&chain).await;
-    let current = crate::test_support::namespace_store(&namespace.store, &namespace.namespace_id())
-        .load_current_manifest()
-        .await
-        .expect("the current manifest");
-    assert!(
-        !super::super::layouts::revision_content_ids(&namespace.store, &current)
-            .await
-            .contains(&chain.content_ref.content_id),
-        "no revision in the basis refers to C"
-    );
+    namespace.drop_revisions_of(&chain).await;
 
     // c. A commit in the tail refers to C's first 100 bytes with a layout of
     // one object.
-    namespace.claim_again().await;
     let restored_ref = ContentRef::blob_v1(
         chain.content_ref.content_id.clone(),
         &bytes[..100],
@@ -870,4 +902,571 @@ async fn an_unreferenced_chains_rows_stay_with_their_layout_so_an_append_to_a_re
     );
     grown.assert_read_bytes(&ranges).await;
     assert_revision_reads(&restored).await;
+}
+
+/// When a base compaction of every run of the layouts group, built while no
+/// revision in the basis referred to a chain, installs, relative to the
+/// publication of a fold of the chain's pieces.
+#[derive(Debug, Clone, Copy)]
+enum CompactionInstall {
+    /// After the fold writes its segments and before it publishes.
+    BeforeTheFoldPublishes,
+    /// After the fold publishes.
+    AfterTheFoldPublishes,
+}
+
+/// Puts a 900-byte file of chain C, folds it to a bytes row, replaces it,
+/// and drops every revision that refers to C, so C's layout row and bytes
+/// row stay in the basis with no revision. Then puts the same inline
+/// content again in a new commit, so the tail has C's pieces from offset 0
+/// and no layout, appends one byte when `append` is set, and folds while a
+/// base compaction of every layout run, built before the fold, installs as
+/// `install` says. Checks that the fold writes C's pieces to one object
+/// with a layout of objects alone, and that every revision of the file reads
+/// its bytes afterwards.
+async fn assert_a_chain_put_again_folds_to_an_object(install: CompactionInstall, append: bool) {
+    let case = format!("{install:?}, append: {append}");
+    let mut namespace = Namespace::new().await;
+    let bytes: Vec<u8> = (0..900_u32)
+        .map(|index| u8::try_from(index % 251).expect("below 251"))
+        .collect();
+    let value = inline(Bytes::from(bytes.clone()));
+    namespace
+        .commit(
+            "put",
+            vec![put("/f", value.content_ref())],
+            vec![value.clone()],
+        )
+        .await;
+    namespace.fold().await;
+    let chain = namespace.file("/f", &bytes).await;
+    assert_eq!(
+        chain_rows(&chain).await,
+        (vec![(900, 900)], vec![(0, 900)]),
+        "{case}"
+    );
+    let replacement_bytes = filled(b'z', 20);
+    let replacement = inline(Bytes::from(replacement_bytes.clone()));
+    namespace
+        .commit(
+            "replace",
+            vec![replacing("/f", replacement.content_ref())],
+            vec![replacement],
+        )
+        .await;
+    namespace.fold().await;
+    let replaced = namespace.file("/f", &replacement_bytes).await;
+    namespace.drop_revisions_of(&chain).await;
+
+    // The same inline content again, in a new commit: the tail has C's
+    // pieces from offset 0, and no layout of C.
+    namespace
+        .commit(
+            "put-again",
+            vec![replacing("/f", value.content_ref())],
+            vec![value],
+        )
+        .await;
+    let mut expected = bytes.clone();
+    if append {
+        namespace.append("append", "/f", b"!").await;
+        expected.push(b'!');
+    }
+    let (_, runs) = chain.layout_group_runs().await;
+    let (build, report) = chain.build_oldest_layout_runs(runs.len()).await;
+    let namespace_id = namespace.namespace_id();
+    let store = crate::test_support::namespace_store(Arc::clone(&namespace.store), &namespace_id);
+    let lane = namespace.engine.publication_lane();
+    namespace.store.reset();
+    match install {
+        CompactionInstall::BeforeTheFoldPublishes => {
+            let position = namespace
+                .engine
+                .load_position_alone()
+                .await
+                .expect("the session's position");
+            let clock = store.start_clock();
+            let crate::FoldWriteOutcome::Written(writes) = store
+                .write_fold_segments(&position, &clock)
+                .await
+                .expect("the fold's segments")
+            else {
+                panic!("{case}: the tail has commits to fold");
+            };
+            let installed = store
+                .install_compaction_in_lane(build, report, &lane)
+                .await
+                .expect("install the compaction");
+            std::assert_matches!(
+                installed,
+                crate::CompactionUnitOutcome::Published { .. },
+                "{case}"
+            );
+            assert_eq!(
+                chain_rows(&chain).await,
+                (Vec::new(), Vec::new()),
+                "{case}: the compaction drops C's rows"
+            );
+            let mut guard = lane.lock().await;
+            let turn = guard.turn().expect("the session has its epoch");
+            store
+                .publish_fold_in_turn(turn, writes, &clock)
+                .await
+                .expect("publish the fold");
+        }
+        CompactionInstall::AfterTheFoldPublishes => {
+            namespace.engine.fold().await.expect("fold");
+            let installed = store
+                .install_compaction_in_lane(build, report, &lane)
+                .await
+                .expect("install the compaction");
+            std::assert_matches!(
+                installed,
+                crate::CompactionUnitOutcome::Published { .. },
+                "{case}"
+            );
+        }
+    }
+    let content_puts = write_keys(&namespace.store.snapshot(), &KeyPredicate::content_blob());
+    assert_eq!(content_puts.len(), 1, "{case}: {content_puts:?}");
+    namespace.claim_again().await;
+
+    let file = namespace.file("/f", &expected).await;
+    assert_eq!(
+        file.content_ref.content_id, chain.content_ref.content_id,
+        "{case}"
+    );
+    let layout = file.greatest_layout().await;
+    let length = u64::try_from(expected.len()).expect("a small file");
+    assert_eq!(layout.rows_bytes, 0, "{case}");
+    assert_eq!(
+        layout
+            .extents
+            .iter()
+            .map(|extent| (extent.offset, extent.length))
+            .collect::<Vec<_>>(),
+        [(0, length)],
+        "{case}"
+    );
+    file.assert_read_bytes(&[(0, length), (0, 1), (899, length)])
+        .await;
+    if append {
+        assert_revision_reads(&file.at_revision(file.revision_no.0 - 1, &bytes)).await;
+    }
+    assert_revision_reads(&replaced).await;
+}
+
+/// Checks that a fold writes a chain whose pieces in the tail start at
+/// offset 0, and whose longest layout is from the basis, to one object, in
+/// each order of the fold and a base compaction that drops the basis's
+/// layout and bytes row of the chain, with and without an append after the
+/// second put (see [`assert_a_chain_put_again_folds_to_an_object`]).
+#[tokio::test]
+async fn a_fold_writes_a_chain_put_again_to_an_object() {
+    for install in [
+        CompactionInstall::BeforeTheFoldPublishes,
+        CompactionInstall::AfterTheFoldPublishes,
+    ] {
+        for append in [false, true] {
+            assert_a_chain_put_again_folds_to_an_object(install, append).await;
+        }
+    }
+}
+
+/// Returns the object keys of the extents of the greatest layout of
+/// `file`'s chain.
+async fn layout_object_keys(file: &RowsFile) -> BTreeSet<String> {
+    let pool_id = pool_id(&file.store).await;
+    file.greatest_layout()
+        .await
+        .extents
+        .iter()
+        .map(|extent| crate::storage::content_location::extent_object_key(&pool_id, extent))
+        .collect()
+}
+
+/// Checks that an aged pool collection keeps every object that a layout
+/// lists and deletes a download's object, which no layout lists, and that
+/// every file reads its bytes afterwards. A fold writes a file whose two
+/// inline writes pass the threshold to an object, a copy of a file in a
+/// bytes row writes the row's bytes to an object that the copy's layout
+/// lists, and a direct download of another file in a bytes row writes an
+/// object of its own.
+#[tokio::test]
+async fn a_pool_collection_keeps_the_objects_that_layouts_list_and_deletes_a_downloads_object() {
+    let mut namespace = Namespace::new().await;
+    let half = filled(b'b', 40 * KIB);
+    let big_bytes = [half.as_slice(), half.as_slice()].concat();
+    let small_bytes = filled(b's', 900);
+    let downloaded_bytes = filled(b'd', 500);
+    namespace.put("big", &[("/big", &half)]).await;
+    namespace.append("big-append", "/big", &half).await;
+    namespace
+        .put(
+            "small",
+            &[("/small", &small_bytes), ("/downloaded", &downloaded_bytes)],
+        )
+        .await;
+    assert_eq!(namespace.fold().await.len(), 1, "the object of /big");
+    namespace
+        .commit("copy", vec![copy("/small", "/copy")], Vec::new())
+        .await;
+    namespace.fold().await;
+    let big = namespace.file("/big", &big_bytes).await;
+    let copied = namespace.file("/copy", &small_bytes).await;
+    let downloaded = namespace.file("/downloaded", &downloaded_bytes).await;
+    let mut listed = layout_object_keys(&big).await;
+    listed.extend(layout_object_keys(&copied).await);
+    assert_eq!(listed.len(), 2, "{listed:?}");
+    let download = downloaded
+        .engine()
+        .direct_download_target(&downloaded.path, None, 0, &downloaded.context().await)
+        .await
+        .expect("download");
+    let [range] = download.ranges.as_slice() else {
+        panic!("expected one range, got {:?}", download.ranges);
+    };
+    let pool_id = pool_id(&namespace.store).await;
+    let content_prefix = loonfs_objectstore::keys::content_prefix(&pool_id);
+    let stored = || async {
+        namespace
+            .store
+            .list_prefix(&content_prefix)
+            .await
+            .expect("list the content prefix")
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    };
+    let mut before = listed.clone();
+    before.insert(range.object_key.clone());
+    assert_eq!(stored().await, before);
+
+    let aged = MetadataMapStore::aged(Arc::clone(&namespace.store), KeyPredicate::any());
+    crate::test_support::pool_store(&aged, &pool_id)
+        .gc(
+            None,
+            &WriterAt {
+                now_ms: crate::limits::GC_GRACE_WINDOW_MS + 1,
+                ..namespace.context.clone()
+            }
+            .clock(),
+        )
+        .await
+        .expect("collect the pool");
+    assert_eq!(stored().await, listed);
+    big.assert_read_bytes(&[(0, 80 * 1024), (40 * 1024 - 1, 40 * 1024 + 1)])
+        .await;
+    copied.assert_read_bytes(&[(0, 900)]).await;
+    namespace
+        .file("/small", &small_bytes)
+        .await
+        .assert_read_bytes(&[(0, 900)])
+        .await;
+    downloaded.assert_read_bytes(&[(0, 500)]).await;
+}
+
+/// Restores revision `restored` of `/f`, whose chain is the chain of
+/// `chain`, and whose revisions' bytes are `revisions` in order, and checks
+/// that the restore writes `cut`, the bytes of the chain's bytes rows below
+/// the restored revision's end, to one object. Then appends to `/f`, folds,
+/// and checks that the append starts a new chain, whose layout lists only
+/// the base chain's objects and a row of the append, and that every
+/// revision reads its bytes.
+async fn assert_a_restore_cuts_a_row_and_an_append_starts_a_new_chain(
+    namespace: &mut Namespace,
+    chain: &RowsFile,
+    revisions: &[Vec<u8>],
+    restored: usize,
+    cut: &[u8],
+) {
+    namespace.store.reset();
+    namespace
+        .commit(
+            "restore",
+            vec![restore("/f", u64::try_from(restored).expect("a revision"))],
+            Vec::new(),
+        )
+        .await;
+    let written = write_keys(&namespace.store.snapshot(), &KeyPredicate::content_blob());
+    let [key] = written.as_slice() else {
+        panic!("expected one content write, got {written:?}");
+    };
+    assert_eq!(
+        namespace
+            .store
+            .get(key, None)
+            .await
+            .expect("get the object")
+            .expect("the object")
+            .as_ref(),
+        cut
+    );
+    let restored_bytes = &revisions[restored - 1];
+    namespace.append("append", "/f", b"?").await;
+    namespace.fold().await;
+    let grown_bytes = [restored_bytes.as_slice(), b"?"].concat();
+    let grown = namespace.file("/f", &grown_bytes).await;
+    assert_ne!(grown.content_ref.content_id, chain.content_ref.content_id);
+    let layout = grown.greatest_layout().await;
+    assert_eq!(layout.rows_bytes, 1);
+    assert!(
+        layout
+            .extents
+            .iter()
+            .all(|extent| extent.content_id == chain.content_ref.content_id),
+        "{layout:?}"
+    );
+    let size = grown_bytes.len() as u64;
+    grown
+        .assert_read_bytes(&[(0, size), (size - 2, size)])
+        .await;
+    let mut revision_bytes = revisions.to_vec();
+    revision_bytes.push(restored_bytes.clone());
+    for (index, bytes) in revision_bytes.iter().enumerate() {
+        let revision_no = u64::try_from(index + 1).expect("a revision");
+        assert_revision_reads(&chain.at_revision(revision_no, bytes)).await;
+    }
+}
+
+/// Checks that a restore of a revision that ends inside a bytes row that a
+/// fold wrote writes the row's bytes below that end to one object, and that
+/// an append to the restored file starts a new chain, because the chain's
+/// longest layout is longer than the restored revision. In the first case
+/// the chain is one 150-byte row, which a put of 100 bytes and an append of
+/// 50 before one fold make, and the restore cuts it at 100 bytes. In the
+/// second case the chain is a 70 KiB object, which a fold writes because the
+/// put passes the threshold, and then one 50-byte row of two appends, and
+/// the restore cuts the row after its first 30 bytes.
+#[tokio::test]
+async fn a_restore_that_cuts_a_row_writes_an_object_and_an_append_to_it_starts_a_new_chain() {
+    let bytes = |length: usize, byte: u8| filled(byte, length);
+
+    let mut namespace = Namespace::new().await;
+    let first = bytes(100, b'a');
+    let second = [first.as_slice(), &bytes(50, b'b')].concat();
+    namespace.put("put", &[("/f", &first)]).await;
+    namespace.append("append-1", "/f", &second[100..]).await;
+    namespace.fold().await;
+    let chain = namespace.file("/f", &second).await;
+    assert_eq!(chain_rows(&chain).await, (vec![(150, 150)], vec![(0, 150)]));
+    assert_a_restore_cuts_a_row_and_an_append_starts_a_new_chain(
+        &mut namespace,
+        &chain,
+        &[first.clone(), second],
+        1,
+        &first,
+    )
+    .await;
+
+    let mut namespace = Namespace::new().await;
+    let first = bytes(70 * KIB, b'o');
+    let second = [first.as_slice(), &bytes(30, b'r')].concat();
+    let third = [second.as_slice(), &bytes(20, b's')].concat();
+    namespace.put("put", &[("/f", &first)]).await;
+    assert_eq!(namespace.fold().await.len(), 1, "the 70 KiB object");
+    namespace
+        .append("append-1", "/f", &second[first.len()..])
+        .await;
+    namespace
+        .append("append-2", "/f", &third[second.len()..])
+        .await;
+    namespace.fold().await;
+    let chain = namespace.file("/f", &third).await;
+    let length = u64::try_from(third.len()).expect("a small file");
+    let object_length = u64::try_from(first.len()).expect("a small file");
+    assert_eq!(
+        chain_rows(&chain).await,
+        (
+            vec![(object_length, 0), (length, 50)],
+            vec![(object_length, 50)]
+        )
+    );
+    assert_a_restore_cuts_a_row_and_an_append_starts_a_new_chain(
+        &mut namespace,
+        &chain,
+        &[first, second.clone(), third],
+        2,
+        &second[70 * KIB..],
+    )
+    .await;
+}
+
+/// Checks that a copy validated while a fold of the copied file's pieces
+/// has written its segments, and committed before that fold publishes,
+/// writes the pieces to an object whose layout has the size of the fold's
+/// layout of rows alone. Once a fold adds the copy's layout to the basis,
+/// that newer layout is the chain's greatest, and a base compaction of every
+/// run drops the bytes row that the object stores, and both files read
+/// their bytes before and after the compaction.
+#[tokio::test]
+async fn a_copy_committed_while_a_row_fold_publishes_gives_the_chain_its_newer_object_layout() {
+    let mut namespace = Namespace::new().await;
+    let bytes = filled(b'c', 900);
+    namespace.put("put", &[("/f", &bytes)]).await;
+    let namespace_id = namespace.namespace_id();
+    let store = crate::test_support::namespace_store(Arc::clone(&namespace.store), &namespace_id);
+    let position = namespace
+        .engine
+        .load_position_alone()
+        .await
+        .expect("the session's position");
+    let clock = store.start_clock();
+    let crate::FoldWriteOutcome::Written(writes) = store
+        .write_fold_segments(&position, &clock)
+        .await
+        .expect("the fold's segments")
+    else {
+        panic!("the tail has a commit to fold");
+    };
+    namespace.store.reset();
+    namespace
+        .commit("copy", vec![copy("/f", "/copy")], Vec::new())
+        .await;
+    assert_eq!(
+        write_keys(&namespace.store.snapshot(), &KeyPredicate::content_blob()).len(),
+        1,
+        "the copy's validation writes the pieces to an object"
+    );
+    {
+        let lane = namespace.engine.publication_lane();
+        let mut guard = lane.lock().await;
+        let turn = guard.turn().expect("the session has its epoch");
+        store
+            .publish_fold_in_turn(turn, writes, &clock)
+            .await
+            .expect("publish the fold");
+    }
+    namespace.claim_again().await;
+    let file = namespace.file("/f", &bytes).await;
+    assert_eq!(
+        bytes_rows(&file.chain_rows_by_layout_run().await),
+        [(0, 900)]
+    );
+    namespace.fold().await;
+    let layout = file.greatest_layout().await;
+    assert_eq!(
+        (
+            layout.rows_bytes,
+            layout
+                .extents
+                .iter()
+                .map(|extent| extent.length)
+                .collect::<Vec<_>>()
+        ),
+        (0, vec![900]),
+        "the copy's layout of the same size is newer"
+    );
+    let copied = namespace.file("/copy", &bytes).await;
+    for file in [&file, &copied] {
+        file.assert_read_bytes(&[(0, 900), (899, 900)]).await;
+    }
+    let (_, runs) = file.layout_group_runs().await;
+    file.compact_oldest_layout_runs(runs.len()).await;
+    assert_eq!(bytes_rows(&file.chain_rows_by_layout_run().await), []);
+    for file in [&file, &copied] {
+        file.assert_read_bytes(&[(0, 900), (899, 900)]).await;
+    }
+}
+
+/// Checks that a fold that fails at its manifest put after it wrote its
+/// segments, including the bytes row of a small file, publishes nothing, and
+/// that the same writer's retry of the fold publishes the file's one bytes
+/// row, which every read then reads.
+#[tokio::test]
+async fn a_row_fold_that_fails_at_its_manifest_put_is_retried_by_the_same_writer() {
+    use loonfs_test_support::stores::{FailStore, InjectedError, OperationSelector};
+    let mut namespace = Namespace::new().await;
+    let bytes = filled(b'r', 900);
+    namespace.put("put", &[("/f", &bytes)]).await;
+    let namespace_id = namespace.namespace_id();
+    let position = namespace
+        .engine
+        .load_position_alone()
+        .await
+        .expect("the session's position");
+    let lane = namespace.engine.publication_lane();
+    let failing = FailStore::new(
+        Arc::clone(&namespace.store),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::Put,
+        InjectedError::PermissionDenied("manifest failure".to_owned()),
+    );
+    failing.fail_all();
+    namespace.store.reset();
+    let clock = || {
+        crate::time::OperationClock::start(0, Arc::new(loonfs_types::StdMonotonicTimer::default()))
+    };
+    let failed = crate::test_support::namespace_store(&failing, &namespace_id)
+        .fold_wal_tail_in_lane(&position, &lane, &clock())
+        .await;
+    assert!(failed.is_err(), "the manifest put fails");
+    let operations = namespace.store.snapshot();
+    assert!(!write_keys(&operations, &KeyPredicate::metadata_segment()).is_empty());
+    assert_eq!(
+        write_keys(&operations, &KeyPredicate::content_blob()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        crate::test_support::namespace_store(&namespace.store, &namespace_id)
+            .load_current_manifest()
+            .await
+            .expect("manifest")
+            .manifest(),
+        *position.read_basis().basis.manifest(),
+        "the failed fold publishes nothing"
+    );
+    let folded = crate::test_support::namespace_store(Arc::clone(&namespace.store), &namespace_id)
+        .fold_wal_tail_in_lane(&position, &lane, &clock())
+        .await
+        .expect("retry the fold");
+    assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
+    namespace.claim_again().await;
+    let file = namespace.file("/f", &bytes).await;
+    assert_eq!(
+        bytes_rows(&file.chain_rows_by_layout_run().await),
+        [(0, 900)]
+    );
+    file.assert_reads(&[(0, 900), (450, 451)]).await;
+}
+
+/// Checks that a writer whose inline threshold is lower than the earlier
+/// fold's writes a chain that the earlier fold stored in a 900-byte bytes
+/// row to one object at its first fold of an append, because the chain's
+/// rows and the append pass the lower threshold. The object stores the row's
+/// bytes and the append, a base compaction of every run then drops the row,
+/// and the file reads its bytes throughout.
+#[tokio::test]
+async fn a_writer_with_a_lower_threshold_writes_rows_that_an_earlier_fold_wrote_to_an_object() {
+    let mut namespace = Namespace::new().await;
+    let first = filled(b'l', 900);
+    namespace.put("put", &[("/f", &first)]).await;
+    namespace.fold().await;
+    let chain = namespace.file("/f", &first).await;
+    assert_eq!(chain_rows(&chain).await, (vec![(900, 900)], vec![(0, 900)]));
+
+    namespace.claim_again().await;
+    namespace.engine.namespace.inline_content_threshold_bytes = 500;
+    namespace.append("append", "/f", b"0123456789").await;
+    let written = namespace.fold().await;
+    assert_eq!(written.len(), 1, "{written:?}");
+    let bytes = [first.as_slice(), b"0123456789"].concat();
+    let file = namespace.file("/f", &bytes).await;
+    let layout = file.greatest_layout().await;
+    assert_eq!(
+        (
+            layout.rows_bytes,
+            layout
+                .extents
+                .iter()
+                .map(|extent| extent.length)
+                .collect::<Vec<_>>()
+        ),
+        (0, vec![910])
+    );
+    file.assert_read_bytes(&[(0, 910), (895, 905)]).await;
+    let (_, runs) = file.layout_group_runs().await;
+    file.compact_oldest_layout_runs(runs.len()).await;
+    assert_eq!(bytes_rows(&file.chain_rows_by_layout_run().await), []);
+    file.assert_read_bytes(&[(0, 910), (895, 905)]).await;
+    assert_revision_reads(&chain.at_revision(1, &first)).await;
 }

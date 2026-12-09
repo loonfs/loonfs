@@ -30,9 +30,9 @@ mod support;
 
 use support::*;
 pub(crate) use support::{
-    bootstrap_namespace, build_namespace_manifest_from_metadata_state, compact_a_family_group,
-    control_requests, create_snapshot, dropped_segments, load_current_projection,
-    plan_a_family_group_compaction, publish_manifest_with_segments, publish_planned_compaction,
-    segment_keys, segment_keys_of_the_current_manifest, test_context, write_namespace_manifest,
-    write_test_file, writer_at, ManifestMetadataSource,
+    bootstrap_namespace, build_namespace_manifest_from_metadata_state, build_planned_compaction,
+    compact_a_family_group, control_requests, create_snapshot, dropped_segments,
+    load_current_projection, plan_a_family_group_compaction, publish_manifest_with_segments,
+    publish_planned_compaction, segment_keys, segment_keys_of_the_current_manifest, test_context,
+    write_namespace_manifest, write_test_file, writer_at, ManifestMetadataSource,
 };

@@ -87,8 +87,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// tail through the fork point) on top of `manifest_1`, and returns the
     /// fork's newest manifest after the publication.
     ///
-    /// The fold writes each chain's pending pieces as one extent under the
-    /// pool's prefix, with the source as the chain's creator, and a metadata
+    /// The fold writes each chain's pending pieces to a bytes row or an
+    /// object by the rule of a fold (see
+    /// [`fold_chain_content`](crate::storage::tail_content::fold_chain_content)),
+    /// with the source as the chain's creator, and a metadata
     /// segment under this namespace's prefix for each family that the tail's
     /// commits touched. Manifest 2 is still initializing. It lists manifest
     /// 1's runs and the new run, and its head is the fork point. Its
@@ -150,7 +152,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         let manifest_2 = NamespaceManifestPayload {
             activity: payload.activity,
             ..self
-                .build_namespace_manifest_for_projection(&projection, &folded)
+                .build_namespace_manifest_for_projection(&projection, folded)
                 .await?
         };
         match self

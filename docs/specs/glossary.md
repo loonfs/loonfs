@@ -233,7 +233,7 @@ A set of related row families compacted together to keep them consistent (for ex
 
 ### Fold
 
-Writing committed records from the WAL tail into new metadata segments and publishing the next manifest so readers replay fewer WAL objects. A fold also moves the tail's [pieces](#piece) out of the WAL. It writes each chain's new bytes as one [bytes row](#bytes-row), or writes them to a content object when the chain's bytes rows would pass the folding runtime's inline threshold (64 KiB by default). For example, a fold that covers a put of a 900-byte file writes one 900-byte row and no content object. Folding does not change visible history, and the namespace's writer session runs it. See [Folding the WAL](format.md#7-folding-the-wal).
+Writing committed records from the WAL tail into new metadata segments and publishing the next manifest so readers replay fewer WAL objects. A fold also moves the tail's [pieces](#piece) out of the WAL. It writes each chain's new bytes as one [bytes row](#bytes-row), or writes them to a content object when the chain's bytes rows would pass the folding runtime's inline threshold (64 KiB by default), and in the other cases that [Bytes rows and objects](format.md#bytes-rows-and-objects) lists. For example, a fold that covers a put of a 900-byte file writes one 900-byte row and no content object. Folding does not change visible history, and the namespace's writer session runs it. See [Folding the WAL](format.md#7-folding-the-wal).
 
 ### Fold age
 

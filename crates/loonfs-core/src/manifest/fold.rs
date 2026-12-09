@@ -88,6 +88,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
             })
             .collect::<Result<Vec<_>>>()?;
         let view = projection.metadata_view();
+        // A layout row at or below the basis's head is from the basis, and
+        // a layout row above it is from a commit in the tail.
+        let basis_seq = projection.manifest_segments.manifest().payload().head_seq;
         let max_rows_bytes = u64_from_usize(self.inline_content_threshold_bytes);
         let folded = Mutex::new(FoldedTailContent::default());
         // In a live namespace, failed folds leave committed content for the next fold.
@@ -100,6 +103,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                         &view,
                         &content,
                         pieces,
+                        basis_seq,
                         max_rows_bytes,
                     )
                     .await?;
@@ -169,7 +173,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             started_folded_wal_no,
             head: projection.head().clone(),
             tail_activity: projection.tail_state.activity(),
-            run: self.write_fold_run(&projection, &folded).await?,
+            run: self.write_fold_run(&projection, folded).await?,
         })))
     }
 
@@ -344,7 +348,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub(super) async fn build_namespace_manifest_for_projection(
         &self,
         projection: &ManifestProjection<'_, S>,
-        folded: &FoldedTailContent,
+        folded: FoldedTailContent,
     ) -> Result<NamespaceManifestPayload> {
         let writes = FoldWrites {
             started_folded_wal_no: projection
@@ -366,7 +370,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     async fn write_fold_run(
         &self,
         projection: &ManifestProjection<'_, S>,
-        folded: &FoldedTailContent,
+        folded: FoldedTailContent,
     ) -> Result<Option<FoldRun>> {
         let previous = projection.manifest_segments.manifest().payload();
         let tail_state = projection.tail_state.combined_rows();

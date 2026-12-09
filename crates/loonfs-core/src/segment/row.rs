@@ -117,25 +117,29 @@ pub(crate) fn manifest_rows_for_family_after_seq(
 }
 
 /// Replaces the tail's layouts of the chains that a fold wrote with the
-/// fold's layouts, adds the fold's bytes rows, and restores row-key order.
+/// fold's layouts, moves the fold's bytes rows in, and restores row-key
+/// order. Each family takes its rows out of `folded`, so the fold's output
+/// is never copied.
 pub(super) fn with_fold_rows(
     family: MetadataRowFamily,
     mut rows: Vec<MetadataRow>,
-    folded: &FoldedTailContent,
+    folded: &mut FoldedTailContent,
 ) -> Vec<MetadataRow> {
     match family {
         MetadataRowFamily::ContentLayouts => {
             rows.retain(|row| !matches!(row, MetadataRow::ContentLayout(record) if folded.layouts.contains_key(&record.content_id)));
             rows.extend(
-                folded
-                    .layouts
-                    .values()
-                    .cloned()
+                std::mem::take(&mut folded.layouts)
+                    .into_values()
                     .map(MetadataRow::ContentLayout),
             );
         }
         MetadataRowFamily::ChainBytes => {
-            rows.extend(folded.rows.iter().cloned().map(MetadataRow::ChainBytes));
+            rows.extend(
+                std::mem::take(&mut folded.rows)
+                    .into_iter()
+                    .map(MetadataRow::ChainBytes),
+            );
         }
         _ => return rows,
     }

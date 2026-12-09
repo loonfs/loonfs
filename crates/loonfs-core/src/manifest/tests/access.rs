@@ -79,7 +79,7 @@ async fn a_published_segment_answers_at_the_sequence_the_read_asks_for() {
         },
         ..crate::test_support::namespace_store(&store, &namespace_id)
     }
-    .build_manifest_segments(&state, &Default::default())
+    .build_manifest_segments(&state, Default::default())
     .await
     .expect("build segments");
     let access_segments = segments
@@ -154,7 +154,7 @@ async fn every_metadata_source_resolves_the_same_effective_rights() {
         },
         ..crate::test_support::namespace_store(&store, &namespace_id)
     }
-    .build_manifest_segments(&state, &Default::default())
+    .build_manifest_segments(&state, Default::default())
     .await
     .expect("build segments");
     let manifest = publish_manifest_with_segments(

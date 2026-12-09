@@ -14,8 +14,8 @@ use bytes::Bytes;
 use loonfs_objectstore::{required_checksum, AssemblySource, ObjectStore, ObjectStoreError};
 use loonfs_types::format::manifest::{ChainBytesRecord, ContentLayoutRecord};
 use loonfs_types::{
-    Checksum, ChecksumAlgorithm, ChecksumDigest, ContentExtent, ContentId, ContentLayout,
-    ContentRef, ExtentObject, NamespaceId, PoolId, SpanObjectId,
+    Checksum, ChecksumAlgorithm, ChecksumDigest, CommitSeq, ContentExtent, ContentId,
+    ContentLayout, ContentRef, ExtentObject, NamespaceId, PoolId, SpanObjectId,
 };
 use std::collections::HashMap;
 
@@ -236,25 +236,44 @@ pub(crate) enum ChainFoldOutcome {
 /// object if the chain needs one.
 ///
 /// The fold takes the chain's greatest layout in its view, which `lookup`
-/// reads. When the chain's bytes past that layout's end, together with the
-/// layout's rows extent, are at most `max_rows_bytes` (the folding runtime's
-/// inline threshold), the fold writes those bytes as one bytes row and sends
-/// no content request. Otherwise it writes the rows extent's bytes and the
-/// new bytes to an object under the fold's policy (see
-/// [`write_tail_content`]). A zero-byte chain gets a layout of one empty
-/// whole extent, and no object or row, because no reader fetches an empty
-/// object.
+/// reads, and `basis_seq` is the head of the fold's basis, so a layout row
+/// at or below it is from the basis and a layout row above it is from a
+/// commit in the tail. The fold writes a content object under the fold's
+/// policy (see [`write_tail_content`]) in three cases:
+///
+/// - The tail's pieces start at offset 0 and the greatest layout is from the
+///   basis. The chain is put again, and a base compaction can drop the
+///   basis's layout and rows of the chain before the fold publishes, so the
+///   fold writes every piece to the object, and never a row at offset 0,
+///   whose key an old row can still have.
+/// - The chain's bytes past the greatest layout's end, together with the
+///   layout's rows extent, are more than `max_rows_bytes` (the folding
+///   runtime's inline threshold).
+/// - The fold runs in the chain's creator, and the layout's extents already
+///   break the extent cap that the object's write enforces, so the write
+///   combines them.
+///
+/// Otherwise the fold writes the bytes past the greatest layout's end as one
+/// bytes row and sends no content request, and when a layout from a commit
+/// in the tail already covers every piece, it writes nothing. A zero-byte
+/// chain gets a layout of one empty whole extent, and no object or row,
+/// because no reader fetches an empty object.
 pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>(
     content_writes: ContentWrites<'_, S>,
     lookup: &L,
     content: &ProjectedContent,
     pieces: Vec<Bytes>,
+    basis_seq: CommitSeq,
     max_rows_bytes: u64,
 ) -> Result<ChainFoldOutcome> {
     let newest = &content.content_ref;
     let pieces_start = content.pieces[0].offset;
     let greatest = lookup.content_layout(&newest.content_id).await?;
-    if greatest.is_none() && newest.size_bytes == 0 {
+    let put_again = pieces_start == 0
+        && greatest
+            .as_ref()
+            .is_some_and(|row| row.committed_seq <= basis_seq);
+    if newest.size_bytes == 0 && (greatest.is_none() || put_again) {
         return Ok(ChainFoldOutcome::Layout(ContentLayoutRecord {
             content_id: newest.content_id.clone(),
             committed_seq: content.committed_seq,
@@ -288,11 +307,19 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
         )));
     }
     let new_bytes = newest.size_bytes.saturating_sub(layout_end);
-    if new_bytes == 0 {
+    if new_bytes == 0 && !put_again {
         return Ok(ChainFoldOutcome::Covered);
     }
     let rows_bytes = greatest.as_ref().map_or(0, |row| row.layout.rows_bytes) + new_bytes;
-    if rows_bytes > max_rows_bytes {
+    let (creator_namespace_id, extents) = match greatest {
+        Some(row) => (row.layout.creator_namespace_id, row.layout.extents),
+        None => (content.creator_namespace_id.clone(), Vec::new()),
+    };
+    if put_again
+        || rows_bytes > max_rows_bytes
+        || (creator_namespace_id == *content_writes.namespace_id
+            && breaks_extent_cap(combinable_run(&extents, takes_whole_object)))
+    {
         let layout = write_tail_content(
             content_writes,
             lookup,
@@ -305,10 +332,6 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
     }
     // A zero-byte chain is never appended to, so a layout with new bytes
     // after it has at least one byte and no empty extent.
-    let (creator_namespace_id, extents) = match greatest {
-        Some(row) => (row.layout.creator_namespace_id, row.layout.extents),
-        None => (content.creator_namespace_id.clone(), Vec::new()),
-    };
     let mut skip = layout_end - pieces_start;
     let mut bytes = Vec::with_capacity(loonfs_types::usize_from_u64(new_bytes));
     for piece in &pieces {
@@ -672,11 +695,9 @@ fn combine_plan(
     }
     // No write can merge an extent before the last one that it can't
     // combine, so the cap counts only the extents after that one.
-    let run_start = extents[..retained]
-        .iter()
-        .rposition(|located| !combinable(&located.extent))
-        .map_or(0, |index| index + 1);
-    if retained - run_start + 1 > MAX_LAYOUT_EXTENTS {
+    let run_start =
+        retained - combinable_run(&extents[..retained], |located| combinable(&located.extent));
+    if breaks_extent_cap(retained - run_start) {
         let mut after =
             extents[run_start..retained].iter().map(length).sum::<u64>() + candidate_length;
         let mut kept = run_start;
@@ -698,6 +719,22 @@ fn combine_plan(
         retained,
         candidate_length,
     }
+}
+
+/// Returns how many of the last of `extents` `combinable` accepts, after the
+/// last extent that it refuses.
+fn combinable_run<T>(extents: &[T], combinable: impl Fn(&T) -> bool) -> usize {
+    extents
+        .iter()
+        .rev()
+        .take_while(|extent| combinable(extent))
+        .count()
+}
+
+/// Returns whether a layout whose `combinable` last extents a write could
+/// merge, and the extent that the write adds, passes [`MAX_LAYOUT_EXTENTS`].
+fn breaks_extent_cap(combinable: usize) -> bool {
+    combinable + 1 > MAX_LAYOUT_EXTENTS
 }
 
 async fn assembly_sources<S: ObjectStore + ?Sized>(

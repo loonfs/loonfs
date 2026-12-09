@@ -222,6 +222,12 @@ impl LayoutRetention {
             CompactionPlacement::Base { window, .. } => Some(window),
             CompactionPlacement::Delta { .. } => None,
         };
+        // Every compaction checks a bytes row's bounds, including a row
+        // that it drops.
+        let bytes_end = match &row {
+            MetadataRow::ChainBytes(bytes) => Some(chain_bytes_row_end(bytes)?),
+            _ => None,
+        };
         if !chain.referenced && window == Some(BaseWindow::EveryRun) {
             return Ok(None);
         }
@@ -233,11 +239,11 @@ impl LayoutRetention {
                 chain.first_layout_extents_bytes = Some(extents_bytes(self.placement, layout)?);
                 Ok((chain.referenced || layout.layout.rows_bytes > 0).then_some(row))
             }
-            MetadataRow::ChainBytes(bytes) => {
-                let end = chain_bytes_row_end(bytes)?;
+            MetadataRow::ChainBytes(_) => {
                 if window.is_none() {
                     return Ok(Some(row));
                 }
+                let end = bytes_end.expect("a bytes row has an end");
                 let kept = chain
                     .first_layout_extents_bytes
                     .is_none_or(|extents_bytes| end > extents_bytes);
@@ -883,6 +889,45 @@ mod tests {
             .push(MetadataRowFamily::ContentLayouts, short, floor())
             .expect_err("a layout whose lengths don't add up is refused");
         assert_matches!(error, CoreError::NamespaceCorrupt(_));
+    }
+
+    /// Checks that a base compaction of every run refuses an empty bytes row,
+    /// a row longer than `MAX_WAL_INLINE_CONTENT_BYTES`, and a row whose end
+    /// overflows, as corruption, even for a chain that no revision refers
+    /// to, whose rows it drops. A row of exactly the largest length is
+    /// dropped without an error.
+    #[test]
+    fn a_base_compaction_checks_the_rows_of_a_chain_it_drops() {
+        use loonfs_types::format::wal::MAX_WAL_INLINE_CONTENT_BYTES;
+        let content_id = loonfs_types::ContentId::generate();
+        let unreferenced = || RevisedChains::Filter(BloomFilter::new(1, 0));
+        let push = |row: MetadataRow| {
+            let mut operator = RetentionRule::Layouts.operator(base(), unreferenced());
+            let layout = operator
+                .push(
+                    MetadataRowFamily::ContentLayouts,
+                    layout_row(&content_id, 6, 0, 3),
+                    floor(),
+                )
+                .expect("a valid layout");
+            assert_eq!(layout, None, "the unreferenced chain's layout is dropped");
+            operator.push(MetadataRowFamily::ChainBytes, row, floor())
+        };
+        for (case, row) in [
+            ("empty", bytes_row(&content_id, 0, 0)),
+            (
+                "too long",
+                bytes_row(&content_id, 0, MAX_WAL_INLINE_CONTENT_BYTES + 1),
+            ),
+            ("overflowing", bytes_row(&content_id, u64::MAX, 1)),
+        ] {
+            let error = push(row).expect_err(case);
+            assert_matches!(error, CoreError::NamespaceCorrupt(_), "{case}");
+        }
+        assert_eq!(
+            push(bytes_row(&content_id, 0, MAX_WAL_INLINE_CONTENT_BYTES)).expect("the largest row"),
+            None
+        );
     }
 
     const WHOLE_STATE_FAMILIES: [MetadataRowFamily; 3] = [

@@ -30,13 +30,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub(crate) async fn build_manifest_segments(
         &self,
         metadata_state: &MetadataState,
-        folded: &FoldedTailContent,
+        mut folded: FoldedTailContent,
     ) -> Result<Vec<MetadataFamilySegments>> {
         self.build_manifest_segments_from_rows(|family| {
             with_fold_rows(
                 family,
                 manifest_rows_for_family(metadata_state, family),
-                folded,
+                &mut folded,
             )
         })
         .await
@@ -46,13 +46,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
         &self,
         after_seq: CommitSeq,
         metadata_state: &MetadataState,
-        folded: &FoldedTailContent,
+        mut folded: FoldedTailContent,
     ) -> Result<Vec<MetadataFamilySegments>> {
         self.build_manifest_segments_from_rows(|family| {
             with_fold_rows(
                 family,
                 manifest_rows_for_family_after_seq(metadata_state, family, after_seq),
-                folded,
+                &mut folded,
             )
         })
         .await

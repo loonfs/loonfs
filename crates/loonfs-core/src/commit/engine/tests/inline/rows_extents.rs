@@ -1133,10 +1133,37 @@ impl RowsFile {
     /// `window_runs` oldest runs in compaction order, through the real
     /// compaction and install.
     async fn compact_oldest_layout_runs(&self, window_runs: usize) {
+        crate::manifest::tests::publish_planned_compaction(
+            self.store.as_ref(),
+            &self.namespace_id,
+            crate::segment::runs::MetadataRunPolicy::default(),
+            &self.oldest_layout_runs_spec(window_runs).await,
+        )
+        .await;
+    }
+
+    /// Builds the base compaction of [`Self::compact_oldest_layout_runs`]
+    /// from the current manifest, without installing it.
+    async fn build_oldest_layout_runs(
+        &self,
+        window_runs: usize,
+    ) -> (crate::CompactionBuild, crate::CompactionBuildReport) {
+        crate::manifest::tests::build_planned_compaction(
+            self.store.as_ref(),
+            &self.namespace_id,
+            crate::segment::runs::MetadataRunPolicy::default(),
+            &self.oldest_layout_runs_spec(window_runs).await,
+        )
+        .await
+    }
+
+    /// Plans a base compaction of the layouts group's `window_runs` oldest
+    /// runs in compaction order, from the current manifest.
+    async fn oldest_layout_runs_spec(&self, window_runs: usize) -> MetadataCompactionSpec {
         let (current, runs) = self.layout_group_runs().await;
         let payload = current.payload();
         let window = &runs[..window_runs];
-        let spec = MetadataCompactionSpec::new(
+        MetadataCompactionSpec::new(
             LAYOUTS,
             window.iter().map(|run| run.run_no).collect(),
             window
@@ -1153,14 +1180,7 @@ impl RowsFile {
                 },
             },
             payload.retention_floor_seq,
-        );
-        crate::manifest::tests::publish_planned_compaction(
-            self.store.as_ref(),
-            &self.namespace_id,
-            crate::segment::runs::MetadataRunPolicy::default(),
-            &spec,
         )
-        .await;
     }
 
     /// Returns the tier of each run of the layouts group, in compaction

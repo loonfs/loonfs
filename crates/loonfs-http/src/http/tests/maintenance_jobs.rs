@@ -98,8 +98,11 @@ async fn write_delta_runs(store: SharedObjectStore, namespaces: &[&NamespaceId])
 }
 
 /// The keys of the metadata segments that the store recorded GETs of, in
-/// order, and the number of manifest publications that it recorded.
-fn segment_gets_and_manifest_puts(store: &RecordingStore<LocalFsStore>) -> (Vec<String>, usize) {
+/// order, each with the number of manifest publications that the store
+/// recorded before the GET, and the number of manifest publications.
+fn segment_gets_and_manifest_puts(
+    store: &RecordingStore<LocalFsStore>,
+) -> (Vec<(String, usize)>, usize) {
     let mut segment_gets = Vec::new();
     let mut manifest_puts = 0;
     for operation in store.snapshot() {
@@ -108,7 +111,7 @@ fn segment_gets_and_manifest_puts(store: &RecordingStore<LocalFsStore>) -> (Vec<
             (
                 RecordedOperation::Get { .. } | RecordedOperation::GetWithMetadata { .. },
                 Some(DurableObjectFamily::MetadataSegment),
-            ) => segment_gets.push(operation.key().to_owned()),
+            ) => segment_gets.push((operation.key().to_owned(), manifest_puts)),
             (
                 RecordedOperation::Put { .. } | RecordedOperation::PutStreamed { .. },
                 Some(DurableObjectFamily::MetadataManifest),
@@ -123,14 +126,15 @@ fn segment_gets_and_manifest_puts(store: &RecordingStore<LocalFsStore>) -> (Vec<
 /// namespace and one manifest for each compaction unit that it reports, and
 /// that it reads each metadata segment at most once: every segment that the
 /// units replace, and otherwise only segments that the manifest before or
-/// after the run lists. The one exception is a revision segment, which the
-/// run can read twice: once in the base compaction of the layouts group,
+/// after the run lists. The one exception is a revision segment, which two
+/// units can each read once: the base compaction of the layouts group,
 /// which reads the basis's revisions to find the chains that no revision
-/// refers to, and once in the compaction of the revisions group. Each fold
-/// writes a layout row and a bytes row to the layouts group and one revision
-/// row, so the layouts group has more delta rows and compacts first, and its
-/// scan reads the revision segments that the revisions group's compaction
-/// then reads again.
+/// refers to, and the compaction of the revisions group. Each fold writes a
+/// layout row and a bytes row to the layouts group and one revision row, so
+/// the layouts group has more delta rows and compacts first, and its scan
+/// reads the revision segments that the revisions group's compaction then
+/// reads again. Each unit ends with its manifest put, so the GETs between
+/// two manifest puts are one unit's.
 #[tokio::test]
 async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
     let directory = tempdir().expect("tempdir");
@@ -198,19 +202,34 @@ async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
     );
 
     let after = segment_keys().await;
-    let read = segment_gets.iter().cloned().collect::<BTreeSet<_>>();
-    let reads_of = |key: &String| segment_gets.iter().filter(|get| *get == key).count();
-    let twice: Vec<_> = read
+    let read = segment_gets
         .iter()
-        .filter(|key| reads_of(key) > 1)
-        .map(|key| (key, reads_of(key), families.get(key)))
-        .collect();
-    assert!(
-        twice.iter().all(|(_, reads, family)| {
-            *reads == 2 && *family == Some(&MetadataRowFamily::FileRevisions)
-        }),
-        "a segment read twice that isn't a revision segment: {twice:?}"
-    );
+        .map(|(key, _)| key.clone())
+        .collect::<BTreeSet<_>>();
+    let units_of = |key: &String| {
+        segment_gets
+            .iter()
+            .filter(|(get, _)| get == key)
+            .map(|(_, unit)| *unit)
+            .collect::<Vec<_>>()
+    };
+    for key in &read {
+        let units = units_of(key);
+        let distinct = units.iter().collect::<BTreeSet<_>>();
+        assert_eq!(
+            distinct.len(),
+            units.len(),
+            "one unit read `{key}` twice: {units:?}"
+        );
+        assert!(
+            units.len() == 1
+                || (units.len() == 2
+                    && families.get(key) == Some(&MetadataRowFamily::FileRevisions)),
+            "two units read `{key}`, which isn't a revision segment, or more than two \
+             did: {units:?}, {:?}",
+            families.get(key)
+        );
+    }
     let replaced = before.difference(&after).cloned().collect::<BTreeSet<_>>();
     assert!(
         replaced.is_subset(&read),

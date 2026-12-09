@@ -69,9 +69,9 @@ A long-lived view can outlast its tail. A later fold can publish, and garbage co
 
 ## Direct downloads
 
-A direct download returns a presigned URL for the content object. Inline content is small, so the proxied read serves it in one request instead of two. A client can still ask for a direct download of a small file that hasn't been folded.
+A direct download returns a presigned URL for the content object. Inline content is small, so the proxied read serves it in one request instead of two. A client can still ask for a direct download of a small file whose bytes are pieces in the WAL tail, or that a fold wrote to bytes rows.
 
-In that case, a handle with write authority writes the content ID's pieces into a new span object, through the fold's own materialization, before it signs the URL. No layout lists that object, so a later fold writes the pieces again to a bytes row or its own span object, another download writes them to its own span object, and garbage collection deletes the download's object under the age rules once the fold has covered the pieces, because the pieces in the WAL tail root every object of the chain until then (see [Content roots](../specs/format.md#119-content-roots)). A deployment that can't write content objects returns `content_not_materialized` until the next fold.
+In either case, a handle with write authority writes the bytes of the rows extent and then the pieces into a new span object, through the fold's own writer, before it signs the URL. No layout lists that object, so a later fold writes the pieces again to a bytes row or its own span object, and another download writes its own span object. Garbage collection deletes the download's object under the age rules once no pieces in the WAL tail refer to the chain, because those pieces root every object of the chain (see [Content roots](../specs/format.md#119-content-roots)). A layout of rows alone roots no object. A deployment that can't write content objects returns `content_not_materialized` for such a file, and for a file in bytes rows it does so after the fold too.
 
 ## Folding
 

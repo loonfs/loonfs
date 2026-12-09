@@ -1478,3 +1478,57 @@ async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap() {
     }
     assert_eq!(family.fresh_read(main, "/log").await, expected);
 }
+
+/// Checks that `main`'s folds keep a file within the extent cap across the
+/// fork, append, and merge cycles of
+/// [`fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap`], at
+/// the default inline threshold. Each of `main`'s folds sees only its
+/// 64-byte append, which fits in a bytes row, so the fold would keep the
+/// layout's extents as they are. Once those extents reach the cap, the fold
+/// writes an object instead, whose write combines them.
+#[tokio::test]
+async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap_at_the_default_threshold()
+{
+    let family = family().await;
+    let main = &family.main;
+    let mut expected = vec![b'a'; 4096];
+    main.put_file("/log", &expected).await.expect("the file");
+    main.fold_wal().await.expect("fold main");
+    let mut most_extents = 0;
+    for cycle in 1..=48 {
+        let fork_id = namespace_id(&format!("cycle-{cycle}"));
+        family
+            .runtime
+            .fork_namespace(main.id(), &fork_id)
+            .await
+            .expect("fork");
+        let fork = family
+            .runtime
+            .open_namespace(&fork_id)
+            .await
+            .expect("open fork");
+        fork.append_file("/log", &[b'f'; 1024])
+            .await
+            .expect("append in the fork");
+        main.merge_fork(&fork_id).await.expect("merge");
+        main.append_file("/log", &[b'm'; 64])
+            .await
+            .expect("append in main");
+        main.fold_wal().await.expect("fold main");
+        expected.extend([b'f'; 1024]);
+        expected.extend([b'm'; 64]);
+        let (_, folded) = family.layout(main, "/log").await;
+        // The extent cap is 32.
+        assert!(
+            folded.extents.len() <= 32,
+            "cycle {cycle}: {} extents",
+            folded.extents.len()
+        );
+        most_extents = most_extents.max(folded.extents.len());
+    }
+    assert!(
+        most_extents > 16,
+        "the cycles reach the cap: {most_extents}"
+    );
+    assert_eq!(family.fresh_read(main, "/log").await, expected);
+}
