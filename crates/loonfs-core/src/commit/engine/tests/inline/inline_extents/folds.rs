@@ -9,6 +9,8 @@ use crate::storage::content_admission::PreparedContent;
 use crate::ObjectRange;
 use loonfs_test_support::stores::{write_keys, MetadataMapStore};
 
+mod copies;
+
 /// The inline threshold at which the tests' folds run, the default.
 const THRESHOLD: usize = crate::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES;
 
@@ -872,6 +874,98 @@ async fn a_tail_commit_reads_its_own_object_after_a_compaction_drops_its_unrefer
     assert_revision_reads(&restored).await;
 }
 
+/// Returns the object keys of the extents of the greatest layout of
+/// `file`'s chain.
+async fn layout_object_keys(file: &InlineFile) -> BTreeSet<String> {
+    let pool_id = pool_id(&file.store).await;
+    file.greatest_layout()
+        .await
+        .extents
+        .iter()
+        .map(|extent| crate::storage::content_location::extent_object_key(&pool_id, extent))
+        .collect()
+}
+
+/// Checks that an aged pool collection keeps every object that a layout lists
+/// and deletes a download's object, which no layout lists, and that every file
+/// reads its bytes afterwards. A fold writes a file whose two inline writes
+/// pass the threshold to an object, a copy of a file in an inline extent is a
+/// put of the inline extent's bytes that a fold writes to the copy's layout
+/// row, and a direct download of another file in an inline extent writes an
+/// object of its own.
+#[tokio::test]
+async fn a_pool_collection_keeps_the_objects_that_layouts_list_and_deletes_a_downloads_object() {
+    let mut namespace = Namespace::new().await;
+    let half = filled(b'b', 40 * KIB);
+    let big_bytes = [half.as_slice(), half.as_slice()].concat();
+    let small_bytes = filled(b's', 900);
+    let downloaded_bytes = filled(b'd', 500);
+    namespace.put("big", &[("/big", &half)]).await;
+    namespace.append("big-append", "/big", &half).await;
+    namespace
+        .put(
+            "small",
+            &[("/small", &small_bytes), ("/downloaded", &downloaded_bytes)],
+        )
+        .await;
+    assert_eq!(namespace.fold().await.len(), 1, "the object of /big");
+    namespace
+        .commit("copy", vec![copy("/small", "/copy")], Vec::new())
+        .await;
+    assert_eq!(namespace.fold().await, Vec::<String>::new());
+    let big = namespace.file("/big", &big_bytes).await;
+    let copied = namespace.file("/copy", &small_bytes).await;
+    let downloaded = namespace.file("/downloaded", &downloaded_bytes).await;
+    let listed = layout_object_keys(&big).await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(layout_object_keys(&copied).await, BTreeSet::new());
+    let download = downloaded
+        .engine()
+        .direct_download_target(&downloaded.path, None, 0, &downloaded.context().await)
+        .await
+        .expect("download");
+    let [range] = download.ranges.as_slice() else {
+        panic!("expected one range, got {:?}", download.ranges);
+    };
+    let pool_id = pool_id(&namespace.store).await;
+    let content_prefix = loonfs_objectstore::keys::content_prefix(&pool_id);
+    let stored = || async {
+        namespace
+            .store
+            .list_prefix(&content_prefix)
+            .await
+            .expect("list the content prefix")
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+    };
+    let mut before = listed.clone();
+    before.insert(range.object_key.clone());
+    assert_eq!(stored().await, before);
+
+    let aged = MetadataMapStore::aged(Arc::clone(&namespace.store), KeyPredicate::any());
+    crate::test_support::pool_store(&aged, &pool_id)
+        .gc(
+            None,
+            &WriterAt {
+                now_ms: crate::limits::GC_GRACE_WINDOW_MS + 1,
+                ..namespace.context.clone()
+            }
+            .clock(),
+        )
+        .await
+        .expect("collect the pool");
+    assert_eq!(stored().await, listed);
+    big.assert_read_bytes(&[(0, 80 * 1024), (40 * 1024 - 1, 40 * 1024 + 1)])
+        .await;
+    copied.assert_read_bytes(&[(0, 900)]).await;
+    namespace
+        .file("/small", &small_bytes)
+        .await
+        .assert_read_bytes(&[(0, 900)])
+        .await;
+    downloaded.assert_read_bytes(&[(0, 500)]).await;
+}
+
 /// Restores revision `restored` of `/f`, whose chain is the chain of
 /// `chain`, and whose revisions' bytes are `revisions` in order, and checks
 /// that the restore writes `cut`, the bytes of the chain's inline extents below
@@ -1339,4 +1433,68 @@ async fn the_fold_after_an_in_flight_fold_extends_the_inline_extent_that_it_publ
     );
     file.assert_read_bytes(&ranges).await;
     assert_revision_reads(&first).await;
+}
+
+/// Checks a restore of an earlier, shorter revision of a small file, and
+/// then an append to the restored file. A put of 100 bytes and a fold, and
+/// an append of 50 bytes and a fold, give chain C a 150-byte layout of an
+/// inline extent alone. The restore of revision 1 is a put of its 100 bytes, a new chain,
+/// so the append of 10 bytes extends that chain in place, and C keeps its
+/// layouts. Every revision reads its bytes after each step, and after a
+/// base compaction of every run of the layouts group.
+#[tokio::test]
+async fn an_append_to_a_restored_small_file_extends_the_restores_own_chain() {
+    let mut namespace = Namespace::new().await;
+    let bytes: Vec<u8> = (0..150_u8).collect();
+    namespace.put("put", &[("/f", &bytes[..100])]).await;
+    namespace.fold().await;
+    namespace.append("append", "/f", &bytes[100..]).await;
+    namespace.fold().await;
+    let chain = namespace.file("/f", &bytes).await;
+    namespace
+        .commit("restore", vec![restore("/f", 1)], Vec::new())
+        .await;
+    let restored = namespace.file("/f", &bytes[..100]).await;
+    assert_ne!(
+        restored.content_ref.content_id,
+        chain.content_ref.content_id
+    );
+    namespace
+        .append("append-restored", "/f", b"0123456789")
+        .await;
+    assert_eq!(namespace.fold().await, Vec::<String>::new());
+    let grown_bytes = [&bytes[..100], b"0123456789"].concat();
+    let grown = namespace.file("/f", &grown_bytes).await;
+    assert_eq!(
+        grown.content_ref.content_id,
+        restored.content_ref.content_id
+    );
+    assert_eq!(
+        chain_layouts(&grown).await,
+        (vec![(110, 110)], vec![(0, 110)])
+    );
+    let revisions = [
+        chain.at_revision(1, &bytes[..100]),
+        chain.at_revision(2, &bytes),
+        grown.at_revision(3, &bytes[..100]),
+        grown.at_revision(4, &grown_bytes),
+    ];
+    for step in ["after the fold", "after a compaction"] {
+        if step == "after a compaction" {
+            let (_, runs) = grown.layout_group_runs().await;
+            grown.compact_oldest_layout_runs(runs.len()).await;
+            assert_eq!(
+                chain_layouts(&grown).await,
+                (vec![(110, 110)], vec![(0, 110)])
+            );
+            assert_eq!(
+                chain_layouts(&chain).await,
+                (vec![(150, 150)], vec![(0, 150)])
+            );
+        }
+        for revision in &revisions {
+            assert_revision_reads(revision).await;
+        }
+        grown.assert_read_bytes(&[(0, 110), (95, 105)]).await;
+    }
 }

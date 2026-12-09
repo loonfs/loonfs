@@ -558,7 +558,14 @@ async fn http_restore_revision_appends_new_head_and_reports_change() {
         .await
         .expect("stat restored file");
     assert_eq!(entry.inode_id, inode_id);
-    assert_eq!(entry.content_ref(), Some(&first_content_ref));
+    // A restore of a small revision is a put of its bytes under a new
+    // content ID.
+    assert_eq!(
+        entry
+            .content_ref()
+            .map(|content_ref| (content_ref.size_bytes, &content_ref.checksum)),
+        Some(&first_content_ref).map(|content_ref| (content_ref.size_bytes, &content_ref.checksum))
+    );
     let bytes = harness
         .client
         .read_file(&target)
@@ -588,7 +595,8 @@ async fn http_restore_revision_appends_new_head_and_reports_change() {
             append_offset: None,
         } if *event_inode == inode_id
             && *revision_no == RevisionNo(3)
-            && *content_ref == first_content_ref
+            && (content_ref.size_bytes, &content_ref.checksum)
+                == (first_content_ref.size_bytes, &first_content_ref.checksum)
     );
 
     let first_page = harness

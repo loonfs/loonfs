@@ -7,8 +7,9 @@ use crate::storage::inline_content::InlineContent;
 use loonfs_types::format::wal::{MergeRecord, WalCommitDelta, WalInlineContent};
 use loonfs_types::{ActorId, CommitId, CommitSeq, ContentRef, NamespaceId, WriterEpoch};
 
-/// The bytes one append adds, the reference its revision names, and what
-/// the commit records about that reference's bytes.
+/// The bytes that one append, copy, or restore adds to the commit, the
+/// reference that its revision records, and the layout that the commit
+/// records for that reference, which is `None` for a copy or a restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AppendedContent {
     pub(crate) content_ref: ContentRef,

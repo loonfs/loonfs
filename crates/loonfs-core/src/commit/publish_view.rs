@@ -26,6 +26,9 @@ pub(crate) struct PublishMetadataView<'a, S: ObjectStore + ?Sized> {
     /// Where each content write that the batch's planning sends takes its
     /// permit.
     content_write_permits: &'a Permits,
+    /// The runtime's inline threshold, the largest copy or restore whose
+    /// bytes a commit includes (format spec, "Copies and restores").
+    pub(super) inline_content_threshold_bytes: usize,
     /// Whether this load read the WAL tail from the store rather than
     /// starting from a retained position.
     pub(crate) tail_discovered: bool,
@@ -337,6 +340,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         Ok(PublishMetadataView {
             acquired_writer,
             content_write_permits: &self.content_writes,
+            inline_content_threshold_bytes: self.inline_content_threshold_bytes,
             tail_discovered,
             manifest_segments,
             position,

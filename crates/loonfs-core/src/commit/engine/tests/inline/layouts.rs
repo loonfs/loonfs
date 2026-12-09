@@ -1381,6 +1381,7 @@ async fn a_copy_carries_its_layout_without_shadowing_a_longer_fold() {
         view.wal_tail(),
         view.metadata_view(),
         ContentWrites::new(&namespace.store, &content_writes, view.head()),
+        namespace.inline_content_threshold_bytes,
         context.now_ms,
     );
     let plan = session
@@ -1493,6 +1494,9 @@ async fn a_failed_layout_write_names_the_requests_operation() {
         view.wal_tail(),
         view.metadata_view(),
         ContentWrites::new(&namespace.store, &content_writes, view.head()),
+        // A threshold of 0 makes the copy keep its source's chain, so its
+        // plan writes the source's bytes to an object.
+        0,
         context.now_ms,
     )
     .prepare_commit(
@@ -1647,6 +1651,9 @@ async fn a_pending_reference_keeps_its_chain_through_a_floor_advance() {
             view.wal_tail(),
             view.metadata_view(),
             ContentWrites::new(&namespace.store, &content_writes, view.head()),
+            // A threshold of 0 makes the copy keep its source's chain, so its
+            // plan writes the source's bytes to an object.
+            0,
             context.now_ms,
         );
         let mut plan = session

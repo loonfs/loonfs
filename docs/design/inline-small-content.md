@@ -29,9 +29,9 @@ The inline sequence was faster in all 24 rounds. These timings include store req
 
 An inline commit records the same `append_file_revision` delta as an uploaded commit, with an ordinary `blob_v1` reference. The reference identifies a prefix of a [chain](../specs/glossary.md#chain). A fresh chain's revision delta includes the layout of its base bytes. A same-chain append uses the chain's earlier revisions and includes no layout.
 
-The WAL entry is a [piece](../specs/glossary.md#piece), which contains either the whole value at offset 0 or, for an append, the bytes after a prefix that's already durable. The WAL stores those bytes until a fold covers the record. A copy, a restore, a fresh chain, or a direct download can materialize them before the fold, but a same-chain append leaves them in the WAL.
+The WAL entry is a [piece](../specs/glossary.md#piece), which contains either the whole value at offset 0 or, for an append, the bytes after a prefix that's already durable. The WAL stores those bytes until a fold covers the record. A copy or a restore of a small file that has no object extent puts the file's bytes in its own commit as a new piece. A copy or a restore of a larger file, a fresh chain, or a direct download can materialize the pieces before the fold, but a same-chain append leaves them in the WAL.
 
-Using the same reference keeps one identity for the same content over its whole life. Revision rows, the change feed, and retained receipts never see two different references for the same bytes. Readers resolve a reference through the read view and never build a content key directly, so no reader depends on the content object existing as soon as the commit is visible.
+Using the same reference keeps one identity for the content of one commit over its whole life. Revision rows, the change feed, and retained receipts see one reference for the bytes that one commit wrote. They can see two references for identical bytes, because each commit of inline bytes, and each copy or restore of a small file, starts a new chain. Readers resolve a reference through the read view and never build a content key directly, so no reader depends on the content object existing as soon as the commit is visible.
 
 The writer draws the content ID at random when it plans the commit, as it does for staged content. A plan that's discarded and planned again draws another ID, so only the published WAL record fixes the chain's ID. Every fold reads the ID from the log, so racing folds and a restarted fold write the same key.
 
@@ -54,7 +54,7 @@ The identity is set when the content is prepared. Preparing content at or under 
 
 ## Where the writer chooses the path
 
-The writer chooses the path once, when the content is prepared: content at or under the threshold is inline, and larger content is uploaded. Every inline value then travels in its commit's WAL object. Validation can still materialize pending pieces for a copy, a restore, or a fresh chain. Two limits shape publication, and [Recovery material and maintenance policy](../specs/format.md#73-recovery-material-and-maintenance-policy) in the format spec states the current rules:
+The writer chooses the path once, when the content is prepared: content at or under the threshold is inline, and larger content is uploaded. Every inline value then travels in its commit's WAL object. Validation can still materialize pending pieces for a fresh chain, or for a copy or a restore of a file that has an object extent or is over the threshold. A copy or a restore of a smaller file includes the file's bytes in its commit ([Copies and restores](../specs/format.md#copies-and-restores)). Two limits shape publication, and [Recovery material and maintenance policy](../specs/format.md#73-recovery-material-and-maintenance-policy) in the format spec states the current rules:
 
 - **The per-object budget.** The publisher stops adding commits to a WAL object once their inline bytes reach the budget, and the next commit starts the next object. A commit over the budget publishes in a WAL object of its own, and one commit is never split. A commit whose inline and appended bytes total more than the format's limit for one WAL object (4 MiB) is refused with `invalid_request`, as an append is.
 - **The inline tail limit.** Once the unfolded tail reaches it, new commits wait for a fold at the [write stop](write-stop-wait.md).
@@ -107,7 +107,8 @@ Inline content has these costs:
 - Commits share WAL objects. Inline bytes make an object larger and its PUT slower, and every commit in the batch waits, including commits with no content. This is why the per-object budget is small.
 - A fold does more work. It writes the tail's small files to the inline extents of their layout rows, and writes a content object for each chain whose inline extent would pass the threshold. A fresh chain, or a copy or restore of a file with an object extent or over the threshold, that needs pending bytes moves their content write into validation.
 - A WAL object stores a second copy of small content until it's folded and collected.
-- A direct download, copy, restore, or fresh chain can write pending bytes before the fold. Same-chain appends write only the WAL.
+- A direct download, a fresh chain, or a copy or restore of a file with an object extent or over the threshold can write pending bytes before the fold. Same-chain appends write only the WAL.
+- A copy or a restore of a small file stores the file's bytes again, in its commit's WAL object and then in the inline extent of its own chain's layout row. The commit queue charges each copy and restore the threshold, so a WAL object holds fewer copies than it could.
 - The fingerprint contract has a second content form, with its own pinned test vectors.
 - Inlining is a writer policy. With a threshold of 0, LoonFS uploads every nonempty file, and appended bytes stay in the WAL until a fold.
 

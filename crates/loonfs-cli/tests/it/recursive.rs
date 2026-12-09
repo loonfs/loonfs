@@ -319,8 +319,8 @@ fn recursive_transfers_roundtrip_a_tree() {
     );
     assert!(downloaded.join("empty/inner").is_dir());
 
-    // Server-side copy: the tree is copied without moving bytes, so the copied
-    // file shares its source's content reference.
+    // Server-side copy: the tree is copied without uploading bytes, and the
+    // copied file has its source's size and checksum.
     let cp = harness.run(&["--json", "cp", "-r", "/up", "/copy"]);
     assert_success(&cp);
     let cp_data = json_data(&cp);
@@ -330,10 +330,13 @@ fn recursive_transfers_roundtrip_a_tree() {
     let copy = harness.run(&["--json", "stat", "/copy/docs/a.txt"]);
     assert_success(&source);
     assert_success(&copy);
-    assert_eq!(
-        json_data(&source)["content_ref"],
-        json_data(&copy)["content_ref"]
-    );
+    // A copy of a small file is a put of its bytes under a new content ID.
+    for field in ["size_bytes", "checksum"] {
+        assert_eq!(
+            json_data(&source)["content_ref"][field],
+            json_data(&copy)["content_ref"][field]
+        );
+    }
     assert_success(&harness.run(&["--json", "stat", "/copy/empty/inner"]));
 
     // mv still moves a directory in one commit, no flag involved.

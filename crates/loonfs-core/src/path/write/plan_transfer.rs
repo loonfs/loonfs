@@ -9,11 +9,15 @@ use super::publish_path_planning::{
 };
 use crate::authorize::{check_rights, Replacement};
 use crate::commit::engine::TemporaryMove;
-use crate::commit::NewChild;
+use crate::commit::{AppendedContent, NewChild};
 use crate::error::{CoreError, Result};
 use crate::metadata::ResolvedVisiblePath;
+use crate::storage::content_location::ContentLocation;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::{AccessRight, AccessRights, BindingVersion, DestinationPrecondition};
+use loonfs_types::format::wal::WalInlineContent;
+use loonfs_types::{
+    AccessRight, AccessRights, BindingVersion, ContentId, ContentRef, DestinationPrecondition,
+};
 
 impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
     /// Plans a move of `source` to `destination`, after checking the
@@ -246,18 +250,18 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                     expected.ensure_revision(Some(existing_revision.revision_no))?;
                 }
                 let binding = self.view().source_binding(existing)?;
-                self.commit
-                    .replace_file(binding, &revision.content_ref, None)
-                    .await
+                let content_ref = self.copy_content(&revision.content_ref).await?;
+                self.commit.replace_file(binding, &content_ref, None).await
             }
             ReplaceDestination::Vacant(available) => {
                 if expected_destination.is_some() {
                     return Err(CoreError::PathNotFound(path.to_owned()));
                 }
+                let content_ref = self.copy_content(&revision.content_ref).await?;
                 let new_inode = self.next_inode_id();
                 let child_inode_id = new_inode.inode_id();
                 self.commit
-                    .create(new_inode, available, NewChild::File(revision.content_ref))
+                    .create(new_inode, available, NewChild::File(content_ref))
                     .await?;
                 // A copy to a vacant destination is a new resource that
                 // stands for the source, so it starts with the source's
@@ -288,6 +292,56 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                     .await
             }
         }
+    }
+
+    /// Returns the reference that a copy or a restore of `source` records.
+    ///
+    /// When no byte of `source` is in an object, and `source` is at most the
+    /// inline threshold, the copy is a put of the source's bytes: the bytes
+    /// are read from the layout row's inline extent and the pieces, checked
+    /// against the source's checksum, and added to the commit as one piece
+    /// at offset 0 of a new chain, which has no layout in the commit. Before
+    /// it reads them, it fails with `CommitTooLarge` when they would take the commit's
+    /// inline bytes past the WAL object's limit. Otherwise the copy keeps the
+    /// source's reference, and the commit's layout for it comes from the
+    /// chain's extents (format spec, "Copies and restores").
+    pub(super) async fn copy_content(&mut self, source: &ContentRef) -> Result<ContentRef> {
+        if source.size_bytes > self.inline_content_threshold_bytes {
+            return Ok(source.clone());
+        }
+        let metadata = self.view().metadata;
+        let content = self.pieces.content(source);
+        let location = ContentLocation::resolve(
+            &metadata,
+            self.content_writes.pool_id,
+            content.as_ref(),
+            source,
+        )
+        .await?;
+        if !location.extents.is_empty() {
+            return Ok(source.clone());
+        }
+        self.commit.ensure_inline_room(source.size_bytes)?;
+        let bytes = location
+            .read_bytes(self.content_writes.store, None, source)
+            .await?;
+        let content_ref = ContentRef {
+            content_id: ContentId::generate(),
+            ..source.clone()
+        };
+        let piece = WalInlineContent {
+            content_id: content_ref.content_id.clone(),
+            offset: 0,
+            bytes,
+        };
+        self.pieces
+            .insert_piece(&content_ref, &piece, self.committed_seq);
+        self.commit.record_appended(AppendedContent {
+            content_ref: content_ref.clone(),
+            layout: None,
+            pieces: vec![piece],
+        });
+        Ok(content_ref)
     }
 
     async fn ensure_expected_destination_revision(

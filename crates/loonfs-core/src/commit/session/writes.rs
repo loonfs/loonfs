@@ -106,7 +106,7 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
     /// current one.
     ///
     /// `append_offset` is where an append's bytes begin, which is the current
-    /// revision's size. It's `None` for a put or a copy.
+    /// revision's size. It's `None` for a put, a copy, or a restore.
     pub(crate) async fn replace_file(
         &mut self,
         binding: ResolvedBinding,
@@ -123,31 +123,6 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
             revision_no,
             content_ref.clone(),
             append_offset,
-        )?;
-        self.record_operation(op_index, vec![delta]);
-        Ok(())
-    }
-
-    /// Restores an earlier revision of the file that `binding` binds as a new
-    /// current revision.
-    pub(crate) async fn restore_revision(
-        &mut self,
-        binding: ResolvedBinding,
-        source_revision_no: RevisionNo,
-    ) -> Result<()> {
-        let op_index = self.numbering.reserve_op_index()?;
-        let inode_id = binding.child_inode_id();
-        let current_revision_no = self.resolve_current_revision(inode_id).await?.revision_no;
-        let source_revision = self
-            .resolve_restore_source_revision(inode_id, source_revision_no)
-            .await?;
-        let revision_no = next_revision_no(inode_id, current_revision_no)?;
-        let delta = revision_delta(
-            &mut self.numbering,
-            &binding,
-            revision_no,
-            source_revision.content_ref,
-            None,
         )?;
         self.record_operation(op_index, vec![delta]);
         Ok(())

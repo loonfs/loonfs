@@ -209,6 +209,7 @@ mod tests {
             view.wal_tail(),
             view.metadata_view(),
             ContentWrites::new(&namespace.store, &content_writes, view.head()),
+            namespace.inline_content_threshold_bytes,
             1,
         );
         store.reset();

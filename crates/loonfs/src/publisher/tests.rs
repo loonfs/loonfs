@@ -837,6 +837,187 @@ async fn publisher_splits_batches_at_the_inline_limit_without_failing_commits() 
     }
 }
 
+/// Checks that copies of a small file, queued together, all commit when
+/// their bytes pass the WAL object's inline limit. Each copy is charged the
+/// inline threshold before planning, so the queue puts 64 copies of a
+/// 64 KiB file in one WAL object (4 MiB) and the 65th in a second one.
+#[tokio::test]
+async fn queued_copies_of_a_small_file_split_into_batches_at_the_inline_limit() {
+    use loonfs_core::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES as THRESHOLD;
+    use loonfs_core::publish::InlineContent;
+    use loonfs_types::format::wal::MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
+
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("copy-batches").expect("namespace");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+    ));
+    let mut core = TestCore::unpaced();
+    core.config
+        .inline_content
+        .inline_content_wal_object_budget_bytes = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
+    let (_session, publisher) = session_publisher(store.clone(), &namespace_id, core).await;
+    let value = InlineContent::new(
+        loonfs_types::ContentId::generate(),
+        Bytes::from(vec![7; THRESHOLD]),
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    );
+    let put = CommitIntent::single(
+        CommitId::parse("source").expect("commit"),
+        loonfs_test_support::test_actor(),
+        None,
+        FilesystemOperation::PutFile {
+            path: AbsolutePath::parse("/source").expect("path"),
+            content: loonfs_types::FileContent::Ref(value.content_ref().clone()),
+            behavior: DestinationBehavior::NoReplace,
+            expected_inode_id: None,
+            expected_revision_no: None,
+        },
+    );
+    recv_commit(
+        try_admit_candidate(
+            &publisher,
+            &namespace_id,
+            CommitCandidate::with_inline_content(put, Vec::new(), vec![value]),
+        )
+        .expect("admit"),
+        "source",
+    )
+    .await;
+    store.reset();
+    let copies = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES / THRESHOLD + 1;
+    let responses: Vec<_> = (0..copies)
+        .map(|index| {
+            let request = CommitIntent::single(
+                CommitId::parse(format!("copy-{index}")).expect("commit"),
+                loonfs_test_support::test_actor(),
+                None,
+                FilesystemOperation::CopyPath {
+                    source_path: AbsolutePath::parse("/source").expect("path"),
+                    destination_path: AbsolutePath::parse(format!("/copy-{index}")).expect("path"),
+                    precondition: Default::default(),
+                },
+            );
+            admit_commit(&publisher, &namespace_id, request)
+        })
+        .collect();
+    assert_eq!(
+        publisher_state(&publisher)
+            .queue
+            .iter()
+            .map(|batch| batch.candidates.len())
+            .collect::<Vec<_>>(),
+        [copies - 1, 1]
+    );
+    for response in responses {
+        recv_commit(response, "copy").await;
+    }
+    assert_eq!(store.count(OperationSelector::PutCreateIfAbsent), 2);
+    publisher.wait_for_worker().await;
+}
+
+/// Checks that the queue charges a restore's possible piece to its batch's
+/// record bound, so that the bound, and not the inline budget, splits a
+/// batch that a restore would take past one WAL object. The first commit's
+/// bound leaves room for the restore's bound and the charge, or one byte
+/// less, and the restore of a small file, which fits alone, commits either
+/// way.
+#[tokio::test]
+async fn a_queued_restore_is_charged_its_piece_in_the_batchs_record_bound() {
+    use loonfs_core::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES as THRESHOLD;
+    use loonfs_core::publish::InlineContent;
+
+    for missing_bytes in [0, 1] {
+        let directory = tempdir().expect("directory");
+        let namespace_id = NamespaceId::parse("restore-bound").expect("namespace");
+        let store = Arc::new(RecordingStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::prefix(wal_prefix(&namespace_id)),
+        ));
+        let (_session, publisher) =
+            session_publisher(store.clone(), &namespace_id, TestCore::unpaced()).await;
+        let value = InlineContent::new(
+            loonfs_types::ContentId::generate(),
+            Bytes::from_static(b"a small file"),
+            loonfs_types::ChecksumAlgorithm::Crc64nvme,
+        );
+        let put = CommitIntent::single(
+            CommitId::parse("source").expect("commit"),
+            loonfs_test_support::test_actor(),
+            None,
+            FilesystemOperation::PutFile {
+                path: AbsolutePath::parse("/source").expect("path"),
+                content: loonfs_types::FileContent::Ref(value.content_ref().clone()),
+                behavior: DestinationBehavior::NoReplace,
+                expected_inode_id: None,
+                expected_revision_no: None,
+            },
+        );
+        recv_commit(
+            try_admit_candidate(
+                &publisher,
+                &namespace_id,
+                CommitCandidate::with_inline_content(put, Vec::new(), vec![value]),
+            )
+            .expect("admit"),
+            "source",
+        )
+        .await;
+        store.reset();
+
+        let restore = PreparedCandidate::new(CommitCandidate::new(CommitIntent::single(
+            CommitId::parse("restore").expect("commit"),
+            loonfs_test_support::test_actor(),
+            None,
+            FilesystemOperation::RestoreRevision {
+                path: AbsolutePath::parse("/source").expect("path"),
+                source_revision_no: loonfs_types::RevisionNo(1),
+            },
+        )));
+        let charge = restore
+            .candidate
+            .copied_wal_record_bytes_upper_bound(THRESHOLD);
+        assert!(
+            charge > THRESHOLD,
+            "the charge includes the piece's framing"
+        );
+        let mut first = PreparedCandidate::new(CommitCandidate::new(create_directory_request(
+            "first", "first",
+        )));
+        first.wal_record_bytes_upper_bound = MAX_WAL_OBJECT_BYTES
+            - WAL_OBJECT_OVERHEAD_BYTES
+            - restore.wal_record_bytes_upper_bound
+            - charge
+            + missing_bytes;
+        let responses = [
+            try_admit_prepared_candidate(&publisher, &namespace_id, first).expect("admit"),
+            try_admit_prepared_candidate(&publisher, &namespace_id, restore).expect("admit"),
+        ];
+        let expected_batches = if missing_bytes == 0 {
+            vec![2]
+        } else {
+            vec![1, 1]
+        };
+        assert_eq!(
+            publisher_state(&publisher)
+                .queue
+                .iter()
+                .map(|batch| batch.candidates.len())
+                .collect::<Vec<_>>(),
+            expected_batches
+        );
+        for response in responses {
+            recv_commit(response, "restore-bound").await;
+        }
+        assert_eq!(
+            store.count(OperationSelector::PutCreateIfAbsent),
+            expected_batches.len()
+        );
+        publisher.wait_for_worker().await;
+    }
+}
+
 #[tokio::test]
 async fn rejected_duplicate_joins_ready_in_flight_primary() {
     let temp_dir = tempdir().expect("tempdir");
