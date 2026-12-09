@@ -1259,8 +1259,9 @@ const LAYOUTS: MetadataFamilyGroup = MetadataFamilyGroup::ContentLayouts;
 /// row, and a later fold writes an append of the rest to a second row. A
 /// base compaction of every run keeps both rows, because the chain's longest
 /// layout is rows alone, and a fresh reader then reads across the row
-/// boundary from the compacted run. A copy then writes the rows extent's
-/// bytes to one span object, whose layout becomes the chain's greatest, and
+/// boundary from the compacted run. A copy by a writer with a threshold of
+/// 0 then writes the rows extent's bytes to one span object, whose layout
+/// becomes the chain's greatest, and
 /// after a fold a base compaction of every run drops the rows and keeps
 /// that layout. The first revision, a shorter reference to the chain, reads
 /// correctly at every step too.
@@ -1319,6 +1320,9 @@ async fn reads_stay_correct_while_compactions_drop_the_rows_an_object_stores() {
     assert!(!read_content(&file.store), "the rows serve every read");
 
     let mut engine = file.commit_engine().await;
+    // A threshold of 0 makes the copy keep the chain and write the rows'
+    // bytes to an object, which the fold then adds to the basis.
+    engine.namespace.inline_content_threshold_bytes = 0;
     publish(
         &mut engine,
         &crate::test_support::writer_at("writer", 1_000),

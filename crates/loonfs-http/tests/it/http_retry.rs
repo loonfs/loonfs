@@ -405,7 +405,15 @@ async fn http_delete_move_and_copy_commit_ids_are_idempotent() {
     let source_entry = harness.client.stat(&source).await.expect("source stat");
     let copied_entry = harness.client.stat(&copied).await.expect("copied stat");
     assert_ne!(source_entry.inode_id, copied_entry.inode_id);
-    assert_eq!(source_entry.content_ref(), copied_entry.content_ref());
+    // A copy of a small file is a put of its bytes under a new content ID.
+    assert_eq!(
+        source_entry
+            .content_ref()
+            .map(|content_ref| (content_ref.size_bytes, &content_ref.checksum)),
+        copied_entry
+            .content_ref()
+            .map(|content_ref| (content_ref.size_bytes, &content_ref.checksum))
+    );
 
     let moved = NamespacePath::parse("demo", "/docs/moved.txt").expect("moved");
     let move_first = harness

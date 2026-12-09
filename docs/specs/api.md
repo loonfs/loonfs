@@ -1816,6 +1816,8 @@ Path-addressed replacing operations accept content-level preconditions (`expecte
 - An inode mismatch returns `path_conflict`, a revision mismatch returns `stale_revision`, and a missing destination returns `path_not_found`.
 - These preconditions check content revisions rather than attribute revisions (so an attribute-only update doesn't block a replacing put or copy, and callers use `expected_attributes_revision_no` for attribute concurrency). A replacing move deletes the destination inode and its attributes.
 
+A copy, and a revision restore (`restore_revision` and `restore_revision_by_inode`), give the file a revision with the source's size and checksum. When the source is at most the inline threshold (`commit.max_inline_content_bytes_per_operation`, 64 KiB by default) and none of its bytes are in a content object, the new revision has a new `content_id`, and the commit's WAL object stores the bytes as if the caller had put them inline. Otherwise the new revision keeps the source's `content_id`. A small copy therefore costs the source's bytes in the commit's WAL object and no content-object write, and the server counts each copy or restore as that much inline content when it groups commits into one WAL object. A commit whose copied and inline bytes total more than 4 MiB returns `commit_too_large`. Clients shouldn't compare `content_id` values to decide whether two files have the same bytes. They compare checksums.
+
 Ten operations address targets by inode ID so mutations remain valid even if the entry moved concurrently (unknown or hidden inodes return `inode_not_found`):
 
 - **`create_directory_by_inode` and `create_file_by_inode`.** Create-only under an existing parent directory (`path_conflict` if the name is taken).

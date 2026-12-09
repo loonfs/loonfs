@@ -837,6 +837,86 @@ async fn publisher_splits_batches_at_the_inline_limit_without_failing_commits() 
     }
 }
 
+/// Checks that copies of a small file, queued together, all commit when
+/// their bytes pass the WAL object's inline limit. Each copy is charged the
+/// inline threshold before planning, so the queue puts 64 copies of a
+/// 64 KiB file in one WAL object (4 MiB) and the 65th in a second one.
+#[tokio::test]
+async fn queued_copies_of_a_small_file_split_into_batches_at_the_inline_limit() {
+    use loonfs_core::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES as THRESHOLD;
+    use loonfs_core::publish::InlineContent;
+    use loonfs_types::format::wal::MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
+
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("copy-batches").expect("namespace");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+    ));
+    let mut core = TestCore::unpaced();
+    core.config
+        .inline_content
+        .inline_content_wal_object_budget_bytes = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES;
+    let (_session, publisher) = session_publisher(store.clone(), &namespace_id, core).await;
+    let value = InlineContent::new(
+        loonfs_types::ContentId::generate(),
+        Bytes::from(vec![7; THRESHOLD]),
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    );
+    let put = CommitIntent::single(
+        CommitId::parse("source").expect("commit"),
+        loonfs_test_support::test_actor(),
+        None,
+        FilesystemOperation::PutFile {
+            path: AbsolutePath::parse("/source").expect("path"),
+            content: loonfs_types::FileContent::Ref(value.content_ref().clone()),
+            behavior: DestinationBehavior::NoReplace,
+            expected_inode_id: None,
+            expected_revision_no: None,
+        },
+    );
+    recv_commit(
+        try_admit_candidate(
+            &publisher,
+            &namespace_id,
+            CommitCandidate::with_inline_content(put, Vec::new(), vec![value]),
+        )
+        .expect("admit"),
+        "source",
+    )
+    .await;
+    store.reset();
+    let copies = MAX_WAL_OBJECT_INLINE_CONTENT_BYTES / THRESHOLD + 1;
+    let responses: Vec<_> = (0..copies)
+        .map(|index| {
+            let request = CommitIntent::single(
+                CommitId::parse(format!("copy-{index}")).expect("commit"),
+                loonfs_test_support::test_actor(),
+                None,
+                FilesystemOperation::CopyPath {
+                    source_path: AbsolutePath::parse("/source").expect("path"),
+                    destination_path: AbsolutePath::parse(format!("/copy-{index}")).expect("path"),
+                    precondition: Default::default(),
+                },
+            );
+            admit_commit(&publisher, &namespace_id, request)
+        })
+        .collect();
+    assert_eq!(
+        publisher_state(&publisher)
+            .queue
+            .iter()
+            .map(|batch| batch.candidates.len())
+            .collect::<Vec<_>>(),
+        [copies - 1, 1]
+    );
+    for response in responses {
+        recv_commit(response, "copy").await;
+    }
+    assert_eq!(store.count(OperationSelector::PutCreateIfAbsent), 2);
+    publisher.wait_for_worker().await;
+}
+
 #[tokio::test]
 async fn rejected_duplicate_joins_ready_in_flight_primary() {
     let temp_dir = tempdir().expect("tempdir");

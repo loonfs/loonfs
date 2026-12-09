@@ -31,6 +31,10 @@ pub(crate) struct PublishPlanningSession<'a, S: ObjectStore + ?Sized> {
     tail: &'a ProjectedWalTail,
     base_view: MetadataView<'a, 'a, S>,
     content_writes: ContentWrites<'a, S>,
+    /// The largest copy or restore whose bytes a commit includes, which is
+    /// the runtime's inline threshold (see
+    /// [`OperationPlanningSession::copy_content`]).
+    inline_content_threshold_bytes: u64,
     committed_at_ms: u64,
     accepted_rows: MetadataState,
     accepted_pieces: PlannedPieces,
@@ -46,6 +50,7 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
         tail: &'a ProjectedWalTail,
         base_view: MetadataView<'a, 'a, S>,
         content_writes: ContentWrites<'a, S>,
+        inline_content_threshold_bytes: usize,
         committed_at_ms: u64,
     ) -> Self {
         Self {
@@ -53,6 +58,9 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
             tail,
             base_view,
             content_writes,
+            inline_content_threshold_bytes: loonfs_types::u64_from_usize(
+                inline_content_threshold_bytes,
+            ),
             committed_at_ms,
             accepted_rows: MetadataState::default(),
             accepted_pieces: PlannedPieces::default(),
@@ -217,6 +225,7 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
                 commit: &mut commit,
                 pieces: &mut pieces,
                 content_writes: self.content_writes,
+                inline_content_threshold_bytes: self.inline_content_threshold_bytes,
                 committed_seq,
                 created_inode_ids,
                 temporary_move,
@@ -487,6 +496,7 @@ mod tests {
                 view.wal_tail(),
                 view.metadata_view(),
                 ContentWrites::new(&namespace.store, &content_writes, view.head()),
+                namespace.inline_content_threshold_bytes,
                 1,
             );
             let plan = session
@@ -551,6 +561,7 @@ mod tests {
             view.wal_tail(),
             view.metadata_view(),
             ContentWrites::new(&namespace.store, &content_writes, view.head()),
+            namespace.inline_content_threshold_bytes,
             1,
         );
 
@@ -661,6 +672,7 @@ mod tests {
             view.wal_tail(),
             view.metadata_view(),
             ContentWrites::new(&namespace.store, &content_writes, view.head()),
+            namespace.inline_content_threshold_bytes,
             1,
         );
         store.reset();

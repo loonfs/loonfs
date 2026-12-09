@@ -250,6 +250,9 @@ async fn each_fresh_chain_in_one_commit_carries_the_layout_of_its_own_base() {
         .expect("files");
     engine.fold().await.expect("fold");
     engine.invalidate_projection();
+    // A threshold of 0 makes each restore keep its file's original chain, so
+    // that each append after it starts a new chain.
+    engine.namespace.inline_content_threshold_bytes = 0;
     let paths = ["/file-0", "/file-1"];
     let restore = |path| FilesystemOperation::RestoreRevision {
         path: AbsolutePath::parse(path).expect("path"),

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 /// One commit's state: the loaded [`MetadataView`], the rows the batch's
 /// earlier commits and this commit's earlier writes would persist, the
 /// commit's numbering and header, the deltas that its writes built, and the
-/// content that it appends.
+/// content that its appends, copies, and restores add.
 pub(crate) struct CommitSession<'a, S: ObjectStore + ?Sized> {
     base_view: MetadataView<'a, 'a, S>,
     batch_accepted: &'a MetadataState,
@@ -73,8 +73,9 @@ impl<'a, S: ObjectStore + ?Sized> CommitSession<'a, S> {
         &self.deltas
     }
 
-    /// Records the bytes that an append adds, so that the revision that
-    /// refers to `value.content_ref` includes `value.layout`.
+    /// Records the bytes that an append, a copy, or a restore adds, so that
+    /// the revision that refers to `value.content_ref` includes
+    /// `value.layout`.
     pub(crate) fn record_appended(&mut self, value: AppendedContent) {
         self.appended_positions
             .entry(value.content_ref.clone())
@@ -87,7 +88,7 @@ impl<'a, S: ObjectStore + ?Sized> CommitSession<'a, S> {
         std::mem::take(&mut self.deltas)
     }
 
-    /// Moves the recorded appends out of the session, for the commit's plan.
+    /// Moves the recorded content out of the session, for the commit's plan.
     pub(crate) fn take_appended(&mut self) -> Vec<AppendedContent> {
         self.appended_positions.clear();
         std::mem::take(&mut self.appended)

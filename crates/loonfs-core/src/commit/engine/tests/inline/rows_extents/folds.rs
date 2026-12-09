@@ -9,6 +9,8 @@ use crate::storage::content_admission::PreparedContent;
 use crate::ObjectRange;
 use loonfs_test_support::stores::{write_keys, MetadataMapStore};
 
+mod copies;
+
 /// The inline threshold at which the tests' folds run, the default.
 const THRESHOLD: usize = crate::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES;
 
@@ -127,20 +129,8 @@ impl Namespace {
     /// revisions group, checks that no revision in the basis refers to the
     /// chain of `file` afterwards, and claims the namespace again.
     async fn drop_revisions_of(&mut self, file: &RowsFile) {
-        let namespace_id = self.namespace_id();
-        crate::test_support::NamespaceFixture::new(
-            self.store.as_ref(),
-            &namespace_id,
-            &crate::test_support::writer_at(
-                "test-writer",
-                crate::test_support::grace_elapsed_after(1_000),
-            ),
-        )
-        .advance_retention_floor(loonfs_types::RetentionTarget::Head {})
-        .await
-        .expect("advance the floor");
-        compact_every_revision_run(file).await;
-        let current = crate::test_support::namespace_store(&self.store, &namespace_id)
+        self.compact_revisions_at_the_head(file).await;
+        let current = crate::test_support::namespace_store(&self.store, &self.namespace_id())
             .load_current_manifest()
             .await
             .expect("the current manifest");
@@ -150,6 +140,23 @@ impl Namespace {
                 .contains(&file.content_ref.content_id),
             "no revision in the basis refers to the chain"
         );
+    }
+
+    /// Moves the retention floor to the head, compacts every run of the
+    /// revisions group of `file`'s namespace, and claims the namespace again.
+    async fn compact_revisions_at_the_head(&mut self, file: &RowsFile) {
+        crate::test_support::NamespaceFixture::new(
+            self.store.as_ref(),
+            &self.namespace_id(),
+            &crate::test_support::writer_at(
+                "test-writer",
+                crate::test_support::grace_elapsed_after(1_000),
+            ),
+        )
+        .advance_retention_floor(loonfs_types::RetentionTarget::Head {})
+        .await
+        .expect("advance the floor");
+        compact_every_revision_run(file).await;
         self.claim_again().await;
     }
 
@@ -447,53 +454,6 @@ async fn a_zero_byte_file_gets_no_object_and_no_row() {
         .await
         .assert_read_bytes(&[])
         .await;
-}
-
-/// Checks that a fold writes nothing for a chain when a copy in the fold's
-/// tail already wrote the tail's pieces of the chain to an object, and that
-/// a fold writes nothing for a copy of a file whose bytes are in a bytes
-/// row, whose validation wrote the rows extent to an object.
-#[tokio::test]
-async fn a_copy_in_the_folds_tail_leaves_the_fold_nothing_to_write() {
-    let mut namespace = Namespace::new().await;
-    let folded = filled(b'f', 900);
-    namespace.put("folded", &[("/folded", &folded)]).await;
-    namespace.fold().await;
-    let pending = filled(b'p', 700);
-    namespace.put("pending", &[("/pending", &pending)]).await;
-    namespace
-        .commit(
-            "copies",
-            vec![
-                copy("/pending", "/pending-copy"),
-                copy("/folded", "/folded-copy"),
-            ],
-            Vec::new(),
-        )
-        .await;
-    assert_eq!(namespace.fold().await, Vec::<String>::new());
-    let file = namespace.file("/pending", &pending).await;
-    assert_eq!(file.greatest_layout().await.rows_bytes, 0);
-    assert_eq!(bytes_rows(&file.chain_rows_by_layout_run().await), []);
-    let file = namespace.file("/folded", &folded).await;
-    assert_eq!(file.greatest_layout().await.rows_bytes, 0);
-    assert_eq!(
-        bytes_rows(&file.chain_rows_by_layout_run().await),
-        [(0, 900)],
-        "the fold writes no new row"
-    );
-    for (path, bytes) in [
-        ("/pending", &pending),
-        ("/pending-copy", &pending),
-        ("/folded", &folded),
-        ("/folded-copy", &folded),
-    ] {
-        namespace
-            .file(path, bytes)
-            .await
-            .assert_read_bytes(&[(0, bytes.len() as u64)])
-            .await;
-    }
 }
 
 /// Checks that reads stay correct across base compactions between folds:
@@ -1089,9 +1049,9 @@ async fn layout_object_keys(file: &RowsFile) -> BTreeSet<String> {
 /// lists and deletes a download's object, which no layout lists, and that
 /// every file reads its bytes afterwards. A fold writes a file whose two
 /// inline writes pass the threshold to an object, a copy of a file in a
-/// bytes row writes the row's bytes to an object that the copy's layout
-/// lists, and a direct download of another file in a bytes row writes an
-/// object of its own.
+/// bytes row is a put of the row's bytes that a fold writes to a row of the
+/// copy's chain, and a direct download of another file in a bytes row writes
+/// an object of its own.
 #[tokio::test]
 async fn a_pool_collection_keeps_the_objects_that_layouts_list_and_deletes_a_downloads_object() {
     let mut namespace = Namespace::new().await;
@@ -1111,13 +1071,13 @@ async fn a_pool_collection_keeps_the_objects_that_layouts_list_and_deletes_a_dow
     namespace
         .commit("copy", vec![copy("/small", "/copy")], Vec::new())
         .await;
-    namespace.fold().await;
+    assert_eq!(namespace.fold().await, Vec::<String>::new());
     let big = namespace.file("/big", &big_bytes).await;
     let copied = namespace.file("/copy", &small_bytes).await;
     let downloaded = namespace.file("/downloaded", &downloaded_bytes).await;
-    let mut listed = layout_object_keys(&big).await;
-    listed.extend(layout_object_keys(&copied).await);
-    assert_eq!(listed.len(), 2, "{listed:?}");
+    let listed = layout_object_keys(&big).await;
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert_eq!(layout_object_keys(&copied).await, BTreeSet::new());
     let download = downloaded
         .engine()
         .direct_download_target(&downloaded.path, None, 0, &downloaded.context().await)
@@ -1228,35 +1188,16 @@ async fn assert_a_restore_cuts_a_row_and_an_append_starts_a_new_chain(
     }
 }
 
-/// Checks that a restore of a revision that ends inside a bytes row that a
-/// fold wrote writes the row's bytes below that end to one object, and that
-/// an append to the restored file starts a new chain, because the chain's
-/// longest layout is longer than the restored revision. In the first case
-/// the chain is one 150-byte row, which a put of 100 bytes and an append of
-/// 50 before one fold make, and the restore cuts it at 100 bytes. In the
-/// second case the chain is a 70 KiB object, which a fold writes because the
-/// put passes the threshold, and then one 50-byte row of two appends, and
-/// the restore cuts the row after its first 30 bytes.
+/// Checks that a restore of a revision that ends inside a bytes row after an
+/// object writes the row's bytes below that end to one object, and that an
+/// append to the restored file starts a new chain, because the chain's
+/// longest layout is longer than the restored revision. The chain is a
+/// 70 KiB object, which a fold writes because the put passes the threshold,
+/// and then one 50-byte row of two appends, and the restore cuts the row
+/// after its first 30 bytes.
 #[tokio::test]
 async fn a_restore_that_cuts_a_row_writes_an_object_and_an_append_to_it_starts_a_new_chain() {
     let bytes = |length: usize, byte: u8| filled(byte, length);
-
-    let mut namespace = Namespace::new().await;
-    let first = bytes(100, b'a');
-    let second = [first.as_slice(), &bytes(50, b'b')].concat();
-    namespace.put("put", &[("/f", &first)]).await;
-    namespace.append("append-1", "/f", &second[100..]).await;
-    namespace.fold().await;
-    let chain = namespace.file("/f", &second).await;
-    assert_eq!(chain_rows(&chain).await, (vec![(150, 150)], vec![(0, 150)]));
-    assert_a_restore_cuts_a_row_and_an_append_starts_a_new_chain(
-        &mut namespace,
-        &chain,
-        &[first.clone(), second],
-        1,
-        &first,
-    )
-    .await;
 
     let mut namespace = Namespace::new().await;
     let first = bytes(70 * KIB, b'o');
@@ -1294,10 +1235,12 @@ async fn a_restore_that_cuts_a_row_writes_an_object_and_an_append_to_it_starts_a
 /// Checks that a copy validated while a fold of the copied file's pieces
 /// has written its segments, and committed before that fold publishes,
 /// writes the pieces to an object whose layout has the size of the fold's
-/// layout of rows alone. Once a fold adds the copy's layout to the basis,
-/// that newer layout is the chain's greatest, and a base compaction of every
-/// run drops the bytes row that the object stores, and both files read
-/// their bytes before and after the compaction.
+/// layout of rows alone. The copy's writer has an inline threshold of 0, as
+/// a later writer can, so the copy keeps the file's chain. Once a fold adds
+/// the copy's layout to the basis, that newer layout is the chain's
+/// greatest, and a base compaction of every run drops the bytes row that the
+/// object stores, and both files read their bytes before and after the
+/// compaction.
 #[tokio::test]
 async fn a_copy_committed_while_a_row_fold_publishes_gives_the_chain_its_newer_object_layout() {
     let mut namespace = Namespace::new().await;
@@ -1319,6 +1262,7 @@ async fn a_copy_committed_while_a_row_fold_publishes_gives_the_chain_its_newer_o
         panic!("the tail has a commit to fold");
     };
     namespace.store.reset();
+    namespace.engine.namespace.inline_content_threshold_bytes = 0;
     namespace
         .commit("copy", vec![copy("/f", "/copy")], Vec::new())
         .await;

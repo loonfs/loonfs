@@ -175,7 +175,7 @@ Any content object of a chain other than the chain's "whole object" (`content/{c
 
 ### Piece
 
-A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to bytes rows or to content objects before publishing a manifest covering that WAL object. Copy validation, merge planning, and forking a source with a WAL tail can also materialize another member's pieces into extents so they don't wait for that member's fold.
+A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to bytes rows or to content objects before publishing a manifest covering that WAL object. Validation of a copy of a file that has an object extent or is over the inline threshold, merge planning, and forking a source with a WAL tail can also materialize another member's pieces into extents so they don't wait for that member's fold. A copy of a smaller file includes its bytes as a new piece.
 
 ### Inline content
 
