@@ -4,16 +4,16 @@
 //! writes bounded output segments. It buffers only input blocks, retention
 //! state, one segment builder per family, and a bounded wave of encoded outputs.
 //! Only base compactions may remove rows below the retention floor, and only base
-//! compactions remove the rows of inodes that an expired deletion hides or the
-//! bytes rows that an object stores. Every compaction drops superseded layout
-//! rows.
+//! compactions remove the rows of inodes that an expired deletion hides, the
+//! bytes rows that an object stores, or the rows of chains that no revision
+//! refers to. Every compaction drops superseded layout rows.
 
 use super::kept_inodes::{load_kept_inode_filter, KeptInodeFilter};
 use super::plan::MetadataCompactionSpec;
-use super::plan::{group_run_descriptors, BaseWindow, CompactionPlacement};
+use super::plan::{group_run_descriptors, CompactionPlacement};
 use super::retention::retention_clusters;
 use super::retention::KeptRow;
-use super::retention::RetentionCluster;
+use super::retention::{RetentionCluster, RevisedChains};
 use super::run_iterator::{
     locality_of, refill_iterators, select_next_iterator, MetadataSegmentBlockLoader,
     MetadataSegmentRowIterator,
@@ -104,7 +104,9 @@ struct GroupCompaction<'a, S: ObjectStore + ?Sized> {
     input_runs: Vec<MetadataRunManifest>,
     basis_runs: &'a [MetadataRunManifest],
     output_run_no: RunNo,
-    chain_filter: ChainFilter,
+    /// The chains that the basis's revisions refer to, which the layout
+    /// rule reads.
+    revised_chains: RevisedChains,
     kept_inodes: KeptInodeFilter,
     result: GroupCompactionReport,
     canonical_digest: RowDigest,
@@ -115,45 +117,6 @@ struct GroupCompaction<'a, S: ObjectStore + ?Sized> {
     /// Progress state for an unbounded background compaction. `None` for a compaction
     /// short enough to have nothing to report.
     progress: ProgressReporter,
-}
-
-/// Whether a layout compaction drops the layout rows and bytes rows of chains
-/// that no revision refers to.
-enum ChainFilter {
-    /// The compaction isn't a layout compaction that may drop rows below the floor.
-    NotNeeded,
-    /// The content IDs that the basis's revisions refer to, which a kept
-    /// layout row or bytes row matches, and which of the group's runs the
-    /// base compaction's window includes.
-    Loaded {
-        revised_chains: BloomFilter,
-        window: BaseWindow,
-    },
-}
-
-impl ChainFilter {
-    /// Whether the compaction drops `row` because no revision refers to the
-    /// row's chain.
-    ///
-    /// A bytes row is dropped this way only when the window includes every
-    /// run of the group. A newer run outside the window can have a layout
-    /// of the chain whose rows extent reads the row, and a later commit can
-    /// refer to the chain again. A layout row is dropped in any base
-    /// compaction, because a layout outside the window lists its own objects.
-    fn excludes(&self, row: &MetadataRow) -> bool {
-        let Self::Loaded {
-            revised_chains,
-            window,
-        } = self
-        else {
-            return false;
-        };
-        if matches!(row, MetadataRow::ChainBytes(_)) && *window == BaseWindow::OldestRuns {
-            return false;
-        }
-        chain_of(row)
-            .is_some_and(|content_id| !revised_chains.may_contain(content_id.as_str().as_bytes()))
-    }
 }
 
 /// Returns the chain of a layout row or a bytes row.
@@ -239,7 +202,7 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
             basis,
             basis_runs: &basis.scan_runs,
             output_run_no: basis.manifest().payload().next_run_no,
-            chain_filter: ChainFilter::NotNeeded,
+            revised_chains: RevisedChains::All,
             kept_inodes,
             output_cache,
             namespace_id,
@@ -265,7 +228,7 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
         mut self,
         control: &CompactionControl<'_>,
     ) -> Result<std::result::Result<GroupCompactionReport, CompactionUnitOutcome>> {
-        if let Some(stop) = self.load_chain_filter(control).await? {
+        if let Some(stop) = self.load_revised_chains(control).await? {
             return Ok(Err(stop));
         }
         let mut puts =
@@ -285,14 +248,13 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
         Ok(Ok(self.result))
     }
 
-    async fn load_chain_filter(
+    async fn load_revised_chains(
         &mut self,
         control: &CompactionControl<'_>,
     ) -> Result<Option<CompactionUnitOutcome>> {
-        let CompactionPlacement::Base { window, .. } = self.placement else {
-            return Ok(None);
-        };
-        if self.group != MetadataFamilyGroup::ContentLayouts {
+        if self.group != MetadataFamilyGroup::ContentLayouts
+            || !self.placement.may_drop_rows_below_the_retention_floor()
+        {
             return Ok(None);
         }
         let expected_ids = self
@@ -342,10 +304,7 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
                 }
             }
         }
-        self.chain_filter = ChainFilter::Loaded {
-            revised_chains: filter,
-            window,
-        };
+        self.revised_chains = RevisedChains::Filter(filter);
         Ok(None)
     }
 
@@ -420,7 +379,10 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
             .collect();
 
         let floor_seq = self.frozen_floor_seq;
-        let mut operator = cluster.rule.operator(self.placement);
+        // The layouts group has one cluster, so it takes the filter.
+        let mut operator = cluster
+            .rule
+            .operator(self.placement, std::mem::take(&mut self.revised_chains));
         let mut locality: Option<String> = None;
         loop {
             if let Some(stop) = control.cancellation() {
@@ -458,7 +420,7 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
                 &row,
                 locality.as_deref().expect("a row opens its locality"),
             )?;
-            if self.chain_filter.excludes(&row) || !self.kept_inodes.keeps(&row) {
+            if !self.kept_inodes.keeps(&row) {
                 continue;
             }
             if let Some(kept) = operator.push(family, row, floor_seq)? {
