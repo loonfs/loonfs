@@ -116,18 +116,32 @@ pub(crate) enum CombinePolicy {
 /// in the view that `lookup` and `content` describe, which has no inline
 /// extent.
 ///
-/// When the reference needs the chain's pending pieces or the bytes of the
-/// layout row's inline extent, the function first writes the inline extent's
-/// bytes, followed by the pending pieces, to one new span object of the
-/// chain, and the layout lists that object after the chain's other extents.
 /// A layout in a commit never has an inline extent, because a commit's layout
-/// carries no bytes (format spec, "Revision delta layouts"). Otherwise the
-/// layout is the chain's extents, cut to the reference.
+/// carries no bytes (format spec, "Revision delta layouts"), so the function
+/// writes the bytes that no object stores to one new span object of the
+/// chain:
+///
+/// - When the reference ends in the layout row's inline extent and needs no
+///   pending piece, the object stores the inline extent's bytes, cut to the
+///   reference.
+/// - When the reference needs pending pieces, the object stores the bytes of
+///   the chain's inline extent, if it has one, followed by every pending
+///   piece of the chain, including pieces past the reference's end. The
+///   layout's last extent then takes only the bytes that the reference needs.
+///
+/// `policy` says which of the chain's extents the write may merge into the
+/// new object. Under [`CombinePolicy::OwnExtents`], in the chain's creator,
+/// the doubling rule and the extent cap can merge the layout's newest own
+/// extents that take their whole objects into the new object, which then
+/// replaces them in the layout. Under [`CombinePolicy::Nothing`] the layout
+/// lists the new object after the chain's other extents, and the function
+/// writes nothing when an own extent of the chain's layout row already
+/// stores every pending byte that the reference needs. When the reference
+/// needs neither, the layout is the chain's extents, cut to the reference.
 ///
 /// The layout records the chain's creator: the creator that the chain's
 /// layout row records, or, for a chain without a layout row, the namespace
-/// whose WAL object started it (see [`write_tail_content`]). `policy` says
-/// which of the chain's extents the write may merge into the new object.
+/// whose WAL object started it (see [`write_tail_content`]).
 pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: LayoutLookup>(
     content_writes: ContentWrites<'_, S>,
     lookup: &L,
