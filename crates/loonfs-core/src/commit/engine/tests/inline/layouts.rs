@@ -41,6 +41,19 @@ impl LayoutLookup for Layout<'_> {
     ) -> crate::error::Result<Option<ContentLayoutRecord>> {
         Ok(Some(self.0.clone()))
     }
+
+    async fn load_rows(
+        &self,
+        location: &mut ContentLocation,
+        _: u64,
+        _: u64,
+    ) -> crate::error::Result<()> {
+        assert!(
+            !location.has_rows(),
+            "these tests' layouts have no rows extent"
+        );
+        Ok(())
+    }
 }
 
 /// Returns the key of the span object that stores chain bytes `start` to

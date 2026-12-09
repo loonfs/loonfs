@@ -14,12 +14,17 @@ use loonfs_types::{usize_from_u64, CommitSeq, ContentExtent, ContentLayout, RunN
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
-/// A namespace whose file `/file-0` a fold stored in one object, after a
-/// later commit, so that a layout row of the file's chain at the head's
-/// sequence is the chain's greatest layout.
+mod writes;
+
+/// A namespace whose file `path` a fold stored in one object, after a later
+/// commit, so that a layout row of the file's chain at the head's sequence is
+/// the chain's greatest layout.
 struct RowsFile {
-    _directory: tempfile::TempDir,
+    /// The directory of the store, which every file of the store keeps.
+    directory: Arc<tempfile::TempDir>,
     store: Arc<RecordingStore<LocalFsStore>>,
+    namespace_id: NamespaceId,
+    path: String,
     inode_id: InodeId,
     content_ref: ContentRef,
     bytes: Vec<u8>,
@@ -28,59 +33,85 @@ struct RowsFile {
     head_seq: CommitSeq,
 }
 
+/// Returns the file `/file-0` of a new namespace, which a fold stored in one
+/// object.
 async fn rows_file(bytes: &[u8]) -> RowsFile {
     let (directory, store, mut engine, context) = setup().await;
-    let value = inline(Bytes::copy_from_slice(bytes));
-    publish(
-        &mut engine,
-        &context,
-        candidate("file", vec![value.clone()]),
-    )
-    .await
-    .expect("publish the file");
-    publish(
-        &mut engine,
-        &context,
-        candidate("later", vec![inline(Bytes::from_static(b"later"))]),
-    )
-    .await
-    .expect("publish a later file");
-    engine.fold().await.expect("fold");
-    let content_ref = value.content_ref().clone();
-    let layout =
-        crate::test_support::content_layout(&store, &namespace_id(), &content_ref.content_id)
-            .await
-            .expect("the fold writes a layout");
-    let [folded] = <[ContentExtent; 1]>::try_from(layout.extents).expect("one folded object");
-    let namespace = crate::test_support::namespace_store(&store, &namespace_id());
-    let view = namespace.load_current_metadata_view().await.expect("view");
-    let inode_id = view
-        .resolve_path(
-            "/file-0",
-            AttributeInclusion::Omit,
-            &crate::authorize::ReadAccess::live(crate::authorize::Authorizer::Service),
-        )
-        .await
-        .expect("entry")
-        .inode_id;
-    let head_seq = view.head().seq;
-    drop(view);
-    RowsFile {
-        _directory: directory,
+    RowsFile::folded(
+        Arc::new(directory),
         store,
-        inode_id,
-        content_ref,
-        bytes: bytes.to_vec(),
-        folded,
-        head_seq,
-    }
+        &mut engine,
+        &context,
+        "file",
+        bytes,
+    )
+    .await
 }
 
 impl RowsFile {
+    /// Publishes `bytes` at `/{name}-0` and a later file in the namespace of
+    /// `engine`, folds them, and returns the file.
+    async fn folded(
+        directory: Arc<tempfile::TempDir>,
+        store: Arc<RecordingStore<LocalFsStore>>,
+        engine: &mut RecordingEngine,
+        context: &WriterAt,
+        name: &str,
+        bytes: &[u8],
+    ) -> RowsFile {
+        let namespace_id = engine.namespace.namespace_id.clone();
+        let value = inline(Bytes::copy_from_slice(bytes));
+        publish(engine, context, candidate(name, vec![value.clone()]))
+            .await
+            .expect("publish the file");
+        publish(
+            engine,
+            context,
+            candidate(
+                &format!("{name}-later"),
+                vec![inline(Bytes::from_static(b"later"))],
+            ),
+        )
+        .await
+        .expect("publish a later file");
+        engine.fold().await.expect("fold");
+        let content_ref = value.content_ref().clone();
+        let layout =
+            crate::test_support::content_layout(&store, &namespace_id, &content_ref.content_id)
+                .await
+                .expect("the fold writes a layout");
+        let [folded] = <[ContentExtent; 1]>::try_from(layout.extents).expect("one folded object");
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+        let view = namespace.load_current_metadata_view().await.expect("view");
+        let path = format!("/{name}-0");
+        let inode_id = view
+            .resolve_path(
+                &path,
+                AttributeInclusion::Omit,
+                &crate::authorize::ReadAccess::live(crate::authorize::Authorizer::Service),
+            )
+            .await
+            .expect("entry")
+            .inode_id;
+        let head_seq = view.head().seq;
+        drop(view);
+        RowsFile {
+            directory,
+            store,
+            namespace_id,
+            path,
+            inode_id,
+            content_ref,
+            bytes: bytes.to_vec(),
+            folded,
+            head_seq,
+        }
+    }
+
     /// Returns a layout row of the file's chain at the head's sequence.
     fn layout(&self, extents: Vec<ContentExtent>, rows_bytes: u64) -> MetadataRow {
         let layout = ContentLayout {
-            creator_namespace_id: namespace_id(),
+            creator_namespace_id: self.namespace_id.clone(),
             extents,
             rows_bytes,
         };
@@ -131,7 +162,7 @@ impl RowsFile {
     /// the head's sequence for each of `runs`, written through the segment
     /// writer, and returns the bytes row segments that the runs list.
     async fn publish_runs(&self, runs: Vec<Vec<MetadataRow>>) -> Vec<MetadataSegmentRef> {
-        let namespace = crate::test_support::namespace_store(&self.store, &namespace_id());
+        let namespace = crate::test_support::namespace_store(&self.store, &self.namespace_id);
         let current = namespace
             .load_current_basis(crate::test_support::observed_now())
             .await
@@ -183,15 +214,51 @@ impl RowsFile {
         bytes_segments
     }
 
+    fn fixture(&self) -> crate::test_support::NamespaceFixture<Arc<RecordingStore<LocalFsStore>>> {
+        crate::test_support::NamespaceFixture::new(
+            Arc::clone(&self.store),
+            &self.namespace_id,
+            &crate::test_support::writer_at("writer", 1_000),
+        )
+    }
+
+    /// Forks the file's namespace as `target`, after a fold of its WAL tail.
+    async fn fork(&self, target: &NamespaceId) {
+        let fixture = self.fixture();
+        fixture
+            .engine()
+            .fork_namespace(
+                &crate::test_support::administrator(&fixture.engine()),
+                fixture
+                    .engine()
+                    .find_fork_target(target)
+                    .await
+                    .expect("find the fork target"),
+                &loonfs_test_support::test_actor(),
+                fixture
+                    .fold_before_fork()
+                    .await
+                    .expect("fold before the fork"),
+            )
+            .await
+            .expect("fork");
+    }
+
+    /// Returns a commit engine of the file's namespace at the namespace's
+    /// current manifest and WAL tail.
+    async fn commit_engine(&self) -> RecordingEngine {
+        commit_engine(&self.store, &self.namespace_id).await
+    }
+
     fn engine(&self) -> crate::NamespaceReaderEngine<Arc<RecordingStore<LocalFsStore>>> {
         NamespaceEngine::reader(crate::test_support::namespace_store(
             Arc::clone(&self.store),
-            &namespace_id(),
+            &self.namespace_id,
         ))
     }
 
     async fn context(&self) -> RuntimeReadContext {
-        crate::test_support::read_context(&self.store, &namespace_id()).await
+        crate::test_support::read_context(&self.store, &self.namespace_id).await
     }
 
     /// Reads the file's first revision whole in each way that returns file
@@ -205,14 +272,14 @@ impl RowsFile {
             (
                 "path",
                 engine
-                    .read_file("/file-0", &context, None)
+                    .read_file(&self.path, &context, None)
                     .await
                     .map(|file| file.bytes),
             ),
             (
                 "revision",
                 engine
-                    .read_file_revision("/file-0", RevisionNo(1), &context, None)
+                    .read_file_revision(&self.path, RevisionNo(1), &context, None)
                     .await
                     .map(|file| file.bytes),
             ),
@@ -225,7 +292,7 @@ impl RowsFile {
             (
                 "stream",
                 match engine
-                    .read_file_stream("/file-0", &context, None, chunk_bytes, whole)
+                    .read_file_stream(&self.path, &context, None, chunk_bytes, whole)
                     .await
                 {
                     Ok(stream) => collect(stream).await,
@@ -266,7 +333,7 @@ impl RowsFile {
         let stream = self
             .engine()
             .read_file_stream(
-                "/file-0",
+                &self.path,
                 &self.context().await,
                 None,
                 NonZeroU64::new(3).expect("chunk size"),
@@ -282,7 +349,7 @@ impl RowsFile {
     async fn assert_reads(&self, ranges: &[(u64, u64)]) {
         let layout = crate::test_support::content_layout(
             &self.store,
-            &namespace_id(),
+            &self.namespace_id,
             &self.content_ref.content_id,
         )
         .await
@@ -299,6 +366,20 @@ impl RowsFile {
             );
         }
     }
+}
+
+/// Returns a commit engine of `namespace_id` that has loaded the namespace's
+/// current manifest and WAL tail as its writer position.
+async fn commit_engine(
+    store: &Arc<RecordingStore<LocalFsStore>>,
+    namespace_id: &NamespaceId,
+) -> RecordingEngine {
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(Arc::clone(store), namespace_id),
+        WriterId::parse("writer").expect("writer"),
+    );
+    engine.load_position_alone().await.expect("acquire writer");
+    engine
 }
 
 async fn collect(
@@ -397,7 +478,7 @@ async fn tail_pieces_follow_a_rows_extent() {
     let file = rows_file(b"folded rows").await;
     let size = file.bytes.len() as u64;
     let layout = ContentLayout {
-        creator_namespace_id: namespace_id(),
+        creator_namespace_id: file.namespace_id.clone(),
         extents: vec![file.object_prefix(6)],
         rows_bytes: size - 6,
     };
@@ -411,7 +492,7 @@ async fn tail_pieces_follow_a_rows_extent() {
     let whole = [file.bytes.as_slice(), b" and a tail"].concat();
     let appended = commit_piece(
         &file.store,
-        &namespace_id(),
+        &file.namespace_id,
         (file.inode_id, RevisionNo(2)),
         &file.content_ref.content_id,
         &whole,
@@ -518,15 +599,11 @@ async fn a_snapshot_and_a_fork_read_rows_they_keep() {
     ]
     .concat()])
         .await;
-    let fixture = crate::test_support::NamespaceFixture::new(
-        Arc::clone(&file.store),
-        &namespace_id(),
-        &crate::test_support::writer_at("writer", 1_000),
-    );
-    let snapshot = crate::manifest::tests::create_snapshot(&fixture)
+    let snapshot = crate::manifest::tests::create_snapshot(&file.fixture())
         .await
         .expect("snapshot");
-    let namespace = crate::test_support::namespace_store(Arc::clone(&file.store), &namespace_id());
+    let namespace =
+        crate::test_support::namespace_store(Arc::clone(&file.store), &file.namespace_id);
     let live = namespace
         .load_manifest_context()
         .await
@@ -538,7 +615,7 @@ async fn a_snapshot_and_a_fork_read_rows_they_keep() {
     let snapshot_context = RuntimeReadContext::at_snapshot(basis, live);
     assert_eq!(
         file.engine()
-            .read_file("/file-0", &snapshot_context, None)
+            .read_file(&file.path, &snapshot_context, None)
             .await
             .expect("snapshot read")
             .bytes,
@@ -546,23 +623,7 @@ async fn a_snapshot_and_a_fork_read_rows_they_keep() {
     );
 
     let target = NamespaceId::parse("rows-fork").expect("fork id");
-    fixture
-        .engine()
-        .fork_namespace(
-            &crate::test_support::administrator(&fixture.engine()),
-            fixture
-                .engine()
-                .find_fork_target(&target)
-                .await
-                .expect("find the fork target"),
-            &loonfs_test_support::test_actor(),
-            fixture
-                .fold_before_fork()
-                .await
-                .expect("fold before the fork"),
-        )
-        .await
-        .expect("fork");
+    file.fork(&target).await;
     let inherited = crate::test_support::content_layout(
         Arc::clone(&file.store),
         &target,
@@ -577,7 +638,7 @@ async fn a_snapshot_and_a_fork_read_rows_they_keep() {
     ));
     let context = crate::test_support::read_context(Arc::clone(&file.store), &target).await;
     assert_eq!(
-        fork.read_file("/file-0", &context, None)
+        fork.read_file(&file.path, &context, None)
             .await
             .expect("fork read")
             .bytes,
@@ -586,7 +647,7 @@ async fn a_snapshot_and_a_fork_read_rows_they_keep() {
     assert_eq!(
         collect(
             fork.read_file_stream(
-                "/file-0",
+                &file.path,
                 &context,
                 None,
                 NonZeroU64::new(5).expect("chunk size"),

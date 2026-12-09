@@ -6,7 +6,7 @@ use super::publish_path_planning::Target;
 use crate::commit::AppendedContent;
 use crate::error::{CoreError, Result};
 use crate::metadata::RevisionRecord;
-use crate::storage::tail_content::materialize_content_layout;
+use crate::storage::tail_content::{materialize_content_layout, RowsExtentUse};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::WalInlineContent;
 use loonfs_types::{AccessRight, Checksum, ContentId, ContentRef, ContentRefKind};
@@ -49,7 +49,10 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
 
     /// Plans `bytes` after `base_row`'s content, as the same chain when this
     /// namespace created the chain and the base is the chain's head, and as a
-    /// new chain that shares the base's extents otherwise.
+    /// new chain that shares the base's extents otherwise. A new chain's
+    /// layout can't refer to the base chain's bytes rows, so a base whose
+    /// layout has a rows extent gets a new span object of the base's chain in
+    /// place of the rows extent.
     async fn append_to(&self, base_row: &RevisionRecord, bytes: &[u8]) -> Result<AppendedContent> {
         let namespace_id = self.namespace_id;
         let base = &base_row.content_ref;
@@ -101,6 +104,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                 &self.view().metadata,
                 content.as_ref(),
                 base,
+                RowsExtentUse::Write,
             )
             .await?;
             layout.creator_namespace_id = namespace_id.clone();

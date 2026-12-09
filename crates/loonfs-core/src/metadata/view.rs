@@ -67,6 +67,15 @@ impl<S: ObjectStore + ?Sized> crate::storage::content_location::LayoutLookup
     ) -> Result<Option<ContentLayoutRecord>> {
         self.content_layout(content_id).await
     }
+
+    async fn load_rows(
+        &self,
+        location: &mut crate::storage::content_location::ContentLocation,
+        start: u64,
+        end: u64,
+    ) -> Result<()> {
+        location.load_rows(self.sources.manifest, start, end).await
+    }
 }
 
 impl<S: ObjectStore + ?Sized> Copy for MetadataSourceStack<'_, '_, S> {}

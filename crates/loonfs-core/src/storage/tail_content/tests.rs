@@ -31,6 +31,14 @@ impl LayoutLookup for Layout {
     async fn content_layout(&self, _: &ContentId) -> Result<Option<ContentLayoutRecord>> {
         Ok(Some(self.0.clone()))
     }
+
+    async fn load_rows(&self, location: &mut ContentLocation, _: u64, _: u64) -> Result<()> {
+        assert!(
+            !location.has_rows(),
+            "these tests' layouts have no rows extent"
+        );
+        Ok(())
+    }
 }
 
 /// Returns a data WAL object's body with `records`.
@@ -367,6 +375,7 @@ async fn a_creators_fold_combines_shared_extents_that_take_their_whole_objects()
                     &layout,
                     tail.content(&reference).as_ref(),
                     &reference,
+                    RowsExtentUse::Keep,
                 )
                 .await
                 .expect("validation's write"),
@@ -1037,6 +1046,7 @@ async fn validation_materialization_holds_a_write_permit() {
         &layout,
         content.as_ref(),
         &reference,
+        RowsExtentUse::Keep,
     );
     let check = async {
         store.wait_until_blocked().await;
@@ -1075,9 +1085,15 @@ async fn another_members_chain_keeps_its_creator_and_its_extents() {
             };
             store.reset();
             let written = if validation {
-                materialize_content_layout(content_writes, &layout, Some(&content), &reference)
-                    .await
-                    .expect("validation's write")
+                materialize_content_layout(
+                    content_writes,
+                    &layout,
+                    Some(&content),
+                    &reference,
+                    RowsExtentUse::Keep,
+                )
+                .await
+                .expect("validation's write")
             } else {
                 let pieces = assemble_tail_content(&HEAD.pool_id, &content).expect("pieces");
                 write_tail_content(
@@ -1200,4 +1216,61 @@ async fn a_chain_that_started_in_another_members_tail_records_that_member_as_cre
     assert_eq!(written.layout.creator_namespace_id, source);
     assert_matches!(written.layout.extents[0].object, ExtentObject::Span { .. });
     assert_eq!(written.layout.extents[0].object_bytes, 4);
+}
+
+/// Checks that a cut removes bytes from the end of the layout's rows extent
+/// first, and from its extents only below the rows extent's start.
+#[test]
+fn a_cut_shortens_the_rows_extent_before_the_extents() {
+    let chain = ContentId::generate();
+    let extents = [located(&chain, 10), located(&chain, 5)].map(|located| located.extent);
+    let layout = |extents: &[ContentExtent], rows_bytes| ContentLayout {
+        creator_namespace_id: HEAD.namespace_id.clone(),
+        extents: extents.to_vec(),
+        rows_bytes,
+    };
+    let cut = |length| ContentExtent {
+        length,
+        ..extents[1].clone()
+    };
+    for (case, size_bytes, expected) in [
+        ("inside the rows extent", 18, layout(&extents, 3)),
+        ("at the rows extent's start", 15, layout(&extents, 0)),
+        (
+            "inside the extents",
+            12,
+            layout(&[extents[0].clone(), cut(2)], 0),
+        ),
+        ("at an extent's end", 10, layout(&extents[..1], 0)),
+        (
+            "to 0 bytes",
+            0,
+            layout(
+                &[
+                    ContentExtent {
+                        length: 0,
+                        ..extents[0].clone()
+                    },
+                    cut(0),
+                ],
+                0,
+            ),
+        ),
+    ] {
+        let mut shortened = layout(&extents, 8);
+        cut_layout(&mut shortened, size_bytes);
+        assert_eq!(shortened, expected, "{case}");
+        assert_eq!(shortened.size_bytes(), size_bytes, "{case}");
+    }
+    let mut rows_alone = layout(&[], 900);
+    cut_layout(&mut rows_alone, 600);
+    assert_eq!(rows_alone, layout(&[], 600));
+    let mut empty = layout(&[cut(0)], 0);
+    empty.extents[0].object_bytes = 0;
+    let unchanged = empty.clone();
+    cut_layout(&mut empty, 0);
+    assert_eq!(
+        empty, unchanged,
+        "a zero-byte layout keeps its empty extent"
+    );
 }

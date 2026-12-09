@@ -8,65 +8,16 @@ use loonfs_objectstore::PutMode;
 use loonfs_types::{Checksum, ContentRefKind};
 use std::assert_matches;
 
-fn append(path: &str, bytes: &[u8]) -> FilesystemOperation {
-    FilesystemOperation::AppendFile {
-        path: AbsolutePath::parse(path).expect("path"),
-        inline_content: bytes.to_vec(),
-        expected_inode_id: None,
-        expected_revision_no: None,
-    }
-}
-
-fn request(commit_id: &str, operations: Vec<FilesystemOperation>) -> CommitCandidate {
-    CommitCandidate::new(CommitIntent {
-        commit_id: CommitId::parse(commit_id).expect("commit"),
-        actor_id: loonfs_test_support::test_actor(),
-        subject: None,
-        message: None,
-        preconditions: Vec::new(),
-        operations,
-    })
-}
-
 /// The pieces the newest WAL object carries.
 async fn newest_pieces(
     store: &RecordingStore<LocalFsStore>,
     namespace_id: &NamespaceId,
 ) -> Vec<WalInlineContent> {
-    let key = store
-        .list_prefix(&wal_prefix(namespace_id))
+    newest_records(store, namespace_id)
         .await
-        .expect("list WAL")
-        .pop()
-        .expect("a WAL object");
-    let bytes = store.get(&key, None).await.expect("get").expect("WAL");
-    let wal = decode_wal_object_envelope_zstd(&bytes).expect("decode WAL");
-    wal.payload()
-        .records()
-        .iter()
-        .flat_map(|record| record.inline_content.clone())
+        .into_iter()
+        .flat_map(|record| record.inline_content)
         .collect()
-}
-
-async fn revision_bytes(
-    store: &RecordingStore<LocalFsStore>,
-    namespace_id: &NamespaceId,
-    path: &str,
-    revision_no: u64,
-) -> Vec<u8> {
-    crate::test_support::namespace_store(store, namespace_id)
-        .load_current_metadata_view()
-        .await
-        .expect("view")
-        .read_file_revision_bytes(
-            path,
-            RevisionNo(revision_no),
-            None,
-            &crate::authorize::ReadAccess::live(crate::authorize::Authorizer::Service),
-        )
-        .await
-        .expect("read")
-        .bytes
 }
 
 async fn current_ref(
@@ -686,14 +637,6 @@ async fn a_copy_appends_from_its_revision_checksums_under_a_fresh_chain_id() {
     let reference = current_ref(&store, &namespace_id, "/copy").await;
     assert_ne!(reference.content_id, original.content_id);
     assert_eq!(reference.checksum, Checksum::crc64nvme(b"hello?"));
-}
-
-fn copy(source: &str, destination: &str) -> FilesystemOperation {
-    FilesystemOperation::CopyPath {
-        source_path: AbsolutePath::parse(source).expect("source"),
-        destination_path: AbsolutePath::parse(destination).expect("destination"),
-        precondition: Default::default(),
-    }
 }
 
 #[tokio::test]

@@ -7,7 +7,7 @@ use crate::path::read::loaded_view::LoadedMetadataView;
 use crate::storage::content_location::extent_object_key;
 use crate::storage::content_location::ContentLocation;
 use crate::storage::tail_content::{
-    assemble_tail_content, write_tail_content, CombinePolicy, ContentWrites,
+    assemble_tail_content, write_rows_extent, write_tail_content, CombinePolicy, ContentWrites,
 };
 use crate::Permits;
 use loonfs_objectstore::ObjectStore;
@@ -228,6 +228,9 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
                 length: 0,
             }]);
         }
+        // A presigned URL is signed for an object, and a bytes row isn't an
+        // object, so the bytes of a rows extent are written to an object as
+        // pending pieces are.
         let extents = if location.has_pieces() {
             let content = self
                 .wal_tail
@@ -243,6 +246,16 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
             .await
             .map_err(cannot_write)?
             .layout
+            .extents
+        } else if location.has_rows() {
+            write_rows_extent(
+                ContentWrites::new(store, content_writes, &self.head),
+                &self.metadata_view(),
+                location,
+                content_ref,
+            )
+            .await
+            .map_err(cannot_write)?
             .extents
         } else {
             location

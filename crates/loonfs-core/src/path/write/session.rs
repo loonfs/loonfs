@@ -11,7 +11,9 @@ use crate::error::{CoreError, Result};
 use crate::merge::ensure_ranges_continue;
 use crate::metadata::{DurableVisibilityCache, MetadataState, MetadataView};
 use crate::namespace::state::NamespaceReadState;
-use crate::storage::tail_content::{cut_layout, materialize_content_layout, ContentWrites};
+use crate::storage::tail_content::{
+    cut_layout, materialize_content_layout, ContentWrites, RowsExtentUse,
+};
 use crate::wal::{inline_content_refs, ProjectedContent, ProjectedWalTail};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::{WalCommitPayload, WalDelta, WalInlineContent};
@@ -329,6 +331,7 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
                         view,
                         content.as_ref(),
                         &prefix,
+                        RowsExtentUse::Keep,
                     )
                     .await
                     .map_err(|error| error.at_operation(index))?,

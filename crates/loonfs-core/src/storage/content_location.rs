@@ -20,9 +20,16 @@ use loonfs_types::{
     Checksum, ContentExtent, ContentId, ContentRef, ExtentObject, NamespaceId, PoolId,
 };
 
+/// The layout rows and bytes rows of a view, which a write of a chain's next
+/// extent reads.
 #[async_trait::async_trait]
 pub(crate) trait LayoutLookup: Sync {
     async fn content_layout(&self, content_id: &ContentId) -> Result<Option<ContentLayoutRecord>>;
+
+    /// Loads the bytes rows that a read of `[start, end)` of `location`'s
+    /// reference needs from the segments of the view's basis (see
+    /// [`ContentLocation::load_rows`]).
+    async fn load_rows(&self, location: &mut ContentLocation, start: u64, end: u64) -> Result<()>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -297,6 +304,23 @@ impl ContentLocation {
     }
     pub(crate) fn has_pieces(&self) -> bool {
         !self.pieces.is_empty()
+    }
+    /// Returns whether the location reads part of the layout's rows extent.
+    pub(crate) fn has_rows(&self) -> bool {
+        self.rows.is_some()
+    }
+    /// Returns the length of the part of the layout's rows extent that the
+    /// location reads, which is 0 when it reads no bytes rows.
+    pub(crate) fn rows_bytes(&self) -> u64 {
+        self.rows.as_ref().map_or(0, |rows| rows.end - rows.start)
+    }
+    /// Removes the part of the layout's rows extent that the location reads,
+    /// and returns its bytes, which [`Self::load_rows`] loaded in full, or
+    /// `None` when the location reads no bytes rows.
+    pub(crate) fn take_rows(&mut self) -> Option<Bytes> {
+        self.rows
+            .take()
+            .map(|rows| rows.loaded_bytes(rows.start, rows.end))
     }
     /// Returns whether the location reads no folded bytes: no object and no
     /// bytes row.

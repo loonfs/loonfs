@@ -108,9 +108,27 @@ pub(crate) enum CombinePolicy {
     OwnAndSharedBaseExtents,
 }
 
+/// What a layout that an operation builds does with the chain's rows extent,
+/// when the operation's reference needs no pending pieces.
+///
+/// `Keep` keeps the rows extent in the layout, as a copy or a restore does,
+/// because the layout's own chain stores the rows. `Write` writes the rows
+/// extent's bytes to a new span object of the chain, which takes the rows
+/// extent's place, as an append that starts a new chain and a merge do,
+/// because a layout of another chain, or of another namespace, can't refer to
+/// the chain's bytes rows. A reference that needs pending pieces gets one new
+/// span object with the rows extent's bytes and the pieces either way (format
+/// spec, "Revision delta layouts").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowsExtentUse {
+    Keep,
+    Write,
+}
+
 /// Returns the layout of the first `content_ref.size_bytes` bytes of a chain
 /// in the view that `lookup` and `content` describe, after writing the
-/// chain's pending pieces to content objects.
+/// chain's pending pieces to content objects, and the chain's rows extent too
+/// when `rows` is [`RowsExtentUse::Write`].
 ///
 /// The layout records the chain's creator: the creator that the chain's
 /// layout row records, or, for a chain without a layout row, the namespace
@@ -120,6 +138,7 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
     lookup: &L,
     content: Option<&ProjectedContent>,
     content_ref: &ContentRef,
+    rows: RowsExtentUse,
 ) -> Result<ContentLayout> {
     let location =
         ContentLocation::resolve(lookup, content_writes.pool_id, content, content_ref).await?;
@@ -135,7 +154,10 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
             )
             .await?
             .layout
+        } else if location.has_rows() && rows == RowsExtentUse::Write {
+            write_rows_extent(content_writes, lookup, location, content_ref).await?
         } else {
+            let rows_bytes = location.rows_bytes();
             let creator_namespace_id = match location.creator_namespace_id {
                 Some(creator_namespace_id) => creator_namespace_id,
                 // A location of an empty chain reads no layout row.
@@ -149,7 +171,7 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
             };
             ContentLayout {
                 creator_namespace_id,
-                rows_bytes: 0,
+                rows_bytes,
                 extents: location
                     .extents
                     .into_iter()
@@ -162,7 +184,15 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
 }
 
 /// Shortens `layout` to its first `size_bytes` bytes, keeping its creator.
+///
+/// The rows extent is the end of the layout, so a cut shortens it first, and
+/// shortens the extents only when the cut is below the rows extent's start.
+/// A cut to 0 bytes keeps every extent with length 0, so that a layout of
+/// one empty whole extent stays the same.
 pub(crate) fn cut_layout(layout: &mut ContentLayout, size_bytes: u64) {
+    layout.rows_bytes = layout
+        .rows_bytes
+        .min(size_bytes.saturating_sub(layout.extents_bytes()));
     let mut remaining = size_bytes;
     layout.extents.retain_mut(|extent| {
         if remaining == 0 && size_bytes != 0 {
@@ -175,7 +205,8 @@ pub(crate) fn cut_layout(layout: &mut ContentLayout, size_bytes: u64) {
 }
 
 /// Writes a chain's tail pieces as its next extent under the pool's prefix,
-/// and returns the chain's new layout row.
+/// after the bytes of the chain's rows extent if its layout has one, and
+/// returns the chain's new layout row, which has no rows extent.
 ///
 /// The extent is a new span object under a fresh ID (format spec, "File
 /// contents and ownership"), so two writes of the same pieces, such as a
@@ -190,6 +221,7 @@ pub(crate) fn cut_layout(layout: &mut ContentLayout, size_bytes: u64) {
 /// chain, the pieces are written as one extent that is never combined with
 /// the chain's existing extents (format spec, "Publishing a manifest").
 /// Otherwise `policy` says which of the chain's extents the write may merge.
+/// The rows extent's bytes are loaded from the bytes rows in `lookup`'s basis.
 pub(crate) async fn write_tail_content<S: ObjectStore + ?Sized, L: LayoutLookup>(
     content_writes: ContentWrites<'_, S>,
     lookup: &L,
@@ -198,6 +230,86 @@ pub(crate) async fn write_tail_content<S: ObjectStore + ?Sized, L: LayoutLookup>
     policy: CombinePolicy,
 ) -> Result<ContentLayoutRecord> {
     let newest = &content.content_ref;
+    let location =
+        ContentLocation::resolve(lookup, content_writes.pool_id, Some(content), newest).await?;
+    let layout = write_extent(
+        content_writes,
+        lookup,
+        location,
+        ExtentWrite::Tail { content, pieces },
+        policy,
+    )
+    .await?;
+    Ok(ContentLayoutRecord {
+        content_id: newest.content_id.clone(),
+        committed_seq: content.committed_seq,
+        size_bytes: newest.size_bytes,
+        layout,
+    })
+}
+
+/// Writes the bytes of the rows extent that `location` reads to a new span
+/// object of the chain under the pool's prefix, and returns the layout of
+/// `content_ref` that lists the object in place of the rows extent.
+///
+/// `location` is the location of `content_ref`, which reads bytes rows and
+/// no pending pieces. The bytes are loaded from the bytes rows in `lookup`'s
+/// basis, and the write treats them as [`write_tail_content`] treats tail
+/// pieces, with [`CombinePolicy::OwnExtents`].
+pub(crate) async fn write_rows_extent<S: ObjectStore + ?Sized, L: LayoutLookup>(
+    content_writes: ContentWrites<'_, S>,
+    lookup: &L,
+    location: ContentLocation,
+    content_ref: &ContentRef,
+) -> Result<ContentLayout> {
+    assert!(
+        location.has_rows() && !location.has_pieces(),
+        "a write of a rows extent alone reads bytes rows and no pending pieces"
+    );
+    write_extent(
+        content_writes,
+        lookup,
+        location,
+        ExtentWrite::Rows { content_ref },
+        CombinePolicy::OwnExtents,
+    )
+    .await
+}
+
+/// The bytes after a chain's object extents that one write puts in the
+/// chain's next extent.
+enum ExtentWrite<'a> {
+    /// The bytes of the rows extent, if the location reads one, followed by
+    /// `pieces`, the chain's pending pieces up to its newest reference.
+    Tail {
+        content: &'a ProjectedContent,
+        pieces: Vec<Bytes>,
+    },
+    /// The bytes of the rows extent that the location of `content_ref`
+    /// reads.
+    Rows { content_ref: &'a ContentRef },
+}
+
+impl ExtentWrite<'_> {
+    /// Returns the reference whose bytes the written layout covers.
+    fn content_ref(&self) -> &ContentRef {
+        match self {
+            Self::Tail { content, .. } => &content.content_ref,
+            Self::Rows { content_ref } => content_ref,
+        }
+    }
+}
+
+/// Writes the chain's next extent that `write` describes after the extents of
+/// `location`, and returns the chain's new layout, which has no rows extent.
+async fn write_extent<S: ObjectStore + ?Sized, L: LayoutLookup>(
+    content_writes: ContentWrites<'_, S>,
+    lookup: &L,
+    location: ContentLocation,
+    write: ExtentWrite<'_>,
+    policy: CombinePolicy,
+) -> Result<ContentLayout> {
+    let content_id = write.content_ref().content_id.clone();
     let pool_id = content_writes.pool_id;
     let TailExtentPlan {
         creator_namespace_id,
@@ -206,8 +318,8 @@ pub(crate) async fn write_tail_content<S: ObjectStore + ?Sized, L: LayoutLookup>
         object,
         length,
         candidate,
-    } = tail_extent_plan(lookup, content_writes, content, pieces, policy).await?;
-    let object_key = chain_object_key(pool_id, &newest.content_id, &object);
+    } = tail_extent_plan(lookup, content_writes, location, write, policy).await?;
+    let object_key = chain_object_key(pool_id, &content_id, &object);
     let _permit = content_writes.permits.acquire().await;
     let (sources, expected) = assembly_sources(
         content_writes.store,
@@ -240,22 +352,17 @@ pub(crate) async fn write_tail_content<S: ObjectStore + ?Sized, L: LayoutLookup>
     extents.truncate(retained);
     let mut extents: Vec<_> = extents.into_iter().map(|located| located.extent).collect();
     extents.push(ContentExtent {
-        content_id: newest.content_id.clone(),
+        content_id,
         object,
         object_bytes: length,
         object_checksum,
         offset: 0,
         length,
     });
-    Ok(ContentLayoutRecord {
-        content_id: newest.content_id.clone(),
-        committed_seq: content.committed_seq,
-        size_bytes: newest.size_bytes,
-        layout: ContentLayout {
-            creator_namespace_id,
-            rows_bytes: 0,
-            extents,
-        },
+    Ok(ContentLayout {
+        creator_namespace_id,
+        rows_bytes: 0,
+        extents,
     })
 }
 
@@ -298,60 +405,71 @@ struct TailExtentPlan {
 async fn tail_extent_plan<S: ?Sized, L: LayoutLookup>(
     lookup: &L,
     content_writes: ContentWrites<'_, S>,
-    content: &ProjectedContent,
-    pieces: Vec<Bytes>,
+    mut location: ContentLocation,
+    write: ExtentWrite<'_>,
     policy: CombinePolicy,
 ) -> Result<TailExtentPlan> {
-    let newest = &content.content_ref;
-    let pool_id = content_writes.pool_id;
-    let mut location = ContentLocation::resolve(lookup, pool_id, Some(content), newest).await?;
+    let newest = write.content_ref().clone();
     if newest.size_bytes == 0 {
         location.extents.clear();
     }
+    let tail_creator_namespace_id = match &write {
+        ExtentWrite::Tail { content, .. } => Some(&content.creator_namespace_id),
+        ExtentWrite::Rows { .. } => None,
+    };
     let creator_namespace_id = location
         .creator_namespace_id
         .take()
-        .unwrap_or_else(|| content.creator_namespace_id.clone());
+        .or_else(|| tail_creator_namespace_id.cloned())
+        .expect("a location that reads bytes rows reads the chain's layout row");
     // A namespace that didn't create the chain never combines the chain's
     // extents, so it never copies the creator's bytes into an object that
     // only its own layout lists.
     let created_here = creator_namespace_id == *content_writes.namespace_id;
     let own = |extent: &ContentExtent| created_here && is_own_extent(extent, &newest.content_id);
     let start = location.extents_length();
-    let mut candidate = if content.pieces[0].offset == start {
-        pieces
-    } else {
-        location.pieces().to_vec()
-    };
-    if let Some(last) = location.extents.last_mut().filter(|last| own(&last.extent)) {
-        let full_length = last.extent.object_bytes;
-        let mut skip = full_length - last.extent.length;
-        if skip > newest.size_bytes - start {
-            return Err(CoreError::NamespaceCorrupt(format!(
-                "content object `{}` extends past its newest reference",
-                last.object_key
-            )));
+    lookup
+        .load_rows(&mut location, start, newest.size_bytes)
+        .await?;
+    // A rows extent is never combined as an existing extent. Its bytes start
+    // the candidate.
+    let rows = location.take_rows();
+    let pieces_start = start + rows.as_ref().map_or(0, |rows| rows.len() as u64);
+    let mut candidate: Vec<Bytes> = rows.into_iter().collect();
+    if let ExtentWrite::Tail { content, pieces } = write {
+        if content.pieces[0].offset == pieces_start {
+            candidate.extend(pieces);
+        } else {
+            candidate.extend_from_slice(location.pieces());
         }
-        last.extent.length = full_length;
-        // Validation can materialize bytes that remain in the WAL tail.
-        candidate = candidate
-            .into_iter()
-            .filter_map(|piece| {
-                let skipped = loonfs_types::usize_from_u64(skip.min(piece.len() as u64));
-                skip -= skipped as u64;
-                (skipped < piece.len()).then(|| piece.slice(skipped..))
-            })
-            .collect();
+        if let Some(last) = location.extents.last_mut().filter(|last| own(&last.extent)) {
+            let full_length = last.extent.object_bytes;
+            let mut skip = full_length - last.extent.length;
+            if skip > newest.size_bytes - start {
+                return Err(CoreError::NamespaceCorrupt(format!(
+                    "content object `{}` extends past its newest reference",
+                    last.object_key
+                )));
+            }
+            last.extent.length = full_length;
+            // Validation can materialize bytes that remain in the WAL tail.
+            candidate = candidate
+                .into_iter()
+                .filter_map(|piece| {
+                    let skipped = loonfs_types::usize_from_u64(skip.min(piece.len() as u64));
+                    skip -= skipped as u64;
+                    (skipped < piece.len()).then(|| piece.slice(skipped..))
+                })
+                .collect();
+        }
     }
     let extents = location.extents;
-    // An assembly copies whole objects, so a shared base extent that takes
-    // part of its object can't be merged. The restoration above makes an own
-    // extent whole.
+    // An assembly copies whole objects, so an extent that takes part of its
+    // object can't be merged. The restoration above makes a tail write's
+    // last own extent whole.
     let combinable = |extent: &ContentExtent| {
-        own(extent)
-            || (created_here
-                && policy == CombinePolicy::OwnAndSharedBaseExtents
-                && takes_whole_object(extent))
+        takes_whole_object(extent)
+            && (own(extent) || (created_here && policy == CombinePolicy::OwnAndSharedBaseExtents))
     };
     let tail_length = candidate.iter().map(|piece| piece.len() as u64).sum();
     let CombinePlan {

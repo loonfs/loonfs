@@ -104,6 +104,41 @@ fn candidate(commit_id: &str, values: Vec<InlineContent>) -> CommitCandidate {
     )
 }
 
+fn append(path: &str, bytes: &[u8]) -> FilesystemOperation {
+    FilesystemOperation::AppendFile {
+        path: AbsolutePath::parse(path).expect("path"),
+        inline_content: bytes.to_vec(),
+        expected_inode_id: None,
+        expected_revision_no: None,
+    }
+}
+
+fn request(commit_id: &str, operations: Vec<FilesystemOperation>) -> CommitCandidate {
+    CommitCandidate::new(CommitIntent {
+        commit_id: CommitId::parse(commit_id).expect("commit"),
+        actor_id: loonfs_test_support::test_actor(),
+        subject: None,
+        message: None,
+        preconditions: Vec::new(),
+        operations,
+    })
+}
+
+fn copy(source: &str, destination: &str) -> FilesystemOperation {
+    FilesystemOperation::CopyPath {
+        source_path: AbsolutePath::parse(source).expect("source"),
+        destination_path: AbsolutePath::parse(destination).expect("destination"),
+        precondition: Default::default(),
+    }
+}
+
+fn restore(path: &str, source_revision_no: u64) -> FilesystemOperation {
+    FilesystemOperation::RestoreRevision {
+        path: AbsolutePath::parse(path).expect("path"),
+        source_revision_no: RevisionNo(source_revision_no),
+    }
+}
+
 async fn publish<S: ObjectStore>(
     engine: &mut NamespaceCommitEngine<S>,
     context: &WriterAt,
@@ -177,6 +212,7 @@ async fn commit_piece(
                 &view.metadata_view(),
                 content.as_ref(),
                 &base,
+                crate::storage::tail_content::RowsExtentUse::Keep,
             )
             .await
             .expect("base layout"),
@@ -212,6 +248,43 @@ async fn commit_piece(
         .await
         .expect("commit piece");
     content_ref
+}
+
+/// Returns the commit records of the namespace's newest WAL object.
+async fn newest_records(
+    store: &RecordingStore<LocalFsStore>,
+    namespace_id: &NamespaceId,
+) -> Vec<loonfs_types::format::wal::WalCommitPayload> {
+    let key = store
+        .list_prefix(&wal_prefix(namespace_id))
+        .await
+        .expect("list WAL")
+        .pop()
+        .expect("a WAL object");
+    let bytes = store.get(&key, None).await.expect("get").expect("WAL");
+    let wal = decode_wal_object_envelope_zstd(&bytes).expect("decode WAL");
+    wal.payload().records().to_vec()
+}
+
+async fn revision_bytes(
+    store: &RecordingStore<LocalFsStore>,
+    namespace_id: &NamespaceId,
+    path: &str,
+    revision_no: u64,
+) -> Vec<u8> {
+    crate::test_support::namespace_store(store, namespace_id)
+        .load_current_metadata_view()
+        .await
+        .expect("view")
+        .read_file_revision_bytes(
+            path,
+            RevisionNo(revision_no),
+            None,
+            &crate::authorize::ReadAccess::live(crate::authorize::Authorizer::Service),
+        )
+        .await
+        .expect("read")
+        .bytes
 }
 
 async fn read_file(
