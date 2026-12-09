@@ -976,8 +976,15 @@ async fn a_one_object_file_checked_in_another_algorithm_reads() {
     );
 }
 
+/// Checks that a write of a chain's tail gives back to the last own extent
+/// the bytes that the layout row records for it and that the location's cut
+/// at the first piece's offset removed, and no more. The layout row records 8
+/// or 10 bytes of an 8-byte or 10-byte object, the pieces start at offset 6,
+/// and the candidate skips the bytes that the layout row records. When the
+/// layout row records 8 bytes of a 10-byte object, the extent stays at 8
+/// bytes, and the candidate writes the last 2 bytes again.
 #[tokio::test]
-async fn materialized_tail_prefixes_keep_own_extents_whole() {
+async fn materialized_tail_prefixes_restore_own_extents_to_their_recorded_length() {
     for (size, layout_size) in [(8, 8), (10, 10), (10, 8)] {
         let directory = tempfile::tempdir().expect("directory");
         let store = RecordingStore::new(
@@ -1021,13 +1028,17 @@ async fn materialized_tail_prefixes_keep_own_extents_whole() {
         .await
         .expect("write");
         assert_eq!(written.layout.size_bytes(), reference.size_bytes);
-        assert_eq!(written.layout.extents[0].length, size);
+        assert_eq!(written.layout.extents[0].length, layout_size);
+        written
+            .layout
+            .validate(reference.size_bytes)
+            .expect("a valid layout");
         let operations = store.snapshot();
         assert_matches!(
             operations.last(),
             Some(RecordedOperation::Assemble { sources, bytes, .. })
-                if *bytes == 10 - loonfs_types::usize_from_u64(size)
-                    && sources.len() == usize::from(size == 10)
+                if *bytes == 10 - loonfs_types::usize_from_u64(layout_size)
+                    && sources.len() == usize::from(layout_size == 10)
         );
     }
 }
