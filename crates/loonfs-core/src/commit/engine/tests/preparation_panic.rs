@@ -43,9 +43,9 @@ fn append(at: &str, bytes: &[u8]) -> FilesystemOperation {
     }
 }
 
-/// Creates a namespace with `/a`, whose bytes are in the WAL tail, and
-/// `/b`, a copy of `/a` with one more byte appended to the chain they
-/// share. An append to `/a` then starts a new chain from `/a`'s revision,
+/// Creates a namespace with `/a`, whose [`source_bytes`] are in the WAL
+/// tail, and `/b`, a copy of `/a` with one more byte appended to the chain
+/// they share. An append to `/a` then starts a new chain from `/a`'s revision,
 /// and its preparation writes `/a`'s bytes from the tail to a content
 /// object, which the store panics on while it's armed.
 async fn setup() -> (
@@ -55,6 +55,12 @@ async fn setup() -> (
     WriterAt,
 ) {
     setup_on(|operation| matches!(operation.kind(), OperationKind::Assemble { .. })).await
+}
+
+/// The bytes of `/a`, one byte over the inline threshold, so that a copy of
+/// `/a` shares its chain instead of putting its bytes again.
+fn source_bytes() -> Vec<u8> {
+    vec![b'a'; crate::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES + 1]
 }
 
 /// Creates the namespace of [`setup`] over a store that panics, while it's
@@ -87,7 +93,7 @@ async fn setup_on(
     );
     let value = InlineContent::new(
         ContentId::generate(),
-        Bytes::from_static(b"hello"),
+        Bytes::from(source_bytes()),
         loonfs_types::ChecksumAlgorithm::Crc64nvme,
     );
     let put = FilesystemOperation::PutFile {
@@ -292,6 +298,6 @@ async fn a_panic_in_one_commits_preparation_fails_only_that_commit() {
     assert_matches!(
         entry.kind,
         PathEntryKind::File { content_ref: Some(content_ref), .. }
-            if content_ref.checksum == Checksum::crc64nvme(b"hello?")
+            if content_ref.checksum == Checksum::crc64nvme(&[source_bytes(), b"?".to_vec()].concat())
     );
 }

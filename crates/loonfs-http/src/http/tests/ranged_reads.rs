@@ -19,7 +19,8 @@ use std::sync::Arc;
 use tempfile::TempDir;
 
 const PATH: &str = "/file.bin";
-/// The bytes of revision 1, which a fold writes to a content object.
+/// The bytes of revision 1, which the seed writer uploads to a content
+/// object.
 const FOLDED_BYTES: usize = 200;
 /// The bytes that revision 2 appends, which stay pending WAL pieces.
 const APPENDED_BYTES: usize = 100;
@@ -39,14 +40,16 @@ struct Fixture {
     inode: String,
     /// The snapshot that captured revision 1.
     snapshot_id: String,
-    /// The one content object that the fold wrote.
+    /// The one content object, which the upload of revision 1 wrote.
     folded_object: String,
 }
 
-/// Writes revision 1 of `/file.bin`, folds it into a content object, takes a
+/// Writes revision 1 of `/file.bin` to a content object, folds it, takes a
 /// snapshot, and appends revision 2, whose appended bytes stay pending WAL
-/// pieces. A separate writer that never folds on its own writes them, and the
-/// server reads them through `configure`'s options.
+/// pieces. A separate writer that never folds on its own writes them, with
+/// an inline threshold of 0, so that it uploads revision 1 instead of
+/// writing it inline and a fold writing it to an inline extent. The server reads
+/// them through `configure`'s options.
 async fn fixture(configure: impl FnOnce(&mut TestOptions)) -> Fixture {
     let directory = tempfile::tempdir().expect("tempdir");
     let recording = Arc::new(RecordingStore::new(
@@ -59,8 +62,11 @@ async fn fixture(configure: impl FnOnce(&mut TestOptions)) -> Fixture {
         .cycle()
         .take(FOLDED_BYTES + APPENDED_BYTES)
         .collect();
+    let mut config = loonfs::RuntimeConfig::default();
+    config.inline_content.inline_content_threshold_bytes = 0;
     let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .writer_id(writer_id("ranged-seed"))
+        .config(config)
         .build()
         .await
         .expect("writer")
@@ -101,11 +107,15 @@ async fn fixture(configure: impl FnOnce(&mut TestOptions)) -> Fixture {
     writer.drain().await.expect("writer drain");
     let content_ref = entry.content_ref().expect("file content");
     let pool_id = loonfs_core::test_support::load_pool_id(&store, &namespace_id).await;
-    let [folded_object] = <[String; 1]>::try_from(
-        loonfs_core::test_support::span_object_keys(&store, &pool_id, &content_ref.content_id)
-            .await,
-    )
-    .expect("the fold wrote one span object");
+    let folded_object = loonfs_objectstore::keys::content_blob(&pool_id, &content_ref.content_id);
+    assert_eq!(
+        store
+            .list_prefix(&content_prefix(&pool_id))
+            .await
+            .expect("list the content prefix"),
+        std::slice::from_ref(&folded_object),
+        "the upload wrote the one content object"
+    );
     let mut options = test_options(directory.path(), "ranged-server");
     options.grep = GrepHandles::Disabled;
     configure(&mut options);

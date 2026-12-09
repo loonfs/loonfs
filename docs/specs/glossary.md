@@ -175,7 +175,7 @@ A range of file bytes stored inside a WAL object (either a complete inline file 
 
 ### Inline content
 
-Small file bytes committed directly inside a WAL object as pieces rather than uploaded first. A fold writes them to a content object before the WAL object becomes eligible for garbage collection. See [File contents and ownership](format.md#15-file-contents-and-ownership).
+Small file bytes committed directly inside a WAL object as pieces rather than uploaded first. A fold writes them to an [inline extent](#inline-extent), or to a content object, before the WAL object becomes eligible for garbage collection. See [File contents and ownership](format.md#15-file-contents-and-ownership).
 
 ### Assembly
 
@@ -229,7 +229,7 @@ A set of related row families compacted together to keep them consistent (for ex
 
 ### Fold
 
-Writing committed records from the WAL tail into new metadata segments and publishing the next manifest so readers replay fewer WAL objects. Folding does not change visible history, and the namespace's writer session runs it. See [Folding the WAL](format.md#7-folding-the-wal).
+Writing committed records from the WAL tail into new metadata segments and publishing the next manifest so readers replay fewer WAL objects. A fold also moves the tail's [pieces](#piece) out of the WAL. It writes each chain's bytes to the [inline extent](#inline-extent) of the chain's new layout row, or writes them to a content object when that inline extent would pass the folding runtime's inline threshold (64 KiB by default), and in the other cases that [Inline extents and objects](format.md#inline-extents-and-objects) lists. For example, a fold that covers a put of a 900-byte file writes one layout row with an inline extent of 900 bytes and no content object. Folding does not change visible history, and the namespace's writer session runs it. See [Folding the WAL](format.md#7-folding-the-wal).
 
 ### Fold age
 

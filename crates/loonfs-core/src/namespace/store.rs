@@ -11,6 +11,7 @@ use crate::object_cache::ObjectCache;
 use crate::permits::Permits;
 use crate::segment::{MetadataRunPolicy, MetadataSegmentCache};
 use crate::time::OperationClock;
+use loonfs_types::format::wal::MAX_WAL_INLINE_CONTENT_BYTES;
 use loonfs_types::{MonotonicTimer, NamespaceId, WallClock};
 use std::sync::Arc;
 
@@ -41,6 +42,10 @@ pub struct NamespaceStore<S> {
     ///
     /// [`DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES`]: crate::limits::DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES
     pub(crate) inline_content_tail_limit_bytes: usize,
+    /// The runtime's inline threshold: the most bytes that a fold keeps in a
+    /// chain's layout row before it writes them to an object (format spec,
+    /// "Publishing a manifest").
+    pub(crate) inline_content_threshold_bytes: usize,
 }
 
 impl<S> NamespaceStore<S> {
@@ -60,7 +65,12 @@ impl<S> NamespaceStore<S> {
         content_writes: Arc<Permits>,
         run_policy: MetadataRunPolicy,
         inline_content_tail_limit_bytes: usize,
+        inline_content_threshold_bytes: usize,
     ) -> Self {
+        assert!(
+            inline_content_threshold_bytes <= MAX_WAL_INLINE_CONTENT_BYTES,
+            "the runtime's configuration bounds the inline threshold by the largest piece"
+        );
         Self {
             store,
             namespace_id,
@@ -72,6 +82,7 @@ impl<S> NamespaceStore<S> {
             content_writes,
             run_policy,
             inline_content_tail_limit_bytes,
+            inline_content_threshold_bytes,
         }
     }
 
@@ -89,6 +100,7 @@ impl<S> NamespaceStore<S> {
             content_writes: Arc::clone(&self.content_writes),
             run_policy: self.run_policy,
             inline_content_tail_limit_bytes: self.inline_content_tail_limit_bytes,
+            inline_content_threshold_bytes: self.inline_content_threshold_bytes,
         }
     }
 

@@ -18,7 +18,7 @@ async fn assert_leaf_reads_every_members_file(store: &LocalFsStore, namespaces: 
             )
             .await
             .expect("read inherited or local content");
-        assert_eq!(file.bytes, writer.as_str().as_bytes());
+        assert_eq!(file.bytes, inline_bytes(writer));
     }
 }
 

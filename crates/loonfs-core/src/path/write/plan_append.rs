@@ -49,7 +49,9 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
 
     /// Plans `bytes` after `base_row`'s content, as the same chain when this
     /// namespace created the chain and the base is the chain's head, and as a
-    /// new chain that shares the base's extents otherwise.
+    /// new chain that shares the base's extents otherwise. A commit's layout
+    /// never has an inline extent, so a base whose layout has an inline extent gets
+    /// a new span object of the base's chain in place of the inline extent.
     async fn append_to(&self, base_row: &RevisionRecord, bytes: &[u8]) -> Result<AppendedContent> {
         let namespace_id = self.namespace_id;
         let base = &base_row.content_ref;

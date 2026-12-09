@@ -37,14 +37,20 @@ fn panicking_store<S>(inner: S) -> PanicStore<S> {
     })
 }
 
-/// The commits that put `/a`, whose bytes stay in the WAL tail, and copy it
-/// to `/b` with one more byte appended to the chain they share. An append
+/// The commits that put `/a`, whose bytes stay in the WAL tail and are one
+/// byte over the inline threshold, and copy it to `/b` with one more byte
+/// appended to the chain they share. A copy of a smaller file would put its
+/// bytes again instead of sharing the chain. An append
 /// to `/a` then starts a new chain from `/a`'s revision, and its
 /// preparation writes `/a`'s bytes from the tail to a content object.
 fn setup_candidates() -> Vec<CommitCandidate> {
     let value = InlineContent::new(
         loonfs_types::ContentId::generate(),
-        Bytes::from_static(b"hello"),
+        Bytes::from(vec![
+            b'a';
+            loonfs_core::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES
+                + 1
+        ]),
         loonfs_types::ChecksumAlgorithm::Crc64nvme,
     );
     let put = FilesystemOperation::PutFile {

@@ -235,6 +235,18 @@ pub const MAX_UNFOLDED_WAL_OBJECTS: u64 = 1_024;
 /// (`MAX_WAL_OBJECT_INLINE_CONTENT_BYTES`, 4 MiB).
 pub const DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES: usize = 32 * 1024 * 1024;
 
+/// Default of the runtime setting `inline_content_threshold_bytes` (64 KiB).
+///
+/// A commit includes a file of at most this many bytes inline, and a fold
+/// keeps at most this many of a chain's bytes in the chain's layout row
+/// before it writes them to an object.
+pub const DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES: usize = 64 * 1024;
+
+const _: () = assert!(
+    DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES
+        <= loonfs_types::format::wal::MAX_WAL_INLINE_CONTENT_BYTES
+);
+
 const _: () = assert!(FOLD_AT_WAL_BYTES < MAX_UNFOLDED_WAL_BYTES);
 const _: () = assert!(FOLD_AT_WAL_OBJECTS.get() < MAX_UNFOLDED_WAL_OBJECTS);
 

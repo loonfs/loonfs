@@ -656,13 +656,20 @@ async fn a_round_retires_a_deleted_namespace_after_its_grace_and_sends_it_no_job
     let namespace_id = namespace_id("deleted");
     let (writer, now_ms) = seed_writer(&store).await;
     seed_unfolded_tail(&writer, &namespace_id).await;
-    writer
+    let namespace = writer
         .open_namespace(&namespace_id)
         .await
-        .expect("open the namespace")
-        .delete()
+        .expect("open the namespace");
+    // A file over the inline threshold is uploaded to a content object. The
+    // tail's small file is folded to an inline extent, which has no object.
+    namespace
+        .put_file(
+            "/large.bin",
+            &vec![b'l'; loonfs_core::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES + 1],
+        )
         .await
-        .expect("delete the namespace");
+        .expect("write a file to a content object");
+    namespace.delete().await.expect("delete the namespace");
     writer.shutdown().await.expect("stop the writer");
     let pool_id = loonfs_core::test_support::load_pool_id(&store, &namespace_id).await;
     let content_prefix = loonfs_objectstore::keys::content_prefix(&pool_id);
