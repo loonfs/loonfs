@@ -114,6 +114,12 @@ pub(super) async fn prepare_candidate_request<S: ObjectStore + ?Sized>(
     if let Err(error) = candidate.validate_request_limits() {
         return CandidateAdmission::independent(Err(error));
     }
+    if let Err(error) = validate_content_algorithm(
+        candidate.intent(),
+        view.content_writes().store.checksum_algorithm(),
+    ) {
+        return CandidateAdmission::independent(Err(error));
+    }
     if let Some(write_stop) = view.write_stop() {
         return CandidateAdmission::independent(Err(CoreError::MaintenanceRequired {
             namespace_id: namespace_id.clone(),
@@ -123,12 +129,6 @@ pub(super) async fn prepare_candidate_request<S: ObjectStore + ?Sized>(
     if let Err(error) =
         validate_candidate_content_references(candidate, namespace_id, admission_now_ms)
     {
-        return CandidateAdmission::independent(Err(error));
-    }
-    if let Err(error) = validate_inline_content_algorithm(
-        candidate.inline_content(),
-        view.content_writes().store.checksum_algorithm(),
-    ) {
         return CandidateAdmission::independent(Err(error));
     }
     // A batch contains other callers' commits, so the batch is designed to
@@ -289,16 +289,18 @@ pub(crate) fn validate_inline_content_references<'a>(
     Ok(inline_by_content_id)
 }
 
-/// Refuses inline content whose checksum uses an algorithm other than the
-/// store's `algorithm`. An append combines the base's checksum with the
-/// checksum of the added bytes in the store's algorithm, so it could never
-/// extend such a value.
-fn validate_inline_content_algorithm(
-    inline_content: &[InlineContent],
-    algorithm: ChecksumAlgorithm,
-) -> Result<()> {
-    for value in inline_content {
-        let content_ref = value.content_ref();
+/// Refuses a request that puts a content reference whose checksum uses an
+/// algorithm other than the store's `algorithm`, inline or not. An append
+/// combines the base's checksum with the checksum of the added bytes in the
+/// store's algorithm, so it could never extend such a value. A request's
+/// copies and restores name no reference, and a merge puts references of a
+/// fork in the same pool, whose content the same store holds.
+fn validate_content_algorithm(request: &CommitIntent, algorithm: ChecksumAlgorithm) -> Result<()> {
+    for content_ref in request
+        .operations
+        .iter()
+        .filter_map(FilesystemOperation::content_ref)
+    {
         let used = content_ref.checksum.algorithm();
         if used != algorithm {
             return Err(CoreError::InvalidCommitRequest(format!(

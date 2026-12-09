@@ -662,6 +662,60 @@ fn an_over_limit_commit_at_the_write_stop_is_refused_without_waiting_for_a_fold(
     });
 }
 
+/// Checks that a new commit of inline content in a checksum algorithm other
+/// than the store's returns `invalid_request` at once at the write stop, not
+/// `maintenance_required` after the write-stop wait, because no fold can
+/// make the request valid.
+#[test]
+fn a_commit_in_another_checksum_algorithm_at_the_write_stop_is_refused_without_waiting_for_a_fold()
+{
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = namespace_id("demo");
+    block_on(async {
+        let blocking = Arc::new(BlockingStore::matching(
+            LocalFsStore::new(temp_dir.path()).expect("create local-fs store"),
+            crate::common::folded_manifest_put,
+        ));
+        assert_eq!(
+            blocking.checksum_algorithm(),
+            loonfs::ChecksumAlgorithm::Crc64nvme
+        );
+        let writer = LoonFs::builder_with_store(blocking.clone(), loonfs::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("handle-test-writer"))
+            .build()
+            .await
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
+        writer
+            .create_namespace(&namespace_id)
+            .await
+            .expect("create namespace");
+        fill_wal_tail_to_write_stop(blocking.as_ref(), &namespace_id).await;
+        blocking.arm();
+        let namespace = writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace");
+        let value = loonfs::publish::PreparedContent::inline(
+            bytes::Bytes::from_static(b"inline bytes"),
+            loonfs::ChecksumAlgorithm::Crc32c,
+        );
+        let error = loonfs_test_support::clock::bounded(
+            Duration::from_secs(5),
+            namespace.put_file_prepared("/p", value),
+        )
+        .await
+        .expect("the commit returns before the write-stop wait of 30 s")
+        .expect_err("the commit uses another checksum algorithm");
+        assert_eq!(error.code(), ErrorCode::InvalidRequest, "{error}");
+        blocking.release();
+        writer
+            .shutdown()
+            .await
+            .expect("shut down writer background work");
+    });
+}
+
 /// Checks that a commit whose WAL object crosses the fold threshold returns
 /// while the fold it starts is parked at its manifest put, and that the
 /// released fold publishes a manifest.

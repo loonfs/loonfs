@@ -1,9 +1,10 @@
-//! Inline content whose checksum uses an algorithm other than the store's.
+//! Content references whose checksum uses an algorithm other than the
+//! store's.
 //!
 //! An append combines the base's checksum with the checksum of the added
-//! bytes in the store's algorithm, so a committed inline value in another
-//! algorithm could never be appended to. A commit refuses such a value
-//! before it writes anything.
+//! bytes in the store's algorithm, so a committed value in another algorithm
+//! could never be appended to. A new commit that puts such a reference,
+//! inline or staged, is refused before it writes anything.
 
 use crate::common::expect_code;
 use loonfs::publish::{CommitIntent, FilesystemOperation, PreparedContent};
@@ -12,18 +13,27 @@ use loonfs::{
     SharedObjectStore, Writable,
 };
 use loonfs_test_support::ids::{namespace_id, writer_id};
-use loonfs_test_support::stores::MemoryStore;
+use loonfs_test_support::stores::{KeyPredicate, MemoryStore, RecordingStore};
 use loonfs_types::{AbsolutePath, CommitSeq, FileContent};
 use std::sync::Arc;
 
 const BYTES: &[u8] = b"inline bytes";
+
+/// A size above the inline threshold, so preparation stages an object.
+const OBJECT_BYTES: usize = 100 * 1024;
 
 /// Opens a writer on a new store whose checksum algorithm is `algorithm`,
 /// and a namespace in it.
 async fn namespace_on(
     algorithm: ChecksumAlgorithm,
 ) -> (SharedObjectStore, LoonFs<Writable>, Namespace<Writable>) {
-    let store: SharedObjectStore = Arc::new(MemoryStore::new(algorithm));
+    namespace_in(Arc::new(MemoryStore::new(algorithm))).await
+}
+
+/// Opens a writer on `store`, and a namespace in it.
+async fn namespace_in(
+    store: SharedObjectStore,
+) -> (SharedObjectStore, LoonFs<Writable>, Namespace<Writable>) {
     let runtime = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
         .writer_id(writer_id("inline-checksum"))
         .build()
@@ -134,4 +144,68 @@ async fn an_inline_value_in_the_stores_checksum_algorithm_commits_and_appends() 
             b"inline bytes more"
         );
     }
+}
+
+#[tokio::test]
+async fn a_staged_object_from_a_store_in_another_checksum_algorithm_is_refused() {
+    let (_other_store, _other_runtime, other) = namespace_on(ChecksumAlgorithm::Crc32c).await;
+    let staged = other
+        .prepare_content(&vec![b'a'; OBJECT_BYTES])
+        .await
+        .expect("stage an object");
+    assert!(staged.inline_content().is_none(), "the value is an object");
+    let (store, runtime, namespace) = namespace_on(ChecksumAlgorithm::Crc64nvme).await;
+    assert_eq!(namespace.id(), other.id(), "both namespaces have one ID");
+    let before = written(&store, &runtime, &namespace).await;
+    let error = namespace
+        .put_file_prepared("/p", staged.clone())
+        .await
+        .expect_err("the put is refused");
+    assert_eq!(error.code(), ErrorCode::InvalidRequest, "{error:?}");
+    assert!(
+        error.to_string().contains(&format!(
+            "content `{}` uses `crc32c`; the store requires `crc64nvme`",
+            staged.content_ref().content_id
+        )),
+        "{error}"
+    );
+    assert_eq!(written(&store, &runtime, &namespace).await, before);
+}
+
+#[tokio::test]
+async fn a_refused_commit_that_copies_an_unfolded_file_writes_no_content_object() {
+    let recording = Arc::new(RecordingStore::new(
+        MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
+        KeyPredicate::content_blob(),
+    ));
+    let (store, runtime, namespace) = namespace_in(recording.clone()).await;
+    namespace
+        .put_file("/seed", b"unfolded bytes")
+        .await
+        .expect("put an unfolded file");
+    let before = written(&store, &runtime, &namespace).await;
+    recording.reset();
+    let value =
+        PreparedContent::inline(bytes::Bytes::from_static(BYTES), ChecksumAlgorithm::Crc32c);
+    // Planning the copy first would write the unfolded file's bytes to a
+    // content object, so a refusal after planning would show a put.
+    let mut request = put_request(&CommitId::generate(), &value);
+    request.operations.insert(
+        0,
+        FilesystemOperation::CopyPath {
+            source_path: AbsolutePath::parse("/seed").expect("path"),
+            destination_path: AbsolutePath::parse("/seed-copy").expect("path"),
+            precondition: Default::default(),
+        },
+    );
+    expect_code(
+        namespace.commit_prepared(request, vec![value]).await,
+        ErrorCode::InvalidRequest,
+    );
+    assert_eq!(
+        recording.snapshot(),
+        Vec::new(),
+        "no content object request"
+    );
+    assert_eq!(written(&store, &runtime, &namespace).await, before);
 }

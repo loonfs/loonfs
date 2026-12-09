@@ -739,7 +739,7 @@ Optional preconditions have no default. Replacing moves delete the destination f
 
 #### Appends and chain ownership
 
-An append writes appended bytes as WAL pieces and combines base + appended CRCs algebraically in the store's algorithm without reading prior bytes. A commit refuses an inline value whose checksum uses another algorithm with `invalid_request` and writes nothing, and uploads already use the store's algorithm. So a base in a different algorithm means corruption, and the append fails with `namespace_corrupt`:
+An append writes appended bytes as WAL pieces and combines base + appended CRCs algebraically in the store's algorithm without reading prior bytes. Admission of a new commit refuses it with `invalid_request`, and writes nothing, when a content reference that the commit puts has a checksum in another algorithm, inline or uploaded. So a base in a different algorithm means corruption, and the append fails with `namespace_corrupt`:
 
 - **Same chain.** Keeps the same `content_id` (no layout in delta, no content write) only when this namespace is the chain's [creator](#15-file-contents-and-ownership), base size `> 0`, and base equals the chain's full current length. Limiting in-place extension to the creator ensures every layout of a chain is a prefix of its longest layout even after cross-member merges.
 - **New chain.** Otherwise, allocates a new `content_id`. For an empty base file (base size `0`), the commit writes a whole-value piece at offset `0` and omits `layout` (the WAL decoder rejects a `layout` when a piece starts at offset `0`). For a non-empty base (branched revision or another pool member's chain), the delta embeds the base layout truncated to the append offset with this namespace as creator. If that base has unfolded pieces, validation materializes them into a span object first (missing base bytes report corruption).
@@ -1855,7 +1855,7 @@ LoonFS always publishes a merge alone in its own WAL object so `MAX_WAL_OBJECT_B
 
 #### Inline content
 
-`inline_content` is a list of `{content_id, offset, bytes}` pieces, where `bytes` is a CBOR byte string starting at `offset` in the chain. It's omitted when empty and defaults to empty when absent. A piece pairs with an ordinary `blob_v1` reference, and a whole value is a piece at offset 0. The reference's checksum uses the store's algorithm. A commit refuses an inline value in another algorithm with `invalid_request` before it writes the WAL object. Because appending to a zero-byte file starts a new content ID with a whole value (see [Operations and WAL deltas](#66-operations-and-wal-deltas)), zero-byte chains are never appended to and downloads never sign zero-length ranges (see the [API specification][api-spec]).
+`inline_content` is a list of `{content_id, offset, bytes}` pieces, where `bytes` is a CBOR byte string starting at `offset` in the chain. It's omitted when empty and defaults to empty when absent. A piece pairs with an ordinary `blob_v1` reference, and a whole value is a piece at offset 0. The reference's checksum uses the store's algorithm. Admission of a new commit refuses an inline value in another algorithm with `invalid_request` before the WAL object is written. Because appending to a zero-byte file starts a new content ID with a whole value (see [Operations and WAL deltas](#66-operations-and-wal-deltas)), zero-byte chains are never appended to and downloads never sign zero-length ranges (see the [API specification][api-spec]).
 
 Encoding and decoding enforce five local rules on `inline_content`:
 
