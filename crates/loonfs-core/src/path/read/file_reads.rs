@@ -220,7 +220,7 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
             &self.metadata_view(),
             self.wal_tail.content(content_ref).as_ref(),
             content_ref,
-            CombinePolicy::NoExtents,
+            CombinePolicy::Nothing,
         )
         .await
         .map_err(cannot_write)?

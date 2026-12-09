@@ -669,7 +669,11 @@ async fn a_download_writes_the_inline_extent_to_one_object() {
 #[tokio::test]
 async fn a_download_writes_only_the_bytes_that_no_object_stores() {
     let bytes = b"0123456789abcdefghij";
-    for case in ["inline extent", "pending pieces", "pending pieces after a copy"] {
+    for case in [
+        "inline extent",
+        "pending pieces",
+        "pending pieces after a copy",
+    ] {
         let base = inline_file(&bytes[..10]).await;
         let earlier = base.greatest_layout().await.extents;
         let file = if case == "inline extent" {

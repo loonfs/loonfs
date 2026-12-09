@@ -98,7 +98,7 @@ impl<S: ?Sized> Copy for ContentWrites<'_, S> {}
 /// Which of a chain's extents a write of the chain's tail may merge with the
 /// tail's pieces.
 ///
-/// `NoExtents` merges none, `OwnExtents` lets the write merge the extents
+/// `Nothing` merges no extent, `OwnExtents` lets the write merge the extents
 /// that store the chain's own bytes, and `OwnAndSharedBaseExtents` also lets
 /// it merge a shared base extent that takes the whole of its object. Only the
 /// fold combines shared base extents, because validation, merges, and append
@@ -107,7 +107,7 @@ impl<S: ?Sized> Copy for ContentWrites<'_, S> {}
 /// so a merge would copy the same extents again at every download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CombinePolicy {
-    NoExtents,
+    Nothing,
     OwnExtents,
     OwnAndSharedBaseExtents,
 }
@@ -596,7 +596,7 @@ fn tail_extent_plan<S: ?Sized>(
     let CombinePlan {
         retained,
         candidate_length,
-    } = if policy == CombinePolicy::NoExtents {
+    } = if policy == CombinePolicy::Nothing {
         CombinePlan {
             retained: extents.len(),
             candidate_length: tail_length,

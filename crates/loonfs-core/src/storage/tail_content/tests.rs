@@ -1101,8 +1101,8 @@ async fn another_members_chain_keeps_its_creator_and_its_extents() {
                     &reference,
                     CombinePolicy::OwnExtents,
                 )
-                    .await
-                    .expect("validation's write")
+                .await
+                .expect("validation's write")
             } else {
                 let pieces = assemble_tail_content(&HEAD.pool_id, &content).expect("pieces");
                 write_tail_content(
