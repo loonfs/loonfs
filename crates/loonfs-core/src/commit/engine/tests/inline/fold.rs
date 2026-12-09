@@ -823,7 +823,30 @@ async fn a_second_put_of_one_inline_value_during_a_fold_starts_a_new_chain() {
         )
         .await
         .expect("append to /q");
+        // The fold builds its segments from this position, then /p is put
+        // and /q may be appended to, and only then does the fold publish.
         let input = engine.writer_position().expect("fold input");
+        let clock = OperationClock::start(0, Arc::new(StdMonotonicTimer::default()));
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id());
+        let writes = match namespace
+            .write_fold_segments(&input, &clock)
+            .await
+            .expect("build the fold's segments")
+        {
+            crate::FoldWriteOutcome::Written(writes) => writes,
+            crate::FoldWriteOutcome::AlreadyFolded(_) => panic!("the tail has commits to fold"),
+        };
+        publish(
+            &mut engine,
+            &context,
+            commit_of(
+                "put-p",
+                vec![put("/p", value.content_ref())],
+                vec![value.clone()],
+            ),
+        )
+        .await
+        .expect("put the same inline value to /p");
         if append_again {
             publish(
                 &mut engine,
@@ -838,25 +861,14 @@ async fn a_second_put_of_one_inline_value_during_a_fold_starts_a_new_chain() {
             .expect("append to /q again");
             q_bytes.extend_from_slice(&[0xbb; 20]);
         }
-        publish(
-            &mut engine,
-            &context,
-            commit_of(
-                "put-p",
-                vec![put("/p", value.content_ref())],
-                vec![value.clone()],
-            ),
-        )
-        .await
-        .expect("put the same inline value to /p");
-        crate::test_support::namespace_store(&store, &namespace_id())
-            .fold_wal_tail_in_lane(
-                &input,
-                &engine.publication_lane(),
-                &OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
-            )
+        let lane = engine.publication_lane();
+        let mut guard = lane.lock().await;
+        let turn = guard.turn().expect("the session has its epoch");
+        let folded = Box::pin(namespace.publish_fold_in_turn(turn, writes, &clock))
             .await
             .expect("the fold in flight publishes");
+        drop(guard);
+        assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
 
         let case = format!("append again: {append_again}");
         assert_eq!(
@@ -881,8 +893,12 @@ async fn a_second_put_of_one_inline_value_during_a_fold_starts_a_new_chain() {
         )
         .await;
         assert!(copied.is_ok(), "{case}: a copy of /q: {copied:?}");
-        let folded = engine.fold().await;
-        assert!(folded.is_ok(), "{case}: the next fold: {:?}", folded.err());
+        let folded = engine.fold().await.expect("the next fold");
+        assert_eq!(
+            folded.response.outcome,
+            FoldWalOutcome::Published,
+            "{case}: the next fold"
+        );
         for (path, bytes) in [
             ("/q", &q_bytes),
             ("/q-copy", &q_bytes),

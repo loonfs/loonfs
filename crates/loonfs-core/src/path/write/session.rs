@@ -15,11 +15,7 @@ use crate::storage::tail_content::{cut_layout, materialize_content_layout, Conte
 use crate::wal::{inline_content_refs, ProjectedContent, ProjectedWalTail};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::{WalCommitPayload, WalDelta, WalInlineContent};
-use loonfs_types::{
-    next_public_ordinal, CommitSeq, ContentId, ContentRef, FileContent, FilesystemOperation,
-    NamespaceId,
-};
-use std::borrow::Cow;
+use loonfs_types::{next_public_ordinal, CommitSeq, ContentId, ContentRef, NamespaceId};
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
@@ -244,9 +240,10 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
                 committed_seq,
                 created_inode_ids,
                 temporary_move,
+                planned_content_ids: &new_content_ids,
             };
             operation_session
-                .plan(&with_new_content_id(operation, &new_content_ids))
+                .plan(operation)
                 .await
                 .map_err(|error| error.at_operation(index))?;
             if let CreatedInodeIds::Merge(unused) = &operation_session.created_inode_ids {
@@ -383,26 +380,6 @@ async fn ensure_merge_is_admissible<S: ObjectStore + ?Sized>(
         merge.fork_point_seq,
     )
     .await
-}
-
-/// Returns `operation` with its content reference under the content ID that
-/// the plan assigned the reference's inline value, or `operation` itself when
-/// its reference isn't to an inline value of the request.
-fn with_new_content_id<'o>(
-    operation: &'o FilesystemOperation,
-    new_content_ids: &HashMap<&ContentId, ContentId>,
-) -> Cow<'o, FilesystemOperation> {
-    let Some(content_id) = operation
-        .content_ref()
-        .and_then(|content_ref| new_content_ids.get(&content_ref.content_id))
-    else {
-        return Cow::Borrowed(operation);
-    };
-    let mut operation = operation.clone();
-    if let Some(FileContent::Ref(content_ref)) = operation.content_mut() {
-        content_ref.content_id = content_id.clone();
-    }
-    Cow::Owned(operation)
 }
 
 #[cfg(test)]

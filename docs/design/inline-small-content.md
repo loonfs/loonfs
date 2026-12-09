@@ -33,7 +33,7 @@ The WAL entry is a [piece](../specs/glossary.md#piece), which contains either th
 
 Using the same reference keeps one identity for the same content over its whole life. Revision rows, the change feed, and retained receipts never see two different references for the same bytes. Readers resolve a reference through the read view and never build a content key directly, so no reader depends on the content object existing as soon as the commit is visible.
 
-The writer draws the content ID at random before publication, as it does for staged content. Every fold reads the ID from the log, so racing folds, a restarted fold, and a batch that's planned again at a later WAL number all write the same key.
+The writer draws the content ID at random when it plans the commit, as it does for staged content. A plan that's discarded and planned again draws another ID, so only the published WAL record fixes the chain's ID. Every fold reads the ID from the log, so racing folds and a restarted fold write the same key.
 
 Two rules follow from this:
 
