@@ -108,6 +108,11 @@ impl PreparedContent {
     /// Each commit of the value assigns the bytes a new content ID when the
     /// commit is planned, so the file that a commit writes has a content ID
     /// other than the one in [`Self::content_ref`].
+    ///
+    /// `algorithm` must be the store's checksum algorithm. A new commit of a
+    /// value in any other algorithm is refused with `invalid_request` and
+    /// writes nothing. A retry of a commit that already committed returns
+    /// that commit.
     pub fn inline(bytes: bytes::Bytes, algorithm: ChecksumAlgorithm) -> Self {
         Self {
             kind: PreparedContentKind::Inline(InlineContent::new(
