@@ -1032,7 +1032,7 @@ async fn read_revision(
 }
 
 /// The content IDs that the manifest's revision rows name.
-async fn revision_content_ids(
+pub(super) async fn revision_content_ids(
     store: &RecordingStore<LocalFsStore>,
     manifest: &crate::namespace::control::LoadedManifest,
 ) -> std::collections::BTreeSet<ContentId> {

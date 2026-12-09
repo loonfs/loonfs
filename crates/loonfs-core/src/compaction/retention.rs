@@ -1,7 +1,8 @@
 //! Applies retention rules while rows are streamed in key order.
 
-use super::plan::CompactionPlacement;
+use super::plan::{BaseWindow, CompactionPlacement};
 use super::run_iterator::LocalityGrouping;
+use crate::bloom_filter::BloomFilter;
 use crate::error::{CoreError, Result};
 use crate::metadata::row_decode::chain_bytes_row_end;
 use crate::metadata::DirentryBindingRecord;
@@ -9,7 +10,7 @@ use loonfs_types::format::manifest::{
     ContentLayoutRecord, DeltaPosition, MetadataRow, MetadataRowFamily, TrashRowAction,
 };
 use loonfs_types::MetadataFamilyGroup;
-use loonfs_types::{CommitSeq, InodeId, NameKey};
+use loonfs_types::{CommitSeq, ContentId, InodeId, NameKey};
 
 /// One row a retention operator kept, and the family it belongs to.
 pub(super) type KeptRow = (MetadataRowFamily, MetadataRow);
@@ -21,7 +22,8 @@ pub(crate) enum RetentionRule {
     KeepEveryRow,
     /// Keeps each chain's first layout row, where layout keys sort the
     /// longest layout first, then the newest. A base compaction also drops
-    /// the chain's bytes rows that the extents of that layout cover.
+    /// the chain's bytes rows that the extents of that layout cover, and the
+    /// rows of chains that no revision refers to (see [`LayoutRetention`]).
     Layouts,
     /// A commit row, its receipt, or its merge index row is judged by its own
     /// commit sequence against the floor. The writer refuses a merge whose
@@ -47,7 +49,12 @@ impl RetentionRule {
     /// Returns the operator that applies the rule in a compaction whose output
     /// stands at `placement`. A compaction whose output isn't the base drops
     /// only superseded layout rows, so every other rule keeps every row there.
-    pub(crate) fn operator(self, placement: CompactionPlacement) -> RetentionOperator {
+    /// Only the layout rule reads `revised_chains`.
+    pub(crate) fn operator(
+        self,
+        placement: CompactionPlacement,
+        revised_chains: RevisedChains,
+    ) -> RetentionOperator {
         if self != Self::Layouts && !placement.may_drop_rows_below_the_retention_floor() {
             return RetentionOperator::KeepEveryRow;
         }
@@ -55,7 +62,8 @@ impl RetentionRule {
             Self::KeepEveryRow => RetentionOperator::KeepEveryRow,
             Self::Layouts => RetentionOperator::Layouts(LayoutRetention {
                 placement,
-                first_layout_extents_bytes: None,
+                revised_chains,
+                chain: None,
             }),
             Self::CommitHistory => RetentionOperator::CommitHistory,
             Self::WholeState => RetentionOperator::WholeState(WholeStateRetention {
@@ -121,6 +129,36 @@ fn keep_commit_history_row(row: MetadataRow, floor_seq: CommitSeq) -> Option<Met
     }
 }
 
+/// The chains that the revisions in a compaction's basis refer to.
+#[derive(Default)]
+pub(crate) enum RevisedChains {
+    /// Every chain counts as referenced. A compaction that drops no chain
+    /// for lack of a revision doesn't read the revisions.
+    #[default]
+    All,
+    /// The content IDs of the basis's revisions. A false match only keeps
+    /// rows for a later compaction to drop.
+    Filter(BloomFilter),
+}
+
+impl RevisedChains {
+    fn refer_to(&self, content_id: &ContentId) -> bool {
+        match self {
+            Self::All => true,
+            Self::Filter(filter) => filter.may_contain(content_id.as_str().as_bytes()),
+        }
+    }
+}
+
+impl std::fmt::Debug for RevisedChains {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::All => "All",
+            Self::Filter(_) => "Filter",
+        })
+    }
+}
+
 /// Keeps each chain's first layout row in the window, and the chain's bytes
 /// rows that no object stores yet.
 ///
@@ -135,16 +173,35 @@ fn keep_commit_history_row(row: MetadataRow, floor_seq: CommitSeq) -> Option<Met
 /// the chain is built from the longest one, so the end of the longest
 /// layout's extents never moves back. A window that starts above the oldest
 /// run can leave out a longer layout whose rows extent still reads those
-/// rows, so any other compaction keeps every bytes row
-/// ([format section 10.3](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#103-row-retention-during-a-base-compaction)).
+/// rows, so any other compaction keeps every bytes row.
 ///
-/// The rows of a chain that no revision refers to don't reach the operator
-/// when the compaction drops them (see `ChainFilter` in `group_compaction`).
+/// A base compaction of every run of the group drops every row of a chain
+/// that no revision refers to. A base compaction whose window leaves out
+/// newer runs keeps a chain's bytes rows together with the layout that reads
+/// them. It drops the layout rows of such a chain only when the chain's
+/// first layout row in the window has no rows extent, and then drops the
+/// bytes rows that this layout's objects store. When that layout has a rows
+/// extent, the compaction treats the chain as referenced. If it dropped that
+/// layout and kept the rows, the chain's longest layout could shrink to a
+/// shorter one that a commit in the tail has. The chain's creator could then
+/// append in place at an offset where a row still exists, and the fold would
+/// write a second row with the same key
+/// ([format section 10.3](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#103-row-retention-during-a-base-compaction)).
 #[derive(Debug)]
 pub(crate) struct LayoutRetention {
     /// Where the compaction's output stands, which decides whether bytes rows
     /// can be dropped.
     placement: CompactionPlacement,
+    revised_chains: RevisedChains,
+    /// What the compaction knows about the current chain, once its first row
+    /// has arrived.
+    chain: Option<ChainRetention>,
+}
+
+#[derive(Debug)]
+struct ChainRetention {
+    /// Whether a revision in the basis refers to the chain.
+    referenced: bool,
     /// The length of the extents of the chain's first layout row, once that
     /// row has arrived.
     first_layout_extents_bytes: Option<u64>,
@@ -152,20 +209,36 @@ pub(crate) struct LayoutRetention {
 
 impl LayoutRetention {
     fn push(&mut self, row: MetadataRow) -> Result<Option<MetadataRow>> {
+        let content_id = match &row {
+            MetadataRow::ContentLayout(layout) => &layout.content_id,
+            MetadataRow::ChainBytes(bytes) => &bytes.content_id,
+            _ => return Ok(Some(row)),
+        };
+        let chain = self.chain.get_or_insert_with(|| ChainRetention {
+            referenced: self.revised_chains.refer_to(content_id),
+            first_layout_extents_bytes: None,
+        });
+        let window = match self.placement {
+            CompactionPlacement::Base { window, .. } => Some(window),
+            CompactionPlacement::Delta { .. } => None,
+        };
+        if !chain.referenced && window == Some(BaseWindow::EveryRun) {
+            return Ok(None);
+        }
         match &row {
             MetadataRow::ContentLayout(layout) => {
-                if self.first_layout_extents_bytes.is_some() {
+                if chain.first_layout_extents_bytes.is_some() {
                     return Ok(None);
                 }
-                self.first_layout_extents_bytes = Some(self.extents_bytes(layout)?);
-                Ok(Some(row))
+                chain.first_layout_extents_bytes = Some(extents_bytes(self.placement, layout)?);
+                Ok((chain.referenced || layout.layout.rows_bytes > 0).then_some(row))
             }
             MetadataRow::ChainBytes(bytes) => {
                 let end = chain_bytes_row_end(bytes)?;
-                let CompactionPlacement::Base { .. } = self.placement else {
+                if window.is_none() {
                     return Ok(Some(row));
-                };
-                let kept = self
+                }
+                let kept = chain
                     .first_layout_extents_bytes
                     .is_none_or(|extents_bytes| end > extents_bytes);
                 Ok(kept.then_some(row))
@@ -174,25 +247,25 @@ impl LayoutRetention {
         }
     }
 
-    /// Returns the length of the extents of a chain's first layout row. A
-    /// base compaction drops bytes rows by that length, so it refuses a layout
-    /// that a reader would refuse.
-    fn extents_bytes(&self, layout: &ContentLayoutRecord) -> Result<u64> {
-        if let CompactionPlacement::Base { .. } = self.placement {
-            layout.layout.validate(layout.size_bytes).map_err(|error| {
-                CoreError::NamespaceCorrupt(format!(
-                    "the longest layout of content `{}` in a compaction's window is \
-                         invalid ({error}); refusing to drop its bytes rows",
-                    layout.content_id
-                ))
-            })?;
-        }
-        Ok(layout.layout.extents_bytes())
-    }
-
     fn close_group(&mut self) {
-        self.first_layout_extents_bytes = None;
+        self.chain = None;
     }
+}
+
+/// Returns the length of the extents of a chain's first layout row. A base
+/// compaction drops bytes rows by that length, so it refuses a layout that a
+/// reader would refuse.
+fn extents_bytes(placement: CompactionPlacement, layout: &ContentLayoutRecord) -> Result<u64> {
+    if let CompactionPlacement::Base { .. } = placement {
+        layout.layout.validate(layout.size_bytes).map_err(|error| {
+            CoreError::NamespaceCorrupt(format!(
+                "the longest layout of content `{}` in a compaction's window is \
+                 invalid ({error}); refusing to drop its bytes rows",
+                layout.content_id
+            ))
+        })?;
+    }
+    Ok(layout.layout.extents_bytes())
 }
 
 /// Keeps every file, attribute, and access revision and every tombstone
@@ -614,14 +687,16 @@ mod tests {
         })
     }
 
-    /// Pushes each of `chains` through a layout operator for `placement`, one
-    /// chain at a time with its rows in stream order (layout rows, longest
-    /// first, then bytes rows by offset), and returns the rows it keeps.
+    /// Pushes each of `chains` through a layout operator for `placement` and
+    /// `revised_chains`, one chain at a time with its rows in stream order
+    /// (layout rows, longest first, then bytes rows by offset), and returns
+    /// the rows it keeps.
     fn retained_layouts(
         placement: CompactionPlacement,
+        revised_chains: RevisedChains,
         chains: &[&[MetadataRow]],
     ) -> Vec<MetadataRow> {
-        let mut operator = RetentionRule::Layouts.operator(placement);
+        let mut operator = RetentionRule::Layouts.operator(placement, revised_chains);
         let mut kept = Vec::new();
         for rows in chains {
             operator.close_group();
@@ -667,7 +742,7 @@ mod tests {
         // shows that the operator forgets a chain's layout at its group's end.
         let chains: [&[MetadataRow]; 2] = [&folded_rows, std::slice::from_ref(&without_layout)];
         assert_eq!(
-            retained_layouts(base(), &chains),
+            retained_layouts(base(), RevisedChains::All, &chains),
             [
                 longest.clone(),
                 crosses_the_extents.clone(),
@@ -680,6 +755,7 @@ mod tests {
                 CompactionPlacement::Delta {
                     output_seq: floor()
                 },
+                RevisedChains::All,
                 &chains
             ),
             [
@@ -693,13 +769,92 @@ mod tests {
         );
     }
 
+    /// Checks that a base compaction of every run drops every row of a chain
+    /// that no revision refers to. Also checks that a base compaction whose
+    /// window leaves out newer runs keeps such a chain's longest layout and
+    /// its rows when that layout has a rows extent, and drops the layout rows
+    /// and the rows that the objects store when it doesn't. A chain with no
+    /// layout row keeps its rows there, and a referenced chain keeps its
+    /// longest layout and the rows past its objects.
+    #[test]
+    fn an_unreferenced_chain_keeps_its_rows_only_with_a_layout_that_reads_them() {
+        let content_id = |number: u8| {
+            loonfs_types::ContentId::parse(format!("con_{number:026}")).expect("content")
+        };
+        let (in_rows, in_objects, unlaid, referenced) =
+            (content_id(1), content_id(2), content_id(3), content_id(4));
+        let revised_chains = || {
+            let mut filter = BloomFilter::new(1, 0);
+            filter
+                .insert(referenced.as_str().as_bytes())
+                .expect("the filter has room");
+            RevisedChains::Filter(filter)
+        };
+        // `in_rows` has a 3-byte row, then a 2-byte row, each with a layout of
+        // rows alone.
+        let rows_layout = layout_row(&in_rows, 5, 0, 2);
+        let rows = [bytes_row(&in_rows, 0, 3), bytes_row(&in_rows, 3, 2)];
+        // `in_objects` has a layout of 6 bytes in an object, a stale row
+        // below that, and a row that ends past it.
+        let objects_layout = layout_row(&in_objects, 6, 6, 3);
+        let stale = bytes_row(&in_objects, 0, 3);
+        let ends_past = bytes_row(&in_objects, 5, 3);
+        let unlaid_row = bytes_row(&unlaid, 0, 2);
+        let referenced_layout = layout_row(&referenced, 4, 2, 1);
+        let referenced_rows = [bytes_row(&referenced, 0, 2), bytes_row(&referenced, 2, 2)];
+        let in_rows_chain = [
+            rows_layout.clone(),
+            layout_row(&in_rows, 3, 0, 1),
+            rows[0].clone(),
+            rows[1].clone(),
+        ];
+        let in_objects_chain = [
+            objects_layout,
+            layout_row(&in_objects, 3, 0, 1),
+            stale,
+            ends_past.clone(),
+        ];
+        let referenced_chain = [
+            referenced_layout.clone(),
+            referenced_rows[0].clone(),
+            referenced_rows[1].clone(),
+        ];
+        let chains: [&[MetadataRow]; 4] = [
+            &in_rows_chain,
+            &in_objects_chain,
+            std::slice::from_ref(&unlaid_row),
+            &referenced_chain,
+        ];
+        let oldest_runs = CompactionPlacement::Base {
+            output_seq: floor(),
+            window: BaseWindow::OldestRuns,
+        };
+
+        assert_eq!(
+            retained_layouts(oldest_runs, revised_chains(), &chains),
+            [
+                rows_layout,
+                rows[0].clone(),
+                rows[1].clone(),
+                ends_past,
+                unlaid_row.clone(),
+                referenced_layout.clone(),
+                referenced_rows[1].clone(),
+            ]
+        );
+        assert_eq!(
+            retained_layouts(base(), revised_chains(), &chains),
+            [referenced_layout, referenced_rows[1].clone()]
+        );
+    }
+
     /// Checks that a base compaction refuses a bytes row whose end overflows,
     /// whether or not its chain has a layout row in the window, and a longest
     /// layout that a reader would refuse, as corruption.
     #[test]
     fn a_base_compaction_refuses_a_bytes_row_or_a_layout_it_cannot_measure() {
         let content_id = loonfs_types::ContentId::generate();
-        let mut operator = RetentionRule::Layouts.operator(base());
+        let mut operator = RetentionRule::Layouts.operator(base(), RevisedChains::All);
         operator
             .push(
                 MetadataRowFamily::ContentLayouts,
@@ -840,7 +995,7 @@ mod tests {
             .iter()
             .find(|cluster| cluster.families.contains(&family))
             .expect("a cluster compacts the family");
-        let mut operator = cluster.rule.operator(base());
+        let mut operator = cluster.rule.operator(base(), RevisedChains::All);
         let mut locality: Option<String> = None;
         let mut kept = Vec::new();
         for row in rows {
@@ -863,7 +1018,7 @@ mod tests {
     fn a_whole_state_row_leaves_only_at_or_below_the_floor() {
         let floor = CommitSeq(40);
         for family in WHOLE_STATE_FAMILIES {
-            let mut operator = RetentionRule::WholeState.operator(base());
+            let mut operator = RetentionRule::WholeState.operator(base(), RevisedChains::All);
             let mut kept = Vec::new();
             // Newest first: three above the floor, then two at or below it.
             for (revision, committed_seq) in [(5u64, 99u64), (4, 50), (3, 41), (2, 40), (1, 39)] {
@@ -894,7 +1049,7 @@ mod tests {
     #[test]
     fn two_whole_state_rows_at_one_revision_below_the_floor_are_refused() {
         for family in WHOLE_STATE_FAMILIES {
-            let mut operator = RetentionRule::WholeState.operator(base());
+            let mut operator = RetentionRule::WholeState.operator(base(), RevisedChains::All);
             operator
                 .push(family, whole_state_row(family, 7, 5, 50), floor())
                 .expect("the first row at the floor is kept");
@@ -936,7 +1091,7 @@ mod tests {
     fn a_cancelled_deletion_leaves_and_a_live_one_stays() {
         // The floor is below the deletion, so only a removal marker removes
         // its listed row.
-        let mut operator = RetentionRule::Trash.operator(base());
+        let mut operator = RetentionRule::Trash.operator(base(), RevisedChains::All);
         let removed = trash_row(
             3,
             TrashRowAction::Removed {
@@ -966,7 +1121,7 @@ mod tests {
     /// above it stays.
     #[test]
     fn a_listed_row_leaves_at_or_below_the_floor() {
-        let mut operator = RetentionRule::Trash.operator(base());
+        let mut operator = RetentionRule::Trash.operator(base(), RevisedChains::All);
         let mut kept = Vec::new();
         for deletion_seq in [39, 40, 41, 99] {
             operator.close_group();
@@ -1131,7 +1286,7 @@ mod tests {
 
     #[test]
     fn two_children_bound_in_one_slot_at_the_floor_are_refused() {
-        let mut operator = RetentionRule::Bindings.operator(base());
+        let mut operator = RetentionRule::Bindings.operator(base(), RevisedChains::All);
         assert!(operator
             .push(
                 MetadataRowFamily::DirentryBindings,
@@ -1159,7 +1314,7 @@ mod tests {
 
     #[test]
     fn two_edges_bound_for_one_child_at_the_floor_are_refused() {
-        let mut operator = RetentionRule::Bindings.operator(base());
+        let mut operator = RetentionRule::Bindings.operator(base(), RevisedChains::All);
         for (parent, name, child) in [(9, "z.txt", 41), (7, "a.txt", 42)] {
             assert!(
                 operator

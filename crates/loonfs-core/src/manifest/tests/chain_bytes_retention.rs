@@ -323,53 +323,98 @@ async fn one_bytes_row_key_in_two_runs_is_refused() {
     );
 }
 
-/// Checks that a base compaction drops the bytes rows of a chain that no
-/// revision refers to only when its window includes every run of the group.
-/// The chain has a row and a layout of rows alone in the oldest run, and the
-/// next row with a longer layout of rows alone in the second run. A window
-/// that leaves out the second run keeps the first row, because the longer
-/// layout outside the window still reads the row. A window that leaves out
-/// only the newest run, which has no layout of the chain, keeps both rows.
-/// The layout rows in the window go in every base compaction.
+/// Checks that a base compaction whose window leaves out newer runs keeps
+/// the rows of a chain that no revision refers to together with the
+/// chain's longest layout in the window, which reads them. The chain has a
+/// row and a layout of rows alone in the oldest run, and the next row with
+/// a longer layout of rows alone in the second run. The newest run has a
+/// restore's shorter layout of one object, which a commit in the tail could
+/// also have. If the compaction dropped the layouts of rows and kept the
+/// rows, the restore's layout would be the chain's longest, and an append
+/// in place at its end would write a second row at the second row's
+/// offset. A base compaction of every run drops every row of the chain.
 #[tokio::test]
-async fn an_unreferenced_chains_rows_stay_until_a_base_compaction_of_every_run() {
+async fn an_unreferenced_chains_rows_stay_with_the_layout_that_reads_them() {
     let directory = tempdir().expect("directory");
     let store = LocalFsStore::new(directory.path()).expect("store");
     let unreferenced = content_id(1);
     let referenced = content_id(2);
+    let first_layout = layout(&unreferenced, 3, 0, 1);
     let first_row = bytes_row(&unreferenced, 0..3, 1);
+    let second_layout = layout(&unreferenced, 5, 0, 2);
     let second_row = bytes_row(&unreferenced, 3..5, 2);
-    let older_layout = layout(&referenced, 2, 2, 1);
-    let newer_layout = layout(&referenced, 2, 2, 3);
+    let referenced_layout = layout(&referenced, 2, 2, 1);
     let runs = write_runs(
         &store,
         std::slice::from_ref(&referenced),
         vec![
             vec![
-                layout(&unreferenced, 3, 0, 1),
+                first_layout.clone(),
                 first_row.clone(),
-                older_layout.clone(),
+                referenced_layout.clone(),
             ],
-            vec![layout(&unreferenced, 5, 0, 2), second_row.clone()],
-            vec![newer_layout.clone()],
+            vec![second_layout.clone(), second_row.clone()],
+            vec![layout(&unreferenced, 3, 3, 3)],
         ],
     )
     .await;
 
     assert_eq!(
         compact(&store, &runs, 0..1).await.expect("compact"),
-        in_key_order(vec![older_layout.clone(), first_row.clone()]),
-        "a longer layout outside the window reads the row"
+        in_key_order(vec![
+            first_layout,
+            first_row.clone(),
+            referenced_layout.clone()
+        ]),
+        "the window's longest layout of the chain reads its row"
     );
     assert_eq!(
         compact(&store, &runs, 0..2).await.expect("compact"),
-        in_key_order(vec![older_layout, first_row, second_row]),
-        "the window leaves out a run of the group"
+        in_key_order(vec![
+            second_layout,
+            first_row,
+            second_row,
+            referenced_layout.clone()
+        ]),
+        "the window's longest layout of the chain reads both rows"
     );
     assert_eq!(
         compact(&store, &runs, 0..3).await.expect("compact"),
-        vec![newer_layout],
+        vec![referenced_layout],
         "the window includes every run of the group"
+    );
+}
+
+/// Checks that a base compaction whose window leaves out newer runs drops
+/// every layout row of a chain that no revision refers to when the chain's
+/// longest layout in the window has no rows extent, and drops the stale
+/// rows that this layout's object stores, so no row stays without a layout
+/// that reads it.
+#[tokio::test]
+async fn an_unreferenced_chain_of_objects_loses_its_layouts_and_stale_rows() {
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let unreferenced = content_id(1);
+    let referenced = content_id(2);
+    let referenced_layout = layout(&referenced, 2, 2, 1);
+    let runs = write_runs(
+        &store,
+        std::slice::from_ref(&referenced),
+        vec![
+            vec![
+                layout(&unreferenced, 3, 0, 1),
+                bytes_row(&unreferenced, 0..3, 1),
+                referenced_layout.clone(),
+            ],
+            vec![layout(&unreferenced, 5, 5, 2)],
+            vec![layout(&referenced, 2, 2, 3)],
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        compact(&store, &runs, 0..2).await.expect("compact"),
+        vec![referenced_layout],
     );
 }
 

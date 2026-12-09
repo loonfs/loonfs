@@ -124,11 +124,13 @@ fn segment_gets_and_manifest_puts(store: &RecordingStore<LocalFsStore>) -> (Vec<
 /// that it reads each metadata segment at most once: every segment that the
 /// units replace, and otherwise only segments that the manifest before or
 /// after the run lists. The one exception is a revision segment, which the
-/// run can read twice: once in the compaction of the revisions group, and
-/// once in the base compaction of the layouts group, which reads the basis's
-/// revisions to find the chains that no revision refers to. Each fold writes
-/// a bytes row of its file to the layouts group, so that group has a base
-/// compaction.
+/// run can read twice: once in the base compaction of the layouts group,
+/// which reads the basis's revisions to find the chains that no revision
+/// refers to, and once in the compaction of the revisions group. Each fold
+/// writes a layout row and a bytes row to the layouts group and one revision
+/// row, so the layouts group has more delta rows and compacts first, and its
+/// scan reads the revision segments that the revisions group's compaction
+/// then reads again.
 #[tokio::test]
 async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
     let directory = tempdir().expect("tempdir");

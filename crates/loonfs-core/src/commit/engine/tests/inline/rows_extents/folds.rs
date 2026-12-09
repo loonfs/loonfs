@@ -626,3 +626,248 @@ async fn a_namespace_of_small_files_has_no_content_objects_after_a_fold_and_a_co
         );
     }
 }
+
+/// Runs and installs a base compaction of every run of the revisions group,
+/// through the real compaction and install, which drops each file's
+/// revisions below its newest at or below the retention floor.
+async fn compact_every_revision_run(file: &RowsFile) {
+    const REVISIONS: MetadataFamilyGroup = MetadataFamilyGroup::FileRevisions;
+    let current = crate::test_support::namespace_store(&file.store, &file.namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("the current manifest");
+    let payload = current.payload();
+    let all_runs = runs_newest_first(payload);
+    let runs = runs_in_compaction_order(
+        all_runs
+            .iter()
+            .filter(|run| group_run_descriptors(run, REVISIONS).next().is_some())
+            .collect(),
+    );
+    let spec = MetadataCompactionSpec::new(
+        REVISIONS,
+        runs.iter().map(|run| run.run_no).collect(),
+        runs.iter()
+            .flat_map(|run| group_run_descriptors(run, REVISIONS))
+            .map(|segment| segment.row_count)
+            .sum(),
+        CompactionPlacement::Base {
+            output_seq: payload.head_seq,
+            window: BaseWindow::EveryRun,
+        },
+        payload.retention_floor_seq,
+    );
+    crate::manifest::tests::publish_planned_compaction(
+        file.store.as_ref(),
+        &file.namespace_id,
+        crate::segment::runs::MetadataRunPolicy::default(),
+        &spec,
+    )
+    .await;
+}
+
+/// Returns the size and the rows length of each layout row of the file's
+/// chain, and the offset and the length of each of its bytes rows, across
+/// the runs of the layouts group.
+async fn chain_rows(file: &RowsFile) -> (Vec<(u64, u64)>, Vec<(u64, usize)>) {
+    let runs = file.chain_rows_by_layout_run().await;
+    let layouts = runs
+        .iter()
+        .flat_map(|(_, rows)| rows)
+        .filter_map(|row| match row {
+            MetadataRow::ContentLayout(layout) => {
+                Some((layout.size_bytes, layout.layout.rows_bytes))
+            }
+            _ => None,
+        })
+        .collect();
+    (layouts, bytes_rows(&runs))
+}
+
+/// Puts `content_ref` at `path`, replacing the file there.
+fn replacing(path: &str, content_ref: &ContentRef) -> FilesystemOperation {
+    FilesystemOperation::PutFile {
+        path: AbsolutePath::parse(path).expect("path"),
+        content: loonfs_types::FileContent::Ref(content_ref.clone()),
+        behavior: DestinationBehavior::Replace,
+        expected_inode_id: None,
+        expected_revision_no: None,
+    }
+}
+
+/// Checks that every read of the file's revision that doesn't read the
+/// path's current revision returns the revision's bytes.
+async fn assert_revision_reads(file: &RowsFile) {
+    for (way, bytes) in file.read_whole().await {
+        if matches!(way, "path" | "stream") {
+            continue;
+        }
+        assert_eq!(bytes.expect(way), file.bytes, "{way}");
+    }
+}
+
+/// Checks the case where a base compaction must keep the bytes rows of a
+/// chain that no revision refers to together with the layout that reads
+/// them. Two folds write a 100-byte file and a 50-byte append in place to
+/// two bytes rows of chain C, with layouts of rows alone. The file is then
+/// replaced, and a floor advance and a compaction of the revisions group
+/// leave no revision in the basis that refers to C. A commit in the WAL tail
+/// then refers to C's first 100 bytes with a layout of one object, as a
+/// restore does.
+///
+/// A base compaction of the layouts group that leaves out the newest run
+/// keeps C's 150-byte layout of rows alone and both rows. So after the
+/// tail's commit is folded, C's longest layout is still 150 bytes, and an
+/// append to the 100-byte file starts a new chain instead of writing a
+/// second row at offset 100. Every revision reads its own bytes before and
+/// after a base compaction of every run.
+///
+/// The restore's commit is built directly. A real floor advance folds the
+/// tail first, and a real restore needs a revision in the basis that refers
+/// to C, so no real restore can be in the tail while no revision in the
+/// basis refers to C.
+#[tokio::test]
+async fn an_unreferenced_chains_rows_stay_with_their_layout_so_an_append_to_a_restore_starts_a_new_chain(
+) {
+    let mut namespace = Namespace::new().await;
+    let bytes: Vec<u8> = (0..150_u8).collect();
+    let appended = filled(b'+', 30);
+
+    // a. Two folds write a row at 0 and a row at 100 of chain C.
+    namespace.put("put", &[("/f", &bytes[..100])]).await;
+    namespace.fold().await;
+    namespace.append("append", "/f", &bytes[100..]).await;
+    namespace.fold().await;
+    let chain = namespace.file("/f", &bytes).await;
+    assert_eq!(
+        chain_rows(&chain).await,
+        (vec![(100, 100), (150, 150)], vec![(0, 100), (100, 50)])
+    );
+
+    // b. A replacement leaves no current revision that refers to C.
+    let replacement = inline(Bytes::from(filled(b'z', 20)));
+    namespace
+        .commit(
+            "replace",
+            vec![replacing("/f", replacement.content_ref())],
+            vec![replacement],
+        )
+        .await;
+    namespace.fold().await;
+
+    // d. The floor moves to the head, and a compaction of the revisions
+    // group drops every revision that refers to C.
+    crate::test_support::NamespaceFixture::new(
+        namespace.store.as_ref(),
+        &namespace.namespace_id(),
+        &crate::test_support::writer_at(
+            "test-writer",
+            crate::test_support::grace_elapsed_after(1_000),
+        ),
+    )
+    .advance_retention_floor(loonfs_types::RetentionTarget::Head {})
+    .await
+    .expect("advance the floor");
+    compact_every_revision_run(&chain).await;
+    let current = crate::test_support::namespace_store(&namespace.store, &namespace.namespace_id())
+        .load_current_manifest()
+        .await
+        .expect("the current manifest");
+    assert!(
+        !super::super::layouts::revision_content_ids(&namespace.store, &current)
+            .await
+            .contains(&chain.content_ref.content_id),
+        "no revision in the basis refers to C"
+    );
+
+    // c. A commit in the tail refers to C's first 100 bytes with a layout of
+    // one object.
+    namespace.claim_again().await;
+    let restored_ref = ContentRef::blob_v1(
+        chain.content_ref.content_id.clone(),
+        &bytes[..100],
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    );
+    let namespace_id = namespace.namespace_id();
+    let object = ContentLayout {
+        creator_namespace_id: namespace_id.clone(),
+        extents: vec![chain.span_object_of(&bytes[..100], 0, 100).await],
+        rows_bytes: 0,
+    };
+    publish(
+        &mut namespace.engine,
+        &namespace.context,
+        CommitCandidate::prepared(
+            CommitIntent {
+                commit_id: CommitId::parse("restore").expect("commit"),
+                actor_id: loonfs_test_support::test_actor(),
+                subject: None,
+                message: None,
+                preconditions: Vec::new(),
+                operations: vec![replacing("/f", &restored_ref)],
+            },
+            vec![PreparedContent::for_pool_member(
+                namespace_id,
+                restored_ref.clone(),
+                object,
+                u64::MAX,
+            )],
+        ),
+    )
+    .await
+    .expect("commit the restore");
+
+    // e. A base compaction of the layouts group's oldest runs, which leaves
+    // out the newest run, keeps C's 150-byte layout and both rows.
+    let (_, runs) = chain.layout_group_runs().await;
+    assert!(runs.len() > 2, "{runs:?}");
+    chain.compact_oldest_layout_runs(runs.len() - 1).await;
+    assert_eq!(
+        chain_rows(&chain).await,
+        (vec![(150, 150)], vec![(0, 100), (100, 50)])
+    );
+
+    // f. The fold of the restore writes nothing for C, and C's longest
+    // layout is still 150 bytes, so an append to the 100-byte file starts a
+    // new chain.
+    namespace.claim_again().await;
+    assert_eq!(namespace.fold().await, Vec::<String>::new());
+    let restored = namespace.file("/f", &bytes[..100]).await;
+    assert_eq!(restored.content_ref, restored_ref);
+    assert_eq!(chain.greatest_layout().await.rows_bytes, 150);
+    restored.assert_read_bytes(&[(0, 100), (40, 60)]).await;
+    namespace.append("append-restored", "/f", &appended).await;
+    namespace.fold().await;
+    let grown_bytes = [&bytes[..100], &appended[..]].concat();
+    let grown = namespace.file("/f", &grown_bytes).await;
+    assert_ne!(grown.content_ref.content_id, chain.content_ref.content_id);
+    let grown_layout = grown.greatest_layout().await;
+    assert_eq!(
+        (grown_layout.extents.len(), grown_layout.rows_bytes),
+        (1, 30)
+    );
+    assert_eq!(
+        grown_layout.extents[0].content_id,
+        chain.content_ref.content_id
+    );
+    assert_eq!(
+        chain_rows(&chain).await,
+        (vec![(150, 150), (100, 0)], vec![(0, 100), (100, 50)]),
+        "C has no second row at offset 100"
+    );
+    let ranges = [(0, 130), (0, 1), (95, 105), (100, 130), (129, 130)];
+    grown.assert_read_bytes(&ranges).await;
+    assert_revision_reads(&restored).await;
+
+    // g. A base compaction of every run keeps C's longest layout and rows,
+    // because the restore's revision now refers to C, and every revision
+    // still reads its bytes.
+    let (_, runs) = chain.layout_group_runs().await;
+    chain.compact_oldest_layout_runs(runs.len()).await;
+    assert_eq!(
+        chain_rows(&chain).await,
+        (vec![(150, 150)], vec![(0, 100), (100, 50)])
+    );
+    grown.assert_read_bytes(&ranges).await;
+    assert_revision_reads(&restored).await;
+}
