@@ -348,4 +348,27 @@ mod tests {
             );
         }
     }
+
+    /// Checks that an extent of `u64::MAX` bytes and one byte in rows fails
+    /// as an overflow, even though `size_bytes` saturates to `u64::MAX`.
+    #[test]
+    fn a_layout_whose_extents_and_rows_overflow_is_rejected_as_an_overflow() {
+        let layout = ContentLayout {
+            creator_namespace_id: NamespaceId::parse("creator").expect("namespace"),
+            extents: vec![ContentExtent {
+                content_id: ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff").expect("content"),
+                object: ExtentObject::Whole {},
+                object_bytes: u64::MAX,
+                object_checksum: Checksum::crc64nvme(b""),
+                offset: 0,
+                length: u64::MAX,
+            }],
+            rows_bytes: 1,
+        };
+        assert_eq!(layout.size_bytes(), u64::MAX);
+        assert_eq!(
+            layout.validate(u64::MAX).expect_err("overflow").reason,
+            "layout length overflows"
+        );
+    }
 }

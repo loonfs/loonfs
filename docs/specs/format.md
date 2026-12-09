@@ -205,7 +205,7 @@ A principal's effective rights on an inode are the union of its grants on the in
 
 ### 1.9 Row families
 
-Metadata is stored across thirteen "row families" (one family per [metadata segment](glossary.md#metadata-segment), exact keys in [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Every row is derived deterministically from a single WAL delta or commit record during folding or replay without reading other rows (so folds, replays, and readers always produce identical rows), with two exceptions: the root inode row (synthesized from manifest 1 at seq 0) and fold-written `content_layouts` rows ([Publishing a manifest](#72-publishing-a-manifest)).
+Metadata is stored across thirteen "row families" (one family per [metadata segment](glossary.md#metadata-segment), exact keys in [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Every row is derived deterministically from a single WAL delta or commit record during folding or replay without reading other rows (so folds, replays, and readers always produce identical rows), with three exceptions: the root inode row (synthesized from manifest 1 at seq 0), fold-written `content_layouts` rows ([Publishing a manifest](#72-publishing-a-manifest)), and `chain_bytes` rows, which a fold writes and which can hold bytes from several commits, so no delta projects one.
 
 Every family falls into one of three categories:
 
@@ -1837,7 +1837,7 @@ A revision delta's `layout` records the chain's [creator](#15-file-contents-and-
 - `layout` can be omitted only when the commit includes an inline piece at offset 0 for that content ID, or an inline piece appending to a chain that already has a revision in the planning view (which retention protects until the append folds).
 - A commit with an inline piece at offset 0 MUST NOT include `layout`.
 - When present, `layout` MUST validate against its own `size_bytes()` (its extents' lengths plus its `rows_bytes`), and its size MUST equal the lowest inline piece offset for that content ID in the commit (or `content_ref.size_bytes` if there are no inline pieces for it). Violations fail with `InvalidWalRevisionLayout`.
-- In a merge commit, every `layout` MUST have a `rows_bytes` of 0, because a merge commits into a namespace that has none of the fork's bytes rows. Violations fail with `InvalidWalRevisionLayout`.
+- In a merge commit, every `layout` MUST have a `rows_bytes` of 0, because the merge's target can't rely on having the fork's bytes rows. Violations fail with `InvalidWalRevisionLayout`.
 - Upload evidence provides one whole extent. Copies, restores, and new chains include the required prefix from the planning view, flushing any needed pending inline pieces to content objects first so the layout survives even if compaction later drops the source chain (see [Operations and WAL deltas](#66-operations-and-wal-deltas)).
 
 #### Merge records
@@ -1898,7 +1898,7 @@ Row field notes:
 - In `direntry_binding`, `state` is `{"kind":"bound","display_name":...,"revision"?:...}` (with `revision` present for files and absent for directories) or `{"kind":"unbound"}`, and `bind_position` is `{committed_seq, delta_index}`. Both binding families store full rows. Parity checks compare binding events only, skipping slot-index summary rows (see [Directory bindings](#13-directory-bindings)). Unbound rows are always binding events.
 - In `tombstone`, `committed_seq` and `delta_index` are the row's own position, `action` is `{"kind":"set","root_kind":...,"deleted_binding":...}` or `{"kind":"revoke","target":{committed_seq, delta_index}}`.
 - In `trash`, `action` is nested (not top-level): `listed` contains required `root_kind` (the `root_kind` of the `set` event), `deleted_at_ms`, `deleted_by`, and `deleted_binding`, while `removed` contains `removed_seq`.
-- A `chain_bytes` row is a [bytes row](glossary.md#bytes-row). `offset` is where the row's bytes start in the chain, `committed_seq` is the newest commit whose bytes the row covers, and `bytes` is a CBOR byte string.
+- A `chain_bytes` row is a [bytes row](glossary.md#bytes-row). `offset` is where the row's bytes start in the chain, `committed_seq` is the `committed_seq` of the chain's `content_layout` row that the same fold writes, and `bytes` is a CBOR byte string.
 
 #### Row key grammar
 

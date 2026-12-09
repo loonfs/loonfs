@@ -459,7 +459,7 @@ fn revision_layouts_equal_the_reference_size_or_first_piece_offset() {
 }
 
 /// Checks that a layout can end in rows in an ordinary commit, and not in a
-/// merge commit, whose namespace has none of the fork's bytes rows.
+/// merge commit, whose target can't rely on having the fork's bytes rows.
 #[test]
 fn a_merge_commits_layouts_have_no_rows() {
     for (rows_bytes, merge, valid) in [(3, false, true), (3, true, false), (0, true, true)] {
@@ -512,6 +512,56 @@ fn a_merge_commits_layouts_have_no_rows() {
                     error,
                     Some(WalCodecError::InvalidWalRevisionLayout { reason, .. })
                         if reason == "a merge commit's layout can't end in rows"
+                );
+            }
+        }
+    }
+}
+
+/// Checks that the first piece offset is compared with a layout's extents
+/// plus its `rows_bytes`: a layout of a 2-byte extent and 3 bytes in rows
+/// ends where a piece at offset 5 starts, and not where one at offset 2
+/// starts.
+#[test]
+fn a_layout_that_ends_in_rows_ends_at_the_first_piece_offset() {
+    for (piece_offset, valid) in [(5_u64, true), (2, false)] {
+        let mut payload = inline_wal_object(&[8]);
+        let namespace_id = payload.namespace_id.clone();
+        let record = &mut commits_mut(&mut payload)[0];
+        let piece = &mut record.inline_content[0];
+        piece.offset = piece_offset;
+        piece.bytes.drain(..crate::usize_from_u64(piece_offset));
+        let WalDelta::AppendFileRevision {
+            content_ref,
+            layout,
+            ..
+        } = &mut record.deltas[0].delta
+        else {
+            panic!("revision");
+        };
+        *layout = Some(crate::ContentLayout {
+            creator_namespace_id: namespace_id,
+            extents: vec![crate::ContentExtent {
+                content_id: content_ref.content_id.clone(),
+                object: crate::ExtentObject::Whole {},
+                object_bytes: 2,
+                object_checksum: crate::Checksum::crc64nvme(b""),
+                offset: 0,
+                length: 2,
+            }],
+            rows_bytes: 3,
+        });
+        let decoded = decode_wal_object_envelope_zstd(&unchecked_wal_object_bytes(&payload));
+        let encoded = encode_wal_object_envelope_zstd(payload);
+        if valid {
+            assert!(decoded.is_ok(), "{piece_offset}: {decoded:?}");
+            assert!(encoded.is_ok(), "{piece_offset}");
+        } else {
+            for error in [decoded.err(), encoded.err()] {
+                assert_matches!(
+                    error,
+                    Some(WalCodecError::InvalidWalRevisionLayout { reason, .. })
+                        if reason == "layout size must equal the first piece offset or the reference size"
                 );
             }
         }

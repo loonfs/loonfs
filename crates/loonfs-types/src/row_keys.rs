@@ -915,20 +915,12 @@ mod tests {
             row.filter_key_for_family(MetadataRowFamily::ChainBytes),
             lookup_keys::chain_bytes_probe(&content_id)
         );
-        let mut keys = [10, u64::MAX, 9, 0, 100].map(|offset| {
-            (
-                MetadataRow::ChainBytes(chain_bytes_row(offset, vec![])).row_key(),
-                offset,
-            )
-        });
-        keys.sort();
-        assert_eq!(
-            keys.iter().map(|(_, offset)| *offset).collect::<Vec<_>>(),
-            [0, 9, 10, 100, u64::MAX]
-        );
+        let keys = [0, 9, 10, 100, u64::MAX]
+            .map(|offset| MetadataRow::ChainBytes(chain_bytes_row(offset, vec![])).row_key());
+        assert!(keys.windows(2).all(|pair| pair[0] < pair[1]), "{keys:?}");
         assert!(keys
             .iter()
-            .all(|(key, _)| key.starts_with(&lookup_keys::chain_bytes_prefix(&content_id))));
+            .all(|key| key.starts_with(&lookup_keys::chain_bytes_prefix(&content_id))));
     }
 
     fn merge_row(source: &str, committed_seq: u64) -> MergeIndexRecord {

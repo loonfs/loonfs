@@ -159,7 +159,7 @@ Extents are either "own extents" (written for the chain itself) or "shared base 
 
 ### Layout
 
-The ordered list of extents making up a chain's bytes, the length of its [rows extent](#rows-extent) (`rows_bytes`, 0 when it has none), and its [chain creator](#chain-creator), stored as a metadata row and used by readers to map byte offsets to content objects.
+A chain's extents, which are the part of the chain that content objects store, in order from the first byte, plus the length of its [rows extent](#rows-extent) (`rows_bytes`, 0 when it has none) and its [chain creator](#chain-creator). A layout is stored as a metadata row, and readers use it to find where each byte offset is stored.
 
 ### Bytes row
 
