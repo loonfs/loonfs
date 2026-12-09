@@ -272,7 +272,9 @@ pub(super) fn compact_rows_with_retention(
             .iter()
             .map(|family| (*family, Vec::new()))
             .collect();
-        let mut operator = cluster.rule.operator();
+        let mut operator = cluster.rule.operator(plan::CompactionPlacement::Base {
+            output_seq: floor_seq,
+        });
         let mut locality: Option<String> = None;
         for (family, row_key, row) in stream {
             let row_locality = locality_of(family, &row_key, cluster.locality);

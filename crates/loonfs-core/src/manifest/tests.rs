@@ -7,6 +7,7 @@ mod block_fetches;
 mod bounded_pages;
 mod cache;
 mod cas_recovery;
+mod chain_bytes_retention;
 mod directory_bindings;
 mod expired_deletion_rows;
 mod expired_subtrees;

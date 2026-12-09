@@ -4,15 +4,16 @@
 //! writes bounded output segments. It buffers only input blocks, retention
 //! state, one segment builder per family, and a bounded wave of encoded outputs.
 //! Only base compactions may remove rows below the retention floor, and only base
-//! compactions remove the rows of inodes that an expired deletion hides. Every
-//! compaction drops superseded layout rows.
+//! compactions remove the rows of inodes that an expired deletion hides or the
+//! bytes rows that an object stores. Every compaction drops superseded layout
+//! rows.
 
 use super::kept_inodes::{load_kept_inode_filter, KeptInodeFilter};
 use super::plan::MetadataCompactionSpec;
 use super::plan::{group_run_descriptors, CompactionPlacement};
 use super::retention::retention_clusters;
+use super::retention::KeptRow;
 use super::retention::RetentionCluster;
-use super::retention::{KeptRow, RetentionRule};
 use super::run_iterator::{
     locality_of, refill_iterators, select_next_iterator, MetadataSegmentBlockLoader,
     MetadataSegmentRowIterator,
@@ -116,12 +117,30 @@ struct GroupCompaction<'a, S: ObjectStore + ?Sized> {
     progress: ProgressReporter,
 }
 
-/// Whether a layout compaction drops the layout rows of chains no revision names.
+/// Whether a layout compaction drops the layout rows and bytes rows of chains
+/// that no revision refers to.
 enum ChainFilter {
     /// The compaction isn't a layout compaction that may drop rows below the floor.
     NotNeeded,
-    /// The content IDs the revisions name, which a kept layout row matches.
+    /// The content IDs that the revisions refer to, which a kept layout row
+    /// or bytes row matches.
     Loaded(BloomFilter),
+}
+
+impl ChainFilter {
+    /// Whether the compaction drops `row` because no revision refers to the
+    /// row's chain.
+    fn excludes(&self, row: &MetadataRow) -> bool {
+        let Self::Loaded(filter) = self else {
+            return false;
+        };
+        let content_id = match row {
+            MetadataRow::ContentLayout(layout) => &layout.content_id,
+            MetadataRow::ChainBytes(bytes) => &bytes.content_id,
+            _ => return false,
+        };
+        !filter.may_contain(content_id.as_str().as_bytes())
+    }
 }
 
 struct CompactionControl<'a> {
@@ -317,16 +336,6 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
         Ok(())
     }
 
-    fn rule_for(&self, cluster: &RetentionCluster) -> RetentionRule {
-        if self.placement.may_drop_rows_below_the_retention_floor()
-            || cluster.rule == RetentionRule::FirstPerGroup
-        {
-            cluster.rule
-        } else {
-            RetentionRule::KeepEveryRow
-        }
-    }
-
     /// Compacts one cluster end to end.
     async fn run_cluster(
         &mut self,
@@ -364,8 +373,7 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
             .collect();
 
         let floor_seq = self.frozen_floor_seq;
-        let rule = self.rule_for(cluster);
-        let mut operator = rule.operator();
+        let mut operator = cluster.rule.operator(self.placement);
         let mut locality: Option<String> = None;
         loop {
             if let Some(stop) = control.cancellation() {
@@ -398,14 +406,7 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
             let row = iterators[next].take_head();
             self.result.rows_read += 1;
             self.report_progress();
-            if let (ChainFilter::Loaded(filter), MetadataRow::ContentLayout(layout)) =
-                (&self.chain_filter, &row)
-            {
-                if !filter.may_contain(layout.content_id.as_str().as_bytes()) {
-                    continue;
-                }
-            }
-            if !self.kept_inodes.keeps(&row) {
+            if self.chain_filter.excludes(&row) || !self.kept_inodes.keeps(&row) {
                 continue;
             }
             if let Some(kept) = operator.push(family, row, floor_seq)? {

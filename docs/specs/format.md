@@ -228,7 +228,7 @@ Denormalized copies (child kind/attribution in bindings, file revision summary i
 | `commit_receipts` | Query index | Commit ID | Floor commit and later |
 | `trash` | Query index | Deletion sequence | Until restored or expired |
 | `content_layouts` | Query index | Content ID | Longest referenced layout |
-| `chain_bytes` | Entity header | Content ID | Every row |
+| `chain_bytes` | Entity header | Content ID | Referenced chain's bytes that no object stores |
 | `merges` | Query index | Fork's namespace ID | Floor commit and later |
 
 ## 2. Objects and references
@@ -1167,7 +1167,7 @@ The tier size of 4 runs, 4x ratio, 7-delta-run cap, and 8-run compaction limit a
 
 ### 10.3 Row retention during a base compaction
 
-These retention rules apply only when the compaction window includes the group's oldest run (a bottom-anchored compaction). A delta-only compaction keeps every row, including unbound bindings at or below the floor, except that `content_layouts` keeps only the first layout row per content ID (since the longest layout covers every shorter prefix).
+These retention rules apply only when the compaction window includes the group's oldest run (a bottom-anchored compaction). A delta-only compaction keeps every row, including unbound bindings at or below the floor and every `chain_bytes` row, except that `content_layouts` keeps only the first layout row per content ID (since the longest layout covers every shorter prefix).
 
 | Family | Rows kept or removed |
 | --- | --- |
@@ -1178,13 +1178,15 @@ These retention rules apply only when the compaction window includes the group's
 | `trash` | Drop a cancelled `listed` and `removed` pair together, and drop the `listed` row of any deletion at or below the floor. Keep the `listed` row of any deletion above the floor. |
 | `commits`, `commit_receipts`, `merges` | Drop rows strictly below the floor. Keep the row at the floor (the change feed never replays it, and in a fork it's the source's commit at the fork point). |
 | `content_layouts` | Keep the first row for each content ID (longest layout, then newest commit). Drop chains absent from the basis's revision filter. |
-| `chain_bytes` | Keep every row. |
+| `chain_bytes` | Drop chains absent from the basis's revision filter. Drop each row whose bytes end at or before the end of the extents of the chain's first layout row in the window, because an object stores those bytes. Keep a row that ends after that point, including a row that starts before it. Keep every row of a chain that has no layout row in the window. |
 | `attributes_revisions` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
 | `access_revisions` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
 
 #### Pruning layouts and expired subtrees
 
-A bottom-anchored compaction of `content_layouts` drops chains referenced by no `file_revisions` row in its basis. Before rewriting layouts, it scans the basis's revisions once and builds a Bloom filter sized per [Filter sizes](#filter-sizes) up to `MAX_BLOOM_FILTER_BYTES` (64 MiB), using two xxh64 hashes seeded by the planned manifest's `next_run_no` and an expected count equal to the sum of the revision segments' `row_count`. At the 64 MiB cap, the filter uses fewer bits per ID and fewer hash probes, erring only toward keeping extra rows for a later compaction to drop.
+A bottom-anchored compaction of the `content_layouts` group drops the layout rows and bytes rows of chains referenced by no `file_revisions` row in its basis. Before rewriting layouts, it scans the basis's revisions once and builds a Bloom filter sized per [Filter sizes](#filter-sizes) up to `MAX_BLOOM_FILTER_BYTES` (64 MiB), using two xxh64 hashes seeded by the planned manifest's `next_run_no` and an expected count equal to the sum of the revision segments' `row_count`. At the 64 MiB cap, the filter uses fewer bits per ID and fewer hash probes, erring only toward keeping extra rows for a later compaction to drop.
+
+A compaction streams each chain's layout rows before its bytes rows, and the chain's first layout row is its longest layout in the window, then its newest. Only a bottom-anchored compaction drops the bytes rows that the extents of that layout cover. A bottom-anchored window includes every run written before the window's newest run, so the window's longest layout was once the chain's longest layout. Every later layout of a chain is built from the chain's longest layout, so the end of the longest layout's extents never moves back. A window that skips the oldest run can leave out the chain's longest layout. For example, such a window can include a restore's shorter layout whose object stores bytes that the chain's longest layout, in an older run outside the window, still reads from bytes rows.
 
 A deletion is expired in a compaction's [metadata basis](#41-resolving-the-metadata-basis) when its deletion sequence is at or below the basis manifest's `retention_floor_seq`. By the invariant in [Advancing the retention floor](#101-advancing-the-retention-floor), no folded or unfolded commit can restore it. If its latest tombstone event in the basis is `set`, a bottom-anchored compaction of `inodes`, `file_revisions`, `attributes_revisions`, `access_revisions`, `tombstones`, or `bindings` drops every row of the deleted root and all its descendants.
 
