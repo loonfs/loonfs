@@ -2,6 +2,9 @@
 //! the tests write through the segment writer and publish in a manifest.
 
 use super::*;
+use crate::compaction::plan::{group_run_descriptors, CompactionPlacement, MetadataCompactionSpec};
+use crate::segment::runs::MetadataFamilyGroup;
+use crate::storage::content_location::chain_object_key;
 use crate::storage::content_stream::StreamRange;
 use crate::{NamespaceEngine, RuntimeReadContext};
 use loonfs_objectstore::keys::metadata_segment_object_key;
@@ -10,13 +13,15 @@ use loonfs_types::format::manifest::{
     MetadataSegmentRef, RunTier,
 };
 use loonfs_types::options::ReadRange;
-use loonfs_types::{usize_from_u64, CommitSeq, ContentExtent, ContentLayout, RunNo};
+use loonfs_types::{
+    usize_from_u64, CommitSeq, ContentExtent, ContentLayout, ExtentObject, RunNo, SpanObjectId,
+};
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
-/// A namespace whose file `/file-0` a fold stored in one object, after a
-/// later commit, so that a layout row of the file's chain at the head's
-/// sequence is the chain's greatest layout.
+/// A namespace whose file `/file-0` a fold stored in one object, after at
+/// least one later commit, so that a layout row of the file's chain at the
+/// head's sequence is the chain's greatest layout.
 struct RowsFile {
     _directory: tempfile::TempDir,
     store: Arc<RecordingStore<LocalFsStore>>,
@@ -29,6 +34,13 @@ struct RowsFile {
 }
 
 async fn rows_file(bytes: &[u8]) -> RowsFile {
+    rows_file_after_commits(bytes, 1).await
+}
+
+/// Builds a [`RowsFile`] whose file `later_commits` commits follow, so the
+/// head's sequence is `1 + later_commits`, and layouts of the file's chain
+/// can be written at each sequence above the file's commit.
+async fn rows_file_after_commits(bytes: &[u8], later_commits: usize) -> RowsFile {
     let (directory, store, mut engine, context) = setup().await;
     let value = inline(Bytes::copy_from_slice(bytes));
     publish(
@@ -38,13 +50,18 @@ async fn rows_file(bytes: &[u8]) -> RowsFile {
     )
     .await
     .expect("publish the file");
-    publish(
-        &mut engine,
-        &context,
-        candidate("later", vec![inline(Bytes::from_static(b"later"))]),
-    )
-    .await
-    .expect("publish a later file");
+    for later in 0..later_commits {
+        publish(
+            &mut engine,
+            &context,
+            candidate(
+                &format!("later{later}"),
+                vec![inline(Bytes::from_static(b"later"))],
+            ),
+        )
+        .await
+        .expect("publish a later file");
+    }
     engine.fold().await.expect("fold");
     let content_ref = value.content_ref().clone();
     let layout =
@@ -79,6 +96,16 @@ async fn rows_file(bytes: &[u8]) -> RowsFile {
 impl RowsFile {
     /// Returns a layout row of the file's chain at the head's sequence.
     fn layout(&self, extents: Vec<ContentExtent>, rows_bytes: u64) -> MetadataRow {
+        self.layout_at(extents, rows_bytes, self.head_seq)
+    }
+
+    /// Returns a layout row of the file's chain at `committed_seq`.
+    fn layout_at(
+        &self,
+        extents: Vec<ContentExtent>,
+        rows_bytes: u64,
+        committed_seq: CommitSeq,
+    ) -> MetadataRow {
         let layout = ContentLayout {
             creator_namespace_id: namespace_id(),
             extents,
@@ -86,7 +113,7 @@ impl RowsFile {
         };
         MetadataRow::ContentLayout(ContentLayoutRecord {
             content_id: self.content_ref.content_id.clone(),
-            committed_seq: self.head_seq,
+            committed_seq,
             size_bytes: layout.size_bytes(),
             layout,
         })
@@ -280,14 +307,24 @@ impl RowsFile {
     /// whole read returns the file's bytes, and that each of `ranges` reads
     /// its part of them.
     async fn assert_reads(&self, ranges: &[(u64, u64)]) {
-        let layout = crate::test_support::content_layout(
+        assert!(self.greatest_layout().await.rows_bytes > 0);
+        self.assert_read_bytes(ranges).await;
+    }
+
+    /// Returns the chain's greatest layout in the current manifest.
+    async fn greatest_layout(&self) -> ContentLayout {
+        crate::test_support::content_layout(
             &self.store,
             &namespace_id(),
             &self.content_ref.content_id,
         )
         .await
-        .expect("a layout");
-        assert!(layout.rows_bytes > 0, "{layout:?}");
+        .expect("a layout")
+    }
+
+    /// Checks that every whole read returns the file's bytes, and that each
+    /// of `ranges` reads its part of them.
+    async fn assert_read_bytes(&self, ranges: &[(u64, u64)]) {
         for (way, bytes) in self.read_whole().await {
             assert_eq!(bytes.expect(way), self.bytes, "{way}");
         }
@@ -602,4 +639,208 @@ async fn a_snapshot_and_a_fork_read_rows_they_keep() {
         .expect("fork range"),
         &file.bytes[2..12]
     );
+}
+
+impl RowsFile {
+    /// Returns the current manifest's runs that store rows of the layouts
+    /// group, oldest first.
+    async fn layout_group_runs(
+        &self,
+    ) -> (
+        crate::control::LoadedManifest,
+        Vec<crate::segment::runs::MetadataRunManifest>,
+    ) {
+        let current = crate::test_support::namespace_store(&self.store, &namespace_id())
+            .load_current_manifest()
+            .await
+            .expect("the current manifest");
+        let runs = crate::segment::runs::runs_oldest_first(current.payload())
+            .into_iter()
+            .filter(|run| group_run_descriptors(run, LAYOUTS).next().is_some())
+            .collect();
+        (current, runs)
+    }
+
+    /// Runs and installs a base compaction of the layouts group's
+    /// `window_runs` oldest runs, through the real compaction and install.
+    async fn compact_oldest_layout_runs(&self, window_runs: usize) {
+        let (current, runs) = self.layout_group_runs().await;
+        let payload = current.payload();
+        let window = &runs[..window_runs];
+        let spec = MetadataCompactionSpec::new(
+            LAYOUTS,
+            window.iter().map(|run| run.run_no).collect(),
+            window
+                .iter()
+                .flat_map(|run| group_run_descriptors(run, LAYOUTS))
+                .map(|segment| segment.row_count)
+                .sum(),
+            CompactionPlacement::Base {
+                output_seq: payload.head_seq,
+            },
+            payload.retention_floor_seq,
+        );
+        crate::manifest::tests::publish_planned_compaction(
+            self.store.as_ref(),
+            &namespace_id(),
+            crate::segment::runs::MetadataRunPolicy::default(),
+            &spec,
+        )
+        .await;
+    }
+
+    /// Returns the tier of each run of the layouts group, oldest first, with
+    /// the rows of the file's chain that the run stores.
+    async fn chain_rows_by_layout_run(&self) -> Vec<(RunTier, Vec<MetadataRow>)> {
+        let store = self.store.inner();
+        let (_, runs) = self.layout_group_runs().await;
+        let mut by_run = Vec::new();
+        for run in &runs {
+            let mut rows = Vec::new();
+            for descriptor in group_run_descriptors(run, LAYOUTS) {
+                let (index, _) =
+                    crate::segment::index_block_load::load_segment_index_for_compaction(
+                        store, descriptor,
+                    )
+                    .await
+                    .expect("index");
+                let blocks = crate::segment::data_block_load::load_segment_data_block_span(
+                    store, None, None, descriptor, &index,
+                )
+                .await
+                .expect("blocks");
+                rows.extend(
+                    blocks
+                        .iter()
+                        .flat_map(|block| block.rows.iter())
+                        .filter(|row| match row {
+                            MetadataRow::ContentLayout(layout) => {
+                                layout.content_id == self.content_ref.content_id
+                            }
+                            MetadataRow::ChainBytes(bytes) => {
+                                bytes.content_id == self.content_ref.content_id
+                            }
+                            _ => false,
+                        })
+                        .cloned(),
+                );
+            }
+            by_run.push((run.tier, rows));
+        }
+        by_run
+    }
+
+    /// Writes the file's bytes to a new span object of its chain, and
+    /// returns that object's extent.
+    async fn span_object(&self) -> ContentExtent {
+        let object = ExtentObject::Span {
+            object_id: SpanObjectId::generate(),
+        };
+        let key = chain_object_key(
+            &pool_id(&self.store).await,
+            &self.content_ref.content_id,
+            &object,
+        );
+        let written = self
+            .store
+            .inner()
+            .put_immutable_verified(&key, Bytes::copy_from_slice(&self.bytes))
+            .await
+            .expect("write the span object");
+        ContentExtent {
+            content_id: self.content_ref.content_id.clone(),
+            object,
+            object_bytes: self.bytes.len() as u64,
+            object_checksum: written.checksum.expect("the store records a checksum"),
+            offset: 0,
+            length: self.bytes.len() as u64,
+        }
+    }
+}
+
+const LAYOUTS: MetadataFamilyGroup = MetadataFamilyGroup::ContentLayouts;
+
+/// Checks that reads of a chain stay correct across the compactions that
+/// drop its bytes rows. The chain gets a 9-byte row with a layout of rows
+/// alone, then a row of the rest with a longer layout of rows alone, in two
+/// runs, and then a layout of one span object that stores every byte, in a
+/// third run. A base compaction that leaves out the newest run keeps both
+/// rows, and a base compaction of every run drops them and keeps the
+/// object's layout. A shorter reference to the chain reads correctly at
+/// every step too.
+#[tokio::test]
+async fn reads_stay_correct_while_compactions_drop_the_rows_an_object_stores() {
+    // Two later commits put the head at sequence 3, so the longer layout of
+    // rows (at 2) and the object's layout (at 3) are both newer than the
+    // fold's layout of the file (at 1).
+    let file = rows_file_after_commits(b"rows that an object stores later", 2).await;
+    assert_eq!(file.head_seq, CommitSeq(3));
+    let size = file.bytes.len() as u64;
+    let cut = 9;
+    let first_layout = file.layout(vec![], cut);
+    let first_row = file.row(0, file.part(0, cut));
+    let rows_layout = file.layout_at(vec![], size, CommitSeq(2));
+    let second_row = file.row(cut, file.part(cut, size));
+    let ranges = [
+        (0, size),
+        (0, cut),
+        (cut - 2, cut + 3),
+        (cut, size),
+        (size - 1, size),
+    ];
+    let shorter_bytes = file.part(0, cut + 4).to_vec();
+    let shorter = ContentRef::blob_v1(
+        file.content_ref.content_id.clone(),
+        &shorter_bytes,
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    );
+    let assert_shorter_reads = async || {
+        let read = file
+            .engine()
+            .read_content_ref(&shorter, u64::MAX, &file.context().await)
+            .await
+            .expect("read the shorter reference");
+        assert_eq!(read, shorter_bytes);
+    };
+
+    file.publish_runs(vec![
+        vec![first_layout, first_row.clone()],
+        vec![rows_layout.clone(), second_row.clone()],
+    ])
+    .await;
+    file.store.reset();
+    file.assert_reads(&ranges).await;
+    assert_shorter_reads().await;
+    assert!(!read_content(&file.store), "the rows serve every read");
+
+    let object_layout = file.layout(vec![file.span_object().await], 0);
+    file.publish_runs(vec![vec![object_layout.clone()]]).await;
+    let check_object_reads = async || {
+        assert_eq!(file.greatest_layout().await.rows_bytes, 0);
+        file.store.reset();
+        file.assert_read_bytes(&ranges).await;
+        assert_shorter_reads().await;
+        assert!(read_content(&file.store), "the object serves every read");
+    };
+    check_object_reads().await;
+
+    // The fold's run is the group's oldest, then the two runs of rows, then
+    // the object's run.
+    assert_eq!(file.layout_group_runs().await.1.len(), 4);
+    file.compact_oldest_layout_runs(3).await;
+    assert_eq!(
+        file.chain_rows_by_layout_run().await,
+        vec![
+            (RunTier::Base, vec![rows_layout, first_row, second_row]),
+            (RunTier::Delta, vec![object_layout.clone()]),
+        ]
+    );
+    check_object_reads().await;
+
+    file.compact_oldest_layout_runs(2).await;
+    assert_eq!(
+        file.chain_rows_by_layout_run().await,
+        vec![(RunTier::Base, vec![object_layout])]
+    );
+    check_object_reads().await;
 }
