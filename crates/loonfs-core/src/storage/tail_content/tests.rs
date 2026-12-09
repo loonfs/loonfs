@@ -373,6 +373,7 @@ async fn a_creators_fold_combines_shared_extents_that_take_their_whole_objects()
                     &layout,
                     tail.content(&reference).as_ref(),
                     &reference,
+                    CombinePolicy::OwnExtents,
                 )
                 .await
                 .expect("validation's write"),
@@ -1054,6 +1055,7 @@ async fn validation_materialization_holds_a_write_permit() {
         &layout,
         content.as_ref(),
         &reference,
+        CombinePolicy::OwnExtents,
     );
     let check = async {
         store.wait_until_blocked().await;
@@ -1092,7 +1094,13 @@ async fn another_members_chain_keeps_its_creator_and_its_extents() {
             };
             store.reset();
             let written = if validation {
-                materialize_content_layout(content_writes, &layout, Some(&content), &reference)
+                materialize_content_layout(
+                    content_writes,
+                    &layout,
+                    Some(&content),
+                    &reference,
+                    CombinePolicy::OwnExtents,
+                )
                     .await
                     .expect("validation's write")
             } else {
