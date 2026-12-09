@@ -653,3 +653,94 @@ async fn a_download_writes_the_inline_extent_to_one_object() {
         assert_eq!(denied.attempts(), 1, "{case}");
     }
 }
+
+/// Checks that a direct download in the chain's creator writes only the
+/// bytes that no object stores, and combines none of the layout's extents,
+/// even where the doubling rule would merge the chain's last own extent into
+/// the new object: no layout lists the download's object, so a merge would
+/// copy the same extents again at every download. The chain is a 10-byte
+/// object that a fold wrote, followed by 10 more bytes, which are an inline
+/// extent or pending pieces. Each of two downloads writes one 10-byte object
+/// of those bytes, and the download's ranges list the first object as the
+/// layout lists it. When a copy's validation has already combined the object
+/// and the pending pieces into a 20-byte object that the copy's layout lists,
+/// the download takes the pieces' bytes from that object and writes nothing,
+/// where a write that combines own extents would copy the 20 bytes again.
+#[tokio::test]
+async fn a_download_writes_only_the_bytes_that_no_object_stores() {
+    let bytes = b"0123456789abcdefghij";
+    for case in ["inline extent", "pending pieces", "pending pieces after a copy"] {
+        let base = inline_file(&bytes[..10]).await;
+        let earlier = base.greatest_layout().await.extents;
+        let file = if case == "inline extent" {
+            base.append_and_fold("append", &bytes[10..], FoldTo::InlineExtent)
+                .await
+        } else {
+            let mut engine = base.commit_engine().await;
+            base.commit(&mut engine, "append", append(&base.path, &bytes[10..]))
+                .await;
+            if case == "pending pieces after a copy" {
+                base.commit(&mut engine, "copy", copy(&base.path, "/copy"))
+                    .await;
+            }
+            base.at_revision(base.revision_no.0 + 1, bytes)
+        };
+        assert_eq!(earlier.len(), 1, "{case}: {earlier:?}");
+        let pool_id = pool_id(&file.store).await;
+        for download in ["first", "second"] {
+            let access = ReadAccess::live(Authorizer::Service);
+            let content_writes = crate::test_support::content_writes();
+            let namespace = crate::test_support::namespace_store(&file.store, &file.namespace_id);
+            let view = namespace.load_current_metadata_view().await.expect("view");
+            file.store.reset();
+            let target = view
+                .direct_download_target(&file.path, None, 0, &access, &content_writes)
+                .await
+                .expect(case);
+            let keys = file.written_content_keys();
+            if case == "pending pieces after a copy" {
+                assert_eq!(keys, Vec::<String>::new(), "{case}, {download}");
+                let copied = file.greatest_layout().await.extents;
+                assert_eq!(copied.len(), 1, "{case}: {copied:?}");
+                assert_eq!(copied[0].length, 20, "{case}: {copied:?}");
+                let expected: Vec<_> = copied
+                    .iter()
+                    .map(|extent| ObjectRange {
+                        object_key: extent_object_key(&pool_id, extent),
+                        object_start: extent.offset,
+                        length: extent.length,
+                    })
+                    .collect();
+                assert_eq!(target.ranges, expected, "{case}, {download}");
+                continue;
+            }
+            let [key] = keys.as_slice() else {
+                panic!("{case}, {download}: expected one content write, got {keys:?}");
+            };
+            assert_eq!(
+                file.store
+                    .get(key, None)
+                    .await
+                    .expect("get the object")
+                    .expect("the object")
+                    .as_ref(),
+                &bytes[10..],
+                "{case}, {download}"
+            );
+            let mut expected: Vec<_> = earlier
+                .iter()
+                .map(|extent| ObjectRange {
+                    object_key: extent_object_key(&pool_id, extent),
+                    object_start: extent.offset,
+                    length: extent.length,
+                })
+                .collect();
+            expected.push(ObjectRange {
+                object_key: key.clone(),
+                object_start: 0,
+                length: 10,
+            });
+            assert_eq!(target.ranges, expected, "{case}, {download}");
+        }
+    }
+}

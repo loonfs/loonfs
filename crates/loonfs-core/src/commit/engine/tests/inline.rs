@@ -270,6 +270,7 @@ async fn commit_piece(
                 &view.metadata_view(),
                 content.as_ref(),
                 &base,
+                crate::storage::tail_content::CombinePolicy::OwnExtents,
             )
             .await
             .expect("base layout"),
