@@ -28,6 +28,7 @@ fn shared_layout(namespace_id: &NamespaceId, index: usize) -> ContentLayoutRecor
         committed_seq: CommitSeq(1),
         layout: ContentLayout {
             creator_namespace_id: namespace_id.clone(),
+            rows_bytes: 0,
             extents: [base_id, content_id]
                 .into_iter()
                 .map(|content_id| ContentExtent {
@@ -250,6 +251,7 @@ async fn a_false_match_of_an_extent_filter_stays_until_no_root_lists_its_segment
         committed_seq: CommitSeq(1),
         layout: ContentLayout {
             creator_namespace_id: namespace_id.clone(),
+            rows_bytes: 0,
             extents: (0..25)
                 .map(|object| ContentExtent {
                     content_id: ContentId::parse(format!("con_3{:025}", chain * 25 + object))
@@ -335,6 +337,7 @@ async fn an_extent_of_a_superseded_layout_row_stays_until_no_root_lists_its_segm
         committed_seq: CommitSeq(committed_seq),
         layout: ContentLayout {
             creator_namespace_id: namespace_id.clone(),
+            rows_bytes: 0,
             extents: vec![ContentExtent {
                 content_id: chain.clone(),
                 object,

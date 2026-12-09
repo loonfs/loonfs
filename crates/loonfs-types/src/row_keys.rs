@@ -19,6 +19,7 @@ impl MetadataRowFamily {
             Self::CommitReceipts => lookup_keys::COMMIT_RECEIPT_ROW_PREFIX,
             Self::Commits => lookup_keys::COMMIT_ROW_PREFIX,
             Self::ContentLayouts => lookup_keys::CONTENT_LAYOUT_ROW_PREFIX,
+            Self::ChainBytes => lookup_keys::CHAIN_BYTES_ROW_PREFIX,
             Self::AttributesRevisions => lookup_keys::ATTRIBUTES_REVISION_ROW_PREFIX,
             Self::AccessRevisions => lookup_keys::ACCESS_REVISION_ROW_PREFIX,
             Self::Merges => lookup_keys::MERGE_ROW_PREFIX,
@@ -63,6 +64,7 @@ impl MetadataRow {
             Self::Commit(_) => MetadataRowFamily::Commits,
             Self::Merge(_) => MetadataRowFamily::Merges,
             Self::ContentLayout(_) => MetadataRowFamily::ContentLayouts,
+            Self::ChainBytes(_) => MetadataRowFamily::ChainBytes,
             Self::AttributesRevision(_) => MetadataRowFamily::AttributesRevisions,
             Self::AccessRevision(_) => MetadataRowFamily::AccessRevisions,
         })
@@ -98,6 +100,7 @@ impl MetadataRow {
                 | MetadataRowFamily::CommitReceipts
                 | MetadataRowFamily::Commits
                 | MetadataRowFamily::ContentLayouts
+                | MetadataRowFamily::ChainBytes
                 | MetadataRowFamily::AttributesRevisions
                 | MetadataRowFamily::AccessRevisions
                 | MetadataRowFamily::Merges => None,
@@ -131,6 +134,9 @@ impl MetadataRow {
                 record.size_bytes,
                 record.committed_seq,
             ),
+            Self::ChainBytes(record) => {
+                lookup_keys::chain_bytes_row_key(&record.content_id, record.offset)
+            }
             Self::AttributesRevision(record) => lookup_keys::attributes_row_key(
                 record.inode_id,
                 record.attributes_revision_no,
@@ -165,6 +171,7 @@ impl MetadataRow {
                 | MetadataRowFamily::CommitReceipts
                 | MetadataRowFamily::Commits
                 | MetadataRowFamily::ContentLayouts
+                | MetadataRowFamily::ChainBytes
                 | MetadataRowFamily::AttributesRevisions
                 | MetadataRowFamily::AccessRevisions
                 | MetadataRowFamily::Merges => None,
@@ -179,6 +186,7 @@ impl MetadataRow {
             Self::Commit(_) => self.row_key_for_family(family),
             Self::Merge(record) => lookup_keys::merge_probe(&record.source_namespace_id),
             Self::ContentLayout(record) => lookup_keys::content_layout_probe(&record.content_id),
+            Self::ChainBytes(record) => lookup_keys::chain_bytes_probe(&record.content_id),
             Self::AttributesRevision(record) => lookup_keys::attributes_probe(record.inode_id),
             Self::AccessRevision(record) => lookup_keys::access_probe(record.inode_id),
         }
@@ -230,6 +238,7 @@ pub mod lookup_keys {
     pub(super) const DIRENTRY_BINDING_BY_CHILD_ROW_PREFIX: &str = "direntry-binding-by-child-";
     pub(super) const TOMBSTONE_ROW_PREFIX: &str = "tombstone-";
     pub(super) const CONTENT_LAYOUT_ROW_PREFIX: &str = "content-layout-";
+    pub(super) const CHAIN_BYTES_ROW_PREFIX: &str = "chain-bytes-";
     pub(super) const COMMIT_RECEIPT_ROW_PREFIX: &str = "commit-receipt-";
     pub(super) const ATTRIBUTES_REVISION_ROW_PREFIX: &str = "attributes-revision-";
     pub(super) const ACCESS_REVISION_ROW_PREFIX: &str = "access-revision-";
@@ -459,6 +468,21 @@ pub mod lookup_keys {
         )
     }
 
+    /// Builds the Bloom filter probe for one chain's bytes rows.
+    pub fn chain_bytes_probe(content_id: &ContentId) -> String {
+        format!("{CHAIN_BYTES_ROW_PREFIX}{}", content_id.body())
+    }
+
+    /// Builds the prefix for one chain's bytes rows, in offset order.
+    pub fn chain_bytes_prefix(content_id: &ContentId) -> String {
+        format!("{}-", chain_bytes_probe(content_id))
+    }
+
+    /// Builds a bytes row key, which orders one chain's rows by offset.
+    pub(super) fn chain_bytes_row_key(content_id: &ContentId, offset: u64) -> String {
+        format!("{}{offset:020}", chain_bytes_prefix(content_id))
+    }
+
     /// Builds the Bloom filter probe for one commit ID.
     pub fn commit_receipt_probe(commit_id: &CommitId) -> String {
         format!(
@@ -597,10 +621,10 @@ pub mod lookup_keys {
 mod tests {
     use super::lookup_keys;
     use crate::metadata_rows::{
-        AccessRevisionRecord, AttributesRevisionRecord, CommitReceiptRecord, ContentLayoutRecord,
-        DeletedBinding, DirentryBindingRecord, DirentryBindingState, InodeRecord, MergeIndexRecord,
-        MetadataRow, MetadataRowFamily, RevisionRecord, SubtreeTombstoneRecord, TombstoneRowAction,
-        TrashRecord, TrashRowAction,
+        AccessRevisionRecord, AttributesRevisionRecord, ChainBytesRecord, CommitReceiptRecord,
+        ContentLayoutRecord, DeletedBinding, DirentryBindingRecord, DirentryBindingState,
+        InodeRecord, MergeIndexRecord, MetadataRow, MetadataRowFamily, RevisionRecord,
+        SubtreeTombstoneRecord, TombstoneRowAction, TrashRecord, TrashRowAction,
     };
     use crate::{CommitId, CommitSeq, InodeId, NameKey, NamespaceId};
 
@@ -862,6 +886,51 @@ mod tests {
         );
     }
 
+    fn chain_bytes_row(offset: u64, bytes: Vec<u8>) -> ChainBytesRecord {
+        ChainBytesRecord {
+            content_id: crate::ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff")
+                .expect("content id"),
+            offset,
+            committed_seq: CommitSeq(12),
+            bytes,
+        }
+    }
+
+    /// Checks that one chain's bytes rows share a prefix and a filter key,
+    /// and sort by offset in number order.
+    #[test]
+    fn chain_bytes_rows_sort_one_chains_rows_by_offset() {
+        let row = MetadataRow::ChainBytes(chain_bytes_row(9, b"nine".to_vec()));
+        assert_eq!(
+            row.row_key(),
+            "chain-bytes-014d2pf2dbsqqg28t5cy4tqkff-00000000000000000009"
+        );
+        assert_eq!(
+            row.filter_key_for_family(MetadataRowFamily::ChainBytes),
+            "chain-bytes-014d2pf2dbsqqg28t5cy4tqkff"
+        );
+        let content_id =
+            crate::ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff").expect("content id");
+        assert_eq!(
+            row.filter_key_for_family(MetadataRowFamily::ChainBytes),
+            lookup_keys::chain_bytes_probe(&content_id)
+        );
+        let mut keys = [10, u64::MAX, 9, 0, 100].map(|offset| {
+            (
+                MetadataRow::ChainBytes(chain_bytes_row(offset, vec![])).row_key(),
+                offset,
+            )
+        });
+        keys.sort();
+        assert_eq!(
+            keys.iter().map(|(_, offset)| *offset).collect::<Vec<_>>(),
+            [0, 9, 10, 100, u64::MAX]
+        );
+        assert!(keys
+            .iter()
+            .all(|(key, _)| key.starts_with(&lookup_keys::chain_bytes_prefix(&content_id))));
+    }
+
     fn merge_row(source: &str, committed_seq: u64) -> MergeIndexRecord {
         let source_namespace_id = NamespaceId::parse(source).expect("namespace");
         MergeIndexRecord {
@@ -931,7 +1000,7 @@ mod tests {
                 crate::ChecksumAlgorithm::Crc64nvme,
             ),
         });
-        let rows: [(MetadataRowFamily, MetadataRow); 10] = [
+        let rows: [(MetadataRowFamily, MetadataRow); 11] = [
             (
                 MetadataRowFamily::Inodes,
                 MetadataRow::Inode(InodeRecord {
@@ -964,8 +1033,13 @@ mod tests {
                             offset: 0,
                             length: 5,
                         }],
+                        rows_bytes: 0,
                     },
                 }),
+            ),
+            (
+                MetadataRowFamily::ChainBytes,
+                MetadataRow::ChainBytes(chain_bytes_row(12, b"bytes".to_vec())),
             ),
             (
                 MetadataRowFamily::Tombstones,

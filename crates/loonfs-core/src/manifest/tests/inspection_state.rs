@@ -258,6 +258,17 @@ pub(crate) fn append_rows_to_metadata(
             MetadataRowFamily::ContentLayouts => metadata_state.push_content_layout(
                 row_decode::content_layout_from_manifest_row(row.clone()).map_err(mismatch)?,
             ),
+            // Metadata state stores no bytes rows, so the check is the row's
+            // kind alone.
+            MetadataRowFamily::ChainBytes => {
+                if !matches!(row, MetadataRow::ChainBytes(_)) {
+                    return Err(ManifestLoadError::SegmentRowKindMismatch {
+                        object_key: object_key.to_owned(),
+                        family,
+                        row_kind: manifest_row_kind(row).to_owned(),
+                    });
+                }
+            }
             MetadataRowFamily::CommitReceipts => metadata_state.push_commit_receipt(
                 row_decode::commit_receipt_from_manifest_row(row.clone()).map_err(mismatch)?,
             ),

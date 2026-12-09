@@ -302,7 +302,8 @@ fn row_inodes(row: &MetadataRow) -> Vec<InodeId> {
         MetadataRow::CommitReceipt(_)
         | MetadataRow::Commit(_)
         | MetadataRow::Merge(_)
-        | MetadataRow::ContentLayout(_) => Vec::new(),
+        | MetadataRow::ContentLayout(_)
+        | MetadataRow::ChainBytes(_) => Vec::new(),
     }
 }
 

@@ -70,7 +70,8 @@ impl KeptInodeFilter {
             | MetadataRow::CommitReceipt(_)
             | MetadataRow::Commit(_)
             | MetadataRow::Merge(_)
-            | MetadataRow::ContentLayout(_) => return true,
+            | MetadataRow::ContentLayout(_)
+            | MetadataRow::ChainBytes(_) => return true,
         };
         filter.may_contain(&filter_key(inode_id))
     }

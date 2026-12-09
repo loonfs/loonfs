@@ -385,6 +385,7 @@ fn validate_run_index_parity(
                 | MetadataRowFamily::Tombstones
                 | MetadataRowFamily::Trash
                 | MetadataRowFamily::ContentLayouts
+                | MetadataRowFamily::ChainBytes
                 | MetadataRowFamily::AttributesRevisions
                 | MetadataRowFamily::AccessRevisions
                 | MetadataRowFamily::Merges => {}

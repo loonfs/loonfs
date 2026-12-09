@@ -1,6 +1,7 @@
 //! Ordered immutable objects that store a content chain.
 
-use crate::{Checksum, ContentId, NamespaceId, SpanObjectId};
+use crate::wal::MAX_WAL_INLINE_CONTENT_BYTES;
+use crate::{u64_from_usize, Checksum, ContentId, NamespaceId, SpanObjectId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -43,8 +44,9 @@ pub struct ContentExtent {
     pub length: u64,
 }
 
-/// Objects in order from the first byte of a chain, and the namespace that
-/// created the chain.
+/// Objects in order from the first byte of a chain, the bytes after them
+/// that are in the chain's bytes rows, and the namespace that created the
+/// chain.
 ///
 /// See [metadata rows](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a6-metadata-rows-and-row-keys).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -54,8 +56,12 @@ pub struct ContentLayout {
     /// namespace that extends the chain in place. Every layout of one chain
     /// records the same creator.
     pub creator_namespace_id: NamespaceId,
-    /// Consecutive runs of chain bytes.
+    /// Consecutive runs of chain bytes stored in objects.
     pub extents: Vec<ContentExtent>,
+    /// The number of bytes at the end of the layout, after the extents, that
+    /// are in the chain's own bytes rows at the same offsets in the chain.
+    /// It's 0 when the extents cover the whole layout.
+    pub rows_bytes: u64,
 }
 
 /// A layout that cannot describe the expected chain size.
@@ -68,32 +74,50 @@ pub struct ContentLayoutError {
 }
 
 impl ContentLayout {
-    /// Returns the total length covered by the extents.
+    /// Returns the total length of the layout: the extents' lengths plus
+    /// `rows_bytes`.
     pub fn size_bytes(&self) -> u64 {
-        self.extents.iter().map(|extent| extent.length).sum()
+        self.extents_bytes().saturating_add(self.rows_bytes)
     }
 
-    /// Checks coverage and object bounds. The creator and each content ID
-    /// are valid by construction, because their types parse every value.
+    /// Returns the total length of the extents, which is the chain offset
+    /// where the bytes in rows start.
+    pub fn extents_bytes(&self) -> u64 {
+        // A decoded layout that `validate` hasn't checked yet can overflow.
+        // The sum saturates there, so that `validate` rejects the layout.
+        self.extents
+            .iter()
+            .fold(0, |length, extent| length.saturating_add(extent.length))
+    }
+
+    /// Checks coverage, object bounds, and the bound on `rows_bytes`. The
+    /// creator and each content ID are valid by construction, because their
+    /// types parse every value.
     pub fn validate(&self, size_bytes: u64) -> Result<(), ContentLayoutError> {
         let invalid = |reason| ContentLayoutError { reason };
-        if size_bytes == 0
-            && !matches!(
-                self.extents.as_slice(),
-                [ContentExtent {
-                    object: ExtentObject::Whole {},
-                    object_bytes: 0,
-                    offset: 0,
-                    length: 0,
-                    ..
-                }]
-            )
-        {
+        if self.rows_bytes > u64_from_usize(MAX_WAL_INLINE_CONTENT_BYTES) {
             return Err(invalid(
-                "zero bytes require one empty whole object, taken from offset 0",
+                "`rows_bytes` exceeds `MAX_WAL_INLINE_CONTENT_BYTES`",
             ));
         }
-        let mut length = 0_u64;
+        if size_bytes == 0
+            && (self.rows_bytes != 0
+                || !matches!(
+                    self.extents.as_slice(),
+                    [ContentExtent {
+                        object: ExtentObject::Whole {},
+                        object_bytes: 0,
+                        offset: 0,
+                        length: 0,
+                        ..
+                    }]
+                ))
+        {
+            return Err(invalid(
+                "zero bytes require one empty whole object, taken from offset 0, and no rows",
+            ));
+        }
+        let mut length = self.rows_bytes;
         for extent in &self.extents {
             if size_bytes > 0 && extent.length == 0 {
                 return Err(invalid("extent lengths must be positive"));
@@ -110,7 +134,9 @@ impl ContentLayout {
                 .ok_or_else(|| invalid("layout length overflows"))?;
         }
         if length != size_bytes {
-            return Err(invalid("extent lengths must equal the chain size"));
+            return Err(invalid(
+                "extent lengths plus `rows_bytes` must equal the chain size",
+            ));
         }
         Ok(())
     }
@@ -145,6 +171,7 @@ mod tests {
         let creator = NamespaceId::parse("creator").expect("namespace");
         let layout = ContentLayout {
             creator_namespace_id: creator.clone(),
+            rows_bytes: 0,
             extents: vec![whole.clone(), span.clone()],
         };
         assert_eq!(layout.size_bytes(), 15);
@@ -157,12 +184,14 @@ mod tests {
             .expect_err("a size above the layout length should be rejected");
         ContentLayout {
             creator_namespace_id: creator.clone(),
+            rows_bytes: 0,
             extents: vec![],
         }
         .validate(0)
         .expect_err("an empty layout should be rejected");
         assert!(ContentLayout {
             creator_namespace_id: creator.clone(),
+            rows_bytes: 0,
             extents: vec![ContentExtent {
                 object_bytes: 0,
                 length: 0,
@@ -173,6 +202,7 @@ mod tests {
         .is_ok());
         ContentLayout {
             creator_namespace_id: creator.clone(),
+            rows_bytes: 0,
             extents: vec![ContentExtent {
                 object_bytes: 9,
                 offset: 5,
@@ -190,6 +220,7 @@ mod tests {
         ] {
             ContentLayout {
                 creator_namespace_id: creator.clone(),
+                rows_bytes: 0,
                 extents: vec![ContentExtent {
                     object,
                     object_bytes,
@@ -202,6 +233,7 @@ mod tests {
         }
         assert!(ContentLayout {
             creator_namespace_id: creator.clone(),
+            rows_bytes: 0,
             extents: vec![ContentExtent {
                 length: 3,
                 ..span.clone()
@@ -211,6 +243,7 @@ mod tests {
         .is_ok());
         ContentLayout {
             creator_namespace_id: creator.clone(),
+            rows_bytes: 0,
             extents: vec![ContentExtent {
                 offset: 4,
                 length: 2,
@@ -221,6 +254,7 @@ mod tests {
         .expect_err("a first extent that does not start at offset 0 should be rejected");
         assert!(ContentLayout {
             creator_namespace_id: creator.clone(),
+            rows_bytes: 0,
             extents: vec![ContentExtent {
                 offset: 1,
                 length: 2,
@@ -231,6 +265,7 @@ mod tests {
         .is_ok());
         ContentLayout {
             creator_namespace_id: creator.clone(),
+            rows_bytes: 0,
             extents: vec![
                 ContentExtent {
                     object_bytes: u64::MAX,
@@ -242,5 +277,75 @@ mod tests {
         }
         .validate(9)
         .expect_err("an overflowing layout should be rejected");
+    }
+
+    #[test]
+    fn a_layout_can_end_in_rows_up_to_the_inline_piece_bound() {
+        let whole = ContentExtent {
+            content_id: ContentId::parse("con_014d2pf2dbsqqg28t5cy4tqkff").expect("content"),
+            object: ExtentObject::Whole {},
+            object_bytes: 10,
+            object_checksum: Checksum::crc64nvme(b"0123456789"),
+            offset: 0,
+            length: 10,
+        };
+        let layout = |extents: Vec<ContentExtent>, rows_bytes| ContentLayout {
+            creator_namespace_id: NamespaceId::parse("creator").expect("namespace"),
+            extents,
+            rows_bytes,
+        };
+        let max_rows_bytes = u64_from_usize(MAX_WAL_INLINE_CONTENT_BYTES);
+
+        let rows_alone = layout(vec![], 900);
+        assert_eq!(rows_alone.extents_bytes(), 0);
+        assert_eq!(rows_alone.size_bytes(), 900);
+        rows_alone.validate(900).expect("a layout of rows alone");
+
+        let extents_then_rows = layout(vec![whole.clone()], 2_048);
+        assert_eq!(extents_then_rows.extents_bytes(), 10);
+        assert_eq!(extents_then_rows.size_bytes(), 2_058);
+        extents_then_rows
+            .validate(2_058)
+            .expect("an object extent followed by rows");
+        layout(vec![], max_rows_bytes)
+            .validate(max_rows_bytes)
+            .expect("rows at the bound");
+
+        for (layout, size_bytes, reason) in [
+            (
+                layout(vec![], max_rows_bytes + 1),
+                max_rows_bytes + 1,
+                "rows over the bound",
+            ),
+            (
+                layout(
+                    vec![ContentExtent {
+                        object_bytes: 0,
+                        length: 0,
+                        ..whole.clone()
+                    }],
+                    5,
+                ),
+                0,
+                "a zero-byte layout with rows",
+            ),
+            (layout(vec![], 5), 0, "a zero-byte layout of rows alone"),
+            (
+                layout(vec![whole.clone()], 5),
+                14,
+                "a size below the extents plus rows",
+            ),
+            (
+                layout(vec![whole], 5),
+                16,
+                "a size above the extents plus rows",
+            ),
+        ] {
+            std::assert_matches!(
+                layout.validate(size_bytes),
+                Err(ContentLayoutError { .. }),
+                "{reason} should be rejected"
+            );
+        }
     }
 }

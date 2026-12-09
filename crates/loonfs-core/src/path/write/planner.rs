@@ -1154,6 +1154,7 @@ mod tests {
         let checksum = loonfs_types::Checksum::crc64nvme(b"content-max");
         let layout = loonfs_types::ContentLayout {
             creator_namespace_id: namespace_id.clone(),
+            rows_bytes: 0,
             extents: vec![loonfs_types::ContentExtent {
                 content_id: content_id.clone(),
                 object: loonfs_types::ExtentObject::Whole {},

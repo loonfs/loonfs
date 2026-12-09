@@ -40,6 +40,9 @@ pub enum MetadataRowFamily {
     Commits,
     /// Lists the objects that store each chain.
     ContentLayouts,
+    /// Stores ranges of chain bytes that a layout's rows extent refers to,
+    /// in offset order within each chain.
+    ChainBytes,
     /// Stores inode attribute revisions newest-first.
     ///
     /// Attributes are read only in this order, so the family has no secondary
@@ -58,7 +61,7 @@ pub enum MetadataRowFamily {
 
 impl MetadataRowFamily {
     /// Every row family in serialized declaration order.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Inodes,
         Self::DirentryBindings,
         Self::DirentryBindingsByChild,
@@ -68,6 +71,7 @@ impl MetadataRowFamily {
         Self::CommitReceipts,
         Self::Commits,
         Self::ContentLayouts,
+        Self::ChainBytes,
         Self::AttributesRevisions,
         Self::AccessRevisions,
         Self::Merges,
@@ -85,6 +89,7 @@ impl MetadataRowFamily {
             Self::CommitReceipts => "commit_receipts",
             Self::Commits => "commits",
             Self::ContentLayouts => "content_layouts",
+            Self::ChainBytes => "chain_bytes",
             Self::AttributesRevisions => "attributes_revisions",
             Self::AccessRevisions => "access_revisions",
             Self::Merges => "merges",
@@ -110,7 +115,7 @@ pub enum MetadataFamilyGroup {
     /// Commit records and their idempotency receipts, one row each per
     /// commit, and the merge index, one row per merge.
     Commits,
-    /// Lists the objects that store each chain.
+    /// Each chain's layouts, and the bytes rows that the layouts refer to.
     ContentLayouts,
     /// Attributes.
     AttributesRevisions,
@@ -163,7 +168,10 @@ impl MetadataFamilyGroup {
                 MetadataRowFamily::CommitReceipts,
                 MetadataRowFamily::Merges,
             ],
-            Self::ContentLayouts => &[MetadataRowFamily::ContentLayouts],
+            Self::ContentLayouts => &[
+                MetadataRowFamily::ContentLayouts,
+                MetadataRowFamily::ChainBytes,
+            ],
             Self::AttributesRevisions => &[MetadataRowFamily::AttributesRevisions],
             Self::AccessRevisions => &[MetadataRowFamily::AccessRevisions],
         }
@@ -203,6 +211,9 @@ pub enum MetadataRow {
     Merge(MergeIndexRecord),
     /// Lists the objects that store one chain as of a fold or commit.
     ContentLayout(ContentLayoutRecord),
+    /// Stores one range of a chain's bytes, which the rows extent of a
+    /// layout of the same chain refers to.
+    ChainBytes(ChainBytesRecord),
     /// Publishes one inode's complete attribute map at one revision.
     ///
     /// The row is whole state, not a change: a reader takes the newest row
@@ -423,10 +434,30 @@ pub struct ContentLayoutRecord {
     pub content_id: ContentId,
     /// Newest commit whose bytes the layout covers.
     pub committed_seq: CommitSeq,
-    /// Total length covered by the extents.
+    /// Total length covered by the layout, which is its extents' lengths
+    /// plus its `rows_bytes`.
     pub size_bytes: u64,
-    /// Objects in chain order, and the chain's creator.
+    /// Objects in chain order, the bytes after them in rows, and the
+    /// chain's creator.
     pub layout: crate::ContentLayout,
+}
+
+/// One range of a chain's bytes, stored as a metadata row.
+///
+/// See [metadata rows and row keys](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a6-metadata-rows-and-row-keys).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainBytesRecord {
+    /// Chain whose bytes the row stores.
+    pub content_id: ContentId,
+    /// Where the row's bytes start in the chain.
+    pub offset: u64,
+    /// Newest commit whose bytes the row covers, as recorded in the chain's
+    /// layout row from the same fold.
+    pub committed_seq: CommitSeq,
+    /// The bytes, encoded as a CBOR byte string.
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
 }
 
 /// Indexes one retained commit by the caller's idempotency key.

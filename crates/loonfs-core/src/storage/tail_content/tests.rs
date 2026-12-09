@@ -152,6 +152,7 @@ async fn fixture_of<S: ObjectStore>(
         size_bytes: offset,
         layout: ContentLayout {
             creator_namespace_id: HEAD.namespace_id.clone(),
+            rows_bytes: 0,
             extents: layout_extents,
         },
     });

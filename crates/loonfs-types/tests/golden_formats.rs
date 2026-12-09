@@ -30,9 +30,9 @@ use loonfs_types::format::control::{
 use loonfs_types::format::envelope::EnvelopeCodecError;
 use loonfs_types::format::manifest::{
     decode_namespace_manifest_json, encode_namespace_manifest_json, DeletedBinding, DeltaPosition,
-    ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef, MetadataRow, MetadataRowFamily,
-    MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload, RunTier, TombstoneRowAction,
-    TrashRowAction, METADATA_SEGMENT_FORMAT_VERSION,
+    ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef, MetadataFamilyGroup, MetadataRow,
+    MetadataRowFamily, MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload, RunTier,
+    TombstoneRowAction, TrashRowAction, METADATA_SEGMENT_FORMAT_VERSION,
 };
 use loonfs_types::format::wal::{
     decode_wal_object_envelope_zstd, encode_wal_object_envelope_zstd, ForkRange, MergeRecord,
@@ -327,6 +327,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 content_ref: sample_content_ref(),
                 layout: Some(loonfs_types::ContentLayout {
                     creator_namespace_id: namespace_id(),
+                    rows_bytes: 0,
                     extents: vec![loonfs_types::ContentExtent {
                         content_id: sample_content_ref().content_id,
                         object: loonfs_types::ExtentObject::Whole {},
@@ -390,6 +391,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 content_ref: sample_content_ref(),
                 layout: Some(loonfs_types::ContentLayout {
                     creator_namespace_id: namespace_id(),
+                    rows_bytes: 0,
                     extents: vec![loonfs_types::ContentExtent {
                         content_id: sample_content_ref().content_id,
                         object: loonfs_types::ExtentObject::Whole {},
@@ -521,6 +523,7 @@ fn sample_wal_inline_content_payload() -> WalObjectPayload {
             ),
             layout: Some(loonfs_types::ContentLayout {
                 creator_namespace_id: namespace_id(),
+                rows_bytes: 0,
                 extents: vec![loonfs_types::ContentExtent {
                     content_id: sample_content_ref().content_id,
                     object: loonfs_types::ExtentObject::Whole {},
@@ -1689,11 +1692,47 @@ fn metadata_row_family_wire_tags_are_pinned() {
             "\"commit_receipts\"",
             "\"commits\"",
             "\"content_layouts\"",
+            "\"chain_bytes\"",
             "\"attributes_revisions\"",
             "\"access_revisions\"",
             "\"merges\"",
         ],
         "family tags are durable bytes in every manifest descriptor"
+    );
+}
+
+#[test]
+fn metadata_family_group_members_are_pinned() {
+    let members: Vec<(&str, Vec<&str>)> = MetadataFamilyGroup::ALL
+        .iter()
+        .map(|group| {
+            (
+                group.as_str(),
+                group
+                    .families()
+                    .iter()
+                    .map(|family| family.as_str())
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        members,
+        [
+            (
+                "bindings",
+                vec!["direntry_bindings", "direntry_bindings_by_child"]
+            ),
+            ("file_revisions", vec!["file_revisions"]),
+            ("inodes", vec!["inodes"]),
+            ("tombstones", vec!["tombstones"]),
+            ("trash", vec!["trash"]),
+            ("commits", vec!["commits", "commit_receipts", "merges"]),
+            ("content_layouts", vec!["content_layouts", "chain_bytes"]),
+            ("attributes_revisions", vec!["attributes_revisions"]),
+            ("access_revisions", vec!["access_revisions"]),
+        ],
+        "the format's compaction family groups table lists these members"
     );
 }
 
@@ -2651,6 +2690,7 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
     rows.extend(sample_inode_rows());
     rows.extend(sample_revision_rows());
     rows.extend([sample_tombstone_set_row(), sample_tombstone_revoke_row()]);
+    rows.push(sample_chain_bytes_row());
     rows.sort_by_key(MetadataRow::row_key);
     for row in &rows {
         let key = row.row_key();
@@ -3218,6 +3258,7 @@ fn sample_content_layout_row() -> MetadataRow {
         size_bytes: 12,
         layout: loonfs_types::ContentLayout {
             creator_namespace_id: namespace_id(),
+            rows_bytes: 0,
             extents: vec![
                 loonfs_types::ContentExtent {
                     content_id: reference.content_id.clone(),
@@ -3263,8 +3304,72 @@ fn content_layout_rows_match_golden_bytes_and_lookup_grammar() {
     );
     assert_eq!(
         decode_golden_data_block("sst_block_data_content_layouts.v1.bin").rows,
+        std::slice::from_ref(&row)
+    );
+    let mut without_rows_bytes = row_cbor(&row);
+    cbor_map_of(cbor_entry(&mut without_rows_bytes, "layout"))
+        .retain(|(key, _)| key.as_text() != Some("rows_bytes"));
+    let refusal = assert_row_is_corrupt(&without_rows_bytes, "a layout states its rows bytes");
+    assert!(refusal.contains("missing field `rows_bytes`"), "{refusal}");
+}
+
+fn sample_chain_bytes_row() -> MetadataRow {
+    MetadataRow::ChainBytes(loonfs_types::format::manifest::ChainBytesRecord {
+        content_id: sample_content_ref().content_id,
+        offset: 12,
+        committed_seq: CommitSeq(3),
+        bytes: b"golden tail".to_vec(),
+    })
+}
+
+#[test]
+fn chain_bytes_rows_match_golden_bytes_and_lookup_grammar() {
+    let row = sample_chain_bytes_row();
+    assert_eq!(
+        row.row_key(),
+        format!(
+            "chain-bytes-{}-00000000000000000012",
+            sample_content_ref().content_id.body()
+        )
+    );
+    assert_eq!(
+        row.filter_key_for_family(MetadataRowFamily::ChainBytes),
+        format!("chain-bytes-{}", sample_content_ref().content_id.body())
+    );
+    // The bytes are a CBOR byte string, not an array of integers.
+    assert_matches!(
+        cbor_entry(&mut row_cbor(&row), "bytes"),
+        ciborium::Value::Bytes(bytes) if bytes == b"golden tail"
+    );
+    assert_rows_match_single_block_golden(
+        "sst_block_data_chain_bytes.v1.bin",
+        std::slice::from_ref(&row),
+    );
+    assert_eq!(
+        decode_golden_data_block("sst_block_data_chain_bytes.v1.bin").rows,
         [row]
     );
+}
+
+/// Checks the CBOR size of a bytes row that stores 1 KiB, which estimates
+/// of a fold's segment bytes depend on. With the largest offset and
+/// sequence number, the row's fields other than its bytes add 109 bytes.
+#[test]
+fn a_one_kib_bytes_row_round_trips_in_at_most_1133_bytes() {
+    let MetadataRow::ChainBytes(record) = sample_chain_bytes_row() else {
+        panic!("the sample is a bytes row");
+    };
+    let row = MetadataRow::ChainBytes(loonfs_types::format::manifest::ChainBytesRecord {
+        offset: u64::MAX,
+        committed_seq: CommitSeq(loonfs_types::MAX_PUBLIC_INTEGER),
+        bytes: vec![0xa5; 1024],
+        ..record
+    });
+    let mut encoded = Vec::new();
+    ciborium::ser::into_writer(&row, &mut encoded).expect("encode row");
+    assert_eq!(encoded.len(), 1_133);
+    let decoded: MetadataRow = ciborium::de::from_reader(encoded.as_slice()).expect("decode row");
+    assert_eq!(decoded, row);
 }
 
 #[test]

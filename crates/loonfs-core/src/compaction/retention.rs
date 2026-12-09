@@ -401,11 +401,14 @@ const fn row_cluster(families: &'static [MetadataRowFamily]) -> RetentionCluster
     }
 }
 
-const LAYOUT_CLUSTERS: [RetentionCluster; 1] = [RetentionCluster {
-    families: &[MetadataRowFamily::ContentLayouts],
-    locality: LocalityGrouping::LeadingKeyComponents(1),
-    rule: RetentionRule::FirstPerGroup,
-}];
+const LAYOUT_CLUSTERS: [RetentionCluster; 2] = [
+    RetentionCluster {
+        families: &[MetadataRowFamily::ContentLayouts],
+        locality: LocalityGrouping::LeadingKeyComponents(1),
+        rule: RetentionRule::FirstPerGroup,
+    },
+    row_cluster(&[MetadataRowFamily::ChainBytes]),
+];
 const INODE_CLUSTERS: [RetentionCluster; 1] = [row_cluster(&[MetadataRowFamily::Inodes])];
 const TOMBSTONE_CLUSTERS: [RetentionCluster; 1] = [RetentionCluster {
     families: &[MetadataRowFamily::Tombstones],
@@ -497,6 +500,7 @@ mod tests {
                         offset: 0,
                         length: 1,
                     }],
+                    rows_bytes: 0,
                 },
             })
         };

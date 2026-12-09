@@ -149,6 +149,7 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
             };
             ContentLayout {
                 creator_namespace_id,
+                rows_bytes: 0,
                 extents: location
                     .extents
                     .into_iter()
@@ -252,6 +253,7 @@ pub(crate) async fn write_tail_content<S: ObjectStore + ?Sized, L: LayoutLookup>
         size_bytes: newest.size_bytes,
         layout: ContentLayout {
             creator_namespace_id,
+            rows_bytes: 0,
             extents,
         },
     })

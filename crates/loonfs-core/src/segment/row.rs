@@ -64,6 +64,8 @@ pub(crate) fn manifest_rows_for_family(
             .cloned()
             .map(MetadataRow::ContentLayout)
             .collect::<Vec<_>>(),
+        // No commit writes a bytes row, so metadata state stores none.
+        MetadataRowFamily::ChainBytes => Vec::new(),
         MetadataRowFamily::CommitReceipts => metadata_state
             .commit_receipts()
             .iter()
@@ -143,6 +145,7 @@ pub(crate) fn manifest_row_commit_seq(row: &MetadataRow) -> CommitSeq {
         MetadataRow::Commit(record) => record.committed_seq,
         MetadataRow::Merge(record) => record.committed_seq,
         MetadataRow::ContentLayout(record) => record.committed_seq,
+        MetadataRow::ChainBytes(record) => record.committed_seq,
         MetadataRow::AttributesRevision(record) => record.committed_seq,
         MetadataRow::AccessRevision(record) => record.committed_seq,
     }
@@ -160,6 +163,7 @@ pub(crate) fn manifest_row_kind(row: &MetadataRow) -> &'static str {
         MetadataRow::Commit(_) => "commit",
         MetadataRow::Merge(_) => "merge",
         MetadataRow::ContentLayout(_) => "content_layout",
+        MetadataRow::ChainBytes(_) => "chain_bytes",
         MetadataRow::AttributesRevision(_) => "attributes_revision",
         MetadataRow::AccessRevision(_) => "access_revision",
     }

@@ -17,11 +17,11 @@ use loonfs_types::format::control::{
 };
 use loonfs_types::format::envelope::VerifiedEnvelope;
 use loonfs_types::format::manifest::{
-    AccessRevisionRecord, AttributesRevisionRecord, CommitReceiptRecord, ContentLayoutRecord,
-    DeletedBinding, DirentryBindingRecord, ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef,
-    InodeRecord, MergeIndexRecord, MetadataRow, MetadataRunRef, MetadataSegmentRef,
-    NamespaceManifestEnvelope, NamespaceManifestPayload, RevisionRecord, SubtreeTombstoneRecord,
-    TombstoneRowAction, TrashRecord, TrashRowAction,
+    AccessRevisionRecord, AttributesRevisionRecord, ChainBytesRecord, CommitReceiptRecord,
+    ContentLayoutRecord, DeletedBinding, DirentryBindingRecord, ExtensionEntry, ExtensionRunRef,
+    ExtensionSegmentRef, InodeRecord, MergeIndexRecord, MetadataRow, MetadataRunRef,
+    MetadataSegmentRef, NamespaceManifestEnvelope, NamespaceManifestPayload, RevisionRecord,
+    SubtreeTombstoneRecord, TombstoneRowAction, TrashRecord, TrashRowAction,
 };
 use loonfs_types::format::segment_blocks::{DecodedDataBlock, SegmentFilter, SegmentIndexEntry};
 use loonfs_types::format::wal::{
@@ -481,6 +481,7 @@ impl HeapBytes for MetadataRow {
             MetadataRow::Merge(record) => record.heap_bytes(),
             MetadataRow::Commit(record) => record.heap_bytes(),
             MetadataRow::ContentLayout(record) => record.heap_bytes(),
+            MetadataRow::ChainBytes(record) => record.heap_bytes(),
             MetadataRow::AttributesRevision(record) => record.heap_bytes(),
             MetadataRow::AccessRevision(record) => record.heap_bytes(),
         }
@@ -540,6 +541,12 @@ impl HeapBytes for TrashRecord {
 impl HeapBytes for ContentLayoutRecord {
     fn heap_bytes(&self) -> usize {
         self.content_id.heap_bytes() + self.layout.heap_bytes()
+    }
+}
+
+impl HeapBytes for ChainBytesRecord {
+    fn heap_bytes(&self) -> usize {
+        self.content_id.heap_bytes() + self.bytes.capacity()
     }
 }
 
@@ -865,6 +872,7 @@ mod tests {
         let span_object_id = SpanObjectId::generate();
         let layout = |object: ExtentObject| ContentLayout {
             creator_namespace_id: NamespaceId::parse("main").expect("namespace"),
+            rows_bytes: 0,
             extents: vec![ContentExtent {
                 content_id: content_id.clone(),
                 object,
@@ -894,6 +902,7 @@ mod tests {
         ] {
             let layout = ContentLayout {
                 creator_namespace_id: NamespaceId::parse("main").expect("namespace"),
+                rows_bytes: 0,
                 extents: vec![
                     ContentExtent {
                         content_id: content_id.clone(),

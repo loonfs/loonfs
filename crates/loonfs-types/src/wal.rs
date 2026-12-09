@@ -899,14 +899,15 @@ fn validate_wal_revision_layouts(payload: &WalObjectPayload) -> Result<(), WalCo
                 }
                 return Err(invalid("a reference without pieces requires a layout"));
             };
-            let size_bytes = layout
-                .extents
-                .iter()
-                .try_fold(0_u64, |size, extent| size.checked_add(extent.length))
-                .ok_or_else(|| invalid("layout length overflows"))?;
+            let size_bytes = layout.size_bytes();
             layout
                 .validate(size_bytes)
                 .map_err(|error| invalid(error.reason))?;
+            // A merge commits into a namespace that has none of the fork's
+            // bytes rows.
+            if record.merge.is_some() && layout.rows_bytes > 0 {
+                return Err(invalid("a merge commit's layout can't end in rows"));
+            }
             if size_bytes != first_offset.unwrap_or(content_ref.size_bytes) {
                 return Err(invalid(
                     "layout size must equal the first piece offset or the reference size",

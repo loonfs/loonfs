@@ -159,7 +159,15 @@ Extents are either "own extents" (written for the chain itself) or "shared base 
 
 ### Layout
 
-The ordered list of extents making up a chain's bytes plus its [chain creator](#chain-creator), stored as a metadata row and used by readers to map byte offsets to content objects.
+The ordered list of extents making up a chain's bytes, the length of its [rows extent](#rows-extent) (`rows_bytes`, 0 when it has none), and its [chain creator](#chain-creator), stored as a metadata row and used by readers to map byte offsets to content objects.
+
+### Bytes row
+
+A metadata row that stores one range of a chain's bytes, in the `chain_bytes` [row family](#row-family). The row records the chain's content ID, the offset where the range starts in the chain, and the bytes. A chain's bytes rows sort by offset. For example, a chain can have a 900-byte row at offset 0 and a 100-byte row at offset 900. See [Metadata rows and row keys](format.md#a6-metadata-rows-and-row-keys).
+
+### Rows extent
+
+The part at the end of a [layout](#layout) whose bytes are in [bytes rows](#bytes-row) instead of a content object. A layout records its rows extent as a length (`rows_bytes`). The layout's last `rows_bytes` bytes, which start where its extents end, are in the bytes rows of the layout's own chain, at the same offsets in the chain. For example, a layout of one 200 KiB whole extent with a `rows_bytes` of 2,048 covers 206,848 bytes, and its last 2,048 bytes are in bytes rows. A rows extent is at most 256 KiB (`MAX_WAL_INLINE_CONTENT_BYTES`). See [Content layouts](format.md#content-layouts).
 
 ### Span object
 
@@ -209,7 +217,7 @@ A set of metadata rows sharing one key grammar (such as `file_revisions` or `dir
 
 ### Entity header
 
-A row family storing one immutable row per entity at creation: `inodes` (kind and creation attribution) and `commits` (commit record).
+A row family storing one immutable row per entity at creation: `inodes` (kind and creation attribution), `commits` (commit record), and `chain_bytes` (one range of a chain's bytes).
 
 ### History family
 
@@ -221,7 +229,7 @@ A derived row family indexing facts from another family under an alternate key (
 
 ### Family group
 
-A set of related row families compacted together to keep them consistent (for example, both directory binding indexes form one group, and `commits`, `commit_receipts`, and `merges` form another).
+A set of related row families compacted together to keep them consistent (for example, both directory binding indexes form one group, `commits`, `commit_receipts`, and `merges` form another, and `content_layouts` and `chain_bytes` form a third).
 
 ### Fold
 

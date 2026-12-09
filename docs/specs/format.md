@@ -118,6 +118,8 @@ Every file revision stores one `ContentRef` (only `blob_v1` in version 1): a ran
 
 A "chain" is the byte sequence under one `content_id`. Appends extend a chain, and each `ContentRef` addresses a prefix of it (e.g., revisions 1, 2, and 3 addressing the first 100, 200, and 210 bytes of one chain). Because content objects are immutable, a chain's bytes are listed in chain order by its "layout" as "extents". Each extent records the object's content ID, whether the object is the chain's whole object or a span object, the object's length, the offset and length of the bytes that the extent takes from the object, and the provider's stored whole-object checksum ("object checksum"). Every extent referencing the same object records the same object checksum ([Content verification](#45-content-verification), [WAL records](#a5-wal-records)).
 
+A layout can also end with a "rows extent", whose bytes are in metadata rows instead of an object. A "bytes row" is a metadata row that stores one range of a chain's bytes and records the offset where that range starts in the chain ([Row families](#19-row-families)). A layout records its rows extent as a length (`rows_bytes`). The layout's last `rows_bytes` bytes, which start where its extents end, are in the bytes rows of the layout's own chain, at the same offsets in the chain. For example, a layout that lists one 200 KiB whole extent and has a `rows_bytes` of 2,048 covers the chain's first 206,848 bytes, and its last 2,048 bytes are in bytes rows. A layout whose `rows_bytes` is 0 has no rows extent ([Content layouts](#content-layouts)).
+
 Object keys under the pool prefix:
 
 ```text
@@ -203,15 +205,15 @@ A principal's effective rights on an inode are the union of its grants on the in
 
 ### 1.9 Row families
 
-Metadata is stored across twelve "row families" (one family per [metadata segment](glossary.md#metadata-segment), exact keys in [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Every row is derived deterministically from a single WAL delta or commit record during folding or replay without reading other rows (so folds, replays, and readers always produce identical rows), with two exceptions: the root inode row (synthesized from manifest 1 at seq 0) and fold-written `content_layouts` rows ([Publishing a manifest](#72-publishing-a-manifest)).
+Metadata is stored across thirteen "row families" (one family per [metadata segment](glossary.md#metadata-segment), exact keys in [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Every row is derived deterministically from a single WAL delta or commit record during folding or replay without reading other rows (so folds, replays, and readers always produce identical rows), with two exceptions: the root inode row (synthesized from manifest 1 at seq 0) and fold-written `content_layouts` rows ([Publishing a manifest](#72-publishing-a-manifest)).
 
 Every family falls into one of three categories:
 
-- **Entity header.** One immutable row per entity (`inodes`, `commits`), keyed by entity ID.
+- **Entity header.** One immutable row per entity (`inodes`, `commits`, and `chain_bytes`, whose entity is one range of a chain's bytes), keyed by entity ID.
 - **History family.** Mutable per-entity versions sorted newest first so a read at sequence `N` stops at the first row at or below `N` (especially important in `direntry_bindings` when a file has thousands of rewrites). Keyed by entity ID, optional revision number, and `(committed_seq, delta_index)` (binding families key by edge). Every history row records `committed_seq`, `commit_id`, `committed_by`, and `committed_at_ms`.
 - **Query index.** Alternate lookup key over facts stored elsewhere (`commit_receipts`, `trash`, `content_layouts`, `merges`), recording the target commit sequence (and copying actor/timestamp only where needed).
 
-Denormalized copies (child kind/attribution in bindings, file revision summary in `direntry_bindings`, deletion metadata in `trash`) are permitted only for immutable fields or fields written in the same delta that mutates them, and are never repaired on read. Families sharing the same deltas and retention rules compact together in one [family group](glossary.md#family-group) (the two binding families together, and `commits`, `commit_receipts`, and `merges` together) so one index can never drop rows another still exposes.
+Denormalized copies (child kind/attribution in bindings, file revision summary in `direntry_bindings`, deletion metadata in `trash`) are permitted only for immutable fields or fields written in the same delta that mutates them, and are never repaired on read. Families sharing the same deltas and retention rules compact together in one [family group](glossary.md#family-group) (the two binding families together, `commits`, `commit_receipts`, and `merges` together, and `content_layouts` and `chain_bytes` together) so one index can never drop rows another still exposes.
 
 | Family | Kind | Key starts with | Retention ([10.3](#103-row-retention-during-a-base-compaction)) |
 | --- | --- | --- | --- |
@@ -226,6 +228,7 @@ Denormalized copies (child kind/attribution in bindings, file revision summary i
 | `commit_receipts` | Query index | Commit ID | Floor commit and later |
 | `trash` | Query index | Deletion sequence | Until restored or expired |
 | `content_layouts` | Query index | Content ID | Longest referenced layout |
+| `chain_bytes` | Entity header | Content ID | Every row |
 | `merges` | Query index | Fork's namespace ID | Floor commit and later |
 
 ## 2. Objects and references
@@ -1124,7 +1127,7 @@ For example, suppose the floor is 5, and a writer session at tip 30 commits a re
 
 ### 10.2 Compaction windows
 
-Metadata is compacted by family group. `direntry_bindings` and `direntry_bindings_by_child` form one group because they MUST stay consistent. `commits`, `commit_receipts`, and `merges` form a second group, and the other seven families each form a group of one (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)).
+Metadata is compacted by family group. `direntry_bindings` and `direntry_bindings_by_child` form one group because they MUST stay consistent. `commits`, `commit_receipts`, and `merges` form a second group. `content_layouts` and `chain_bytes` form a third, because a chain's layout rows refer to the chain's bytes rows. The other six families each form a group of one (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)).
 
 A compaction rewrites a contiguous window of a group's runs into one run without skipping any run in the middle.
 
@@ -1175,6 +1178,7 @@ These retention rules apply only when the compaction window includes the group's
 | `trash` | Drop a cancelled `listed` and `removed` pair together, and drop the `listed` row of any deletion at or below the floor. Keep the `listed` row of any deletion above the floor. |
 | `commits`, `commit_receipts`, `merges` | Drop rows strictly below the floor. Keep the row at the floor (the change feed never replays it, and in a fork it's the source's commit at the fork point). |
 | `content_layouts` | Keep the first row for each content ID (longest layout, then newest commit). Drop chains absent from the basis's revision filter. |
+| `chain_bytes` | Keep every row. |
 | `attributes_revisions` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
 | `access_revisions` | For each inode, keep every revision above the floor and the newest revision at or below it, and drop earlier ones. Remove every revision of an inode hidden by an expired deletion. |
 
@@ -1828,11 +1832,12 @@ Delta field details:
 
 #### Revision delta layouts
 
-A revision delta's `layout` records the chain's [creator](#15-file-contents-and-ownership) (the committing namespace for uploads or new chains, or another pool member for copies and restores) and replay copies it verbatim into the `content_layouts` row (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Its presence follows four rules:
+A revision delta's `layout` records the chain's [creator](#15-file-contents-and-ownership) (the committing namespace for uploads or new chains, or another pool member for copies and restores) and replay copies it verbatim into the `content_layouts` row (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Its presence and shape follow five rules:
 
 - `layout` can be omitted only when the commit includes an inline piece at offset 0 for that content ID, or an inline piece appending to a chain that already has a revision in the planning view (which retention protects until the append folds).
 - A commit with an inline piece at offset 0 MUST NOT include `layout`.
-- When present, `layout` MUST validate against its own `size_bytes()`, and its size MUST equal the lowest inline piece offset for that content ID in the commit (or `content_ref.size_bytes` if there are no inline pieces for it). Violations fail with `InvalidWalRevisionLayout`.
+- When present, `layout` MUST validate against its own `size_bytes()` (its extents' lengths plus its `rows_bytes`), and its size MUST equal the lowest inline piece offset for that content ID in the commit (or `content_ref.size_bytes` if there are no inline pieces for it). Violations fail with `InvalidWalRevisionLayout`.
+- In a merge commit, every `layout` MUST have a `rows_bytes` of 0, because a merge commits into a namespace that has none of the fork's bytes rows. Violations fail with `InvalidWalRevisionLayout`.
 - Upload evidence provides one whole extent. Copies, restores, and new chains include the required prefix from the planning view, flushing any needed pending inline pieces to content objects first so the layout survives even if compaction later drops the source chain (see [Operations and WAL deltas](#66-operations-and-wal-deltas)).
 
 #### Merge records
@@ -1882,6 +1887,7 @@ Metadata rows are kind-tagged CBOR objects stored in data blocks. Row schemas ar
 | `commit` | `committed_seq`, `commit_id`, `committed_by`, `semantic_commit_fingerprint`, `committed_at_ms`, `message?`, `merge?`, `deltas` |
 | `merge` | `source_namespace_id`, `committed_seq`, `source_after_seq`, `source_through_seq`, `covered_by_namespace_id` |
 | `content_layout` | `content_id`, `committed_seq`, `size_bytes`, `layout` |
+| `chain_bytes` | `content_id`, `offset`, `committed_seq`, `bytes` |
 | `attributes_revision` | `inode_id`, `attributes_revision_no`, `committed_seq`, `commit_id`, `delta_index`, `committed_by`, `committed_at_ms`, `attributes` |
 | `access_revision` | `inode_id`, `access_revision_no`, `committed_seq`, `commit_id`, `delta_index`, `committed_by`, `committed_at_ms`, `boundary`, `grants` |
 
@@ -1892,6 +1898,7 @@ Row field notes:
 - In `direntry_binding`, `state` is `{"kind":"bound","display_name":...,"revision"?:...}` (with `revision` present for files and absent for directories) or `{"kind":"unbound"}`, and `bind_position` is `{committed_seq, delta_index}`. Both binding families store full rows. Parity checks compare binding events only, skipping slot-index summary rows (see [Directory bindings](#13-directory-bindings)). Unbound rows are always binding events.
 - In `tombstone`, `committed_seq` and `delta_index` are the row's own position, `action` is `{"kind":"set","root_kind":...,"deleted_binding":...}` or `{"kind":"revoke","target":{committed_seq, delta_index}}`.
 - In `trash`, `action` is nested (not top-level): `listed` contains required `root_kind` (the `root_kind` of the `set` event), `deleted_at_ms`, `deleted_by`, and `deleted_binding`, while `removed` contains `removed_seq`.
+- A `chain_bytes` row is a [bytes row](glossary.md#bytes-row). `offset` is where the row's bytes start in the chain, `committed_seq` is the newest commit whose bytes the row covers, and `bytes` is a CBOR byte string.
 
 #### Row key grammar
 
@@ -1914,10 +1921,11 @@ Every row key starts with its family prefix followed by hyphen-separated compone
 | `commits` | `commit-{committed_seq:020}` |
 | `merges` | `merge-{source_namespace_id_hex}-{u64::MAX - committed_seq:020}` |
 | `content_layouts` | `content-layout-{content_id_body}-{u64::MAX - size_bytes:020}-{u64::MAX - committed_seq:020}` |
+| `chain_bytes` | `chain-bytes-{content_id_body}-{offset:020}` |
 | `attributes_revisions` | `attributes-revision-{inode_id_body}-{u64::MAX - attributes_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 | `access_revisions` | `access-revision-{inode_id_body}-{u64::MAX - access_revision_no:020}-{u64::MAX - committed_seq:020}-{u32::MAX - delta_index:010}` |
 
-In `trash`, `sort_rank` is `0` for `removed` and `1` for `listed` (still padded to 10 digits).
+In `trash`, `sort_rank` is `0` for `removed` and `1` for `listed` (still padded to 10 digits). In `chain_bytes`, the offset isn't inverted, so a chain's bytes rows sort by offset.
 
 Because binding keys group a slot's edges by child (and a child's edges by parent and name key) rather than by global position, a slot's or child's value is the newest value across its edges (see [Directory bindings](#13-directory-bindings)), and each edge's value is its first row in key order at or below the read sequence. During compaction, streaming both binding families by edge lets the compactor decide each row on the fly while checking that no slot binds two children and no child binds two parents at the retention floor (any violation is corruption).
 
@@ -1937,6 +1945,7 @@ Segment Bloom filters hash these keys (often prefixes rather than full row keys)
 | `commits` | The complete row key |
 | `merges` | `merge-{source_namespace_id_hex}` |
 | `content_layouts` | `content-layout-{content_id_body}` |
+| `chain_bytes` | `chain-bytes-{content_id_body}` |
 | `attributes_revisions` | `attributes-revision-{inode_id_body}` |
 | `access_revisions` | `access-revision-{inode_id_body}` |
 
@@ -1944,12 +1953,13 @@ Segment Bloom filters hash these keys (often prefixes rather than full row keys)
 
 A `content_layout` row records a chain's physical objects as of the commit or fold that wrote them. Sorting by inverted `size_bytes` then inverted `committed_seq` puts the longest (and newest, on ties) layout first under a content ID's prefix, superseding shorter layouts. Compaction keeps only the first row per content ID, subject to base-compaction pruning (see [Row retention during a base compaction](#103-row-retention-during-a-base-compaction)). A layout row's `size_bytes` can differ from an individual revision reference's `size_bytes`. Rows written from a revision delta copy the delta's layout, while rows written by a fold record the folding namespace as creator (see [Publishing a manifest](#72-publishing-a-manifest)).
 
-A `layout` object bundles `creator_namespace_id` (a property of the chain as a whole, just like its extents) and an ordered list of `extents`. Each extent contains `content_id`, `object` (`{"kind":"whole"}` or `{"kind":"span","object_id":...}`), `object_bytes` (the object's length), `object_checksum` (the store's full-object checksum regardless of slice range, see [Content references and checksums](#a3-content-references-and-checksums)), `offset`, and `length`. A span's `object_id` (`span_` plus 26 characters) identifies its span object (see [Object keys](#a8-object-keys)).
+A `layout` object bundles `creator_namespace_id` (a property of the chain as a whole, just like its extents), an ordered list of `extents`, and `rows_bytes`, the length of the layout's [rows extent](glossary.md#rows-extent). A layout's `size_bytes()` is its extents' lengths plus its `rows_bytes`, and a layout row's `size_bytes` is that sum. Each extent contains `content_id`, `object` (`{"kind":"whole"}` or `{"kind":"span","object_id":...}`), `object_bytes` (the object's length), `object_checksum` (the store's full-object checksum regardless of slice range, see [Content references and checksums](#a3-content-references-and-checksums)), `offset`, and `length`. A span's `object_id` (`span_` plus 26 characters) identifies its span object (see [Object keys](#a8-object-keys)).
 
-Every layout MUST satisfy five rules:
+Every layout MUST satisfy six rules:
 
-- Extent lengths are positive and sum to `size_bytes`.
-- Zero bytes require exactly one `whole` extent whose `object_bytes`, `offset`, and `length` are 0.
+- Extent lengths are positive, and the extents' lengths plus `rows_bytes` sum to `size_bytes`. A layout can have no extents when its `rows_bytes` is `size_bytes`.
+- Zero bytes require exactly one `whole` extent whose `object_bytes`, `offset`, and `length` are 0, and a `rows_bytes` of 0.
+- `rows_bytes` is at most `MAX_WAL_INLINE_CONTENT_BYTES` (256 KiB, 262,144 bytes), the largest inline piece (see [Inline content](#inline-content)).
 - `creator_namespace_id`, every `content_id`, and every span `object_id` are valid IDs.
 - Every extent has a valid `object_checksum` whose width matches its algorithm.
 - The extent's `[offset, offset + length)` fits inside `object_bytes`.
@@ -1966,7 +1976,7 @@ Shared prefixes can slice a span extent without rewriting the span object, and r
 | `tombstones` | `tombstones` |
 | `trash` | `trash` |
 | `commits` | `commits`, `commit_receipts`, `merges` |
-| `content_layouts` | `content_layouts` |
+| `content_layouts` | `content_layouts`, `chain_bytes` |
 | `attributes_revisions` | `attributes_revisions` |
 | `access_revisions` | `access_revisions` |
 

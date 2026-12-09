@@ -290,6 +290,7 @@ fn appended_wal_object() -> WalObjectPayload {
                 offset: 0,
                 length: 3,
             }],
+            rows_bytes: 0,
         });
     }
     record.inline_content = vec![
@@ -426,6 +427,7 @@ fn revision_layouts_equal_the_reference_size_or_first_piece_offset() {
                 offset: 0,
                 length,
             }],
+            rows_bytes: 0,
         });
         let decoded = decode_wal_object_envelope_zstd(&unchecked_wal_object_bytes(&payload));
         let encoded = encode_wal_object_envelope_zstd(payload);
@@ -454,6 +456,66 @@ fn revision_layouts_equal_the_reference_size_or_first_piece_offset() {
     let mut reversed = appended_wal_object();
     commits_mut(&mut reversed)[0].inline_content.reverse();
     assert_inline_content_accepted(reversed);
+}
+
+/// Checks that a layout can end in rows in an ordinary commit, and not in a
+/// merge commit, whose namespace has none of the fork's bytes rows.
+#[test]
+fn a_merge_commits_layouts_have_no_rows() {
+    for (rows_bytes, merge, valid) in [(3, false, true), (3, true, false), (0, true, true)] {
+        let mut payload = inline_wal_object(&[3]);
+        let namespace_id = payload.namespace_id.clone();
+        let record = &mut commits_mut(&mut payload)[0];
+        record.inline_content.clear();
+        if merge {
+            record.merge = Some(MergeRecord {
+                source_namespace_id: NamespaceId::parse("fork").expect("namespace"),
+                source_after_seq: CommitSeq(4),
+                source_through_seq: CommitSeq(9),
+                covered_ranges: Vec::new(),
+                conflict_report: Vec::new(),
+            });
+        }
+        let WalDelta::AppendFileRevision {
+            content_ref,
+            layout,
+            ..
+        } = &mut record.deltas[0].delta
+        else {
+            panic!("revision");
+        };
+        let object_bytes = 3 - rows_bytes;
+        *layout = Some(crate::ContentLayout {
+            creator_namespace_id: namespace_id,
+            extents: if object_bytes == 0 {
+                vec![]
+            } else {
+                vec![crate::ContentExtent {
+                    content_id: content_ref.content_id.clone(),
+                    object: crate::ExtentObject::Whole {},
+                    object_bytes,
+                    object_checksum: crate::Checksum::crc64nvme(b""),
+                    offset: 0,
+                    length: object_bytes,
+                }]
+            },
+            rows_bytes,
+        });
+        let decoded = decode_wal_object_envelope_zstd(&unchecked_wal_object_bytes(&payload));
+        let encoded = encode_wal_object_envelope_zstd(payload);
+        if valid {
+            assert!(decoded.is_ok(), "{rows_bytes}, {merge}: {decoded:?}");
+            assert!(encoded.is_ok(), "{rows_bytes}, {merge}");
+        } else {
+            for error in [decoded.err(), encoded.err()] {
+                assert_matches!(
+                    error,
+                    Some(WalCodecError::InvalidWalRevisionLayout { reason, .. })
+                        if reason == "a merge commit's layout can't end in rows"
+                );
+            }
+        }
+    }
 }
 
 /// Checks that encoding and decoding refuse a merge record when one of the

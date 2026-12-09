@@ -315,6 +315,7 @@ async fn forks_start_activity_at_zero_and_inherit_the_selected_snapshot_footprin
             (MetadataRowFamily::CommitReceipts, 2),
             (MetadataRowFamily::Commits, 2),
             (MetadataRowFamily::ContentLayouts, 2),
+            (MetadataRowFamily::ChainBytes, 0),
             (MetadataRowFamily::AttributesRevisions, 0),
             (MetadataRowFamily::AccessRevisions, 0),
             (MetadataRowFamily::Merges, 0),

@@ -589,6 +589,7 @@ mod tests {
             size_bytes: 4,
             layout: ContentLayout {
                 creator_namespace_id: namespace_id.clone(),
+                rows_bytes: 0,
                 extents: vec![extent.clone()],
             },
         });
@@ -617,6 +618,53 @@ mod tests {
                 "{writer:?}"
             );
         }
+    }
+
+    /// Checks that a segment of bytes rows reads back the rows that the
+    /// writer wrote, in offset order, and has no extent filter.
+    #[tokio::test]
+    async fn a_written_chain_bytes_segment_reads_back_its_rows_without_an_extent_filter() {
+        use super::super::data_block_load::decode_data_blocks_from_object;
+        use super::super::index_block_load::load_segment_index_for_compaction;
+        use loonfs_types::format::manifest::ChainBytesRecord;
+        use loonfs_types::ContentId;
+        let namespace_id = NamespaceId::parse("written-bytes").expect("namespace id");
+        let content_id = ContentId::generate();
+        let rows: Vec<_> = [(0, &b"nine byte"[..]), (9, b"!"), (10, b"tail")]
+            .into_iter()
+            .map(|(offset, bytes)| {
+                MetadataRow::ChainBytes(ChainBytesRecord {
+                    content_id: content_id.clone(),
+                    offset,
+                    committed_seq: CommitSeq(1),
+                    bytes: bytes.to_vec(),
+                })
+            })
+            .collect();
+        let directory = tempdir().expect("tempdir");
+        let store = LocalFsStore::new(directory.path()).expect("store");
+        let cache = MetadataSegmentCache::unshared(usize::MAX);
+        let mut puts = MetadataSegmentPuts::new(&store, &cache, SegmentWriter::Compaction);
+        let mut segments = MetadataSegmentWriter::new(MetadataRowFamily::ChainBytes, &namespace_id);
+        for row in &rows {
+            segments.push(row.clone(), &mut |_| {});
+        }
+        let descriptor = segments.finish(&mut puts).await.expect("segment").remove(0);
+        puts.finish().await.expect("finish the puts");
+        assert_eq!(descriptor.family, MetadataRowFamily::ChainBytes);
+        assert_eq!(descriptor.row_count, 3);
+        assert_eq!(descriptor.extent_filter_block, None);
+
+        let (index, object) = load_segment_index_for_compaction(&store, &descriptor)
+            .await
+            .expect("load the index");
+        let object = object.expect("a small segment is fetched whole");
+        let read: Vec<_> = decode_data_blocks_from_object(&descriptor, &object, &index)
+            .expect("decode the data blocks")
+            .iter()
+            .flat_map(|block| block.rows.clone())
+            .collect();
+        assert_eq!(read, rows);
     }
 
     /// Checks that a fold inserts every block of a segment larger than a

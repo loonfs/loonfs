@@ -96,6 +96,7 @@ async fn publish_layout<S: ObjectStore>(
         committed_seq: head.seq,
         layout: ContentLayout {
             creator_namespace_id: namespace_id.clone(),
+            rows_bytes: 0,
             extents: vec![ContentExtent {
                 content_id: content_id.clone(),
                 object: ExtentObject::Whole {},
