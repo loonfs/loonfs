@@ -98,14 +98,13 @@ async fn current_ref(
 async fn same_chain_appends_keep_pending_bytes_in_the_wal_without_content_writes() {
     let (_directory, store, mut engine, context) = setup().await;
     let namespace_id = engine.namespace.namespace_id.clone();
-    let original = inline(Bytes::from_static(b"hello"));
-    publish(
+    let original = publish_values(
         &mut engine,
         &context,
-        candidate("file", vec![original.clone()]),
+        candidate("file", vec![inline(Bytes::from_static(b"hello"))]),
     )
     .await
-    .expect("put");
+    .remove(0);
     for (commit_id, offset, bytes) in [("append", 5, b" world".as_slice()), ("again", 11, b"!")] {
         store.reset();
         publish(
@@ -212,7 +211,8 @@ async fn appends_in_one_commit_chain_in_operation_order_after_a_put() {
         ],
     );
     chain.inline_content.push(value.clone());
-    publish(&mut engine, &context, chain).await.expect("chain");
+    let committed = publish(&mut engine, &context, chain).await.expect("chain");
+    let value = committed_values(&committed, vec![value]).remove(0);
 
     let content_id = &value.content_ref().content_id;
     let pieces = newest_pieces(&store, &namespace_id).await;
@@ -294,9 +294,8 @@ async fn each_fresh_chain_in_one_commit_carries_the_layout_of_its_own_base() {
         inline(Bytes::from_static(b"one")),
         inline(Bytes::from_static(b"four")),
     ];
-    publish(&mut engine, &context, candidate("file", originals.to_vec()))
-        .await
-        .expect("files");
+    let files = publish_values(&mut engine, &context, candidate("file", originals.to_vec())).await;
+    let originals = [0, 1].map(|index| files[index].clone());
     engine.fold().await.expect("fold");
     engine.invalidate_projection();
     let paths = ["/file-0", "/file-1"];
@@ -327,6 +326,7 @@ async fn each_fresh_chain_in_one_commit_carries_the_layout_of_its_own_base() {
     );
     both.inline_content.push(value.clone());
     publish(&mut engine, &context, both).await.expect("both");
+    let value = value.with_content_id(current_ref(&store, &namespace_id, "/new").await.content_id);
 
     let key = store
         .list_prefix(&wal_prefix(&namespace_id))
@@ -704,15 +704,11 @@ async fn a_fresh_chain_shares_folded_and_materialized_extents_without_copying_by
             let prefix = vec![b'a'; MAX_WAL_INLINE_CONTENT_BYTES / 2];
             let resident = vec![b'b'; MAX_WAL_INLINE_CONTENT_BYTES / 2 + 10];
             let suffix = vec![b'?'; MAX_WAL_INLINE_CONTENT_BYTES];
-            let value = inline(Bytes::copy_from_slice(&prefix));
+            let mut value = inline(Bytes::copy_from_slice(&prefix));
             if folded {
-                publish(
-                    &mut engine,
-                    &context,
-                    candidate("file", vec![value.clone()]),
-                )
-                .await
-                .expect("file");
+                value = publish_values(&mut engine, &context, candidate("file", vec![value]))
+                    .await
+                    .remove(0);
                 engine.fold().await.expect("fold prefix");
                 engine.invalidate_projection();
             }
@@ -739,11 +735,14 @@ async fn a_fresh_chain_shares_folded_and_materialized_extents_without_copying_by
             if !folded {
                 candidates[0].inline_content.push(value.clone());
             }
+            let mut commits = Vec::new();
             if scope == "tail" {
                 for candidate in candidates {
-                    publish(&mut engine, &context, candidate)
-                        .await
-                        .expect("branch");
+                    commits.push(
+                        publish(&mut engine, &context, candidate)
+                            .await
+                            .expect("branch"),
+                    );
                 }
             } else {
                 let results = engine
@@ -751,8 +750,11 @@ async fn a_fresh_chain_shares_folded_and_materialized_extents_without_copying_by
                     .await
                     .results;
                 for result in results {
-                    result.expect("branch");
+                    commits.push(result.expect("branch"));
                 }
+            }
+            if !folded {
+                value = committed_values(&commits[0], vec![value]).remove(0);
             }
             let fresh = current_ref(&store, &namespace_id, "/file-0").await;
             let copied = current_ref(&store, &namespace_id, "/copy").await;
@@ -885,14 +887,13 @@ async fn a_fresh_chains_commit_size_does_not_grow_with_resident_base_bytes() {
 async fn a_fresh_chain_with_missing_resident_base_bytes_writes_nothing() {
     let (_directory, store, mut engine, context) = setup().await;
     let namespace_id = engine.namespace.namespace_id.clone();
-    let value = inline(Bytes::from_static(b"abc"));
-    publish(
+    let value = publish_values(
         &mut engine,
         &context,
-        candidate("file", vec![value.clone()]),
+        candidate("file", vec![inline(Bytes::from_static(b"abc"))]),
     )
     .await
-    .expect("file");
+    .remove(0);
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let view = namespace.load_current_metadata_view().await.expect("view");
     let inode_id = view

@@ -558,7 +558,15 @@ async fn inline_preparation_makes_no_request_and_retained_values_replay() {
             .content_ref()
             .expect("reference")
             .clone();
-        assert_eq!(&reference, prepared.content_ref());
+        // The commit assigns the prepared value a new content ID.
+        assert_ne!(reference.content_id, prepared.content_ref().content_id);
+        assert_eq!(
+            (reference.size_bytes, &reference.checksum),
+            (
+                prepared.content_ref().size_bytes,
+                &prepared.content_ref().checksum
+            )
+        );
         store.reset();
         assert_eq!(
             namespace_writer

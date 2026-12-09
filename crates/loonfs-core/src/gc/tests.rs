@@ -703,7 +703,6 @@ async fn publish_inline(
         Bytes::copy_from_slice(namespace_id.as_str().as_bytes()),
         loonfs_types::ChecksumAlgorithm::Crc64nvme,
     );
-    let content_id = value.content_ref().content_id.clone();
     let request = CommitIntent::single(
         loonfs_types::CommitId::parse(format!("write-{index}")).expect("commit"),
         loonfs_test_support::test_actor(),
@@ -716,24 +715,23 @@ async fn publish_inline(
             expected_revision_no: None,
         },
     );
-    NamespaceCommitEngine::new(
+    let candidate = CommitCandidate::with_inline_content(request, Vec::new(), vec![value]);
+    let commit = NamespaceCommitEngine::new(
         crate::test_support::namespace_store(store, namespace_id),
         setup.writer_id.clone(),
     )
-    .publish_batch_alone(
-        [CommitCandidate::with_inline_content(
-            request,
-            Vec::new(),
-            vec![value],
-        )],
-        &setup.clock(),
-    )
+    .publish_batch_alone([candidate], &setup.clock())
     .await
     .results
     .pop()
     .expect("result")
     .expect("publish inline");
-    content_id
+    match &commit.events[..] {
+        [loonfs_types::FilesystemEvent::FileCreated { content_ref, .. }] => {
+            content_ref.content_id.clone()
+        }
+        events => panic!("expected one created file, got {events:?}"),
+    }
 }
 
 #[tokio::test]

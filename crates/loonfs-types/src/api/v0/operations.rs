@@ -824,6 +824,33 @@ impl FilesystemOperation {
         }
     }
 
+    /// Returns the content that this operation writes, if any, so that a
+    /// caller can change the content's form or its content ID.
+    pub fn content_mut(&mut self) -> Option<&mut FileContent> {
+        match self {
+            Self::PutFile { content, .. }
+            | Self::CreateFileByInode { content, .. }
+            | Self::PutFileRevisionByInode { content, .. } => Some(content),
+            Self::CreateDirectory { .. }
+            | Self::CreateDirectoryByInode { .. }
+            | Self::AppendFile { .. }
+            | Self::AppendFileByInode { .. }
+            | Self::DeletePath { .. }
+            | Self::DeleteByInode { .. }
+            | Self::MovePath { .. }
+            | Self::MoveByInode { .. }
+            | Self::CopyPath { .. }
+            | Self::CopyByInode { .. }
+            | Self::RestoreDeleted { .. }
+            | Self::RestoreRevision { .. }
+            | Self::RestoreRevisionByInode { .. }
+            | Self::UpdateAttributes { .. }
+            | Self::UpdateAttributesByInode { .. }
+            | Self::UpdateAccess { .. }
+            | Self::UpdateAccessByInode { .. } => None,
+        }
+    }
+
     /// Returns the bytes this operation adds to the end of a file, if any.
     pub fn appended_content(&self) -> Option<&[u8]> {
         match self {

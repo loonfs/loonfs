@@ -79,10 +79,11 @@ async fn inline_receipt_retention_keeps_the_boundary_and_reuses_only_pruned_ids(
         .expect("first run");
     engine.fold().await.expect("first fold");
     let request = replace(b"before");
-    let old_reference = request.inline_content()[0].content_ref().clone();
+    let values = request.inline_content().to_vec();
     let original = publish(&mut engine, &context, request)
         .await
         .expect("original inline commit");
+    let old_reference = committed_values(&original, values)[0].content_ref().clone();
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let snapshot = namespace
         .create_snapshot_record(
@@ -272,4 +273,109 @@ async fn inline_receipt_retention_keeps_the_boundary_and_reuses_only_pruned_ids(
             .as_slice(),
         b"after"
     );
+}
+
+/// Commits one operation with no inline content.
+async fn commit_operation(
+    engine: &mut RecordingEngine,
+    context: &WriterAt,
+    commit_id: &str,
+    operation: FilesystemOperation,
+) -> Commit {
+    let request = CommitCandidate::new(CommitIntent::single(
+        CommitId::parse(commit_id).expect("commit id"),
+        loonfs_test_support::test_actor(),
+        None,
+        operation,
+    ));
+    publish(engine, context, request).await.expect(commit_id)
+}
+
+/// Checks that a candidate published again after compaction pruned its
+/// receipt commits under new content IDs, so its put starts a new chain. The
+/// copy of the first put's chain, which an append extended in place, still
+/// reads, and the tail still folds.
+#[tokio::test]
+async fn a_candidate_published_again_after_its_receipt_is_pruned_starts_a_new_chain() {
+    let (_directory, store, mut engine, context) = setup().await;
+    let namespace_id = engine.namespace.namespace_id.clone();
+    // Compaction merges two runs, so a fold of an earlier commit writes the
+    // first.
+    let filler = candidate("filler", vec![inline(Bytes::from_static(b"padding"))]);
+    publish(&mut engine, &context, filler)
+        .await
+        .expect("filler");
+    engine.fold().await.expect("first fold");
+    let request = replace(b"before");
+    let first = publish(&mut engine, &context, request.clone())
+        .await
+        .expect("first commit");
+    let first_chain = committed_values(&first, request.inline_content().to_vec())[0]
+        .content_ref()
+        .content_id
+        .clone();
+    let path = |path: &str| AbsolutePath::parse(path).expect("path");
+    commit_operation(
+        &mut engine,
+        &context,
+        "append",
+        FilesystemOperation::AppendFile {
+            path: path("/file"),
+            inline_content: b"!".to_vec(),
+            expected_inode_id: None,
+            expected_revision_no: None,
+        },
+    )
+    .await;
+    let later = commit_operation(
+        &mut engine,
+        &context,
+        "copy",
+        FilesystemOperation::CopyPath {
+            source_path: path("/file"),
+            destination_path: path("/copy"),
+            precondition: Default::default(),
+        },
+    )
+    .await;
+    engine.fold().await.expect("fold");
+    crate::commit::engine::tests::advance_in_session(&mut engine, later.committed_seq).await;
+    compact_and_check_pair(&store, &mut engine, &first.commit_id, first.committed_seq).await;
+    let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+    assert!(namespace
+        .load_current_metadata_view()
+        .await
+        .expect("compacted view")
+        .metadata_view()
+        .find_commit_receipt(&first.commit_id)
+        .await
+        .expect("receipt lookup")
+        .is_none());
+
+    engine.invalidate_projection();
+    let again = publish(&mut engine, &context, request.clone())
+        .await
+        .expect("the candidate commits again");
+    assert_eq!(again.committed_seq, CommitSeq(later.committed_seq.0 + 1));
+    let again_chain = committed_values(&again, request.inline_content().to_vec())[0]
+        .content_ref()
+        .content_id
+        .clone();
+    assert_ne!(again_chain, first_chain);
+    let access = ReadAccess::live(Authorizer::Service);
+    for fold in [false, true] {
+        if fold {
+            engine.fold().await.expect("fold the second commit");
+        }
+        let view = namespace.load_current_metadata_view().await.expect("view");
+        for (file, bytes) in [("/file", b"before".as_slice()), ("/copy", b"before!")] {
+            let read = view.read_file_bytes(file, None, &access).await;
+            assert_eq!(
+                read.map(|file| file.bytes)
+                    .map_err(|error| error.to_string()),
+                Ok(bytes.to_vec()),
+                "{file}, after a fold: {fold}"
+            );
+        }
+    }
 }

@@ -276,13 +276,7 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
         inline(Bytes::from_static(b"retained")),
         inline(Bytes::new()),
     ];
-    publish(
-        &mut engine,
-        &context,
-        candidate("retry-fold", values.clone()),
-    )
-    .await
-    .expect("publish");
+    let values = publish_values(&mut engine, &context, candidate("retry-fold", values)).await;
     let input = engine.writer_position().expect("tail");
     let failing = FailStore::new(
         store.clone(),
@@ -398,14 +392,13 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
 #[tokio::test]
 async fn an_occupied_span_key_is_corruption_and_stops_manifest_publication() {
     let (_directory, store, mut engine, context) = setup().await;
-    let value = inline(Bytes::from_static(b"right"));
-    publish(
+    let value = publish_values(
         &mut engine,
         &context,
-        candidate("conflict", vec![value.clone()]),
+        candidate("conflict", vec![inline(Bytes::from_static(b"right"))]),
     )
     .await
-    .expect("publish");
+    .remove(0);
     let input = engine.writer_position().expect("tail");
     let occupied = loonfs_test_support::stores::LostCreateStore::new(
         store.clone(),
@@ -458,14 +451,13 @@ async fn an_occupied_span_key_is_corruption_and_stops_manifest_publication() {
 #[tokio::test]
 async fn a_materialization_transport_failure_remains_retryable() {
     let (_directory, store, mut engine, context) = setup().await;
-    let value = inline(Bytes::from_static(b"right"));
-    publish(
+    let value = publish_values(
         &mut engine,
         &context,
-        candidate("transport", vec![value.clone()]),
+        candidate("transport", vec![inline(Bytes::from_static(b"right"))]),
     )
     .await
-    .expect("publish");
+    .remove(0);
     let input = engine.writer_position().expect("tail");
     let failing = FailStore::new(
         store.clone(),
@@ -627,10 +619,13 @@ async fn a_published_fold_moves_the_position_with_its_tail() {
         .await
         .expect("a maintenance fold");
     let published = folded.published().expect("the fold publishes a manifest");
-    let kept = inline(Bytes::from_static(b"kept"));
-    publish(&mut engine, &context, candidate("kept", vec![kept.clone()]))
-        .await
-        .expect("commit after the fold");
+    let kept = publish_values(
+        &mut engine,
+        &context,
+        candidate("kept", vec![inline(Bytes::from_static(b"kept"))]),
+    )
+    .await
+    .remove(0);
 
     let moved = engine.writer_position().expect("the position moved");
     assert_eq!(
@@ -753,4 +748,153 @@ async fn new_commits_wait_at_the_inline_tail_limit_until_a_fold() {
     )
     .await
     .expect("a commit after the fold");
+}
+
+/// A commit of `operations` that includes `values` as its inline content.
+fn commit_of(
+    commit_id: &str,
+    operations: Vec<FilesystemOperation>,
+    values: Vec<InlineContent>,
+) -> CommitCandidate {
+    CommitCandidate::with_inline_content(
+        CommitIntent {
+            commit_id: CommitId::parse(commit_id).expect("commit"),
+            actor_id: loonfs_test_support::test_actor(),
+            subject: None,
+            message: None,
+            preconditions: Vec::new(),
+            operations,
+        },
+        Vec::new(),
+        values,
+    )
+}
+
+fn append_to(path: &str, bytes: &[u8]) -> FilesystemOperation {
+    FilesystemOperation::AppendFile {
+        path: AbsolutePath::parse(path).expect("path"),
+        inline_content: bytes.to_vec(),
+        expected_inode_id: None,
+        expected_revision_no: None,
+    }
+}
+
+/// Reads the current bytes of `path` from a view loaded from the store.
+async fn current_bytes(store: &RecordingStore<LocalFsStore>, path: &str) -> Result<Vec<u8>> {
+    crate::test_support::namespace_store(store, &namespace_id())
+        .load_current_metadata_view()
+        .await
+        .expect("view")
+        .read_file_bytes(
+            path,
+            None,
+            &crate::authorize::ReadAccess::live(crate::authorize::Authorizer::Service),
+        )
+        .await
+        .map(|file| file.bytes)
+}
+
+/// Checks that a second commit of one inline value starts a new chain while
+/// a fold of the first file's put and append is in flight. The fold
+/// publishes after the second put, with or without one more append to the
+/// first file before the second put. The first file reads and copies after
+/// the fold publishes, and the next fold publishes.
+#[tokio::test]
+async fn a_second_put_of_one_inline_value_during_a_fold_starts_a_new_chain() {
+    for append_again in [false, true] {
+        let (_directory, store, mut engine, context) = setup().await;
+        let value = inline(Bytes::from(vec![b'c'; 100]));
+        let mut q_bytes = [[b'c'; 100].as_slice(), &[0xaa; 50]].concat();
+        publish(
+            &mut engine,
+            &context,
+            commit_of(
+                "put-q",
+                vec![put("/q", value.content_ref())],
+                vec![value.clone()],
+            ),
+        )
+        .await
+        .expect("put /q");
+        publish(
+            &mut engine,
+            &context,
+            commit_of("append-q", vec![append_to("/q", &[0xaa; 50])], Vec::new()),
+        )
+        .await
+        .expect("append to /q");
+        let input = engine.writer_position().expect("fold input");
+        if append_again {
+            publish(
+                &mut engine,
+                &context,
+                commit_of(
+                    "append-q-again",
+                    vec![append_to("/q", &[0xbb; 20])],
+                    Vec::new(),
+                ),
+            )
+            .await
+            .expect("append to /q again");
+            q_bytes.extend_from_slice(&[0xbb; 20]);
+        }
+        publish(
+            &mut engine,
+            &context,
+            commit_of(
+                "put-p",
+                vec![put("/p", value.content_ref())],
+                vec![value.clone()],
+            ),
+        )
+        .await
+        .expect("put the same inline value to /p");
+        crate::test_support::namespace_store(&store, &namespace_id())
+            .fold_wal_tail_in_lane(
+                &input,
+                &engine.publication_lane(),
+                &OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
+            )
+            .await
+            .expect("the fold in flight publishes");
+
+        let case = format!("append again: {append_again}");
+        assert_eq!(
+            current_bytes(&store, "/q")
+                .await
+                .map_err(|error| error.to_string()),
+            Ok(q_bytes.clone()),
+            "{case}: a read of /q after the fold in flight"
+        );
+        let copied = publish(
+            &mut engine,
+            &context,
+            commit_of(
+                "copy-q",
+                vec![FilesystemOperation::CopyPath {
+                    source_path: AbsolutePath::parse("/q").expect("path"),
+                    destination_path: AbsolutePath::parse("/q-copy").expect("path"),
+                    precondition: Default::default(),
+                }],
+                Vec::new(),
+            ),
+        )
+        .await;
+        assert!(copied.is_ok(), "{case}: a copy of /q: {copied:?}");
+        let folded = engine.fold().await;
+        assert!(folded.is_ok(), "{case}: the next fold: {:?}", folded.err());
+        for (path, bytes) in [
+            ("/q", &q_bytes),
+            ("/q-copy", &q_bytes),
+            ("/p", &vec![b'c'; 100]),
+        ] {
+            assert_eq!(
+                &current_bytes(&store, path)
+                    .await
+                    .expect("read after the next fold"),
+                bytes,
+                "{case}: {path}"
+            );
+        }
+    }
 }

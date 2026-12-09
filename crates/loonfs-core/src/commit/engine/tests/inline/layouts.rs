@@ -417,14 +417,13 @@ async fn an_early_write_and_the_later_fold_store_two_objects_with_the_same_bytes
 async fn a_retry_after_an_append_keeps_the_first_span_object_immutable() {
     let (_directory, store, mut engine, context) = setup().await;
     let namespace_id = engine.namespace.namespace_id.clone();
-    let original = inline(Bytes::from_static(b"first"));
-    publish(
+    let original = publish_values(
         &mut engine,
         &context,
-        candidate("file", vec![original.clone()]),
+        candidate("file", vec![inline(Bytes::from_static(b"first"))]),
     )
     .await
-    .expect("first commit");
+    .remove(0);
     let anchor = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_anchor(crate::test_support::observed_now())
         .await
@@ -719,15 +718,14 @@ async fn downloads_cover_three_extents_from_inside_the_second_and_create_empty_o
         .await
         .expect("previous revision");
     assert_eq!(previous.ranges, target.ranges[..1]);
-    let empty = inline(Bytes::new());
     engine.invalidate_projection();
-    publish(
+    let empty = publish_values(
         &mut engine,
         &context,
-        candidate("empty", vec![empty.clone()]),
+        candidate("empty", vec![inline(Bytes::new())]),
     )
     .await
-    .expect("empty commit");
+    .remove(0);
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
     let view = namespace.load_current_metadata_view().await.expect("view");
     let target = view
@@ -762,18 +760,34 @@ async fn downloads_cover_three_extents_from_inside_the_second_and_create_empty_o
 async fn collection_lists_content_once_and_keeps_a_shared_base_of_another_chain() {
     let (_directory, store, mut engine, context) = setup().await;
     let namespace_id = engine.namespace.namespace_id.clone();
-    let value = InlineContent::new(
+    // The base is staged under a set content ID, because a commit assigns
+    // inline content a random one, and the collection's filters see the
+    // base's ID.
+    let base = crate::storage::content_staging::stage_bytes_under_content_id(
+        &store,
+        &pool_id(&store).await,
         ContentId::parse("con_10000000000000000000000000").expect("base id"),
-        Bytes::from_static(b"hello"),
-        loonfs_types::ChecksumAlgorithm::Crc64nvme,
-    );
-    publish(
-        &mut engine,
-        &context,
-        candidate("file", vec![value.clone()]),
+        b"hello",
+        crate::storage::content_staging::ContentKeyOwner::FreshIdentity,
     )
     .await
-    .expect("base file");
+    .expect("base content");
+    let original = base.content_ref().clone();
+    let base_file = CommitCandidate::prepared(
+        CommitIntent::single(
+            CommitId::generate(),
+            loonfs_test_support::test_actor(),
+            None,
+            put("/file-0", &original),
+        ),
+        vec![PreparedContent::for_durable_content_write(
+            namespace_id.clone(),
+            original.clone(),
+        )],
+    );
+    publish(&mut engine, &context, base_file)
+        .await
+        .expect("base file");
     engine.fold().await.expect("fold base");
     let inode_id = crate::test_support::namespace_store(&store, &namespace_id)
         .load_current_metadata_view()
@@ -787,7 +801,6 @@ async fn collection_lists_content_once_and_keeps_a_shared_base_of_another_chain(
         .await
         .expect("base entry")
         .inode_id;
-    let original = value.content_ref().clone();
     let fresh_id = ContentId::parse("con_00000000000000000000000000").expect("fresh id");
     let fresh = commit_piece(
         &store,
@@ -1159,14 +1172,13 @@ async fn tail_revision_downloads_write_their_own_objects_in_either_order() {
     ] {
         let (_directory, store, mut engine, context) = setup().await;
         let namespace_id = engine.namespace.namespace_id.clone();
-        let original = inline(Bytes::from_static(b"first"));
-        publish(
+        let original = publish_values(
             &mut engine,
             &context,
-            candidate("file", vec![original.clone()]),
+            candidate("file", vec![inline(Bytes::from_static(b"first"))]),
         )
         .await
-        .expect("put");
+        .remove(0);
         publish(
             &mut engine,
             &context,

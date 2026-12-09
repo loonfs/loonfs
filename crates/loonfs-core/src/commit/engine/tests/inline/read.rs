@@ -59,9 +59,7 @@ async fn every_read_verifies_tail_content_without_requesting_an_object() {
         inline(Bytes::from_static(b"inline bytes")),
         inline(Bytes::new()),
     ];
-    publish(&mut publisher, &writer, candidate("read", values.clone()))
-        .await
-        .expect("publish");
+    let values = publish_values(&mut publisher, &writer, candidate("read", values)).await;
     let engine =
         NamespaceEngine::reader(caching_namespace(&store, &publisher.namespace.namespace_id));
     for (index, value) in values.iter().enumerate() {
@@ -182,11 +180,13 @@ async fn every_read_verifies_tail_content_without_requesting_an_object() {
 #[tokio::test]
 async fn published_projection_reads_without_replay_and_counts_inline_bytes() {
     let (_directory, store, mut publisher, writer) = setup().await;
-    let value = inline(Bytes::from_static(b"owned bytes"));
+    let put_commit = candidate("owned", vec![inline(Bytes::from_static(b"owned bytes"))]);
+    let values = put_commit.inline_content().to_vec();
     let result = publisher
-        .publish_batch_alone([candidate("owned", vec![value.clone()])], &writer.clock())
+        .publish_batch_alone([put_commit], &writer.clock())
         .await;
-    assert!(result.results[0].is_ok());
+    let committed = result.results[0].as_ref().expect("publish");
+    let value = committed_values(committed, values).remove(0);
     let state = publisher.writer_position().expect("published state");
     let basis = state.basis().clone();
     let tail = state.tail;
@@ -287,14 +287,13 @@ async fn a_publish_shares_every_earlier_chunk_with_a_tail_a_reader_holds() {
 #[tokio::test]
 async fn a_copy_and_an_advanced_reader_keep_earlier_inline_content() {
     let (_directory, store, mut publisher, writer) = setup().await;
-    let value = inline(Bytes::from_static(b"copied"));
-    publish(
+    let value = publish_values(
         &mut publisher,
         &writer,
-        candidate("source", vec![value.clone()]),
+        candidate("source", vec![inline(Bytes::from_static(b"copied"))]),
     )
     .await
-    .expect("publish");
+    .remove(0);
     let mut context = fresh_context(&store, &publisher.namespace.namespace_id).await;
     let namespace = caching_namespace(&store, &publisher.namespace.namespace_id);
     let engine = NamespaceEngine::reader(namespace.clone());
@@ -381,14 +380,13 @@ async fn a_copy_and_an_advanced_reader_keep_earlier_inline_content() {
 #[tokio::test]
 async fn foreign_references_require_a_layout_and_uploaded_downloads_do_not_write() {
     let (_directory, store, mut publisher, writer) = setup().await;
-    let value = inline(Bytes::from_static(b"local"));
-    publish(
+    let value = publish_values(
         &mut publisher,
         &writer,
-        candidate("local", vec![value.clone()]),
+        candidate("local", vec![inline(Bytes::from_static(b"local"))]),
     )
     .await
-    .expect("publish");
+    .remove(0);
     let context = fresh_context(&store, &publisher.namespace.namespace_id).await;
     let engine =
         NamespaceEngine::reader(caching_namespace(&store, &publisher.namespace.namespace_id));
@@ -457,14 +455,13 @@ async fn foreign_references_require_a_layout_and_uploaded_downloads_do_not_write
 #[tokio::test]
 async fn inline_checksum_failures_match_object_validation() {
     let (_directory, store, mut publisher, writer) = setup().await;
-    let value = inline(Bytes::from_static(b"right"));
-    publish(
+    let value = publish_values(
         &mut publisher,
         &writer,
-        candidate("valid", vec![value.clone()]),
+        candidate("valid", vec![inline(Bytes::from_static(b"right"))]),
     )
     .await
-    .expect("publish");
+    .remove(0);
     let input = publisher.writer_position().expect("head");
     let bytes = store
         .get(
@@ -569,9 +566,7 @@ async fn folded_inline_values_remain_readable_after_all_folded_wal_is_deleted() 
         inline(Bytes::new()),
         inline(Bytes::from_static(b"materialized")),
     ];
-    publish(&mut publisher, &context, candidate("fold", values.clone()))
-        .await
-        .expect("publish");
+    let values = publish_values(&mut publisher, &context, candidate("fold", values)).await;
     let folded = publisher.fold().await.expect("fold");
     assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
     for delete_wal in [false, true] {

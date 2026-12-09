@@ -122,11 +122,13 @@ impl Namespace<Writable> {
 
     /// Publishes a file revision from already-prepared content.
     ///
-    /// Inline content travels in the commit's WAL object. `options.behavior`
-    /// selects create-only or replace semantics. Retry with a clone of the
-    /// prepared content, the same explicit `options.commit.commit_id`, and
-    /// unchanged options. A missing commit ID generates a new one on each call.
-    /// Replay is bounded by the namespace's receipt retention horizon.
+    /// Inline content travels in the commit's WAL object, under a content ID
+    /// that the commit assigns, so each put of one prepared inline value
+    /// starts a new chain. `options.behavior` selects create-only or replace
+    /// semantics. Retry with a clone of the prepared content, the same
+    /// explicit `options.commit.commit_id`, and unchanged options. A missing
+    /// commit ID generates a new one on each call. Replay is bounded by the
+    /// namespace's receipt retention horizon.
     pub async fn put_file_prepared_with_options(
         &self,
         absolute_path: &str,
@@ -480,8 +482,10 @@ impl Namespace<Writable> {
     /// Inline content travels in the commit's WAL object, and a commit whose
     /// inline and appended bytes total more than 4 MiB is refused with
     /// `invalid_request`.
-    /// One prepared value covers every operation that uses its content ref.
-    /// The commit records this handle's actor, as for [`Self::commit`].
+    /// One prepared value covers every operation that uses its content ref,
+    /// and the commit assigns a prepared inline value a new content ID in
+    /// each of those operations. The commit records this handle's actor, as
+    /// for [`Self::commit`].
     pub async fn commit_prepared(
         &self,
         request: CommitIntent,
