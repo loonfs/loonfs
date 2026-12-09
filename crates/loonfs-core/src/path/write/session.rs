@@ -180,7 +180,27 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
         let mut operation_indexes = Vec::new();
         let mut pieces = CommitPieces::new(self);
         let mut next_create_no = NonZeroU32::MIN;
-        for value in candidate.inline_content() {
+        // Each plan assigns the request's inline values new content IDs, so
+        // each commit of a value starts a new chain, even when a caller
+        // publishes one candidate again after compaction drops its receipt.
+        // A put of a value under the request's ID would add a piece at offset
+        // 0 to a chain that the namespace may already have. The commit's
+        // identity covers the bytes and not the IDs, so a retry replays.
+        let new_content_ids: HashMap<&ContentId, ContentId> = candidate
+            .inline_content()
+            .iter()
+            .map(|value| (&value.content_ref().content_id, ContentId::generate()))
+            .collect();
+        let inline_content: Vec<_> = candidate
+            .inline_content()
+            .iter()
+            .map(|value| {
+                value
+                    .clone()
+                    .with_content_id(new_content_ids[&value.content_ref().content_id].clone())
+            })
+            .collect();
+        for value in &inline_content {
             pieces.insert_piece(
                 value.content_ref(),
                 &WalInlineContent {
@@ -220,6 +240,7 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
                 committed_seq,
                 created_inode_ids,
                 temporary_move,
+                planned_content_ids: &new_content_ids,
             };
             operation_session
                 .plan(operation)
@@ -252,13 +273,12 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
                 .into_iter()
                 .flat_map(|value| value.pieces)
                 .collect(),
-            inline_content: candidate.inline_content().to_vec(),
+            inline_content,
         };
         self.carry_revision_layouts(
             &commit.view(),
             pre_state,
             &pieces,
-            candidate,
             &operation_indexes,
             &mut plan,
         )
@@ -271,12 +291,11 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
         view: &MetadataView<'_, '_, S>,
         before: &MetadataView<'_, '_, S>,
         pieces: &CommitPieces<'_, S>,
-        candidate: &CommitCandidate,
         operation_indexes: &[usize],
         plan: &mut CommitPlan,
     ) -> Result<()> {
-        let mut first_offsets: HashMap<&ContentId, u64> = candidate
-            .inline_content()
+        let mut first_offsets: HashMap<&ContentId, u64> = plan
+            .inline_content
             .iter()
             .map(|value| (&value.content_ref().content_id, 0))
             .collect();

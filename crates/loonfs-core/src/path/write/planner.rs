@@ -17,10 +17,10 @@ use crate::storage::tail_content::ContentWrites;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::MergeRecord;
 use loonfs_types::{
-    CommitFingerprintInput, CommitSeq, ContentId, DestinationBehavior, FileContent,
+    CommitFingerprintInput, CommitSeq, ContentId, ContentRef, DestinationBehavior, FileContent,
     InlineContentIdentity, InodeId, MergeFingerprintInput, NamespaceId,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
 
 /// Computes the semantic fingerprint of a mutation request.
@@ -75,6 +75,9 @@ pub(super) struct OperationPlanningSession<'p, 'c, S: ObjectStore + ?Sized> {
     /// The leg of a merge's move through a temporary name that the operation
     /// is, if it's one.
     pub(super) temporary_move: Option<TemporaryMove>,
+    /// The content ID that the plan assigned each inline value of the
+    /// request, by the content ID that the request's operations use.
+    pub(super) planned_content_ids: &'p HashMap<&'p ContentId, ContentId>,
 }
 
 /// The ID of an inode that a create writes.
@@ -159,6 +162,22 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
         }
     }
 
+    /// Returns the reference that `content` writes: its prepared reference,
+    /// under the content ID that the plan assigned it when it's an inline
+    /// value of the request.
+    fn planned_reference(&self, content: &FileContent) -> Result<ContentRef> {
+        let FileContent::Ref(reference) = content else {
+            return Err(CoreError::InvalidCommitRequest(
+                "content must be prepared before planning".to_owned(),
+            ));
+        };
+        let mut planned = reference.clone();
+        if let Some(content_id) = self.planned_content_ids.get(&reference.content_id) {
+            planned.content_id = content_id.clone();
+        }
+        Ok(planned)
+    }
+
     /// Plans `operation`, mapping its path or inode address onto the one
     /// planner for its kind, which calls the commit's writes for its rows.
     pub(super) async fn plan(&mut self, operation: &FilesystemOperation) -> Result<()> {
@@ -179,7 +198,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                 display_name,
                 content,
             } => {
-                let child = NewChild::File(prepared_reference(content)?.clone());
+                let child = NewChild::File(self.planned_reference(content)?);
                 let destination = Destination::name(*parent_inode_id, display_name);
                 self.plan_create(destination, child).await
             }
@@ -196,7 +215,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                     *expected_revision_no,
                     PreconditionFields::Put,
                 )?;
-                let content_ref = prepared_reference(content)?.clone();
+                let content_ref = self.planned_reference(content)?;
                 self.plan_put_file_content_ref(path, content_ref, *behavior, expected)
                     .await
             }
@@ -205,7 +224,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                 content,
                 expected_revision_no,
             } => {
-                let content_ref = prepared_reference(content)?.clone();
+                let content_ref = self.planned_reference(content)?;
                 let expected = ExpectedFileState::new(*inode_id, Some(*expected_revision_no));
                 self.plan_put_file_revision_by_inode(*inode_id, content_ref, expected)
                     .await
@@ -377,15 +396,6 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                     .await
             }
         }
-    }
-}
-
-fn prepared_reference(content: &FileContent) -> Result<&loonfs_types::ContentRef> {
-    match content {
-        FileContent::Ref(reference) => Ok(reference),
-        FileContent::Inline(_) => Err(CoreError::InvalidCommitRequest(
-            "content must be prepared before planning".to_owned(),
-        )),
     }
 }
 

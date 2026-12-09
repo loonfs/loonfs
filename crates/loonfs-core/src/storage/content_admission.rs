@@ -104,6 +104,10 @@ impl HeapBytes for PreparedContent {
 
 impl PreparedContent {
     /// Prepares bytes without store access or an expiry.
+    ///
+    /// Each commit of the value assigns the bytes a new content ID when the
+    /// commit is planned, so the file that a commit writes has a content ID
+    /// other than the one in [`Self::content_ref`].
     pub fn inline(bytes: bytes::Bytes, algorithm: ChecksumAlgorithm) -> Self {
         Self {
             kind: PreparedContentKind::Inline(InlineContent::new(
@@ -234,7 +238,8 @@ impl PreparedContent {
         }
     }
 
-    /// Returns the reference fixed during preparation.
+    /// Returns the reference set during preparation, which the operations
+    /// of a request use to refer to the prepared content.
     pub fn content_ref(&self) -> &ContentRef {
         match &self.kind {
             PreparedContentKind::Inline(value) => value.content_ref(),

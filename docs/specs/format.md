@@ -1831,7 +1831,7 @@ Delta field details:
 A revision delta's `layout` records the chain's [creator](#15-file-contents-and-ownership) (the committing namespace for uploads or new chains, or another pool member for copies and restores) and replay copies it verbatim into the `content_layouts` row (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Its presence follows four rules:
 
 - `layout` can be omitted only when the commit includes an inline piece at offset 0 for that content ID, or an inline piece appending to a chain that already has a revision in the planning view (which retention protects until the append folds).
-- A commit with an inline piece at offset 0 MUST NOT include `layout`.
+- A revision delta whose content ID has an inline piece at offset 0 in the commit MUST NOT include `layout`. The rule is per content ID, so one commit can put an inline value, whose delta omits `layout`, and an uploaded value, whose delta includes one.
 - When present, `layout` MUST validate against its own `size_bytes()`, and its size MUST equal the lowest inline piece offset for that content ID in the commit (or `content_ref.size_bytes` if there are no inline pieces for it). Violations fail with `InvalidWalRevisionLayout`.
 - Upload evidence provides one whole extent. Copies, restores, and new chains include the required prefix from the planning view, flushing any needed pending inline pieces to content objects first so the layout survives even if compaction later drops the source chain (see [Operations and WAL deltas](#66-operations-and-wal-deltas)).
 
@@ -1861,7 +1861,7 @@ Encoding and decoding enforce five local rules on `inline_content`:
 
 1. Every piece's `content_id` is referenced by an `append_file_revision` delta in the same commit, and every such delta that includes a layout records the WAL object's `namespace_id` as the layout's creator.
 2. Pieces for the same `content_id` in one commit, sorted by `offset`, are contiguous and end at the largest `size_bytes` among those references. Zero-length pieces are valid.
-3. A delta with no pieces for its `content_id` requires a layout. A first piece at `offset > 0` allows omitting `layout` (or requires a present layout covering exactly `[0, offset)`). A first piece at `offset == 0` forbids `layout`. (The planner checks that brand-new chains include a layout since the decoder can't inspect prior revisions.)
+3. Each delta follows the pieces of its own `content_id` in the commit. A delta with no pieces for its `content_id` requires a layout. A first piece at `offset > 0` allows omitting `layout` (or requires a present layout covering exactly `[0, offset)`). A first piece at `offset == 0` forbids `layout`. (The planner checks that brand-new chains include a layout since the decoder can't inspect prior revisions.)
 4. At most one piece per `(content_id, offset)` per commit.
 5. Each piece is at most `MAX_WAL_INLINE_CONTENT_BYTES` (256 KiB, 262,144 bytes), and all pieces in one WAL object total at most `MAX_WAL_OBJECT_INLINE_CONTENT_BYTES` (4 MiB, 4,194,304 bytes).
 
