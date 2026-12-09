@@ -98,13 +98,16 @@ impl<S: ?Sized> Copy for ContentWrites<'_, S> {}
 /// Which of a chain's extents a write of the chain's tail may merge with the
 /// tail's pieces.
 ///
-/// `OwnExtents` lets the write merge the extents that store the chain's own
-/// bytes, and `OwnAndSharedBaseExtents` also lets it merge a shared base
-/// extent that takes the whole of its object. Only the fold combines shared
-/// base extents, because validation, merges, append planning, and direct
-/// downloads must not copy a chain's inherited bytes on a request path.
+/// `Nothing` merges no extent, `OwnExtents` lets the write merge the extents
+/// that store the chain's own bytes, and `OwnAndSharedBaseExtents` also lets
+/// it merge a shared base extent that takes the whole of its object. Only the
+/// fold combines shared base extents, because validation, merges, and append
+/// planning must not copy a chain's inherited bytes on a request path. A
+/// direct download combines no extent, because no layout lists its object,
+/// so a merge would copy the same extents again at every download.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CombinePolicy {
+    Nothing,
     OwnExtents,
     OwnAndSharedBaseExtents,
 }
@@ -123,12 +126,14 @@ pub(crate) enum CombinePolicy {
 ///
 /// The layout records the chain's creator: the creator that the chain's
 /// layout row records, or, for a chain without a layout row, the namespace
-/// whose WAL object started it (see [`write_tail_content`]).
+/// whose WAL object started it (see [`write_tail_content`]). `policy` says
+/// which of the chain's extents the write may merge into the new object.
 pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: LayoutLookup>(
     content_writes: ContentWrites<'_, S>,
     lookup: &L,
     content: Option<&ProjectedContent>,
     content_ref: &ContentRef,
+    policy: CombinePolicy,
 ) -> Result<ContentLayout> {
     let location =
         ContentLocation::resolve(lookup, content_writes.pool_id, content, content_ref).await?;
@@ -140,7 +145,7 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
                 lookup,
                 content,
                 assemble_tail_content(content_writes.pool_id, content)?,
-                CombinePolicy::OwnExtents,
+                policy,
             )
             .await?
             .layout
@@ -149,7 +154,7 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
                 content_writes,
                 location,
                 ExtentWrite::InlineExtent { content_ref },
-                CombinePolicy::OwnExtents,
+                policy,
             )
             .await?
         } else {
@@ -424,6 +429,16 @@ async fn write_extent<S: ObjectStore + ?Sized>(
         length,
         candidate,
     } = tail_extent_plan(content_writes, location, write, policy)?;
+    // A write that merges no extent and has no bytes to add, such as a
+    // download whose pieces an own extent already stores, keeps the layout's
+    // extents and writes nothing.
+    if length == 0 && retained == extents.len() && matches!(object, ExtentObject::Span { .. }) {
+        return Ok(ContentLayout {
+            creator_namespace_id,
+            inline_extent_bytes: 0,
+            extents: extents.into_iter().map(|located| located.extent).collect(),
+        });
+    }
     let object_key = chain_object_key(pool_id, &content_id, &object);
     let _permit = content_writes.permits.acquire().await;
     let (sources, expected) = assembly_sources(
@@ -581,7 +596,14 @@ fn tail_extent_plan<S: ?Sized>(
     let CombinePlan {
         retained,
         candidate_length,
-    } = combine_plan(&extents, tail_length, own, combinable);
+    } = if policy == CombinePolicy::Nothing {
+        CombinePlan {
+            retained: extents.len(),
+            candidate_length: tail_length,
+        }
+    } else {
+        combine_plan(&extents, tail_length, own, combinable)
+    };
     // A layout of zero bytes is one whole extent of length zero. Every other
     // write is a new span object with an ID of its own, so no other write,
     // in this namespace or another member of the pool, writes its key.

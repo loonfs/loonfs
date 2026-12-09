@@ -6,7 +6,7 @@ use crate::error::{CoreError, Result};
 use crate::path::read::loaded_view::LoadedMetadataView;
 use crate::storage::content_location::extent_object_key;
 use crate::storage::content_location::ContentLocation;
-use crate::storage::tail_content::{materialize_content_layout, ContentWrites};
+use crate::storage::tail_content::{materialize_content_layout, CombinePolicy, ContentWrites};
 use crate::Permits;
 use loonfs_objectstore::ObjectStore;
 use loonfs_objectstore::ObjectStoreErrorKind;
@@ -211,13 +211,16 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
                 length: 0,
             }]);
         }
-        // A presigned URL is signed for an object, so the reference's pending
-        // pieces and inline extent are written to an object, as a commit's are.
+        // A presigned URL is signed for an object, so the reference's inline
+        // extent and pending pieces are written to an object of their own. No
+        // layout lists that object, so the write merges none of the layout's
+        // extents, which every download would otherwise copy again.
         let extents = materialize_content_layout(
             ContentWrites::new(store, content_writes, &self.head),
             &self.metadata_view(),
             self.wal_tail.content(content_ref).as_ref(),
             content_ref,
+            CombinePolicy::Nothing,
         )
         .await
         .map_err(cannot_write)?

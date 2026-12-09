@@ -21,8 +21,17 @@ const LINE_BYTES: u64 = 256;
 #[tokio::test]
 async fn warm_read_of_an_appended_file_gets_every_extent_at_once() {
     let memory: SharedObjectStore = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
+    // A threshold of 0 makes each fold write the file's new bytes to an
+    // object, so the file has the object extents that the read fetches.
     let writer = LoonFs::builder_with_store(memory.clone(), loonfs::Context::Service)
         .writer_id(writer_id("append-read"))
+        .config(loonfs::RuntimeConfig {
+            inline_content: loonfs::InlineContentPolicy {
+                inline_content_threshold_bytes: 0,
+                ..Default::default()
+            },
+            ..loonfs::RuntimeConfig::default()
+        })
         .build()
         .await
         .expect("writer")
@@ -100,7 +109,8 @@ async fn warm_read_of_an_appended_file_gets_every_extent_at_once() {
             content_span(&pool_id, content_id, object_id)
         })
         .collect();
-    assert_eq!(layout.extents.len(), expected_keys.len());
+    assert_eq!(layout.extents.len(), 3, "{layout:?}");
+    assert_eq!(expected_keys.len(), 3);
     // The extent GETs run concurrently, so the order of the GETs in the log
     // varies from run to run.
     let operations = recording.take();
@@ -201,19 +211,18 @@ async fn cold_read_layout_fetches(
     layout_fetches
 }
 
-/// Checks that a file appended to across many folds, each of which writes
-/// the chain's next layout row with an inline extent of all the file's bytes,
-/// reads with one layout lookup and no other read for its bytes: no content
-/// request and no segment of another family than the layouts family and
-/// the two that resolve the path. Twenty lines of 100 bytes that don't
-/// compress are folded one at a time. The layout lookup is one scan that
-/// takes the first row of the chain's key range, and before a compaction it
-/// fetches the layout segments of many of the uncompacted layout runs, each
-/// of which stores a copy of the file's bytes up to that fold. After metadata
-/// maintenance compacts the runs, the lookup fetches fewer segments, and
-/// fewer bytes.
+/// Checks that a cold read of a file appended to across many folds fetches
+/// fewer layout segments, and fewer bytes, once metadata maintenance has
+/// compacted the layout runs. Each fold writes the chain's next layout row
+/// with an inline extent of all the file's bytes, so each uncompacted layout
+/// run stores a copy of the file's bytes up to that fold. Twenty lines of
+/// 100 bytes that don't compress are folded one at a time. Before the
+/// compaction the read fetches the layout segments of more than one of those
+/// runs, and at most one for each run. The read sends no content request and
+/// fetches no segment of another family than the layouts family and the two
+/// that resolve the path.
 #[tokio::test]
-async fn a_file_appended_across_many_folds_reads_with_one_layout_lookup() {
+async fn a_cold_read_of_a_file_folded_many_times_fetches_fewer_layout_segments_after_compaction() {
     const FOLDS: u64 = 20;
     let memory: SharedObjectStore = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
     let writer = LoonFs::builder_with_store(memory.clone(), loonfs::Context::Service)

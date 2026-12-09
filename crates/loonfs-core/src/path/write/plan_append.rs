@@ -6,7 +6,7 @@ use super::publish_path_planning::Target;
 use crate::commit::AppendedContent;
 use crate::error::{CoreError, Result};
 use crate::metadata::RevisionRecord;
-use crate::storage::tail_content::materialize_content_layout;
+use crate::storage::tail_content::{materialize_content_layout, CombinePolicy};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::WalInlineContent;
 use loonfs_types::{AccessRight, Checksum, ContentId, ContentRef, ContentRefKind};
@@ -103,6 +103,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
                 &self.view().metadata,
                 content.as_ref(),
                 base,
+                CombinePolicy::OwnExtents,
             )
             .await?;
             layout.creator_namespace_id = namespace_id.clone();

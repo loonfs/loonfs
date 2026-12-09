@@ -12,7 +12,9 @@ use crate::in_flight::STORE_WRITES_IN_FLIGHT;
 use crate::metadata::MetadataView;
 use crate::namespace::state::NamespaceReadState;
 use crate::storage::content_location::ContentLocation;
-use crate::storage::tail_content::{cut_layout, materialize_content_layout, ContentWrites};
+use crate::storage::tail_content::{
+    cut_layout, materialize_content_layout, CombinePolicy, ContentWrites,
+};
 use crate::wal::ProjectedWalTail;
 use futures::{stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::ObjectStore;
@@ -274,9 +276,14 @@ pub(super) async fn fork_layouts<S: ObjectStore + ?Sized>(
     let chains: HashMap<ContentId, ContentLayout> = stream::iter(longest)
         .map(|content_ref| async move {
             let content = tail.content(&content_ref);
-            let layout =
-                materialize_content_layout(content_writes, &view, content.as_ref(), &content_ref)
-                    .await?;
+            let layout = materialize_content_layout(
+                content_writes,
+                &view,
+                content.as_ref(),
+                &content_ref,
+                CombinePolicy::OwnExtents,
+            )
+            .await?;
             Ok::<_, CoreError>((content_ref.content_id, layout))
         })
         .buffer_unordered(STORE_WRITES_IN_FLIGHT)
