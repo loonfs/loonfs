@@ -482,10 +482,11 @@ impl Namespace<Writable> {
     /// Inline content travels in the commit's WAL object, and a commit whose
     /// inline and appended bytes total more than 4 MiB is refused with
     /// `invalid_request`.
-    /// One prepared value covers every operation that uses its content ref,
-    /// and the commit assigns a prepared inline value a new content ID in
-    /// each of those operations. The commit records this handle's actor, as
-    /// for [`Self::commit`].
+    /// One prepared value covers every operation that uses its content ref.
+    /// The commit assigns a prepared inline value one new content ID when it
+    /// plans the commit, and every operation of the commit that uses the
+    /// value shares that ID, so they refer to one chain. The commit records
+    /// this handle's actor, as for [`Self::commit`].
     pub async fn commit_prepared(
         &self,
         request: CommitIntent,

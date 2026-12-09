@@ -26,6 +26,13 @@ use loonfs_types::{
 pub(crate) trait LayoutLookup: Sync {
     async fn content_layout(&self, content_id: &ContentId) -> Result<Option<ContentLayoutRecord>>;
 
+    /// Returns the greatest layout row of `content_id` in the segments of
+    /// the view's basis, leaving out the layouts of the WAL tail.
+    async fn basis_content_layout(
+        &self,
+        content_id: &ContentId,
+    ) -> Result<Option<ContentLayoutRecord>>;
+
     /// Loads the bytes rows that a read of `[start, end)` of `location`'s
     /// reference needs from the segments of the view's basis (see
     /// [`ContentLocation::load_rows`]).

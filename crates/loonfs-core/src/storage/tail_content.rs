@@ -14,8 +14,8 @@ use bytes::Bytes;
 use loonfs_objectstore::{required_checksum, AssemblySource, ObjectStore, ObjectStoreError};
 use loonfs_types::format::manifest::{ChainBytesRecord, ContentLayoutRecord};
 use loonfs_types::{
-    Checksum, ChecksumAlgorithm, ChecksumDigest, CommitSeq, ContentExtent, ContentId,
-    ContentLayout, ContentRef, ExtentObject, NamespaceId, PoolId, SpanObjectId,
+    Checksum, ChecksumAlgorithm, ChecksumDigest, ContentExtent, ContentId, ContentLayout,
+    ContentRef, ExtentObject, NamespaceId, PoolId, SpanObjectId,
 };
 use std::collections::HashMap;
 
@@ -236,11 +236,10 @@ pub(crate) enum ChainFoldOutcome {
 /// object if the chain needs one.
 ///
 /// The fold takes the chain's greatest layout in its view, which `lookup`
-/// reads, and `basis_seq` is the head of the fold's basis, so a layout row
-/// at or below it is from the basis and a layout row above it is from a
-/// commit in the tail. Each commit of inline bytes starts a new chain, so a
-/// chain whose tail pieces start at offset 0 has no layout in the basis, and
-/// the fold reports corruption when it finds one. The fold writes a content
+/// reads. Each commit of inline bytes starts a new chain, so a chain whose
+/// tail pieces start at offset 0 has no layout in the basis, and the fold
+/// reports corruption when the basis has one, even when a longer layout
+/// from a commit in the tail is the greatest. The fold writes a content
 /// object under the fold's policy (see [`write_tail_content`]) in two cases:
 ///
 /// - The chain's bytes past the greatest layout's end, together with the
@@ -260,16 +259,17 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
     lookup: &L,
     content: &ProjectedContent,
     pieces: Vec<Bytes>,
-    basis_seq: CommitSeq,
     max_rows_bytes: u64,
 ) -> Result<ChainFoldOutcome> {
     let newest = &content.content_ref;
     let pieces_start = content.pieces[0].offset;
     let greatest = lookup.content_layout(&newest.content_id).await?;
-    if let Some(row) = greatest
-        .as_ref()
-        .filter(|row| pieces_start == 0 && row.committed_seq <= basis_seq)
-    {
+    let basis = if pieces_start == 0 && greatest.is_some() {
+        lookup.basis_content_layout(&newest.content_id).await?
+    } else {
+        None
+    };
+    if let Some(row) = basis {
         return Err(CoreError::NamespaceCorrupt(format!(
             "content `{}` has a piece at offset 0 in the WAL tail and a layout row at \
              sequence {} in the fold's basis, but each commit of inline bytes starts a new chain",

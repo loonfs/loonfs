@@ -11,8 +11,11 @@ pub(super) fn prepare_inline_content(
 ) -> Result<Vec<InlineContent>, ApiResponseError> {
     let mut values = Vec::new();
     for (index, operation) in operations.iter_mut().enumerate() {
-        let Some(content) = operation.content_mut() else {
-            continue;
+        let content = match operation {
+            FilesystemOperation::PutFile { content, .. }
+            | FilesystemOperation::CreateFileByInode { content, .. }
+            | FilesystemOperation::PutFileRevisionByInode { content, .. } => content,
+            _ => continue,
         };
         let FileContent::Inline(bytes) = content else {
             continue;

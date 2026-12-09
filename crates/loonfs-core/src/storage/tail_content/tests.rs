@@ -32,6 +32,11 @@ impl LayoutLookup for Layout {
         Ok(Some(self.0.clone()))
     }
 
+    /// The one layout row has no basis of its own.
+    async fn basis_content_layout(&self, _: &ContentId) -> Result<Option<ContentLayoutRecord>> {
+        Ok(None)
+    }
+
     async fn load_rows(&self, location: &mut ContentLocation, _: u64, _: u64) -> Result<()> {
         assert!(
             !location.has_rows(),

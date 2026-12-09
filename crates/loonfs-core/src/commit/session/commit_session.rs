@@ -8,7 +8,7 @@ use crate::commit::AppendedContent;
 use crate::metadata::{MetadataState, MetadataView};
 use crate::storage::content_admission::PreparedContent;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::format::wal::{WalCommitDelta, WalDelta};
+use loonfs_types::format::wal::{WalCommitDelta, WalDelta, MAX_WAL_OBJECT_INLINE_CONTENT_BYTES};
 use loonfs_types::{ActorId, CommitId, CommitSeq, ContentLayout, ContentRef, NamespaceId};
 use std::collections::HashMap;
 
@@ -29,6 +29,9 @@ pub(crate) struct CommitSession<'a, S: ObjectStore + ?Sized> {
     proofs: HashMap<&'a ContentRef, &'a PreparedContent>,
     appended: Vec<AppendedContent>,
     appended_positions: HashMap<ContentRef, usize>,
+    /// The inline bytes that the commit's WAL record includes so far: the
+    /// request's inline values and the bytes in `appended`.
+    inline_bytes: usize,
     deltas: Vec<WalCommitDelta>,
 }
 
@@ -55,6 +58,11 @@ impl<'a, S: ObjectStore + ?Sized> CommitSession<'a, S> {
             proofs: candidate.proofs_by_reference(),
             appended: Vec::new(),
             appended_positions: HashMap::new(),
+            inline_bytes: candidate
+                .inline_content()
+                .iter()
+                .map(|value| value.bytes().len())
+                .fold(0, usize::saturating_add),
             deltas: Vec::new(),
         }
     }
@@ -77,10 +85,33 @@ impl<'a, S: ObjectStore + ?Sized> CommitSession<'a, S> {
     /// the revision that refers to `value.content_ref` includes
     /// `value.layout`.
     pub(crate) fn record_appended(&mut self, value: AppendedContent) {
+        self.inline_bytes = value
+            .pieces
+            .iter()
+            .map(|piece| piece.bytes.len())
+            .fold(self.inline_bytes, usize::saturating_add);
         self.appended_positions
             .entry(value.content_ref.clone())
             .or_insert(self.appended.len());
         self.appended.push(value);
+    }
+
+    /// Fails with `CommitTooLarge`, the error that the check after planning
+    /// returns, when `added_bytes` more inline bytes would take the commit's
+    /// WAL record past `MAX_WAL_OBJECT_INLINE_CONTENT_BYTES`. A copy or a
+    /// restore checks this before it reads a source's bytes, so that a
+    /// commit of many copies fails before it holds their bytes.
+    pub(crate) fn ensure_inline_room(&self, added_bytes: u64) -> crate::error::Result<()> {
+        let estimated_bytes = self
+            .inline_bytes
+            .saturating_add(loonfs_types::usize_from_u64(added_bytes));
+        if estimated_bytes > MAX_WAL_OBJECT_INLINE_CONTENT_BYTES {
+            return Err(crate::error::CoreError::CommitTooLarge {
+                estimated_bytes,
+                max_bytes: MAX_WAL_OBJECT_INLINE_CONTENT_BYTES,
+            });
+        }
+        Ok(())
     }
 
     /// Moves the written deltas out of the session, for the commit's plan.

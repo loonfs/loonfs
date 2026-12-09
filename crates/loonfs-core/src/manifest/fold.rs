@@ -88,9 +88,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
             })
             .collect::<Result<Vec<_>>>()?;
         let view = projection.metadata_view();
-        // A layout row at or below the basis's head is from the basis, and
-        // a layout row above it is from a commit in the tail.
-        let basis_seq = projection.manifest_segments.manifest().payload().head_seq;
         let max_rows_bytes = u64_from_usize(self.inline_content_threshold_bytes);
         let folded = Mutex::new(FoldedTailContent::default());
         // In a live namespace, failed folds leave committed content for the next fold.
@@ -103,7 +100,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
                         &view,
                         &content,
                         pieces,
-                        basis_seq,
                         max_rows_bytes,
                     )
                     .await?;

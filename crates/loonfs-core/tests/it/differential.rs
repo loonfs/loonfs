@@ -32,7 +32,7 @@ use loonfs_types::{
     Attributes, AttributesRevisionNo, Checksum, CommitId, CommitSeq, ContentId, ContentRef,
     DisplayName, InodeId, InodeKind, NameKey, PageRequest, RevisionNo, ROOT_INODE_ID,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 type NormalizedInode = (u128, &'static str, u64, CommitId, ActorId, u64);
@@ -1170,9 +1170,10 @@ fn appends_record_revision_checksums_and_the_chain_head() {
 
 /// Plans appends through the commit engine and replays the deltas it
 /// published: one commit that puts and appends twice, a restore, an append
-/// that starts a new chain from the restored revision, a copy appended to
-/// in its own commit, and an append to the original after the copy's
-/// append took its chain.
+/// to the restored revision, a copy appended to in its own commit, and an
+/// append to the original after the copy's append. The restore and the copy
+/// are of small files, so each starts a chain of its own, and every later
+/// append extends its file's chain in place.
 #[tokio::test]
 async fn planned_appends_match_the_model() {
     let directory = tempfile::tempdir().expect("directory");
@@ -1272,12 +1273,33 @@ async fn planned_appends_match_the_model() {
     }
     assert_eq!(commits.len(), 6);
     let model = assert_attributed_commits_match_model(&["/log", "/copy"], &commits);
-    let chains: BTreeSet<_> = model
+    let log_inode = model
         .revisions
         .iter()
-        .map(|row| &row.content_ref.content_id)
-        .collect();
-    assert_eq!(chains.len(), 3);
+        .find(|row| row.revision_no == RevisionNo(6))
+        .expect("the sixth revision of `/log`")
+        .inode_id;
+    let mut by_chain: BTreeMap<&ContentId, BTreeSet<(&str, u64)>> = BTreeMap::new();
+    for row in &model.revisions {
+        let path = if row.inode_id == log_inode {
+            "/log"
+        } else {
+            "/copy"
+        };
+        by_chain
+            .entry(&row.content_ref.content_id)
+            .or_default()
+            .insert((path, row.revision_no.0));
+    }
+    let chains: BTreeSet<_> = by_chain.into_values().collect();
+    assert_eq!(
+        chains,
+        BTreeSet::from([
+            BTreeSet::from([("/log", 1), ("/log", 2), ("/log", 3)]),
+            BTreeSet::from([("/log", 4), ("/log", 5), ("/log", 6)]),
+            BTreeSet::from([("/copy", 1), ("/copy", 2)]),
+        ])
+    );
 }
 
 #[tokio::test]

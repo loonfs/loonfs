@@ -835,7 +835,30 @@ async fn a_second_put_of_one_inline_value_during_a_fold_starts_a_new_chain() {
         )
         .await
         .expect("append to /q");
+        // The fold builds its segments from this position, then /p is put
+        // and /q may be appended to, and only then does the fold publish.
         let input = engine.writer_position().expect("fold input");
+        let clock = OperationClock::start(0, Arc::new(StdMonotonicTimer::default()));
+        let namespace = crate::test_support::namespace_store(&store, &namespace_id());
+        let writes = match namespace
+            .write_fold_segments(&input, &clock)
+            .await
+            .expect("build the fold's segments")
+        {
+            crate::FoldWriteOutcome::Written(writes) => writes,
+            crate::FoldWriteOutcome::AlreadyFolded(_) => panic!("the tail has commits to fold"),
+        };
+        publish(
+            &mut engine,
+            &context,
+            commit_of(
+                "put-p",
+                vec![put("/p", value.content_ref())],
+                vec![value.clone()],
+            ),
+        )
+        .await
+        .expect("put the same inline value to /p");
         if append_again {
             publish(
                 &mut engine,
@@ -850,25 +873,14 @@ async fn a_second_put_of_one_inline_value_during_a_fold_starts_a_new_chain() {
             .expect("append to /q again");
             q_bytes.extend_from_slice(&[0xbb; 20]);
         }
-        publish(
-            &mut engine,
-            &context,
-            commit_of(
-                "put-p",
-                vec![put("/p", value.content_ref())],
-                vec![value.clone()],
-            ),
-        )
-        .await
-        .expect("put the same inline value to /p");
-        crate::test_support::namespace_store(&store, &namespace_id())
-            .fold_wal_tail_in_lane(
-                &input,
-                &engine.publication_lane(),
-                &OperationClock::start(0, Arc::new(StdMonotonicTimer::default())),
-            )
+        let lane = engine.publication_lane();
+        let mut guard = lane.lock().await;
+        let turn = guard.turn().expect("the session has its epoch");
+        let folded = Box::pin(namespace.publish_fold_in_turn(turn, writes, &clock))
             .await
             .expect("the fold in flight publishes");
+        drop(guard);
+        assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
 
         let case = format!("append again: {append_again}");
         assert_eq!(
@@ -893,8 +905,12 @@ async fn a_second_put_of_one_inline_value_during_a_fold_starts_a_new_chain() {
         )
         .await;
         assert!(copied.is_ok(), "{case}: a copy of /q: {copied:?}");
-        let folded = engine.fold().await;
-        assert!(folded.is_ok(), "{case}: the next fold: {:?}", folded.err());
+        let folded = engine.fold().await.expect("the next fold");
+        assert_eq!(
+            folded.response.outcome,
+            FoldWalOutcome::Published,
+            "{case}: the next fold"
+        );
         for (path, bytes) in [
             ("/q", &q_bytes),
             ("/q-copy", &q_bytes),
@@ -913,46 +929,76 @@ async fn a_second_put_of_one_inline_value_during_a_fold_starts_a_new_chain() {
 
 /// Checks that a fold reports corruption, and publishes no manifest, when
 /// its tail has a piece at offset 0 of a chain whose layout row is in the
-/// fold's basis. Each commit of inline bytes starts a new chain, so only a
-/// WAL object written by hand, as here, reaches this state.
+/// fold's basis, also when a longer layout from a later commit in the tail
+/// is the chain's greatest layout in the fold's view (`masked`). Each commit
+/// of inline bytes starts a new chain, so only WAL objects written by hand,
+/// as here, reach this state.
 #[tokio::test]
 async fn a_piece_at_offset_0_of_a_chain_in_the_basis_is_corruption() {
-    let (_directory, store, mut engine, context) = setup().await;
-    let namespace_id = engine.namespace.namespace_id.clone();
-    let (inode_id, original) = folded_file(&store, &mut engine, &context, b"in the basis").await;
-    commit_piece(
-        &store,
-        &namespace_id,
-        (inode_id, RevisionNo(2)),
-        &original.content_id,
-        b"put again",
-        0,
-        None,
-    )
-    .await;
-    engine.invalidate_projection();
-    let before = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_current_manifest()
-        .await
-        .expect("manifest")
-        .manifest();
-    let error = engine
-        .fold()
-        .await
-        .map(|folded| folded.response)
-        .expect_err("a piece at offset 0 of a chain in the basis");
-    assert_matches!(
-        &error,
-        CoreError::NamespaceCorrupt(message)
-            if message.contains(&original.content_id.to_string())
-                && message.contains("offset 0")
-    );
-    assert_eq!(
-        crate::test_support::namespace_store(&store, &namespace_id)
+    let basis_bytes = b"in the basis";
+    let put_again = b"put again, longer than the basis";
+    for masked in [false, true] {
+        let (_directory, store, mut engine, context) = setup().await;
+        let namespace_id = engine.namespace.namespace_id.clone();
+        let (inode_id, original) = folded_file(&store, &mut engine, &context, basis_bytes).await;
+        commit_piece(
+            &store,
+            &namespace_id,
+            (inode_id, RevisionNo(2)),
+            &original.content_id,
+            put_again,
+            0,
+            None,
+        )
+        .await;
+        if masked {
+            // An append after the piece, whose layout of the 32 bytes before
+            // it is longer than the basis's layout.
+            commit_piece(
+                &store,
+                &namespace_id,
+                (inode_id, RevisionNo(3)),
+                &original.content_id,
+                &[put_again.as_slice(), b"!"].concat(),
+                put_again.len(),
+                None,
+            )
+            .await;
+            let greatest =
+                crate::test_support::content_layout(&store, &namespace_id, &original.content_id)
+                    .await
+                    .expect("a layout");
+            assert_eq!(
+                greatest.size_bytes(),
+                loonfs_types::u64_from_usize(put_again.len()),
+                "the tail's layout is the greatest"
+            );
+        }
+        engine.invalidate_projection();
+        let before = crate::test_support::namespace_store(&store, &namespace_id)
             .load_current_manifest()
             .await
             .expect("manifest")
-            .manifest(),
-        before
-    );
+            .manifest();
+        let error = engine
+            .fold()
+            .await
+            .map(|folded| folded.response)
+            .expect_err("a piece at offset 0 of a chain in the basis");
+        assert_matches!(
+            &error,
+            CoreError::NamespaceCorrupt(message)
+                if message.contains(&original.content_id.to_string())
+                    && message.contains("offset 0"),
+            "masked: {masked}"
+        );
+        assert_eq!(
+            crate::test_support::namespace_store(&store, &namespace_id)
+                .load_current_manifest()
+                .await
+                .expect("manifest")
+                .manifest(),
+            before
+        );
+    }
 }

@@ -68,6 +68,13 @@ impl<S: ObjectStore + ?Sized> crate::storage::content_location::LayoutLookup
         self.content_layout(content_id).await
     }
 
+    async fn basis_content_layout(
+        &self,
+        content_id: &loonfs_types::ContentId,
+    ) -> Result<Option<ContentLayoutRecord>> {
+        super::manifest_index::content_layout(self.sources.manifest, content_id).await
+    }
+
     async fn load_rows(
         &self,
         location: &mut crate::storage::content_location::ContentLocation,

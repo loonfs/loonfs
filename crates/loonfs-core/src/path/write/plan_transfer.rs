@@ -300,9 +300,11 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
     /// inline threshold, the copy is a put of the source's bytes: the bytes
     /// are read from the chain's bytes rows and pieces, checked against the
     /// source's checksum, and added to the commit as one piece at offset 0
-    /// of a new chain, which has no layout in the commit. Otherwise the copy
-    /// keeps the source's reference, and the commit's layout for it comes
-    /// from the chain's extents (format spec, "Copies and restores").
+    /// of a new chain, which has no layout in the commit. Before it reads
+    /// them, it fails with `CommitTooLarge` when they would take the commit's
+    /// inline bytes past the WAL object's limit. Otherwise the copy keeps the
+    /// source's reference, and the commit's layout for it comes from the
+    /// chain's extents (format spec, "Copies and restores").
     pub(super) async fn copy_content(&mut self, source: &ContentRef) -> Result<ContentRef> {
         if source.size_bytes > self.inline_content_threshold_bytes {
             return Ok(source.clone());
@@ -319,6 +321,7 @@ impl<S: ObjectStore + ?Sized> OperationPlanningSession<'_, '_, S> {
         if !location.extents.is_empty() {
             return Ok(source.clone());
         }
+        self.commit.ensure_inline_room(source.size_bytes)?;
         metadata
             .load_rows(&mut location, 0, source.size_bytes)
             .await?;

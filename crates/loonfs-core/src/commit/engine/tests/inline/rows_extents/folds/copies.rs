@@ -92,6 +92,12 @@ impl Namespace {
     }
 }
 
+/// Returns the number of object extents in the greatest layout of `file`'s
+/// chain.
+async fn layout_extents(file: &RowsFile) -> usize {
+    file.greatest_layout().await.extents.len()
+}
+
 /// Returns `length` bytes that count up from 0 and wrap, so that each range
 /// of a file reads different bytes.
 fn counting(length: usize) -> Vec<u8> {
@@ -468,5 +474,269 @@ async fn a_put_and_a_copy_of_it_in_one_commit_start_two_chains() {
     for file in [&a, &b] {
         assert_eq!(chain_rows(file).await, (vec![(500, 500)], vec![(0, 500)]));
         file.assert_read_bytes(&[(0, 500), (250, 251)]).await;
+    }
+}
+
+/// Checks that a commit of restores whose bytes would take its WAL record
+/// past `MAX_WAL_OBJECT_INLINE_CONTENT_BYTES` fails with `CommitTooLarge`,
+/// the error that the check after planning returns, and not with an
+/// operation's error, and that a commit of one restore fewer, which reaches
+/// the limit exactly, commits. Each restore reads the file's one revision,
+/// of the threshold's size, from a bytes row.
+#[tokio::test]
+async fn restores_past_the_inline_limit_make_the_commit_too_large() {
+    use loonfs_types::format::wal::MAX_WAL_OBJECT_INLINE_CONTENT_BYTES as MAX;
+    let mut namespace = Namespace::new().await;
+    let bytes = counting(THRESHOLD);
+    namespace.put("put", &[("/f", &bytes)]).await;
+    namespace.fold().await;
+    let source = namespace.file("/f", &bytes).await;
+    assert_eq!(
+        layout_extents(&source).await,
+        0,
+        "the file is in a bytes row"
+    );
+    let restores = |count: usize| (0..count).map(|_| restore("/f", 1)).collect::<Vec<_>>();
+    let fitting = MAX / THRESHOLD;
+    let error = publish(
+        &mut namespace.engine,
+        &namespace.context,
+        request("too-many", restores(fitting + 1)),
+    )
+    .await
+    .expect_err("the restores pass the limit");
+    std::assert_matches!(
+        error,
+        CoreError::CommitTooLarge { estimated_bytes, max_bytes }
+            if max_bytes == MAX && estimated_bytes == MAX + THRESHOLD
+    );
+    publish(
+        &mut namespace.engine,
+        &namespace.context,
+        request("at-the-limit", restores(fitting)),
+    )
+    .await
+    .expect("the restores reach the limit exactly");
+    let restored = namespace.file("/f", &bytes).await;
+    assert_eq!(
+        restored.revision_no,
+        RevisionNo(1 + u64_from_usize(fitting))
+    );
+    assert_ne!(
+        restored.content_ref.content_id,
+        source.content_ref.content_id
+    );
+}
+
+/// Checks that a copy reads bytes that earlier operations of its own commit
+/// wrote. One commit copies `/a` to `/b`, appends to `/b`, and copies `/b`
+/// to `/c`: `/b` gets a new chain whose append extends it in place at the
+/// copied bytes' end, and `/c` gets another new chain whose one piece is the
+/// bytes of `/b` after the append. No revision has a layout, and the commit
+/// writes no object.
+#[tokio::test]
+async fn a_copy_of_a_copy_appended_in_one_commit_reads_the_first_copys_bytes() {
+    let mut namespace = Namespace::new().await;
+    let bytes = counting(900);
+    namespace.put("put", &[("/a", &bytes)]).await;
+    namespace.fold().await;
+    let source = namespace.file("/a", &bytes).await;
+    assert_eq!(
+        namespace
+            .commit_writes(
+                "copy-append-copy",
+                vec![copy("/a", "/b"), append("/b", b"!"), copy("/b", "/c")],
+            )
+            .await,
+        Vec::<String>::new()
+    );
+    let grown = [bytes.as_slice(), b"!"].concat();
+    let b = namespace.file("/b", &grown).await;
+    let c = namespace.file("/c", &grown).await;
+    let ids = [
+        &source.content_ref.content_id,
+        &b.content_ref.content_id,
+        &c.content_ref.content_id,
+    ];
+    assert_eq!(BTreeSet::from(ids).len(), 3, "{ids:?}");
+    let (revisions, pieces) = namespace.newest_commit().await;
+    assert_eq!(
+        revisions,
+        [
+            (
+                ContentRef::blob_v1(
+                    b.content_ref.content_id.clone(),
+                    &bytes,
+                    source.content_ref.checksum.algorithm()
+                ),
+                None
+            ),
+            (b.content_ref.clone(), None),
+            (c.content_ref.clone(), None),
+        ]
+    );
+    assert_eq!(
+        pieces
+            .iter()
+            .map(|piece| (&piece.content_id, piece.offset, piece.bytes.as_slice()))
+            .collect::<Vec<_>>(),
+        [
+            (&b.content_ref.content_id, 0, bytes.as_slice()),
+            (&b.content_ref.content_id, 900, b"!".as_slice()),
+            (&c.content_ref.content_id, 0, grown.as_slice()),
+        ]
+    );
+    for file in [&b, &c] {
+        file.assert_read_bytes(&[(0, 901), (899, 901)]).await;
+    }
+}
+
+/// Checks that a copy of a file over the inline threshold that the copy's
+/// own commit put inline keeps the file's chain. The commit puts a value of
+/// the threshold's size, appends 1 byte, and copies the file: the copy
+/// refers to the put's chain, and no revision of that chain has a layout,
+/// because the commit includes the chain's piece at offset 0. The commit
+/// writes no object, and a fold writes the chain to one object.
+#[tokio::test]
+async fn a_copy_over_the_threshold_of_a_file_put_in_its_commit_keeps_the_chain() {
+    let mut namespace = Namespace::new().await;
+    let bytes = counting(THRESHOLD);
+    let value = inline(Bytes::copy_from_slice(&bytes));
+    assert_eq!(
+        namespace
+            .commit_writes_values(
+                "put-append-copy",
+                vec![
+                    put("/a", value.content_ref()),
+                    append("/a", b"!"),
+                    copy("/a", "/b"),
+                ],
+                vec![value],
+            )
+            .await,
+        Vec::<String>::new()
+    );
+    let grown = [bytes.as_slice(), b"!"].concat();
+    let a = namespace.file("/a", &grown).await;
+    let b = namespace.file("/b", &grown).await;
+    assert_eq!(b.content_ref, a.content_ref);
+    let (revisions, pieces) = namespace.newest_commit().await;
+    assert!(
+        revisions.iter().all(|(_, layout)| layout.is_none()),
+        "{revisions:?}"
+    );
+    assert_eq!(
+        pieces
+            .iter()
+            .map(|piece| (&piece.content_id, piece.offset))
+            .collect::<Vec<_>>(),
+        [
+            (&a.content_ref.content_id, 0),
+            (&a.content_ref.content_id, u64_from_usize(THRESHOLD))
+        ]
+    );
+    assert_eq!(namespace.fold().await.len(), 1);
+    let size = u64_from_usize(THRESHOLD) + 1;
+    for file in [&a, &b] {
+        file.assert_read_bytes(&[(0, size), (size - 2, size)]).await;
+    }
+}
+
+/// Checks what the object fallback writes for a restore of a revision whose
+/// chain has an object extent and later pieces in the tail. The file is an
+/// upload of 100 bytes, then appends of 10 and 5 bytes before a fold, and
+/// the restore of the 110-byte revision keeps the chain. Validation writes
+/// every piece of the chain in the tail, all 15 bytes, to one span object,
+/// and the restore's layout lists the upload's whole object and an extent
+/// that takes the span object's first 10 bytes.
+#[tokio::test]
+async fn a_restore_with_pieces_in_the_tail_writes_every_piece_and_takes_what_it_needs() {
+    let mut namespace = Namespace::new().await;
+    let bytes = counting(115);
+    namespace.upload("upload", "/f", &bytes[..100]).await;
+    namespace.append("ten", "/f", &bytes[100..110]).await;
+    namespace.append("five", "/f", &bytes[110..]).await;
+    let written = namespace
+        .commit_writes("restore", vec![restore("/f", 2)])
+        .await;
+    let [span_key] = written.as_slice() else {
+        panic!("expected one content write, got {written:?}");
+    };
+    let restored = namespace.file("/f", &bytes[..110]).await;
+    let (revisions, pieces) = namespace.newest_commit().await;
+    assert_eq!(pieces, []);
+    let [(content_ref, Some(layout))] = revisions.as_slice() else {
+        panic!("expected one revision with a layout, got {revisions:?}");
+    };
+    assert_eq!(*content_ref, restored.content_ref);
+    let pool_id = pool_id(&namespace.store).await;
+    assert_eq!(
+        layout
+            .extents
+            .iter()
+            .map(|extent| (
+                crate::storage::content_location::extent_object_key(&pool_id, extent),
+                extent.object_bytes,
+                extent.offset,
+                extent.length
+            ))
+            .collect::<Vec<_>>()[1..],
+        [(span_key.clone(), 15, 0, 10)]
+    );
+    assert_eq!(
+        (layout.extents[0].object_bytes, layout.extents[0].length),
+        (100, 100)
+    );
+    restored.assert_read_bytes(&[(0, 110), (95, 105)]).await;
+    namespace.fold().await;
+    restored.assert_read_bytes(&[(0, 110), (95, 105)]).await;
+    assert_revision_reads(&restored.at_revision(3, &bytes)).await;
+}
+
+/// Checks the copies of an empty file. Before a fold, the file's location is
+/// its empty piece in the tail, which has no object extent, so a copy is a
+/// put of 0 bytes under a new content ID. After a fold, the location of a
+/// zero-byte reference with no piece in the tail is one empty whole extent,
+/// so a copy keeps the file's reference. Neither copy writes an object.
+#[tokio::test]
+async fn a_copy_of_an_empty_file_is_a_put_until_a_fold() {
+    let mut namespace = Namespace::new().await;
+    namespace.put("put", &[("/empty", b"")]).await;
+    let source = namespace.file("/empty", b"").await;
+    assert_eq!(
+        namespace
+            .commit_writes("before", vec![copy("/empty", "/before")])
+            .await,
+        Vec::<String>::new()
+    );
+    let before = namespace.file("/before", b"").await;
+    namespace
+        .assert_copied_by_value(&source.content_ref, &before)
+        .await;
+    namespace.fold().await;
+    assert_eq!(
+        namespace
+            .commit_writes("after", vec![copy("/empty", "/after")])
+            .await,
+        Vec::<String>::new()
+    );
+    let after = namespace.file("/after", b"").await;
+    assert_eq!(after.content_ref, source.content_ref);
+    let (revisions, pieces) = namespace.newest_commit().await;
+    assert_eq!(pieces, []);
+    let [(content_ref, Some(layout))] = revisions.as_slice() else {
+        panic!("expected one revision with a layout, got {revisions:?}");
+    };
+    assert_eq!(*content_ref, source.content_ref);
+    assert_eq!(
+        layout
+            .extents
+            .iter()
+            .map(|extent| extent.length)
+            .collect::<Vec<_>>(),
+        [0]
+    );
+    for file in [&before, &after] {
+        file.assert_read_bytes(&[]).await;
     }
 }

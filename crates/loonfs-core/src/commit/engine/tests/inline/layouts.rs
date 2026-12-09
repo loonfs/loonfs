@@ -45,6 +45,14 @@ impl LayoutLookup for Layout<'_> {
         Ok(Some(self.0.clone()))
     }
 
+    /// The one layout row has no basis of its own.
+    async fn basis_content_layout(
+        &self,
+        _: &ContentId,
+    ) -> crate::error::Result<Option<ContentLayoutRecord>> {
+        Ok(None)
+    }
+
     async fn load_rows(
         &self,
         location: &mut ContentLocation,

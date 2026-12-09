@@ -142,15 +142,17 @@ fn restore(path: &str, source_revision_no: u64) -> FilesystemOperation {
 /// Returns `values` under the content IDs that `commit` assigned them, where
 /// the commit's file events refer to `values` in order.
 fn committed_values(commit: &Commit, values: Vec<InlineContent>) -> Vec<InlineContent> {
-    let references = commit.events.iter().filter_map(|event| match event {
+    let mut references = commit.events.iter().filter_map(|event| match event {
         loonfs_types::FilesystemEvent::FileCreated { content_ref, .. }
         | loonfs_types::FilesystemEvent::ContentChanged { content_ref, .. } => Some(content_ref),
         _ => None,
     });
     values
         .into_iter()
-        .zip(references)
-        .map(|(value, content_ref)| {
+        .map(|value| {
+            let content_ref = references
+                .next()
+                .expect("the commit has a file event for each value");
             assert_eq!(
                 (content_ref.size_bytes, &content_ref.checksum),
                 (

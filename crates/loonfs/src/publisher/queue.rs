@@ -253,14 +253,22 @@ impl NamespacePublisher {
 
         let queued = queued_candidates(&state);
         let is_merge = candidate.candidate.is_merge();
-        let wal_record_bytes_upper_bound = candidate.wal_record_bytes_upper_bound;
         let inline_content = &self.context.runtime_core.config().inline_content;
+        let threshold = inline_content.inline_content_threshold_bytes;
         // A copy or a restore of a small source includes the source's bytes,
-        // so the batch is charged the inline threshold for each one, and a
-        // batch's planned inline bytes never pass the WAL object's limit.
+        // so the batch is charged the inline threshold for each one, in its
+        // inline bytes and with the piece's framing in its record bound, and
+        // a batch's planned bytes never pass a WAL object's limit because of
+        // the copies in it. Admission refused the commit alone by its record
+        // bound without that charge, so a commit alone fails only by its plan.
+        let wal_record_bytes_upper_bound = candidate.wal_record_bytes_upper_bound.saturating_add(
+            candidate
+                .candidate
+                .copied_wal_record_bytes_upper_bound(threshold),
+        );
         let inline_content_bytes = candidate
             .candidate
-            .inline_content_bytes_upper_bound(inline_content.inline_content_threshold_bytes);
+            .inline_content_bytes_upper_bound(threshold);
         let candidate = BatchCandidate {
             permit: Arc::clone(&waiter.permit),
             request: request.clone(),
