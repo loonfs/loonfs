@@ -2694,7 +2694,12 @@ fn sample_segment_blocks() -> loonfs_types::format::segment_blocks::BuiltSegment
     rows.sort_by_key(MetadataRow::row_key);
     for row in &rows {
         let key = row.row_key();
-        builder.push(&key, &key, row).expect("push sample row");
+        // Only a binding row's filter key depends on the family, and
+        // `row_key` writes a binding row in `direntry_bindings`.
+        let filter_key = row.filter_key_for_family(MetadataRowFamily::DirentryBindings);
+        builder
+            .push(&key, &filter_key, row)
+            .expect("push sample row");
     }
     builder.build().expect("finish sample segment")
 }
@@ -3178,6 +3183,12 @@ fn sst_block_filter_matches_golden_bytes_and_answers() {
         .row_key()
     ));
     assert!(!filter.may_contain("inode-99999999999999999999"));
+    let MetadataRow::ChainBytes(chain_bytes) = sample_chain_bytes_row() else {
+        panic!("the sample is a bytes row");
+    };
+    assert!(filter.may_contain(
+        &loonfs_types::format::manifest::lookup_keys::chain_bytes_probe(&chain_bytes.content_id)
+    ));
 }
 
 #[test]

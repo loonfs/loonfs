@@ -903,8 +903,7 @@ fn validate_wal_revision_layouts(payload: &WalObjectPayload) -> Result<(), WalCo
             layout
                 .validate(size_bytes)
                 .map_err(|error| invalid(error.reason))?;
-            // A merge commits into a namespace that has none of the fork's
-            // bytes rows.
+            // The merge's target can't rely on having the fork's bytes rows.
             if record.merge.is_some() && layout.rows_bytes > 0 {
                 return Err(invalid("a merge commit's layout can't end in rows"));
             }
