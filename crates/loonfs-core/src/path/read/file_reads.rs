@@ -6,9 +6,7 @@ use crate::error::{CoreError, Result};
 use crate::path::read::loaded_view::LoadedMetadataView;
 use crate::storage::content_location::extent_object_key;
 use crate::storage::content_location::ContentLocation;
-use crate::storage::tail_content::{
-    assemble_tail_content, write_tail_content, CombinePolicy, ContentWrites,
-};
+use crate::storage::tail_content::{materialize_content_layout, ContentWrites};
 use crate::Permits;
 use loonfs_objectstore::ObjectStore;
 use loonfs_objectstore::ObjectStoreErrorKind;
@@ -192,8 +190,8 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
             },
             error => error,
         };
-        let location = self.resolve_content_location(content_ref).await?;
         if content_ref.size_bytes == 0 {
+            let location = self.resolve_content_location(content_ref).await?;
             let key = location.object_key();
             if store
                 .head(key)
@@ -213,29 +211,17 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
                 length: 0,
             }]);
         }
-        let extents = if location.has_pieces() {
-            let content = self
-                .wal_tail
-                .content(content_ref)
-                .expect("resident pieces should name a projected chain");
-            write_tail_content(
-                ContentWrites::new(store, content_writes, &self.head),
-                &self.metadata_view(),
-                &content,
-                assemble_tail_content(&self.head.pool_id, &content)?,
-                CombinePolicy::OwnExtents,
-            )
-            .await
-            .map_err(cannot_write)?
-            .layout
-            .extents
-        } else {
-            location
-                .extents
-                .into_iter()
-                .map(|located| located.extent)
-                .collect()
-        };
+        // A presigned URL is signed for an object, so the reference's pending
+        // pieces and inline extent are written to an object, as a commit's are.
+        let extents = materialize_content_layout(
+            ContentWrites::new(store, content_writes, &self.head),
+            &self.metadata_view(),
+            self.wal_tail.content(content_ref).as_ref(),
+            content_ref,
+        )
+        .await
+        .map_err(cannot_write)?
+        .extents;
         Ok(object_ranges(
             &self.head.pool_id,
             extents,

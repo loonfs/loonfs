@@ -140,8 +140,9 @@ async fn a_fold_from_a_fresh_position_puts_on_its_basis_with_no_request_first() 
 
 /// Checks the requests of a session's fold in a namespace with a segment
 /// cache, as a runtime's namespace has one. The session that made the commit
-/// folds from the position it has: the new run's segment puts, the manifest
-/// put, and one read of the manifest boundary. A new session of the same
+/// folds from the position it has: the new run's segment puts, including a
+/// segment of the file's inline extent, the manifest put, and one read of the
+/// manifest boundary. A new session of the same
 /// writer, with nothing cached, first claims the namespace (the discovery of
 /// the head, the claim manifest's put, the read of the tail's WAL objects,
 /// the fence's put and the check after it), and then folds from the claim's
@@ -190,12 +191,12 @@ async fn a_session_fold_sends_these_requests_in_order() {
         } else {
             Vec::new()
         };
-        // The fold assembles the tail's inline file into a content object,
-        // writes the new run's segments, and puts the next manifest, which is
-        // 4, or 5 after a new session's claim.
+        // The fold writes the new run's segments, whose layout row holds the
+        // tail's inline file in its inline extent, so it sends no content request,
+        // and puts the next manifest, which is 4, or 5 after a new session's
+        // claim.
         let next = if new_session { "5" } else { "4" };
         let fold = [
-            vec!["assemble pool ContentBlob".to_owned()],
             vec!["put fold-race MetadataSegment".to_owned(); 7],
             vec![
                 format!("put fold-race MetadataManifest 0000000000000000000{next}"),

@@ -16,9 +16,7 @@ use crate::namespace::store::NamespaceStore;
 use crate::segment::runs::flatten_manifest_segments;
 use crate::segment::scan::VerifiedMetadataSegments;
 use crate::segment::KeptBy;
-use crate::storage::tail_content::{
-    assemble_tail_content, write_tail_content, CombinePolicy, ContentWrites,
-};
+use crate::storage::tail_content::{assemble_tail_content, fold_chain_content, ContentWrites};
 use crate::time::{Observation, OperationClock};
 use crate::wal::ProjectedWalTail;
 use futures::{stream, TryStreamExt};
@@ -27,7 +25,7 @@ use loonfs_types::format::manifest::ContentLayoutRecord;
 use loonfs_types::format::manifest::{
     ManifestActivity, MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload, RunTier,
 };
-use loonfs_types::{CommitSeq, ContentId, ManifestNo, NamespaceId, RunNo, WalNo};
+use loonfs_types::{u64_from_usize, CommitSeq, ContentId, ManifestNo, NamespaceId, RunNo, WalNo};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tracing::Instrument;
@@ -67,10 +65,12 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .await
     }
 
-    /// Writes the pending pieces of each chain in the projection's tail to
-    /// content objects under the pool's prefix, and returns each chain's
-    /// layout, which records the chain's creator.
-    pub(super) async fn materialize_tail_content(
+    /// Writes the pending pieces of each chain in the projection's tail into
+    /// the chain's layout row or to a content object under the pool's
+    /// prefix, under the rule of [`fold_chain_content`] with this runtime's
+    /// inline threshold, and returns the layout row of each chain that it
+    /// wrote, which records the chain's creator.
+    pub(super) async fn fold_tail_content(
         &self,
         projection: &ManifestProjection<'_, S>,
     ) -> Result<HashMap<ContentId, ContentLayoutRecord>> {
@@ -88,20 +88,24 @@ impl<S: ObjectStore> NamespaceStore<S> {
             })
             .collect::<Result<Vec<_>>>()?;
         let view = projection.metadata_view();
+        let max_inline_extent_bytes = u64_from_usize(self.inline_content_threshold_bytes);
         let layouts = Mutex::new(HashMap::new());
         // In a live namespace, failed folds leave committed content for the next fold.
         stream::iter(assembled.into_iter().map(Ok))
             .try_for_each_concurrent(STORE_WRITES_IN_FLIGHT, |(content, pieces)| {
                 let layouts = &layouts;
                 async move {
-                    let layout = write_tail_content(
+                    let Some(layout) = fold_chain_content(
                         ContentWrites::new(&self.store, &self.content_writes, head),
                         &view,
                         &content,
                         pieces,
-                        CombinePolicy::OwnAndSharedBaseExtents,
+                        max_inline_extent_bytes,
                     )
-                    .await?;
+                    .await?
+                    else {
+                        return Result::Ok(());
+                    };
                     {
                         layouts
                             .lock()
@@ -122,8 +126,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// manifest, before the fold takes its turn in the session's publication
     /// lane, where [`Self::publish_fold_in_turn`] publishes them.
     ///
-    /// The fold writes each chain's pending pieces as content objects and a
-    /// metadata segment for each family that the tail's commits touched, as
+    /// The fold writes each chain's pending pieces into its layout row or to
+    /// a content object (see [`Self::fold_tail_content`]), and a metadata
+    /// segment for each family that the tail's commits touched, as
     /// one new run: the base run when the manifest has no runs, and a delta
     /// run otherwise. A tail of fences and no commits writes no run.
     /// A position whose manifest already folds its tail writes nothing and
@@ -157,7 +162,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 FoldWalOutcome::AlreadyCurrent,
             )));
         }
-        let layouts = self.materialize_tail_content(&projection).await?;
+        let layouts = self.fold_tail_content(&projection).await?;
         clock.ensure_metadata_publication_budget(&self.namespace_id)?;
         Ok(FoldWriteOutcome::Written(Box::new(FoldWrites {
             started_folded_wal_no,

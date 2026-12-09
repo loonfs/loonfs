@@ -31,6 +31,11 @@ impl LayoutLookup for Layout {
     async fn content_layout(&self, _: &ContentId) -> Result<Option<ContentLayoutRecord>> {
         Ok(Some(self.0.clone()))
     }
+
+    /// The one layout row has no basis of its own.
+    async fn basis_content_layout(&self, _: &ContentId) -> Result<Option<ContentLayoutRecord>> {
+        Ok(None)
+    }
 }
 
 /// Returns a data WAL object's body with `records`.
@@ -965,8 +970,15 @@ async fn a_one_object_file_checked_in_another_algorithm_reads() {
     );
 }
 
+/// Checks that a write of a chain's tail gives back to the last own extent
+/// the bytes that the layout row records for it and that the location's cut
+/// at the first piece's offset removed, and no more. The layout row records 8
+/// or 10 bytes of an 8-byte or 10-byte object, the pieces start at offset 6,
+/// and the candidate skips the bytes that the layout row records. When the
+/// layout row records 8 bytes of a 10-byte object, the extent stays at 8
+/// bytes, and the candidate writes the last 2 bytes again.
 #[tokio::test]
-async fn materialized_tail_prefixes_keep_own_extents_whole() {
+async fn materialized_tail_prefixes_restore_own_extents_to_their_recorded_length() {
     for (size, layout_size) in [(8, 8), (10, 10), (10, 8)] {
         let directory = tempfile::tempdir().expect("directory");
         let store = RecordingStore::new(
@@ -1010,13 +1022,17 @@ async fn materialized_tail_prefixes_keep_own_extents_whole() {
         .await
         .expect("write");
         assert_eq!(written.layout.size_bytes(), reference.size_bytes);
-        assert_eq!(written.layout.extents[0].length, size);
+        assert_eq!(written.layout.extents[0].length, layout_size);
+        written
+            .layout
+            .validate(reference.size_bytes)
+            .expect("a valid layout");
         let operations = store.snapshot();
         assert_matches!(
             operations.last(),
             Some(RecordedOperation::Assemble { sources, bytes, .. })
-                if *bytes == 10 - loonfs_types::usize_from_u64(size)
-                    && sources.len() == usize::from(size == 10)
+                if *bytes == 10 - loonfs_types::usize_from_u64(layout_size)
+                    && sources.len() == usize::from(layout_size == 10)
         );
     }
 }
@@ -1201,4 +1217,58 @@ async fn a_chain_that_started_in_another_members_tail_records_that_member_as_cre
     assert_eq!(written.layout.creator_namespace_id, source);
     assert_matches!(written.layout.extents[0].object, ExtentObject::Span { .. });
     assert_eq!(written.layout.extents[0].object_bytes, 4);
+}
+
+/// Checks that a cut removes bytes from the end of the layout's inline extent
+/// first, and from its extents only below the inline extent's start, that each
+/// cut layout is valid, and that a cut to 0 bytes keeps a layout of one
+/// empty whole extent.
+#[test]
+fn a_cut_shortens_the_inline_extent_before_the_extents() {
+    let chain = ContentId::generate();
+    let extents = [located(&chain, 10), located(&chain, 5)].map(|located| located.extent);
+    let layout = |extents: &[ContentExtent], inline_extent_bytes| ContentLayout {
+        creator_namespace_id: HEAD.namespace_id.clone(),
+        extents: extents.to_vec(),
+        inline_extent_bytes,
+    };
+    let cut = |length| ContentExtent {
+        length,
+        ..extents[1].clone()
+    };
+    for (case, size_bytes, expected) in [
+        ("inside the inline extent", 18, layout(&extents, 3)),
+        ("at the inline extent's start", 15, layout(&extents, 0)),
+        (
+            "inside the extents",
+            12,
+            layout(&[extents[0].clone(), cut(2)], 0),
+        ),
+        ("at an extent's end", 10, layout(&extents[..1], 0)),
+    ] {
+        let mut shortened = layout(&extents, 8);
+        cut_layout(&mut shortened, size_bytes);
+        assert_eq!(shortened, expected, "{case}");
+        shortened.validate(size_bytes).expect(case);
+    }
+    let mut inline_alone = layout(&[], 900);
+    cut_layout(&mut inline_alone, 600);
+    assert_eq!(inline_alone, layout(&[], 600));
+    inline_alone.validate(600).expect("inline extent alone");
+    let mut empty = layout(
+        &[ContentExtent {
+            object: ExtentObject::Whole {},
+            object_bytes: 0,
+            length: 0,
+            ..extents[0].clone()
+        }],
+        0,
+    );
+    empty.validate(0).expect("an empty whole extent");
+    let unchanged = empty.clone();
+    cut_layout(&mut empty, 0);
+    assert_eq!(
+        empty, unchanged,
+        "a zero-byte layout keeps its empty extent"
+    );
 }

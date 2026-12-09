@@ -1,4 +1,7 @@
 //! Immutable extent writes, reads, downloads, and collection.
+//!
+//! These tests' subject is the objects that a fold writes, so every fold in
+//! them runs with an inline threshold of 0.
 
 use super::*;
 use crate::authorize::{Authorizer, ReadAccess};
@@ -41,9 +44,17 @@ impl LayoutLookup for Layout<'_> {
     ) -> crate::error::Result<Option<ContentLayoutRecord>> {
         Ok(Some(self.0.clone()))
     }
+
+    /// The one layout row has no basis of its own.
+    async fn basis_content_layout(
+        &self,
+        _: &ContentId,
+    ) -> crate::error::Result<Option<ContentLayoutRecord>> {
+        Ok(None)
+    }
 }
 
-/// Returns the key of the span object that stores chain bytes `start` to
+/// Returns the key of the span object that stores a chain's bytes `start` to
 /// `end` in `row`. A span object's key is random, so a test finds it through
 /// the layout, where each extent's object starts at the extent's chain
 /// position less its offset in the object.
@@ -136,7 +147,7 @@ async fn upload_evidence_carries_a_layout_on_every_reference() {
             uploaded.checksum
         );
     }
-    engine.fold().await.expect("fold upload layout");
+    fold_to_objects(&mut engine).await;
 }
 
 #[tokio::test]
@@ -168,6 +179,7 @@ async fn folds_write_spans_and_combine_small_tail_extents() {
         .await;
         store.reset();
         crate::test_support::namespace_store(&store, &namespace_id)
+            .folding_to_objects()
             .fold_as_test_writer()
             .await
             .expect("fold");
@@ -227,6 +239,7 @@ async fn three_extents_read_three_ranges_and_older_references_take_a_prefix() {
         )
         .await;
         crate::test_support::namespace_store(&store, &namespace_id)
+            .folding_to_objects()
             .fold_as_test_writer()
             .await
             .expect("fold");
@@ -295,7 +308,7 @@ async fn a_combined_span_must_match_its_objects_stored_checksum() {
     // The pieces are written below the session, so the session loads the
     // namespace from the store before each fold.
     engine.invalidate_projection();
-    engine.fold().await.expect("span fold");
+    fold_to_objects(&mut engine).await;
     let pool_id = pool_id(&store).await;
     let key = span_key(&pool_id, &layout(&store, &reference).await, 100, 103);
     let incorrect = MetadataMapStore::new(
@@ -320,7 +333,8 @@ async fn a_combined_span_must_match_its_objects_stored_checksum() {
     store.reset();
     engine.invalidate_projection();
     let mut session = NamespaceCommitEngine {
-        namespace: crate::test_support::namespace_store(&incorrect, &namespace_id),
+        namespace: crate::test_support::namespace_store(&incorrect, &namespace_id)
+            .folding_to_objects(),
         writer_id: engine.writer_id,
         lane: engine.lane.clone(),
         position: engine.position,
@@ -376,6 +390,7 @@ async fn an_early_write_and_the_later_fold_store_two_objects_with_the_same_bytes
     let early_key = span_key(&pool_id, &early, 100, 110);
     let before = store.head(&early_key).await.expect("head").expect("span");
     crate::test_support::namespace_store(&store, &namespace_id)
+        .folding_to_objects()
         .fold_as_test_writer()
         .await
         .expect("fold");
@@ -512,6 +527,7 @@ async fn a_retry_after_an_append_keeps_the_first_span_object_immutable() {
         assert_eq!(bytes, expected);
     }
     crate::test_support::namespace_store(&store, &namespace_id)
+        .folding_to_objects()
         .fold_as_test_writer()
         .await
         .expect("retry after append");
@@ -552,7 +568,7 @@ async fn an_empty_chain_folds_again_after_bytes_follow_it() {
         None,
     )
     .await;
-    engine.fold().await.expect("second fold");
+    fold_to_objects(&mut engine).await;
     assert_eq!(
         read_file(&store, &namespace_id, RevisionNo(2)).await,
         b"bytes"
@@ -581,7 +597,7 @@ async fn a_fresh_chain_shares_its_bases_extents_without_copying() {
     // The pieces were written below the session, so the session loads the
     // namespace from the store before it folds.
     engine.invalidate_projection();
-    engine.fold().await.expect("fold base span");
+    fold_to_objects(&mut engine).await;
     engine.invalidate_projection();
     for (commit_id, operation) in [
         (
@@ -638,7 +654,7 @@ async fn a_fresh_chain_shares_its_bases_extents_without_copying() {
     bytes.truncate(105);
     bytes.push(b'!');
     store.reset();
-    engine.fold().await.expect("fold shared base");
+    fold_to_objects(&mut engine).await;
     let pool_id = pool_id(&store).await;
     let operations = content_operations(&store);
     let row = layout(&store, &fresh).await;
@@ -678,7 +694,7 @@ async fn downloads_cover_three_extents_from_inside_the_second_and_create_empty_o
         // The piece was written below the session, so the session loads the
         // namespace from the store before it folds.
         engine.invalidate_projection();
-        engine.fold().await.expect("fold extent");
+        fold_to_objects(&mut engine).await;
     }
     let access = ReadAccess::live(Authorizer::Service);
     let namespace = crate::test_support::namespace_store(&store, &namespace_id);
@@ -788,7 +804,7 @@ async fn collection_lists_content_once_and_keeps_a_shared_base_of_another_chain(
     publish(&mut engine, &context, base_file)
         .await
         .expect("base file");
-    engine.fold().await.expect("fold base");
+    fold_to_objects(&mut engine).await;
     let inode_id = crate::test_support::namespace_store(&store, &namespace_id)
         .load_current_metadata_view()
         .await
@@ -813,6 +829,7 @@ async fn collection_lists_content_once_and_keeps_a_shared_base_of_another_chain(
     )
     .await;
     crate::test_support::namespace_store(&store, &namespace_id)
+        .folding_to_objects()
         .fold_as_test_writer()
         .await
         .expect("fold");
@@ -845,6 +862,7 @@ async fn collection_lists_content_once_and_keeps_a_shared_base_of_another_chain(
         .expect("one outcome")
         .expect("other file");
     crate::test_support::namespace_store(&store, &namespace_id)
+        .folding_to_objects()
         .fold_as_test_writer()
         .await
         .expect("fold other file");
@@ -923,6 +941,7 @@ async fn collection_lists_content_once_and_keeps_a_shared_base_of_another_chain(
     )
     .await;
     crate::test_support::namespace_store(&store, &namespace_id)
+        .folding_to_objects()
         .fold_as_test_writer()
         .await
         .expect("fold replacement");
@@ -1021,7 +1040,7 @@ async fn read_revision(
 }
 
 /// The content IDs that the manifest's revision rows name.
-async fn revision_content_ids(
+pub(super) async fn revision_content_ids(
     store: &RecordingStore<LocalFsStore>,
     manifest: &crate::namespace::control::LoadedManifest,
 ) -> std::collections::BTreeSet<ContentId> {
@@ -1085,6 +1104,7 @@ async fn collection_keeps_shared_objects_that_a_restore_names_across_a_floor_adv
     )
     .await;
     crate::test_support::namespace_store(&store, &namespace_id)
+        .folding_to_objects()
         .fold_as_test_writer()
         .await
         .expect("fold shared chain");
@@ -1108,6 +1128,7 @@ async fn collection_keeps_shared_objects_that_a_restore_names_across_a_floor_adv
         .await
         .expect("delete the other file");
     crate::test_support::namespace_store(&store, &namespace_id)
+        .folding_to_objects()
         .fold_as_test_writer()
         .await
         .expect("fold replacements");
@@ -1201,7 +1222,8 @@ async fn tail_revision_downloads_write_their_own_objects_in_either_order() {
             KeyPredicate::content_blob(),
             loonfs_test_support::stores::OperationSelector::Put,
         );
-        let namespace = crate::test_support::namespace_store(&blocked, &namespace_id);
+        let namespace =
+            crate::test_support::namespace_store(&blocked, &namespace_id).folding_to_objects();
         let view = namespace.load_current_metadata_view().await.expect("view");
         let access = ReadAccess::live(Authorizer::Service);
         let pool_id = pool_id(&store).await;
@@ -1255,7 +1277,7 @@ async fn tail_revision_downloads_write_their_own_objects_in_either_order() {
         for key in &keys {
             before.push(store.head(key).await.expect("head").expect("span"));
         }
-        engine.fold().await.expect("fold after downloads");
+        fold_to_objects(&mut engine).await;
         for (key, before) in keys.iter().zip(before) {
             assert_eq!(store.head(key).await.expect("head").expect("span"), before);
         }
@@ -1299,7 +1321,7 @@ async fn two_chains_in_one_fold_share_one_write_permit() {
     let deadline = OperationClock::start(0, Arc::new(StdMonotonicTimer::default()));
     let namespace = crate::NamespaceStore {
         content_writes: Arc::clone(&permits),
-        ..crate::test_support::namespace_store(&blocked, &namespace_id)
+        ..crate::test_support::namespace_store(&blocked, &namespace_id).folding_to_objects()
     };
     let position = engine.writer_position().expect("the session's position");
     let lane = engine.publication_lane();
@@ -1383,6 +1405,7 @@ async fn a_copy_carries_its_layout_without_shadowing_a_longer_fold() {
     )
     .await;
     crate::test_support::namespace_store(&store, &namespace_id)
+        .folding_to_objects()
         .fold_as_test_writer()
         .await
         .expect("fold append");
@@ -1413,6 +1436,7 @@ async fn a_copy_carries_its_layout_without_shadowing_a_longer_fold() {
             .expect("copy bytes");
         assert_eq!(read.bytes, b"hello");
         crate::test_support::namespace_store(&store, &namespace_id)
+            .folding_to_objects()
             .fold_as_test_writer()
             .await
             .expect("fold copy");
@@ -1568,7 +1592,7 @@ async fn a_pending_reference_keeps_its_chain_through_a_floor_advance() {
         )
         .await
         .expect("target");
-        engine.fold().await.expect("fold target");
+        fold_to_objects(&mut engine).await;
         engine.invalidate_projection();
         let original = InlineContent::new(
             ContentId::parse("con_00000000000000000000000004").expect("content"),
@@ -1688,6 +1712,7 @@ async fn a_pending_reference_keeps_its_chain_through_a_floor_advance() {
             .await
             .expect("commit reference");
         crate::test_support::namespace_store(&store, &namespace_id)
+            .folding_to_objects()
             .fold_wal_tail_in_lane(
                 &fold,
                 &engine.publication_lane(),

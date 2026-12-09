@@ -52,9 +52,37 @@ async fn family_on(
     store: crate::SharedObjectStore,
     wall_clock: Option<Arc<ManualClock>>,
 ) -> Family {
+    family_with(
+        directory,
+        store,
+        wall_clock,
+        crate::RuntimeConfig::default(),
+    )
+    .await
+}
+
+/// Creates the family of [`family`] in a runtime whose inline threshold is 0,
+/// so that each put uploads its file and each fold writes every chain with
+/// new bytes to an object, for a test whose subject is those objects.
+async fn family_folding_to_objects() -> Family {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let mut config = crate::RuntimeConfig::default();
+    config.inline_content.inline_content_threshold_bytes = 0;
+    family_with(directory, store, None, config).await
+}
+
+/// Creates the family of [`family_on`] in a runtime with `config`.
+async fn family_with(
+    directory: TempDir,
+    store: crate::SharedObjectStore,
+    wall_clock: Option<Arc<ManualClock>>,
+    config: crate::RuntimeConfig,
+) -> Family {
     let main_id = namespace_id("main");
     let builder = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
-        .writer_id(writer_id("merge-writer"));
+        .writer_id(writer_id("merge-writer"))
+        .config(config);
     let builder = match wall_clock {
         Some(clock) => builder.wall_clock(clock),
         None => builder,
@@ -1242,13 +1270,14 @@ async fn a_merge_writes_the_pieces_in_the_forks_tail_without_folding_the_fork() 
     }
 }
 
-/// Checks that the fork's own fold after a merge writes a span object of its
-/// own, with the bytes of the object that the merge wrote, and that a later
-/// merge of an append in the fork's tail writes only the appended pieces.
-/// `main`'s layout then lists the fold's extent and the second merge's
-/// extent, and both namespaces read the same bytes.
+/// Checks that the fork's own fold after a merge writes the fork's file to an
+/// inline extent of its own, while `main` keeps the span object that the merge
+/// wrote, and that a later merge of an append in the fork's tail writes the
+/// fork's inline extent and the appended pieces to one new span object, because a
+/// merge commit's layout never has an inline extent. Both namespaces read the
+/// same bytes at each step.
 #[tokio::test]
-async fn a_merge_after_the_forks_fold_writes_only_the_appended_pieces() {
+async fn a_merge_after_the_forks_fold_writes_the_forks_inline_extent_and_the_appended_pieces() {
     let family = family().await;
     let merge = || family.main.merge_fork(family.fork.id());
     merge().await.expect("the first merge");
@@ -1259,12 +1288,13 @@ async fn a_merge_after_the_forks_fold_writes_only_the_appended_pieces() {
     assert_eq!(merged.creator_namespace_id, folded.creator_namespace_id);
     assert_eq!(
         span_extents(&merged),
-        span_extents(&folded),
-        "the fork's fold writes an object of the merge's length"
+        [(content_id.clone(), 1, 0, 1)],
+        "the merge writes the fork's pieces to a span object"
     );
-    assert_ne!(
-        merged.extents, folded.extents,
-        "the fork's fold writes its own span object"
+    assert_eq!(
+        (folded.extents.as_slice(), folded.inline_extent_bytes),
+        (&[][..], 1),
+        "the fork's fold writes the file to an inline extent"
     );
     for namespace in [&family.main, &family.fork] {
         assert_eq!(family.fresh_read(namespace, "/b.txt").await, b"b");
@@ -1278,13 +1308,11 @@ async fn a_merge_after_the_forks_fold_writes_only_the_appended_pieces() {
     let (appended, layout) = family.layout(&family.main, "/b.txt").await;
     assert_eq!(appended, content_id, "the fork extends its own chain");
     assert_eq!(layout.creator_namespace_id, *family.fork.id());
-    assert_eq!(
-        span_extents(&layout),
-        [(content_id.clone(), 1, 0, 1), (content_id.clone(), 2, 0, 2)]
-    );
-    assert_eq!(
-        layout.extents[0], folded.extents[0],
-        "the second merge lists the fold's object"
+    assert_eq!(layout.inline_extent_bytes, 0);
+    assert_eq!(span_extents(&layout), [(content_id.clone(), 3, 0, 3)]);
+    assert_ne!(
+        layout.extents[0], merged.extents[0],
+        "the second merge writes a span object of its own"
     );
     for namespace in [&family.main, &family.fork] {
         assert_eq!(family.fresh_read(namespace, "/b.txt").await, b"b++");
@@ -1406,7 +1434,7 @@ async fn a_merge_snapshots_its_fork_after_another_process_replaced_the_folds_man
 /// the 17,408 bytes after it.
 #[tokio::test]
 async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap() {
-    let family = family().await;
+    let family = family_folding_to_objects().await;
     let main = &family.main;
     let mut expected = vec![b'a'; 4096];
     main.put_file("/log", &expected).await.expect("the file");
@@ -1448,5 +1476,59 @@ async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap() {
             _ => assert!(extents <= 32, "cycle {cycle}: {lengths:?}"),
         }
     }
+    assert_eq!(family.fresh_read(main, "/log").await, expected);
+}
+
+/// Checks that `main`'s folds keep a file within the extent cap across the
+/// fork, append, and merge cycles of
+/// [`fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap`], at
+/// the default inline threshold. Each of `main`'s folds sees only its
+/// 64-byte append, which fits in an inline extent, so the fold would keep the
+/// layout's extents as they are. Once those extents reach the cap, the fold
+/// writes an object instead, whose write combines them.
+#[tokio::test]
+async fn fork_append_merge_cycles_keep_mains_layout_within_the_extent_cap_at_the_default_threshold()
+{
+    let family = family().await;
+    let main = &family.main;
+    let mut expected = vec![b'a'; 4096];
+    main.put_file("/log", &expected).await.expect("the file");
+    main.fold_wal().await.expect("fold main");
+    let mut most_extents = 0;
+    for cycle in 1..=48 {
+        let fork_id = namespace_id(&format!("cycle-{cycle}"));
+        family
+            .runtime
+            .fork_namespace(main.id(), &fork_id)
+            .await
+            .expect("fork");
+        let fork = family
+            .runtime
+            .open_namespace(&fork_id)
+            .await
+            .expect("open fork");
+        fork.append_file("/log", &[b'f'; 1024])
+            .await
+            .expect("append in the fork");
+        main.merge_fork(&fork_id).await.expect("merge");
+        main.append_file("/log", &[b'm'; 64])
+            .await
+            .expect("append in main");
+        main.fold_wal().await.expect("fold main");
+        expected.extend([b'f'; 1024]);
+        expected.extend([b'm'; 64]);
+        let (_, folded) = family.layout(main, "/log").await;
+        // The extent cap is 32.
+        assert!(
+            folded.extents.len() <= 32,
+            "cycle {cycle}: {} extents",
+            folded.extents.len()
+        );
+        most_extents = most_extents.max(folded.extents.len());
+    }
+    assert!(
+        most_extents > 16,
+        "the cycles reach the cap: {most_extents}"
+    );
     assert_eq!(family.fresh_read(main, "/log").await, expected);
 }

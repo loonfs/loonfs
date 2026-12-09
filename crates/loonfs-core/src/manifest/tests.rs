@@ -22,6 +22,7 @@ mod pools;
 mod retention;
 mod session_folds;
 mod streaming_compaction;
+mod tail_retention;
 mod trash;
 mod views_below_the_head;
 

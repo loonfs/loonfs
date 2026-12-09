@@ -361,7 +361,8 @@ impl RuntimeCore {
     }
 
     /// Returns `namespace_id`'s components: this core's store, caches,
-    /// clocks, content write permits, run policy, and inline tail limit.
+    /// clocks, content write permits, run policy, inline tail limit, and inline
+    /// threshold.
     pub(crate) fn namespace_store(
         &self,
         namespace_id: &NamespaceId,
@@ -380,6 +381,10 @@ impl RuntimeCore {
                 .config
                 .inline_content
                 .inline_content_tail_limit_bytes,
+            self.inner
+                .config
+                .inline_content
+                .inline_content_threshold_bytes,
         )
     }
 
@@ -400,6 +405,10 @@ impl RuntimeCore {
                 .config
                 .inline_content
                 .inline_content_tail_limit_bytes,
+            self.inner
+                .config
+                .inline_content
+                .inline_content_threshold_bytes,
         )
     }
 
