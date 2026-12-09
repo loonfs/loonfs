@@ -188,8 +188,9 @@ impl InlineFile {
     }
 }
 
-/// Checks that a copy of a file whose layout is an object extent and an inline
-/// extent, and whose reference needs no pending pieces, writes the inline
+/// Checks that a copy of a file whose layout ends in an inline extent, alone
+/// or after an object extent, and whose reference needs no pending pieces,
+/// writes the inline
 /// extent's bytes to one span object, and that the chain's later copy, the
 /// creator's append to the chain's newest revision, and a restore write
 /// none: the copy's layout, which is as long as the inline extent's layout and
@@ -197,8 +198,7 @@ impl InlineFile {
 /// before and after a fold.
 #[tokio::test]
 async fn a_copy_writes_the_inline_extent_to_one_object_that_later_writes_use() {
-    // A copy of a file in an inline extent alone is a put of the file's bytes.
-    for (case, split) in SPLITS.into_iter().filter(|&(_, split)| split > 0) {
+    for (case, split) in SPLITS {
         let (file, layout) = split_file(b"a file whose last bytes are rows", split).await;
         let revision_no = file.revision_no.0;
         let mut engine = file.commit_engine().await;
