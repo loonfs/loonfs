@@ -3,13 +3,13 @@
 use super::plan::CompactionPlacement;
 use super::run_iterator::LocalityGrouping;
 use crate::error::{CoreError, Result};
+use crate::metadata::row_decode::chain_bytes_row_end;
 use crate::metadata::DirentryBindingRecord;
 use loonfs_types::format::manifest::{
-    ChainBytesRecord, ContentLayoutRecord, DeltaPosition, MetadataRow, MetadataRowFamily,
-    TrashRowAction,
+    ContentLayoutRecord, DeltaPosition, MetadataRow, MetadataRowFamily, TrashRowAction,
 };
 use loonfs_types::MetadataFamilyGroup;
-use loonfs_types::{u64_from_usize, CommitSeq, InodeId, NameKey};
+use loonfs_types::{CommitSeq, InodeId, NameKey};
 
 /// One row a retention operator kept, and the family it belongs to.
 pub(super) type KeptRow = (MetadataRowFamily, MetadataRow);
@@ -161,10 +161,10 @@ impl LayoutRetention {
                 Ok(Some(row))
             }
             MetadataRow::ChainBytes(bytes) => {
+                let end = chain_bytes_row_end(bytes)?;
                 let CompactionPlacement::Base { .. } = self.placement else {
                     return Ok(Some(row));
                 };
-                let end = bytes_row_end(bytes)?;
                 let kept = self
                     .first_layout_extents_bytes
                     .is_none_or(|extents_bytes| end > extents_bytes);
@@ -193,20 +193,6 @@ impl LayoutRetention {
     fn close_group(&mut self) {
         self.first_layout_extents_bytes = None;
     }
-}
-
-/// Returns the chain offset where a bytes row's bytes end.
-fn bytes_row_end(bytes: &ChainBytesRecord) -> Result<u64> {
-    bytes
-        .offset
-        .checked_add(u64_from_usize(bytes.bytes.len()))
-        .ok_or_else(|| {
-            CoreError::NamespaceCorrupt(format!(
-                "the bytes row of content `{}` at offset {} ends past the largest chain \
-                 offset; refusing to compact it into a run",
-                bytes.content_id, bytes.offset
-            ))
-        })
 }
 
 /// Keeps every file, attribute, and access revision and every tombstone
@@ -572,6 +558,7 @@ pub(crate) fn retention_clusters(group: MetadataFamilyGroup) -> &'static [Retent
 #[cfg(test)]
 mod tests {
     use super::*;
+    use loonfs_types::format::manifest::ChainBytesRecord;
     use loonfs_types::ROOT_INODE_ID;
     use loonfs_types::{
         AccessRevisionNo, AttributesRevisionNo, DisplayName, InodeId, NameKey, RevisionNo,

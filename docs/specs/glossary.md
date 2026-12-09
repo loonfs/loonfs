@@ -163,7 +163,7 @@ A chain's extents, which are the part of the chain that content objects store, i
 
 ### Bytes row
 
-A metadata row that stores one range of a chain's bytes, in the `chain_bytes` [row family](#row-family). The row records the chain's content ID, the offset where the range starts in the chain, and the bytes. A chain's bytes rows sort by offset. For example, a chain can have a 900-byte row at offset 0 and a 100-byte row at offset 900. See [Metadata rows and row keys](format.md#a6-metadata-rows-and-row-keys).
+A metadata row that stores one range of a chain's bytes, in the `chain_bytes` [row family](#row-family). Only a [fold](#fold) writes bytes rows, one for each chain whose new bytes it doesn't write to a content object. The row records the chain's content ID, the offset where the range starts in the chain, and the bytes. A chain's bytes rows sort by offset. For example, a chain can have a 900-byte row at offset 0 and a 100-byte row at offset 900. See [Metadata rows and row keys](format.md#a6-metadata-rows-and-row-keys).
 
 ### Rows extent
 
@@ -175,11 +175,11 @@ Any content object of a chain other than the chain's "whole object" (`content/{c
 
 ### Piece
 
-A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to content objects as extents before publishing a manifest covering that WAL object. Copy validation, merge planning, and forking a source with a WAL tail can also materialize another member's pieces into extents so they don't wait for that member's fold.
+A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to bytes rows or to content objects before publishing a manifest covering that WAL object. Copy validation, merge planning, and forking a source with a WAL tail can also materialize another member's pieces into extents so they don't wait for that member's fold.
 
 ### Inline content
 
-Small file bytes committed directly inside a WAL object as pieces rather than uploaded first. A fold writes them to a content object before the WAL object becomes eligible for garbage collection. See [File contents and ownership](format.md#15-file-contents-and-ownership).
+Small file bytes committed directly inside a WAL object as pieces rather than uploaded first. A fold writes them to a bytes row, or to a content object, before the WAL object becomes eligible for garbage collection. See [File contents and ownership](format.md#15-file-contents-and-ownership).
 
 ### Assembly
 
@@ -233,7 +233,7 @@ A set of related row families compacted together to keep them consistent (for ex
 
 ### Fold
 
-Writing committed records from the WAL tail into new metadata segments and publishing the next manifest so readers replay fewer WAL objects. Folding does not change visible history, and the namespace's writer session runs it. See [Folding the WAL](format.md#7-folding-the-wal).
+Writing committed records from the WAL tail into new metadata segments and publishing the next manifest so readers replay fewer WAL objects. A fold also moves the tail's [pieces](#piece) out of the WAL. It writes each chain's new bytes as one [bytes row](#bytes-row), or writes them to a content object when the chain's bytes rows would pass the folding runtime's inline threshold (64 KiB by default). For example, a fold that covers a put of a 900-byte file writes one 900-byte row and no content object. Folding does not change visible history, and the namespace's writer session runs it. See [Folding the WAL](format.md#7-folding-the-wal).
 
 ### Fold age
 

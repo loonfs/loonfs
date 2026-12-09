@@ -1693,12 +1693,14 @@ async fn a_strong_read_from_a_cached_head_below_a_claim_reads_the_newest_manifes
         line("get {ns} WalObject 00000000000000000012"),
         line("head {ns} MetadataManifest 00000000000000000019"),
         line("get {ns} Boundary"),
-        // The read from the newest manifest.
+        // The read from the newest manifest, whose segments hold the file's
+        // bytes in a bytes row, so the read gets no content object.
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
-        "get pool ContentBlob".to_owned(),
+        line("get {ns} MetadataSegment"),
+        line("get {ns} MetadataSegment"),
     ];
     assert_eq!(
         loonfs_test_support::stores::request_lines(&fixture.recording.take()),
@@ -1854,12 +1856,15 @@ async fn a_strong_read_from_a_collected_manifest_reads_the_newest_manifest() {
         line("get {ns} WalObject 00000000000000000011"),
         line("head {ns} MetadataManifest 00000000000000000018"),
         line("get {ns} Boundary"),
-        // The second run's read from the newest manifest.
+        // The second run's read from the newest manifest, whose segments
+        // hold the file's bytes in a bytes row, so the read gets no content
+        // object.
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
-        "get pool ContentBlob".to_owned(),
+        line("get {ns} MetadataSegment"),
+        line("get {ns} MetadataSegment"),
     ];
     assert_eq!(
         loonfs_test_support::stores::request_lines(&fixture.recording.take()),

@@ -743,7 +743,7 @@ async fn a_parent_binding_cycle_is_namespace_corruption_for_visibility_and_curre
         });
     }
     let segments = crate::test_support::namespace_store(&store, &namespace_id)
-        .build_manifest_segments(&builder.build(), &HashMap::new())
+        .build_manifest_segments(&builder.build(), &Default::default())
         .await
         .expect("build segments");
     let manifest = publish_manifest_with_segments(

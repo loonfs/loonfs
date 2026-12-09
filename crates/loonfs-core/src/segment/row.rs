@@ -2,10 +2,10 @@
 //! row-key order.
 
 use crate::metadata::{trash_record_from_tombstone, MetadataState};
-use loonfs_types::format::manifest::{ContentLayoutRecord, MergeIndexRecord};
+use crate::storage::tail_content::FoldedTailContent;
+use loonfs_types::format::manifest::MergeIndexRecord;
 use loonfs_types::format::manifest::{MetadataRow, MetadataRowFamily, TrashRowAction};
-use loonfs_types::{CommitSeq, ContentId};
-use std::collections::HashMap;
+use loonfs_types::CommitSeq;
 
 #[cfg(test)]
 pub(crate) fn metadata_states_equivalent(left: &MetadataState, right: &MetadataState) -> bool {
@@ -64,7 +64,8 @@ pub(crate) fn manifest_rows_for_family(
             .cloned()
             .map(MetadataRow::ContentLayout)
             .collect::<Vec<_>>(),
-        // No commit writes a bytes row, so metadata state stores none.
+        // Only a fold writes a bytes row, so metadata state stores none (see
+        // `with_fold_rows`).
         MetadataRowFamily::ChainBytes => Vec::new(),
         MetadataRowFamily::CommitReceipts => metadata_state
             .commit_receipts()
@@ -115,17 +116,30 @@ pub(crate) fn manifest_rows_for_family_after_seq(
         .collect()
 }
 
-/// Replaces tail layouts for chains the fold wrote and restores row-key order.
-pub(super) fn with_layouts(
+/// Replaces the tail's layouts of the chains that a fold wrote with the
+/// fold's layouts, adds the fold's bytes rows, and restores row-key order.
+pub(super) fn with_fold_rows(
     family: MetadataRowFamily,
     mut rows: Vec<MetadataRow>,
-    layouts: &HashMap<ContentId, ContentLayoutRecord>,
+    folded: &FoldedTailContent,
 ) -> Vec<MetadataRow> {
-    if family == MetadataRowFamily::ContentLayouts {
-        rows.retain(|row| !matches!(row, MetadataRow::ContentLayout(record) if layouts.contains_key(&record.content_id)));
-        rows.extend(layouts.values().cloned().map(MetadataRow::ContentLayout));
-        rows.sort_by_key(MetadataRow::row_key);
+    match family {
+        MetadataRowFamily::ContentLayouts => {
+            rows.retain(|row| !matches!(row, MetadataRow::ContentLayout(record) if folded.layouts.contains_key(&record.content_id)));
+            rows.extend(
+                folded
+                    .layouts
+                    .values()
+                    .cloned()
+                    .map(MetadataRow::ContentLayout),
+            );
+        }
+        MetadataRowFamily::ChainBytes => {
+            rows.extend(folded.rows.iter().cloned().map(MetadataRow::ChainBytes));
+        }
+        _ => return rows,
     }
+    rows.sort_by_key(MetadataRow::row_key);
     rows
 }
 

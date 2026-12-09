@@ -1,5 +1,8 @@
-//! Reads of chains whose layouts end in a rows extent, from bytes rows that
-//! the tests write through the segment writer and publish in a manifest.
+//! Reads of chains whose layouts end in a rows extent. Most tests read
+//! bytes rows that a real fold wrote. A test that needs a state no fold
+//! writes, such as broken rows or an object extent that takes part of its
+//! object before a rows extent, writes the rows through the segment writer
+//! and publishes them in a manifest.
 
 use super::*;
 use crate::compaction::plan::{
@@ -21,11 +24,12 @@ use loonfs_types::{
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
+mod folds;
 mod writes;
 
-/// A namespace whose file `path` a fold stored in one object, after at least
-/// one later commit, so that a layout row of the file's chain at the head's
-/// sequence is the chain's greatest layout.
+/// A namespace whose file `path` a fold stored in one object or in bytes
+/// rows, after at least one later commit, so that a layout row of the file's
+/// chain at the head's sequence is the chain's greatest layout.
 struct RowsFile {
     /// The directory of the store, which every file of the store keeps.
     directory: Arc<tempfile::TempDir>,
@@ -35,70 +39,123 @@ struct RowsFile {
     inode_id: InodeId,
     content_ref: ContentRef,
     bytes: Vec<u8>,
-    /// The extent of the object that the fold wrote for the file.
-    folded: ContentExtent,
+    /// The revision of the file whose reference is `content_ref`.
+    revision_no: RevisionNo,
+    /// The extent of the object that the fold wrote for the file, or `None`
+    /// when the fold wrote the file to a bytes row.
+    folded: Option<ContentExtent>,
     head_seq: CommitSeq,
+}
+
+/// Where the fold of a [`RowsFile`] writes the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoldTo {
+    /// One object, which a fold with an inline threshold of 0 writes, and
+    /// which the tests' hand-built layouts take bytes from.
+    Object,
+    /// One bytes row, which a fold at the default inline threshold writes.
+    Rows,
 }
 
 /// Returns the file `/file-0` of a new namespace, which a fold stored in one
 /// object.
 async fn rows_file(bytes: &[u8]) -> RowsFile {
-    rows_file_after_commits(bytes, 1).await
+    new_file(bytes, FoldTo::Object).await
 }
 
-/// Builds a [`RowsFile`] whose file `later_commits` commits follow, so the
-/// head's sequence is `1 + later_commits`, and layouts of the file's chain
-/// can be written at each sequence above the file's commit.
-async fn rows_file_after_commits(bytes: &[u8], later_commits: usize) -> RowsFile {
+/// Returns the file `/file-0` of a new namespace, which a fold stored in one
+/// bytes row with a layout of one rows extent.
+async fn folded_rows_file(bytes: &[u8]) -> RowsFile {
+    new_file(bytes, FoldTo::Rows).await
+}
+
+/// Returns the file `/file-0` of a new namespace, which a fold stored where
+/// `fold_to` says.
+async fn new_file(bytes: &[u8], fold_to: FoldTo) -> RowsFile {
     let (directory, store, mut engine, context) = setup().await;
     RowsFile::folded(
         Arc::new(directory),
         store,
         &mut engine,
         &context,
-        "file",
-        bytes,
-        later_commits,
+        ("file", bytes),
+        fold_to,
     )
     .await
 }
 
+/// Returns the file `/file-0` of a new namespace whose bytes real folds
+/// wrote: for a `split` of 0, one fold of the file to one bytes row, and
+/// otherwise a fold of the first `split` bytes to an object and a fold of an
+/// append of the rest to one bytes row. Returns the file at its newest
+/// revision and the chain's greatest layout.
+async fn split_file(bytes: &[u8], split: u64) -> (RowsFile, ContentLayout) {
+    let file = if split == 0 {
+        folded_rows_file(bytes).await
+    } else {
+        let start = usize_from_u64(split);
+        rows_file(&bytes[..start])
+            .await
+            .append_and_fold("rest", &bytes[start..], FoldTo::Rows)
+            .await
+    };
+    let layout = file.greatest_layout().await;
+    assert_eq!(layout.rows_bytes, bytes.len() as u64 - split, "{layout:?}");
+    (file, layout)
+}
+
 impl RowsFile {
-    /// Publishes `bytes` at `/{name}-0` and `later_commits` later files in the
-    /// namespace of `engine`, folds them, and returns the file.
+    /// Publishes `bytes` at `/{name}-0` and one later file in the namespace
+    /// of `engine`, folds them to where `fold_to` says, and returns the file.
+    /// The later file's commit lets a test write layouts of the file's chain
+    /// at the head's sequence, above the file's commit.
     async fn folded(
         directory: Arc<tempfile::TempDir>,
         store: Arc<RecordingStore<LocalFsStore>>,
         engine: &mut RecordingEngine,
         context: &WriterAt,
-        name: &str,
-        bytes: &[u8],
-        later_commits: usize,
+        (name, bytes): (&str, &[u8]),
+        fold_to: FoldTo,
     ) -> RowsFile {
         let namespace_id = engine.namespace.namespace_id.clone();
         let value = inline(Bytes::copy_from_slice(bytes));
         publish(engine, context, candidate(name, vec![value.clone()]))
             .await
             .expect("publish the file");
-        for later in 0..later_commits {
-            publish(
-                engine,
-                context,
-                candidate(
-                    &format!("{name}-later{later}"),
-                    vec![inline(Bytes::from_static(b"later"))],
-                ),
-            )
-            .await
-            .expect("publish a later file");
+        publish(
+            engine,
+            context,
+            candidate(
+                &format!("{name}-later"),
+                vec![inline(Bytes::from_static(b"later"))],
+            ),
+        )
+        .await
+        .expect("publish a later file");
+        match fold_to {
+            FoldTo::Object => drop(fold_to_objects(engine).await),
+            FoldTo::Rows => drop(engine.fold().await.expect("fold")),
         }
-        engine.fold().await.expect("fold");
         let content_ref = value.content_ref().clone();
         let layout =
             crate::test_support::content_layout(&store, &namespace_id, &content_ref.content_id)
                 .await
                 .expect("the fold writes a layout");
-        let [folded] = <[ContentExtent; 1]>::try_from(layout.extents).expect("one folded object");
+        let folded = match fold_to {
+            FoldTo::Object => {
+                let [folded] =
+                    <[ContentExtent; 1]>::try_from(layout.extents).expect("one folded object");
+                Some(folded)
+            }
+            FoldTo::Rows => {
+                assert_eq!(
+                    (layout.extents.as_slice(), layout.rows_bytes),
+                    (&[][..], bytes.len() as u64),
+                    "the fold writes one rows extent"
+                );
+                None
+            }
+        };
         let namespace = crate::test_support::namespace_store(&store, &namespace_id);
         let view = namespace.load_current_metadata_view().await.expect("view");
         let path = format!("/{name}-0");
@@ -121,6 +178,7 @@ impl RowsFile {
             inode_id,
             content_ref,
             bytes: bytes.to_vec(),
+            revision_no: RevisionNo(1),
             folded,
             head_seq,
         }
@@ -151,11 +209,61 @@ impl RowsFile {
         })
     }
 
+    /// Returns the extent of the object that the fold wrote for the file.
+    fn folded_object(&self) -> &ContentExtent {
+        self.folded
+            .as_ref()
+            .expect("the fold wrote the file to an object")
+    }
+
     /// Returns the folded object's extent cut to its first `length` bytes.
     fn object_prefix(&self, length: u64) -> ContentExtent {
         ContentExtent {
             length,
-            ..self.folded.clone()
+            ..self.folded_object().clone()
+        }
+    }
+
+    /// Appends `appended` to the file's revision in a new commit, folds the
+    /// namespace's tail to where `fold_to` says, and returns the file at the
+    /// new revision.
+    async fn append_and_fold(&self, commit_id: &str, appended: &[u8], fold_to: FoldTo) -> RowsFile {
+        let mut engine = self.commit_engine().await;
+        publish(
+            &mut engine,
+            &crate::test_support::writer_at("writer", 1_000),
+            request(commit_id, vec![append(&self.path, appended)]),
+        )
+        .await
+        .expect(commit_id);
+        match fold_to {
+            FoldTo::Object => drop(fold_to_objects(&mut engine).await),
+            FoldTo::Rows => drop(engine.fold().await.expect("fold")),
+        }
+        self.at_revision(
+            self.revision_no.0 + 1,
+            &[self.bytes.as_slice(), appended].concat(),
+        )
+    }
+
+    /// Returns the same file at revision `revision_no`, whose bytes are
+    /// `bytes`, of the same chain.
+    fn at_revision(&self, revision_no: u64, bytes: &[u8]) -> RowsFile {
+        RowsFile {
+            directory: Arc::clone(&self.directory),
+            store: Arc::clone(&self.store),
+            namespace_id: self.namespace_id.clone(),
+            path: self.path.clone(),
+            inode_id: self.inode_id,
+            content_ref: ContentRef::blob_v1(
+                self.content_ref.content_id.clone(),
+                bytes,
+                loonfs_types::ChecksumAlgorithm::Crc64nvme,
+            ),
+            bytes: bytes.to_vec(),
+            revision_no: RevisionNo(revision_no),
+            folded: self.folded.clone(),
+            head_seq: self.head_seq,
         }
     }
 
@@ -301,8 +409,8 @@ impl RowsFile {
         bytes_segments
     }
 
-    /// Publishes a file `/{id}-0` through a new writer, folds it, and
-    /// returns the head's sequence after the fold.
+    /// Publishes a file `/{id}-0` through a new writer, folds it to an
+    /// object, and returns the head's sequence after the fold.
     async fn commit_and_fold(&self, id: &str) -> CommitSeq {
         let context = crate::test_support::writer_at("writer", 2_000);
         let mut engine = NamespaceCommitEngine::new(
@@ -317,7 +425,7 @@ impl RowsFile {
         )
         .await
         .expect("publish another file");
-        engine.fold().await.expect("fold");
+        fold_to_objects(&mut engine).await;
         crate::test_support::namespace_store(&self.store, &self.namespace_id)
             .load_current_metadata_view()
             .await
@@ -373,8 +481,9 @@ impl RowsFile {
         crate::test_support::read_context(&self.store, &self.namespace_id).await
     }
 
-    /// Reads the file's first revision whole in each way that returns file
-    /// bytes, and returns each way's name and result.
+    /// Reads the file's revision whole in each way that returns file bytes,
+    /// and returns each way's name and result. The ways that read the path's
+    /// current revision expect it to be the file's revision.
     async fn read_whole(&self) -> Vec<(&'static str, Result<Vec<u8>>)> {
         let engine = self.engine();
         let context = self.context().await;
@@ -391,14 +500,14 @@ impl RowsFile {
             (
                 "revision",
                 engine
-                    .read_file_revision(&self.path, RevisionNo(1), &context, None)
+                    .read_file_revision(&self.path, self.revision_no, &context, None)
                     .await
                     .map(|file| file.bytes),
             ),
             (
                 "inode",
                 engine
-                    .read_file_revision_by_inode(self.inode_id, RevisionNo(1), &context, None)
+                    .read_file_revision_by_inode(self.inode_id, self.revision_no, &context, None)
                     .await,
             ),
             (
@@ -416,7 +525,7 @@ impl RowsFile {
                 match engine
                     .read_file_stream_by_inode(
                         self.inode_id,
-                        Some(RevisionNo(1)),
+                        Some(self.revision_no),
                         &context,
                         chunk_bytes,
                         whole,
@@ -515,6 +624,18 @@ async fn collect(
     Ok(bytes)
 }
 
+/// Returns the offset and the length of each bytes row in `runs`, in run
+/// order.
+fn bytes_rows(runs: &[(RunTier, Vec<MetadataRow>)]) -> Vec<(u64, usize)> {
+    runs.iter()
+        .flat_map(|(_, rows)| rows)
+        .filter_map(|row| match row {
+            MetadataRow::ChainBytes(row) => Some((row.offset, row.bytes.len())),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Returns whether any request in `store` read a content object.
 fn read_content(store: &RecordingStore<LocalFsStore>) -> bool {
     store
@@ -523,17 +644,13 @@ fn read_content(store: &RecordingStore<LocalFsStore>) -> bool {
         .any(|operation| loonfs_objectstore::layout::content_id_of(operation.key()).is_some())
 }
 
-/// Checks that a file whose layout is one rows extent reads whole and by
-/// range from its one bytes row, without a content request.
+/// Checks that a file that a fold wrote to one bytes row, with a layout of
+/// one rows extent, reads whole and by range from that row, without a
+/// content request.
 #[tokio::test]
 async fn a_layout_of_rows_alone_reads_its_bytes_row() {
-    let file = rows_file(b"a small file of rows").await;
+    let file = folded_rows_file(b"a small file of rows").await;
     let size = file.bytes.len() as u64;
-    file.publish_runs(vec![vec![
-        file.layout(vec![], size),
-        file.row(0, &file.bytes),
-    ]])
-    .await;
     file.store.reset();
     file.assert_reads(&[(0, size), (0, 5), (5, size), (size - 1, size)])
         .await;
@@ -595,20 +712,25 @@ async fn rows_below_the_extents_end_are_ignored() {
 }
 
 /// Checks that the WAL tail's pieces follow a rows extent, and that a read
-/// of the earlier revision stops at that revision's size. The pieces are the
-/// creator's append to the chain's newest revision, whose commit has no
-/// layout, because a commit's layout never has a rows extent.
+/// of an earlier revision stops at that revision's size. A fold writes the
+/// file to an object, and two later folds each write an append to a bytes
+/// row. The pieces are the creator's append to the chain's newest revision,
+/// whose commit has no layout, because a commit's layout never has a rows
+/// extent.
 #[tokio::test]
 async fn tail_pieces_follow_a_rows_extent() {
-    let file = rows_file(b"folded rows").await;
-    let size = file.bytes.len() as u64;
-    let rows = file.rows(6, &[8]);
-    file.publish_runs(vec![[
-        vec![file.layout(vec![file.object_prefix(6)], size - 6)],
-        rows,
-    ]
-    .concat()])
+    let first = rows_file(b"folded").await;
+    let file = first
+        .append_and_fold("first-row", b" r", FoldTo::Rows)
+        .await
+        .append_and_fold("second-row", b"ows", FoldTo::Rows)
         .await;
+    let layout = file.greatest_layout().await;
+    assert_eq!(
+        (layout.extents.len(), layout.rows_bytes),
+        (1, 5),
+        "{layout:?}"
+    );
     let whole = [file.bytes.as_slice(), b" and a tail"].concat();
     publish(
         &mut file.commit_engine().await,
@@ -624,7 +746,7 @@ async fn tail_pieces_follow_a_rows_extent() {
     );
     let engine = file.engine();
     let context = file.context().await;
-    for (revision_no, expected) in [(1, &file.bytes), (2, &whole)] {
+    for (revision_no, expected) in [(1, &first.bytes), (3, &file.bytes), (4, &whole)] {
         assert_eq!(
             engine
                 .read_file_revision_by_inode(file.inode_id, RevisionNo(revision_no), &context, None)
@@ -1082,13 +1204,6 @@ impl RowsFile {
         by_run
     }
 
-    /// Writes the file's bytes to a new span object of its chain, and
-    /// returns that object's extent.
-    async fn span_object(&self) -> ContentExtent {
-        self.span_object_of(&self.bytes, 0, self.bytes.len() as u64)
-            .await
-    }
-
     /// Writes `object_bytes` to a new span object of the file's chain, and
     /// returns an extent that takes `length` bytes of it from `offset`.
     async fn span_object_of(&self, object_bytes: &[u8], offset: u64, length: u64) -> ContentExtent {
@@ -1120,28 +1235,24 @@ impl RowsFile {
 const LAYOUTS: MetadataFamilyGroup = MetadataFamilyGroup::ContentLayouts;
 
 /// Checks that reads of a chain stay correct across the compactions that
-/// drop its bytes rows. The fold writes the group's base run with a layout
-/// of one object. The chain then gets a 9-byte row with a layout of rows
-/// alone, and a row of the rest with a longer layout of rows alone, in two
-/// delta runs at sequences 1 and 2. A base compaction of those runs keeps
-/// both rows, because the longer layout of rows alone is the longest, and a
-/// fresh reader then reads across the row boundary from the compacted run.
-/// Next a layout of one span object that stores every byte arrives in a
-/// delta run at sequence 3, and a base compaction of every run drops the
-/// rows and keeps the object's layout. A shorter reference to the chain
-/// reads correctly at every step too.
+/// drop its bytes rows. A fold writes the file's first 9 bytes to a bytes
+/// row, and a later fold writes an append of the rest to a second row. A
+/// base compaction of every run keeps both rows, because the chain's longest
+/// layout is rows alone, and a fresh reader then reads across the row
+/// boundary from the compacted run. A copy then writes the rows extent's
+/// bytes to one span object, whose layout becomes the chain's greatest, and
+/// after a fold a base compaction of every run drops the rows and keeps
+/// that layout. The first revision, a shorter reference to the chain, reads
+/// correctly at every step too.
 #[tokio::test]
 async fn reads_stay_correct_while_compactions_drop_the_rows_an_object_stores() {
-    // Two later commits put the head at sequence 3, so each injected run can
-    // have its own sequence at or below the head.
-    let file = rows_file_after_commits(b"rows that an object stores later", 2).await;
-    assert_eq!(file.head_seq, CommitSeq(3));
-    let size = file.bytes.len() as u64;
+    let bytes = b"rows that an object stores later";
     let cut = 9;
-    let first_layout = file.layout_at(CommitSeq(1), vec![], cut);
-    let first_row = file.row_at(CommitSeq(1), 0, file.part(0, cut));
-    let rows_layout = file.layout_at(CommitSeq(2), vec![], size);
-    let second_row = file.row_at(CommitSeq(2), cut, file.part(cut, size));
+    let first = folded_rows_file(&bytes[..9]).await;
+    let file = first
+        .append_and_fold("rest", &bytes[9..], FoldTo::Rows)
+        .await;
+    let size = bytes.len() as u64;
     let ranges = [
         (0, size),
         (0, cut),
@@ -1149,52 +1260,36 @@ async fn reads_stay_correct_while_compactions_drop_the_rows_an_object_stores() {
         (cut, size),
         (size - 1, size),
     ];
-    let shorter_bytes = file.part(0, cut + 4).to_vec();
-    let shorter = ContentRef::blob_v1(
-        file.content_ref.content_id.clone(),
-        &shorter_bytes,
-        loonfs_types::ChecksumAlgorithm::Crc64nvme,
-    );
     let assert_shorter_reads = async || {
-        let read = file
+        let read = first
             .engine()
-            .read_content_ref(&shorter, u64::MAX, &file.context().await)
+            .read_content_ref(&first.content_ref, u64::MAX, &first.context().await)
             .await
             .expect("read the shorter reference");
-        assert_eq!(read, shorter_bytes);
+        assert_eq!(read, first.bytes);
     };
-    let [(RunTier::Base, folded_layout)] =
-        <[_; 1]>::try_from(file.chain_rows_by_layout_run().await).expect("the fold writes one run")
-    else {
-        panic!("the fold writes the group's base run");
+    let compact_every_run = async || {
+        let (_, runs) = file.layout_group_runs().await;
+        file.compact_oldest_layout_runs(runs.len()).await;
     };
 
-    file.publish_runs(vec![
-        vec![first_layout.clone(), first_row.clone()],
-        vec![rows_layout.clone(), second_row.clone()],
-    ])
-    .await;
-    assert_eq!(
-        file.chain_rows_by_layout_run().await,
-        vec![
-            (RunTier::Base, folded_layout),
-            (RunTier::Delta, vec![first_layout, first_row.clone()]),
-            (
-                RunTier::Delta,
-                vec![rows_layout.clone(), second_row.clone()]
-            ),
-        ],
-        "compaction order puts the base first, then the runs by sequence"
-    );
+    let folded = file.chain_rows_by_layout_run().await;
+    assert!(folded.len() >= 2, "each fold writes a run: {folded:?}");
+    assert_eq!(bytes_rows(&folded), [(0, 9), (cut, bytes.len() - 9)]);
     file.store.reset();
     file.assert_reads(&ranges).await;
     assert_shorter_reads().await;
     assert!(!read_content(&file.store), "the rows serve every read");
 
-    file.compact_oldest_layout_runs(3).await;
+    compact_every_run().await;
+    let compacted = file.chain_rows_by_layout_run().await;
     assert_eq!(
-        file.chain_rows_by_layout_run().await,
-        vec![(RunTier::Base, vec![rows_layout, first_row, second_row])],
+        compacted.iter().map(|(tier, _)| *tier).collect::<Vec<_>>(),
+        [RunTier::Base]
+    );
+    assert_eq!(
+        bytes_rows(&compacted),
+        [(0, 9), (cut, bytes.len() - 9)],
         "the longest layout stores every byte in rows"
     );
     // Each read builds a new reader, so it reads the compacted run cold.
@@ -1203,8 +1298,15 @@ async fn reads_stay_correct_while_compactions_drop_the_rows_an_object_stores() {
     assert_shorter_reads().await;
     assert!(!read_content(&file.store), "the rows serve every read");
 
-    let object_layout = file.layout(vec![file.span_object().await], 0);
-    file.publish_runs(vec![vec![object_layout.clone()]]).await;
+    let mut engine = file.commit_engine().await;
+    publish(
+        &mut engine,
+        &crate::test_support::writer_at("writer", 1_000),
+        request("copy", vec![copy(&file.path, "/copy")]),
+    )
+    .await
+    .expect("copy");
+    engine.fold().await.expect("fold the copy");
     let check_object_reads = async || {
         assert_eq!(file.greatest_layout().await.rows_bytes, 0);
         file.store.reset();
@@ -1214,10 +1316,8 @@ async fn reads_stay_correct_while_compactions_drop_the_rows_an_object_stores() {
     };
     check_object_reads().await;
 
-    file.compact_oldest_layout_runs(2).await;
-    assert_eq!(
-        file.chain_rows_by_layout_run().await,
-        vec![(RunTier::Base, vec![object_layout])]
-    );
+    compact_every_run().await;
+    let compacted = file.chain_rows_by_layout_run().await;
+    assert_eq!(bytes_rows(&compacted), [], "{compacted:?}");
     check_object_reads().await;
 }

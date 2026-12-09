@@ -1,4 +1,5 @@
-//! Writes WAL pieces as immutable extents and combines a chain's extents.
+//! Writes WAL pieces as immutable extents or bytes rows, and combines a
+//! chain's extents.
 
 use super::content::{
     content_object_key_for_ref, describe_checksum, DurableContentValidationError,
@@ -11,11 +12,12 @@ use crate::wal::ProjectedContent;
 use crate::Permits;
 use bytes::Bytes;
 use loonfs_objectstore::{required_checksum, AssemblySource, ObjectStore, ObjectStoreError};
-use loonfs_types::format::manifest::ContentLayoutRecord;
+use loonfs_types::format::manifest::{ChainBytesRecord, ContentLayoutRecord};
 use loonfs_types::{
     Checksum, ChecksumAlgorithm, ChecksumDigest, ContentExtent, ContentId, ContentLayout,
     ContentRef, ExtentObject, NamespaceId, PoolId, SpanObjectId,
 };
+use std::collections::HashMap;
 
 /// Checks whole values before any chain writes its content. `pool_id`
 /// identifies the prefix that an error's object key is under.
@@ -199,6 +201,139 @@ pub(crate) fn cut_layout(layout: &mut ContentLayout, size_bytes: u64) {
         remaining -= extent.length;
         true
     });
+}
+
+/// What a fold writes for the chains with pieces in its tail: a layout row
+/// for each chain that it writes, and its bytes rows.
+#[derive(Debug, Default)]
+pub(crate) struct FoldedTailContent {
+    pub(crate) layouts: HashMap<ContentId, ContentLayoutRecord>,
+    pub(crate) rows: Vec<ChainBytesRecord>,
+}
+
+/// What a fold writes for one chain with pieces in its tail (format spec,
+/// "Publishing a manifest").
+#[derive(Debug)]
+pub(crate) enum ChainFoldOutcome {
+    /// A layout in the fold's view already covers the tail's pieces, so the
+    /// fold writes nothing for the chain, and the tail's layout row goes into
+    /// the fold's run as it is.
+    Covered,
+    /// The chain's new layout row: of a zero-byte chain, or of an object that
+    /// the fold wrote.
+    Layout(ContentLayoutRecord),
+    /// The chain's new bytes as one bytes row at the end of the chain's
+    /// greatest layout, and the layout row whose rows extent ends with that
+    /// row.
+    Row {
+        layout: ContentLayoutRecord,
+        row: ChainBytesRecord,
+    },
+}
+
+/// Returns what a fold writes for the chain of `content`, whose tail pieces
+/// `assemble_tail_content` returned as `pieces`, after it writes the chain's
+/// object if the chain needs one.
+///
+/// The fold takes the chain's greatest layout in its view, which `lookup`
+/// reads. When the chain's bytes past that layout's end, together with the
+/// layout's rows extent, are at most `max_rows_bytes` (the folding runtime's
+/// inline threshold), the fold writes those bytes as one bytes row and sends
+/// no content request. Otherwise it writes the rows extent's bytes and the
+/// new bytes to an object under the fold's policy (see
+/// [`write_tail_content`]). A zero-byte chain gets a layout of one empty
+/// whole extent, and no object or row, because no reader fetches an empty
+/// object.
+pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>(
+    content_writes: ContentWrites<'_, S>,
+    lookup: &L,
+    content: &ProjectedContent,
+    pieces: Vec<Bytes>,
+    max_rows_bytes: u64,
+) -> Result<ChainFoldOutcome> {
+    let newest = &content.content_ref;
+    let pieces_start = content.pieces[0].offset;
+    let greatest = lookup.content_layout(&newest.content_id).await?;
+    if greatest.is_none() && newest.size_bytes == 0 {
+        return Ok(ChainFoldOutcome::Layout(ContentLayoutRecord {
+            content_id: newest.content_id.clone(),
+            committed_seq: content.committed_seq,
+            size_bytes: 0,
+            layout: ContentLayout {
+                creator_namespace_id: content.creator_namespace_id.clone(),
+                rows_bytes: 0,
+                extents: vec![ContentExtent {
+                    content_id: newest.content_id.clone(),
+                    object: ExtentObject::Whole {},
+                    object_bytes: 0,
+                    object_checksum: Checksum::compute(
+                        content_writes.store.checksum_algorithm(),
+                        &[],
+                    ),
+                    offset: 0,
+                    length: 0,
+                }],
+            },
+        }));
+    }
+    let layout_end = greatest.as_ref().map_or(0, |row| row.size_bytes);
+    if layout_end < pieces_start
+        || greatest
+            .as_ref()
+            .is_some_and(|row| row.layout.validate(row.size_bytes).is_err())
+    {
+        return Err(CoreError::NamespaceCorrupt(format!(
+            "content `{}` requires a layout covering {pieces_start} bytes",
+            newest.content_id
+        )));
+    }
+    let new_bytes = newest.size_bytes.saturating_sub(layout_end);
+    if new_bytes == 0 {
+        return Ok(ChainFoldOutcome::Covered);
+    }
+    let rows_bytes = greatest.as_ref().map_or(0, |row| row.layout.rows_bytes) + new_bytes;
+    if rows_bytes > max_rows_bytes {
+        let layout = write_tail_content(
+            content_writes,
+            lookup,
+            content,
+            pieces,
+            CombinePolicy::OwnAndSharedBaseExtents,
+        )
+        .await?;
+        return Ok(ChainFoldOutcome::Layout(layout));
+    }
+    // A zero-byte chain is never appended to, so a layout with new bytes
+    // after it has at least one byte and no empty extent.
+    let (creator_namespace_id, extents) = match greatest {
+        Some(row) => (row.layout.creator_namespace_id, row.layout.extents),
+        None => (content.creator_namespace_id.clone(), Vec::new()),
+    };
+    let mut skip = layout_end - pieces_start;
+    let mut bytes = Vec::with_capacity(loonfs_types::usize_from_u64(new_bytes));
+    for piece in &pieces {
+        let skipped = loonfs_types::usize_from_u64(skip.min(piece.len() as u64));
+        skip -= skipped as u64;
+        bytes.extend_from_slice(&piece[skipped..]);
+    }
+    Ok(ChainFoldOutcome::Row {
+        layout: ContentLayoutRecord {
+            content_id: newest.content_id.clone(),
+            committed_seq: content.committed_seq,
+            size_bytes: newest.size_bytes,
+            layout: ContentLayout {
+                creator_namespace_id,
+                extents,
+                rows_bytes,
+            },
+        },
+        row: ChainBytesRecord {
+            content_id: newest.content_id.clone(),
+            offset: layout_end,
+            committed_seq: content.committed_seq,
+            bytes,
+        },
+    })
 }
 
 /// Writes a chain's tail pieces as its next extent under the pool's prefix,

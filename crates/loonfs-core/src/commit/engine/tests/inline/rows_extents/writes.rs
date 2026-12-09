@@ -13,35 +13,15 @@ use loonfs_objectstore::layout::content_id_of;
 use loonfs_test_support::stores::{write_keys, FailStore, InjectedError, OperationKind};
 use std::num::NonZeroUsize;
 
-/// The layouts that the tests give a file's chain: how many of the folded
-/// object's bytes the layout's one object extent takes before the rows
-/// extent, where 0 means that the layout is one rows extent.
-const SPLITS: [(&str, u64); 2] = [("rows alone", 0), ("object then rows", 13)];
+/// The layouts that real folds give a file's chain in the tests (see
+/// [`split_file`]): how many of the file's bytes a fold writes to an object
+/// before a later fold writes the rest to a bytes row, where 0 means that
+/// one fold writes the whole file to a bytes row. The object is more than
+/// twice as long as the rows extent in every test, so a write of the rows
+/// extent keeps the object by the doubling rule.
+const SPLITS: [(&str, u64); 2] = [("rows alone", 0), ("object then rows", 22)];
 
 impl RowsFile {
-    /// Publishes a layout of the file's chain that takes the folded object's
-    /// first `split` bytes, or no object when `split` is 0, followed by a
-    /// rows extent of the rest in one bytes row, and returns the layout.
-    async fn publish_rows_layout(&self, split: u64) -> ContentLayout {
-        let size = self.bytes.len() as u64;
-        let extents = if split == 0 {
-            Vec::new()
-        } else {
-            vec![self.object_prefix(split)]
-        };
-        self.publish_runs(vec![[
-            vec![self.layout(extents.clone(), size - split)],
-            self.rows(split, &[]),
-        ]
-        .concat()])
-            .await;
-        ContentLayout {
-            creator_namespace_id: self.namespace_id.clone(),
-            extents,
-            rows_bytes: size - split,
-        }
-    }
-
     /// Returns a file at `path` in the file's namespace whose chain is a new
     /// chain of `bytes`, which no revision refers to.
     fn with_chain(&self, path: &str, bytes: &[u8]) -> RowsFile {
@@ -57,6 +37,7 @@ impl RowsFile {
                 loonfs_types::ChecksumAlgorithm::Crc64nvme,
             ),
             bytes: bytes.to_vec(),
+            revision_no: RevisionNo(1),
             folded: self.folded.clone(),
             head_seq: self.head_seq,
         }
@@ -73,6 +54,7 @@ impl RowsFile {
             inode_id: self.inode_id,
             content_ref: self.content_ref.clone(),
             bytes: self.bytes.clone(),
+            revision_no: self.revision_no,
             folded: self.folded.clone(),
             head_seq: self.head_seq,
         }
@@ -139,12 +121,33 @@ impl RowsFile {
         bytes: &[u8],
     ) {
         let keys = self.written_content_keys();
-        let [key] = keys.as_slice() else {
-            panic!("expected one content write, got {keys:?}");
-        };
+        assert_eq!(keys.len(), 1, "expected one content write, got {keys:?}");
+        self.assert_chain_object(layout, written, creator_namespace_id, bytes)
+            .await;
+    }
+
+    /// Checks that the store's content writes since its last reset include
+    /// one write of the file's chain, a span object that stores `bytes`,
+    /// and that `written` lists the object extents of `layout` followed by
+    /// that object, as [`Self::assert_one_object`] does.
+    async fn assert_chain_object(
+        &self,
+        layout: &ContentLayout,
+        written: &ContentLayout,
+        creator_namespace_id: &NamespaceId,
+        bytes: &[u8],
+    ) {
         let pool_id =
             crate::test_support::load_pool_id(self.store.inner(), &self.namespace_id).await;
         let chain_key = content_blob(&pool_id, &self.content_ref.content_id);
+        let keys: Vec<_> = self
+            .written_content_keys()
+            .into_iter()
+            .filter(|key| key.starts_with(&chain_key))
+            .collect();
+        let [key] = keys.as_slice() else {
+            panic!("expected one content write of the chain, got {keys:?}");
+        };
         assert!(key.starts_with(&format!("{chain_key}-")), "{key}");
         assert_eq!(
             self.store
@@ -213,8 +216,8 @@ impl RowsFile {
 #[tokio::test]
 async fn a_copy_writes_the_rows_extent_to_one_object_that_later_writes_use() {
     for (case, split) in SPLITS {
-        let file = rows_file(b"a file whose last bytes are rows").await;
-        let layout = file.publish_rows_layout(split).await;
+        let (file, layout) = split_file(b"a file whose last bytes are rows", split).await;
+        let revision_no = file.revision_no.0;
         let mut engine = file.commit_engine().await;
         file.store.reset();
         file.commit(&mut engine, "copy", copy(&file.path, "/copy"))
@@ -234,7 +237,7 @@ async fn a_copy_writes_the_rows_extent_to_one_object_that_later_writes_use() {
         for (commit_id, operation, expected) in [
             ("copy-again", copy(&file.path, "/again"), Some(&written)),
             ("append", append(&file.path, b"!"), None),
-            ("restore", restore(&file.path, 1), Some(&written)),
+            ("restore", restore(&file.path, revision_no), Some(&written)),
         ] {
             file.store.reset();
             file.commit(&mut engine, commit_id, operation).await;
@@ -257,8 +260,8 @@ async fn a_copy_writes_the_rows_extent_to_one_object_that_later_writes_use() {
             for (path, revision_no, expected) in [
                 ("/copy", 1, &file.bytes),
                 ("/again", 1, &file.bytes),
-                (file.path.as_str(), 2, &appended),
-                (file.path.as_str(), 3, &file.bytes),
+                (file.path.as_str(), revision_no + 1, &appended),
+                (file.path.as_str(), revision_no + 2, &file.bytes),
             ] {
                 assert_eq!(
                     file.revision(path, revision_no).await,
@@ -272,24 +275,20 @@ async fn a_copy_writes_the_rows_extent_to_one_object_that_later_writes_use() {
 
 /// Checks that a restore of a revision shorter than its chain's layout,
 /// whose cut ends inside the rows extent, writes the cut rows extent's bytes
-/// to one span object, and that the restored revision reads its bytes.
+/// to one span object, and that the restored revision reads its bytes. A
+/// fold writes the file to a bytes row, and a later fold writes an append to
+/// a second row, so the chain's layout is longer than the first revision.
 #[tokio::test]
 async fn a_restore_of_a_shorter_revision_writes_the_cut_rows_extent() {
-    let file = rows_file(b"the revision ends inside the rows").await;
-    let longer = [file.bytes.as_slice(), b" that the layout covers"].concat();
-    let rows = [(4, 20), (20, longer.len())]
-        .map(|(start, end)| file.row(start as u64, &longer[start..end]));
-    file.publish_runs(vec![[
-        vec![file.layout(vec![file.object_prefix(4)], longer.len() as u64 - 4)],
-        rows.to_vec(),
-    ]
-    .concat()])
+    let file = folded_rows_file(b"the revision ends inside the rows").await;
+    let longer = file
+        .append_and_fold("append", b" that the layout covers", FoldTo::Rows)
         .await;
+    assert_eq!(
+        longer.greatest_layout().await.rows_bytes,
+        longer.bytes.len() as u64
+    );
     let mut engine = file.commit_engine().await;
-    // The file's revision is shorter than its chain's layout, so the append
-    // starts a new chain.
-    file.commit(&mut engine, "append", append(&file.path, b"?"))
-        .await;
     file.store.reset();
     file.commit(&mut engine, "restore", restore(&file.path, 1))
         .await;
@@ -298,22 +297,19 @@ async fn a_restore_of_a_shorter_revision_writes_the_cut_rows_extent() {
         panic!("expected one layout, got {layouts:?}");
     };
     assert_eq!(*content_id, file.content_ref.content_id);
-    let prefix = ContentLayout {
+    let rows_alone = ContentLayout {
         creator_namespace_id: file.namespace_id.clone(),
-        extents: vec![file.object_prefix(4)],
+        extents: Vec::new(),
         rows_bytes: 0,
     };
-    file.assert_one_object(&prefix, written, &file.namespace_id, &file.bytes[4..])
+    file.assert_one_object(&rows_alone, written, &file.namespace_id, &file.bytes)
         .await;
     for folded in [false, true] {
         if folded {
             engine.fold().await.expect("fold");
         }
         assert_eq!(file.revision(&file.path, 3).await, file.bytes);
-        assert_eq!(
-            file.revision(&file.path, 2).await,
-            [file.bytes.as_slice(), b"?"].concat()
-        );
+        assert_eq!(file.revision(&file.path, 2).await, longer.bytes);
     }
 }
 
@@ -339,7 +335,7 @@ async fn a_copy_takes_a_last_own_extent_whole_only_from_its_objects_start() {
             (
                 file.object_prefix(13),
                 13,
-                (vec![file.folded.clone()], b"!".to_vec()),
+                (vec![file.folded_object().clone()], b"!".to_vec()),
             )
         } else {
             let object = file.span_object_of(b"xyab", 2, 2).await;
@@ -496,8 +492,7 @@ async fn a_copy_survives_a_compaction_that_drops_rows_no_revision_refers_to() {
 /// before and after a fold.
 #[tokio::test]
 async fn a_copy_that_needs_pieces_writes_the_rows_and_the_pieces_to_one_object() {
-    let file = rows_file(b"rows, then pieces").await;
-    let layout = file.publish_rows_layout(0).await;
+    let (file, layout) = split_file(b"rows, then pieces", 0).await;
     let mut engine = file.commit_engine().await;
     file.commit(&mut engine, "append", append(&file.path, b" and more"))
         .await;
@@ -533,10 +528,14 @@ async fn a_copy_that_needs_pieces_writes_the_rows_and_the_pieces_to_one_object()
 /// which starts a new chain, writes the base's cut rows extent to one span
 /// object of the base's chain, that the new chain's layout lists that object
 /// in place of the rows extent, and that the new and the base revisions read
-/// their bytes.
+/// their bytes. The test writes the chain's layout and rows by hand, because
+/// a layout that is longer than the path's current revision, with no later
+/// write of the path in between, is a state that no fold writes. The layout
+/// is one rows extent, or a rows extent after the folded object's first 13
+/// bytes.
 #[tokio::test]
 async fn an_append_that_starts_a_new_chain_writes_the_base_rows_to_an_object() {
-    for (case, split) in SPLITS {
+    for (case, split) in [("rows alone", 0), ("object then rows", 13)] {
         let file = rows_file(b"a revision that ends in rows").await;
         let longer = [file.bytes.as_slice(), b" and that the layout covers"].concat();
         let extents = if split == 0 {
@@ -587,8 +586,8 @@ async fn an_append_that_starts_a_new_chain_writes_the_base_rows_to_an_object() {
 /// their bytes.
 #[tokio::test]
 async fn a_forks_append_to_an_inherited_file_writes_the_rows_to_an_object_of_the_base() {
-    let file = rows_file(b"a fork appends to rows that it inherited").await;
-    let layout = file.publish_rows_layout(13).await;
+    let (file, layout) = split_file(b"a fork appends to rows that it inherited", 13).await;
+    let revision_no = file.revision_no.0;
     let target = NamespaceId::parse("rows-fork").expect("fork id");
     file.fork(&target).await;
     let fork = file.in_fork(&target);
@@ -607,11 +606,11 @@ async fn a_forks_append_to_an_inherited_file_writes_the_rows_to_an_object_of_the
             engine.fold().await.expect("fold");
         }
         assert_eq!(
-            fork.revision(&fork.path, 2).await,
+            fork.revision(&fork.path, revision_no + 1).await,
             [fork.bytes.as_slice(), b"?"].concat(),
             "folded: {folded}"
         );
-        assert_eq!(file.revision(&file.path, 1).await, file.bytes);
+        assert_eq!(file.revision(&file.path, revision_no).await, file.bytes);
     }
 }
 
@@ -631,12 +630,11 @@ async fn a_merge_writes_a_rows_extent_and_its_pieces_to_one_object() {
             Arc::clone(&main.store),
             &mut commit_engine(&main.store, &target).await,
             &crate::test_support::writer_at("writer", 1_000),
-            "forked",
-            b"a file that the fork created",
-            1,
+            ("forked", b"a file that the fork created"),
+            FoldTo::Rows,
         )
         .await;
-        let layout = forked.publish_rows_layout(0).await;
+        let layout = forked.greatest_layout().await;
         let mut merged = forked.bytes.clone();
         if !pieces.is_empty() {
             forked
@@ -669,8 +667,13 @@ async fn a_merge_writes_a_rows_extent_and_its_pieces_to_one_object() {
             })
             .flatten()
             .expect("the merged file's layout");
+        // The merge also writes the fork's later file, whose bytes a fold
+        // wrote to a bytes row, to an object of that file's chain.
+        let keys = main.written_content_keys();
+        let chains: BTreeSet<_> = keys.iter().filter_map(|key| content_id_of(key)).collect();
+        assert_eq!((keys.len(), chains.len()), (2, 2), "{keys:?}");
         forked
-            .assert_one_object(&layout, written, &target, &merged)
+            .assert_chain_object(&layout, written, &target, &merged)
             .await;
         assert_eq!(
             main.engine()
@@ -691,9 +694,8 @@ async fn a_merge_writes_a_rows_extent_and_its_pieces_to_one_object() {
 #[tokio::test]
 async fn a_download_writes_the_rows_extent_to_one_object() {
     for (case, split) in SPLITS {
-        let file = rows_file(b"a download of a file in rows").await;
+        let (file, layout) = split_file(b"a download of a file in rows", split).await;
         let size = file.bytes.len() as u64;
-        let layout = file.publish_rows_layout(split).await;
         let access = ReadAccess::live(Authorizer::Service);
         let content_writes = crate::test_support::content_writes();
         let namespace = crate::test_support::namespace_store(&file.store, &file.namespace_id);

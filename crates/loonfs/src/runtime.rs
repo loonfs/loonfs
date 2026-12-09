@@ -793,10 +793,10 @@ mod tests {
     /// - The temporary snapshot: a record put on the source's manifest 3,
     ///   verified with a successor HEAD on the source and a boundary read.
     /// - Manifest 1: a put and a boundary read.
-    /// - The fold of the source's tail into the fork: one content write for
-    ///   the tail's pieces, a metadata segment under the fork's prefix for
-    ///   each family that the commit touched, and manifest 2, a put and a
-    ///   boundary read.
+    /// - The fold of the source's tail into the fork: a metadata segment
+    ///   under the fork's prefix for each family that the commit touched,
+    ///   including the bytes row of the tail's small file, so no content
+    ///   write, and manifest 2, a put and a boundary read.
     /// - The fork point snapshot: a record put on the fork's manifest 2.
     /// - The member entry: one put.
     /// - The fork snapshot: a record put on the source, and the check after
@@ -822,7 +822,7 @@ mod tests {
                 "get source Boundary",
                 "put source-fork MetadataManifest 00000000000000000001",
                 "get source-fork Boundary",
-                "assemble pool ContentBlob",
+                "put source-fork MetadataSegment",
                 "put source-fork MetadataSegment",
                 "put source-fork MetadataSegment",
                 "put source-fork MetadataSegment",

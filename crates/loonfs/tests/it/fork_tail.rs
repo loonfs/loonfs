@@ -146,10 +146,12 @@ async fn a_fork_folds_the_sources_tail_into_itself_and_the_source_publishes_noth
 }
 
 /// Checks that the fork's fold of the source's tail and the source's own
-/// later fold each write a span object of the tail's pieces, and that each
-/// namespace reads the bytes through its own layout.
+/// later fold each write the tail's small file to a bytes row in their own
+/// segments, with a layout of one rows extent whose creator is the source,
+/// that neither fold writes a span object, and that each namespace reads the
+/// bytes through its own layout.
 #[tokio::test]
-async fn the_forks_fold_and_the_sources_fold_write_their_own_span_objects() {
+async fn the_forks_fold_and_the_sources_fold_write_their_own_bytes_rows() {
     let forked = forked_tail().await;
     let fs = &forked.fs;
     let read = fs
@@ -166,21 +168,29 @@ async fn the_forks_fold_and_the_sources_fold_write_their_own_span_objects() {
         .clone();
     let objects = store(forked.temp_dir.path());
     let pool_id = loonfs_core::test_support::load_pool_id(&objects, &forked.source).await;
-    let forks = loonfs_core::test_support::span_object_keys(&objects, &pool_id, &content_id).await;
-    assert_eq!(forks.len(), 1, "the fork's fold writes the source's pieces");
+    let assert_rows = async |namespace_id: &NamespaceId| {
+        let layout = loonfs_core::test_support::content_layout(&objects, namespace_id, &content_id)
+            .await
+            .expect("a layout");
+        assert_eq!(
+            (layout.extents.as_slice(), layout.rows_bytes),
+            (&[][..], 6),
+            "{namespace_id}"
+        );
+        assert_eq!(layout.creator_namespace_id, forked.source);
+        assert_eq!(
+            loonfs_core::test_support::span_object_keys(&objects, &pool_id, &content_id).await,
+            Vec::<String>::new()
+        );
+    };
+    assert_rows(&forked.fork).await;
     fs.namespace_writer(&forked.source)
         .await
         .expect("open namespace")
         .fold_wal()
         .await
         .expect("fold the source");
-    let both = loonfs_core::test_support::span_object_keys(&objects, &pool_id, &content_id).await;
-    assert_eq!(
-        both.len(),
-        2,
-        "the source's fold writes a span object of its own"
-    );
-    assert!(both.contains(&forks[0]));
+    assert_rows(&forked.source).await;
     let reader = loonfs::test_support::fresh_reader(objects.clone()).await;
     for namespace_id in [&forked.source, &forked.fork] {
         assert_eq!(

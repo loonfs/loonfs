@@ -2545,8 +2545,12 @@ async fn a_fold_with_no_read_cache_moves_the_position_to_its_manifest() {
     writer.shutdown().await.expect("shut down writer");
 }
 
+/// Checks that a runtime's fold writes a small inline file to a bytes row,
+/// with no content request, that a fresh reader reads the file with no
+/// content request, and that the writer's position moves to an empty tail,
+/// so a retry of the commit returns its receipt without a write.
 #[tokio::test]
-async fn a_runtime_fold_materializes_inline_content_and_reanchors_to_an_empty_tail() {
+async fn a_runtime_fold_writes_inline_content_to_a_bytes_row_and_reanchors_to_an_empty_tail() {
     use loonfs_core::publish::InlineContent;
 
     let directory = tempdir().expect("directory");
@@ -2615,7 +2619,9 @@ async fn a_runtime_fold_materializes_inline_content_and_reanchors_to_an_empty_ta
         value.bytes().len() as u64
     );
     assert_eq!(folded.activity.file_revisions.get(), 1);
-    assert_eq!(store.count(OperationSelector::Put), 1);
+    // The store records content requests only, and the fold writes the file
+    // to a bytes row in its segments.
+    assert_eq!(store.count(OperationSelector::Put), 0);
     let reader = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .read_only()
         .build()
@@ -2630,7 +2636,7 @@ async fn a_runtime_fold_materializes_inline_content_and_reanchors_to_an_empty_ta
             .bytes,
         value.bytes().as_ref()
     );
-    assert!(store.count(OperationSelector::Read) > 0);
+    assert_eq!(store.count(OperationSelector::Read), 0);
     let input = namespace_writer
         .session()
         .publisher

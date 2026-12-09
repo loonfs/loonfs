@@ -2,7 +2,7 @@
 //! scans.
 
 use super::row_decode::{
-    access_revision_from_manifest_row, attributes_revision_from_manifest_row,
+    access_revision_from_manifest_row, attributes_revision_from_manifest_row, chain_bytes_row_end,
     commit_from_manifest_row, commit_receipt_from_manifest_row, direntry_binding_from_manifest_row,
     inode_from_manifest_row, merge_index_from_manifest_row, revision_from_manifest_row,
     tombstone_from_manifest_row, trash_from_manifest_row,
@@ -435,9 +435,9 @@ pub(super) async fn content_layout<S: ObjectStore + ?Sized>(
 /// with each row's stored key. The page ends with the row that takes the
 /// rows' bytes to `max_bytes` or past (see [`PageBounds`]).
 ///
-/// A row of another kind, or a bytes row whose fields don't match its key,
-/// is corruption, because a reader finds a row by its key and then reads the
-/// row's fields. The error includes the stored key, which identifies the
+/// A row of another kind, a bytes row whose fields don't match its key, or
+/// a bytes row outside the bounds of [`chain_bytes_row_end`] is corruption,
+/// because a reader finds a row by its key and then reads the row's fields. The error includes the stored key, which identifies the
 /// chain and the offset.
 pub(crate) async fn chain_bytes_page<S: ObjectStore + ?Sized>(
     segments: &VerifiedMetadataSegments<'_, S>,
@@ -475,6 +475,7 @@ pub(crate) async fn chain_bytes_page<S: ObjectStore + ?Sized>(
                     record.content_id, record.offset
                 )));
             }
+            chain_bytes_row_end(&record)?;
             Ok((row_key, record))
         })
         .collect()

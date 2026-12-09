@@ -641,8 +641,8 @@ async fn an_oversized_tail_candidate_is_skipped_without_a_content_read() {
         .put_file("/alpha.txt", b"a needle in alpha\n")
         .await
         .expect("write alpha");
-    // A fold writes alpha's inline bytes to a content object, so verifying
-    // alpha reads that object from the store.
+    // A fold writes alpha's inline bytes to a bytes row, so verifying alpha
+    // reads that row from a segment, with no content request.
     host.maintenance
         .open_namespace(&namespace_id)
         .await
@@ -714,16 +714,13 @@ async fn an_oversized_tail_candidate_is_skipped_without_a_content_read() {
     assert_eq!(page_two.matches[0].path, matching[1].as_str());
     assert!(page_two.next_cursor.is_none());
 
-    let fetched_during_greps = raw_store.take_get_keys();
-    assert!(
-        !fetched_during_greps.is_empty(),
-        "the greps must fetch the small candidates' contents"
-    );
-    assert!(
-        fetched_during_greps
-            .iter()
-            .all(|key| *key != oversized_content_key),
-        "no content GET may touch the oversized object: {fetched_during_greps:?}"
+    // Alpha's bytes are in a bytes row and charlie's in the WAL tail, so
+    // the greps send no content GET at all, and none touches the oversized
+    // object.
+    assert_eq!(
+        raw_store.take_get_keys(),
+        Vec::<String>::new(),
+        "no content GET may touch the oversized object `{oversized_content_key}`"
     );
 
     writer.shutdown().await.expect("writer shutdown");

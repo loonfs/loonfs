@@ -261,11 +261,8 @@ impl ContentLocation {
                         row.offset
                     )));
                 }
-                let row_end = next.checked_add(row.bytes.len() as u64).ok_or_else(|| {
-                    corrupt(format!(
-                        "has a bytes row at offset {next} that ends past the largest offset"
-                    ))
-                })?;
+                // The page checked that the row's end doesn't overflow.
+                let row_end = next + row.bytes.len() as u64;
                 if row_end > first {
                     let bytes = Bytes::from(row.bytes);
                     parts.push(bytes.slice(

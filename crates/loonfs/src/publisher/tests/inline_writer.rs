@@ -1313,7 +1313,12 @@ async fn a_metadata_step_without_a_current_position_counts_the_wal_bytes_that_it
         .await
         .expect("open namespace");
     store.fail_all();
+    // The session's fold writes no content object, so it can fail and end
+    // the session's position before the next check of the tail. Keeping the
+    // fold permits keeps the fold waiting until the files are written.
+    let permits = hold_every_fold_permit(&writer).await;
     put_large_files_until_the_fold_trigger(&writer, &namespace, &namespace_writer).await;
+    drop(permits);
     let _ = namespace_writer.wait_for_fold().await;
     assert!(
         store.attempts() > 0,

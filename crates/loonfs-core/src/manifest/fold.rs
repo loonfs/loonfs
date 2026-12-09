@@ -17,18 +17,16 @@ use crate::segment::runs::flatten_manifest_segments;
 use crate::segment::scan::VerifiedMetadataSegments;
 use crate::segment::KeptBy;
 use crate::storage::tail_content::{
-    assemble_tail_content, write_tail_content, CombinePolicy, ContentWrites,
+    assemble_tail_content, fold_chain_content, ChainFoldOutcome, ContentWrites, FoldedTailContent,
 };
 use crate::time::{Observation, OperationClock};
 use crate::wal::ProjectedWalTail;
 use futures::{stream, TryStreamExt};
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::format::manifest::ContentLayoutRecord;
 use loonfs_types::format::manifest::{
     ManifestActivity, MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload, RunTier,
 };
-use loonfs_types::{CommitSeq, ContentId, ManifestNo, NamespaceId, RunNo, WalNo};
-use std::collections::HashMap;
+use loonfs_types::{u64_from_usize, CommitSeq, ManifestNo, NamespaceId, RunNo, WalNo};
 use std::sync::{Arc, Mutex};
 use tracing::Instrument;
 
@@ -67,13 +65,15 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .await
     }
 
-    /// Writes the pending pieces of each chain in the projection's tail to
-    /// content objects under the pool's prefix, and returns each chain's
-    /// layout, which records the chain's creator.
-    pub(super) async fn materialize_tail_content(
+    /// Writes the pending pieces of each chain in the projection's tail as a
+    /// bytes row or to a content object under the pool's prefix, under the
+    /// rule of [`fold_chain_content`] with this runtime's inline threshold,
+    /// and returns each written chain's layout, which records the chain's
+    /// creator, and the bytes rows.
+    pub(super) async fn fold_tail_content(
         &self,
         projection: &ManifestProjection<'_, S>,
-    ) -> Result<HashMap<ContentId, ContentLayoutRecord>> {
+    ) -> Result<FoldedTailContent> {
         let tail = projection.tail_state.as_ref();
         // Each layout records the chain's creator, which is this namespace
         // for every chain in its own tail, and the source for a chain in the
@@ -88,33 +88,38 @@ impl<S: ObjectStore> NamespaceStore<S> {
             })
             .collect::<Result<Vec<_>>>()?;
         let view = projection.metadata_view();
-        let layouts = Mutex::new(HashMap::new());
+        let max_rows_bytes = u64_from_usize(self.inline_content_threshold_bytes);
+        let folded = Mutex::new(FoldedTailContent::default());
         // In a live namespace, failed folds leave committed content for the next fold.
         stream::iter(assembled.into_iter().map(Ok))
             .try_for_each_concurrent(STORE_WRITES_IN_FLIGHT, |(content, pieces)| {
-                let layouts = &layouts;
+                let folded = &folded;
                 async move {
-                    let layout = write_tail_content(
+                    let outcome = fold_chain_content(
                         ContentWrites::new(&self.store, &self.content_writes, head),
                         &view,
                         &content,
                         pieces,
-                        CombinePolicy::OwnAndSharedBaseExtents,
+                        max_rows_bytes,
                     )
                     .await?;
-                    {
-                        layouts
-                            .lock()
-                            .expect("layout lock should not be poisoned")
-                            .insert(content.content_ref.content_id.clone(), layout);
-                    }
+                    let mut folded = folded.lock().expect("fold lock should not be poisoned");
+                    let layout = match outcome {
+                        ChainFoldOutcome::Covered => return Result::Ok(()),
+                        ChainFoldOutcome::Layout(layout) => layout,
+                        ChainFoldOutcome::Row { layout, row } => {
+                            folded.rows.push(row);
+                            layout
+                        }
+                    };
+                    folded.layouts.insert(layout.content_id.clone(), layout);
                     Result::Ok(())
                 }
             })
             .await?;
-        Ok(layouts
+        Ok(folded
             .into_inner()
-            .expect("layout lock should not be poisoned"))
+            .expect("fold lock should not be poisoned"))
     }
 
     /// Writes the content objects and segments of the WAL tail of
@@ -122,9 +127,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// manifest, before the fold takes its turn in the session's publication
     /// lane, where [`Self::publish_fold_in_turn`] publishes them.
     ///
-    /// The fold writes each chain's pending pieces as content objects and a
-    /// metadata segment for each family that the tail's commits touched, as
-    /// one new run: the base run when the manifest has no runs, and a delta
+    /// The fold writes each chain's pending pieces as a bytes row or to a
+    /// content object (see [`Self::fold_tail_content`]), and a metadata
+    /// segment for each family that the tail's commits and bytes rows
+    /// touched, as one new run: the base run when the manifest has no runs, and a delta
     /// run otherwise. A tail of fences and no commits writes no run.
     /// A position whose manifest already folds its tail writes nothing and
     /// returns [`FoldWriteOutcome::AlreadyFolded`]. A position whose manifest
@@ -157,13 +163,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 FoldWalOutcome::AlreadyCurrent,
             )));
         }
-        let layouts = self.materialize_tail_content(&projection).await?;
+        let folded = self.fold_tail_content(&projection).await?;
         clock.ensure_metadata_publication_budget(&self.namespace_id)?;
         Ok(FoldWriteOutcome::Written(Box::new(FoldWrites {
             started_folded_wal_no,
             head: projection.head().clone(),
             tail_activity: projection.tail_state.activity(),
-            run: self.write_fold_run(&projection, &layouts).await?,
+            run: self.write_fold_run(&projection, &folded).await?,
         })))
     }
 
@@ -333,12 +339,12 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 
     /// Returns the manifest after `projection`'s manifest that folds the
-    /// projection's tail, whose content objects `layouts` describe, after it
-    /// writes the tail's segments.
+    /// projection's tail, whose layouts and bytes rows `folded` lists, after
+    /// it writes the tail's segments.
     pub(super) async fn build_namespace_manifest_for_projection(
         &self,
         projection: &ManifestProjection<'_, S>,
-        layouts: &HashMap<ContentId, ContentLayoutRecord>,
+        folded: &FoldedTailContent,
     ) -> Result<NamespaceManifestPayload> {
         let writes = FoldWrites {
             started_folded_wal_no: projection
@@ -348,7 +354,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 .folded_wal_no,
             head: projection.head().clone(),
             tail_activity: projection.tail_state.activity(),
-            run: self.write_fold_run(projection, layouts).await?,
+            run: self.write_fold_run(projection, folded).await?,
         };
         fold_payload(projection.manifest_segments.manifest().payload(), &writes)
     }
@@ -360,7 +366,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     async fn write_fold_run(
         &self,
         projection: &ManifestProjection<'_, S>,
-        layouts: &HashMap<ContentId, ContentLayoutRecord>,
+        folded: &FoldedTailContent,
     ) -> Result<Option<FoldRun>> {
         let previous = projection.manifest_segments.manifest().payload();
         let tail_state = projection.tail_state.combined_rows();
@@ -370,14 +376,14 @@ impl<S: ObjectStore> NamespaceStore<S> {
             FoldRun {
                 tier: RunTier::Base,
                 segments: flatten_manifest_segments(
-                    self.build_manifest_segments(&tail_state, layouts).await?,
+                    self.build_manifest_segments(&tail_state, folded).await?,
                 ),
             }
         } else if previous.head_seq < projection.head().seq {
             FoldRun {
                 tier: RunTier::Delta,
                 segments: flatten_manifest_segments(
-                    self.build_manifest_delta_run_segments(previous.head_seq, &tail_state, layouts)
+                    self.build_manifest_delta_run_segments(previous.head_seq, &tail_state, folded)
                         .await?,
                 ),
             }

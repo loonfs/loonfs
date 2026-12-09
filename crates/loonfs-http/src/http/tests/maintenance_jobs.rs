@@ -15,6 +15,7 @@ use loonfs_types::format::build_result::{
     encode_build_result_json, BuildResultPayload, ExtensionRunChange, ExtensionSegmentChange,
     StoredBuild,
 };
+use loonfs_types::format::manifest::MetadataRowFamily;
 use loonfs_types::format::manifest::{
     ExtensionRunRef, ExtensionSegmentRef, MetadataSegmentRef, EXTENSION_SEGMENT_FORMAT_VERSION,
 };
@@ -122,7 +123,12 @@ fn segment_gets_and_manifest_puts(store: &RecordingStore<LocalFsStore>) -> (Vec<
 /// namespace and one manifest for each compaction unit that it reports, and
 /// that it reads each metadata segment at most once: every segment that the
 /// units replace, and otherwise only segments that the manifest before or
-/// after the run lists.
+/// after the run lists. The one exception is a revision segment, which the
+/// run can read twice: once in the compaction of the revisions group, and
+/// once in the base compaction of the layouts group, which reads the basis's
+/// revisions to find the chains that no revision refers to. Each fold writes
+/// a bytes row of its file to the layouts group, so that group has a base
+/// compaction.
 #[tokio::test]
 async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
     let directory = tempdir().expect("tempdir");
@@ -143,7 +149,7 @@ async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
     )
     .await
     .expect("app");
-    let segment_keys = async || {
+    let segment_families = async || {
         loonfs_core::test_support::namespace_store(store.as_ref(), &namespace)
             .load_current_manifest()
             .await
@@ -153,13 +159,23 @@ async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
             .iter()
             .flat_map(|run| &run.segments)
             .map(|segment| {
-                loonfs_objectstore::keys::metadata_segment(
-                    &segment.owner_namespace_id,
-                    &segment.segment_id,
+                (
+                    loonfs_objectstore::keys::metadata_segment(
+                        &segment.owner_namespace_id,
+                        &segment.segment_id,
+                    ),
+                    segment.family,
                 )
             })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let segment_keys = async || {
+        segment_families()
+            .await
+            .into_keys()
             .collect::<BTreeSet<_>>()
     };
+    let families = segment_families().await;
     let before = segment_keys().await;
 
     store.reset();
@@ -181,7 +197,18 @@ async fn a_metadata_run_puts_a_manifest_per_unit_and_reads_each_segment_once() {
 
     let after = segment_keys().await;
     let read = segment_gets.iter().cloned().collect::<BTreeSet<_>>();
-    assert_eq!(read.len(), segment_gets.len(), "a segment read twice");
+    let reads_of = |key: &String| segment_gets.iter().filter(|get| *get == key).count();
+    let twice: Vec<_> = read
+        .iter()
+        .filter(|key| reads_of(key) > 1)
+        .map(|key| (key, reads_of(key), families.get(key)))
+        .collect();
+    assert!(
+        twice.iter().all(|(_, reads, family)| {
+            *reads == 2 && *family == Some(&MetadataRowFamily::FileRevisions)
+        }),
+        "a segment read twice that isn't a revision segment: {twice:?}"
+    );
     let replaced = before.difference(&after).cloned().collect::<BTreeSet<_>>();
     assert!(
         replaced.is_subset(&read),

@@ -144,13 +144,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
             manifest_segments: self.segments(decoded, keeper).segments,
             tail_state: Arc::clone(&tail.tail),
         };
-        let layouts = self.materialize_tail_content(&projection).await?;
+        let folded = self.fold_tail_content(&projection).await?;
         clock.ensure_metadata_publication_budget(&self.namespace_id)?;
         deadline.ensure_before(clock)?;
         let manifest_2 = NamespaceManifestPayload {
             activity: payload.activity,
             ..self
-                .build_namespace_manifest_for_projection(&projection, &layouts)
+                .build_namespace_manifest_for_projection(&projection, &folded)
                 .await?
         };
         match self

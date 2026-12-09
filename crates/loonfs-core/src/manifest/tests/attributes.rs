@@ -168,7 +168,7 @@ async fn a_published_segment_answers_at_the_sequence_the_read_asks_for() {
         },
         ..crate::test_support::namespace_store(&store, &namespace_id)
     }
-    .build_manifest_segments(&state, &HashMap::new())
+    .build_manifest_segments(&state, &Default::default())
     .await
     .expect("build segments");
     let attribute_segments = segments
@@ -260,7 +260,7 @@ async fn wide_attribute_rows_roll_segments_by_bytes_and_preserve_every_row() {
             run_policy: policy,
             ..crate::test_support::namespace_store(&store, &namespace)
         }
-        .build_manifest_segments(&state, &HashMap::new())
+        .build_manifest_segments(&state, &Default::default())
         .await
         .expect("write byte-bounded segments");
         let family = families

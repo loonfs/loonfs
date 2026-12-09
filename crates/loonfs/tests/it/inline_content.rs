@@ -189,19 +189,29 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
         fork_chain = Some(appended.clone());
     }
     let fork_chain = fork_chain.expect("the fork's chain");
-    // The fork's fold wrote the new chain's extent under the prefix of the
-    // source's pool.
+    // The fork's append wrote the inherited bytes to an object of the
+    // inherited chain under the prefix of the source's pool, and the fork's
+    // fold wrote the appended bytes to a bytes row of the fork's chain.
     let pool_id = loonfs_core::test_support::load_pool_id(&store, &source).await;
     assert_eq!(
         loonfs_core::test_support::load_pool_id(&store, &fork).await,
         pool_id
     );
+    let layout = loonfs_core::test_support::content_layout(&store, &fork, &fork_chain.content_id)
+        .await
+        .expect("the fork chain's layout");
+    assert_eq!(
+        (layout.extents.len(), layout.rows_bytes),
+        (1, b" third".len() as u64),
+        "{layout:?}"
+    );
+    assert_eq!(layout.extents[0].content_id, inherited.content_id);
     assert!(store
         .list_prefix(&content_prefix(&pool_id))
         .await
         .expect("list the family's content")
         .iter()
-        .any(|key| key.contains(fork_chain.content_id.as_str())));
+        .any(|key| key.contains(inherited.content_id.as_str())));
     fork_writer
         .append_file("/log", b" fourth")
         .await

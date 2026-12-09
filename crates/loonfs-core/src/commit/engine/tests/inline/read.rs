@@ -562,6 +562,9 @@ async fn inline_checksum_failures_match_object_validation() {
     assert_eq!(error.to_string(), CoreError::from(expected).to_string());
 }
 
+/// Checks that folded values read their bytes from the fold's manifest,
+/// with no content request, before and after the folded WAL objects are
+/// deleted.
 #[tokio::test]
 async fn folded_inline_values_remain_readable_after_all_folded_wal_is_deleted() {
     let (_directory, store, mut publisher, context) = setup().await;
@@ -607,15 +610,10 @@ async fn folded_inline_values_remain_readable_after_all_folded_wal_is_deleted() 
                     .bytes,
                 value.bytes().as_ref()
             );
-            let expected_ranges = if value.bytes().is_empty() {
-                Vec::new()
-            } else {
-                vec![(
-                    location.single_object_key().expect("one object").to_owned(),
-                    Some((0, value.bytes().len() as u64)),
-                )]
-            };
-            assert_eq!(content_gets(&store), expected_ranges);
+            // The fold wrote the nonempty value to a bytes row, and the
+            // empty value to a layout alone, so neither read gets content.
+            assert_eq!(location.has_rows(), !value.bytes().is_empty());
+            assert_eq!(content_gets(&store), Vec::new());
             assert_eq!(store.counts().heads, 0);
         }
     }

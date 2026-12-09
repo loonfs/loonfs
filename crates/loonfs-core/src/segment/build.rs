@@ -3,7 +3,7 @@
 
 use super::cache::MetadataSegmentCache;
 use super::index_block_load::{insert_written_segment, SegmentWriter};
-use super::row::{manifest_rows_for_family, manifest_rows_for_family_after_seq, with_layouts};
+use super::row::{manifest_rows_for_family, manifest_rows_for_family_after_seq, with_fold_rows};
 use super::runs::{MetadataFamilySegments, MetadataRunPolicy};
 use crate::error::{CoreError, Result};
 use crate::in_flight::STORE_WRITES_IN_FLIGHT;
@@ -12,34 +12,31 @@ use crate::metadata::MetadataState;
 use crate::namespace::store::NamespaceStore;
 use crate::phase::Phase;
 use crate::storage::content_location::extent_object_name;
+use crate::storage::tail_content::FoldedTailContent;
 use bytes::Bytes;
 use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, TryStreamExt};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::{required_checksum, ObjectStore};
-use loonfs_types::format::manifest::ContentLayoutRecord;
 use loonfs_types::format::manifest::{
     MetadataRow, MetadataRowFamily, MetadataSegmentRef, METADATA_SEGMENT_FORMAT_VERSION,
 };
 #[cfg(test)]
 pub(crate) use loonfs_types::format::segment_blocks::DEFAULT_MAX_INLINE_FILTER_BYTES as INLINE_SEGMENT_FILTER_MAX_BYTES;
 use loonfs_types::format::segment_blocks::{BuiltSegmentBlocks, SegmentBlocksBuilder};
-use loonfs_types::{
-    Checksum, ChecksumAlgorithm, CommitSeq, ContentId, MetadataSegmentId, NamespaceId,
-};
-use std::collections::HashMap;
+use loonfs_types::{Checksum, ChecksumAlgorithm, CommitSeq, MetadataSegmentId, NamespaceId};
 use std::future::Future;
 
 impl<S: ObjectStore> NamespaceStore<S> {
     pub(crate) async fn build_manifest_segments(
         &self,
         metadata_state: &MetadataState,
-        layouts: &HashMap<ContentId, ContentLayoutRecord>,
+        folded: &FoldedTailContent,
     ) -> Result<Vec<MetadataFamilySegments>> {
         self.build_manifest_segments_from_rows(|family| {
-            with_layouts(
+            with_fold_rows(
                 family,
                 manifest_rows_for_family(metadata_state, family),
-                layouts,
+                folded,
             )
         })
         .await
@@ -49,13 +46,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
         &self,
         after_seq: CommitSeq,
         metadata_state: &MetadataState,
-        layouts: &HashMap<ContentId, ContentLayoutRecord>,
+        folded: &FoldedTailContent,
     ) -> Result<Vec<MetadataFamilySegments>> {
         self.build_manifest_segments_from_rows(|family| {
-            with_layouts(
+            with_fold_rows(
                 family,
                 manifest_rows_for_family_after_seq(metadata_state, family, after_seq),
-                layouts,
+                folded,
             )
         })
         .await
@@ -570,6 +567,7 @@ mod tests {
     /// filter into the segment cache.
     #[tokio::test]
     async fn a_written_layouts_segment_caches_an_extent_filter_of_its_extent_names() {
+        use loonfs_types::format::manifest::ContentLayoutRecord;
         use loonfs_types::{ContentExtent, ContentId, ContentLayout, ExtentObject};
         let namespace_id = NamespaceId::parse("written-extents").expect("namespace id");
         let content_id = ContentId::generate();

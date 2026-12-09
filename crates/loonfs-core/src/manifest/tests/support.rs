@@ -794,7 +794,7 @@ pub(crate) async fn build_namespace_manifest_from_metadata_state<S: ObjectStore 
                     .build_manifest_delta_run_segments(
                         previous.manifest.payload().head_seq,
                         metadata_state,
-                        &HashMap::new(),
+                        &Default::default(),
                     )
                     .await?,
                 ),
@@ -808,7 +808,7 @@ pub(crate) async fn build_namespace_manifest_from_metadata_state<S: ObjectStore 
             run_policy: policy,
             ..crate::test_support::namespace_store(store, namespace_id)
         }
-        .build_manifest_segments(metadata_state, &HashMap::new())
+        .build_manifest_segments(metadata_state, &Default::default())
         .await?;
         debug_assert_manifest_segments_do_not_overlap(&run_segments);
         vec![MetadataRunRef {

@@ -244,7 +244,7 @@ async fn a_takeover_after_an_own_fold_fences_the_writer_without_a_view() {
     assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
 }
 
-pub(super) fn assert_content_before_metadata(store: &RecordingStore<LocalFsStore>, count: usize) {
+fn assert_content_before_metadata(store: &RecordingStore<LocalFsStore>, count: usize) {
     let operations = store.snapshot();
     let first_metadata = operations
         .iter()
@@ -269,6 +269,11 @@ pub(super) fn assert_content_before_metadata(store: &RecordingStore<LocalFsStore
     );
 }
 
+/// Checks that a fold that fails at its manifest put, and a fold over its
+/// budget, keep the objects that they wrote, and that a retry writes the
+/// span object again under a new ID. The folds run with an inline threshold
+/// of 0, so that they write the nonempty value to an object. The empty
+/// value's layout is one empty whole extent, and no fold writes its object.
 #[tokio::test]
 async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
     let (_directory, store, mut engine, context) = setup().await;
@@ -294,6 +299,7 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
     store.reset();
     assert!(matches!(
         crate::test_support::namespace_store(&failing, &engine.namespace.namespace_id)
+            .folding_to_objects()
             .fold_wal_tail_in_lane(
                 &input,
                 &engine.publication_lane(),
@@ -305,7 +311,7 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
             ..
         })
     ));
-    assert_content_before_metadata(&store, values.len());
+    assert_content_before_metadata(&store, 1);
     let keys = content_assemblies(&store);
     assert_eq!(
         crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
@@ -317,20 +323,19 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
     );
     for value in &values {
         let key = folded_key(&store, value.content_ref()).await;
-        assert_eq!(
-            store
-                .get(&key, None)
-                .await
-                .expect("get")
-                .expect("retained object"),
-            value.bytes().as_ref()
-        );
+        let stored = store.get(&key, None).await.expect("get");
+        if value.content_ref().size_bytes == 0 {
+            assert_eq!(stored, None, "no fold writes an empty object");
+        } else {
+            assert_eq!(stored.expect("retained object"), value.bytes().as_ref());
+        }
     }
     failing.clear();
     store.reset();
     let timer = Arc::new(ManualClock::stepping(20 * 60 * 1000));
     assert!(matches!(
         crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
+            .folding_to_objects()
             .fold_wal_tail_in_lane(
                 &input,
                 &engine.publication_lane(),
@@ -339,9 +344,9 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
             .await,
         Err(CoreError::MetadataPublicationBudgetExceeded { .. })
     ));
-    assert_eq!(store.counts().puts, values.len());
+    assert_eq!(store.counts().puts, 1);
     assert_eq!(store.counts().deletes, 0);
-    assert_eq!(content_assemblies(&store).len(), values.len());
+    assert_eq!(content_assemblies(&store).len(), 1);
     assert_eq!(
         crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
             .load_current_manifest()
@@ -352,6 +357,7 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
     );
     store.reset();
     let folded = crate::test_support::namespace_store(&store, &engine.namespace.namespace_id)
+        .folding_to_objects()
         .fold_wal_tail_in_lane(
             &input,
             &engine.publication_lane(),
@@ -360,10 +366,10 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
         .await
         .expect("retry");
     assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
-    assert_content_before_metadata(&store, values.len());
-    // The retry writes each span object again under a new ID, and the
-    // objects of the failed attempt stay for garbage collection. The empty
-    // value's whole object has one key, so the retry writes the same key.
+    assert_content_before_metadata(&store, 1);
+    // The retry writes the span object again under a new ID, and the object
+    // of the failed attempt stays for garbage collection. No attempt writes
+    // an object for the empty value.
     let retry_keys = content_assemblies(&store);
     assert_eq!(retry_keys.len(), keys.len());
     for value in &values {
@@ -377,7 +383,7 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
                 .collect()
         };
         if value.content_ref().size_bytes == 0 {
-            assert_eq!(written(&retry_keys), written(&keys));
+            assert!(written(&keys).is_empty() && written(&retry_keys).is_empty());
         } else {
             let [first] = <[String; 1]>::try_from(written(&keys)).expect("one span object");
             let [retried] = <[String; 1]>::try_from(written(&retry_keys)).expect("one span object");
@@ -394,7 +400,8 @@ async fn failed_manifest_and_over_budget_retries_keep_materialized_content() {
 /// Checks that a fold whose new span object's key is already occupied by
 /// other bytes reports corruption and publishes no manifest. No other write
 /// generates the same span object ID, so the occupied key can't be another
-/// writer's copy of the same pieces.
+/// writer's copy of the same pieces. The fold runs with an inline threshold
+/// of 0, so that it writes the value to a span object.
 #[tokio::test]
 async fn an_occupied_span_key_is_corruption_and_stops_manifest_publication() {
     let (_directory, store, mut engine, context) = setup().await;
@@ -414,7 +421,8 @@ async fn an_occupied_span_key_is_corruption_and_stops_manifest_publication() {
     );
     store.reset();
     let mut session = NamespaceCommitEngine {
-        namespace: crate::test_support::namespace_store(&occupied, &engine.namespace.namespace_id),
+        namespace: crate::test_support::namespace_store(&occupied, &engine.namespace.namespace_id)
+            .folding_to_objects(),
         writer_id: engine.writer_id.clone(),
         lane: engine.lane.clone(),
         position: engine.position,
@@ -455,6 +463,9 @@ async fn an_occupied_span_key_is_corruption_and_stops_manifest_publication() {
     );
 }
 
+/// Checks that a transport failure of a fold's content write is retryable,
+/// and that the fold publishes no manifest. The fold runs with an inline
+/// threshold of 0, so that it writes the value to a span object.
 #[tokio::test]
 async fn a_materialization_transport_failure_remains_retryable() {
     let (_directory, store, mut engine, context) = setup().await;
@@ -477,7 +488,8 @@ async fn a_materialization_transport_failure_remains_retryable() {
     failing.fail_all();
     store.reset();
     let mut session = NamespaceCommitEngine {
-        namespace: crate::test_support::namespace_store(&failing, &engine.namespace.namespace_id),
+        namespace: crate::test_support::namespace_store(&failing, &engine.namespace.namespace_id)
+            .folding_to_objects(),
         writer_id: engine.writer_id.clone(),
         lane: engine.lane.clone(),
         position: engine.position,

@@ -9,8 +9,9 @@ use crate::metadata::{
     AccessRevisionRecord, AttributesRevisionRecord, CommitReceiptRecord, ContentLayoutRecord,
     DirentryBindingRecord, InodeRecord, RevisionRecord, SubtreeTombstoneRecord, TrashRecord,
 };
-use loonfs_types::format::manifest::{MergeIndexRecord, MetadataRow};
-use loonfs_types::format::wal::WalCommitPayload;
+use loonfs_types::format::manifest::{ChainBytesRecord, MergeIndexRecord, MetadataRow};
+use loonfs_types::format::wal::{WalCommitPayload, MAX_WAL_INLINE_CONTENT_BYTES};
+use loonfs_types::u64_from_usize;
 
 /// The scanned segment can only contain `expected_kind` rows; the foreign row's
 /// self-keyed row key names its actual kind and identity.
@@ -63,6 +64,32 @@ pub(crate) fn content_layout_from_manifest_row(row: MetadataRow) -> Result<Conte
         MetadataRow::ContentLayout(record) => Ok(record),
         other => Err(foreign_row("content_layout", &other)),
     }
+}
+
+/// Returns the chain offset where the bytes of `record`, a decoded bytes
+/// row, end, after checking the bounds that a fold writes every bytes row
+/// within: the row's bytes aren't empty, are at most
+/// `MAX_WAL_INLINE_CONTENT_BYTES`, and end at or below the largest offset
+/// (format spec, "Metadata rows and row keys").
+pub(crate) fn chain_bytes_row_end(record: &ChainBytesRecord) -> Result<u64> {
+    let corrupt = |reason: &str| {
+        CoreError::NamespaceCorrupt(format!(
+            "the bytes row of content `{}` at offset {} {reason}",
+            record.content_id, record.offset
+        ))
+    };
+    if record.bytes.is_empty() {
+        return Err(corrupt("has no bytes"));
+    }
+    if record.bytes.len() > MAX_WAL_INLINE_CONTENT_BYTES {
+        return Err(corrupt(
+            "has more than `MAX_WAL_INLINE_CONTENT_BYTES` bytes",
+        ));
+    }
+    record
+        .offset
+        .checked_add(u64_from_usize(record.bytes.len()))
+        .ok_or_else(|| corrupt("ends past the largest chain offset"))
 }
 
 pub(crate) fn commit_receipt_from_manifest_row(row: MetadataRow) -> Result<CommitReceiptRecord> {

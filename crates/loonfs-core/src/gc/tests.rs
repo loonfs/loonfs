@@ -689,6 +689,14 @@ async fn put_file_content_with_id<S: ObjectStore>(
     content_ref
 }
 
+/// Returns the bytes that [`publish_inline`] writes in `namespace_id`: the
+/// namespace's name, repeated past the default inline threshold, so that a
+/// fold writes them to a span object, which these tests collect.
+fn inline_bytes(namespace_id: &NamespaceId) -> Vec<u8> {
+    let name = namespace_id.as_str().as_bytes();
+    name.repeat(crate::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES / name.len() + 1)
+}
+
 /// Publishes `/owned-{index}` with its bytes inline in the WAL and returns
 /// the content ID of its chain, whose span objects a fold or a direct
 /// download writes.
@@ -700,7 +708,7 @@ async fn publish_inline(
 ) -> loonfs_types::ContentId {
     let value = crate::storage::inline_content::InlineContent::new(
         loonfs_types::ContentId::generate(),
-        Bytes::copy_from_slice(namespace_id.as_str().as_bytes()),
+        Bytes::from(inline_bytes(namespace_id)),
         loonfs_types::ChecksumAlgorithm::Crc64nvme,
     );
     let content_id = value.content_ref().content_id.clone();
