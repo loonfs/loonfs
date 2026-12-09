@@ -212,7 +212,6 @@ async fn commit_piece(
                 &view.metadata_view(),
                 content.as_ref(),
                 &base,
-                crate::storage::tail_content::RowsExtentUse::Keep,
             )
             .await
             .expect("base layout"),

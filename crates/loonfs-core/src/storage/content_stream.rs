@@ -31,43 +31,52 @@ impl Default for StreamRange {
 }
 
 impl StreamRange {
-    /// Returns an error if a file of `size_bytes` can't satisfy this range.
+    /// Returns the range with the offsets that it reads in a file of
+    /// `size_bytes`, or an error if the file can't satisfy the range.
     ///
     /// Callers run this check before they read any content.
-    pub(crate) fn ensure_within(self, size_bytes: u64) -> Result<()> {
-        match self {
+    pub(crate) fn ensure_within(self, size_bytes: u64) -> Result<CheckedStreamRange> {
+        let end_offset = match self {
             Self::Whole { start_offset } if start_offset > size_bytes => {
-                Err(CoreError::ResumeOffsetOutOfRange {
+                return Err(CoreError::ResumeOffsetOutOfRange {
                     start_offset,
                     size_bytes,
                 })
             }
-            Self::Whole { .. } => Ok(()),
+            Self::Whole { .. } => size_bytes,
             Self::Range(range) => {
                 range
                     .end_offset(size_bytes)
-                    .map(drop)
                     .ok_or(CoreError::RangeNotSatisfiable {
                         start_offset: range.start_offset,
                         size_bytes,
-                    })
+                    })?
             }
-        }
+        };
+        let start_offset = match self {
+            Self::Whole { start_offset } => start_offset,
+            Self::Range(range) => range.start_offset,
+        };
+        Ok(CheckedStreamRange {
+            range: self,
+            offsets: start_offset..end_offset,
+        })
     }
+}
 
-    /// Returns the offset of the first byte that a read of this range of a
-    /// file of `size_bytes` returns and the offset after its last byte, for
-    /// a range that [`Self::ensure_within`] accepted.
-    pub(crate) fn offsets(self, size_bytes: u64) -> std::ops::Range<u64> {
-        match self {
-            Self::Whole { start_offset } => start_offset..size_bytes,
-            Self::Range(range) => {
-                range.start_offset
-                    ..range
-                        .end_offset(size_bytes)
-                        .expect("the caller checks that a range starts inside the content")
-            }
-        }
+/// A [`StreamRange`] that [`StreamRange::ensure_within`] accepted for a file,
+/// with the offsets that it reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CheckedStreamRange {
+    range: StreamRange,
+    offsets: std::ops::Range<u64>,
+}
+
+impl CheckedStreamRange {
+    /// Returns the offset of the first byte that the range reads and the
+    /// offset after its last byte.
+    pub(crate) fn offsets(&self) -> std::ops::Range<u64> {
+        self.offsets.clone()
     }
 }
 
@@ -105,8 +114,7 @@ pub struct FileContentStream<S> {
 }
 
 impl<S: ObjectStore> FileContentStream<S> {
-    /// Opens a stream over `range` of the content, which the caller has
-    /// checked with [`StreamRange::ensure_within`], from a location that has
+    /// Opens a stream over `range` of the content, from a location that has
     /// loaded the bytes rows of the range (see [`ContentLocation::load_rows`]).
     pub(crate) async fn open(
         store: S,
@@ -114,10 +122,10 @@ impl<S: ObjectStore> FileContentStream<S> {
         entry: Option<PathEntry>,
         content_ref: ContentRef,
         chunk_bytes: NonZeroU64,
-        range: StreamRange,
+        range: CheckedStreamRange,
         object_cache: Arc<ObjectCache>,
     ) -> std::result::Result<Self, DurableContentValidationError> {
-        let offsets = range.offsets(content_ref.size_bytes);
+        let CheckedStreamRange { range, offsets } = range;
         let check = match range {
             StreamRange::Whole { start_offset } => {
                 StreamCheck::Whole(ContentVerifier::new(&content_ref, start_offset))
@@ -375,7 +383,7 @@ mod tests {
         content_ref: &ContentRef,
         range: StreamRange,
     ) -> std::result::Result<FileContentStream<S>, DurableContentValidationError> {
-        range
+        let range = range
             .ensure_within(content_ref.size_bytes)
             .expect("the test opens a range inside the content");
         FileContentStream::open(
@@ -484,14 +492,23 @@ mod tests {
                 size_bytes: 0
             })
         );
-        assert_matches!(stream_range(7, 100).ensure_within(8), Ok(()));
+        assert_eq!(
+            stream_range(7, 100)
+                .ensure_within(8)
+                .expect("a range that starts inside")
+                .offsets(),
+            7..8
+        );
         assert_matches!(
             StreamRange::Whole { start_offset: 9 }.ensure_within(8),
             Err(CoreError::ResumeOffsetOutOfRange { .. })
         );
-        assert_matches!(
-            StreamRange::Whole { start_offset: 8 }.ensure_within(8),
-            Ok(())
+        assert_eq!(
+            StreamRange::Whole { start_offset: 8 }
+                .ensure_within(8)
+                .expect("a resume at the end")
+                .offsets(),
+            8..8
         );
     }
 

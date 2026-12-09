@@ -2733,6 +2733,7 @@ async fn a_delta_whose_older_runs_were_replaced_installs_as_the_base_with_the_sa
         &runs[..1],
         plan::CompactionPlacement::Base {
             output_seq: current.payload().head_seq,
+            window: plan::BaseWindow::OldestRuns,
         },
     );
     let delta = spec(
@@ -3224,6 +3225,7 @@ async fn layout_compactions_prune_absent_chains_only_at_the_base_even_past_the_f
         let placement = if bottom {
             plan::CompactionPlacement::Base {
                 output_seq: head.seq,
+                window: plan::BaseWindow::EveryRun,
             }
         } else {
             plan::CompactionPlacement::Delta {

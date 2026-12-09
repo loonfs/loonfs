@@ -586,14 +586,11 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             .resolve_file_content(path.as_ref(), revision_no, &read.access())
             .await?;
         let content_ref = crate::path::read::file_content_ref(&entry)?;
-        range.ensure_within(content_ref.size_bytes)?;
+        let range = range.ensure_within(content_ref.size_bytes)?;
         Ok(FileContentStream::open(
             self.namespace.store.clone(),
             read.view
-                .resolve_content_location_for_range(
-                    &content_ref,
-                    range.offsets(content_ref.size_bytes),
-                )
+                .resolve_content_location_for_range(&content_ref, range.offsets())
                 .await?,
             Some(entry),
             content_ref,
@@ -631,14 +628,11 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             }
         }
         .content_ref;
-        range.ensure_within(content_ref.size_bytes)?;
+        let range = range.ensure_within(content_ref.size_bytes)?;
         Ok(FileContentStream::open(
             self.namespace.store.clone(),
             read.view
-                .resolve_content_location_for_range(
-                    &content_ref,
-                    range.offsets(content_ref.size_bytes),
-                )
+                .resolve_content_location_for_range(&content_ref, range.offsets())
                 .await?,
             None,
             content_ref,

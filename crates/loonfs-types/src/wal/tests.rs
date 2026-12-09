@@ -458,11 +458,18 @@ fn revision_layouts_equal_the_reference_size_or_first_piece_offset() {
     assert_inline_content_accepted(reversed);
 }
 
-/// Checks that a layout can end in rows in an ordinary commit, and not in a
-/// merge commit, whose namespace has none of the fork's bytes rows.
+/// Checks that no commit's layout, in an ordinary commit or in a merge
+/// commit, can end in rows, and that a layout of objects alone is valid in
+/// both.
 #[test]
-fn a_merge_commits_layouts_have_no_rows() {
-    for (rows_bytes, merge, valid) in [(3, false, true), (3, true, false), (0, true, true)] {
+fn a_commits_layouts_have_no_rows() {
+    for (rows_bytes, merge, valid) in [
+        (3, false, false),
+        (3, true, false),
+        (1, false, false),
+        (0, false, true),
+        (0, true, true),
+    ] {
         let mut payload = inline_wal_object(&[3]);
         let namespace_id = payload.namespace_id.clone();
         let record = &mut commits_mut(&mut payload)[0];
@@ -511,7 +518,7 @@ fn a_merge_commits_layouts_have_no_rows() {
                 assert_matches!(
                     error,
                     Some(WalCodecError::InvalidWalRevisionLayout { reason, .. })
-                        if reason == "a merge commit's layout can't end in rows"
+                        if reason == "a commit's layout can't end in rows"
                 );
             }
         }

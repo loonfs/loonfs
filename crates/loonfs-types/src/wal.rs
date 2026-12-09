@@ -903,10 +903,12 @@ fn validate_wal_revision_layouts(payload: &WalObjectPayload) -> Result<(), WalCo
             layout
                 .validate(size_bytes)
                 .map_err(|error| invalid(error.reason))?;
-            // A merge commits into a namespace that has none of the fork's
-            // bytes rows.
-            if record.merge.is_some() && layout.rows_bytes > 0 {
-                return Err(invalid("a merge commit's layout can't end in rows"));
+            // Only a fold writes a layout with a rows extent. A compaction
+            // keeps a chain's bytes rows for the revisions and layouts in its
+            // basis, and can't see the WAL tail, so a commit's layout must not
+            // read bytes rows.
+            if layout.rows_bytes > 0 {
+                return Err(invalid("a commit's layout can't end in rows"));
             }
             if size_bytes != first_offset.unwrap_or(content_ref.size_bytes) {
                 return Err(invalid(

@@ -108,27 +108,18 @@ pub(crate) enum CombinePolicy {
     OwnAndSharedBaseExtents,
 }
 
-/// What a layout that an operation builds does with the chain's rows extent,
-/// when the operation's reference needs no pending pieces.
-///
-/// `Keep` keeps the rows extent in the layout, as a copy or a restore does,
-/// because the layout's own chain stores the rows. `Write` writes the rows
-/// extent's bytes to a new span object of the chain, which takes the rows
-/// extent's place, as an append that starts a new chain and a merge do,
-/// because a layout of another chain, or of another namespace, can't refer to
-/// the chain's bytes rows. A reference that needs pending pieces gets one new
-/// span object with the rows extent's bytes and the pieces either way (format
-/// spec, "Revision delta layouts").
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RowsExtentUse {
-    Keep,
-    Write,
-}
-
 /// Returns the layout of the first `content_ref.size_bytes` bytes of a chain
-/// in the view that `lookup` and `content` describe, after writing the
-/// chain's pending pieces to content objects, and the chain's rows extent too
-/// when `rows` is [`RowsExtentUse::Write`].
+/// in the view that `lookup` and `content` describe, which has no rows
+/// extent.
+///
+/// When the reference needs the chain's pending pieces or bytes rows, the
+/// function first writes the rows extent's bytes, followed by the pending
+/// pieces, to one new span object of the chain, and the layout lists that
+/// object after the chain's other extents. A layout in a commit never reads
+/// bytes rows, because a compaction keeps a chain's bytes rows only for the
+/// revisions and layouts in its basis (format spec, "Revision delta
+/// layouts"). Otherwise the layout is the chain's extents, cut to the
+/// reference.
 ///
 /// The layout records the chain's creator: the creator that the chain's
 /// layout row records, or, for a chain without a layout row, the namespace
@@ -138,7 +129,6 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
     lookup: &L,
     content: Option<&ProjectedContent>,
     content_ref: &ContentRef,
-    rows: RowsExtentUse,
 ) -> Result<ContentLayout> {
     let location =
         ContentLocation::resolve(lookup, content_writes.pool_id, content, content_ref).await?;
@@ -154,10 +144,16 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
             )
             .await?
             .layout
-        } else if location.has_rows() && rows == RowsExtentUse::Write {
-            write_rows_extent(content_writes, lookup, location, content_ref).await?
+        } else if location.has_rows() {
+            write_extent(
+                content_writes,
+                lookup,
+                location,
+                ExtentWrite::Rows { content_ref },
+                CombinePolicy::OwnExtents,
+            )
+            .await?
         } else {
-            let rows_bytes = location.rows_bytes();
             let creator_namespace_id = match location.creator_namespace_id {
                 Some(creator_namespace_id) => creator_namespace_id,
                 // A location of an empty chain reads no layout row.
@@ -171,7 +167,7 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
             };
             ContentLayout {
                 creator_namespace_id,
-                rows_bytes,
+                rows_bytes: 0,
                 extents: location
                     .extents
                     .into_iter()
@@ -187,8 +183,9 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
 ///
 /// The rows extent is the end of the layout, so a cut shortens it first, and
 /// shortens the extents only when the cut is below the rows extent's start.
-/// A cut to 0 bytes keeps every extent with length 0, so that a layout of
-/// one empty whole extent stays the same.
+/// `size_bytes` is 0 only for a layout of one empty whole extent, because a
+/// chain with a 0-byte reference has no other bytes, and the cut keeps that
+/// layout unchanged.
 pub(crate) fn cut_layout(layout: &mut ContentLayout, size_bytes: u64) {
     layout.rows_bytes = layout
         .rows_bytes
@@ -246,34 +243,6 @@ pub(crate) async fn write_tail_content<S: ObjectStore + ?Sized, L: LayoutLookup>
         size_bytes: newest.size_bytes,
         layout,
     })
-}
-
-/// Writes the bytes of the rows extent that `location` reads to a new span
-/// object of the chain under the pool's prefix, and returns the layout of
-/// `content_ref` that lists the object in place of the rows extent.
-///
-/// `location` is the location of `content_ref`, which reads bytes rows and
-/// no pending pieces. The bytes are loaded from the bytes rows in `lookup`'s
-/// basis, and the write treats them as [`write_tail_content`] treats tail
-/// pieces, with [`CombinePolicy::OwnExtents`].
-pub(crate) async fn write_rows_extent<S: ObjectStore + ?Sized, L: LayoutLookup>(
-    content_writes: ContentWrites<'_, S>,
-    lookup: &L,
-    location: ContentLocation,
-    content_ref: &ContentRef,
-) -> Result<ContentLayout> {
-    assert!(
-        location.has_rows() && !location.has_pieces(),
-        "a write of a rows extent alone reads bytes rows and no pending pieces"
-    );
-    write_extent(
-        content_writes,
-        lookup,
-        location,
-        ExtentWrite::Rows { content_ref },
-        CombinePolicy::OwnExtents,
-    )
-    .await
 }
 
 /// The bytes after a chain's object extents that one write puts in the
@@ -442,7 +411,17 @@ async fn tail_extent_plan<S: ?Sized, L: LayoutLookup>(
         } else {
             candidate.extend_from_slice(location.pieces());
         }
-        if let Some(last) = location.extents.last_mut().filter(|last| own(&last.extent)) {
+        // The last own extent takes the start of an object that an earlier
+        // write of this chain made, whose later bytes are the chain's bytes
+        // at the offsets after the extent, so the extent can take the whole
+        // object and the candidate skips those bytes. An extent that starts
+        // inside its object is left as it is, because no write makes one,
+        // and the extent can't take the object's bytes before its start.
+        if let Some(last) = location
+            .extents
+            .last_mut()
+            .filter(|last| own(&last.extent) && last.extent.offset == 0)
+        {
             let full_length = last.extent.object_bytes;
             let mut skip = full_length - last.extent.length;
             if skip > newest.size_bytes - start {
@@ -466,7 +445,7 @@ async fn tail_extent_plan<S: ?Sized, L: LayoutLookup>(
     let extents = location.extents;
     // An assembly copies whole objects, so an extent that takes part of its
     // object can't be merged. The restoration above makes a tail write's
-    // last own extent whole.
+    // last own extent whole when the extent starts at offset 0.
     let combinable = |extent: &ContentExtent| {
         takes_whole_object(extent)
             && (own(extent) || (created_here && policy == CombinePolicy::OwnAndSharedBaseExtents))

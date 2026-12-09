@@ -12,9 +12,7 @@ use crate::in_flight::STORE_WRITES_IN_FLIGHT;
 use crate::metadata::MetadataView;
 use crate::namespace::state::NamespaceReadState;
 use crate::storage::content_location::ContentLocation;
-use crate::storage::tail_content::{
-    cut_layout, materialize_content_layout, ContentWrites, RowsExtentUse,
-};
+use crate::storage::tail_content::{cut_layout, materialize_content_layout, ContentWrites};
 use crate::wal::ProjectedWalTail;
 use futures::{stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::ObjectStore;
@@ -222,9 +220,12 @@ pub(super) async fn range_commits<S: ObjectStore + ?Sized>(
 /// The layout lists the extents that the chain's layout row records for the
 /// bytes before the layout's rows extent and the tail's pieces, and then one
 /// extent for the rows extent's bytes and the pieces, or for an empty chain
-/// in the tail. The namespace that the merge commits into didn't create the
-/// chain, so it never combines that extent with the others (format spec,
-/// "Publishing a manifest"). `pool_id` is the pool of both namespaces.
+/// in the tail. When the namespace that the merge commits into didn't create
+/// the chain, the write never combines that extent with the others (format
+/// spec, "Publishing a manifest"). When it did create the chain, which is
+/// possible only for a reference that reads bytes rows, the write can merge
+/// the chain's own whole extents into that extent, so the count is an upper
+/// bound. `pool_id` is the pool of both namespaces.
 pub(super) async fn fork_layout_extents<S: ObjectStore + ?Sized>(
     view: MetadataView<'_, '_, S>,
     tail: &ProjectedWalTail,
@@ -244,9 +245,9 @@ pub(super) async fn fork_layout_extents<S: ObjectStore + ?Sized>(
 /// extent and the pieces in `tail` that each reference's bytes need to
 /// content objects through `content_writes`, which writes under the pool's
 /// prefix with the content-write permits of the namespace that the merge
-/// commits into (format spec, "Cross-namespace copies and moves"). The merge
-/// commits into a namespace that has none of the fork's bytes rows, so no
-/// layout has a rows extent.
+/// commits into (format spec, "Cross-namespace copies and moves"). A
+/// commit's layout never has a rows extent (format spec, "Revision delta
+/// layouts").
 ///
 /// The rows extent's bytes and the pieces of each chain are written once, as
 /// the chain's next extent, for the chain's longest reference, and a shorter
@@ -273,14 +274,9 @@ pub(super) async fn fork_layouts<S: ObjectStore + ?Sized>(
     let chains: HashMap<ContentId, ContentLayout> = stream::iter(longest)
         .map(|content_ref| async move {
             let content = tail.content(&content_ref);
-            let layout = materialize_content_layout(
-                content_writes,
-                &view,
-                content.as_ref(),
-                &content_ref,
-                RowsExtentUse::Write,
-            )
-            .await?;
+            let layout =
+                materialize_content_layout(content_writes, &view, content.as_ref(), &content_ref)
+                    .await?;
             Ok::<_, CoreError>((content_ref.content_id, layout))
         })
         .buffer_unordered(STORE_WRITES_IN_FLIGHT)

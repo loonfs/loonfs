@@ -4,15 +4,16 @@
 //! writes bounded output segments. It buffers only input blocks, retention
 //! state, one segment builder per family, and a bounded wave of encoded outputs.
 //! Only base compactions may remove rows below the retention floor, and only base
-//! compactions remove the rows of inodes that an expired deletion hides. Every
-//! compaction drops superseded layout rows.
+//! compactions remove the rows of inodes that an expired deletion hides or the
+//! bytes rows that an object stores. Every compaction drops superseded layout
+//! rows.
 
 use super::kept_inodes::{load_kept_inode_filter, KeptInodeFilter};
 use super::plan::MetadataCompactionSpec;
-use super::plan::{group_run_descriptors, CompactionPlacement};
+use super::plan::{group_run_descriptors, BaseWindow, CompactionPlacement};
 use super::retention::retention_clusters;
+use super::retention::KeptRow;
 use super::retention::RetentionCluster;
-use super::retention::{KeptRow, RetentionRule};
 use super::run_iterator::{
     locality_of, refill_iterators, select_next_iterator, MetadataSegmentBlockLoader,
     MetadataSegmentRowIterator,
@@ -28,7 +29,7 @@ use crate::segment::runs::{MetadataFamilyGroup, MetadataRunManifest, MetadataRun
 use crate::segment::scan::VerifiedMetadataSegments;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{MetadataRow, MetadataRowFamily, MetadataSegmentRef};
-use loonfs_types::{CommitSeq, MetadataSkippedWork, NamespaceId, RunNo};
+use loonfs_types::{CommitSeq, ContentId, MetadataSkippedWork, NamespaceId, RunNo};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -116,12 +117,73 @@ struct GroupCompaction<'a, S: ObjectStore + ?Sized> {
     progress: ProgressReporter,
 }
 
-/// Whether a layout compaction drops the layout rows of chains no revision names.
+/// Whether a layout compaction drops the layout rows and bytes rows of chains
+/// that no revision refers to.
 enum ChainFilter {
     /// The compaction isn't a layout compaction that may drop rows below the floor.
     NotNeeded,
-    /// The content IDs the revisions name, which a kept layout row matches.
-    Loaded(BloomFilter),
+    /// The content IDs that the basis's revisions refer to, which a kept
+    /// layout row or bytes row matches, and which of the group's runs the
+    /// base compaction's window includes.
+    Loaded {
+        revised_chains: BloomFilter,
+        window: BaseWindow,
+    },
+}
+
+impl ChainFilter {
+    /// Whether the compaction drops `row` because no revision refers to the
+    /// row's chain.
+    ///
+    /// A bytes row is dropped this way only when the window includes every
+    /// run of the group. A newer run outside the window can have a layout
+    /// of the chain whose rows extent reads the row, and a later commit can
+    /// refer to the chain again. A layout row is dropped in any base
+    /// compaction, because a layout outside the window lists its own objects.
+    fn excludes(&self, row: &MetadataRow) -> bool {
+        let Self::Loaded {
+            revised_chains,
+            window,
+        } = self
+        else {
+            return false;
+        };
+        if matches!(row, MetadataRow::ChainBytes(_)) && *window == BaseWindow::OldestRuns {
+            return false;
+        }
+        chain_of(row)
+            .is_some_and(|content_id| !revised_chains.may_contain(content_id.as_str().as_bytes()))
+    }
+}
+
+/// Returns the chain of a layout row or a bytes row.
+fn chain_of(row: &MetadataRow) -> Option<&ContentId> {
+    match row {
+        MetadataRow::ContentLayout(layout) => Some(&layout.content_id),
+        MetadataRow::ChainBytes(bytes) => Some(&bytes.content_id),
+        _ => None,
+    }
+}
+
+/// Refuses a layout row or a bytes row whose own chain isn't the chain in
+/// the key that the row is stored under, whose content ID body is the row's
+/// `locality`. Retention takes a chain's cutoff and its revision filter test
+/// from the rows grouped under one key, so a row of another chain there
+/// would decide the fate of rows that aren't its own.
+fn refuse_a_row_of_another_chain(
+    family: MetadataRowFamily,
+    row: &MetadataRow,
+    locality: &str,
+) -> Result<()> {
+    match chain_of(row) {
+        Some(content_id) if content_id.body() != locality => {
+            Err(CoreError::NamespaceCorrupt(format!(
+                "a `{family:?}` row of content `{content_id}` is stored under a key of the \
+                 content whose body is `{locality}`; refusing to compact it into a run"
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 struct CompactionControl<'a> {
@@ -227,9 +289,10 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
         &mut self,
         control: &CompactionControl<'_>,
     ) -> Result<Option<CompactionUnitOutcome>> {
-        if self.group != MetadataFamilyGroup::ContentLayouts
-            || !self.placement.may_drop_rows_below_the_retention_floor()
-        {
+        let CompactionPlacement::Base { window, .. } = self.placement else {
+            return Ok(None);
+        };
+        if self.group != MetadataFamilyGroup::ContentLayouts {
             return Ok(None);
         }
         let expected_ids = self
@@ -279,7 +342,10 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
                 }
             }
         }
-        self.chain_filter = ChainFilter::Loaded(filter);
+        self.chain_filter = ChainFilter::Loaded {
+            revised_chains: filter,
+            window,
+        };
         Ok(None)
     }
 
@@ -315,16 +381,6 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
         self.last_input_key_by_family
             .insert(family, row_key.to_owned());
         Ok(())
-    }
-
-    fn rule_for(&self, cluster: &RetentionCluster) -> RetentionRule {
-        if self.placement.may_drop_rows_below_the_retention_floor()
-            || cluster.rule == RetentionRule::FirstPerGroup
-        {
-            cluster.rule
-        } else {
-            RetentionRule::KeepEveryRow
-        }
     }
 
     /// Compacts one cluster end to end.
@@ -364,8 +420,7 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
             .collect();
 
         let floor_seq = self.frozen_floor_seq;
-        let rule = self.rule_for(cluster);
-        let mut operator = rule.operator();
+        let mut operator = cluster.rule.operator(self.placement);
         let mut locality: Option<String> = None;
         loop {
             if let Some(stop) = control.cancellation() {
@@ -398,14 +453,12 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
             let row = iterators[next].take_head();
             self.result.rows_read += 1;
             self.report_progress();
-            if let (ChainFilter::Loaded(filter), MetadataRow::ContentLayout(layout)) =
-                (&self.chain_filter, &row)
-            {
-                if !filter.may_contain(layout.content_id.as_str().as_bytes()) {
-                    continue;
-                }
-            }
-            if !self.kept_inodes.keeps(&row) {
+            refuse_a_row_of_another_chain(
+                family,
+                &row,
+                locality.as_deref().expect("a row opens its locality"),
+            )?;
+            if self.chain_filter.excludes(&row) || !self.kept_inodes.keeps(&row) {
                 continue;
             }
             if let Some(kept) = operator.push(family, row, floor_seq)? {

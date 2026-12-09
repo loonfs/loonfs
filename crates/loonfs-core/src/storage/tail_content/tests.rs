@@ -375,7 +375,6 @@ async fn a_creators_fold_combines_shared_extents_that_take_their_whole_objects()
                     &layout,
                     tail.content(&reference).as_ref(),
                     &reference,
-                    RowsExtentUse::Keep,
                 )
                 .await
                 .expect("validation's write"),
@@ -911,7 +910,9 @@ async fn a_file_that_is_one_whole_object_is_checked_against_its_reference() {
         None,
         reference.clone(),
         std::num::NonZeroU64::new(16).expect("chunk size"),
-        crate::storage::content_stream::StreamRange::Whole { start_offset: 0 },
+        crate::storage::content_stream::StreamRange::Whole { start_offset: 0 }
+            .ensure_within(reference.size_bytes)
+            .expect("a whole read"),
         std::sync::Arc::new(crate::object_cache::ObjectCache::unshared(0, 0)),
     )
     .await
@@ -958,7 +959,9 @@ async fn a_one_object_file_checked_in_another_algorithm_reads() {
         None,
         reference.clone(),
         std::num::NonZeroU64::new(16).expect("chunk size"),
-        crate::storage::content_stream::StreamRange::Whole { start_offset: 0 },
+        crate::storage::content_stream::StreamRange::Whole { start_offset: 0 }
+            .ensure_within(reference.size_bytes)
+            .expect("a whole read"),
         std::sync::Arc::new(crate::object_cache::ObjectCache::unshared(0, 0)),
     )
     .await
@@ -1046,7 +1049,6 @@ async fn validation_materialization_holds_a_write_permit() {
         &layout,
         content.as_ref(),
         &reference,
-        RowsExtentUse::Keep,
     );
     let check = async {
         store.wait_until_blocked().await;
@@ -1085,15 +1087,9 @@ async fn another_members_chain_keeps_its_creator_and_its_extents() {
             };
             store.reset();
             let written = if validation {
-                materialize_content_layout(
-                    content_writes,
-                    &layout,
-                    Some(&content),
-                    &reference,
-                    RowsExtentUse::Keep,
-                )
-                .await
-                .expect("validation's write")
+                materialize_content_layout(content_writes, &layout, Some(&content), &reference)
+                    .await
+                    .expect("validation's write")
             } else {
                 let pieces = assemble_tail_content(&HEAD.pool_id, &content).expect("pieces");
                 write_tail_content(
@@ -1219,7 +1215,9 @@ async fn a_chain_that_started_in_another_members_tail_records_that_member_as_cre
 }
 
 /// Checks that a cut removes bytes from the end of the layout's rows extent
-/// first, and from its extents only below the rows extent's start.
+/// first, and from its extents only below the rows extent's start, that each
+/// cut layout is valid, and that a cut to 0 bytes keeps a layout of one
+/// empty whole extent.
 #[test]
 fn a_cut_shortens_the_rows_extent_before_the_extents() {
     let chain = ContentId::generate();
@@ -1242,31 +1240,26 @@ fn a_cut_shortens_the_rows_extent_before_the_extents() {
             layout(&[extents[0].clone(), cut(2)], 0),
         ),
         ("at an extent's end", 10, layout(&extents[..1], 0)),
-        (
-            "to 0 bytes",
-            0,
-            layout(
-                &[
-                    ContentExtent {
-                        length: 0,
-                        ..extents[0].clone()
-                    },
-                    cut(0),
-                ],
-                0,
-            ),
-        ),
     ] {
         let mut shortened = layout(&extents, 8);
         cut_layout(&mut shortened, size_bytes);
         assert_eq!(shortened, expected, "{case}");
-        assert_eq!(shortened.size_bytes(), size_bytes, "{case}");
+        shortened.validate(size_bytes).expect(case);
     }
     let mut rows_alone = layout(&[], 900);
     cut_layout(&mut rows_alone, 600);
     assert_eq!(rows_alone, layout(&[], 600));
-    let mut empty = layout(&[cut(0)], 0);
-    empty.extents[0].object_bytes = 0;
+    rows_alone.validate(600).expect("rows alone");
+    let mut empty = layout(
+        &[ContentExtent {
+            object: ExtentObject::Whole {},
+            object_bytes: 0,
+            length: 0,
+            ..extents[0].clone()
+        }],
+        0,
+    );
+    empty.validate(0).expect("an empty whole extent");
     let unchanged = empty.clone();
     cut_layout(&mut empty, 0);
     assert_eq!(

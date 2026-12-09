@@ -9,7 +9,7 @@ use crate::metadata::{
     AccessRevisionRecord, AttributesRevisionRecord, CommitReceiptRecord, ContentLayoutRecord,
     DirentryBindingRecord, InodeRecord, RevisionRecord, SubtreeTombstoneRecord, TrashRecord,
 };
-use loonfs_types::format::manifest::{ChainBytesRecord, MergeIndexRecord, MetadataRow};
+use loonfs_types::format::manifest::{MergeIndexRecord, MetadataRow};
 use loonfs_types::format::wal::WalCommitPayload;
 
 /// The scanned segment can only contain `expected_kind` rows; the foreign row's
@@ -62,13 +62,6 @@ pub(crate) fn content_layout_from_manifest_row(row: MetadataRow) -> Result<Conte
     match row {
         MetadataRow::ContentLayout(record) => Ok(record),
         other => Err(foreign_row("content_layout", &other)),
-    }
-}
-
-pub(crate) fn chain_bytes_from_manifest_row(row: MetadataRow) -> Result<ChainBytesRecord> {
-    match row {
-        MetadataRow::ChainBytes(record) => Ok(record),
-        other => Err(foreign_row("chain_bytes", &other)),
     }
 }
 

@@ -3,7 +3,9 @@
 
 use crate::compaction::group_compaction::{run_metadata_compaction, GroupCompactionReport};
 use crate::compaction::kept_inodes::{load_kept_inode_filter, KeptInodeFilter};
-use crate::compaction::plan::{group_run_descriptors, CompactionPlacement, MetadataCompactionSpec};
+use crate::compaction::plan::{
+    group_run_descriptors, BaseWindow, CompactionPlacement, MetadataCompactionSpec,
+};
 use crate::compaction::publication::input_segments;
 use crate::compaction::{CompactionBuild, CompactionUnitOutcome, MaintenanceCancellation};
 use crate::manifest::metadata_basis_from_manifest;
@@ -98,6 +100,11 @@ pub(crate) fn whole_group_spec(
 ) -> MetadataCompactionSpec {
     let payload = current.payload();
     let mut runs = group_runs_base_first(current, group);
+    let window = if runs.len() > MetadataRunPolicy::default().max_input_runs_per_step.get() {
+        BaseWindow::OldestRuns
+    } else {
+        BaseWindow::EveryRun
+    };
     runs.truncate(MetadataRunPolicy::default().max_input_runs_per_step.get());
     MetadataCompactionSpec::new(
         group,
@@ -108,6 +115,7 @@ pub(crate) fn whole_group_spec(
             .sum(),
         CompactionPlacement::Base {
             output_seq: payload.head_seq,
+            window,
         },
         payload.retention_floor_seq,
     )
@@ -262,6 +270,7 @@ pub(crate) async fn seeded_kept_inode_filter<S: ObjectStore + ?Sized>(
             0,
             CompactionPlacement::Base {
                 output_seq: current.payload().head_seq,
+                window: BaseWindow::OldestRuns,
             },
             CommitSeq(0),
         ),
