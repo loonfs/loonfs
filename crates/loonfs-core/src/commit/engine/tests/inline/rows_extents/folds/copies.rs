@@ -15,8 +15,21 @@ impl Namespace {
         commit_id: &str,
         operations: Vec<FilesystemOperation>,
     ) -> Vec<String> {
+        self.commit_writes_values(commit_id, operations, Vec::new())
+            .await
+    }
+
+    /// Commits `operations` with the inline `values` as the commit
+    /// `commit_id`, and returns the keys of the content objects that the
+    /// commit wrote.
+    async fn commit_writes_values(
+        &mut self,
+        commit_id: &str,
+        operations: Vec<FilesystemOperation>,
+        values: Vec<InlineContent>,
+    ) -> Vec<String> {
         self.store.reset();
-        self.commit(commit_id, operations, Vec::new()).await;
+        self.commit(commit_id, operations, values).await;
         write_keys(&self.store.snapshot(), &KeyPredicate::content_blob())
     }
 
@@ -398,4 +411,62 @@ async fn a_retried_copy_returns_the_first_commit() {
         (after.content_ref, after.revision_no, after.head_seq),
         (copied.content_ref, RevisionNo(1), first.committed_seq)
     );
+}
+
+/// Checks that one commit that puts one inline value to two paths and copies
+/// one of those files gives the two puts one new chain and the copy a chain
+/// of its own: the commit includes one piece at offset 0 for each chain, and
+/// no revision has a layout. A fold writes one bytes row for each chain.
+#[tokio::test]
+async fn a_put_and_a_copy_of_it_in_one_commit_start_two_chains() {
+    let mut namespace = Namespace::new().await;
+    let bytes = counting(500);
+    let value = inline(Bytes::copy_from_slice(&bytes));
+    assert_eq!(
+        namespace
+            .commit_writes_values(
+                "put-and-copy",
+                vec![
+                    put("/a", value.content_ref()),
+                    put("/c", value.content_ref()),
+                    copy("/a", "/b"),
+                ],
+                vec![value.clone()],
+            )
+            .await,
+        Vec::<String>::new()
+    );
+    let [a, c, b] = [
+        namespace.file("/a", &bytes).await,
+        namespace.file("/c", &bytes).await,
+        namespace.file("/b", &bytes).await,
+    ];
+    assert_eq!(a.content_ref, c.content_ref);
+    assert_ne!(a.content_ref.content_id, value.content_ref().content_id);
+    assert_ne!(b.content_ref.content_id, a.content_ref.content_id);
+    let (revisions, pieces) = namespace.newest_commit().await;
+    assert_eq!(
+        revisions,
+        [
+            (a.content_ref.clone(), None),
+            (a.content_ref.clone(), None),
+            (b.content_ref.clone(), None)
+        ]
+    );
+    let mut piece_ids: Vec<_> = pieces
+        .iter()
+        .map(|piece| (piece.content_id.clone(), piece.offset, piece.bytes.clone()))
+        .collect();
+    piece_ids.sort();
+    let mut expected = vec![
+        (a.content_ref.content_id.clone(), 0, bytes.clone()),
+        (b.content_ref.content_id.clone(), 0, bytes.clone()),
+    ];
+    expected.sort();
+    assert_eq!(piece_ids, expected);
+    assert_eq!(namespace.fold().await, Vec::<String>::new());
+    for file in [&a, &b] {
+        assert_eq!(chain_rows(file).await, (vec![(500, 500)], vec![(0, 500)]));
+        file.assert_read_bytes(&[(0, 500), (250, 251)]).await;
+    }
 }

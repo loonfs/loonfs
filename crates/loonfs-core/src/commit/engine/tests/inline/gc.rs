@@ -92,9 +92,7 @@ async fn gc_keeps_inline_wal_until_fold_publication(output: FoldOutput) {
         inline(Bytes::from_static(b"last")),
         inline(Bytes::new()),
     ];
-    publish(&mut engine, &context, candidate("handoff", values.clone()))
-        .await
-        .expect("publish");
+    let values = publish_values(&mut engine, &context, candidate("handoff", values)).await;
     let wal_before = store
         .list_prefix(&wal_prefix(namespace_id))
         .await
@@ -173,13 +171,7 @@ async fn a_fenced_fold_leaves_the_new_writers_fold_readable(output: FoldOutput) 
     let (_directory, store, mut engine, context) = setup().await;
     let namespace_id = &engine.namespace.namespace_id.clone();
     let values = vec![inline(Bytes::from_static(b"shared"))];
-    publish(
-        &mut engine,
-        &context,
-        candidate("fenced-gc", values.clone()),
-    )
-    .await
-    .expect("publish");
+    let values = publish_values(&mut engine, &context, candidate("fenced-gc", values)).await;
     let input = engine.writer_position().expect("tail");
     let first_write = match output {
         FoldOutput::Rows => KeyPredicate::metadata_segment(),

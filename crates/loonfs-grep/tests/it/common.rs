@@ -577,8 +577,45 @@ pub(crate) async fn in_walk_order<const N: usize>(
         .expect("one path for each file")
 }
 
-/// Publishes `count` files under `/{prefix}-{index}.txt` that refer to one
-/// upload of `content`, in one publication.
+/// Publishes `count` files under `/{prefix}-{index}.txt` that hold one value
+/// of `content`, in one commit.
+pub(crate) async fn publish_one_value_files(
+    namespace: &loonfs::Namespace<Writable>,
+    prefix: &str,
+    count: usize,
+    content: &[u8],
+) {
+    let prepared = namespace
+        .prepare_content(content)
+        .await
+        .expect("prepare shared content");
+    let content_ref = prepared.content_ref().clone();
+    let operations = (0..count)
+        .map(|index| FilesystemOperation::PutFile {
+            path: AbsolutePath::parse(format!("/{prefix}-{index:04}.txt")).expect("batch path"),
+            content: loonfs_types::FileContent::Ref(content_ref.clone()),
+            behavior: DestinationBehavior::NoReplace,
+            expected_inode_id: None,
+            expected_revision_no: None,
+        })
+        .collect();
+    let intent = CommitIntent {
+        commit_id: CommitId::generate(),
+        actor_id: loonfs_test_support::test_actor(),
+        subject: None,
+        message: None,
+        operations,
+        preconditions: Vec::new(),
+    };
+    namespace
+        .commit_candidate(CommitCandidate::prepared(intent, vec![prepared]))
+        .await
+        .expect("publish batch files");
+}
+
+/// Publishes `count` files under `/{prefix}-{index}.txt` that hold `content`,
+/// each in its own commit, in one publication. Each commit writes its own
+/// value of `content`.
 pub(crate) async fn publish_same_content_files(
     namespace: &loonfs::Namespace<Writable>,
     prefix: &str,

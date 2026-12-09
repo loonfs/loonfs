@@ -33,24 +33,21 @@ async fn publish_inline(store: &SharedObjectStore, namespace_id: &NamespaceId) -
         },
     );
     let writer = loonfs_core::test_support::writer_at("inline-writer", 1_000);
-    NamespaceCommitEngine::new(
+    let candidate = CommitCandidate::with_inline_content(request, Vec::new(), vec![value]);
+    let commit = NamespaceCommitEngine::new(
         loonfs_core::test_support::namespace_store(store, namespace_id),
         writer.writer_id.clone(),
     )
-    .publish_batch_alone(
-        [CommitCandidate::with_inline_content(
-            request,
-            Vec::new(),
-            vec![value.clone()],
-        )],
-        &writer.clock(),
-    )
+    .publish_batch_alone([candidate], &writer.clock())
     .await
     .results
     .pop()
     .expect("result")
     .expect("publish inline");
-    value.content_ref().clone()
+    match commit.events.as_slice() {
+        [loonfs_types::FilesystemEvent::FileCreated { content_ref, .. }] => content_ref.clone(),
+        events => panic!("expected one created file, got {events:?}"),
+    }
 }
 
 #[tokio::test]
@@ -266,4 +263,242 @@ async fn an_append_in_a_fork_starts_a_chain_the_fork_creates() {
             .bytes,
         b"first second third fourth"
     );
+}
+
+/// Opens a writer over a fresh local store and creates and opens one
+/// namespace.
+async fn writable_namespace(directory: &std::path::Path) -> loonfs::Namespace<loonfs::Writable> {
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory).expect("store"));
+    let writer = LoonFs::builder_with_store(store, loonfs::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("runtime-writer"))
+        .build()
+        .await
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
+    let namespace_id = NamespaceId::parse("put-again").expect("namespace");
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("namespace");
+    writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace")
+}
+
+/// Prepares 100 inline bytes, puts them to `/q`, appends 50 bytes to `/q`
+/// in place, folds, and puts the same prepared value to `/p`. Returns the
+/// bytes of `/q`.
+async fn put_again_after_an_append_and_a_fold(
+    namespace: &loonfs::Namespace<loonfs::Writable>,
+) -> Vec<u8> {
+    let value = namespace
+        .prepare_content(&[b'c'; 100])
+        .await
+        .expect("prepare inline content");
+    namespace
+        .put_file_prepared("/q", value.clone())
+        .await
+        .expect("put /q");
+    let put = namespace
+        .stat("/q")
+        .await
+        .expect("stat /q")
+        .content_ref()
+        .cloned();
+    namespace
+        .append_file("/q", &[0xaa; 50])
+        .await
+        .expect("append to /q");
+    let appended = namespace
+        .stat("/q")
+        .await
+        .expect("stat /q")
+        .content_ref()
+        .cloned();
+    assert_eq!(
+        put.map(|content_ref| content_ref.content_id),
+        appended.map(|content_ref| content_ref.content_id),
+        "the append extends the chain of /q in place"
+    );
+    namespace
+        .fold_wal()
+        .await
+        .expect("fold the put and the append");
+    namespace
+        .put_file_prepared("/p", value)
+        .await
+        .expect("put the same prepared value to /p");
+    [[b'c'; 100].as_slice(), &[0xaa; 50]].concat()
+}
+
+/// Checks that `path` reads as `bytes` whole and from `start_offset` to its
+/// end, and that a copy of `path` reads as `bytes`.
+async fn assert_reads_and_copies(
+    namespace: &loonfs::Namespace<loonfs::Writable>,
+    path: &str,
+    bytes: &[u8],
+    start_offset: u64,
+) {
+    let whole = namespace.read_file(path).await;
+    assert_eq!(
+        whole
+            .map(|file| file.bytes)
+            .as_deref()
+            .map_err(ToString::to_string),
+        Ok(bytes),
+        "a whole read of {path}"
+    );
+    let mut stream = namespace
+        .read_file_stream_with_options(
+            path,
+            &loonfs::ReadFileStreamOptions {
+                range: loonfs::StreamRange::Range(loonfs::ReadRange {
+                    start_offset,
+                    length: None,
+                }),
+                ..loonfs::ReadFileStreamOptions::default()
+            },
+        )
+        .await
+        .unwrap_or_else(|error| panic!("open a ranged read of {path}: {error}"));
+    let mut ranged = Vec::new();
+    while let Some(chunk) = stream
+        .next_chunk()
+        .await
+        .unwrap_or_else(|error| panic!("a ranged read of {path}: {error}"))
+    {
+        ranged.extend_from_slice(&chunk);
+    }
+    assert_eq!(
+        ranged,
+        bytes[usize::try_from(start_offset).expect("offset")..],
+        "a read of {path} from offset {start_offset}"
+    );
+    let copy = format!("{path}-copy");
+    namespace
+        .copy_path(path, &copy)
+        .await
+        .unwrap_or_else(|error| panic!("copy {path}: {error}"));
+    assert_eq!(
+        namespace
+            .read_file(&copy)
+            .await
+            .expect("read the copy")
+            .bytes,
+        bytes,
+        "a read of the copy of {path}"
+    );
+}
+
+/// Checks that a second put of one prepared inline value starts a new
+/// chain, so the first file's chain, which an append extended in place and
+/// a fold published, still reads and copies.
+#[tokio::test]
+async fn a_second_put_of_one_prepared_inline_value_starts_a_new_chain() {
+    let directory = tempfile::tempdir().expect("directory");
+    let namespace = writable_namespace(directory.path()).await;
+    let q_bytes = put_again_after_an_append_and_a_fold(&namespace).await;
+    assert_reads_and_copies(&namespace, "/q", &q_bytes, 100).await;
+    assert_reads_and_copies(&namespace, "/p", &[b'c'; 100], 50).await;
+    assert_ne!(
+        chain_of(&namespace, "/p").await,
+        chain_of(&namespace, "/q").await,
+        "/p starts its own chain"
+    );
+}
+
+/// Checks that an append to the first file after a second put of one
+/// prepared inline value leaves a tail that folds, and that both files read
+/// as they were written after the fold.
+#[tokio::test]
+async fn an_append_after_a_second_put_of_one_prepared_inline_value_folds() {
+    let directory = tempfile::tempdir().expect("directory");
+    let namespace = writable_namespace(directory.path()).await;
+    let q_bytes = put_again_after_an_append_and_a_fold(&namespace).await;
+    namespace
+        .append_file("/q", b"!")
+        .await
+        .expect("append to /q again");
+    namespace
+        .fold_wal()
+        .await
+        .expect("fold the second put and the append");
+    assert_reads_and_copies(&namespace, "/q", &[q_bytes.as_slice(), b"!"].concat(), 100).await;
+    assert_reads_and_copies(&namespace, "/p", &[b'c'; 100], 50).await;
+}
+
+/// Returns the content ID of the current revision of `path`.
+async fn chain_of(namespace: &loonfs::Namespace<loonfs::Writable>, path: &str) -> ContentId {
+    namespace
+        .stat(path)
+        .await
+        .expect("stat")
+        .content_ref()
+        .expect("a file")
+        .content_id
+        .clone()
+}
+
+/// Checks that a retry of a put of a prepared inline value, with a clone of
+/// the value and the same commit ID, returns the first commit and writes no
+/// chain, and that one commit that puts one prepared inline value to two
+/// paths writes one chain.
+#[tokio::test]
+async fn a_retried_put_of_a_prepared_inline_value_replays_and_one_commit_writes_one_chain() {
+    let directory = tempfile::tempdir().expect("directory");
+    let namespace = writable_namespace(directory.path()).await;
+    let value = namespace
+        .prepare_content(b"retried")
+        .await
+        .expect("prepare inline content");
+    let options = loonfs::PutFileOptions {
+        commit: loonfs::CommitOptions {
+            commit_id: Some(CommitId::parse("put-once").expect("commit id")),
+            ..loonfs::CommitOptions::default()
+        },
+        ..loonfs::PutFileOptions::default()
+    };
+    let first = namespace
+        .put_file_prepared_with_options("/file", value.clone(), &options)
+        .await
+        .expect("put");
+    let chain = chain_of(&namespace, "/file").await;
+    let retry = namespace
+        .put_file_prepared_with_options("/file", value.clone(), &options)
+        .await
+        .expect("retry");
+    assert_eq!(retry, first, "the retry returns the first commit");
+    assert_eq!(chain_of(&namespace, "/file").await, chain);
+
+    let mut request = CommitIntent::single(
+        CommitId::parse("put-twice").expect("commit id"),
+        loonfs_test_support::test_actor(),
+        None,
+        FilesystemOperation::put_file(
+            AbsolutePath::parse("/a").expect("path"),
+            loonfs_types::FileContent::Ref(value.content_ref().clone()),
+            &loonfs::PutFileOptions::default(),
+        ),
+    );
+    request.operations.push(FilesystemOperation::put_file(
+        AbsolutePath::parse("/b").expect("path"),
+        loonfs_types::FileContent::Ref(value.content_ref().clone()),
+        &loonfs::PutFileOptions::default(),
+    ));
+    namespace
+        .commit_prepared(request, vec![value])
+        .await
+        .expect("put one value to two paths");
+    let a_chain = chain_of(&namespace, "/a").await;
+    assert_eq!(chain_of(&namespace, "/b").await, a_chain);
+    assert_ne!(a_chain, chain);
+    namespace.fold_wal().await.expect("fold");
+    for path in ["/file", "/a", "/b"] {
+        assert_eq!(
+            namespace.read_file(path).await.expect("read").bytes,
+            b"retried",
+            "{path}"
+        );
+    }
 }

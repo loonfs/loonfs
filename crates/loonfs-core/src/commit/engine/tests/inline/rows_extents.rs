@@ -118,10 +118,15 @@ impl RowsFile {
         fold_to: FoldTo,
     ) -> RowsFile {
         let namespace_id = engine.namespace.namespace_id.clone();
-        let value = inline(Bytes::copy_from_slice(bytes));
-        publish(engine, context, candidate(name, vec![value.clone()]))
-            .await
-            .expect("publish the file");
+        let content_ref = publish_values(
+            engine,
+            context,
+            candidate(name, vec![inline(Bytes::copy_from_slice(bytes))]),
+        )
+        .await
+        .remove(0)
+        .content_ref()
+        .clone();
         publish(
             engine,
             context,
@@ -136,7 +141,6 @@ impl RowsFile {
             FoldTo::Object => drop(fold_to_objects(engine).await),
             FoldTo::Rows => drop(engine.fold().await.expect("fold")),
         }
-        let content_ref = value.content_ref().clone();
         let layout =
             crate::test_support::content_layout(&store, &namespace_id, &content_ref.content_id)
                 .await
@@ -1140,21 +1144,6 @@ impl RowsFile {
             &self.oldest_layout_runs_spec(window_runs).await,
         )
         .await;
-    }
-
-    /// Builds the base compaction of [`Self::compact_oldest_layout_runs`]
-    /// from the current manifest, without installing it.
-    async fn build_oldest_layout_runs(
-        &self,
-        window_runs: usize,
-    ) -> (crate::CompactionBuild, crate::CompactionBuildReport) {
-        crate::manifest::tests::build_planned_compaction(
-            self.store.as_ref(),
-            &self.namespace_id,
-            crate::segment::runs::MetadataRunPolicy::default(),
-            &self.oldest_layout_runs_spec(window_runs).await,
-        )
-        .await
     }
 
     /// Plans a base compaction of the layouts group's `window_runs` oldest

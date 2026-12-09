@@ -139,6 +139,46 @@ fn restore(path: &str, source_revision_no: u64) -> FilesystemOperation {
     }
 }
 
+/// Returns `values` under the content IDs that `commit` assigned them, where
+/// the commit's file events refer to `values` in order.
+fn committed_values(commit: &Commit, values: Vec<InlineContent>) -> Vec<InlineContent> {
+    let references = commit.events.iter().filter_map(|event| match event {
+        loonfs_types::FilesystemEvent::FileCreated { content_ref, .. }
+        | loonfs_types::FilesystemEvent::ContentChanged { content_ref, .. } => Some(content_ref),
+        _ => None,
+    });
+    values
+        .into_iter()
+        .zip(references)
+        .map(|(value, content_ref)| {
+            assert_eq!(
+                (content_ref.size_bytes, &content_ref.checksum),
+                (
+                    value.content_ref().size_bytes,
+                    &value.content_ref().checksum
+                ),
+                "the commit's events refer to its values in order"
+            );
+            value.with_content_id(content_ref.content_id.clone())
+        })
+        .collect()
+}
+
+/// Publishes `candidate`, whose operations put its inline values in order,
+/// and returns the values under the content IDs that the commit assigned
+/// them.
+async fn publish_values<S: ObjectStore>(
+    engine: &mut NamespaceCommitEngine<S>,
+    context: &WriterAt,
+    candidate: CommitCandidate,
+) -> Vec<InlineContent> {
+    let values = candidate.inline_content().to_vec();
+    let commit = publish(engine, context, candidate)
+        .await
+        .expect("publish inline values");
+    committed_values(&commit, values)
+}
+
 async fn publish<S: ObjectStore>(
     engine: &mut NamespaceCommitEngine<S>,
     context: &WriterAt,
@@ -160,10 +200,15 @@ async fn folded_file(
     context: &WriterAt,
     bytes: &[u8],
 ) -> (InodeId, ContentRef) {
-    let value = inline(Bytes::copy_from_slice(bytes));
-    publish(engine, context, candidate("file", vec![value.clone()]))
-        .await
-        .expect("publish");
+    let content_ref = publish_values(
+        engine,
+        context,
+        candidate("file", vec![inline(Bytes::copy_from_slice(bytes))]),
+    )
+    .await
+    .remove(0)
+    .content_ref()
+    .clone();
     fold_to_objects(engine).await;
     let inode_id = crate::test_support::namespace_store(store, &engine.namespace.namespace_id)
         .load_current_metadata_view()
@@ -177,7 +222,7 @@ async fn folded_file(
         .await
         .expect("entry")
         .inode_id;
-    (inode_id, value.content_ref().clone())
+    (inode_id, content_ref)
 }
 
 /// Folds the tail of `engine` with an inline threshold of 0, so that the
@@ -357,9 +402,10 @@ async fn inline_publication_writes_only_wal_and_replays_metadata_in_entry_order(
     ];
     let mut candidate = candidate("publish", values.clone());
     candidate.inline_content.reverse();
-    publish(&mut engine, &context, candidate.clone())
+    let commit = publish(&mut engine, &context, candidate.clone())
         .await
         .expect("publish");
+    let values = committed_values(&commit, values);
     assert_eq!(store.counts().puts, 1);
     assert_eq!(store.counts().compare_and_swaps, 0);
     assert_eq!(store.counts().deletes, 0);
@@ -510,16 +556,19 @@ async fn invalid_inline_candidates_write_nothing() {
         Bytes::from_static(b"inline bytes"),
         loonfs_types::ChecksumAlgorithm::Crc64nvme,
     );
-    let mut mismatched = candidate("mismatched", vec![different]);
-    mismatched
-        .intent_mut()
-        .operations
-        .push(put("/staged", staged.content_ref()));
-    mismatched.content =
-        ContentPreparation::Ready(vec![PreparedContent::for_durable_content_write(
+    let mut request = candidate("mismatched", Vec::new()).intent().clone();
+    request.operations = vec![
+        put("/mismatched-0", different.content_ref()),
+        put("/staged", staged.content_ref()),
+    ];
+    let mismatched = CommitCandidate::with_inline_content(
+        request,
+        vec![PreparedContent::for_durable_content_write(
             engine.namespace.namespace_id.clone(),
             staged.content_ref().clone(),
-        )]);
+        )],
+        vec![different],
+    );
     let mut wrong_checksum = mismatched.clone();
     if let FilesystemOperation::PutFile {
         content: loonfs_types::FileContent::Ref(content_ref),
@@ -590,12 +639,8 @@ async fn inline_tail_replay_matches_publication_and_folds_to_bytes_rows() {
         ("second", Bytes::from_static(b"second")),
         ("empty", Bytes::new()),
     ] {
-        let value = inline(bytes);
-        values.push(value.clone());
-        let candidate = candidate(name, vec![value]);
-        publish(&mut engine, &context, candidate.clone())
-            .await
-            .expect("publish");
+        let candidate = candidate(name, vec![inline(bytes)]);
+        values.extend(publish_values(&mut engine, &context, candidate.clone()).await);
         last = Some(candidate);
     }
     let advanced = engine.writer_position().expect("projection");

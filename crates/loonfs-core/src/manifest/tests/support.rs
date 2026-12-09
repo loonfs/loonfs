@@ -348,26 +348,8 @@ pub(super) async fn run_planned_compaction_under<S: ObjectStore + ?Sized>(
 }
 
 /// Builds the compaction unit that `spec` plans from the current manifest,
-/// without installing it, and returns the build and its report.
-pub(crate) async fn build_planned_compaction<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
-    policy: MetadataRunPolicy,
-    spec: &MetadataCompactionSpec,
-) -> (CompactionBuild, crate::CompactionBuildReport) {
-    build_planned_compaction_under(
-        store,
-        namespace_id,
-        policy,
-        spec,
-        &MaintenanceCancellation::default(),
-    )
-    .await
-    .expect("the planned unit builds")
-}
-
-/// The same, with the token a test that cancels the unit sets. Returns how
-/// the unit ended when it builds nothing.
+/// without installing it, with the token a test that cancels the unit sets.
+/// Returns how the unit ended when it builds nothing.
 async fn build_planned_compaction_under<S: ObjectStore + ?Sized>(
     store: &S,
     namespace_id: &NamespaceId,

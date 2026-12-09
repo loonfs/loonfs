@@ -238,14 +238,11 @@ pub(crate) enum ChainFoldOutcome {
 /// The fold takes the chain's greatest layout in its view, which `lookup`
 /// reads, and `basis_seq` is the head of the fold's basis, so a layout row
 /// at or below it is from the basis and a layout row above it is from a
-/// commit in the tail. The fold writes a content object under the fold's
-/// policy (see [`write_tail_content`]) in three cases:
+/// commit in the tail. Each commit of inline bytes starts a new chain, so a
+/// chain whose tail pieces start at offset 0 has no layout in the basis, and
+/// the fold reports corruption when it finds one. The fold writes a content
+/// object under the fold's policy (see [`write_tail_content`]) in two cases:
 ///
-/// - The tail's pieces start at offset 0 and the greatest layout is from the
-///   basis. The chain is put again, and a base compaction can drop the
-///   basis's layout and rows of the chain before the fold publishes, so the
-///   fold writes every piece to the object, and never a row at offset 0,
-///   whose key an old row can still have.
 /// - The chain's bytes past the greatest layout's end, together with the
 ///   layout's rows extent, are more than `max_rows_bytes` (the folding
 ///   runtime's inline threshold).
@@ -269,11 +266,17 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
     let newest = &content.content_ref;
     let pieces_start = content.pieces[0].offset;
     let greatest = lookup.content_layout(&newest.content_id).await?;
-    let put_again = pieces_start == 0
-        && greatest
-            .as_ref()
-            .is_some_and(|row| row.committed_seq <= basis_seq);
-    if newest.size_bytes == 0 && (greatest.is_none() || put_again) {
+    if let Some(row) = greatest
+        .as_ref()
+        .filter(|row| pieces_start == 0 && row.committed_seq <= basis_seq)
+    {
+        return Err(CoreError::NamespaceCorrupt(format!(
+            "content `{}` has a piece at offset 0 in the WAL tail and a layout row at \
+             sequence {} in the fold's basis, but each commit of inline bytes starts a new chain",
+            newest.content_id, row.committed_seq
+        )));
+    }
+    if newest.size_bytes == 0 && greatest.is_none() {
         return Ok(ChainFoldOutcome::Layout(ContentLayoutRecord {
             content_id: newest.content_id.clone(),
             committed_seq: content.committed_seq,
@@ -307,7 +310,7 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
         )));
     }
     let new_bytes = newest.size_bytes.saturating_sub(layout_end);
-    if new_bytes == 0 && !put_again {
+    if new_bytes == 0 {
         return Ok(ChainFoldOutcome::Covered);
     }
     let rows_bytes = greatest.as_ref().map_or(0, |row| row.layout.rows_bytes) + new_bytes;
@@ -315,8 +318,7 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
         Some(row) => (row.layout.creator_namespace_id, row.layout.extents),
         None => (content.creator_namespace_id.clone(), Vec::new()),
     };
-    if put_again
-        || rows_bytes > max_rows_bytes
+    if rows_bytes > max_rows_bytes
         || (creator_namespace_id == *content_writes.namespace_id
             && breaks_extent_cap(combinable_run(&extents, takes_whole_object)))
     {

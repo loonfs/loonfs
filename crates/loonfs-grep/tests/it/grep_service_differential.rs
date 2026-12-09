@@ -2,7 +2,8 @@
 
 use crate::common::{
     control, default_block_cache, drive_worker_step, drive_worker_to_current, grep_with,
-    page_request, publish_same_content_files, request, writable_namespace, GrepHost,
+    page_request, publish_one_value_files, publish_same_content_files, request, writable_namespace,
+    GrepHost,
 };
 use loonfs::{
     DestinationBehavior, LoonFs, MaintainMetadataOptions, NamespaceId, PutFileOptions, ReadOnly,
@@ -365,7 +366,7 @@ async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
     // One final indexed delta supplies enough false-positive candidates to
     // force the 256-file verification budget while preserving the delta and
     // base levels in the same caller-provided snapshot.
-    publish_same_content_files(
+    publish_one_value_files(
         &namespace,
         "budget/candidate",
         270,
@@ -536,7 +537,7 @@ async fn grep_service_pins_query_semantics_response_shapes_and_budgets() {
             "allow_stale off over tail budget",
             &stale_request,
             &GrepError::IndexLagging {
-                behind_commits: 530,
+                behind_commits: 516,
             },
         )
         .await;

@@ -11,13 +11,23 @@ pub struct InlineContent {
 }
 
 impl InlineContent {
-    /// The caller draws a fresh `ContentId` for every value and never reuses it.
-    /// A content ID belongs to exactly one staged upload or one committed inline value.
+    /// Builds a value of `bytes` that a request's operations refer to by
+    /// `content_id`.
+    ///
+    /// Each commit of the value assigns it a new content ID when the commit
+    /// is planned, so each commit of the value starts a new chain.
     pub fn new(content_id: ContentId, bytes: Bytes, algorithm: ChecksumAlgorithm) -> Self {
         Self {
             content_ref: ContentRef::blob_v1(content_id, &bytes, algorithm),
             bytes,
         }
+    }
+
+    /// Returns the value with its reference's content ID replaced by
+    /// `content_id`.
+    pub(crate) fn with_content_id(mut self, content_id: ContentId) -> Self {
+        self.content_ref.content_id = content_id;
+        self
     }
 
     pub fn content_ref(&self) -> &ContentRef {

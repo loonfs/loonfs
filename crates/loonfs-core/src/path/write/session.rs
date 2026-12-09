@@ -15,7 +15,11 @@ use crate::storage::tail_content::{cut_layout, materialize_content_layout, Conte
 use crate::wal::{inline_content_refs, ProjectedContent, ProjectedWalTail};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::wal::{WalCommitPayload, WalDelta, WalInlineContent};
-use loonfs_types::{next_public_ordinal, CommitSeq, ContentId, ContentRef, NamespaceId};
+use loonfs_types::{
+    next_public_ordinal, CommitSeq, ContentId, ContentRef, FileContent, FilesystemOperation,
+    NamespaceId,
+};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::num::NonZeroU32;
 
@@ -188,7 +192,27 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
         let mut operation_indexes = Vec::new();
         let mut pieces = CommitPieces::new(self);
         let mut next_create_no = NonZeroU32::MIN;
-        for value in candidate.inline_content() {
+        // Each plan assigns the request's inline values new content IDs, so
+        // each commit of a value starts a new chain, even when a caller
+        // publishes one candidate again after compaction drops its receipt.
+        // A put of a value under the request's ID would add a piece at offset
+        // 0 to a chain that the namespace may already have. The commit's
+        // identity covers the bytes and not the IDs, so a retry replays.
+        let new_content_ids: HashMap<&ContentId, ContentId> = candidate
+            .inline_content()
+            .iter()
+            .map(|value| (&value.content_ref().content_id, ContentId::generate()))
+            .collect();
+        let inline_content: Vec<_> = candidate
+            .inline_content()
+            .iter()
+            .map(|value| {
+                value
+                    .clone()
+                    .with_content_id(new_content_ids[&value.content_ref().content_id].clone())
+            })
+            .collect();
+        for value in &inline_content {
             pieces.insert_piece(
                 value.content_ref(),
                 &WalInlineContent {
@@ -231,7 +255,7 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
                 temporary_move,
             };
             operation_session
-                .plan(operation)
+                .plan(&with_new_content_id(operation, &new_content_ids))
                 .await
                 .map_err(|error| error.at_operation(index))?;
             if let CreatedInodeIds::Merge(unused) = &operation_session.created_inode_ids {
@@ -261,13 +285,12 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
                 .into_iter()
                 .flat_map(|value| value.pieces)
                 .collect(),
-            inline_content: candidate.inline_content().to_vec(),
+            inline_content,
         };
         self.carry_revision_layouts(
             &commit.view(),
             pre_state,
             &pieces,
-            candidate,
             &operation_indexes,
             &mut plan,
         )
@@ -280,12 +303,11 @@ impl<'a, S: ObjectStore + ?Sized> PublishPlanningSession<'a, S> {
         view: &MetadataView<'_, '_, S>,
         before: &MetadataView<'_, '_, S>,
         pieces: &CommitPieces<'_, S>,
-        candidate: &CommitCandidate,
         operation_indexes: &[usize],
         plan: &mut CommitPlan,
     ) -> Result<()> {
-        let mut first_offsets: HashMap<&ContentId, u64> = candidate
-            .inline_content()
+        let mut first_offsets: HashMap<&ContentId, u64> = plan
+            .inline_content
             .iter()
             .map(|value| (&value.content_ref().content_id, 0))
             .collect();
@@ -370,6 +392,26 @@ async fn ensure_merge_is_admissible<S: ObjectStore + ?Sized>(
         merge.fork_point_seq,
     )
     .await
+}
+
+/// Returns `operation` with its content reference under the content ID that
+/// the plan assigned the reference's inline value, or `operation` itself when
+/// its reference isn't to an inline value of the request.
+fn with_new_content_id<'o>(
+    operation: &'o FilesystemOperation,
+    new_content_ids: &HashMap<&ContentId, ContentId>,
+) -> Cow<'o, FilesystemOperation> {
+    let Some(content_id) = operation
+        .content_ref()
+        .and_then(|content_ref| new_content_ids.get(&content_ref.content_id))
+    else {
+        return Cow::Borrowed(operation);
+    };
+    let mut operation = operation.clone();
+    if let Some(FileContent::Ref(content_ref)) = operation.content_mut() {
+        content_ref.content_id = content_id.clone();
+    }
+    Cow::Owned(operation)
 }
 
 #[cfg(test)]

@@ -16,7 +16,11 @@ use std::assert_matches;
 async fn inline_retry_after_lost_ack_and_wal_collection_replays_the_original_commit() {
     let (_directory, store, engine, context) = setup().await;
     let namespace_id = engine.namespace.namespace_id.clone();
-    let original = inline(Bytes::from_static(b"durable bytes"));
+    let put_commit = candidate(
+        "lost-ack",
+        vec![inline(Bytes::from_static(b"durable bytes"))],
+    );
+    let original = put_commit.inline_content()[0].clone();
     let failed = FailStore::new(
         store.clone(),
         KeyPredicate::prefix(wal_prefix(&namespace_id)),
@@ -34,10 +38,7 @@ async fn inline_retry_after_lost_ack_and_wal_collection_replays_the_original_com
         position: engine.position,
     };
     let error = engine
-        .publish_batch_alone(
-            [candidate("lost-ack", vec![original.clone()])],
-            &context.clock(),
-        )
+        .publish_batch_alone([put_commit], &context.clock())
         .await
         .results
         .pop()
@@ -105,6 +106,7 @@ async fn inline_retry_after_lost_ack_and_wal_collection_replays_the_original_com
         .await
         .expect("recover the original receipt");
     assert_eq!(committed.committed_seq, CommitSeq(1));
+    let original = committed_values(&committed, vec![original]).remove(0);
     assert_eq!(committed.committed_at_ms, context.now_ms);
     // The new session claims a new epoch and puts a fence before the retry
     // finds the receipt, and the retry writes no commit.
