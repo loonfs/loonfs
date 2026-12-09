@@ -21,8 +21,17 @@ const LINE_BYTES: u64 = 256;
 #[tokio::test]
 async fn warm_read_of_an_appended_file_gets_every_extent_at_once() {
     let memory: SharedObjectStore = Arc::new(MemoryStore::new(ChecksumAlgorithm::Crc64nvme));
+    // A threshold of 0 makes each fold write the file's new bytes to an
+    // object, so the file has the object extents that the read fetches.
     let writer = LoonFs::builder_with_store(memory.clone(), loonfs::Context::Service)
         .writer_id(writer_id("append-read"))
+        .config(loonfs::RuntimeConfig {
+            inline_content: loonfs::InlineContentPolicy {
+                inline_content_threshold_bytes: 0,
+                ..Default::default()
+            },
+            ..loonfs::RuntimeConfig::default()
+        })
         .build()
         .await
         .expect("writer")
@@ -100,7 +109,8 @@ async fn warm_read_of_an_appended_file_gets_every_extent_at_once() {
             content_span(&pool_id, content_id, object_id)
         })
         .collect();
-    assert_eq!(layout.extents.len(), expected_keys.len());
+    assert_eq!(layout.extents.len(), 3, "{layout:?}");
+    assert_eq!(expected_keys.len(), 3);
     // The extent GETs run concurrently, so the order of the GETs in the log
     // varies from run to run.
     let operations = recording.take();
