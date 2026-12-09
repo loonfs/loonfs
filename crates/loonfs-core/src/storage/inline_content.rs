@@ -16,6 +16,9 @@ impl InlineContent {
     ///
     /// Each commit of the value assigns it a new content ID when the commit
     /// is planned, so each commit of the value starts a new chain.
+    ///
+    /// `algorithm` must be the store's checksum algorithm. A commit refuses a value in
+    /// any other algorithm with `invalid_request` and writes nothing.
     pub fn new(content_id: ContentId, bytes: Bytes, algorithm: ChecksumAlgorithm) -> Self {
         Self {
             content_ref: ContentRef::blob_v1(content_id, &bytes, algorithm),

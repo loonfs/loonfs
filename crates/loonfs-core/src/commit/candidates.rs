@@ -13,8 +13,8 @@ use crate::storage::content_admission::PreparedContent;
 use crate::storage::inline_content::InlineContent;
 use futures::FutureExt as _;
 use loonfs_objectstore::ObjectStore;
+use loonfs_types::{ChecksumAlgorithm, CommitId, ContentId, NamespaceId};
 use loonfs_types::{Commit, CommittedReceipt};
-use loonfs_types::{CommitId, ContentId, NamespaceId};
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 
@@ -123,6 +123,12 @@ pub(super) async fn prepare_candidate_request<S: ObjectStore + ?Sized>(
     if let Err(error) =
         validate_candidate_content_references(candidate, namespace_id, admission_now_ms)
     {
+        return CandidateAdmission::independent(Err(error));
+    }
+    if let Err(error) = validate_inline_content_algorithm(
+        candidate.inline_content(),
+        view.content_writes().store.checksum_algorithm(),
+    ) {
         return CandidateAdmission::independent(Err(error));
     }
     // A batch contains other callers' commits, so the batch is designed to
@@ -281,6 +287,27 @@ pub(crate) fn validate_inline_content_references<'a>(
         }
     }
     Ok(inline_by_content_id)
+}
+
+/// Refuses inline content whose checksum uses an algorithm other than the
+/// store's `algorithm`. An append combines the base's checksum with the
+/// checksum of the added bytes in the store's algorithm, so it could never
+/// extend such a value.
+fn validate_inline_content_algorithm(
+    inline_content: &[InlineContent],
+    algorithm: ChecksumAlgorithm,
+) -> Result<()> {
+    for value in inline_content {
+        let content_ref = value.content_ref();
+        let used = content_ref.checksum.algorithm();
+        if used != algorithm {
+            return Err(CoreError::InvalidCommitRequest(format!(
+                "content `{}` uses `{used}`; the store requires `{algorithm}`",
+                content_ref.content_id
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Checks that each put's content is covered by a staged proof or an equal inline value.
