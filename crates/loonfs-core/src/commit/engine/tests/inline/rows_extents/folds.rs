@@ -1470,3 +1470,125 @@ async fn a_writer_with_a_lower_threshold_writes_rows_that_an_earlier_fold_wrote_
     file.assert_read_bytes(&[(0, 910), (895, 905)]).await;
     assert_revision_reads(&chain.at_revision(1, &first)).await;
 }
+
+/// Checks a fold's row case and then its object case on a layout whose last
+/// extent its layout row cuts. The layout row takes the first bytes of a
+/// 150-byte span object whose later bytes are stale, as a layout row can
+/// after a merge brings a reference shorter than the object, and the test
+/// publishes it by hand, because a merge's layout becomes the chain's
+/// greatest only after a base compaction drops a longer layout. The creator
+/// appends 50 other bytes in place, which a fold at the default threshold
+/// writes to a bytes row after the cut extent, and then appends enough bytes
+/// to pass the threshold, which the next fold writes with the row's bytes to
+/// one object after the cut extent. The cut extent keeps the length that
+/// its layout row records, and every revision reads its bytes after each
+/// fold.
+#[tokio::test]
+async fn a_fold_writes_a_row_and_then_an_object_after_a_last_own_extent_that_its_layout_row_cuts() {
+    for (case, recorded) in [("pieces alone", 100), ("rows then a piece", 60)] {
+        let bytes: Vec<u8> = (0..100_u8).collect();
+        let file = rows_file(&bytes).await;
+        let recorded_bytes = recorded as u64;
+        let stale = vec![0xee; 150 - recorded];
+        let object = file
+            .span_object_of(&[&bytes[..recorded], &stale].concat(), 0, recorded_bytes)
+            .await;
+        let rows = if recorded < 100 {
+            file.rows(recorded_bytes, &[])
+        } else {
+            Vec::new()
+        };
+        file.publish_runs(vec![[
+            vec![file.layout(vec![object.clone()], 100 - recorded_bytes)],
+            rows,
+        ]
+        .concat()])
+            .await;
+        let mut engine = file.commit_engine().await;
+        let row_append = vec![0xaa; 50];
+        let object_append: Vec<u8> = (0..THRESHOLD)
+            .map(|index| u8::try_from(index % 251).expect("below 251"))
+            .collect();
+        let second = [bytes.as_slice(), &row_append].concat();
+        let third = [second.as_slice(), &object_append].concat();
+        let revisions = [bytes.clone(), second.clone(), third.clone()];
+        let assert_revisions = async |count: usize| {
+            for (index, revision_bytes) in revisions[..count].iter().enumerate() {
+                let revision_no = u64::try_from(index + 1).expect("a revision");
+                assert_revision_reads(&file.at_revision(revision_no, revision_bytes)).await;
+            }
+            let current = &revisions[count - 1];
+            let size = current.len() as u64;
+            file.at_revision(u64::try_from(count).expect("a revision"), current)
+                .assert_read_bytes(&[
+                    (0, size),
+                    (recorded_bytes - 1, recorded_bytes + 1),
+                    (99, 101),
+                    (size - 1, size),
+                ])
+                .await;
+        };
+
+        publish(
+            &mut engine,
+            &crate::test_support::writer_at("writer", 1_000),
+            request("append-1", vec![append(&file.path, &row_append)]),
+        )
+        .await
+        .expect("append-1");
+        file.store.reset();
+        engine.fold().await.expect("fold the row");
+        assert_eq!(
+            write_keys(&file.store.snapshot(), &KeyPredicate::content_blob()),
+            Vec::<String>::new(),
+            "{case}: the fold writes a row"
+        );
+        let layout = file.greatest_layout().await;
+        assert_eq!(
+            (layout.extents.as_slice(), layout.rows_bytes),
+            (std::slice::from_ref(&object), 150 - recorded_bytes),
+            "{case}"
+        );
+        layout.validate(150).expect(case);
+        assert_revisions(2).await;
+
+        publish(
+            &mut engine,
+            &crate::test_support::writer_at("writer", 1_000),
+            request("append-2", vec![append(&file.path, &object_append)]),
+        )
+        .await
+        .expect("append-2");
+        file.store.reset();
+        engine.fold().await.expect("fold the object");
+        let written = write_keys(&file.store.snapshot(), &KeyPredicate::content_blob());
+        assert_eq!(written.len(), 1, "{case}: {written:?}");
+        let layout = file.greatest_layout().await;
+        let size = third.len() as u64;
+        assert_eq!(layout.rows_bytes, 0, "{case}");
+        assert_eq!(
+            layout
+                .extents
+                .iter()
+                .map(|extent| (extent.offset, extent.length, extent.object_bytes))
+                .collect::<Vec<_>>(),
+            [
+                (0, recorded_bytes, 150),
+                (0, size - recorded_bytes, size - recorded_bytes)
+            ],
+            "{case}"
+        );
+        layout.validate(size).expect(case);
+        assert_eq!(
+            file.store
+                .get(&written[0], None)
+                .await
+                .expect("get the object")
+                .expect("the object")
+                .as_ref(),
+            &third[recorded..],
+            "{case}"
+        );
+        assert_revisions(3).await;
+    }
+}

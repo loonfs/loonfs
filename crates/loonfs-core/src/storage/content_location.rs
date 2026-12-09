@@ -95,6 +95,10 @@ struct LoadedRowBytes {
 pub struct ContentLocation {
     object_key: String,
     pub(crate) extents: Vec<LocatedExtent>,
+    /// The bytes that the location's cut, at the first piece's offset or at
+    /// the reference's size, removes from the end of the last extent, which
+    /// the layout row records for that extent.
+    pub(crate) last_extent_cut_bytes: u64,
     /// The part of the layout's rows extent that the reference reads, after
     /// the extents, or `None` when the reference reads no bytes rows.
     rows: Option<LocatedRows>,
@@ -148,6 +152,7 @@ impl ContentLocation {
         let mut extents = Vec::new();
         let mut rows = None;
         let mut creator_namespace_id = None;
+        let mut last_extent_cut_bytes = 0;
         if end > 0 {
             let row = lookup
                 .content_layout(&content_ref.content_id)
@@ -171,7 +176,9 @@ impl ContentLocation {
                     break;
                 }
                 let object_key = extent_object_key(pool_id, &extent);
+                let recorded_length = extent.length;
                 extent.length = extent.length.min(remaining);
+                last_extent_cut_bytes = recorded_length - extent.length;
                 remaining -= extent.length;
                 extents.push(LocatedExtent { object_key, extent });
             }
@@ -191,6 +198,7 @@ impl ContentLocation {
         Ok(Self {
             object_key,
             extents,
+            last_extent_cut_bytes,
             rows,
             pieces,
             creator_namespace_id,
@@ -291,6 +299,7 @@ impl ContentLocation {
         Self {
             object_key: String::new(),
             extents: Vec::new(),
+            last_extent_cut_bytes: 0,
             rows: Some(LocatedRows {
                 content_id,
                 start,
@@ -320,6 +329,7 @@ impl ContentLocation {
                     length: content_ref.size_bytes,
                 },
             }],
+            last_extent_cut_bytes: 0,
             object_key,
             pieces: Vec::new(),
             creator_namespace_id: None,

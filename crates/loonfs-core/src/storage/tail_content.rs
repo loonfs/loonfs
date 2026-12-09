@@ -569,27 +569,23 @@ async fn tail_extent_plan<S: ?Sized, L: LayoutLookup>(
         } else {
             candidate.extend_from_slice(location.pieces());
         }
-        // The last own extent takes the start of an object that an earlier
-        // write of this chain made, whose later bytes are the chain's bytes
-        // at the offsets after the extent, so the extent can take the whole
-        // object and the candidate skips those bytes. An extent that starts
-        // inside its object is left as it is, because no write makes one,
-        // and the extent can't take the object's bytes before its start.
-        if let Some(last) = location
-            .extents
-            .last_mut()
-            .filter(|last| own(&last.extent) && last.extent.offset == 0)
-        {
-            let full_length = last.extent.object_bytes;
-            let mut skip = full_length - last.extent.length;
+        // Validation can write pieces that are still in the WAL tail to an
+        // object, and the location cuts the layout row at the first piece's
+        // offset. The last own extent then takes back the bytes that the
+        // layout row records for it, which are the pieces' bytes, and the
+        // candidate skips them. The extent never takes more than the layout
+        // row records, because the object's later bytes need not be the
+        // chain's: a layout row can itself cut the extent, and the creator
+        // can then append other bytes.
+        if let Some(last) = location.extents.last_mut().filter(|last| own(&last.extent)) {
+            let mut skip = location.last_extent_cut_bytes;
             if skip > newest.size_bytes - start {
                 return Err(CoreError::NamespaceCorrupt(format!(
                     "content object `{}` extends past its newest reference",
                     last.object_key
                 )));
             }
-            last.extent.length = full_length;
-            // Validation can materialize bytes that remain in the WAL tail.
+            last.extent.length += skip;
             candidate = candidate
                 .into_iter()
                 .filter_map(|piece| {
@@ -602,8 +598,7 @@ async fn tail_extent_plan<S: ?Sized, L: LayoutLookup>(
     }
     let extents = location.extents;
     // An assembly copies whole objects, so an extent that takes part of its
-    // object can't be merged. The restoration above makes a tail write's
-    // last own extent whole when the extent starts at offset 0.
+    // object can't be merged.
     let combinable = |extent: &ContentExtent| {
         takes_whole_object(extent)
             && (own(extent) || (created_here && policy == CombinePolicy::OwnAndSharedBaseExtents))

@@ -313,16 +313,15 @@ async fn a_restore_of_a_shorter_revision_writes_the_cut_rows_extent() {
     }
 }
 
-/// Checks that a copy of a file, whose chain's layout is the extents of an
-/// earlier write followed by a rows extent and the creator's appended piece,
-/// treats a last own extent by where it starts in its object. An extent that
-/// takes the start of its object takes the whole object, whose later bytes
-/// are the chain's bytes at those offsets, and the new object stores only
-/// the piece. An extent that takes 2 bytes from offset 2 of a 4-byte object
-/// stays as it is, and the new object stores the rows extent's bytes and the
-/// piece. Each copy's layout is valid and reads the file's bytes.
+/// Checks that a copy of a file, whose chain's layout is an own extent
+/// followed by a rows extent and the creator's appended piece, keeps the
+/// own extent as the layout row records it, wherever it starts in its
+/// object, and writes the rows extent's bytes and the piece to the new
+/// object. The extent takes the first 13 bytes of an object whose later
+/// bytes are the rows extent's, or 2 bytes from offset 2 of a 4-byte object.
+/// Each copy's layout is valid and reads the file's bytes.
 #[tokio::test]
-async fn a_copy_takes_a_last_own_extent_whole_only_from_its_objects_start() {
+async fn a_copy_keeps_a_last_own_extent_as_its_layout_row_records_it() {
     for case in ["from the start", "from offset 2"] {
         let file = rows_file(if case == "from the start" {
             &b"an object that the rows repeat"[..]
@@ -335,7 +334,10 @@ async fn a_copy_takes_a_last_own_extent_whole_only_from_its_objects_start() {
             (
                 file.object_prefix(13),
                 13,
-                (vec![file.folded_object().clone()], b"!".to_vec()),
+                (
+                    vec![file.object_prefix(13)],
+                    [file.part(13, size), b"!"].concat(),
+                ),
             )
         } else {
             let object = file.span_object_of(b"xyab", 2, 2).await;
@@ -375,6 +377,67 @@ async fn a_copy_takes_a_last_own_extent_whole_only_from_its_objects_start() {
                 file.revision("/copy", 1).await,
                 appended,
                 "{case}, folded: {folded}"
+            );
+        }
+    }
+}
+
+/// Checks that a fold never makes a last own extent longer than the layout
+/// row records it. The layout row takes the first bytes of a 150-byte span
+/// object whose later bytes are stale, as a layout row can after a merge
+/// brings a reference shorter than the object, and the creator appends 50
+/// other bytes in place. The fold runs with an inline threshold of 0, so
+/// that it takes the object case, and writes the bytes after the extent,
+/// the rows extent's and then the piece's, to a new object. The new layout
+/// is valid, and a whole read and ranged reads return the new bytes.
+#[tokio::test]
+async fn a_fold_keeps_a_last_own_extent_that_its_layout_row_cuts() {
+    for (case, recorded) in [("pieces alone", 100), ("rows then a piece", 60)] {
+        let bytes: Vec<u8> = (0..100_u8).collect();
+        let file = rows_file(&bytes).await;
+        let stale = vec![0xee; 150 - recorded];
+        let appended = [0xaa; 50];
+        let object = file
+            .span_object_of(&[&bytes[..recorded], &stale].concat(), 0, recorded as u64)
+            .await;
+        let rows = if recorded < 100 {
+            file.rows(recorded as u64, &[])
+        } else {
+            Vec::new()
+        };
+        file.publish_runs(vec![[
+            vec![file.layout(vec![object.clone()], 100 - recorded as u64)],
+            rows,
+        ]
+        .concat()])
+            .await;
+        let mut engine = file.commit_engine().await;
+        file.commit(&mut engine, "append", append(&file.path, &appended))
+            .await;
+        engine.namespace.inline_content_threshold_bytes = 0;
+        file.store.reset();
+        engine.fold().await.expect("fold");
+        let layout = file.greatest_layout().await;
+        let before = ContentLayout {
+            creator_namespace_id: file.namespace_id.clone(),
+            extents: vec![object],
+            rows_bytes: 0,
+        };
+        file.assert_one_object(
+            &before,
+            &layout,
+            &file.namespace_id,
+            &[&bytes[recorded..], &appended[..]].concat(),
+        )
+        .await;
+        layout.validate(150).expect(case);
+        let whole = [bytes.as_slice(), &appended].concat();
+        assert_eq!(file.revision(&file.path, 2).await, whole, "{case}");
+        for (start, end) in [(90, 150), (100, 150), (149, 150)] {
+            assert_eq!(
+                file.read_range(start, end).await.expect("ranged read"),
+                &whole[usize_from_u64(start)..usize_from_u64(end)],
+                "{case}: {start}..{end}"
             );
         }
     }
