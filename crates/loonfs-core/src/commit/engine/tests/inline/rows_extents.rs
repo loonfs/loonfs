@@ -6,8 +6,8 @@ use crate::storage::content_stream::StreamRange;
 use crate::{NamespaceEngine, RuntimeReadContext};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_types::format::manifest::{
-    ChainBytesRecord, ContentLayoutRecord, MetadataRow, MetadataRowFamily, MetadataRunRef,
-    MetadataSegmentRef, RunTier,
+    lookup_keys, ChainBytesRecord, ContentLayoutRecord, MetadataRow, MetadataRowFamily,
+    MetadataRunRef, MetadataSegmentRef, RunTier,
 };
 use loonfs_types::options::ReadRange;
 use loonfs_types::{usize_from_u64, CommitSeq, ContentExtent, ContentLayout, RunNo};
@@ -79,6 +79,16 @@ async fn rows_file(bytes: &[u8]) -> RowsFile {
 impl RowsFile {
     /// Returns a layout row of the file's chain at the head's sequence.
     fn layout(&self, extents: Vec<ContentExtent>, rows_bytes: u64) -> MetadataRow {
+        self.layout_at(self.head_seq, extents, rows_bytes)
+    }
+
+    /// Returns a layout row of the file's chain at `committed_seq`.
+    fn layout_at(
+        &self,
+        committed_seq: CommitSeq,
+        extents: Vec<ContentExtent>,
+        rows_bytes: u64,
+    ) -> MetadataRow {
         let layout = ContentLayout {
             creator_namespace_id: namespace_id(),
             extents,
@@ -86,7 +96,7 @@ impl RowsFile {
         };
         MetadataRow::ContentLayout(ContentLayoutRecord {
             content_id: self.content_ref.content_id.clone(),
-            committed_seq: self.head_seq,
+            committed_seq,
             size_bytes: layout.size_bytes(),
             layout,
         })
@@ -131,32 +141,78 @@ impl RowsFile {
     /// the head's sequence for each of `runs`, written through the segment
     /// writer, and returns the bytes row segments that the runs list.
     async fn publish_runs(&self, runs: Vec<Vec<MetadataRow>>) -> Vec<MetadataSegmentRef> {
+        let mut written = Vec::new();
+        for rows in runs {
+            written.push(self.write_run(&rows).await);
+        }
+        self.publish_segment_runs(written, |_| false).await
+    }
+
+    /// Writes `rows` through the segment writer and returns the segments of
+    /// one run.
+    async fn write_run(&self, rows: &[MetadataRow]) -> Vec<MetadataSegmentRef> {
+        let segments = crate::test_support::namespace_store(&self.store, &namespace_id())
+            .build_manifest_segments_from_rows(|family| {
+                // The rows are layout rows and bytes rows, and neither
+                // family's key prefix starts the other's.
+                let mut rows: Vec<_> = rows
+                    .iter()
+                    .filter(|row| row.row_key().starts_with(family.row_key_prefix()))
+                    .cloned()
+                    .collect();
+                rows.sort_by_key(|row| row.row_key_for_family(family));
+                rows
+            })
+            .await
+            .expect("write the run's segments");
+        crate::segment::runs::flatten_manifest_segments(segments)
+    }
+
+    /// Writes a bytes row segment that stores each of `entries` under its
+    /// key, which need not be the row's own key.
+    async fn write_bytes_segment(&self, entries: &[(String, MetadataRow)]) -> MetadataSegmentRef {
+        let family = MetadataRowFamily::ChainBytes;
+        let mut builder = loonfs_types::format::segment_blocks::SegmentBlocksBuilder::new(
+            std::num::NonZeroUsize::new(4096).expect("block size"),
+        );
+        for (key, row) in entries {
+            builder
+                .push(
+                    key,
+                    &lookup_keys::chain_bytes_probe(&self.content_ref.content_id),
+                    row,
+                )
+                .expect("encode the row");
+        }
+        crate::test_support::namespace_store(&self.store, &namespace_id())
+            .write_manifest_segment(family, builder.build().expect("finish the segment"))
+            .await
+            .expect("write the segment")
+    }
+
+    /// Publishes the namespace's next manifest without the runs for which
+    /// `drop_run` returns true, and with one more delta run at the head's
+    /// sequence for each of `runs`. Returns the bytes row segments of the
+    /// manifest.
+    async fn publish_segment_runs(
+        &self,
+        runs: Vec<Vec<MetadataSegmentRef>>,
+        drop_run: impl Fn(&MetadataRunRef) -> bool,
+    ) -> Vec<MetadataSegmentRef> {
         let namespace = crate::test_support::namespace_store(&self.store, &namespace_id());
         let current = namespace
             .load_current_basis(crate::test_support::observed_now())
             .await
             .expect("the current manifest");
         let mut payload = current.manifest().payload().clone();
-        for rows in runs {
-            let segments = namespace
-                .build_manifest_segments_from_rows(|family| {
-                    // The rows are layout rows and bytes rows, and neither
-                    // family's key prefix starts the other's.
-                    let mut rows: Vec<_> = rows
-                        .iter()
-                        .filter(|row| row.row_key().starts_with(family.row_key_prefix()))
-                        .cloned()
-                        .collect();
-                    rows.sort_by_key(|row| row.row_key_for_family(family));
-                    rows
-                })
-                .await
-                .expect("write the run's segments");
+        payload.runs.retain(|run| !drop_run(run));
+        for mut segments in runs {
+            segments.sort_by_key(|segment| segment.family);
             payload.runs.push(MetadataRunRef {
                 run_no: payload.next_run_no,
                 run_seq: payload.head_seq,
                 tier: RunTier::Delta,
-                segments: crate::segment::runs::flatten_manifest_segments(segments),
+                segments,
             });
             payload.next_run_no = RunNo(payload.next_run_no.0 + 1);
         }
@@ -181,6 +237,31 @@ impl RowsFile {
             crate::manifest::publish::ManifestPublicationOutcome::Published(_)
         );
         bytes_segments
+    }
+
+    /// Publishes a file `/{id}-0` through a new writer, folds it, and
+    /// returns the head's sequence after the fold.
+    async fn commit_and_fold(&self, id: &str) -> CommitSeq {
+        let context = crate::test_support::writer_at("writer", 2_000);
+        let mut engine = NamespaceCommitEngine::new(
+            crate::test_support::namespace_store(Arc::clone(&self.store), &namespace_id()),
+            context.writer_id.clone(),
+        );
+        engine.load_position_alone().await.expect("acquire writer");
+        publish(
+            &mut engine,
+            &context,
+            candidate(id, vec![inline(Bytes::from_static(b"another"))]),
+        )
+        .await
+        .expect("publish another file");
+        engine.fold().await.expect("fold");
+        crate::test_support::namespace_store(&self.store, &namespace_id())
+            .load_current_metadata_view()
+            .await
+            .expect("view")
+            .head()
+            .seq
     }
 
     fn engine(&self) -> crate::NamespaceReaderEngine<Arc<RecordingStore<LocalFsStore>>> {
@@ -506,18 +587,26 @@ async fn broken_rows_are_corruption_naming_the_content_and_offset() {
     }
 }
 
-/// Checks that a snapshot and a fork read the rows extent from the runs
-/// that they keep or inherited.
+/// Checks that a fork reads the rows extent from the runs it inherited, and
+/// that a snapshot reads it from the runs it keeps after the live manifest
+/// stops reading those rows: the live manifest drops the rows' run and its
+/// greatest layout stores the file in an object.
 #[tokio::test]
 async fn a_snapshot_and_a_fork_read_rows_they_keep() {
     let file = rows_file(b"rows that a fork inherits").await;
     let size = file.bytes.len() as u64;
-    file.publish_runs(vec![[
-        vec![file.layout(vec![file.object_prefix(3)], size - 3)],
-        file.rows(3, &[11]),
-    ]
-    .concat()])
+    let snapshot_segments = file
+        .publish_runs(vec![[
+            vec![file.layout(vec![file.object_prefix(3)], size - 3)],
+            file.rows(3, &[11]),
+        ]
+        .concat()])
         .await;
+    let snapshot_keys: BTreeSet<_> = snapshot_segments
+        .iter()
+        .map(metadata_segment_object_key)
+        .collect();
+    assert!(!snapshot_keys.is_empty());
     let fixture = crate::test_support::NamespaceFixture::new(
         Arc::clone(&file.store),
         &namespace_id(),
@@ -526,24 +615,28 @@ async fn a_snapshot_and_a_fork_read_rows_they_keep() {
     let snapshot = crate::manifest::tests::create_snapshot(&fixture)
         .await
         .expect("snapshot");
-    let namespace = crate::test_support::namespace_store(Arc::clone(&file.store), &namespace_id());
-    let live = namespace
-        .load_manifest_context()
-        .await
-        .expect("live context");
-    let basis = namespace
-        .load_snapshot_read_basis(live.read_basis().head(), &snapshot.snapshot_id)
-        .await
-        .expect("snapshot basis");
-    let snapshot_context = RuntimeReadContext::at_snapshot(basis, live);
-    assert_eq!(
+    let read_snapshot = || async {
+        let namespace =
+            crate::test_support::namespace_store(Arc::clone(&file.store), &namespace_id());
+        let live = namespace
+            .load_manifest_context()
+            .await
+            .expect("live context");
+        let basis = namespace
+            .load_snapshot_read_basis(live.read_basis().head(), &snapshot.snapshot_id)
+            .await
+            .expect("snapshot basis");
         file.engine()
-            .read_file("/file-0", &snapshot_context, None)
+            .read_file(
+                "/file-0",
+                &RuntimeReadContext::at_snapshot(basis, live),
+                None,
+            )
             .await
             .expect("snapshot read")
-            .bytes,
-        file.bytes
-    );
+            .bytes
+    };
+    assert_eq!(read_snapshot().await, file.bytes);
 
     let target = NamespaceId::parse("rows-fork").expect("fork id");
     fixture
@@ -602,4 +695,184 @@ async fn a_snapshot_and_a_fork_read_rows_they_keep() {
         .expect("fork range"),
         &file.bytes[2..12]
     );
+
+    // The live manifest drops the run of the rows and gains a newer layout
+    // that stores the whole file in the folded object.
+    let head_seq = file.commit_and_fold("again").await;
+    assert!(head_seq > file.head_seq);
+    let object_run = file
+        .write_run(&[file.layout_at(head_seq, vec![file.object_prefix(size)], 0)])
+        .await;
+    let live_segments = file
+        .publish_segment_runs(vec![object_run], |run| {
+            run.segments
+                .iter()
+                .any(|segment| snapshot_keys.contains(&metadata_segment_object_key(segment)))
+        })
+        .await;
+    assert!(
+        live_segments.is_empty(),
+        "the live manifest has no bytes row segment: {live_segments:?}"
+    );
+    let live_layout = crate::test_support::content_layout(
+        &file.store,
+        &namespace_id(),
+        &file.content_ref.content_id,
+    )
+    .await
+    .expect("a live layout");
+    assert_eq!(live_layout.rows_bytes, 0, "{live_layout:?}");
+    file.store.reset();
+    assert_eq!(
+        file.engine()
+            .read_file("/file-0", &file.context().await, None)
+            .await
+            .expect("live read")
+            .bytes,
+        file.bytes
+    );
+    assert!(
+        !file
+            .store
+            .snapshot()
+            .iter()
+            .any(|operation| snapshot_keys.contains(operation.key())),
+        "the live read reads no bytes row segment"
+    );
+
+    file.store.reset();
+    assert_eq!(read_snapshot().await, file.bytes);
+    let fetched: BTreeSet<_> = file
+        .store
+        .snapshot()
+        .iter()
+        .map(|operation| operation.key().to_owned())
+        .collect();
+    assert!(
+        snapshot_keys.is_subset(&fetched),
+        "the snapshot read fetches its bytes row segments: {fetched:?}"
+    );
+}
+
+/// Checks that a cold ranged read of the last byte of a rows extent reads
+/// every row before it, from the start of the rows extent, and fetches the
+/// segment of each run that holds one of those rows.
+#[tokio::test]
+async fn a_read_of_the_last_byte_scans_every_row_from_the_extents_end() {
+    let file = rows_file(b"rows in three separate runs").await;
+    let size = file.bytes.len() as u64;
+    let rows = file.rows(4, &[10, 18]);
+    let mut runs = vec![vec![file.layout(vec![file.object_prefix(4)], size - 4)]];
+    runs.extend(rows.into_iter().map(|row| vec![row]));
+    let segments = file.publish_runs(runs).await;
+    let bytes_keys: BTreeSet<_> = segments.iter().map(metadata_segment_object_key).collect();
+    assert_eq!(bytes_keys.len(), 3, "one bytes row segment per run");
+
+    file.store.reset();
+    assert_eq!(
+        file.read_range(size - 1, size).await.expect("ranged read"),
+        file.part(size - 1, size)
+    );
+    let fetched: BTreeSet<_> = file
+        .store
+        .snapshot()
+        .iter()
+        .map(|operation| operation.key().to_owned())
+        .filter(|key| bytes_keys.contains(key))
+        .collect();
+    assert_eq!(fetched, bytes_keys);
+    assert!(!read_content(&file.store), "the range is all in rows");
+}
+
+/// Checks that a row whose offset and length end past the largest offset is
+/// corruption that names the chain and the row's offset.
+#[tokio::test]
+async fn a_row_that_ends_past_the_largest_offset_is_corruption() {
+    let file = rows_file(b"a row near the largest offset").await;
+    let offset = u64::MAX - 2;
+    file.publish_runs(vec![vec![file.row(offset, b"five!")]])
+        .await;
+    let namespace = crate::test_support::namespace_store(&file.store, &namespace_id());
+    let manifest_no = namespace
+        .load_current_manifest()
+        .await
+        .expect("the current manifest")
+        .manifest()
+        .manifest_no;
+    let segments = crate::manifest::load::load_manifest_segments_for_inspection(
+        &*file.store,
+        None,
+        &namespace_id(),
+        &manifest_no,
+    )
+    .await
+    .expect("the manifest's segments");
+    let mut location = crate::storage::content_location::ContentLocation::rows_only(
+        file.content_ref.content_id.clone(),
+        offset,
+        u64::MAX,
+    );
+    let Err(CoreError::NamespaceCorrupt(message)) =
+        location.load_rows(&segments, offset + 1, u64::MAX).await
+    else {
+        panic!("a row past the largest offset is corruption");
+    };
+    assert!(
+        message.contains(&file.content_ref.content_id.to_string())
+            && message.contains(&format!("offset {offset}")),
+        "{message}"
+    );
+}
+
+/// Checks that a bytes row stored under the key of another offset, or a row
+/// of another kind stored under a bytes row key, is corruption that names
+/// the stored key.
+#[tokio::test]
+async fn a_row_that_disagrees_with_its_key_is_corruption() {
+    let bytes = b"rows stored under the wrong key";
+    let size = bytes.len() as u64;
+    for (case, detail) in [("offset", "at offset 1"), ("kind", "foreign row")] {
+        let file = rows_file(bytes).await;
+        let key = lookup_keys::chain_bytes_row_key(&file.content_ref.content_id, 0);
+        let stored = match case {
+            "offset" => file.row(1, file.part(0, size)),
+            _ => file.layout(vec![], size),
+        };
+        let layout_run = file.write_run(&[file.layout(vec![], size)]).await;
+        let bytes_segment = file.write_bytes_segment(&[(key.clone(), stored)]).await;
+        file.publish_segment_runs(vec![[layout_run, vec![bytes_segment]].concat()], |_| false)
+            .await;
+        for (way, result) in file.read_whole().await {
+            let Err(CoreError::NamespaceCorrupt(message)) = result else {
+                panic!("{case}: {way} should report corruption, got {result:?}");
+            };
+            assert!(
+                message.contains(&key) && message.contains(detail),
+                "{case}: {way}: {message}"
+            );
+        }
+    }
+}
+
+/// Checks that a whole read, and a stream read to its end, of a rows extent
+/// whose row block is valid but whose bytes differ from the reference's
+/// fail the reference's checksum.
+#[tokio::test]
+async fn changed_row_bytes_fail_the_reference_checksum() {
+    let file = rows_file(b"one byte of these rows changes").await;
+    let size = file.bytes.len() as u64;
+    let mut changed = file.part(5, size).to_vec();
+    changed[3] ^= 0xff;
+    file.publish_runs(vec![vec![
+        file.layout(vec![file.object_prefix(5)], size - 5),
+        file.row(5, &changed),
+    ]])
+    .await;
+    for (way, result) in file.read_whole().await {
+        let error = result.expect_err(way);
+        assert!(
+            error.to_string().to_lowercase().contains("checksum"),
+            "{way}: {error}"
+        );
+    }
 }
