@@ -219,7 +219,10 @@ async fn an_upload_and_an_append_in_one_commit_lay_out_only_the_upload() {
         panic!("expected one extent: {upload_layout:?}");
     };
     assert_eq!(extent.object, ExtentObject::Whole {});
-    assert_eq!((extent.offset, extent.length, extent.object_bytes), (0, 8, 8));
+    assert_eq!(
+        (extent.offset, extent.length, extent.object_bytes),
+        (0, 8, 8)
+    );
     assert_eq!(append_layout, &&None);
     assert_eq!(
         record
