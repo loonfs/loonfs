@@ -589,7 +589,12 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         range.ensure_within(content_ref.size_bytes)?;
         Ok(FileContentStream::open(
             self.namespace.store.clone(),
-            read.view.resolve_content_location(&content_ref).await?,
+            read.view
+                .resolve_content_location_for_range(
+                    &content_ref,
+                    range.offsets(content_ref.size_bytes),
+                )
+                .await?,
             Some(entry),
             content_ref,
             chunk_bytes,
@@ -629,7 +634,12 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         range.ensure_within(content_ref.size_bytes)?;
         Ok(FileContentStream::open(
             self.namespace.store.clone(),
-            read.view.resolve_content_location(&content_ref).await?,
+            read.view
+                .resolve_content_location_for_range(
+                    &content_ref,
+                    range.offsets(content_ref.size_bytes),
+                )
+                .await?,
             None,
             content_ref,
             chunk_bytes,
@@ -756,7 +766,9 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             return Err(CoreError::PathNotFound(content_ref.content_id.to_string()));
         }
         crate::path::read::ensure_within_read_limit(content_ref.size_bytes, Some(max_bytes))?;
-        let location = view.resolve_content_location(content_ref).await?;
+        let location = view
+            .resolve_content_location_for_range(content_ref, 0..content_ref.size_bytes)
+            .await?;
         location
             .read_bytes(
                 &self.namespace.store,

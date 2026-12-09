@@ -452,8 +452,8 @@ pub struct ChainBytesRecord {
     pub content_id: ContentId,
     /// Where the row's bytes start in the chain.
     pub offset: u64,
-    /// Newest commit whose bytes the row covers, as recorded in the chain's
-    /// layout row from the same fold.
+    /// The `committed_seq` of the chain's layout row that the same fold
+    /// writes.
     pub committed_seq: CommitSeq,
     /// The bytes, encoded as a CBOR byte string.
     #[serde(with = "serde_bytes")]

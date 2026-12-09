@@ -293,7 +293,7 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
         let content_ref = file_content_ref(&entry)?;
         ensure_within_read_limit(content_ref.size_bytes, max_content_bytes)?;
         let bytes = self
-            .resolve_content_location(&content_ref)
+            .resolve_content_location_for_range(&content_ref, 0..content_ref.size_bytes)
             .await?
             .read_bytes(self.segments.store(), Some(self.object_cache), &content_ref)
             .await?;
@@ -312,7 +312,10 @@ impl<'a, S: ObjectStore + ?Sized> LoadedMetadataView<'a, S> {
             .await?;
         ensure_within_read_limit(revision.content_ref.size_bytes, max_content_bytes)?;
         Ok(self
-            .resolve_content_location(&revision.content_ref)
+            .resolve_content_location_for_range(
+                &revision.content_ref,
+                0..revision.content_ref.size_bytes,
+            )
             .await?
             .read_bytes(
                 self.segments.store(),

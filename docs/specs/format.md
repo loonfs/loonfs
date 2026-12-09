@@ -205,7 +205,7 @@ A principal's effective rights on an inode are the union of its grants on the in
 
 ### 1.9 Row families
 
-Metadata is stored across thirteen "row families" (one family per [metadata segment](glossary.md#metadata-segment), exact keys in [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Every row is derived deterministically from a single WAL delta or commit record during folding or replay without reading other rows (so folds, replays, and readers always produce identical rows), with two exceptions: the root inode row (synthesized from manifest 1 at seq 0) and fold-written `content_layouts` rows ([Publishing a manifest](#72-publishing-a-manifest)).
+Metadata is stored across thirteen "row families" (one family per [metadata segment](glossary.md#metadata-segment), exact keys in [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Every row is derived deterministically from a single WAL delta or commit record during folding or replay without reading other rows (so folds, replays, and readers always produce identical rows), with three exceptions: the root inode row (synthesized from manifest 1 at seq 0), fold-written `content_layouts` rows ([Publishing a manifest](#72-publishing-a-manifest)), and `chain_bytes` rows, which a fold writes and which can hold bytes from several commits, so no delta projects one.
 
 Every family falls into one of three categories:
 
@@ -510,7 +510,7 @@ The walk skips revoked tombstones and the tombstones of expired deletions. For e
 
 ### 4.5 Content verification
 
-To read a `ContentRef`, a reader finds the longest visible layout for its chain (newest on tie, checking both tail rows and manifest segments) plus any visible WAL pieces for that chain:
+To read a `ContentRef`, a reader finds the longest visible layout for its chain (newest on tie, checking both tail rows and manifest segments) plus any visible WAL pieces for that chain. The reference's bytes are the layout's extents, then the layout's [rows extent](glossary.md#rows-extent), and then the pieces:
 
 | Condition | Byte source |
 | --- | --- |
@@ -519,9 +519,10 @@ To read a `ContentRef`, a reader finds the longest visible layout for its chain 
 | `size_bytes == 0` and no pieces | None, verify empty bytes with zero store requests. |
 | Nonzero folded prefix with no layout | Corruption error identifying the content ID. |
 
-When `size_bytes` is shorter than the layout, the final extent is truncated. Each extent is fetched with one ranged GET (no HEAD requests). Missing extents report the extent key, short ranges report expected vs. actual length, and full-file length or checksum mismatches report the reference key.
+The reader cuts the layout at the lowest tail offset, or at `size_bytes` when the tail has no covering pieces. When the cut is shorter than the layout, the reader reads the layout's extents and then its rows extent up to the cut, so the cut can end inside an extent or inside a bytes row. For example, a 900-byte reference to a chain whose layout is one rows extent of 1,000 bytes, stored as a 600-byte row at offset 0 and a 400-byte row at offset 600, reads all of the first row and the first 300 bytes of the second. Each extent is fetched with one ranged GET (no HEAD requests). Missing extents report the extent key, short ranges report expected vs. actual length, and full-file length or checksum mismatches report the reference key.
 
 - **Whole-object verification.** Whenever a ranged GET covers an entire object (an upload's whole object or a span object), from offset 0 to `object_bytes`, the reader verifies the bytes against the extent's object checksum (reporting corruption with the object's key on mismatch). Partial slices of an object aren't checked against the object checksum, because object checksums cover whole objects, and whole-file reads always verify against the reference checksum. For example, a revision that takes the first 90 bytes of a 100-byte uploaded object reads a partial slice.
+- **Rows extents.** A reader reads a rows extent from the [bytes rows](glossary.md#bytes-row) of the layout's own chain in the segments of the reader's manifest, because the WAL contains no bytes rows. A fork reads the bytes rows in the runs that it inherited. The reader scans the `chain_bytes` family under the chain's content ID from the row key of the offset where the layout's extents end, in key order across the manifest's runs. The first row MUST start at that offset, each later row MUST start where the previous row ends, and the rows MUST reach the end of the cut rows extent. Otherwise, the read fails with a corruption error identifying the content ID and the offset where the rows break off. The last row can extend past the cut, and the reader takes only the bytes before the cut. The reader never reads rows whose offsets are below the end of the extents, because the extents store those bytes. A ranged read scans only up to the end of its range, and a range that ends before the rows extent reads no bytes row. A bytes row has no checksum of its own. The reader checks each segment block against the CRC32C in the block's handle ([Block-segment encoding](#a7-block-segment-encoding)), and a whole-file read checks all of the reference's bytes against the reference checksum, as it does for extents.
 - **Forks and WAL pieces.** Forks derive identical pool keys for inherited layouts. In-memory WAL pieces need no content GETs (envelope checks run at replay, not per-file checksums). If a view's WAL projection must be rebuilt and required WAL objects are missing, the read MUST fail even if content objects exist.
 - **Streamed and direct reads.** Streamed reads MUST report full-file verification failures even after delivering bytes. Direct downloads issue one presigned range per extent, and clients verify length and checksum end-to-end ([API specification][api-spec]).
 
@@ -1839,7 +1840,7 @@ A revision delta's `layout` records the chain's [creator](#15-file-contents-and-
 - `layout` can be omitted only when the commit includes an inline piece at offset 0 for that content ID, or an inline piece appending to a chain that already has a revision in the planning view (which retention protects until the append folds).
 - A commit with an inline piece at offset 0 MUST NOT include `layout`.
 - When present, `layout` MUST validate against its own `size_bytes()` (its extents' lengths plus its `rows_bytes`), and its size MUST equal the lowest inline piece offset for that content ID in the commit (or `content_ref.size_bytes` if there are no inline pieces for it). Violations fail with `InvalidWalRevisionLayout`.
-- In a merge commit, every `layout` MUST have a `rows_bytes` of 0, because a merge commits into a namespace that has none of the fork's bytes rows. Violations fail with `InvalidWalRevisionLayout`.
+- In a merge commit, every `layout` MUST have a `rows_bytes` of 0, because the merge's target can't rely on having the fork's bytes rows. Violations fail with `InvalidWalRevisionLayout`.
 - Upload evidence provides one whole extent. Copies, restores, and new chains include the required prefix from the planning view, flushing any needed pending inline pieces to content objects first so the layout survives even if compaction later drops the source chain (see [Operations and WAL deltas](#66-operations-and-wal-deltas)).
 
 #### Merge records
@@ -1900,7 +1901,7 @@ Row field notes:
 - In `direntry_binding`, `state` is `{"kind":"bound","display_name":...,"revision"?:...}` (with `revision` present for files and absent for directories) or `{"kind":"unbound"}`, and `bind_position` is `{committed_seq, delta_index}`. Both binding families store full rows. Parity checks compare binding events only, skipping slot-index summary rows (see [Directory bindings](#13-directory-bindings)). Unbound rows are always binding events.
 - In `tombstone`, `committed_seq` and `delta_index` are the row's own position, `action` is `{"kind":"set","root_kind":...,"deleted_binding":...}` or `{"kind":"revoke","target":{committed_seq, delta_index}}`.
 - In `trash`, `action` is nested (not top-level): `listed` contains required `root_kind` (the `root_kind` of the `set` event), `deleted_at_ms`, `deleted_by`, and `deleted_binding`, while `removed` contains `removed_seq`.
-- A `chain_bytes` row is a [bytes row](glossary.md#bytes-row). `offset` is where the row's bytes start in the chain, `committed_seq` is the newest commit whose bytes the row covers, and `bytes` is a CBOR byte string.
+- A `chain_bytes` row is a [bytes row](glossary.md#bytes-row). `offset` is where the row's bytes start in the chain, `committed_seq` is the `committed_seq` of the chain's `content_layout` row that the same fold writes, and `bytes` is a CBOR byte string.
 
 #### Row key grammar
 

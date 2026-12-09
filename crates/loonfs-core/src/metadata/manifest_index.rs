@@ -3,11 +3,11 @@
 
 use super::row_decode::{
     access_revision_from_manifest_row, attributes_revision_from_manifest_row,
-    commit_from_manifest_row, commit_receipt_from_manifest_row, direntry_binding_from_manifest_row,
-    inode_from_manifest_row, merge_index_from_manifest_row, revision_from_manifest_row,
-    tombstone_from_manifest_row, trash_from_manifest_row,
+    chain_bytes_from_manifest_row, commit_from_manifest_row, commit_receipt_from_manifest_row,
+    direntry_binding_from_manifest_row, inode_from_manifest_row, merge_index_from_manifest_row,
+    revision_from_manifest_row, tombstone_from_manifest_row, trash_from_manifest_row,
 };
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::metadata::{
     AccessRevisionRecord, AttributesRevisionRecord, CommitReceiptRecord, ContentLayoutRecord,
     DirentryBindingRecord, InodeRecord, RevisionRecord, SubtreeTombstoneRecord, TrashRecord,
@@ -15,10 +15,12 @@ use crate::metadata::{
 use crate::segment::{BlocksPerRefill, PageBounds, VerifiedMetadataSegments};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::lookup_keys;
-use loonfs_types::format::manifest::{MergeIndexRecord, MetadataRow, MetadataRowFamily};
+use loonfs_types::format::manifest::{
+    ChainBytesRecord, MergeIndexRecord, MetadataRow, MetadataRowFamily,
+};
 use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
 use loonfs_types::format::wal::WalCommitPayload;
-use loonfs_types::{CommitId, CommitSeq, InodeId, NameKey, NamespaceId, RevisionNo};
+use loonfs_types::{CommitId, CommitSeq, ContentId, InodeId, NameKey, NamespaceId, RevisionNo};
 
 /// Returns the inode's row if the inode was created at or below
 /// `visible_seq`.
@@ -426,6 +428,49 @@ pub(super) async fn content_layout<S: ObjectStore + ?Sized>(
         .next()
         .map(|(_, row)| super::row_decode::content_layout_from_manifest_row(row))
         .transpose()
+}
+
+/// Returns the bytes rows of `content_id` whose keys are at or after
+/// `lower_bound` and whose offsets are below `end_offset`, in offset order,
+/// with each row's stored key. The page ends with the row that takes the
+/// rows' bytes to `max_bytes` or past (see [`PageBounds`]).
+///
+/// A row whose fields don't match its key is corruption, because a reader
+/// finds a row by its key and then reads the row's fields.
+pub(crate) async fn chain_bytes_page<S: ObjectStore + ?Sized>(
+    segments: &VerifiedMetadataSegments<'_, S>,
+    content_id: &ContentId,
+    lower_bound: &str,
+    end_offset: u64,
+    max_bytes: usize,
+) -> Result<Vec<(String, ChainBytesRecord)>> {
+    let rows = segments
+        .scan_range_bounded(
+            MetadataRowFamily::ChainBytes,
+            lower_bound,
+            Some(&lookup_keys::chain_bytes_row_key(content_id, end_offset)),
+            PageBounds {
+                max_rows: usize::MAX,
+                max_bytes,
+            },
+            Some(&lookup_keys::chain_bytes_probe(content_id)),
+            BlocksPerRefill::KeyRange,
+        )
+        .await?;
+    rows.into_iter()
+        .map(|(row_key, row)| {
+            let record = chain_bytes_from_manifest_row(row)?;
+            if record.content_id != *content_id
+                || row_key != lookup_keys::chain_bytes_row_key(&record.content_id, record.offset)
+            {
+                return Err(CoreError::NamespaceCorrupt(format!(
+                    "bytes row `{row_key}` of content `{content_id}` records content `{}` at offset {}",
+                    record.content_id, record.offset
+                )));
+            }
+            Ok((row_key, record))
+        })
+        .collect()
 }
 
 /// Returns the newest receipt of `commit_id` at or below `visible_seq`.

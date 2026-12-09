@@ -54,6 +54,21 @@ impl StreamRange {
             }
         }
     }
+
+    /// Returns the offset of the first byte that a read of this range of a
+    /// file of `size_bytes` returns and the offset after its last byte, for
+    /// a range that [`Self::ensure_within`] accepted.
+    pub(crate) fn offsets(self, size_bytes: u64) -> std::ops::Range<u64> {
+        match self {
+            Self::Whole { start_offset } => start_offset..size_bytes,
+            Self::Range(range) => {
+                range.start_offset
+                    ..range
+                        .end_offset(size_bytes)
+                        .expect("the caller checks that a range starts inside the content")
+            }
+        }
+    }
 }
 
 /// How a [`FileContentStream`] checks the bytes it returns.
@@ -91,7 +106,8 @@ pub struct FileContentStream<S> {
 
 impl<S: ObjectStore> FileContentStream<S> {
     /// Opens a stream over `range` of the content, which the caller has
-    /// checked with [`StreamRange::ensure_within`].
+    /// checked with [`StreamRange::ensure_within`], from a location that has
+    /// loaded the bytes rows of the range (see [`ContentLocation::load_rows`]).
     pub(crate) async fn open(
         store: S,
         location: ContentLocation,
@@ -101,18 +117,16 @@ impl<S: ObjectStore> FileContentStream<S> {
         range: StreamRange,
         object_cache: Arc<ObjectCache>,
     ) -> std::result::Result<Self, DurableContentValidationError> {
-        let (start_offset, check) = match range {
-            StreamRange::Whole { start_offset } => (
-                start_offset,
-                StreamCheck::Whole(ContentVerifier::new(&content_ref, start_offset)),
-            ),
-            StreamRange::Range(range) => {
-                let end_offset = range
-                    .end_offset(content_ref.size_bytes)
-                    .expect("the caller checks that a range starts inside the content");
-                (range.start_offset, StreamCheck::Range { end_offset })
+        let offsets = range.offsets(content_ref.size_bytes);
+        let check = match range {
+            StreamRange::Whole { start_offset } => {
+                StreamCheck::Whole(ContentVerifier::new(&content_ref, start_offset))
             }
+            StreamRange::Range(_) => StreamCheck::Range {
+                end_offset: offsets.end,
+            },
         };
+        let start_offset = offsets.start;
         Ok(Self {
             store,
             entry,
