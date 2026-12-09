@@ -290,6 +290,7 @@ fn appended_wal_object() -> WalObjectPayload {
                 offset: 0,
                 length: 3,
             }],
+            inline_extent_bytes: 0,
         });
     }
     record.inline_content = vec![
@@ -426,6 +427,7 @@ fn revision_layouts_equal_the_reference_size_or_first_piece_offset() {
                 offset: 0,
                 length,
             }],
+            inline_extent_bytes: 0,
         });
         let decoded = decode_wal_object_envelope_zstd(&unchecked_wal_object_bytes(&payload));
         let encoded = encode_wal_object_envelope_zstd(payload);
@@ -454,6 +456,76 @@ fn revision_layouts_equal_the_reference_size_or_first_piece_offset() {
     let mut reversed = appended_wal_object();
     commits_mut(&mut reversed)[0].inline_content.reverse();
     assert_inline_content_accepted(reversed);
+}
+
+/// Checks that no commit's layout, in an ordinary commit or in a merge
+/// commit, can have an inline extent, and that a layout of objects alone is valid in
+/// both.
+#[test]
+fn a_commits_layouts_have_no_inline_extent() {
+    for (inline_extent_bytes, merge, valid) in [
+        (3, false, false),
+        (3, true, false),
+        (1, false, false),
+        (0, false, true),
+        (0, true, true),
+    ] {
+        let mut payload = inline_wal_object(&[3]);
+        let namespace_id = payload.namespace_id.clone();
+        let record = &mut commits_mut(&mut payload)[0];
+        record.inline_content.clear();
+        if merge {
+            record.merge = Some(MergeRecord {
+                source_namespace_id: NamespaceId::parse("fork").expect("namespace"),
+                source_after_seq: CommitSeq(4),
+                source_through_seq: CommitSeq(9),
+                covered_ranges: Vec::new(),
+                conflict_report: Vec::new(),
+            });
+        }
+        let WalDelta::AppendFileRevision {
+            content_ref,
+            layout,
+            ..
+        } = &mut record.deltas[0].delta
+        else {
+            panic!("revision");
+        };
+        let object_bytes = 3 - inline_extent_bytes;
+        *layout = Some(crate::ContentLayout {
+            creator_namespace_id: namespace_id,
+            extents: if object_bytes == 0 {
+                vec![]
+            } else {
+                vec![crate::ContentExtent {
+                    content_id: content_ref.content_id.clone(),
+                    object: crate::ExtentObject::Whole {},
+                    object_bytes,
+                    object_checksum: crate::Checksum::crc64nvme(b""),
+                    offset: 0,
+                    length: object_bytes,
+                }]
+            },
+            inline_extent_bytes,
+        });
+        let decoded = decode_wal_object_envelope_zstd(&unchecked_wal_object_bytes(&payload));
+        let encoded = encode_wal_object_envelope_zstd(payload);
+        if valid {
+            assert!(
+                decoded.is_ok(),
+                "{inline_extent_bytes}, {merge}: {decoded:?}"
+            );
+            assert!(encoded.is_ok(), "{inline_extent_bytes}, {merge}");
+        } else {
+            for error in [decoded.err(), encoded.err()] {
+                assert_matches!(
+                    error,
+                    Some(WalCodecError::InvalidWalRevisionLayout { reason, .. })
+                        if reason == "a commit's layout can't have an inline extent"
+                );
+            }
+        }
+    }
 }
 
 /// Checks that encoding and decoding refuse a merge record when one of the

@@ -38,7 +38,8 @@ pub enum MetadataRowFamily {
     CommitReceipts,
     /// Stores each retained commit's record in sequence order.
     Commits,
-    /// Lists the objects that store each chain.
+    /// Lists the objects that store each chain, and the bytes of each
+    /// layout's inline extent.
     ContentLayouts,
     /// Stores inode attribute revisions newest-first.
     ///
@@ -201,7 +202,8 @@ pub enum MetadataRow {
     /// record, so a lookup finds a fork's newest merge without reading commit
     /// rows.
     Merge(MergeIndexRecord),
-    /// Lists the objects that store one chain as of a fold or commit.
+    /// Lists the objects that store one chain as of a fold or commit, and
+    /// the bytes of the layout's inline extent.
     ContentLayout(ContentLayoutRecord),
     /// Publishes one inode's complete attribute map at one revision.
     ///
@@ -423,10 +425,58 @@ pub struct ContentLayoutRecord {
     pub content_id: ContentId,
     /// Newest commit whose bytes the layout covers.
     pub committed_seq: CommitSeq,
-    /// Total length covered by the extents.
+    /// Total length covered by the layout, which is its extents' lengths
+    /// plus its `inline_extent_bytes`.
     pub size_bytes: u64,
-    /// Objects in chain order, and the chain's creator.
+    /// Objects in chain order, the length of the inline extent after them,
+    /// and the chain's creator.
     pub layout: crate::ContentLayout,
+    /// The bytes of the layout's inline extent, which are the layout's last
+    /// `layout.inline_extent_bytes` bytes. Only a fold writes a layout row with an
+    /// inline extent, and a commit's layout has none, so the bytes are here
+    /// and not in [`crate::ContentLayout`], which WAL deltas carry. The
+    /// field is left out of the encoded row when it's empty.
+    #[serde(
+        default,
+        with = "inline_extent_serde",
+        skip_serializing_if = "bytes::Bytes::is_empty"
+    )]
+    pub inline_extent: bytes::Bytes,
+}
+
+impl ContentLayoutRecord {
+    /// Checks the layout against the row's `size_bytes`, and that
+    /// `inline_extent` holds exactly the layout's `inline_extent_bytes` bytes, so that
+    /// the row alone has every byte of its inline extent.
+    pub fn validate(&self) -> Result<(), crate::ContentLayoutError> {
+        self.layout.validate(self.size_bytes)?;
+        if crate::u64_from_usize(self.inline_extent.len()) != self.layout.inline_extent_bytes {
+            return Err(crate::ContentLayoutError {
+                reason: "the inline extent's bytes must be `inline_extent_bytes` long",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Encodes [`ContentLayoutRecord::inline_extent`] as a CBOR byte string, and
+/// decodes it into one buffer that every clone of the row shares.
+mod inline_extent_serde {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        bytes: &bytes::Bytes,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serde_bytes::serialize(bytes.as_ref(), serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<bytes::Bytes, D::Error> {
+        serde_bytes::ByteBuf::deserialize(deserializer)
+            .map(|buffer| bytes::Bytes::from(buffer.into_vec()))
+    }
 }
 
 /// Indexes one retained commit by the caller's idempotency key.

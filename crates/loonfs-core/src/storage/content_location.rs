@@ -1,4 +1,6 @@
-//! Resolves a reference through its layout and visible WAL pieces.
+//! Resolves a reference through its layout and visible WAL pieces, and
+//! reads the reference's bytes from objects, the layout row's inline extent,
+//! and pieces.
 
 use super::content::{
     content_object_key_for_ref, describe_checksum, DurableContentValidationError,
@@ -16,6 +18,8 @@ use loonfs_types::{
     Checksum, ContentExtent, ContentId, ContentRef, ExtentObject, NamespaceId, PoolId,
 };
 
+/// The layout rows of a view, which a read or a write of a chain's next
+/// extent reads.
 #[async_trait::async_trait]
 pub(crate) trait LayoutLookup: Sync {
     async fn content_layout(&self, content_id: &ContentId) -> Result<Option<ContentLayoutRecord>>;
@@ -55,11 +59,26 @@ pub(crate) fn extent_object_name(extent: &ContentExtent) -> String {
     }
 }
 
-/// Objects and resident pieces needed to read a reference.
+/// The part of a layout's inline extent that a location reads, from the
+/// layout row that the location resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocatedInlineExtent {
+    /// The offset where the inline extent starts, which is where the layout's
+    /// extents end.
+    start: u64,
+    /// The bytes of the inline extent from `start` that the location reads,
+    /// which share the layout row's buffer.
+    bytes: Bytes,
+}
+
+/// Objects, inline extent bytes, and resident pieces needed to read a reference.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContentLocation {
     object_key: String,
     pub(crate) extents: Vec<LocatedExtent>,
+    /// The part of the layout's inline extent that the reference reads, after
+    /// the extents, or `None` when the reference reads no inline extent.
+    inline_extent: Option<LocatedInlineExtent>,
     pieces: Vec<Bytes>,
     /// The chain's creator, as the layout row that the extents came from
     /// records it, or `None` when the location read no layout row.
@@ -70,6 +89,10 @@ impl ContentLocation {
     /// Truncates the layout at the lowest tail offset, then takes the pieces.
     /// A nonzero folded prefix without a layout is corruption. Every key is
     /// under the prefix of `pool_id`, the reading namespace's pool.
+    ///
+    /// The layout row is the only metadata that the location reads: the row
+    /// stores the bytes of its own inline extent, and the location keeps the
+    /// part that the reference reads without copying it.
     pub(crate) async fn resolve<L: LayoutLookup>(
         lookup: &L,
         pool_id: &PoolId,
@@ -104,6 +127,7 @@ impl ContentLocation {
             end = content.pieces[0].offset;
         }
         let mut extents = Vec::new();
+        let mut inline_extent = None;
         let mut creator_namespace_id = None;
         if end > 0 {
             let row = lookup
@@ -115,7 +139,7 @@ impl ContentLocation {
                         content_ref.content_id
                     ))
                 })?;
-            if row.size_bytes < end || row.layout.validate(row.size_bytes).is_err() {
+            if row.size_bytes < end || row.validate().is_err() {
                 return Err(CoreError::NamespaceCorrupt(format!(
                     "content `{}` requires a layout covering {end} bytes",
                     content_ref.content_id
@@ -132,12 +156,23 @@ impl ContentLocation {
                 remaining -= extent.length;
                 extents.push(LocatedExtent { object_key, extent });
             }
+            // The layout covers `end`, so the bytes after its extents are the
+            // first bytes of its inline extent.
+            if remaining > 0 {
+                inline_extent = Some(LocatedInlineExtent {
+                    start: end - remaining,
+                    bytes: row
+                        .inline_extent
+                        .slice(..loonfs_types::usize_from_u64(remaining)),
+                });
+            }
         } else if content_ref.size_bytes == 0 && content.is_none() {
             return Ok(Self::whole(pool_id, content_ref));
         }
         Ok(Self {
             object_key,
             extents,
+            inline_extent,
             pieces,
             creator_namespace_id,
         })
@@ -149,6 +184,7 @@ impl ContentLocation {
     pub(crate) fn whole(pool_id: &PoolId, content_ref: &ContentRef) -> Self {
         let object_key = content_object_key_for_ref(pool_id, content_ref);
         Self {
+            inline_extent: None,
             extents: vec![LocatedExtent {
                 object_key: object_key.clone(),
                 extent: ContentExtent {
@@ -172,8 +208,10 @@ impl ContentLocation {
     pub(crate) fn has_pieces(&self) -> bool {
         !self.pieces.is_empty()
     }
+    /// Returns whether the location reads no folded bytes: no object and no
+    /// inline extent.
     pub(crate) fn is_resident(&self) -> bool {
-        self.extents.is_empty()
+        self.extents.is_empty() && self.inline_extent.is_none()
     }
     pub(crate) fn extents_length(&self) -> u64 {
         self.extents.iter().map(|extent| extent.extent.length).sum()
@@ -183,12 +221,16 @@ impl ContentLocation {
     }
 
     /// The key of the object this location reads from that object's first
-    /// byte, when the location reads one object and no WAL pieces. A read
-    /// of the whole reference then reads exactly the first bytes of that
-    /// object.
+    /// byte, when the location reads one object, no inline extent, and no WAL
+    /// pieces. A read of the whole reference then reads exactly the first
+    /// bytes of that object.
     pub(crate) fn single_object_key(&self) -> Option<&str> {
         match self.extents.as_slice() {
-            [located] if located.extent.offset == 0 && self.pieces.is_empty() => {
+            [located]
+                if located.extent.offset == 0
+                    && self.inline_extent.is_none()
+                    && self.pieces.is_empty() =>
+            {
                 Some(&located.object_key)
             }
             _ => None,
@@ -266,6 +308,20 @@ impl ContentLocation {
             .buffered(STORE_READS_IN_FLIGHT)
             .try_collect()
             .await?;
+        if let Some(inline_extent) = &self.inline_extent {
+            let inline_end = inline_extent.start + inline_extent.bytes.len() as u64;
+            let (first, last) = (start.max(inline_extent.start), end.min(inline_end));
+            if first < last {
+                parts.push((
+                    inline_extent.bytes.slice(
+                        loonfs_types::usize_from_u64(first - inline_extent.start)
+                            ..loonfs_types::usize_from_u64(last - inline_extent.start),
+                    ),
+                    None,
+                ));
+            }
+            offset = inline_end;
+        }
         for piece in &self.pieces {
             let piece_end = offset + piece.len() as u64;
             if offset < end && piece_end > start {

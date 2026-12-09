@@ -3166,6 +3166,7 @@ async fn layout_compactions_prune_absent_chains_only_at_the_base_even_past_the_f
             committed_seq,
             layout: ContentLayout {
                 creator_namespace_id: namespace_id.clone(),
+                inline_extent_bytes: 0,
                 extents: vec![ContentExtent {
                     content_id,
                     object: ExtentObject::Whole {},
@@ -3175,6 +3176,7 @@ async fn layout_compactions_prune_absent_chains_only_at_the_base_even_past_the_f
                     length: size_bytes,
                 }],
             },
+            inline_extent: bytes::Bytes::new(),
         });
     }
     let state = state.build();

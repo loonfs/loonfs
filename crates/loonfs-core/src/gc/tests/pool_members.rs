@@ -96,6 +96,7 @@ async fn publish_layout<S: ObjectStore>(
         committed_seq: head.seq,
         layout: ContentLayout {
             creator_namespace_id: namespace_id.clone(),
+            inline_extent_bytes: 0,
             extents: vec![ContentExtent {
                 content_id: content_id.clone(),
                 object: ExtentObject::Whole {},
@@ -105,6 +106,7 @@ async fn publish_layout<S: ObjectStore>(
                 length: 1,
             }],
         },
+        inline_extent: bytes::Bytes::new(),
     });
     let manifest_no = current.manifest().manifest_no;
     let manifest = build_namespace_manifest_from_metadata_state(

@@ -30,9 +30,9 @@ use loonfs_types::format::control::{
 use loonfs_types::format::envelope::EnvelopeCodecError;
 use loonfs_types::format::manifest::{
     decode_namespace_manifest_json, encode_namespace_manifest_json, DeletedBinding, DeltaPosition,
-    ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef, MetadataRow, MetadataRowFamily,
-    MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload, RunTier, TombstoneRowAction,
-    TrashRowAction, METADATA_SEGMENT_FORMAT_VERSION,
+    ExtensionEntry, ExtensionRunRef, ExtensionSegmentRef, MetadataFamilyGroup, MetadataRow,
+    MetadataRowFamily, MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload, RunTier,
+    TombstoneRowAction, TrashRowAction, METADATA_SEGMENT_FORMAT_VERSION,
 };
 use loonfs_types::format::wal::{
     decode_wal_object_envelope_zstd, encode_wal_object_envelope_zstd, ForkRange, MergeRecord,
@@ -327,6 +327,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 content_ref: sample_content_ref(),
                 layout: Some(loonfs_types::ContentLayout {
                     creator_namespace_id: namespace_id(),
+                    inline_extent_bytes: 0,
                     extents: vec![loonfs_types::ContentExtent {
                         content_id: sample_content_ref().content_id,
                         object: loonfs_types::ExtentObject::Whole {},
@@ -390,6 +391,7 @@ fn sample_wal_payload() -> WalObjectPayload {
                 content_ref: sample_content_ref(),
                 layout: Some(loonfs_types::ContentLayout {
                     creator_namespace_id: namespace_id(),
+                    inline_extent_bytes: 0,
                     extents: vec![loonfs_types::ContentExtent {
                         content_id: sample_content_ref().content_id,
                         object: loonfs_types::ExtentObject::Whole {},
@@ -521,6 +523,7 @@ fn sample_wal_inline_content_payload() -> WalObjectPayload {
             ),
             layout: Some(loonfs_types::ContentLayout {
                 creator_namespace_id: namespace_id(),
+                inline_extent_bytes: 0,
                 extents: vec![loonfs_types::ContentExtent {
                     content_id: sample_content_ref().content_id,
                     object: loonfs_types::ExtentObject::Whole {},
@@ -1694,6 +1697,41 @@ fn metadata_row_family_wire_tags_are_pinned() {
             "\"merges\"",
         ],
         "family tags are durable bytes in every manifest descriptor"
+    );
+}
+
+#[test]
+fn metadata_family_group_members_are_pinned() {
+    let members: Vec<(&str, Vec<&str>)> = MetadataFamilyGroup::ALL
+        .iter()
+        .map(|group| {
+            (
+                group.as_str(),
+                group
+                    .families()
+                    .iter()
+                    .map(|family| family.as_str())
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        members,
+        [
+            (
+                "bindings",
+                vec!["direntry_bindings", "direntry_bindings_by_child"]
+            ),
+            ("file_revisions", vec!["file_revisions"]),
+            ("inodes", vec!["inodes"]),
+            ("tombstones", vec!["tombstones"]),
+            ("trash", vec!["trash"]),
+            ("commits", vec!["commits", "commit_receipts", "merges"]),
+            ("content_layouts", vec!["content_layouts"]),
+            ("attributes_revisions", vec!["attributes_revisions"]),
+            ("access_revisions", vec!["access_revisions"]),
+        ],
+        "the format's compaction family groups table lists these members"
     );
 }
 
@@ -3218,6 +3256,7 @@ fn sample_content_layout_row() -> MetadataRow {
         size_bytes: 12,
         layout: loonfs_types::ContentLayout {
             creator_namespace_id: namespace_id(),
+            inline_extent_bytes: 0,
             extents: vec![
                 loonfs_types::ContentExtent {
                     content_id: reference.content_id.clone(),
@@ -3242,6 +3281,7 @@ fn sample_content_layout_row() -> MetadataRow {
                 },
             ],
         },
+        inline_extent: bytes::Bytes::new(),
     })
 }
 
@@ -3263,8 +3303,54 @@ fn content_layout_rows_match_golden_bytes_and_lookup_grammar() {
     );
     assert_eq!(
         decode_golden_data_block("sst_block_data_content_layouts.v1.bin").rows,
-        [row]
+        std::slice::from_ref(&row)
     );
+    let mut without_inline_extent_bytes = row_cbor(&row);
+    cbor_map_of(cbor_entry(&mut without_inline_extent_bytes, "layout"))
+        .retain(|(key, _)| key.as_text() != Some("inline_extent_bytes"));
+    let refusal = assert_row_is_corrupt(
+        &without_inline_extent_bytes,
+        "a layout states its inline extent bytes",
+    );
+    assert!(
+        refusal.contains("missing field `inline_extent_bytes`"),
+        "{refusal}"
+    );
+}
+
+/// Checks that a layout row with an inline extent stores the extent's bytes as
+/// a CBOR byte string after the layout, that a row without one leaves the
+/// field out (so the golden row above has no `inline_extent`), and that the
+/// row round-trips.
+#[test]
+fn a_layouts_inline_extent_is_a_byte_string_in_its_row() {
+    let MetadataRow::ContentLayout(mut record) = sample_content_layout_row() else {
+        panic!("the sample is a layout row");
+    };
+    assert!(
+        cbor_map_of(&mut row_cbor(&MetadataRow::ContentLayout(record.clone())))
+            .iter()
+            .all(|(key, _)| key.as_text() != Some("inline_extent"))
+    );
+    record.size_bytes += 11;
+    record.layout.inline_extent_bytes = 11;
+    record.inline_extent = bytes::Bytes::from_static(b"golden tail");
+    record
+        .validate()
+        .expect("a layout row with its inline extent");
+    let row = MetadataRow::ContentLayout(record.clone());
+    assert_matches!(
+        cbor_entry(&mut row_cbor(&row), "inline_extent"),
+        ciborium::Value::Bytes(bytes) if bytes == b"golden tail"
+    );
+    let mut encoded = Vec::new();
+    ciborium::ser::into_writer(&row, &mut encoded).expect("encode row");
+    let decoded: MetadataRow = ciborium::de::from_reader(encoded.as_slice()).expect("decode row");
+    assert_eq!(decoded, row);
+    record.inline_extent = bytes::Bytes::from_static(b"golden");
+    record
+        .validate()
+        .expect_err("an inline extent whose bytes are shorter than `inline_extent_bytes`");
 }
 
 #[test]

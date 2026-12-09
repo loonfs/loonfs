@@ -899,14 +899,16 @@ fn validate_wal_revision_layouts(payload: &WalObjectPayload) -> Result<(), WalCo
                 }
                 return Err(invalid("a reference without pieces requires a layout"));
             };
-            let size_bytes = layout
-                .extents
-                .iter()
-                .try_fold(0_u64, |size, extent| size.checked_add(extent.length))
-                .ok_or_else(|| invalid("layout length overflows"))?;
+            let size_bytes = layout.size_bytes();
             layout
                 .validate(size_bytes)
                 .map_err(|error| invalid(error.reason))?;
+            // Only a fold writes a layout with an inline extent, whose bytes are
+            // in the layout row. A commit's layout carries no bytes, so it
+            // can't have an inline extent.
+            if layout.inline_extent_bytes > 0 {
+                return Err(invalid("a commit's layout can't have an inline extent"));
+            }
             if size_bytes != first_offset.unwrap_or(content_ref.size_bytes) {
                 return Err(invalid(
                     "layout size must equal the first piece offset or the reference size",
