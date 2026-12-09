@@ -121,7 +121,11 @@ pub(crate) fn plan_group(
 ) -> Option<MetadataCompactionSpec> {
     let candidates = group_candidates(runs, group);
     let range = select_compaction_window(&candidates, group, run_policy)?;
-    let bottom_anchored = range.start == 0;
+    let base_window = (range.start == 0).then_some(if range.end == candidates.len() {
+        BaseWindow::EveryRun
+    } else {
+        BaseWindow::OldestRuns
+    });
     let selected = candidates[range]
         .iter()
         .map(|run| (*run).clone())
@@ -135,7 +139,7 @@ pub(crate) fn plan_group(
             .map(|descriptor| descriptor.row_count)
             .sum(),
         compaction_placement(
-            bottom_anchored,
+            base_window,
             selected.iter().map(|run| run.run_seq),
             payload.head_seq,
         ),
@@ -159,7 +163,10 @@ pub(crate) enum CompactionPlacement {
     /// and retention may remove related row pairs because both the older row
     /// and its newer cancellation row are included (format spec,
     /// "Retention and compaction").
-    Base { output_seq: CommitSeq },
+    Base {
+        output_seq: CommitSeq,
+        window: BaseWindow,
+    },
     /// The window started above the group's oldest run. The output is a delta
     /// run at the newest input's sequence, and nothing is dropped.
     Delta { output_seq: CommitSeq },
@@ -168,7 +175,7 @@ pub(crate) enum CompactionPlacement {
 impl CompactionPlacement {
     pub(super) fn output_seq(self) -> CommitSeq {
         match self {
-            Self::Base { output_seq } | Self::Delta { output_seq } => output_seq,
+            Self::Base { output_seq, .. } | Self::Delta { output_seq } => output_seq,
         }
     }
 
@@ -184,17 +191,35 @@ impl CompactionPlacement {
     }
 }
 
-/// Where the output of the selected window stands, from whether the window
-/// includes the group's oldest run, the sequences of the window's runs, and
-/// the head of the manifest that the unit planned from.
+/// Which of a group's runs the window of a base compaction includes.
+///
+/// A base compaction drops the bytes rows of a chain that no revision refers
+/// to only when its window includes every run of the group, because a layout
+/// in a newer run outside the window can still read those rows once a later
+/// commit refers to the chain again (format spec, "Pruning layouts and
+/// expired subtrees").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BaseWindow {
+    /// The window includes every run of the group.
+    EveryRun,
+    /// The window includes the group's oldest runs in compaction order, and
+    /// leaves out at least one newer run.
+    OldestRuns,
+}
+
+/// Where the output of the selected window stands, from which of the
+/// group's runs the window includes when it includes the group's oldest run
+/// (`base_window`), the sequences of the window's runs, and the head of the
+/// manifest that the unit planned from.
 fn compaction_placement(
-    bottom_anchored: bool,
+    base_window: Option<BaseWindow>,
     input_seqs: impl Iterator<Item = CommitSeq>,
     planned_head_seq: CommitSeq,
 ) -> CompactionPlacement {
-    if bottom_anchored {
+    if let Some(window) = base_window {
         return CompactionPlacement::Base {
             output_seq: planned_head_seq,
+            window,
         };
     }
     CompactionPlacement::Delta {
@@ -222,8 +247,15 @@ pub(crate) fn installed_placement(
     let bottom_anchored = candidates
         .first()
         .is_some_and(|oldest| inputs.contains(&oldest.run_no));
+    let base_window = bottom_anchored.then_some(
+        if candidates.iter().all(|run| inputs.contains(&run.run_no)) {
+            BaseWindow::EveryRun
+        } else {
+            BaseWindow::OldestRuns
+        },
+    );
     compaction_placement(
-        bottom_anchored,
+        base_window,
         candidates
             .iter()
             .filter(|run| inputs.contains(&run.run_no))

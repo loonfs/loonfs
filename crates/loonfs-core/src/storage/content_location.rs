@@ -196,10 +196,17 @@ impl ContentLocation {
     ///
     /// Bytes rows are only in the segments of the reader's basis, so the WAL
     /// tail isn't read. The scan starts at the row key of the offset where
-    /// the layout's extents end, so it never reads a row below that offset.
-    /// The rows from there must be contiguous and reach the smaller of `end`
-    /// and the end of the rows extent. A row can extend past that point,
-    /// because the reference can be shorter than the layout.
+    /// the layout's extents end, whatever `start` is, and reads the rows up
+    /// to the smaller of `end` and the end of the rows extent. So a read of
+    /// the last byte of a rows extent reads every row before it, which is at
+    /// most `MAX_WAL_INLINE_CONTENT_BYTES` of rows. The scan never reads a
+    /// row below the end of the extents.
+    ///
+    /// The first row must start where the extents end, each row must start
+    /// where the previous row ends, and the rows must reach the end of the
+    /// scan. A row that the scan meets and that starts inside the bytes
+    /// already read is corruption. The last row can extend past the end of
+    /// the scan, because the reference can be shorter than the layout.
     pub(crate) async fn load_rows<S: ObjectStore + ?Sized>(
         &mut self,
         segments: &VerifiedMetadataSegments<'_, S>,
@@ -247,7 +254,11 @@ impl ContentLocation {
                         row.offset
                     )));
                 }
-                let row_end = next + row.bytes.len() as u64;
+                let row_end = next.checked_add(row.bytes.len() as u64).ok_or_else(|| {
+                    corrupt(format!(
+                        "has a bytes row at offset {next} that ends past the largest offset"
+                    ))
+                })?;
                 if row_end > first {
                     let bytes = Bytes::from(row.bytes);
                     parts.push(bytes.slice(
@@ -266,6 +277,25 @@ impl ContentLocation {
             },
         });
         Ok(())
+    }
+
+    /// Returns a location that reads `[start, end)` of the chain
+    /// `content_id` from its bytes rows alone, with no layout row behind it,
+    /// so that a test can read rows at offsets that no file reaches.
+    #[cfg(test)]
+    pub(crate) fn rows_only(content_id: ContentId, start: u64, end: u64) -> Self {
+        Self {
+            object_key: String::new(),
+            extents: Vec::new(),
+            rows: Some(LocatedRows {
+                content_id,
+                start,
+                end,
+                loaded: None,
+            }),
+            pieces: Vec::new(),
+            creator_namespace_id: None,
+        }
     }
 
     /// Returns the location of a reference whose bytes are the whole object

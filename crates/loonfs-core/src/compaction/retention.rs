@@ -128,14 +128,18 @@ fn keep_commit_history_row(row: MetadataRow, floor_seq: CommitSeq) -> Option<Met
 /// layout keys sort the longest layout first, then the newest, so the first
 /// layout row is the chain's longest layout in the window. A base compaction
 /// drops a bytes row that ends at or before the end of that layout's extents,
-/// because an object stores those bytes. A base compaction's window starts at
-/// the group's oldest run, so the window's longest layout was once the
-/// chain's longest layout, and every later layout of the chain is built from
-/// the longest one, so the end of the longest layout's extents never moves
-/// back. A window that starts above the oldest run can leave out a longer
-/// layout whose rows extent still reads those rows, so any other compaction
-/// keeps every bytes row
+/// because an object stores those bytes. A base compaction's window is the
+/// group's oldest runs in compaction order, so the window has every layout
+/// of the chain that precedes its newest run in that order, and the window's
+/// longest layout was once the chain's longest layout. Every later layout of
+/// the chain is built from the longest one, so the end of the longest
+/// layout's extents never moves back. A window that starts above the oldest
+/// run can leave out a longer layout whose rows extent still reads those
+/// rows, so any other compaction keeps every bytes row
 /// ([format section 10.3](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#103-row-retention-during-a-base-compaction)).
+///
+/// The rows of a chain that no revision refers to don't reach the operator
+/// when the compaction drops them (see `ChainFilter` in `group_compaction`).
 #[derive(Debug)]
 pub(crate) struct LayoutRetention {
     /// Where the compaction's output stands, which decides whether bytes rows
@@ -157,12 +161,14 @@ impl LayoutRetention {
                 Ok(Some(row))
             }
             MetadataRow::ChainBytes(bytes) => {
-                let (CompactionPlacement::Base { .. }, Some(extents_bytes)) =
-                    (self.placement, self.first_layout_extents_bytes)
-                else {
+                let CompactionPlacement::Base { .. } = self.placement else {
                     return Ok(Some(row));
                 };
-                Ok((bytes_row_end(bytes)? > extents_bytes).then_some(row))
+                let end = bytes_row_end(bytes)?;
+                let kept = self
+                    .first_layout_extents_bytes
+                    .is_none_or(|extents_bytes| end > extents_bytes);
+                Ok(kept.then_some(row))
             }
             _ => Ok(Some(row)),
         }
@@ -197,7 +203,7 @@ fn bytes_row_end(bytes: &ChainBytesRecord) -> Result<u64> {
         .ok_or_else(|| {
             CoreError::NamespaceCorrupt(format!(
                 "the bytes row of content `{}` at offset {} ends past the largest chain \
-                 offset; refusing to drop its bytes rows",
+                 offset; refusing to compact it into a run",
                 bytes.content_id, bytes.offset
             ))
         })
@@ -575,6 +581,7 @@ mod tests {
     fn base() -> CompactionPlacement {
         CompactionPlacement::Base {
             output_seq: floor(),
+            window: super::super::plan::BaseWindow::EveryRun,
         }
     }
 
@@ -620,44 +627,25 @@ mod tests {
         })
     }
 
-    fn layout_family(row: &MetadataRow) -> MetadataRowFamily {
-        match row {
-            MetadataRow::ContentLayout(_) => MetadataRowFamily::ContentLayouts,
-            _ => MetadataRowFamily::ChainBytes,
-        }
-    }
-
-    /// Sorts the layout cluster's rows in the order a compaction streams
-    /// them: locality, then family, then row key.
-    fn in_stream_order(mut rows: Vec<MetadataRow>) -> Vec<MetadataRow> {
-        use super::super::run_iterator::locality_of;
-        let locality = retention_clusters(MetadataFamilyGroup::ContentLayouts)[0].locality;
-        rows.sort_by_cached_key(|row| {
-            let family = layout_family(row);
-            let key = row.row_key();
-            (locality_of(family, &key, locality).to_owned(), family, key)
-        });
-        rows
-    }
-
-    /// Runs the layout cluster's rows through its operator in stream order,
-    /// and returns the rows it keeps.
-    fn retained_layouts(placement: CompactionPlacement, rows: &[MetadataRow]) -> Vec<MetadataRow> {
-        use super::super::run_iterator::locality_of;
-        let cluster = &retention_clusters(MetadataFamilyGroup::ContentLayouts)[0];
-        let mut operator = cluster.rule.operator(placement);
-        let mut locality: Option<String> = None;
+    /// Pushes each of `chains` through a layout operator for `placement`, one
+    /// chain at a time with its rows in stream order (layout rows, longest
+    /// first, then bytes rows by offset), and returns the rows it keeps.
+    fn retained_layouts(
+        placement: CompactionPlacement,
+        chains: &[&[MetadataRow]],
+    ) -> Vec<MetadataRow> {
+        let mut operator = RetentionRule::Layouts.operator(placement);
         let mut kept = Vec::new();
-        for row in in_stream_order(rows.to_vec()) {
-            let family = layout_family(&row);
-            let key = row.row_key();
-            let row_locality = locality_of(family, &key, cluster.locality);
-            if locality.as_deref() != Some(row_locality) {
-                operator.close_group();
-                locality = Some(row_locality.to_owned());
-            }
-            if let Some((_, row)) = operator.push(family, row, floor()).expect("push") {
-                kept.push(row);
+        for rows in chains {
+            operator.close_group();
+            for row in rows.iter() {
+                let family = match row {
+                    MetadataRow::ContentLayout(_) => MetadataRowFamily::ContentLayouts,
+                    _ => MetadataRowFamily::ChainBytes,
+                };
+                if let Some((_, row)) = operator.push(family, row.clone(), floor()).expect("push") {
+                    kept.push(row);
+                }
             }
         }
         kept
@@ -669,57 +657,58 @@ mod tests {
     /// no layout row, keeps every bytes row.
     #[test]
     fn the_layout_rule_keeps_first_layouts_and_the_bytes_rows_no_object_stores() {
-        // The chain without a layout sorts after the other chain, so its row
-        // shows that a new chain starts without the other chain's layout.
         let folded =
             loonfs_types::ContentId::parse("con_00000000000000000000000001").expect("content");
         let unfolded =
             loonfs_types::ContentId::parse("con_00000000000000000000000002").expect("content");
         // The longest layout stores 4 bytes in an object and 2 in rows.
         let longest = layout_row(&folded, 6, 4, 3);
-        let shorter = layout_row(&folded, 3, 0, 1);
         let stored = bytes_row(&folded, 0, 3);
         let ends_at_the_extents = bytes_row(&folded, 1, 3);
         let crosses_the_extents = bytes_row(&folded, 3, 3);
         let starts_at_the_extents = bytes_row(&folded, 4, 2);
         let without_layout = bytes_row(&unfolded, 0, 2);
-        let rows = [
-            shorter,
-            stored,
-            ends_at_the_extents,
+        let folded_rows = [
+            longest.clone(),
+            layout_row(&folded, 3, 0, 1),
+            stored.clone(),
+            ends_at_the_extents.clone(),
             crosses_the_extents.clone(),
             starts_at_the_extents.clone(),
-            longest.clone(),
-            without_layout.clone(),
         ];
+        // The chain without a layout follows the other chain, so its row
+        // shows that the operator forgets a chain's layout at its group's end.
+        let chains: [&[MetadataRow]; 2] = [&folded_rows, std::slice::from_ref(&without_layout)];
         assert_eq!(
-            retained_layouts(base(), &rows),
-            in_stream_order(vec![
+            retained_layouts(base(), &chains),
+            [
                 longest.clone(),
-                crosses_the_extents,
-                starts_at_the_extents,
-                without_layout,
-            ])
+                crosses_the_extents.clone(),
+                starts_at_the_extents.clone(),
+                without_layout.clone(),
+            ]
         );
-        let mut every_bytes_row: Vec<_> = rows
-            .iter()
-            .filter(|row| matches!(row, MetadataRow::ChainBytes(_)))
-            .cloned()
-            .collect();
-        every_bytes_row.push(longest);
         assert_eq!(
             retained_layouts(
                 CompactionPlacement::Delta {
                     output_seq: floor()
                 },
-                &rows
+                &chains
             ),
-            in_stream_order(every_bytes_row)
+            [
+                longest,
+                stored,
+                ends_at_the_extents,
+                crosses_the_extents,
+                starts_at_the_extents,
+                without_layout,
+            ]
         );
     }
 
     /// Checks that a base compaction refuses a bytes row whose end overflows,
-    /// and a longest layout that a reader would refuse, as corruption.
+    /// whether or not its chain has a layout row in the window, and a longest
+    /// layout that a reader would refuse, as corruption.
     #[test]
     fn a_base_compaction_refuses_a_bytes_row_or_a_layout_it_cannot_measure() {
         let content_id = loonfs_types::ContentId::generate();
@@ -731,13 +720,16 @@ mod tests {
                 floor(),
             )
             .expect("a valid layout is kept");
+        let overflowing = bytes_row(&content_id, u64::MAX, 1);
         let error = operator
-            .push(
-                MetadataRowFamily::ChainBytes,
-                bytes_row(&content_id, u64::MAX, 1),
-                floor(),
-            )
+            .push(MetadataRowFamily::ChainBytes, overflowing.clone(), floor())
             .expect_err("a bytes row past the largest offset is refused");
+        assert_matches!(error, CoreError::NamespaceCorrupt(_));
+
+        operator.close_group();
+        let error = operator
+            .push(MetadataRowFamily::ChainBytes, overflowing, floor())
+            .expect_err("a bytes row past the largest offset without a layout is refused");
         assert_matches!(error, CoreError::NamespaceCorrupt(_));
 
         operator.close_group();

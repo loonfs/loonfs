@@ -2,6 +2,7 @@
 //! runs that the tests write by hand, because no commit writes a bytes row.
 
 use super::*;
+use crate::compaction::plan::group_run_descriptors;
 use crate::metadata::RevisionRecord;
 use crate::segment::build::{MetadataSegmentPuts, MetadataSegmentWriter};
 use crate::segment::index_block_load::SegmentWriter;
@@ -70,27 +71,30 @@ fn family_of(row: &MetadataRow) -> ApiMetadataRowFamily {
 }
 
 /// Writes one run for each entry of `runs`, oldest first, at sequences 1,
-/// 2, and on. The oldest run also stores one revision of each of `revised`,
-/// which the revision filter of a base compaction reads. Returns the runs
-/// newest first, which is the order a compaction's basis lists them in.
+/// 2, and on, and then a newest run that stores only one revision of each
+/// of `revised`. The revision filter of a base compaction reads those
+/// revisions, so it has to read a run that is newer than every run of the
+/// layouts group. Returns the runs newest first, which is the order a
+/// compaction's basis lists them in.
 async fn write_runs(
     store: &LocalFsStore,
     revised: &[ContentId],
-    runs: Vec<Vec<MetadataRow>>,
+    mut runs: Vec<Vec<MetadataRow>>,
 ) -> Vec<MetadataRunManifest> {
     let namespace_id = namespace_id();
     let cache = MetadataSegmentCache::unshared(0);
     let mut puts = MetadataSegmentPuts::new(store, &cache, SegmentWriter::Compaction);
-    let mut written = Vec::new();
-    for (position, mut rows) in runs.into_iter().enumerate() {
-        let run_no = u64::try_from(position).expect("a few runs");
-        if run_no == 0 {
-            rows.extend(revised.iter().zip(2..).map(|(content_id, inode)| {
+    let revision_seq = u64::try_from(runs.len() + 1).expect("a few runs");
+    runs.push(
+        revised
+            .iter()
+            .zip(2..)
+            .map(|(content_id, inode)| {
                 MetadataRow::FileRevision(RevisionRecord {
                     inode_id: InodeId(inode),
                     revision_no: RevisionNo(1),
-                    committed_seq: CommitSeq(1),
-                    commit_id: CommitId::parse("first").expect("commit"),
+                    committed_seq: CommitSeq(revision_seq),
+                    commit_id: CommitId::parse("revision").expect("commit"),
                     committed_at_ms: 0,
                     committed_by: loonfs_types::ActorId::loonfs(),
                     delta_index: 0,
@@ -100,8 +104,12 @@ async fn write_runs(
                         loonfs_types::ChecksumAlgorithm::Crc64nvme,
                     ),
                 })
-            }));
-        }
+            })
+            .collect(),
+    );
+    let mut written = Vec::new();
+    for (position, mut rows) in runs.into_iter().enumerate() {
+        let run_no = u64::try_from(position).expect("a few runs");
         rows.sort_by_key(|row| (family_of(row), row.row_key()));
         let mut segments = Vec::new();
         for family in ApiMetadataRowFamily::ALL {
@@ -142,10 +150,19 @@ async fn compact(
     runs: &[MetadataRunManifest],
     window: Range<u64>,
 ) -> crate::error::Result<Vec<MetadataRow>> {
-    let head_seq = CommitSeq(u64::try_from(runs.len()).expect("a few runs"));
+    let head_seq = runs.iter().map(|run| run.run_seq).max().expect("runs");
+    let layout_runs = runs
+        .iter()
+        .filter(|run| group_run_descriptors(run, GROUP).next().is_some())
+        .count();
     let placement = if window.start == 0 {
         plan::CompactionPlacement::Base {
             output_seq: head_seq,
+            window: if window.end == u64::try_from(layout_runs).expect("a few runs") {
+                plan::BaseWindow::EveryRun
+            } else {
+                plan::BaseWindow::OldestRuns
+            },
         }
     } else {
         plan::CompactionPlacement::Delta {
@@ -245,8 +262,11 @@ async fn a_base_compaction_drops_bytes_rows_by_the_longest_layout_in_its_window(
 
 /// Checks that a base compaction drops a bytes row that ends where the
 /// longest layout's extents end, and keeps a row that starts there or
-/// crosses that point. Also checks that the compaction drops the layout rows
-/// and bytes rows of a chain that no revision refers to.
+/// crosses that point. Also checks that a base compaction of every run of
+/// the group drops the layout rows and bytes rows of a chain that no
+/// revision refers to. The only revision that refers to the other chain is
+/// in a run newer than every layout run, so the test fails if the revision
+/// filter reads less than the whole basis.
 #[tokio::test]
 async fn a_base_compaction_keeps_the_bytes_rows_past_the_extents_of_referenced_chains() {
     let directory = tempdir().expect("directory");
@@ -301,4 +321,111 @@ async fn one_bytes_row_key_in_two_runs_is_refused() {
         message.contains("ChainBytes") && message.contains(&row.row_key()),
         "the error must name the family and the key, got: {message}"
     );
+}
+
+/// Checks that a base compaction drops the bytes rows of a chain that no
+/// revision refers to only when its window includes every run of the group.
+/// The chain has a row and a layout of rows alone in the oldest run, and the
+/// next row with a longer layout of rows alone in the second run. A window
+/// that leaves out the second run keeps the first row, because the longer
+/// layout outside the window still reads the row. A window that leaves out
+/// only the newest run, which has no layout of the chain, keeps both rows.
+/// The layout rows in the window go in every base compaction.
+#[tokio::test]
+async fn an_unreferenced_chains_rows_stay_until_a_base_compaction_of_every_run() {
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let unreferenced = content_id(1);
+    let referenced = content_id(2);
+    let first_row = bytes_row(&unreferenced, 0..3, 1);
+    let second_row = bytes_row(&unreferenced, 3..5, 2);
+    let older_layout = layout(&referenced, 2, 2, 1);
+    let newer_layout = layout(&referenced, 2, 2, 3);
+    let runs = write_runs(
+        &store,
+        std::slice::from_ref(&referenced),
+        vec![
+            vec![
+                layout(&unreferenced, 3, 0, 1),
+                first_row.clone(),
+                older_layout.clone(),
+            ],
+            vec![layout(&unreferenced, 5, 0, 2), second_row.clone()],
+            vec![newer_layout.clone()],
+        ],
+    )
+    .await;
+
+    assert_eq!(
+        compact(&store, &runs, 0..1).await.expect("compact"),
+        in_key_order(vec![older_layout.clone(), first_row.clone()]),
+        "a longer layout outside the window reads the row"
+    );
+    assert_eq!(
+        compact(&store, &runs, 0..2).await.expect("compact"),
+        in_key_order(vec![older_layout, first_row, second_row]),
+        "the window leaves out a run of the group"
+    );
+    assert_eq!(
+        compact(&store, &runs, 0..3).await.expect("compact"),
+        vec![newer_layout],
+        "the window includes every run of the group"
+    );
+}
+
+/// Checks that a compaction refuses a layout row or a bytes row stored under
+/// the key of another chain, which would otherwise set that chain's cutoff
+/// or pass its revision filter test.
+#[tokio::test]
+async fn a_row_stored_under_another_chains_key_is_refused() {
+    let stored_chain = content_id(1);
+    let own_chain = content_id(2);
+    for (family, key, row) in [
+        (
+            ApiMetadataRowFamily::ContentLayouts,
+            layout(&stored_chain, 5, 5, 1).row_key(),
+            layout(&own_chain, 5, 5, 1),
+        ),
+        (
+            ApiMetadataRowFamily::ChainBytes,
+            bytes_row(&stored_chain, 0..3, 1).row_key(),
+            bytes_row(&own_chain, 0..3, 1),
+        ),
+    ] {
+        let directory = tempdir().expect("directory");
+        let store = LocalFsStore::new(directory.path()).expect("store");
+        let mut runs = write_runs(
+            &store,
+            &[stored_chain.clone(), own_chain.clone()],
+            vec![vec![layout(&stored_chain, 1, 1, 1)]],
+        )
+        .await;
+        // A compaction reads rows by key and never by filter, so the row's
+        // key serves as its filter key.
+        let mut builder = loonfs_types::format::segment_blocks::SegmentBlocksBuilder::new(
+            std::num::NonZeroUsize::new(4096).expect("block size"),
+        );
+        builder.push(&key, &key, &row).expect("encode the row");
+        let segment = crate::test_support::namespace_store(&store, &namespace_id())
+            .write_manifest_segment(family, builder.build().expect("finish the segment"))
+            .await
+            .expect("write the segment");
+        let oldest = runs.last_mut().expect("the layouts run");
+        oldest.segments.retain(|segments| segments.family != family);
+        oldest.segments.push(MetadataFamilySegments {
+            family,
+            segments: vec![segment],
+        });
+
+        let error = compact(&store, &runs, 0..1)
+            .await
+            .expect_err("a row of another chain is refused");
+        let CoreError::NamespaceCorrupt(message) = &error else {
+            panic!("{family:?}: a row of another chain is corruption, got {error:?}");
+        };
+        assert!(
+            message.contains(&own_chain.to_string()) && message.contains(stored_chain.body()),
+            "{family:?}: the error must name both chains, got: {message}"
+        );
+    }
 }

@@ -274,6 +274,7 @@ pub(super) fn compact_rows_with_retention(
             .collect();
         let mut operator = cluster.rule.operator(plan::CompactionPlacement::Base {
             output_seq: floor_seq,
+            window: plan::BaseWindow::EveryRun,
         });
         let mut locality: Option<String> = None;
         for (family, row_key, row) in stream {

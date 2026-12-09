@@ -141,7 +141,7 @@ An immutable object storing file bytes under the namespace's [pool](#pool) prefi
 
 ### Content reference
 
-A revision's pointer to its bytes: `kind`, `content_id`, `size_bytes`, and `checksum`. Combined with the reading manifest's `pool_id`, it resolves identically across every member of the [pool](#pool). It does not guarantee a standalone content object exists yet, since unfolded inline or appended bytes may still sit in the WAL.
+A revision's pointer to its bytes: `kind`, `content_id`, `size_bytes`, and `checksum`. A reader finds the bytes through the chain's [layout](#layout). The objects of the layout's extents are under the prefix of the reading manifest's `pool_id`, so they resolve identically across every member of the [pool](#pool). The bytes of the layout's [rows extent](#rows-extent) are in the segments of the reading namespace's manifest, which for a fork include the runs that the fork inherited. A reference doesn't guarantee that a standalone content object exists, since unfolded inline or appended bytes may still sit in the WAL, and folded bytes may be in bytes rows.
 
 ### Chain
 

@@ -1565,6 +1565,7 @@ async fn a_false_positive_keeps_a_hidden_row_until_a_compaction_with_another_see
         inodes.len() as u64,
         CompactionPlacement::Base {
             output_seq: payload.head_seq,
+            window: plan::BaseWindow::OldestRuns,
         },
         payload.retention_floor_seq,
     );
@@ -1609,6 +1610,7 @@ async fn kept_inode_filter_and_walk_reads(
             0,
             CompactionPlacement::Base {
                 output_seq: current.payload().head_seq,
+                window: plan::BaseWindow::OldestRuns,
             },
             CommitSeq(0),
         ),
