@@ -357,7 +357,8 @@ async fn appends_to_a_copy_and_its_source_extend_their_own_chains() {
 /// Checks that a copy of a small file reads after its source is deleted,
 /// the retention floor moves past the delete, and base compactions of every
 /// run of the revisions group and of the layouts group follow, because the
-/// copy's bytes are in its own chain's inline extent.
+/// copy's bytes are in its own chain's inline extent. The compaction drops
+/// every layout row of the source's chain.
 #[tokio::test]
 async fn a_copy_reads_after_its_source_is_deleted_and_compacted() {
     let mut namespace = Namespace::new().await;
@@ -383,6 +384,7 @@ async fn a_copy_reads_after_its_source_is_deleted_and_compacted() {
     namespace.compact_revisions_at_the_head(&source).await;
     let copied = namespace.file("/copy", &bytes).await;
     namespace.compact_every_layout_run(&copied).await;
+    assert_eq!(chain_layouts(&source).await, (Vec::new(), Vec::new()));
     assert_eq!(
         chain_layouts(&copied).await,
         (vec![(900, 900)], vec![(0, 900)])
