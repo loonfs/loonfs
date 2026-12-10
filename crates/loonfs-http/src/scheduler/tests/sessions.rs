@@ -299,11 +299,15 @@ async fn a_writer_that_commits_every_ten_minutes_still_folds_at_the_fold_age() {
 /// and no manifest put has failed its precondition.
 #[tokio::test]
 async fn a_metadata_step_waits_for_the_sessions_fold_instead_of_folding_the_tail_again() {
-    // Each file is the largest inline value, and its bytes don't compress,
-    // so the tail reaches the fold trigger of WAL bytes for the session and
-    // for the metadata step alike, with the last of these files.
+    // Each file is a put of half the largest inline value and an append of
+    // one byte more, so the fold that covers both passes the inline
+    // threshold and writes the file to a content object. The bytes don't
+    // compress, so the tail reaches the fold trigger of WAL bytes for the
+    // session and for the metadata step alike, with the last of these
+    // appends.
     const FILE_BYTES: usize = loonfs_types::format::wal::MAX_WAL_INLINE_CONTENT_BYTES;
     const FILES: usize = loonfs_core::limits::FOLD_AT_WAL_BYTES.div_ceil(FILE_BYTES);
+    const PUT_BYTES: usize = FILE_BYTES / 2;
     // The memory store responds at once, so a second fold that ran
     // alongside the parked one would write its content before the release.
     let blocking = Arc::new(BlockingStore::new(
@@ -332,14 +336,24 @@ async fn a_metadata_step_waits_for_the_sessions_fold_instead_of_folding_the_tail
     blocking.block_next();
     for index in 0..FILES {
         let seed = u64::try_from(index).expect("a small index");
+        let path = format!("/file-{index}");
         held.put_file(
-            &format!("/file-{index}"),
-            &loonfs_test_support::bytes::incompressible_bytes(seed, FILE_BYTES),
+            &path,
+            &loonfs_test_support::bytes::incompressible_bytes(seed, PUT_BYTES),
         )
         .await
         .expect("publish");
+        held.append_file(
+            &path,
+            &loonfs_test_support::bytes::incompressible_bytes(
+                seed + FILES as u64,
+                FILE_BYTES - PUT_BYTES + 1,
+            ),
+        )
+        .await
+        .expect("append");
     }
-    // The last file brought the tail to the fold trigger and started the
+    // The last append brought the tail to the fold trigger and started the
     // session's fold, which parks at its first content write.
     blocking.wait_until_blocked().await;
     let release = async {

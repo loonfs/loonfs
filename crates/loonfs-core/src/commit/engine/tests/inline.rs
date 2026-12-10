@@ -3,6 +3,7 @@
 mod append;
 mod fold;
 mod gc;
+mod inline_extents;
 mod layouts;
 mod read;
 mod retention;
@@ -103,6 +104,41 @@ fn candidate(commit_id: &str, values: Vec<InlineContent>) -> CommitCandidate {
     )
 }
 
+fn append(path: &str, bytes: &[u8]) -> FilesystemOperation {
+    FilesystemOperation::AppendFile {
+        path: AbsolutePath::parse(path).expect("path"),
+        inline_content: bytes.to_vec(),
+        expected_inode_id: None,
+        expected_revision_no: None,
+    }
+}
+
+fn request(commit_id: &str, operations: Vec<FilesystemOperation>) -> CommitCandidate {
+    CommitCandidate::new(CommitIntent {
+        commit_id: CommitId::parse(commit_id).expect("commit"),
+        actor_id: loonfs_test_support::test_actor(),
+        subject: None,
+        message: None,
+        preconditions: Vec::new(),
+        operations,
+    })
+}
+
+fn copy(source: &str, destination: &str) -> FilesystemOperation {
+    FilesystemOperation::CopyPath {
+        source_path: AbsolutePath::parse(source).expect("source"),
+        destination_path: AbsolutePath::parse(destination).expect("destination"),
+        precondition: Default::default(),
+    }
+}
+
+fn restore(path: &str, source_revision_no: u64) -> FilesystemOperation {
+    FilesystemOperation::RestoreRevision {
+        path: AbsolutePath::parse(path).expect("path"),
+        source_revision_no: RevisionNo(source_revision_no),
+    }
+}
+
 /// Returns `values` under the content IDs that `commit` assigned them, where
 /// the commit's file events refer to `values` in order.
 fn committed_values(commit: &Commit, values: Vec<InlineContent>) -> Vec<InlineContent> {
@@ -158,7 +194,8 @@ async fn publish<S: ObjectStore>(
         .expect("result")
 }
 
-/// Publishes `bytes` inline at `/file-0` and folds it into its object.
+/// Publishes `bytes` inline at `/file-0` and folds it into its object, with
+/// an inline threshold of 0 for that fold.
 async fn folded_file(
     store: &RecordingStore<LocalFsStore>,
     engine: &mut RecordingEngine,
@@ -174,7 +211,7 @@ async fn folded_file(
     .remove(0)
     .content_ref()
     .clone();
-    engine.fold().await.expect("fold");
+    fold_to_objects(engine).await;
     let inode_id = crate::test_support::namespace_store(store, &engine.namespace.namespace_id)
         .load_current_metadata_view()
         .await
@@ -188,6 +225,16 @@ async fn folded_file(
         .expect("entry")
         .inode_id;
     (inode_id, content_ref)
+}
+
+/// Folds the tail of `engine` with an inline threshold of 0, so that the
+/// fold writes every chain with new bytes to an object, and keeps the
+/// engine's threshold for its later folds.
+async fn fold_to_objects(engine: &mut RecordingEngine) -> crate::FoldedWalTail {
+    let threshold = std::mem::replace(&mut engine.namespace.inline_content_threshold_bytes, 0);
+    let folded = engine.fold().await;
+    engine.namespace.inline_content_threshold_bytes = threshold;
+    folded.expect("fold")
 }
 
 /// Commits `whole[offset..]` as the one entry of `content_id`, with a
@@ -223,6 +270,7 @@ async fn commit_piece(
                 &view.metadata_view(),
                 content.as_ref(),
                 &base,
+                crate::storage::tail_content::CombinePolicy::OwnExtents,
             )
             .await
             .expect("base layout"),
@@ -258,6 +306,43 @@ async fn commit_piece(
         .await
         .expect("commit piece");
     content_ref
+}
+
+/// Returns the commit records of the namespace's newest WAL object.
+async fn newest_records(
+    store: &RecordingStore<LocalFsStore>,
+    namespace_id: &NamespaceId,
+) -> Vec<loonfs_types::format::wal::WalCommitPayload> {
+    let key = store
+        .list_prefix(&wal_prefix(namespace_id))
+        .await
+        .expect("list WAL")
+        .pop()
+        .expect("a WAL object");
+    let bytes = store.get(&key, None).await.expect("get").expect("WAL");
+    let wal = decode_wal_object_envelope_zstd(&bytes).expect("decode WAL");
+    wal.payload().records().to_vec()
+}
+
+async fn revision_bytes(
+    store: &RecordingStore<LocalFsStore>,
+    namespace_id: &NamespaceId,
+    path: &str,
+    revision_no: u64,
+) -> Vec<u8> {
+    crate::test_support::namespace_store(store, namespace_id)
+        .load_current_metadata_view()
+        .await
+        .expect("view")
+        .read_file_revision_bytes(
+            path,
+            RevisionNo(revision_no),
+            None,
+            &crate::authorize::ReadAccess::live(crate::authorize::Authorizer::Service),
+        )
+        .await
+        .expect("read")
+        .bytes
 }
 
 async fn read_file(
@@ -520,8 +605,12 @@ async fn invalid_inline_candidates_write_nothing() {
     assert_no_writes(&store);
 }
 
+/// Checks that a replay after a reload rebuilds the tail that publication
+/// built, and that a fold of that tail writes the nonempty values to inline
+/// extents and the empty value to a layout alone, so it sends no content
+/// request, and each value reads its bytes from the fold's manifest.
 #[tokio::test]
-async fn inline_tail_replay_matches_publication_and_materializes_before_metadata() {
+async fn inline_tail_replay_matches_publication_and_folds_to_inline_extents() {
     let (_directory, store, mut engine, context) = setup().await;
     let directory = CommitCandidate::new(CommitIntent::single(
         CommitId::parse("directory").expect("commit"),
@@ -547,6 +636,7 @@ async fn inline_tail_replay_matches_publication_and_materializes_before_metadata
     engine.invalidate_projection();
     let mut last = None;
     let mut values = Vec::new();
+    let names = ["first", "second", "empty"];
     for (name, bytes) in [
         ("first", Bytes::from_static(b"first")),
         ("second", Bytes::from_static(b"second")),
@@ -594,22 +684,59 @@ async fn inline_tail_replay_matches_publication_and_materializes_before_metadata
             let folded = folded.expect("fold inline content");
             assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
             published = Some(folded.response.manifest_no);
-            fold::assert_content_before_metadata(&store, values.len());
-            for value in &values {
-                let key = folded_key(&store, value.content_ref()).await;
+            assert!(
+                store
+                    .snapshot()
+                    .iter()
+                    .all(
+                        |operation| loonfs_objectstore::layout::content_id_of(operation.key())
+                            .is_none()
+                    ),
+                "the fold sends no content request: {:?}",
+                store.snapshot()
+            );
+            for (name, value) in names.iter().zip(&values) {
+                let size = value.content_ref().size_bytes;
+                let layout = crate::test_support::content_layout(
+                    &store,
+                    &engine.namespace.namespace_id,
+                    &value.content_ref().content_id,
+                )
+                .await
+                .expect("the fold writes a layout");
+                if size == 0 {
+                    assert_eq!(
+                        (layout.extents.len(), layout.inline_extent_bytes),
+                        (1, 0),
+                        "{name}"
+                    );
+                    assert_eq!(
+                        layout.extents[0].object,
+                        loonfs_types::ExtentObject::Whole {}
+                    );
+                } else {
+                    assert_eq!(
+                        (layout.extents.len(), layout.inline_extent_bytes),
+                        (0, size),
+                        "{name}"
+                    );
+                }
                 assert_eq!(
-                    store
-                        .get(&key, None)
-                        .await
-                        .expect("get content")
-                        .expect("content"),
-                    value.bytes().as_ref()
+                    revision_bytes(
+                        &store,
+                        &engine.namespace.namespace_id,
+                        &format!("/{name}-0"),
+                        1
+                    )
+                    .await,
+                    value.bytes().as_ref(),
+                    "{name}"
                 );
             }
         } else {
             // The session's next fold starts from its position, which the
             // first fold's manifest already covers, so it writes nothing: no
-            // content object, no segment and no manifest.
+            // inline extent, no segment and no manifest.
             let folded = folded.expect("the second fold");
             assert_eq!(folded.response.outcome, FoldWalOutcome::AlreadyCurrent);
             assert_eq!(store.counts().puts, 0);

@@ -2,10 +2,11 @@
 //! reorganizations that it runs while builds are due, and the index reads
 //! of its build steps while a writer keeps committing.
 
-use crate::common::{control, writable_namespace, GrepHost};
+use crate::common::{control, share_writer, writable_namespace, GrepHost};
 use loonfs::publish::{CommitIntent, FilesystemOperation};
 use loonfs::{
-    CommitId, DestinationBehavior, Namespace, PutFileOptions, SharedObjectStore, Writable,
+    CommitId, DestinationBehavior, InlineContentPolicy, LoonFs, Namespace, PutFileOptions,
+    SharedObjectStore, Writable,
 };
 use loonfs_grep::entry::{grep_extension_name, GrepIndexStatus};
 use loonfs_grep::{
@@ -21,6 +22,38 @@ use std::assert_matches;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tempfile::TempDir;
+
+/// Creates `namespace_id` through a writer that uploads every file to a
+/// content object, which becomes the shared writer of `store`, and returns
+/// the namespace.
+async fn uploading_namespace(
+    store: &SharedObjectStore,
+    namespace_id: &NamespaceId,
+) -> Namespace<Writable> {
+    let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("grep-uploading-writer"))
+        .config(loonfs::RuntimeConfig {
+            min_publish_interval_ms: 0,
+            inline_content: InlineContentPolicy {
+                inline_content_threshold_bytes: 0,
+                ..InlineContentPolicy::default()
+            },
+            ..loonfs::RuntimeConfig::default()
+        })
+        .build()
+        .await
+        .expect("build the uploading writer")
+        .with_actor(loonfs_test_support::test_actor());
+    share_writer(store, &writer);
+    writer
+        .create_namespace(namespace_id)
+        .await
+        .expect("create namespace");
+    writer
+        .open_namespace(namespace_id)
+        .await
+        .expect("open namespace")
+}
 
 /// The level of a base run in grep's entry.
 const BASE_LEVEL: u32 = 1;
@@ -38,6 +71,16 @@ struct StepsFixture {
 
 impl StepsFixture {
     async fn new(name: &str) -> Self {
+        Self::build(name, false).await
+    }
+
+    /// Returns a fixture whose writer uploads every file to a content object,
+    /// so that a copy of a file keeps the file's content value.
+    async fn uploading(name: &str) -> Self {
+        Self::build(name, true).await
+    }
+
+    async fn build(name: &str, uploads: bool) -> Self {
         let directory = tempfile::tempdir().expect("tempdir");
         let namespace_id = namespace_id(name);
         let segment_reads = Arc::new(RecordingStore::new(
@@ -48,7 +91,11 @@ impl StepsFixture {
             )),
         ));
         let store: SharedObjectStore = segment_reads.clone();
-        let (_writer, namespace) = writable_namespace(&store, &namespace_id).await;
+        let namespace = if uploads {
+            uploading_namespace(&store, &namespace_id).await
+        } else {
+            writable_namespace(&store, &namespace_id).await.1
+        };
         let host = GrepHost::new(&store).await;
         Self {
             _directory: directory,
@@ -99,7 +146,8 @@ impl StepsFixture {
     }
 
     /// Copies the `count` files under `/dir-000/` to `/copy-{copy}/` in one
-    /// commit. A copy keeps its source's content value.
+    /// commit. A copy keeps its source's content value when the source is in
+    /// a content object, as in an [`Self::uploading`] fixture.
     async fn copy_files(&self, copy: usize, count: usize) {
         let mut operations = vec![FilesystemOperation::CreateDirectory {
             path: AbsolutePath::parse(format!("/copy-{copy}")).expect("path"),
@@ -262,7 +310,7 @@ async fn build_step_index_reads_stay_bounded_while_a_writer_keeps_committing() {
 /// the same runs read each `texts` block of those runs from the store once.
 #[tokio::test]
 async fn two_build_steps_over_the_same_runs_read_each_texts_block_once() {
-    let fixture = StepsFixture::new("worker-block-cache").await;
+    let fixture = StepsFixture::uploading("worker-block-cache").await;
     fixture.commit_files(0, 64).await;
     fixture
         .host

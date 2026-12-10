@@ -21,12 +21,18 @@ use std::sync::Arc;
 /// The number of files that the fork writes, each stored inline in the
 /// fork's WAL tail.
 const FILES: usize = 8;
-/// The size of each file, in bytes.
-const FILE_BYTES: usize = 1024;
+/// The size of each of a file's two writes, a put and an append, in bytes.
+/// Each write is inline, and together they pass the inline threshold, so the
+/// fold that covers both writes the file to a content object.
+const FILE_BYTES: usize = 40 * 1024;
+const _: () = assert!(
+    FILE_BYTES <= loonfs_core::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES
+        && 2 * FILE_BYTES > loonfs_core::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES
+);
 /// The WAL objects that make a session's fold due: the session's claim
-/// writes a fence, so the last of the fork's [`FILES`] files brings the tail
-/// to the fold trigger.
-const FOLD_AT_WAL_OBJECTS: NonZeroU64 = NonZeroU64::new(FILES as u64 + 1).unwrap();
+/// writes a fence, so the last write of the fork's [`FILES`] files brings
+/// the tail to the fold trigger.
+const FOLD_AT_WAL_OBJECTS: NonZeroU64 = NonZeroU64::new(2 * FILES as u64 + 1).unwrap();
 
 type Store = RecordingStore<Arc<BlockingStore<MemoryStore>>>;
 
@@ -95,14 +101,20 @@ async fn family() -> Family {
 }
 
 impl Family {
-    /// Writes `files` distinct files in the fork, each inline.
+    /// Writes `files` distinct files in the fork, each a put and an append
+    /// of [`FILE_BYTES`] inline.
     async fn write_fork(&self, files: usize) {
         for index in 0..files {
             let fill = b'a' + u8::try_from(index).expect("a small index");
+            let path = format!("/fork-{index}.txt");
             self.fork
-                .put_file(&format!("/fork-{index}.txt"), &[fill; FILE_BYTES])
+                .put_file(&path, &[fill; FILE_BYTES])
                 .await
                 .expect("write in the fork");
+            self.fork
+                .append_file(&path, &[fill; FILE_BYTES])
+                .await
+                .expect("append in the fork");
         }
     }
 

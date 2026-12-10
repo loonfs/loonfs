@@ -170,7 +170,7 @@ fn local_store(root: &Path) -> SharedObjectStore {
 async fn same_shape_store(
     store: &SharedObjectStore,
     cache: &MetadataCache,
-    bytes: &'static [u8],
+    bytes: &[u8],
 ) -> LoonFs<Writable> {
     let writer = LoonFs::builder_with_store(Arc::clone(store), crate::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("same-shape-writer"))
@@ -725,7 +725,10 @@ fn object_gets(operations: &[RecordedOperation], family: DurableObjectFamily) ->
 /// to the store.
 #[tokio::test]
 async fn small_content_objects_are_read_from_the_store_once() {
-    for (size, content_gets) in [(1024, 1), (2 * 1024 * 1024, 2)] {
+    // A file over the inline threshold is uploaded to a content object,
+    // which the fold leaves as it is.
+    let small = 2 * loonfs_core::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES;
+    for (size, content_gets) in [(small, 1), (2 * 1024 * 1024, 2)] {
         for read in ["buffered", "stream"] {
             let (writer, store, _root) = recorded_writer(MetadataCache::default()).await;
             let namespace = writer
@@ -734,7 +737,6 @@ async fn small_content_objects_are_read_from_the_store_once() {
                 .expect("open namespace");
             let bytes = vec![7; size];
             namespace.put_file(FOLDED, &bytes).await.expect("put file");
-            // A fold writes inline bytes to a content object.
             writer
                 .open_namespace(&demo())
                 .await
@@ -776,14 +778,16 @@ async fn runtimes_over_one_store_share_content_objects() {
     ));
     let store: SharedObjectStore = recording.clone();
     // The writer reads through a cache of its own, so the first reader
-    // starts cold.
-    same_shape_store(&store, &MetadataCache::default(), b"file").await;
+    // starts cold. The file is over the inline threshold, so each put
+    // uploads it to a content object.
+    let bytes = vec![b'f'; 2 * loonfs_core::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES];
+    same_shape_store(&store, &MetadataCache::default(), &bytes).await;
     let cache = MetadataCache::default();
     let (first, second) = (reader(&store, &cache).await, reader(&store, &cache).await);
     let mut content_gets_by_runtime = Vec::new();
     for runtime in [&first, &second] {
         recording.reset();
-        assert_reads(runtime, b"file").await;
+        assert_reads(runtime, &bytes).await;
         content_gets_by_runtime.push(object_gets(
             &recording.take(),
             DurableObjectFamily::ContentBlob,

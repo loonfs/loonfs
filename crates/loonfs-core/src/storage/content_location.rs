@@ -23,6 +23,13 @@ use loonfs_types::{
 #[async_trait::async_trait]
 pub(crate) trait LayoutLookup: Sync {
     async fn content_layout(&self, content_id: &ContentId) -> Result<Option<ContentLayoutRecord>>;
+
+    /// Returns the greatest layout row of `content_id` in the segments of
+    /// the view's basis, leaving out the layouts of the WAL tail.
+    async fn basis_content_layout(
+        &self,
+        content_id: &ContentId,
+    ) -> Result<Option<ContentLayoutRecord>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +83,10 @@ struct LocatedInlineExtent {
 pub struct ContentLocation {
     object_key: String,
     pub(crate) extents: Vec<LocatedExtent>,
+    /// The bytes that the location's cut, at the first piece's offset or at
+    /// the reference's size, removes from the end of the last extent, which
+    /// the layout row records for that extent.
+    pub(crate) last_extent_cut_bytes: u64,
     /// The part of the layout's inline extent that the reference reads, after
     /// the extents, or `None` when the reference reads no inline extent.
     inline_extent: Option<LocatedInlineExtent>,
@@ -129,6 +140,7 @@ impl ContentLocation {
         let mut extents = Vec::new();
         let mut inline_extent = None;
         let mut creator_namespace_id = None;
+        let mut last_extent_cut_bytes = 0;
         if end > 0 {
             let row = lookup
                 .content_layout(&content_ref.content_id)
@@ -152,7 +164,9 @@ impl ContentLocation {
                     break;
                 }
                 let object_key = extent_object_key(pool_id, &extent);
+                let recorded_length = extent.length;
                 extent.length = extent.length.min(remaining);
+                last_extent_cut_bytes = recorded_length - extent.length;
                 remaining -= extent.length;
                 extents.push(LocatedExtent { object_key, extent });
             }
@@ -172,6 +186,7 @@ impl ContentLocation {
         Ok(Self {
             object_key,
             extents,
+            last_extent_cut_bytes,
             inline_extent,
             pieces,
             creator_namespace_id,
@@ -196,6 +211,7 @@ impl ContentLocation {
                     length: content_ref.size_bytes,
                 },
             }],
+            last_extent_cut_bytes: 0,
             object_key,
             pieces: Vec::new(),
             creator_namespace_id: None,
@@ -207,6 +223,18 @@ impl ContentLocation {
     }
     pub(crate) fn has_pieces(&self) -> bool {
         !self.pieces.is_empty()
+    }
+    /// Returns whether the location reads part of the layout's inline extent.
+    pub(crate) fn has_inline_extent(&self) -> bool {
+        self.inline_extent.is_some()
+    }
+    /// Removes the part of the layout's inline extent that the location reads,
+    /// and returns its bytes, or `None` when the location reads no inline
+    /// extent.
+    pub(crate) fn take_inline_extent(&mut self) -> Option<Bytes> {
+        self.inline_extent
+            .take()
+            .map(|inline_extent| inline_extent.bytes)
     }
     /// Returns whether the location reads no folded bytes: no object and no
     /// inline extent.

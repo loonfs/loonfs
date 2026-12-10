@@ -4,7 +4,8 @@
 use crate::trace::TraceMode;
 use crate::RetentionWindow;
 use loonfs_core::limits::{
-    DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES, MAX_TAIL_COMMIT_AGE_MS, READ_REVALIDATION_BOUND_MS,
+    DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES, DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,
+    MAX_TAIL_COMMIT_AGE_MS, READ_REVALIDATION_BOUND_MS,
 };
 use loonfs_types::config::ConfigFieldError;
 use serde::{Deserialize, Serialize};
@@ -88,9 +89,11 @@ impl Default for PublicationPolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InlineContentPolicy {
-    /// Largest content prepared inline; defaults to 64 KiB. With a
-    /// threshold of 0, LoonFS uploads every nonempty file, and appended
-    /// bytes stay in the WAL until a fold.
+    /// Largest content prepared inline, and the most of a chain's bytes that
+    /// a fold keeps in the chain's layout row before it writes them to an
+    /// object; defaults to 64 KiB. With a threshold of 0, LoonFS uploads every
+    /// nonempty file, appended bytes stay in the WAL until a fold, and a fold
+    /// writes every chain's new bytes to an object.
     pub inline_content_threshold_bytes: usize,
     /// Inline bytes at which the publisher stops adding commits to a batch's
     /// WAL object; defaults to 1 MiB.
@@ -108,7 +111,7 @@ pub struct InlineContentPolicy {
 impl Default for InlineContentPolicy {
     fn default() -> Self {
         Self {
-            inline_content_threshold_bytes: 64 * 1024,
+            inline_content_threshold_bytes: DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,
             inline_content_wal_object_budget_bytes: 1024 * 1024,
             inline_content_tail_limit_bytes: DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
         }

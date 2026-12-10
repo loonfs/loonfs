@@ -1,0 +1,750 @@
+//! Copies, restores, appends, merges, and direct downloads of chains whose
+//! layouts end in an inline extent, each of which writes the inline extent's
+//! bytes to one span object, because a commit's layout never has an inline
+//! extent.
+
+use super::*;
+use crate::authorize::{Authorizer, ReadAccess};
+use crate::storage::content_location::extent_object_key;
+use crate::{MergeAllowance, MergeRequest, NamespaceWriterEngine, ObjectRange};
+use loonfs_objectstore::keys::content_blob;
+use loonfs_objectstore::layout::content_id_of;
+use loonfs_test_support::stores::{write_keys, FailStore, InjectedError, OperationKind};
+use std::num::NonZeroUsize;
+
+/// The layouts that real folds give a file's chain in the tests (see
+/// [`split_file`]): how many of the file's bytes a fold writes to an object
+/// before a later fold writes the rest to an inline extent, where 0 means that
+/// one fold writes the whole file to an inline extent. The object is more than
+/// twice as long as the inline extent in every test, so a write of the inline
+/// extent keeps the object by the doubling rule.
+const SPLITS: [(&str, u64); 2] = [
+    ("inline extent alone", 0),
+    ("object then inline extent", 22),
+];
+
+impl InlineFile {
+    /// Returns the same file in `namespace_id`, a fork of the file's
+    /// namespace.
+    fn in_fork(&self, namespace_id: &NamespaceId) -> InlineFile {
+        InlineFile {
+            directory: Arc::clone(&self.directory),
+            store: Arc::clone(&self.store),
+            namespace_id: namespace_id.clone(),
+            path: self.path.clone(),
+            inode_id: self.inode_id,
+            content_ref: self.content_ref.clone(),
+            bytes: self.bytes.clone(),
+            revision_no: self.revision_no,
+            folded: self.folded.clone(),
+            head_seq: self.head_seq,
+        }
+    }
+
+    /// Commits `operation` in the file's namespace through `engine`.
+    async fn commit(
+        &self,
+        engine: &mut RecordingEngine,
+        commit_id: &str,
+        operation: FilesystemOperation,
+    ) {
+        publish(
+            engine,
+            &crate::test_support::writer_at("writer", 1_000),
+            request(commit_id, vec![operation]),
+        )
+        .await
+        .expect(commit_id);
+    }
+
+    /// Returns revision `revision_no` of `path` in the file's namespace.
+    async fn revision(&self, path: &str, revision_no: u64) -> Vec<u8> {
+        revision_bytes(&self.store, &self.namespace_id, path, revision_no).await
+    }
+
+    /// Returns the keys of the content objects that requests wrote since the
+    /// store's last reset.
+    fn written_content_keys(&self) -> Vec<String> {
+        write_keys(&self.store.snapshot(), &KeyPredicate::any())
+            .into_iter()
+            .filter(|key| content_id_of(key).is_some())
+            .collect()
+    }
+
+    /// Returns the chain and the layout of each file revision delta in the
+    /// newest WAL object of the file's namespace.
+    async fn newest_layouts(&self) -> Vec<(ContentId, Option<ContentLayout>)> {
+        newest_records(&self.store, &self.namespace_id)
+            .await
+            .into_iter()
+            .flat_map(|record| record.deltas)
+            .filter_map(|delta| match delta.delta {
+                WalDelta::AppendFileRevision {
+                    content_ref,
+                    layout,
+                    ..
+                } => Some((content_ref.content_id, layout)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Checks that the store's one content write since its last reset is a
+    /// span object of the file's chain that stores `bytes`, and that
+    /// `written`, a layout that an operation built, lists the object extents
+    /// of `layout` followed by that object, with `creator_namespace_id` as
+    /// the creator.
+    async fn assert_one_object(
+        &self,
+        layout: &ContentLayout,
+        written: &ContentLayout,
+        creator_namespace_id: &NamespaceId,
+        bytes: &[u8],
+    ) {
+        let keys = self.written_content_keys();
+        assert_eq!(keys.len(), 1, "expected one content write, got {keys:?}");
+        self.assert_chain_object(layout, written, creator_namespace_id, bytes)
+            .await;
+    }
+
+    /// Checks that the store's content writes since its last reset include
+    /// one write of the file's chain, a span object that stores `bytes`,
+    /// and that `written` lists the object extents of `layout` followed by
+    /// that object, as [`Self::assert_one_object`] does.
+    async fn assert_chain_object(
+        &self,
+        layout: &ContentLayout,
+        written: &ContentLayout,
+        creator_namespace_id: &NamespaceId,
+        bytes: &[u8],
+    ) {
+        let pool_id =
+            crate::test_support::load_pool_id(self.store.inner(), &self.namespace_id).await;
+        let chain_key = content_blob(&pool_id, &self.content_ref.content_id);
+        let keys: Vec<_> = self
+            .written_content_keys()
+            .into_iter()
+            .filter(|key| key.starts_with(&chain_key))
+            .collect();
+        let [key] = keys.as_slice() else {
+            panic!("expected one content write of the chain, got {keys:?}");
+        };
+        assert!(key.starts_with(&format!("{chain_key}-")), "{key}");
+        assert_eq!(
+            self.store
+                .get(key, None)
+                .await
+                .expect("get the object")
+                .expect("the object")
+                .as_ref(),
+            bytes
+        );
+        let (last, object) = written.extents.split_last().expect("an extent");
+        assert_eq!(extent_object_key(&pool_id, last), *key);
+        assert_eq!(
+            (last.content_id.clone(), last.offset, last.length),
+            (self.content_ref.content_id.clone(), 0, bytes.len() as u64)
+        );
+        assert_eq!(object, layout.extents.as_slice());
+        assert_eq!(written.inline_extent_bytes, 0);
+        assert_eq!(written.creator_namespace_id, *creator_namespace_id);
+    }
+
+    /// Merges every commit of the fork `fork` into the file's namespace, as
+    /// a runtime plans and commits a merge.
+    async fn merge(&self, fork: &NamespaceId) {
+        let writer = |namespace_id: &NamespaceId| {
+            NamespaceWriterEngine::writer(
+                crate::test_support::namespace_store(Arc::clone(&self.store), namespace_id),
+                WriterId::parse("writer").expect("writer"),
+            )
+        };
+        let request = MergeRequest {
+            source_namespace_id: fork.clone(),
+            through_seq: None,
+            after_seq: None,
+            commit_id: CommitId::parse("merge").expect("commit"),
+            actor_id: loonfs_test_support::test_actor(),
+            message: None,
+        };
+        let plan = writer(&self.namespace_id)
+            .plan_merge(
+                &self.context().await,
+                &writer(fork),
+                &crate::test_support::read_context(&self.store, fork).await,
+                &request,
+                1_000,
+                MergeAllowance::unshared(NonZeroUsize::MAX, 3),
+            )
+            .await
+            .expect("plan the merge");
+        publish(
+            &mut self.commit_engine().await,
+            &crate::test_support::writer_at("writer", 1_000),
+            plan.into_candidate().expect("a merge without conflicts"),
+        )
+        .await
+        .expect("merge");
+    }
+}
+
+/// Checks that a copy of a file whose layout ends in an inline extent, alone
+/// or after an object extent, and whose reference needs no pending pieces,
+/// writes the inline
+/// extent's bytes to one span object, and that the chain's later copy, the
+/// creator's append to the chain's newest revision, and a restore write
+/// none: the copy's layout, which is as long as the inline extent's layout and
+/// newer, is the chain's greatest layout. Every revision reads its bytes
+/// before and after a fold.
+#[tokio::test]
+async fn a_copy_writes_the_inline_extent_to_one_object_that_later_writes_use() {
+    for (case, split) in SPLITS {
+        let (file, layout) = split_file(b"a file whose last bytes are rows", split).await;
+        let revision_no = file.revision_no.0;
+        let mut engine = file.commit_engine().await;
+        file.store.reset();
+        file.commit(&mut engine, "copy", copy(&file.path, "/copy"))
+            .await;
+        let layouts = file.newest_layouts().await;
+        let [(_, Some(written))] = layouts.as_slice() else {
+            panic!("{case}: expected one layout, got {layouts:?}");
+        };
+        file.assert_one_object(
+            &layout,
+            written,
+            &file.namespace_id,
+            &file.bytes[usize_from_u64(split)..],
+        )
+        .await;
+        let written = written.clone();
+        for (commit_id, operation, expected) in [
+            ("copy-again", copy(&file.path, "/again"), Some(&written)),
+            ("append", append(&file.path, b"!"), None),
+            ("restore", restore(&file.path, revision_no), Some(&written)),
+        ] {
+            file.store.reset();
+            file.commit(&mut engine, commit_id, operation).await;
+            assert_eq!(
+                file.written_content_keys(),
+                Vec::<String>::new(),
+                "{case}: {commit_id}"
+            );
+            assert_eq!(
+                file.newest_layouts().await,
+                [(file.content_ref.content_id.clone(), expected.cloned())],
+                "{case}: {commit_id}"
+            );
+        }
+        let appended = [file.bytes.as_slice(), b"!"].concat();
+        for folded in [false, true] {
+            if folded {
+                engine.fold().await.expect("fold");
+            }
+            for (path, revision_no, expected) in [
+                ("/copy", 1, &file.bytes),
+                ("/again", 1, &file.bytes),
+                (file.path.as_str(), revision_no + 1, &appended),
+                (file.path.as_str(), revision_no + 2, &file.bytes),
+            ] {
+                assert_eq!(
+                    file.revision(path, revision_no).await,
+                    *expected,
+                    "{case}: {path} revision {revision_no}, folded: {folded}"
+                );
+            }
+        }
+    }
+}
+
+/// Checks that a copy of a file, whose chain's layout is an own extent
+/// followed by an inline extent and the creator's appended piece, keeps the
+/// own extent as the layout row records it, wherever it starts in its
+/// object, and writes the inline extent's bytes and the piece to the new
+/// object. The extent takes the first 13 bytes of an object whose later
+/// bytes are the inline extent's, or 2 bytes from offset 2 of a 4-byte object.
+/// Each copy's layout is valid and reads the file's bytes.
+#[tokio::test]
+async fn a_copy_keeps_a_last_own_extent_as_its_layout_row_records_it() {
+    for case in ["from the start", "from offset 2"] {
+        let file = inline_file(if case == "from the start" {
+            &b"an object that the rows repeat"[..]
+        } else {
+            b"abcd"
+        })
+        .await;
+        let size = file.bytes.len() as u64;
+        let (object, inline_start, expected) = if case == "from the start" {
+            (
+                file.object_prefix(13),
+                13,
+                (
+                    vec![file.object_prefix(13)],
+                    [file.part(13, size), b"!"].concat(),
+                ),
+            )
+        } else {
+            let object = file.span_object_of(b"xyab", 2, 2).await;
+            (object.clone(), 2, (vec![object], b"cd!".to_vec()))
+        };
+        file.publish_runs(vec![vec![file.layout(vec![object], size - inline_start)]])
+            .await;
+        let mut engine = file.commit_engine().await;
+        file.commit(&mut engine, "append", append(&file.path, b"!"))
+            .await;
+        file.store.reset();
+        file.commit(&mut engine, "copy", copy(&file.path, "/copy"))
+            .await;
+        let layouts = file.newest_layouts().await;
+        let [(_, Some(written))] = layouts.as_slice() else {
+            panic!("{case}: expected one layout, got {layouts:?}");
+        };
+        let (extents, object_bytes) = expected;
+        let before = ContentLayout {
+            creator_namespace_id: file.namespace_id.clone(),
+            extents,
+            inline_extent_bytes: 0,
+        };
+        file.assert_one_object(&before, written, &file.namespace_id, &object_bytes)
+            .await;
+        written.validate(size + 1).expect(case);
+        let appended = [file.bytes.as_slice(), b"!"].concat();
+        for folded in [false, true] {
+            if folded {
+                engine.fold().await.expect("fold");
+            }
+            assert_eq!(
+                file.revision("/copy", 1).await,
+                appended,
+                "{case}, folded: {folded}"
+            );
+        }
+    }
+}
+
+/// Checks that a fold never makes a last own extent longer than the layout
+/// row records it. The layout row takes the first bytes of a 150-byte span
+/// object whose later bytes are stale, as a layout row can after a merge
+/// brings a reference shorter than the object, and the creator appends 50
+/// other bytes in place. The fold runs with an inline threshold of 0, so
+/// that it takes the object case, and writes the bytes after the extent,
+/// the inline extent's and then the piece's, to a new object. The new layout
+/// is valid, and a whole read and ranged reads return the new bytes.
+#[tokio::test]
+async fn a_fold_keeps_a_last_own_extent_that_its_layout_row_cuts() {
+    for (case, recorded) in [("pieces alone", 100), ("inline extent then a piece", 60)] {
+        let bytes: Vec<u8> = (0..100_u8).collect();
+        let file = inline_file(&bytes).await;
+        let stale = vec![0xee; 150 - recorded];
+        let appended = [0xaa; 50];
+        let object = file
+            .span_object_of(&[&bytes[..recorded], &stale].concat(), 0, recorded as u64)
+            .await;
+        file.publish_runs(vec![vec![
+            file.layout(vec![object.clone()], 100 - recorded as u64)
+        ]])
+        .await;
+        let mut engine = file.commit_engine().await;
+        file.commit(&mut engine, "append", append(&file.path, &appended))
+            .await;
+        engine.namespace.inline_content_threshold_bytes = 0;
+        file.store.reset();
+        engine.fold().await.expect("fold");
+        let layout = file.greatest_layout().await;
+        let before = ContentLayout {
+            creator_namespace_id: file.namespace_id.clone(),
+            extents: vec![object],
+            inline_extent_bytes: 0,
+        };
+        file.assert_one_object(
+            &before,
+            &layout,
+            &file.namespace_id,
+            &[&bytes[recorded..], &appended[..]].concat(),
+        )
+        .await;
+        layout.validate(150).expect(case);
+        let whole = [bytes.as_slice(), &appended].concat();
+        assert_eq!(file.revision(&file.path, 2).await, whole, "{case}");
+        for (start, end) in [(90, 150), (100, 150), (149, 150)] {
+            assert_eq!(
+                file.read_range(start, end).await.expect("ranged read"),
+                &whole[usize_from_u64(start)..usize_from_u64(end)],
+                "{case}: {start}..{end}"
+            );
+        }
+    }
+}
+
+/// Checks that a copy of a file whose layout is an object extent and an inline
+/// extent, and whose reference needs pending pieces, writes the inline
+/// extent's bytes followed by the pieces to one span object, whose extent
+/// takes the inline extent's place, and that both files read their bytes
+/// before and after a fold. The object is more than twice as long as the
+/// inline extent and the pieces, so the write keeps it by the doubling rule.
+#[tokio::test]
+async fn a_copy_that_needs_pieces_writes_the_inline_extent_and_the_pieces_to_one_object() {
+    let (file, layout) = split_file(b"an object, then rows, then pieces", 26).await;
+    let mut engine = file.commit_engine().await;
+    file.commit(&mut engine, "append", append(&file.path, b" more"))
+        .await;
+    file.store.reset();
+    file.commit(&mut engine, "copy", copy(&file.path, "/copy"))
+        .await;
+    let appended = [file.bytes.as_slice(), b" more"].concat();
+    let layouts = file.newest_layouts().await;
+    let [(_, Some(written))] = layouts.as_slice() else {
+        panic!("expected one layout, got {layouts:?}");
+    };
+    file.assert_one_object(&layout, written, &file.namespace_id, &appended[26..])
+        .await;
+    let revision_no = file.revision_no.0;
+    for folded in [false, true] {
+        if folded {
+            engine.fold().await.expect("fold");
+        }
+        for (path, revision_no, expected) in [
+            ("/copy", 1, &appended),
+            (file.path.as_str(), revision_no + 1, &appended),
+            (file.path.as_str(), revision_no, &file.bytes),
+        ] {
+            assert_eq!(
+                file.revision(path, revision_no).await,
+                *expected,
+                "{path} revision {revision_no}, folded: {folded}"
+            );
+        }
+    }
+}
+
+/// Checks that an append to a revision shorter than its chain's layout,
+/// which starts a new chain, writes the base's cut inline extent to one span
+/// object of the base's chain, that the new chain's layout lists that object
+/// in place of the inline extent, and that the new and the base revisions read
+/// their bytes. The test writes the chain's layout row by hand, because
+/// a layout that is longer than the path's current revision, with no later
+/// write of the path in between, is a state that no fold writes. The layout
+/// is one inline extent, or an inline extent after the folded object's first 13
+/// bytes.
+#[tokio::test]
+async fn an_append_that_starts_a_new_chain_writes_the_bases_inline_extent_to_an_object() {
+    for (case, split) in [
+        ("inline extent alone", 0),
+        ("object then inline extent", 13),
+    ] {
+        let file = inline_file(b"a revision that ends in rows").await;
+        let longer = [file.bytes.as_slice(), b" and that the layout covers"].concat();
+        let extents = if split == 0 {
+            Vec::new()
+        } else {
+            vec![file.object_prefix(split)]
+        };
+        let start = usize_from_u64(split);
+        file.publish_runs(vec![vec![
+            file.layout_with_inline_extent(extents.clone(), &longer[start..])
+        ]])
+        .await;
+        let mut engine = file.commit_engine().await;
+        file.store.reset();
+        file.commit(&mut engine, "append", append(&file.path, b"?"))
+            .await;
+        let layouts = file.newest_layouts().await;
+        let [(content_id, Some(written))] = layouts.as_slice() else {
+            panic!("{case}: expected one layout, got {layouts:?}");
+        };
+        assert_ne!(*content_id, file.content_ref.content_id, "{case}");
+        let base = ContentLayout {
+            creator_namespace_id: file.namespace_id.clone(),
+            extents,
+            inline_extent_bytes: 0,
+        };
+        file.assert_one_object(&base, written, &file.namespace_id, &file.bytes[start..])
+            .await;
+        for folded in [false, true] {
+            if folded {
+                engine.fold().await.expect("fold");
+            }
+            for (revision_no, suffix) in [(2, &b"?"[..]), (1, b"")] {
+                assert_eq!(
+                    file.revision(&file.path, revision_no).await,
+                    [file.bytes.as_slice(), suffix].concat(),
+                    "{case}: revision {revision_no}, folded: {folded}"
+                );
+            }
+        }
+    }
+}
+
+/// Checks that a fork's append to a file that it inherited, whose layout
+/// ends in an inline extent, writes the inline extent to one span object of the
+/// base's chain, and that the fork's new revision and the source's file read
+/// their bytes.
+#[tokio::test]
+async fn a_forks_append_to_an_inherited_file_writes_the_inline_extent_to_an_object_of_the_base() {
+    let (file, layout) = split_file(b"a fork appends to rows that it inherited", 13).await;
+    let revision_no = file.revision_no.0;
+    let target = NamespaceId::parse("inline-fork").expect("fork id");
+    file.fork(&target).await;
+    let fork = file.in_fork(&target);
+    let mut engine = fork.commit_engine().await;
+    fork.store.reset();
+    fork.commit(&mut engine, "append", append(&fork.path, b"?"))
+        .await;
+    let layouts = fork.newest_layouts().await;
+    let [(_, Some(written))] = layouts.as_slice() else {
+        panic!("expected one layout, got {layouts:?}");
+    };
+    fork.assert_one_object(&layout, written, &target, &fork.bytes[13..])
+        .await;
+    for folded in [false, true] {
+        if folded {
+            engine.fold().await.expect("fold");
+        }
+        assert_eq!(
+            fork.revision(&fork.path, revision_no + 1).await,
+            [fork.bytes.as_slice(), b"?"].concat(),
+            "folded: {folded}"
+        );
+        assert_eq!(file.revision(&file.path, revision_no).await, file.bytes);
+    }
+}
+
+/// Checks that a merge writes, for a chain whose layout in the fork ends in
+/// an inline extent, one span object with the inline extent's bytes followed by
+/// the fork's pending pieces that the merged reference needs, that the merge
+/// commit decodes with no inline extent in its layouts, and that the merged
+/// file reads its bytes.
+#[tokio::test]
+async fn a_merge_writes_an_inline_extent_and_its_pieces_to_one_object() {
+    for pieces in [&b""[..], b" and pieces"] {
+        let main = inline_file(b"main").await;
+        let target = NamespaceId::parse("inline-fork").expect("fork id");
+        main.fork(&target).await;
+        let forked = InlineFile::folded(
+            Arc::clone(&main.directory),
+            Arc::clone(&main.store),
+            &mut commit_engine(&main.store, &target).await,
+            &crate::test_support::writer_at("writer", 1_000),
+            ("forked", b"a file that the fork created"),
+            FoldTo::InlineExtent,
+        )
+        .await;
+        let layout = forked.greatest_layout().await;
+        let mut merged = forked.bytes.clone();
+        if !pieces.is_empty() {
+            forked
+                .commit(
+                    &mut forked.commit_engine().await,
+                    "append",
+                    append(&forked.path, pieces),
+                )
+                .await;
+            merged.extend_from_slice(pieces);
+        }
+        main.store.reset();
+        main.merge(&target).await;
+        let records = newest_records(&main.store, &main.namespace_id).await;
+        assert!(
+            records.iter().all(|record| record.merge.is_some()),
+            "{records:?}"
+        );
+        let layouts = main.newest_layouts().await;
+        assert!(
+            layouts.iter().all(|(_, layout)| layout
+                .as_ref()
+                .is_some_and(|layout| layout.inline_extent_bytes == 0)),
+            "{layouts:?}"
+        );
+        let written = layouts
+            .iter()
+            .find_map(|(content_id, layout)| {
+                (*content_id == forked.content_ref.content_id).then_some(layout.as_ref())
+            })
+            .flatten()
+            .expect("the merged file's layout");
+        // The merge also writes the fork's later file, whose bytes a fold
+        // wrote to an inline extent, to an object of that file's chain.
+        let keys = main.written_content_keys();
+        let chains: BTreeSet<_> = keys.iter().filter_map(|key| content_id_of(key)).collect();
+        assert_eq!((keys.len(), chains.len()), (2, 2), "{keys:?}");
+        forked
+            .assert_chain_object(&layout, written, &target, &merged)
+            .await;
+        assert_eq!(
+            main.engine()
+                .read_file(&forked.path, &main.context().await, None)
+                .await
+                .expect("read the merged file")
+                .bytes,
+            merged,
+            "pieces: {pieces:?}"
+        );
+    }
+}
+
+/// Checks that a direct download of a file whose layout ends in an inline
+/// extent writes the inline extent's bytes to one span object, signs ranges
+/// that cover the whole file with that object's range last, and returns
+/// `content_not_materialized` from a store that refuses content writes.
+#[tokio::test]
+async fn a_download_writes_the_inline_extent_to_one_object() {
+    for (case, split) in SPLITS {
+        let (file, layout) = split_file(b"a download of a file in rows", split).await;
+        let size = file.bytes.len() as u64;
+        let access = ReadAccess::live(Authorizer::Service);
+        let content_writes = crate::test_support::content_writes();
+        let namespace = crate::test_support::namespace_store(&file.store, &file.namespace_id);
+        let view = namespace.load_current_metadata_view().await.expect("view");
+        file.store.reset();
+        let target = view
+            .direct_download_target(&file.path, None, 0, &access, &content_writes)
+            .await
+            .expect(case);
+        let keys = file.written_content_keys();
+        let [key] = keys.as_slice() else {
+            panic!("{case}: expected one content write, got {keys:?}");
+        };
+        assert_eq!(
+            file.store
+                .get(key, None)
+                .await
+                .expect("get the object")
+                .expect("the object")
+                .as_ref(),
+            &file.bytes[usize_from_u64(split)..],
+            "{case}"
+        );
+        let pool_id = pool_id(&file.store).await;
+        let mut expected: Vec<_> = layout
+            .extents
+            .iter()
+            .map(|extent| ObjectRange {
+                object_key: extent_object_key(&pool_id, extent),
+                object_start: extent.offset,
+                length: extent.length,
+            })
+            .collect();
+        expected.push(ObjectRange {
+            object_key: key.clone(),
+            object_start: 0,
+            length: size - split,
+        });
+        assert_eq!(target.ranges, expected, "{case}");
+
+        let denied = FailStore::matching(
+            Arc::clone(&file.store),
+            |operation| {
+                matches!(
+                    operation.kind(),
+                    OperationKind::Put { .. } | OperationKind::Assemble { .. }
+                ) && content_id_of(operation.key()).is_some()
+            },
+            InjectedError::PermissionDenied("read-only store".to_owned()),
+        );
+        denied.fail_all();
+        let namespace = crate::test_support::namespace_store(&denied, &file.namespace_id);
+        let view = namespace.load_current_metadata_view().await.expect("view");
+        let access = ReadAccess::live(Authorizer::Service);
+        assert_matches!(
+            view.direct_download_target(&file.path, None, 0, &access, &content_writes)
+                .await,
+            Err(CoreError::ContentNotMaterialized { .. }),
+            "{case}"
+        );
+        assert_eq!(denied.attempts(), 1, "{case}");
+    }
+}
+
+/// Checks that a direct download in the chain's creator writes only the
+/// bytes that no object stores, and combines none of the layout's extents,
+/// even where the doubling rule would merge the chain's last own extent into
+/// the new object: no layout lists the download's object, so a merge would
+/// copy the same extents again at every download. The chain is a 10-byte
+/// object that a fold wrote, followed by 10 more bytes, which are an inline
+/// extent or pending pieces. Each of two downloads writes one 10-byte object
+/// of those bytes, and the download's ranges list the first object as the
+/// layout lists it. When a copy's validation has already combined the object
+/// and the pending pieces into a 20-byte object that the copy's layout lists,
+/// the download takes the pieces' bytes from that object and writes nothing,
+/// where a write that combines own extents would copy the 20 bytes again.
+#[tokio::test]
+async fn a_download_writes_only_the_bytes_that_no_object_stores() {
+    let bytes = b"0123456789abcdefghij";
+    for case in [
+        "inline extent",
+        "pending pieces",
+        "pending pieces after a copy",
+    ] {
+        let base = inline_file(&bytes[..10]).await;
+        let earlier = base.greatest_layout().await.extents;
+        let file = if case == "inline extent" {
+            base.append_and_fold("append", &bytes[10..], FoldTo::InlineExtent)
+                .await
+        } else {
+            let mut engine = base.commit_engine().await;
+            base.commit(&mut engine, "append", append(&base.path, &bytes[10..]))
+                .await;
+            if case == "pending pieces after a copy" {
+                base.commit(&mut engine, "copy", copy(&base.path, "/copy"))
+                    .await;
+            }
+            base.at_revision(base.revision_no.0 + 1, bytes)
+        };
+        assert_eq!(earlier.len(), 1, "{case}: {earlier:?}");
+        let pool_id = pool_id(&file.store).await;
+        for download in ["first", "second"] {
+            let access = ReadAccess::live(Authorizer::Service);
+            let content_writes = crate::test_support::content_writes();
+            let namespace = crate::test_support::namespace_store(&file.store, &file.namespace_id);
+            let view = namespace.load_current_metadata_view().await.expect("view");
+            file.store.reset();
+            let target = view
+                .direct_download_target(&file.path, None, 0, &access, &content_writes)
+                .await
+                .expect(case);
+            let keys = file.written_content_keys();
+            if case == "pending pieces after a copy" {
+                assert_eq!(keys, Vec::<String>::new(), "{case}, {download}");
+                let copied = file.greatest_layout().await.extents;
+                assert_eq!(copied.len(), 1, "{case}: {copied:?}");
+                assert_eq!(copied[0].length, 20, "{case}: {copied:?}");
+                let expected: Vec<_> = copied
+                    .iter()
+                    .map(|extent| ObjectRange {
+                        object_key: extent_object_key(&pool_id, extent),
+                        object_start: extent.offset,
+                        length: extent.length,
+                    })
+                    .collect();
+                assert_eq!(target.ranges, expected, "{case}, {download}");
+                continue;
+            }
+            let [key] = keys.as_slice() else {
+                panic!("{case}, {download}: expected one content write, got {keys:?}");
+            };
+            assert_eq!(
+                file.store
+                    .get(key, None)
+                    .await
+                    .expect("get the object")
+                    .expect("the object")
+                    .as_ref(),
+                &bytes[10..],
+                "{case}, {download}"
+            );
+            let mut expected: Vec<_> = earlier
+                .iter()
+                .map(|extent| ObjectRange {
+                    object_key: extent_object_key(&pool_id, extent),
+                    object_start: extent.offset,
+                    length: extent.length,
+                })
+                .collect();
+            expected.push(ObjectRange {
+                object_key: key.clone(),
+                object_start: 0,
+                length: 10,
+            });
+            assert_eq!(target.ranges, expected, "{case}, {download}");
+        }
+    }
+}

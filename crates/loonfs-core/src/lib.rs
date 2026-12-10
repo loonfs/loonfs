@@ -20,7 +20,9 @@
 //!     CacheScope, HeadAndWalTailCache, MetadataSegmentCache, ObjectCache, ObjectStoreScope,
 //!     SharedHeadsAndWalTails, SharedObjects,
 //! };
-//! use loonfs_core::limits::DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES;
+//! use loonfs_core::limits::{
+//!     DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES, DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,
+//! };
 //! use loonfs_core::publish::{
 //!     CommitCandidate, CommitIntent, FilesystemOperation, NamespaceCommitEngine,
 //! };
@@ -56,6 +58,7 @@
 //!     )),
 //!     MetadataRunPolicy::default(),
 //!     DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
+//!     DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,
 //! );
 //!
 //! let writer_id = WriterId::parse("example-writer").expect("valid writer id");

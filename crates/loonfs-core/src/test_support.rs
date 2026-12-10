@@ -346,6 +346,7 @@ pub fn namespace_store<S>(store: S, namespace_id: &NamespaceId) -> NamespaceStor
         Arc::new(content_writes()),
         MetadataRunPolicy::default(),
         crate::limits::DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
+        crate::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,
     )
 }
 
@@ -363,6 +364,7 @@ pub fn pool_store<S>(store: S, pool_id: &PoolId) -> crate::PoolStore<S> {
         Arc::new(content_writes()),
         MetadataRunPolicy::default(),
         crate::limits::DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
+        crate::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,
     )
 }
 
@@ -1178,6 +1180,16 @@ impl<S: ObjectStore + Clone> NamespaceWriterEngine<S> {
     /// [`crate::publish::NamespaceCommitEngine::fold`]).
     pub async fn fold_in_new_session(&self) -> crate::Result<crate::FoldedWalTail> {
         self.commit_engine().fold().await
+    }
+}
+
+impl<S> NamespaceStore<S> {
+    /// Returns this store with an inline threshold of 0, so that each of its
+    /// folds writes every chain with new bytes to a content object, for a
+    /// test whose subject is that object.
+    pub fn folding_to_objects(mut self) -> Self {
+        self.inline_content_threshold_bytes = 0;
+        self
     }
 }
 

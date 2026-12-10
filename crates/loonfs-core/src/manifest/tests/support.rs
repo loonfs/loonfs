@@ -321,15 +321,48 @@ pub(super) async fn run_planned_compaction_under<S: ObjectStore + ?Sized>(
     spec: &MetadataCompactionSpec,
     cancellation: &MaintenanceCancellation,
 ) -> CompactionUnitOutcome {
+    let (build, report) =
+        match build_planned_compaction_under(store, namespace_id, policy, spec, cancellation).await
+        {
+            Ok(built) => built,
+            Err(ended) => return *ended,
+        };
+    publish_compaction_over_current(
+        &crate::test_support::NamespaceFixture::new(
+            store,
+            namespace_id,
+            &crate::test_support::writer_at("test-writer", 0),
+        ),
+        build,
+        report,
+        cancellation,
+    )
+    .await
+    .expect("publish the planned unit")
+}
+
+/// Builds the compaction unit that `spec` plans from the current manifest,
+/// without installing it, with the token a test that cancels the unit sets.
+/// Returns how the unit ended when it builds nothing.
+async fn build_planned_compaction_under<S: ObjectStore + ?Sized>(
+    store: &S,
+    namespace_id: &NamespaceId,
+    policy: MetadataRunPolicy,
+    spec: &MetadataCompactionSpec,
+    cancellation: &MaintenanceCancellation,
+) -> std::result::Result<(CompactionBuild, crate::CompactionBuildReport), Box<CompactionUnitOutcome>>
+{
     let current = crate::test_support::namespace_store(store, namespace_id)
         .load_current_manifest()
         .await
         .expect("load the current manifest");
     let segments = crate::manifest::metadata_basis_from_manifest(store, None, &current).segments;
     let Some(input_keys) = input_segments(&segments.scan_runs, spec.group(), spec.inputs()) else {
-        return CompactionUnitOutcome::Refused(crate::InstallRefusal::InputsGone);
+        return Err(Box::new(CompactionUnitOutcome::Refused(
+            crate::InstallRefusal::InputsGone,
+        )));
     };
-    let compacted = match run_metadata_compaction(
+    let compacted = run_metadata_compaction(
         &segments,
         &crate::cache::MetadataSegmentCache::unshared(0),
         namespace_id,
@@ -339,24 +372,13 @@ pub(super) async fn run_planned_compaction_under<S: ObjectStore + ?Sized>(
     )
     .await
     .expect("compact the planned window")
-    {
-        Ok(compacted) => compacted,
-        Err(stopped) => return stopped,
-    };
+    .map_err(Box::new)?;
     drop(segments);
     let (output_segments, report) = crate::compaction::step::split_group_report(compacted);
-    publish_compaction_over_current(
-        &crate::test_support::NamespaceFixture::new(
-            store,
-            namespace_id,
-            &crate::test_support::writer_at("test-writer", 0),
-        ),
+    Ok((
         CompactionBuild::new(current.manifest(), spec, input_keys, output_segments),
         report,
-        cancellation,
-    )
-    .await
-    .expect("publish the planned unit")
+    ))
 }
 
 /// Installs `build`, a compaction unit's build result whose build wrote
