@@ -114,9 +114,11 @@ Canonical request paths start with one `/`, have no empty components, repeated s
 
 ### 1.5 File contents and ownership
 
-Every file revision stores one `ContentRef` (only `blob_v1` in version 1): a random `content_id`, a byte length `size_bytes`, and a checksum of the first `size_bytes` bytes of that chain (raw file bytes, no framing). References contain no bucket, key path, or namespace. Combining `content_id` with the reading manifest's `pool_id` locates the object identically across every member of the [pool](glossary.md#pool), so forks and merges share content without copying bytes or needing the source's manifest.
+Every file revision stores one `ContentRef` (only `blob_v1` in version 1): a random `content_id`, a byte length `size_bytes`, and a checksum of the first `size_bytes` bytes of that chain (raw file bytes, no framing). References contain no bucket, key path, or namespace. A reader finds the bytes through the chain's layout (described below). The objects that a layout's extents take bytes from are under the prefix of the reading manifest's `pool_id`, so combining `content_id` with that `pool_id` locates an object identically across every member of the [pool](glossary.md#pool), and forks and merges share those objects without copying bytes or needing the source's manifest. The bytes of a layout's inline extent are in the layout row itself.
 
 A "chain" is the byte sequence under one `content_id`. Appends extend a chain, and each `ContentRef` addresses a prefix of it (e.g., revisions 1, 2, and 3 addressing the first 100, 200, and 210 bytes of one chain). Because content objects are immutable, a chain's bytes are listed in chain order by its "layout" as "extents". Each extent records the object's content ID, whether the object is the chain's whole object or a span object, the object's length, the offset and length of the bytes that the extent takes from the object, and the provider's stored whole-object checksum ("object checksum"). Every extent referencing the same object records the same object checksum ([Content verification](#45-content-verification), [WAL records](#a5-wal-records)).
+
+A layout can also end with an "inline extent", whose bytes are in the layout row instead of an object. A layout records the length of its inline extent (`inline_extent_bytes`), and the layout row stores the bytes. The inline extent starts where the layout's extents end. For example, a layout that lists one 200 KiB whole extent and has an `inline_extent_bytes` of 2,048 covers the chain's first 206,848 bytes, and its row stores the last 2,048 bytes. A layout whose `inline_extent_bytes` is 0 has no inline extent ([Content layouts](#content-layouts)).
 
 Object keys under the pool prefix:
 
@@ -266,7 +268,7 @@ Newly written metadata and extension segments (including compaction output) go u
 | Build result | One build's result, which a builder writes for the writer to install | Immutable. Deleted by age. |
 | Upload session | One transfer and its verified content | Two write-once put-if-absent records (session + outcome). |
 | Member entry | Membership of one namespace in one pool | Write-once put-if-absent at create/fork, deleted at retirement. |
-| Content object (whole or span) | Chain bytes plus provider stored whole-object checksum | Immutable. |
+| Content object (whole or span) | A chain's bytes plus provider stored whole-object checksum | Immutable. |
 
 An assembly deletes the intermediate objects it wrote when it finishes, whether it succeeds or fails. No other writer uses an intermediate's span object ID, so no layout can list the object. Pool collection deletes an intermediate that a crash leaves, as it deletes any other unreferenced content object (see [Content roots](#119-content-roots)).
 
@@ -507,7 +509,7 @@ The walk skips revoked tombstones and the tombstones of expired deletions. For e
 
 ### 4.5 Content verification
 
-To read a `ContentRef`, a reader finds the longest visible layout for its chain (newest on tie, checking both tail rows and manifest segments) plus any visible WAL pieces for that chain:
+To read a `ContentRef`, a reader finds the longest visible layout for its chain (newest on tie, checking both tail rows and manifest segments) plus any visible WAL pieces for that chain. The reference's bytes are the layout's extents, then the layout's [inline extent](glossary.md#inline-extent), and then the pieces:
 
 | Condition | Byte source |
 | --- | --- |
@@ -516,9 +518,10 @@ To read a `ContentRef`, a reader finds the longest visible layout for its chain 
 | `size_bytes == 0` and no pieces | None, verify empty bytes with zero store requests. |
 | Nonzero folded prefix with no layout | Corruption error identifying the content ID. |
 
-When `size_bytes` is shorter than the layout, the final extent is truncated. Each extent is fetched with one ranged GET (no HEAD requests). Missing extents report the extent key, short ranges report expected vs. actual length, and full-file length or checksum mismatches report the reference key.
+The reader cuts the layout at the lowest tail offset, or at `size_bytes` when the tail has no covering pieces. When the cut is shorter than the layout, the reader reads the layout's extents and then its inline extent up to the cut, so the cut can end inside an extent or inside the inline extent. For example, a 900-byte reference to a chain whose layout is an inline extent of 1,000 bytes reads the first 900 bytes of the inline extent. Each extent is fetched with one ranged GET (no HEAD requests). Missing extents report the extent key, short ranges report expected vs. actual length, and full-file length or checksum mismatches report the reference key.
 
 - **Whole-object verification.** Whenever a ranged GET covers an entire object (an upload's whole object or a span object), from offset 0 to `object_bytes`, the reader verifies the bytes against the extent's object checksum (reporting corruption with the object's key on mismatch). Partial slices of an object aren't checked against the object checksum, because object checksums cover whole objects, and whole-file reads always verify against the reference checksum. For example, a revision that takes the first 90 bytes of a 100-byte uploaded object reads a partial slice.
+- **Inline extents.** A reader takes the bytes of an inline extent from the layout row that its layout lookup found, so an inline extent costs no request after the lookup. The lookup scans the chain's layout rows in every run of the manifest that can hold the chain. A run that a compaction hasn't yet merged with the newer runs can hold an older layout row of the chain, and that row stores its own inline extent, so the lookup reads those bytes too until a compaction drops the older row. An inline extent has no checksum of its own. The reader checks each segment block against the CRC32C in the block's handle ([Block-segment encoding](#a7-block-segment-encoding)), and a whole-file read checks all of the reference's bytes against the reference checksum, as it does for extents.
 - **Forks and WAL pieces.** Forks derive identical pool keys for inherited layouts. In-memory WAL pieces need no content GETs (envelope checks run at replay, not per-file checksums). If a view's WAL projection must be rebuilt and required WAL objects are missing, the read MUST fail even if content objects exist.
 - **Streamed and direct reads.** Streamed reads MUST report full-file verification failures even after delivering bytes. Direct downloads issue one presigned range per extent, and clients verify length and checksum end-to-end ([API specification][api-spec]).
 
@@ -1828,11 +1831,12 @@ Delta field details:
 
 #### Revision delta layouts
 
-A revision delta's `layout` records the chain's [creator](#15-file-contents-and-ownership) (the committing namespace for uploads or new chains, or another pool member for copies and restores) and replay copies it verbatim into the `content_layouts` row (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Its presence follows four rules:
+A revision delta's `layout` records the chain's [creator](#15-file-contents-and-ownership) (the committing namespace for uploads or new chains, or another pool member for copies and restores that keep the source's chain) and replay copies it verbatim into the `content_layouts` row (see [Metadata rows and row keys](#a6-metadata-rows-and-row-keys)). Its presence and shape follow five rules:
 
 - `layout` can be omitted only when the commit includes an inline piece at offset 0 for that content ID, or an inline piece appending to a chain that already has a revision in the planning view (which retention protects until the append folds).
 - A revision delta whose content ID has an inline piece at offset 0 in the commit MUST NOT include `layout`. The rule is per content ID, so one commit can put an inline value, whose delta omits `layout`, and an uploaded value, whose delta includes one.
-- When present, `layout` MUST validate against its own `size_bytes()`, and its size MUST equal the lowest inline piece offset for that content ID in the commit (or `content_ref.size_bytes` if there are no inline pieces for it). Violations fail with `InvalidWalRevisionLayout`.
+- When present, `layout` MUST validate against its own `size_bytes()` (its extents' lengths plus its `inline_extent_bytes`), and its size MUST equal the lowest inline piece offset for that content ID in the commit (or `content_ref.size_bytes` if there are no inline pieces for it). Violations fail with `InvalidWalRevisionLayout`.
+- Every `layout` MUST have an `inline_extent_bytes` of 0, in a merge commit and in every other commit. Only a fold writes a layout with an [inline extent](glossary.md#inline-extent), as a `content_layouts` row ([Inline extents and objects](#inline-extents-and-objects)). A revision delta has no field for an inline extent's bytes, so the WAL decoder rejects a delta whose `layout` has an `inline_extent_bytes` above 0. Violations fail with `InvalidWalRevisionLayout`.
 - Upload evidence provides one whole extent. Copies, restores, and new chains include the required prefix from the planning view, flushing any needed pending inline pieces to content objects first so the layout survives even if compaction later drops the source chain (see [Operations and WAL deltas](#66-operations-and-wal-deltas)).
 
 #### Merge records
@@ -1881,7 +1885,7 @@ Metadata rows are kind-tagged CBOR objects stored in data blocks. Row schemas ar
 | `commit_receipt` | `commit_id`, `committed_seq` |
 | `commit` | `committed_seq`, `commit_id`, `committed_by`, `semantic_commit_fingerprint`, `committed_at_ms`, `message?`, `merge?`, `deltas` |
 | `merge` | `source_namespace_id`, `committed_seq`, `source_after_seq`, `source_through_seq`, `covered_by_namespace_id` |
-| `content_layout` | `content_id`, `committed_seq`, `size_bytes`, `layout` |
+| `content_layout` | `content_id`, `committed_seq`, `size_bytes`, `layout`, `inline_extent?` |
 | `attributes_revision` | `inode_id`, `attributes_revision_no`, `committed_seq`, `commit_id`, `delta_index`, `committed_by`, `committed_at_ms`, `attributes` |
 | `access_revision` | `inode_id`, `access_revision_no`, `committed_seq`, `commit_id`, `delta_index`, `committed_by`, `committed_at_ms`, `boundary`, `grants` |
 
@@ -1892,6 +1896,7 @@ Row field notes:
 - In `direntry_binding`, `state` is `{"kind":"bound","display_name":...,"revision"?:...}` (with `revision` present for files and absent for directories) or `{"kind":"unbound"}`, and `bind_position` is `{committed_seq, delta_index}`. Both binding families store full rows. Parity checks compare binding events only, skipping slot-index summary rows (see [Directory bindings](#13-directory-bindings)). Unbound rows are always binding events.
 - In `tombstone`, `committed_seq` and `delta_index` are the row's own position, `action` is `{"kind":"set","root_kind":...,"deleted_binding":...}` or `{"kind":"revoke","target":{committed_seq, delta_index}}`.
 - In `trash`, `action` is nested (not top-level): `listed` contains required `root_kind` (the `root_kind` of the `set` event), `deleted_at_ms`, `deleted_by`, and `deleted_binding`, while `removed` contains `removed_seq`.
+- In `content_layout`, `inline_extent` is a CBOR byte string that holds the bytes of the layout's [inline extent](glossary.md#inline-extent), and the row leaves the field out when the layout has no inline extent. Its length MUST equal the layout's `inline_extent_bytes`, and a reader and a fold report a row that breaks this rule as corruption.
 
 #### Row key grammar
 
@@ -1944,12 +1949,13 @@ Segment Bloom filters hash these keys (often prefixes rather than full row keys)
 
 A `content_layout` row records a chain's physical objects as of the commit or fold that wrote them. Sorting by inverted `size_bytes` then inverted `committed_seq` puts the longest (and newest, on ties) layout first under a content ID's prefix, superseding shorter layouts. Compaction keeps only the first row per content ID, subject to base-compaction pruning (see [Row retention during a base compaction](#103-row-retention-during-a-base-compaction)). A layout row's `size_bytes` can differ from an individual revision reference's `size_bytes`. Rows written from a revision delta copy the delta's layout, while rows written by a fold record the folding namespace as creator (see [Publishing a manifest](#72-publishing-a-manifest)).
 
-A `layout` object bundles `creator_namespace_id` (a property of the chain as a whole, just like its extents) and an ordered list of `extents`. Each extent contains `content_id`, `object` (`{"kind":"whole"}` or `{"kind":"span","object_id":...}`), `object_bytes` (the object's length), `object_checksum` (the store's full-object checksum regardless of slice range, see [Content references and checksums](#a3-content-references-and-checksums)), `offset`, and `length`. A span's `object_id` (`span_` plus 26 characters) identifies its span object (see [Object keys](#a8-object-keys)).
+A `layout` object bundles `creator_namespace_id` (a property of the chain as a whole, just like its extents), an ordered list of `extents`, and `inline_extent_bytes`, the length of the layout's [inline extent](glossary.md#inline-extent). A layout's `size_bytes()` is its extents' lengths plus its `inline_extent_bytes`, and a layout row's `size_bytes` is that sum. Each extent contains `content_id`, `object` (`{"kind":"whole"}` or `{"kind":"span","object_id":...}`), `object_bytes` (the object's length), `object_checksum` (the store's full-object checksum regardless of slice range, see [Content references and checksums](#a3-content-references-and-checksums)), `offset`, and `length`. A span's `object_id` (`span_` plus 26 characters) identifies its span object (see [Object keys](#a8-object-keys)).
 
-Every layout MUST satisfy five rules:
+Every layout MUST satisfy six rules:
 
-- Extent lengths are positive and sum to `size_bytes`.
-- Zero bytes require exactly one `whole` extent whose `object_bytes`, `offset`, and `length` are 0.
+- Extent lengths are positive, and the extents' lengths plus `inline_extent_bytes` sum to `size_bytes`. A layout can have no extents when its `inline_extent_bytes` is `size_bytes`.
+- Zero bytes require exactly one `whole` extent whose `object_bytes`, `offset`, and `length` are 0, and an `inline_extent_bytes` of 0.
+- `inline_extent_bytes` is at most `MAX_WAL_INLINE_CONTENT_BYTES` (256 KiB, 262,144 bytes), the largest inline piece (see [Inline content](#inline-content)).
 - `creator_namespace_id`, every `content_id`, and every span `object_id` are valid IDs.
 - Every extent has a valid `object_checksum` whose width matches its algorithm.
 - The extent's `[offset, offset + length)` fits inside `object_bytes`.

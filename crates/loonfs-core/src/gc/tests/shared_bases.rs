@@ -28,6 +28,7 @@ fn shared_layout(namespace_id: &NamespaceId, index: usize) -> ContentLayoutRecor
         committed_seq: CommitSeq(1),
         layout: ContentLayout {
             creator_namespace_id: namespace_id.clone(),
+            inline_extent_bytes: 0,
             extents: [base_id, content_id]
                 .into_iter()
                 .map(|content_id| ContentExtent {
@@ -40,6 +41,7 @@ fn shared_layout(namespace_id: &NamespaceId, index: usize) -> ContentLayoutRecor
                 })
                 .collect(),
         },
+        inline_extent: bytes::Bytes::new(),
     }
 }
 
@@ -250,6 +252,7 @@ async fn a_false_match_of_an_extent_filter_stays_until_no_root_lists_its_segment
         committed_seq: CommitSeq(1),
         layout: ContentLayout {
             creator_namespace_id: namespace_id.clone(),
+            inline_extent_bytes: 0,
             extents: (0..25)
                 .map(|object| ContentExtent {
                     content_id: ContentId::parse(format!("con_3{:025}", chain * 25 + object))
@@ -262,6 +265,7 @@ async fn a_false_match_of_an_extent_filter_stays_until_no_root_lists_its_segment
                 })
                 .collect(),
         },
+        inline_extent: bytes::Bytes::new(),
     });
     let (manifest, protected) = layout_manifest(&store, &namespace_id, rows).await;
     let segment = manifest
@@ -335,6 +339,7 @@ async fn an_extent_of_a_superseded_layout_row_stays_until_no_root_lists_its_segm
         committed_seq: CommitSeq(committed_seq),
         layout: ContentLayout {
             creator_namespace_id: namespace_id.clone(),
+            inline_extent_bytes: 0,
             extents: vec![ContentExtent {
                 content_id: chain.clone(),
                 object,
@@ -344,6 +349,7 @@ async fn an_extent_of_a_superseded_layout_row_stays_until_no_root_lists_its_segm
                 length: size_bytes,
             }],
         },
+        inline_extent: bytes::Bytes::new(),
     };
     // The longer layout, from a later run, supersedes the first one and lists
     // a combined object instead of the first object.

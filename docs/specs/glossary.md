@@ -141,7 +141,7 @@ An immutable object storing file bytes under the namespace's [pool](#pool) prefi
 
 ### Content reference
 
-A revision's pointer to its bytes: `kind`, `content_id`, `size_bytes`, and `checksum`. Combined with the reading manifest's `pool_id`, it resolves identically across every member of the [pool](#pool). It does not guarantee a standalone content object exists yet, since unfolded inline or appended bytes may still sit in the WAL.
+A revision's pointer to its bytes: `kind`, `content_id`, `size_bytes`, and `checksum`. A reader finds the bytes through the chain's [layout](#layout). The objects of the layout's extents are under the prefix of the reading manifest's `pool_id`, so they resolve identically across every member of the [pool](#pool). The bytes of the layout's [inline extent](#inline-extent) are in the layout row itself. A reference doesn't guarantee that a standalone content object exists, since unfolded inline or appended bytes may still sit in the WAL, and folded bytes may be in an inline extent.
 
 ### Chain
 
@@ -159,7 +159,11 @@ Extents are either "own extents" (written for the chain itself) or "shared base 
 
 ### Layout
 
-The ordered list of extents making up a chain's bytes plus its [chain creator](#chain-creator), stored as a metadata row and used by readers to map byte offsets to content objects.
+A chain's extents, which are the part of the chain that content objects store, in order from the first byte, plus the length of its [inline extent](#inline-extent) (`inline_extent_bytes`, 0 when it has none) and its [chain creator](#chain-creator). A layout is stored as a metadata row, and readers use it to find where each byte offset is stored.
+
+### Inline extent
+
+The part at the end of a [layout](#layout) whose bytes are in the layout row instead of a content object. A layout records the length of its inline extent (`inline_extent_bytes`), and the layout row stores the bytes, which start where the layout's extents end. Only a [fold](#fold) writes a layout with an inline extent. For example, a layout of one 200 KiB whole extent with an `inline_extent_bytes` of 2,048 covers 206,848 bytes, and its row stores the last 2,048 bytes. An inline extent is at most 256 KiB (`MAX_WAL_INLINE_CONTENT_BYTES`). See [Content layouts](format.md#content-layouts).
 
 ### Span object
 

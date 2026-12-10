@@ -13,6 +13,8 @@ categories = ["filesystem"]
 
 [dependencies]
 base64.workspace = true
+# A layout row's inline extent is one buffer that every clone of the row shares.
+bytes.workspace = true
 ciborium.workspace = true
 # Durable-format checksums: the algorithm choice is a frozen format constant
 # (docs/design/metadata-block-storage.md).

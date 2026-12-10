@@ -538,8 +538,11 @@ impl HeapBytes for TrashRecord {
 }
 
 impl HeapBytes for ContentLayoutRecord {
+    /// Counts the inline extent's whole buffer, which a decoded row owns. A
+    /// clone shares the buffer, so a caller that keeps clones counts it
+    /// again.
     fn heap_bytes(&self) -> usize {
-        self.content_id.heap_bytes() + self.layout.heap_bytes()
+        self.content_id.heap_bytes() + self.layout.heap_bytes() + self.inline_extent.len()
     }
 }
 
@@ -865,6 +868,7 @@ mod tests {
         let span_object_id = SpanObjectId::generate();
         let layout = |object: ExtentObject| ContentLayout {
             creator_namespace_id: NamespaceId::parse("main").expect("namespace"),
+            inline_extent_bytes: 0,
             extents: vec![ContentExtent {
                 content_id: content_id.clone(),
                 object,
@@ -894,6 +898,7 @@ mod tests {
         ] {
             let layout = ContentLayout {
                 creator_namespace_id: NamespaceId::parse("main").expect("namespace"),
+                inline_extent_bytes: 0,
                 extents: vec![
                     ContentExtent {
                         content_id: content_id.clone(),

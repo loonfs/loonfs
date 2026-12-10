@@ -964,7 +964,9 @@ mod tests {
                             offset: 0,
                             length: 5,
                         }],
+                        inline_extent_bytes: 0,
                     },
+                    inline_extent: bytes::Bytes::new(),
                 }),
             ),
             (

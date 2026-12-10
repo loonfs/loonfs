@@ -219,6 +219,7 @@ impl PreparedContent {
             PreparedContentKind::Inline(_) => None,
             PreparedContentKind::Staged { content_ref, .. } => Some(ContentLayout {
                 creator_namespace_id: namespace_id.clone(),
+                inline_extent_bytes: 0,
                 extents: vec![loonfs_types::ContentExtent {
                     content_id: content_ref.content_id.clone(),
                     object: loonfs_types::ExtentObject::Whole {},

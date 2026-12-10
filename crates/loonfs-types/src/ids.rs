@@ -503,7 +503,7 @@ string_id! {
     /// one byte range of a chain.
     ///
     /// Every write of a span object generates a new ID, so two writers of the
-    /// same chain bytes write two objects, and each layout reads the object
+    /// same bytes of a chain write two objects, and each layout reads the object
     /// that its own extent lists.
     SpanObjectId,
     prefix = "span",

@@ -152,8 +152,10 @@ async fn fixture_of<S: ObjectStore>(
         size_bytes: offset,
         layout: ContentLayout {
             creator_namespace_id: HEAD.namespace_id.clone(),
+            inline_extent_bytes: 0,
             extents: layout_extents,
         },
+        inline_extent: bytes::Bytes::new(),
     });
     let mut reference = ContentRef {
         kind: loonfs_types::ContentRefKind::BlobV1,

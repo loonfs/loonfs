@@ -589,8 +589,10 @@ mod tests {
             size_bytes: 4,
             layout: ContentLayout {
                 creator_namespace_id: namespace_id.clone(),
+                inline_extent_bytes: 0,
                 extents: vec![extent.clone()],
             },
+            inline_extent: Bytes::new(),
         });
         for writer in [SegmentWriter::Fold, SegmentWriter::Compaction] {
             let directory = tempdir().expect("tempdir");

@@ -115,10 +115,12 @@ const APPEND_PIECE_BYTES: usize = cbor_map_bytes(&[
     ("offset", INTEGER_BYTES),
     ("bytes", cbor_string_bytes(0)),
 ]);
-/// A layout without its extents: the creator and the extent array's header.
+/// A layout without its extents: the creator, the extent array's header, and
+/// the length of the inline extent.
 const LAYOUT_BYTES: usize = cbor_map_bytes(&[
     ("creator_namespace_id", cbor_string_bytes(MAX_ID_BYTES)),
     ("extents", 9),
+    ("inline_extent_bytes", INTEGER_BYTES),
 ]);
 const EXTENT_BYTES: usize = cbor_map_bytes(&[
     ("content_id", cbor_string_bytes(MAX_ID_BYTES)),
