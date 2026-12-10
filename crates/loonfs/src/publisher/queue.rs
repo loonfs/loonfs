@@ -124,11 +124,12 @@ impl NamespacePublisher {
     /// doesn't read them (see [`loonfs_core::NamespaceEngine::load_commit_rows`]).
     ///
     /// The load runs under a read permit that is free now, and a candidate
-    /// is queued without rows when none is, or when the session keeps no
-    /// position. It never waits for a permit, because a caller that keeps a
-    /// read view keeps a permit, and a commit through that caller would then
-    /// wait for the permit that it keeps. The permit is returned before the
-    /// candidate is queued.
+    /// is queued without rows when none is, when the session keeps no
+    /// position, or when the candidate is over the request limits. It never
+    /// waits for a permit, because a caller that keeps a read view keeps a
+    /// permit, and a commit through that caller would then wait for the
+    /// permit that it keeps. The permit is returned before the candidate is
+    /// queued.
     ///
     /// The load is a `BoxFuture`, so a commit's future holds the load behind
     /// one pointer, not the read path's futures, and the compiler proves the

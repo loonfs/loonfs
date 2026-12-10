@@ -368,11 +368,17 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// and every answer found stays. A view that fails to load loads nothing.
     /// A panic in the load is logged, and leaves the candidate without rows,
     /// as a candidate that its caller didn't load is.
+    ///
+    /// A candidate over the request limits loads nothing, because the worker
+    /// refuses that candidate before a plan could read the rows.
     pub async fn load_commit_rows(
         &self,
         context: &RuntimeReadContext,
         candidate: &crate::commit::engine::CommitCandidate,
     ) {
+        if candidate.validate_request_limits().is_err() {
+            return;
+        }
         let load = async {
             if let Ok(view) = self.namespace.load_metadata_view(context).await {
                 crate::path::write::load_commit_rows(view.metadata_view(), candidate).await;
