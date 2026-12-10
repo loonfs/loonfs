@@ -144,6 +144,103 @@ async fn a_commit_with_every_read_permit_taken_is_queued_without_rows() {
     drop(kept_view);
 }
 
+/// Returns a commit with `operations` directory creates and
+/// `preconditions` path absences, each of a path of its own in `/dir`.
+fn commit_of(commit_id: &str, operations: usize, preconditions: usize) -> CommitCandidate {
+    let path = |prefix: &str, index: usize| {
+        AbsolutePath::parse(format!("/dir/{prefix}-{index}")).expect("valid absolute path")
+    };
+    CommitCandidate::new(CommitIntent {
+        operations: (0..operations)
+            .map(|index| FilesystemOperation::CreateDirectory {
+                path: path("d", index),
+                parents: false,
+            })
+            .collect(),
+        preconditions: (0..preconditions)
+            .map(|index| loonfs_types::CommitPrecondition::PathAbsence {
+                path: path("p", index),
+            })
+            .collect(),
+        ..create_directory_request(commit_id, "unused")
+    })
+}
+
+/// A commit over the operation or the precondition limit is queued
+/// without rows, its caller sends no segment request, and the worker
+/// refuses the commit for that limit. A commit at the operation limit
+/// loads its rows and commits.
+#[tokio::test]
+async fn a_commit_over_the_request_limits_loads_no_rows() {
+    use loonfs_core::limits::{MAX_COMMIT_OPERATIONS, MAX_COMMIT_PRECONDITIONS};
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::metadata_segments(
+        LocalFsStore::new(directory.path()).expect("store"),
+    ));
+    let (writer, namespace) = folded_writer(store.clone(), ExecutionBudget::default()).await;
+    namespace.create_directory("/dir").await.expect("mkdir");
+    namespace.fold_wal().await.expect("fold");
+    let segments = resolution_segments(store.as_ref()).await;
+    let publisher = namespace.session().publisher.clone();
+    let operations_past = MAX_COMMIT_OPERATIONS + 1;
+    let preconditions_past = MAX_COMMIT_PRECONDITIONS + 1;
+    for (commit_id, operations, preconditions, refusal) in [
+        (
+            "operations-past",
+            operations_past,
+            0,
+            Some(format!(
+                "mutation has {operations_past} operations; maximum is {MAX_COMMIT_OPERATIONS}"
+            )),
+        ),
+        (
+            "preconditions-past",
+            1,
+            preconditions_past,
+            Some(format!(
+                "mutation has {preconditions_past} preconditions; maximum is \
+                 {MAX_COMMIT_PRECONDITIONS}"
+            )),
+        ),
+        ("operations-at", MAX_COMMIT_OPERATIONS, 0, None),
+    ] {
+        let candidate = commit_of(commit_id, operations, preconditions);
+        let permits = hold_every_publication_permit(&writer).await;
+        store.reset();
+        let commit = tokio::spawn({
+            let publisher = publisher.clone();
+            async move { publisher.submit_candidate(candidate).await }
+        });
+        bounded(
+            Duration::from_secs(10),
+            wait_for_queued_candidates(&publisher, 1),
+        )
+        .await
+        .expect("the commit is queued");
+        if refusal.is_some() {
+            assert_eq!(queued_rows_bytes(&publisher), 0, "{commit_id}");
+            let requests = store.take();
+            assert!(requests.is_empty(), "{commit_id}: {requests:?}");
+        } else {
+            assert!(queued_rows_bytes(&publisher) > 0, "{commit_id}");
+            let reads = store.take_get_keys();
+            assert!(reads.iter().any(|key| segments.contains(key)), "{reads:?}");
+        }
+        drop(permits);
+        let result = commit.await.expect("task");
+        match refusal {
+            Some(expected) => assert_matches!(
+                result,
+                Err(Error::Core(CoreError::InvalidCommitRequest(message))) if message == expected,
+                "{commit_id}"
+            ),
+            None => {
+                result.expect("a commit at the limit commits");
+            }
+        }
+    }
+}
+
 /// A commit whose caller is dropped during the load is never queued and
 /// returns its admission, and one dropped after it was queued publishes.
 #[tokio::test]
