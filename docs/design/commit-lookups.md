@@ -41,7 +41,7 @@ To run the load, the caller:
 4. Resolves the targets of the request, as the next section describes.
 5. Releases the read permit, and then adds the request to the queue.
 
-A request over the commit limits (more than 4,096 operations, for example) doesn't load, because the worker refuses that request before a plan could read the rows.
+A request over the commit limits (more than 4,096 operations, for example) doesn't load, because the worker never plans that request. The worker returns the result that the receipt of the request's commit ID records, or refuses the request, so no plan reads the rows.
 
 A retried request loads like any other request, and the worker finds its [commit receipt](../specs/glossary.md#commit-receipt) during the plan, as it does today.
 

@@ -167,8 +167,9 @@ fn commit_of(commit_id: &str, operations: usize, preconditions: usize) -> Commit
 }
 
 /// A commit over the operation or the precondition limit is queued
-/// without rows, its caller reads no segment, and the worker refuses the
-/// commit. A commit at the operation limit loads its rows and commits.
+/// without rows, its caller sends no segment request, and the worker
+/// refuses the commit for that limit. A commit at the operation limit
+/// loads its rows and commits.
 #[tokio::test]
 async fn a_commit_over_the_request_limits_loads_no_rows() {
     use loonfs_core::limits::{MAX_COMMIT_OPERATIONS, MAX_COMMIT_PRECONDITIONS};
@@ -181,10 +182,27 @@ async fn a_commit_over_the_request_limits_loads_no_rows() {
     namespace.fold_wal().await.expect("fold");
     let segments = resolution_segments(store.as_ref()).await;
     let publisher = namespace.session().publisher.clone();
-    for (commit_id, operations, preconditions, loads) in [
-        ("operations-past", MAX_COMMIT_OPERATIONS + 1, 0, false),
-        ("preconditions-past", 1, MAX_COMMIT_PRECONDITIONS + 1, false),
-        ("operations-at", MAX_COMMIT_OPERATIONS, 0, true),
+    let operations_past = MAX_COMMIT_OPERATIONS + 1;
+    let preconditions_past = MAX_COMMIT_PRECONDITIONS + 1;
+    for (commit_id, operations, preconditions, refusal) in [
+        (
+            "operations-past",
+            operations_past,
+            0,
+            Some(format!(
+                "mutation has {operations_past} operations; maximum is {MAX_COMMIT_OPERATIONS}"
+            )),
+        ),
+        (
+            "preconditions-past",
+            1,
+            preconditions_past,
+            Some(format!(
+                "mutation has {preconditions_past} preconditions; maximum is \
+                 {MAX_COMMIT_PRECONDITIONS}"
+            )),
+        ),
+        ("operations-at", MAX_COMMIT_OPERATIONS, 0, None),
     ] {
         let candidate = commit_of(commit_id, operations, preconditions);
         let permits = hold_every_publication_permit(&writer).await;
@@ -199,23 +217,26 @@ async fn a_commit_over_the_request_limits_loads_no_rows() {
         )
         .await
         .expect("the commit is queued");
-        let reads = store.take_get_keys();
-        assert_eq!(queued_rows_bytes(&publisher) > 0, loads, "{commit_id}");
-        assert_eq!(
-            reads.iter().any(|key| segments.contains(key)),
-            loads,
-            "{commit_id}: {reads:?}"
-        );
+        if refusal.is_some() {
+            assert_eq!(queued_rows_bytes(&publisher), 0, "{commit_id}");
+            let requests = store.take();
+            assert!(requests.is_empty(), "{commit_id}: {requests:?}");
+        } else {
+            assert!(queued_rows_bytes(&publisher) > 0, "{commit_id}");
+            let reads = store.take_get_keys();
+            assert!(reads.iter().any(|key| segments.contains(key)), "{reads:?}");
+        }
         drop(permits);
         let result = commit.await.expect("task");
-        if loads {
-            result.expect("a commit at the limit commits");
-        } else {
-            assert_matches!(
+        match refusal {
+            Some(expected) => assert_matches!(
                 result,
-                Err(Error::Core(CoreError::InvalidCommitRequest(_))),
+                Err(Error::Core(CoreError::InvalidCommitRequest(message))) if message == expected,
                 "{commit_id}"
-            );
+            ),
+            None => {
+                result.expect("a commit at the limit commits");
+            }
         }
     }
 }

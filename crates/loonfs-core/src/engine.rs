@@ -370,7 +370,9 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// as a candidate that its caller didn't load is.
     ///
     /// A candidate over the request limits loads nothing, because the worker
-    /// refuses that candidate before a plan could read the rows.
+    /// never plans that candidate. The worker returns the result that the
+    /// receipt of the candidate's commit ID records, or refuses the
+    /// candidate, so no plan reads the rows.
     pub async fn load_commit_rows(
         &self,
         context: &RuntimeReadContext,
