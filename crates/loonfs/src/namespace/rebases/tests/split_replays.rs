@@ -407,7 +407,10 @@ fn restore_then_delete(split: bool) -> BoxFuture<'static, History> {
 }
 
 /// Main writes `/x.txt`, and the fork writes it and then restores the
-/// revision that it started from.
+/// revision that it started from. The restore of a small file is a put of
+/// its bytes under a new content ID, so the fork's file differs from its
+/// fork-point revision, and a replay of both commits reports a content
+/// conflict too.
 fn content_conflict_then_back(split: bool) -> BoxFuture<'static, History> {
     async move {
         let mut history = History::new(split).await;
@@ -908,7 +911,10 @@ async fn the_parts_beside_a_conflict_apply() {
     assert!(tree["/d"].contains("fork") && tree.contains_key("/d/m.txt"));
     let ((tree, one_reports), (_, split_reports)) = both(content_conflict_then_back).await;
     assert!(tree["/x.txt"].contains("main-1"));
-    assert_eq!(one_reports, [Report::new()]);
+    assert_eq!(
+        one_reports,
+        [vec![on(MergeConflictKind::Content, "/x.txt")]]
+    );
     assert_eq!(split_reports[1], [on(MergeConflictKind::Content, "/x.txt")]);
     let ((tree, _), _) = both(access_beside_a_content_conflict).await;
     let read_write = grants(&[AccessRight::Read, AccessRight::Write]);

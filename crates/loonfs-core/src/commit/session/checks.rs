@@ -128,7 +128,7 @@ impl<S: ObjectStore + ?Sized> CommitSession<'_, S> {
     /// checked against the floor leaves them alone, so none copies a
     /// revision whose content the collector reclaims
     /// ([format section 10.3](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#103-row-retention-during-a-base-compaction)).
-    pub(super) async fn resolve_restore_source_revision(
+    pub(crate) async fn resolve_restore_source_revision(
         &self,
         inode_id: InodeId,
         source_revision_no: RevisionNo,

@@ -276,13 +276,47 @@ impl CommitCandidate {
         by_reference
     }
 
-    /// Request bytes before planning adds any resident bytes a fresh chain copies.
+    /// Returns the inline content bytes that the request includes: its
+    /// inline values and its appended bytes. Planning a copy or a restore can
+    /// add more (see [`Self::inline_content_bytes_upper_bound`]).
     pub fn inline_content_bytes(&self) -> usize {
         self.inline_content
             .iter()
             .fold(self.appended_bytes(), |total, value| {
                 total.saturating_add(value.bytes().len())
             })
+    }
+
+    /// Bounds the inline content bytes of the commit's WAL record before
+    /// planning: the request's own inline content bytes, and
+    /// `inline_content_threshold_bytes` for each copy or restore, because
+    /// the plan of a copy or a restore of a source of at most the threshold
+    /// includes the source's bytes (format spec, "Copies and restores").
+    pub fn inline_content_bytes_upper_bound(&self, inline_content_threshold_bytes: usize) -> usize {
+        self.intent()
+            .operations
+            .iter()
+            .filter(|operation| super::super::wal_size::copies_content(operation))
+            .fold(self.inline_content_bytes(), |total, _| {
+                total.saturating_add(inline_content_threshold_bytes)
+            })
+    }
+
+    /// Bounds the WAL record bytes that the plans of the commit's copies and
+    /// restores can add to [`Self::wal_record_bytes_upper_bound`]: a piece
+    /// of `inline_content_threshold_bytes` bytes for each one, with its
+    /// framing. A queue that groups commits adds it, so that a commit that
+    /// fits alone never makes its batch too large. A commit alone is refused
+    /// only by its planned record.
+    pub fn copied_wal_record_bytes_upper_bound(
+        &self,
+        inline_content_threshold_bytes: usize,
+    ) -> usize {
+        super::super::wal_size::copied_pieces_bytes_upper_bound(
+            self.intent(),
+            &self.inline_content,
+            inline_content_threshold_bytes,
+        )
     }
 
     /// Bytes the request's appends add. They always travel in the WAL.

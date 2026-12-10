@@ -1,10 +1,13 @@
 //! Copies, restores, appends, merges, and direct downloads of chains whose
 //! layouts end in an inline extent, each of which writes the inline extent's
 //! bytes to one span object, because a commit's layout never has an inline
-//! extent.
+//! extent. A copy or a restore writes the object only for a source with an
+//! object extent or over the inline threshold, and the copy of any other
+//! source is a put of its bytes (see `copies`).
 
 use super::*;
 use crate::authorize::{Authorizer, ReadAccess};
+use crate::storage::content_admission::PreparedContent;
 use crate::storage::content_location::extent_object_key;
 use crate::{MergeAllowance, MergeRequest, NamespaceWriterEngine, ObjectRange};
 use loonfs_objectstore::keys::content_blob;
@@ -24,6 +27,27 @@ const SPLITS: [(&str, u64); 2] = [
 ];
 
 impl InlineFile {
+    /// Returns a file at `path` in the file's namespace whose chain is a new
+    /// chain of `bytes`, which no revision refers to.
+    fn with_chain(&self, path: &str, bytes: &[u8]) -> InlineFile {
+        InlineFile {
+            directory: Arc::clone(&self.directory),
+            store: Arc::clone(&self.store),
+            namespace_id: self.namespace_id.clone(),
+            path: path.to_owned(),
+            inode_id: self.inode_id,
+            content_ref: ContentRef::blob_v1(
+                ContentId::generate(),
+                bytes,
+                loonfs_types::ChecksumAlgorithm::Crc64nvme,
+            ),
+            bytes: bytes.to_vec(),
+            revision_no: RevisionNo(1),
+            folded: self.folded.clone(),
+            head_seq: self.head_seq,
+        }
+    }
+
     /// Returns the same file in `namespace_id`, a fork of the file's
     /// namespace.
     fn in_fork(&self, namespace_id: &NamespaceId) -> InlineFile {
@@ -188,9 +212,8 @@ impl InlineFile {
     }
 }
 
-/// Checks that a copy of a file whose layout ends in an inline extent, alone
-/// or after an object extent, and whose reference needs no pending pieces,
-/// writes the inline
+/// Checks that a copy of a file whose layout is an object extent and an inline
+/// extent, and whose reference needs no pending pieces, writes the inline
 /// extent's bytes to one span object, and that the chain's later copy, the
 /// creator's append to the chain's newest revision, and a restore write
 /// none: the copy's layout, which is as long as the inline extent's layout and
@@ -198,7 +221,8 @@ impl InlineFile {
 /// before and after a fold.
 #[tokio::test]
 async fn a_copy_writes_the_inline_extent_to_one_object_that_later_writes_use() {
-    for (case, split) in SPLITS {
+    // A copy of a file in an inline extent alone is a put of the file's bytes.
+    for (case, split) in SPLITS.into_iter().filter(|&(_, split)| split > 0) {
         let (file, layout) = split_file(b"a file whose last bytes are rows", split).await;
         let revision_no = file.revision_no.0;
         let mut engine = file.commit_engine().await;
@@ -375,6 +399,114 @@ async fn a_fold_keeps_a_last_own_extent_that_its_layout_row_cuts() {
     }
 }
 
+/// Checks the case that makes a commit's layout never read inline extents. A
+/// chain has a layout of an inline extent alone, and no revision in the basis refers to
+/// it. A commit in the WAL tail refers to the chain's first 90 bytes with a
+/// layout of one object, as a replay commit can. A copy of that file
+/// includes the 90 bytes that it reads from the inline extent, as a new chain with no
+/// layout, and an append to that file starts a new chain that writes the
+/// cut inline extent's bytes to an object, so a base compaction of every run,
+/// which drops the chain's layout and inline extents, leaves every revision
+/// readable before and after a fold.
+#[tokio::test]
+async fn a_copy_survives_a_compaction_that_drops_an_inline_extent_no_revision_refers_to() {
+    let file = inline_file(b"main").await;
+    let bytes: Vec<u8> = (0..100_u8).collect();
+    let chain = file.with_chain("/shared", &bytes);
+    chain
+        .publish_runs(vec![vec![chain.layout(vec![], 100)]])
+        .await;
+    let prefix = ContentRef::blob_v1(
+        chain.content_ref.content_id.clone(),
+        &bytes[..90],
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    );
+    let object = ContentLayout {
+        creator_namespace_id: file.namespace_id.clone(),
+        extents: vec![chain.span_object_of(&bytes[..90], 0, 90).await],
+        inline_extent_bytes: 0,
+    };
+    let mut engine = file.commit_engine().await;
+    publish(
+        &mut engine,
+        &crate::test_support::writer_at("writer", 1_000),
+        CommitCandidate::prepared(
+            CommitIntent {
+                commit_id: CommitId::parse("shared").expect("commit"),
+                actor_id: loonfs_test_support::test_actor(),
+                subject: None,
+                message: None,
+                preconditions: Vec::new(),
+                operations: vec![put(&chain.path, &prefix)],
+            },
+            vec![PreparedContent::for_pool_member(
+                file.namespace_id.clone(),
+                prefix.clone(),
+                object,
+                u64::MAX,
+            )],
+        ),
+    )
+    .await
+    .expect("commit the shared file");
+    file.store.reset();
+    file.commit(&mut engine, "copy", copy(&chain.path, "/copy"))
+        .await;
+    assert_eq!(file.written_content_keys(), Vec::<String>::new());
+    let layouts = file.newest_layouts().await;
+    let [(content_id, None)] = layouts.as_slice() else {
+        panic!("expected one revision with no layout, got {layouts:?}");
+    };
+    assert_ne!(*content_id, chain.content_ref.content_id);
+    // The shared file's revision is shorter than the chain's greatest
+    // layout, so an append to it starts a new chain.
+    file.store.reset();
+    file.commit(&mut engine, "append", append(&chain.path, b"!"))
+        .await;
+    let layouts = file.newest_layouts().await;
+    let [(content_id, Some(written))] = layouts.as_slice() else {
+        panic!("expected one layout, got {layouts:?}");
+    };
+    assert_ne!(*content_id, chain.content_ref.content_id);
+    let inline_alone = ContentLayout {
+        creator_namespace_id: file.namespace_id.clone(),
+        extents: Vec::new(),
+        inline_extent_bytes: 0,
+    };
+    chain
+        .assert_one_object(&inline_alone, written, &file.namespace_id, &bytes[..90])
+        .await;
+
+    let (_, runs) = chain.layout_group_runs().await;
+    chain.compact_oldest_layout_runs(runs.len()).await;
+    assert!(
+        chain
+            .chain_layouts_by_run()
+            .await
+            .iter()
+            .all(|(_, rows)| rows.is_empty()),
+        "the compaction drops every row of the chain"
+    );
+    for folded in [false, true] {
+        if folded {
+            // The compaction's install acquired the writer, so a new engine
+            // folds the tail.
+            file.commit_engine().await.fold().await.expect("fold");
+        }
+        for path in [chain.path.as_str(), "/copy"] {
+            assert_eq!(
+                file.revision(path, 1).await,
+                &bytes[..90],
+                "{path}, folded: {folded}"
+            );
+        }
+        assert_eq!(
+            file.revision(&chain.path, 2).await,
+            [&bytes[..90], b"!"].concat(),
+            "folded: {folded}"
+        );
+    }
+}
 /// Checks that a copy of a file whose layout is an object extent and an inline
 /// extent, and whose reference needs pending pieces, writes the inline
 /// extent's bytes followed by the pieces to one span object, whose extent
@@ -579,6 +711,44 @@ async fn a_merge_writes_an_inline_extent_and_its_pieces_to_one_object() {
             "pieces: {pieces:?}"
         );
     }
+}
+
+/// Checks that a merge treats a fork's restore of a small file to its
+/// fork-point revision as a content change, because the restore is a put of
+/// the revision's bytes as a new chain, and merge planning compares content
+/// references whole. The fork appends to the file and restores revision 1,
+/// and the merge gives the file in the main namespace a new revision with
+/// the same bytes under the restore's chain.
+#[tokio::test]
+async fn a_forks_restore_of_a_small_file_to_its_fork_point_revision_merges_as_a_content_change() {
+    let main = folded_inline_file(b"a small file at the fork point").await;
+    let target = NamespaceId::parse("inline-fork").expect("fork id");
+    main.fork(&target).await;
+    let fork = main.in_fork(&target);
+    let mut engine = fork.commit_engine().await;
+    fork.commit(&mut engine, "append", append(&fork.path, b"!"))
+        .await;
+    fork.commit(&mut engine, "restore", restore(&fork.path, 1))
+        .await;
+    let restored = newest_records(&fork.store, &target)
+        .await
+        .into_iter()
+        .flat_map(|record| record.deltas)
+        .find_map(|delta| match delta.delta {
+            WalDelta::AppendFileRevision { content_ref, .. } => Some(content_ref),
+            _ => None,
+        })
+        .expect("the restore's revision");
+    assert_ne!(restored.content_id, main.content_ref.content_id);
+    main.merge(&target).await;
+    let layouts = main.newest_layouts().await;
+    assert!(
+        layouts
+            .iter()
+            .any(|(content_id, _)| *content_id == restored.content_id),
+        "{layouts:?}"
+    );
+    assert_eq!(main.revision(&main.path, 2).await, main.bytes);
 }
 
 /// Checks that a direct download of a file whose layout ends in an inline

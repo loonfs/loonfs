@@ -202,6 +202,7 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
         view.wal_tail(),
         view.metadata_view(),
         view.content_writes(),
+        view.inline_content_threshold_bytes,
         clock.request_at_ms(),
     );
     let mut accepted_payloads = Vec::new();

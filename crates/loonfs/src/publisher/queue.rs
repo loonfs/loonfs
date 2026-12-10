@@ -36,7 +36,6 @@ pub(super) struct PreparedCandidate {
     pub(super) candidate: CommitCandidate,
     pub(super) estimated_retained_bytes: usize,
     pub(super) wal_record_bytes_upper_bound: usize,
-    pub(super) inline_content_bytes: usize,
 }
 
 impl PreparedCandidate {
@@ -44,7 +43,6 @@ impl PreparedCandidate {
         Self {
             estimated_retained_bytes: candidate.estimated_retained_bytes(),
             wal_record_bytes_upper_bound: candidate.wal_record_bytes_upper_bound(),
-            inline_content_bytes: candidate.inline_content_bytes(),
             candidate,
         }
     }
@@ -256,8 +254,22 @@ impl NamespacePublisher {
 
         let queued = queued_candidates(&state);
         let is_merge = candidate.candidate.is_merge();
-        let wal_record_bytes_upper_bound = candidate.wal_record_bytes_upper_bound;
-        let inline_content_bytes = candidate.inline_content_bytes;
+        let inline_content = &self.context.runtime_core.config().inline_content;
+        let threshold = inline_content.inline_content_threshold_bytes;
+        // A copy or a restore of a small source includes the source's bytes,
+        // so the batch is charged the inline threshold for each one, in its
+        // inline bytes and with the piece's framing in its record bound, and
+        // a batch's planned bytes never pass a WAL object's limit because of
+        // the copies in it. Admission refused the commit alone by its record
+        // bound without that charge, so a commit alone fails only by its plan.
+        let wal_record_bytes_upper_bound = candidate.wal_record_bytes_upper_bound.saturating_add(
+            candidate
+                .candidate
+                .copied_wal_record_bytes_upper_bound(threshold),
+        );
+        let inline_content_bytes = candidate
+            .candidate
+            .inline_content_bytes_upper_bound(threshold);
         let candidate = BatchCandidate {
             permit: Arc::clone(&waiter.permit),
             request: request.clone(),
@@ -281,12 +293,7 @@ impl NamespacePublisher {
                     && batch
                         .inline_content_bytes
                         .saturating_add(inline_content_bytes)
-                        <= self
-                            .context
-                            .runtime_core
-                            .config()
-                            .inline_content
-                            .inline_content_wal_object_budget_bytes =>
+                        <= inline_content.inline_content_wal_object_budget_bytes =>
             {
                 batch.wal_record_bytes_upper_bound += wal_record_bytes_upper_bound;
                 batch.inline_content_bytes += inline_content_bytes;

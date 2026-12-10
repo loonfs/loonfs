@@ -150,6 +150,90 @@ async fn upload_evidence_carries_a_layout_on_every_reference() {
     fold_to_objects(&mut engine).await;
 }
 
+/// Checks the layouts of a commit that puts an uploaded file and then appends
+/// to it: the upload's delta keeps a layout of the upload's whole object, cut
+/// to the first appended piece's offset, and the append's delta, a later
+/// delta of the same chain, has no layout (format spec, "Revision delta
+/// layouts").
+#[tokio::test]
+async fn an_upload_and_an_append_in_one_commit_lay_out_only_the_upload() {
+    let (_directory, store, mut engine, context) = setup().await;
+    let namespace_id = engine.namespace.namespace_id.clone();
+    let stored = crate::test_support::namespace_store(&store, &namespace_id)
+        .store_bytes_as_content(b"uploaded")
+        .await
+        .expect("upload");
+    let request = CommitIntent {
+        commit_id: CommitId::parse("upload-then-append").expect("commit"),
+        actor_id: loonfs_test_support::test_actor(),
+        subject: None,
+        message: None,
+        preconditions: Vec::new(),
+        operations: vec![put("/f", stored.content_ref()), append("/f", b"!")],
+    };
+    publish(
+        &mut engine,
+        &context,
+        CommitCandidate::prepared(
+            request,
+            vec![PreparedContent::for_durable_content_write(
+                namespace_id.clone(),
+                stored.content_ref().clone(),
+            )],
+        ),
+    )
+    .await
+    .expect("commit");
+
+    let key = store
+        .list_prefix(&wal_prefix(&namespace_id))
+        .await
+        .expect("list WAL")
+        .pop()
+        .expect("WAL key");
+    let bytes = store.get(&key, None).await.expect("get").expect("WAL");
+    let wal = decode_wal_object_envelope_zstd(&bytes).expect("decode WAL");
+    let record = &wal.payload().records()[0];
+    let revisions: Vec<_> = record
+        .deltas
+        .iter()
+        .filter_map(|delta| match &delta.delta {
+            WalDelta::AppendFileRevision {
+                content_ref,
+                layout,
+                ..
+            } => Some((content_ref, layout)),
+            _ => None,
+        })
+        .collect();
+    let [(uploaded, upload_layout), (appended, append_layout)] = revisions.as_slice() else {
+        panic!("expected two revisions, got {revisions:?}");
+    };
+    assert_eq!(*uploaded, stored.content_ref());
+    assert_eq!(appended.content_id, uploaded.content_id);
+    assert_eq!(appended.size_bytes, 9);
+    let upload_layout = upload_layout.as_ref().expect("the upload's layout");
+    assert_eq!(upload_layout.size_bytes(), 8);
+    assert_eq!(upload_layout.inline_extent_bytes, 0);
+    let [extent] = upload_layout.extents.as_slice() else {
+        panic!("expected one extent: {upload_layout:?}");
+    };
+    assert_eq!(extent.object, ExtentObject::Whole {});
+    assert_eq!(
+        (extent.offset, extent.length, extent.object_bytes),
+        (0, 8, 8)
+    );
+    assert_eq!(append_layout, &&None);
+    assert_eq!(
+        record
+            .inline_content
+            .iter()
+            .map(|piece| (&piece.content_id, piece.offset, piece.bytes.as_slice()))
+            .collect::<Vec<_>>(),
+        [(&uploaded.content_id, 8, b"!".as_slice())]
+    );
+}
+
 #[tokio::test]
 async fn folds_write_spans_and_combine_small_tail_extents() {
     let (_directory, store, mut engine, context) = setup().await;
@@ -1381,6 +1465,7 @@ async fn a_copy_carries_its_layout_without_shadowing_a_longer_fold() {
         view.wal_tail(),
         view.metadata_view(),
         ContentWrites::new(&namespace.store, &content_writes, view.head()),
+        namespace.inline_content_threshold_bytes,
         context.now_ms,
     );
     let plan = session
@@ -1493,6 +1578,9 @@ async fn a_failed_layout_write_names_the_requests_operation() {
         view.wal_tail(),
         view.metadata_view(),
         ContentWrites::new(&namespace.store, &content_writes, view.head()),
+        // A threshold of 0 makes the copy keep its source's chain, so its
+        // plan writes the source's bytes to an object.
+        0,
         context.now_ms,
     )
     .prepare_commit(
@@ -1647,6 +1735,9 @@ async fn a_pending_reference_keeps_its_chain_through_a_floor_advance() {
             view.wal_tail(),
             view.metadata_view(),
             ContentWrites::new(&namespace.store, &content_writes, view.head()),
+            // A threshold of 0 makes the copy keep its source's chain, so its
+            // plan writes the source's bytes to an object.
+            0,
             context.now_ms,
         );
         let mut plan = session

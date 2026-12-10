@@ -171,7 +171,7 @@ Any content object of a chain other than the chain's "whole object" (`content/{c
 
 ### Piece
 
-A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to content objects as extents before publishing a manifest covering that WAL object. Copy validation, merge planning, and forking a source with a WAL tail can also materialize another member's pieces into extents so they don't wait for that member's fold.
+A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to [inline extents](#inline-extent) or to content objects before publishing a manifest covering that WAL object. Validation of a copy or a restore that keeps its source's reference (one whose source's resolved location has an object extent, or whose source is over the inline threshold), merge planning, and forking a source with a WAL tail can also materialize another member's pieces into extents so they don't wait for that member's fold. Any other copy or restore includes the source's bytes as a new piece, which is what the commit's WAL object stores. The commit queue charges every copy or restore the inline threshold before planning, whichever way it goes.
 
 ### Inline content
 

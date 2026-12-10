@@ -79,19 +79,23 @@ impl Default for PublicationPolicy {
 /// Writer policy for content stored in WAL objects.
 ///
 /// A commit's inline values and appended bytes always travel in its WAL
-/// object. They count toward the WAL object budget and the inline tail
-/// limit. The publisher stops adding commits to a WAL object once their
-/// inline bytes reach the budget, so a commit whose inline and appended bytes
-/// pass it publishes in a WAL object of its own. A commit whose inline and
-/// appended bytes total more than `MAX_WAL_OBJECT_INLINE_CONTENT_BYTES`
-/// (4 MiB) is refused with `invalid_request`. See `docs/specs/api.md`,
-/// section 5.2.
+/// object, and so do the bytes of each copy or restore of a file of at most
+/// the inline threshold whose bytes are in no object. They count toward the
+/// WAL object budget and the inline tail limit. The publisher stops adding
+/// commits to a WAL object once their inline bytes reach the budget, and it
+/// charges each copy or restore the threshold before planning, so a commit
+/// whose inline bytes pass the budget publishes in a WAL object of its own.
+/// A commit whose inline and appended bytes total more than
+/// `MAX_WAL_OBJECT_INLINE_CONTENT_BYTES` (4 MiB) is refused with
+/// `invalid_request`, and one whose copies take it past that limit is
+/// refused with `commit_too_large`. See `docs/specs/api.md`, section 5.2.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InlineContentPolicy {
-    /// Largest content prepared inline, and the most of a chain's bytes that
-    /// a fold keeps in the chain's layout row before it writes them to an
-    /// object; defaults to 64 KiB. With a threshold of 0, LoonFS uploads every
+    /// Largest content prepared inline, the largest copy or restore whose
+    /// bytes a commit includes, and the most of a chain's bytes that a fold
+    /// keeps in the chain's layout row before it writes them to an object;
+    /// defaults to 64 KiB. With a threshold of 0, LoonFS uploads every
     /// nonempty file, appended bytes stay in the WAL until a fold, and a fold
     /// writes every chain's new bytes to an object.
     pub inline_content_threshold_bytes: usize,

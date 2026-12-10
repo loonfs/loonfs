@@ -336,6 +336,7 @@ async fn maximum_requests_encode_within_the_admitted_estimate() {
             &tail,
             MetadataView::in_memory(&manifest, &base, None, head.seq),
             ContentWrites::new(&store, &content_writes, &head),
+            crate::limits::DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,
             u64::MAX,
         );
         let plan = session

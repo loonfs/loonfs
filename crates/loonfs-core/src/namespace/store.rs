@@ -44,7 +44,8 @@ pub struct NamespaceStore<S> {
     pub(crate) inline_content_tail_limit_bytes: usize,
     /// The runtime's inline threshold: the most bytes that a fold keeps in a
     /// chain's layout row before it writes them to an object (format spec,
-    /// "Publishing a manifest").
+    /// "Publishing a manifest"), and the largest copy or restore whose bytes
+    /// a commit includes.
     pub(crate) inline_content_threshold_bytes: usize,
 }
 

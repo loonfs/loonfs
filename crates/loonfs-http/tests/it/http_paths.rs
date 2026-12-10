@@ -106,7 +106,15 @@ async fn http_put_no_replace_and_copy_preserve_cli_semantics() {
     let source_entry = harness.client.stat(&source).await.expect("source stat");
     let dest_entry = harness.client.stat(&destination).await.expect("dest stat");
     assert_ne!(source_entry.inode_id, dest_entry.inode_id);
-    assert_eq!(source_entry.content_ref(), dest_entry.content_ref());
+    // A copy of a small file is a put of its bytes under a new content ID.
+    assert_eq!(
+        source_entry
+            .content_ref()
+            .map(|content_ref| (content_ref.size_bytes, &content_ref.checksum)),
+        dest_entry
+            .content_ref()
+            .map(|content_ref| (content_ref.size_bytes, &content_ref.checksum))
+    );
     let dest_bytes = harness
         .client
         .read_file(&destination)

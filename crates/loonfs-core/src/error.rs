@@ -713,12 +713,17 @@ impl CoreError {
     /// Returns this error with the index of the commit operation that failed
     /// with it. `ManifestReplaced` is returned as it is, because it reports
     /// the commit's basis and not the operation, and the commit is published
-    /// again on the current manifest.
+    /// again on the current manifest. `CommitTooLarge` is returned as it is,
+    /// because it reports the whole commit, which a check after planning
+    /// also returns it for.
     pub(crate) fn at_operation(self, operation_index: usize) -> Self {
         let Ok(operation_index) = u32::try_from(operation_index) else {
             return self;
         };
-        if matches!(self, Self::ManifestReplaced { .. }) {
+        if matches!(
+            self,
+            Self::ManifestReplaced { .. } | Self::CommitTooLarge { .. }
+        ) {
             return self;
         }
         Self::FailedOperation {

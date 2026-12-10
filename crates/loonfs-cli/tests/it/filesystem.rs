@@ -313,10 +313,13 @@ fn embedded_profile_filesystem_flow_works_end_to_end() {
     assert_success(&source);
     assert_success(&copy);
     assert_ne!(json_data(&source)["inode_id"], json_data(&copy)["inode_id"]);
-    assert_eq!(
-        json_data(&source)["content_ref"],
-        json_data(&copy)["content_ref"]
-    );
+    // A copy of a small file is a put of its bytes under a new content ID.
+    for field in ["size_bytes", "checksum"] {
+        assert_eq!(
+            json_data(&source)["content_ref"][field],
+            json_data(&copy)["content_ref"][field]
+        );
+    }
 
     let cat = harness.run(&["cat", "/docs/hello.txt"]);
     assert_success(&cat);

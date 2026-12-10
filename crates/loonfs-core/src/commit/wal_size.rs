@@ -316,6 +316,60 @@ pub(crate) fn conflict_bytes(conflict: &MergeConflict, first: bool) -> usize {
     field_bytes.saturating_add(entry.len())
 }
 
+/// The record's `inline_content` field without its pieces: the field's name
+/// and the array's header.
+const INLINE_CONTENT_FIELD_BYTES: usize = cbor_string_bytes("inline_content".len()) + 9;
+
+/// Returns whether `request` itself puts pieces in its WAL record: inline
+/// values or appended bytes.
+fn request_carries_pieces(request: &CommitIntent, inline_content: &[InlineContent]) -> bool {
+    !inline_content.is_empty()
+        || request
+            .operations
+            .iter()
+            .any(|operation| operation.appended_content().is_some())
+}
+
+/// Returns whether `operation` is a copy or a restore, whose plan can add a
+/// piece of the source's bytes to the commit (format spec, "Copies and
+/// restores").
+pub(crate) fn copies_content(operation: &FilesystemOperation) -> bool {
+    matches!(
+        operation,
+        FilesystemOperation::CopyPath { .. }
+            | FilesystemOperation::CopyByInode { .. }
+            | FilesystemOperation::RestoreRevision { .. }
+            | FilesystemOperation::RestoreRevisionByInode { .. }
+    )
+}
+
+/// Bounds the bytes that the copies and restores of `request` can add to
+/// its WAL record before planning: for each one, a piece of
+/// `inline_content_threshold_bytes` bytes, and the record's `inline_content`
+/// field when the request puts no pieces of its own.
+pub(crate) fn copied_pieces_bytes_upper_bound(
+    request: &CommitIntent,
+    inline_content: &[InlineContent],
+    inline_content_threshold_bytes: usize,
+) -> usize {
+    let copies = request
+        .operations
+        .iter()
+        .filter(|operation| copies_content(operation))
+        .count();
+    if copies == 0 {
+        return 0;
+    }
+    let field_bytes = if request_carries_pieces(request, inline_content) {
+        0
+    } else {
+        INLINE_CONTENT_FIELD_BYTES
+    };
+    copies
+        .saturating_mul(APPEND_PIECE_BYTES.saturating_add(inline_content_threshold_bytes))
+        .saturating_add(field_bytes)
+}
+
 pub(crate) fn estimated_wal_record_bytes(
     request: &CommitIntent,
     merge: Option<&MergeRecord>,
@@ -327,17 +381,12 @@ pub(crate) fn estimated_wal_record_bytes(
         request.message.as_deref(),
         merge,
     );
-    let carries_pieces = !inline_content.is_empty()
-        || request
-            .operations
-            .iter()
-            .any(|operation| operation.appended_content().is_some());
-    let inline_bytes = if !carries_pieces {
+    let inline_bytes = if !request_carries_pieces(request, inline_content) {
         0
     } else {
-        inline_content.iter().fold(
-            cbor_string_bytes("inline_content".len()) + 9,
-            |bytes, value| {
+        inline_content
+            .iter()
+            .fold(INLINE_CONTENT_FIELD_BYTES, |bytes, value| {
                 bytes.saturating_add(cbor_map_bytes(&[
                     (
                         "content_id",
@@ -346,8 +395,7 @@ pub(crate) fn estimated_wal_record_bytes(
                     ("offset", INTEGER_BYTES),
                     ("bytes", cbor_string_bytes(value.bytes().len())),
                 ]))
-            },
-        )
+            })
     };
     request.operations.iter().fold(
         fixed_bytes.saturating_add(inline_bytes),
@@ -404,7 +452,14 @@ pub(crate) fn planned_wal_record_bytes(
         .fold(0_usize, |total, bytes| {
             total.saturating_add(APPEND_PIECE_BYTES + bytes.len())
         });
-    let planned = appended.iter().fold(0_usize, |total, piece| {
+    // A copy or a restore can put the record's first piece, and then the
+    // record has an `inline_content` field that the request didn't start.
+    let field_bytes = if appended.is_empty() || request_carries_pieces(request, inline_content) {
+        0
+    } else {
+        INLINE_CONTENT_FIELD_BYTES
+    };
+    let planned = appended.iter().fold(field_bytes, |total, piece| {
         total.saturating_add(APPEND_PIECE_BYTES + piece.bytes.len())
     });
     estimated_wal_record_bytes(request, merge, inline_content)

@@ -61,14 +61,17 @@ pub(crate) fn merge_fingerprint(
 
 /// The planning of one operation: the namespace, the request's authorizer,
 /// the commit's state, which the operation's writes change, the commit's
-/// pieces, where content writes go, the commit's sequence, and where the IDs
-/// of the inodes it creates come from.
+/// pieces, where content writes go, the inline threshold, the commit's
+/// sequence, and where the IDs of the inodes it creates come from.
 pub(super) struct OperationPlanningSession<'p, 'c, S: ObjectStore + ?Sized> {
     pub(super) namespace_id: &'p NamespaceId,
     pub(super) authorizer: Authorizer<'p>,
     pub(super) commit: &'p mut CommitSession<'c, S>,
     pub(super) pieces: &'p mut CommitPieces<'c, S>,
     pub(super) content_writes: ContentWrites<'p, S>,
+    /// The largest copy or restore whose bytes the commit includes (see
+    /// [`Self::copy_content`]).
+    pub(super) inline_content_threshold_bytes: u64,
     /// The sequence that the commit is assigned.
     pub(super) committed_seq: CommitSeq,
     pub(super) created_inode_ids: CreatedInodeIds<'p>,
@@ -501,6 +504,7 @@ mod tests {
             view.wal_tail(),
             view.metadata_view(),
             ContentWrites::new(&namespace.store, &content_writes, view.head()),
+            namespace.inline_content_threshold_bytes,
             1,
         );
         let content = request
