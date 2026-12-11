@@ -41,7 +41,7 @@ fn shared_layout(namespace_id: &NamespaceId, index: usize) -> ContentLayoutRecor
                 })
                 .collect(),
         },
-        inline_extent: bytes::Bytes::new(),
+        inline_extent_block: None,
     }
 }
 
@@ -265,7 +265,7 @@ async fn a_false_match_of_an_extent_filter_stays_until_no_root_lists_its_segment
                 })
                 .collect(),
         },
-        inline_extent: bytes::Bytes::new(),
+        inline_extent_block: None,
     });
     let (manifest, protected) = layout_manifest(&store, &namespace_id, rows).await;
     let segment = manifest
@@ -349,7 +349,7 @@ async fn an_extent_of_a_superseded_layout_row_stays_until_no_root_lists_its_segm
                 length: size_bytes,
             }],
         },
-        inline_extent: bytes::Bytes::new(),
+        inline_extent_block: None,
     };
     // The longer layout, from a later run, supersedes the first one and lists
     // a combined object instead of the first object.

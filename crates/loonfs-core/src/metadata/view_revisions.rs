@@ -12,6 +12,7 @@ use crate::metadata::{
     AccessRevisionRecord, AttributesRevisionRecord, ContentLayoutRecord, RevisionRecord,
 };
 use crate::segment::BlocksPerRefill;
+use crate::storage::content_location::LocatedContentLayout;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::lookup_keys;
 use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
@@ -403,20 +404,39 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
             move || async move {
                 let row =
                     manifest_index::content_layout(self.manifest_segments(), content_id).await?;
-                Ok(row.as_ref().map(LayoutHead::from_row))
+                Ok(row
+                    .as_ref()
+                    .map(|located| LayoutHead::from_row(&located.record)))
             },
         )
         .await
     }
 
+    /// Returns the chain's greatest layout row in the view, without the
+    /// location of its inline extent block, for a test that checks the row.
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn content_layout(
         &self,
         content_id: &ContentId,
     ) -> Result<Option<ContentLayoutRecord>> {
+        Ok(self
+            .located_content_layout(content_id)
+            .await?
+            .map(|located| located.record))
+    }
+
+    /// Returns the chain's greatest layout row in the view, with where its
+    /// inline extent block is.
+    pub(crate) async fn located_content_layout(
+        &self,
+        content_id: &ContentId,
+    ) -> Result<Option<LocatedContentLayout>> {
         Ok(newest(
-            self.row_content_layout(content_id).cloned(),
+            self.row_content_layout(content_id)
+                .cloned()
+                .map(LocatedContentLayout::unlocated),
             manifest_index::content_layout(self.manifest_segments(), content_id).await?,
-            |row| (row.size_bytes, row.committed_seq),
+            |located| (located.record.size_bytes, located.record.committed_seq),
         ))
     }
 

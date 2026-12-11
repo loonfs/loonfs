@@ -64,15 +64,29 @@ impl<S: ObjectStore + ?Sized> crate::storage::content_location::LayoutLookup
     async fn content_layout(
         &self,
         content_id: &loonfs_types::ContentId,
-    ) -> Result<Option<ContentLayoutRecord>> {
-        self.content_layout(content_id).await
+    ) -> Result<Option<crate::storage::content_location::LocatedContentLayout>> {
+        self.located_content_layout(content_id).await
     }
 
     async fn basis_content_layout(
         &self,
         content_id: &loonfs_types::ContentId,
     ) -> Result<Option<ContentLayoutRecord>> {
-        super::manifest_index::content_layout(self.sources.manifest, content_id).await
+        Ok(
+            super::manifest_index::content_layout(self.sources.manifest, content_id)
+                .await?
+                .map(|located| located.record),
+        )
+    }
+
+    async fn load_inline_extent_block(
+        &self,
+        location: &crate::segment::inline_extent_block_load::InlineExtentBlockLocation,
+    ) -> Result<bytes::Bytes> {
+        self.sources
+            .manifest
+            .load_inline_extent_block(location)
+            .await
     }
 }
 

@@ -28,13 +28,26 @@ struct Layout(ContentLayoutRecord);
 
 #[async_trait::async_trait]
 impl LayoutLookup for Layout {
-    async fn content_layout(&self, _: &ContentId) -> Result<Option<ContentLayoutRecord>> {
-        Ok(Some(self.0.clone()))
+    async fn content_layout(
+        &self,
+        _: &ContentId,
+    ) -> Result<Option<crate::storage::content_location::LocatedContentLayout>> {
+        Ok(Some(
+            crate::storage::content_location::LocatedContentLayout::unlocated(self.0.clone()),
+        ))
     }
 
     /// The one layout row has no basis of its own.
     async fn basis_content_layout(&self, _: &ContentId) -> Result<Option<ContentLayoutRecord>> {
         Ok(None)
+    }
+
+    /// The one layout row has no inline extent.
+    async fn load_inline_extent_block(
+        &self,
+        _: &crate::segment::inline_extent_block_load::InlineExtentBlockLocation,
+    ) -> Result<Bytes> {
+        panic!("a layout row without an inline extent has no inline extent block")
     }
 }
 
@@ -160,7 +173,7 @@ async fn fixture_of<S: ObjectStore>(
             inline_extent_bytes: 0,
             extents: layout_extents,
         },
-        inline_extent: bytes::Bytes::new(),
+        inline_extent_block: None,
     });
     let mut reference = ContentRef {
         kind: loonfs_types::ContentRefKind::BlobV1,

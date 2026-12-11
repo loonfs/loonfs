@@ -5,6 +5,9 @@ use super::block_memo::SessionBlockMemo;
 use super::cache::MetadataSegmentCache;
 use super::data_block_load::load_segment_data_block_span;
 use super::index_block_load::{load_segment_filter, load_segment_index_for_compaction};
+use super::inline_extent_block_load::{
+    load_inline_extent_block, load_inline_extent_block_range, InlineExtentBlockLocation,
+};
 #[cfg(any(test, feature = "test-support"))]
 use super::keeper::KeptBy;
 use super::keeper::SegmentKeeper;
@@ -46,8 +49,39 @@ pub(crate) struct PageBounds {
     pub(crate) max_bytes: usize,
 }
 
+/// A row iterator of one scan.
+type ScanIterator<'d> = SegmentRowIterator<MetadataRow, ScanDescriptor<'d>, ()>;
+
+/// What a scan records beside each row that it returns, from the iterator
+/// whose head the row is. A plain scan records nothing, and a lookup of a
+/// layout records where the row's inline extent block is.
+pub(crate) trait ScannedRowExtra: Sized {
+    fn of_head(iterator: &ScanIterator<'_>) -> Self;
+}
+
+impl ScannedRowExtra for () {
+    fn of_head(_: &ScanIterator<'_>) -> Self {}
+}
+
+impl ScannedRowExtra for Option<InlineExtentBlockLocation> {
+    fn of_head(iterator: &ScanIterator<'_>) -> Self {
+        let handle = *iterator.head_inline_extent_block()?;
+        let segment = iterator
+            .current_segment()
+            .expect("an iterator with a head row has an open segment");
+        Some(InlineExtentBlockLocation {
+            segment: segment.descriptor.clone(),
+            handle,
+        })
+    }
+}
+
 /// Whether a page of `rows` holding `rows_bytes` is at either of `bounds`.
-fn page_full(rows: &BTreeMap<String, MetadataRow>, rows_bytes: usize, bounds: PageBounds) -> bool {
+fn page_full<X>(
+    rows: &BTreeMap<String, (MetadataRow, X)>,
+    rows_bytes: usize,
+    bounds: PageBounds,
+) -> bool {
     rows.len() == bounds.max_rows || (!rows.is_empty() && rows_bytes >= bounds.max_bytes)
 }
 
@@ -271,6 +305,30 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         self.kept(verified).await
     }
 
+    /// Loads the inline extent block at `location`, the location of a row of
+    /// these segments, through the block cache and without the memo, and
+    /// returns the inline extent's bytes.
+    pub(crate) async fn load_inline_extent_block(
+        &self,
+        location: &InlineExtentBlockLocation,
+    ) -> crate::error::Result<Bytes> {
+        let loaded = load_inline_extent_block(self.store, self.segment_cache, location).await;
+        self.kept(loaded).await
+    }
+
+    /// Fetches the stored bytes of `descriptor`, a compaction input segment
+    /// of this manifest, from `start` to `end`, a range of its inline extent
+    /// blocks, without the block cache.
+    pub(crate) async fn load_inline_extent_block_range(
+        &self,
+        descriptor: &MetadataSegmentRef,
+        start: u64,
+        end: u64,
+    ) -> crate::error::Result<Bytes> {
+        let loaded = load_inline_extent_block_range(self.store, descriptor, start, end).await;
+        self.kept(loaded).await
+    }
+
     /// Loads the index of `descriptor`, a compaction input segment of this
     /// manifest, without the memo or the block cache, with the segment's
     /// bytes when the load fetched the whole object (see
@@ -423,7 +481,7 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
                 continue;
             }
             let page = self
-                .combine_segment_rows(
+                .combine_segment_rows::<()>(
                     admitted,
                     lower_bound,
                     upper_bound,
@@ -436,7 +494,7 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
                 )
                 .await?;
             if !page.is_empty() {
-                return Ok(page);
+                return Ok(page.into_iter().map(|(key, (row, _))| (key, row)).collect());
             }
         }
         Ok(Vec::new())
@@ -525,6 +583,33 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         filter_probe: Option<&str>,
         blocks_per_refill: BlocksPerRefill,
     ) -> crate::error::Result<Vec<(String, MetadataRow)>> {
+        let rows = self
+            .scan_range_recording::<()>(
+                family,
+                lower_bound,
+                upper_bound,
+                bounds,
+                filter_probe,
+                blocks_per_refill,
+            )
+            .await?;
+        Ok(rows.into_iter().map(|(key, (row, _))| (key, row)).collect())
+    }
+
+    /// [`Self::scan_range_bounded`] that also returns what `X` records
+    /// beside each row. With `Option<InlineExtentBlockLocation>`, it records
+    /// where each layout row's inline extent block is, as the segment that
+    /// the row came from and the block's handle, which is built from the
+    /// segment's index and the row.
+    pub(crate) async fn scan_range_recording<X: ScannedRowExtra>(
+        &self,
+        family: MetadataRowFamily,
+        lower_bound: &str,
+        upper_bound: Option<&str>,
+        bounds: PageBounds,
+        filter_probe: Option<&str>,
+        blocks_per_refill: BlocksPerRefill,
+    ) -> crate::error::Result<Vec<(String, (MetadataRow, X))>> {
         let mut candidates = Vec::new();
         for run in self.scan_runs.iter() {
             self.push_run_candidates(&mut candidates, run, family, lower_bound, upper_bound)?;
@@ -570,7 +655,7 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
     /// one page within `bounds` in row-key order. When a filter
     /// admitted the descriptors, a descriptor with no row in the range is
     /// recorded as a false positive.
-    async fn combine_segment_rows(
+    async fn combine_segment_rows<X: ScannedRowExtra>(
         &self,
         mut descriptors: Vec<ScanDescriptor<'_>>,
         lower_bound: &str,
@@ -578,7 +663,7 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         bounds: PageBounds,
         blocks_per_refill: BlocksPerRefill,
         filter_admitted: bool,
-    ) -> crate::error::Result<Vec<(String, MetadataRow)>> {
+    ) -> crate::error::Result<Vec<(String, (MetadataRow, X))>> {
         if bounds.max_rows == 0 {
             return Ok(Vec::new());
         }
@@ -604,7 +689,7 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
         };
         let mut iterators = Vec::new();
         let mut descriptors = descriptors.into_iter();
-        let mut rows: BTreeMap<String, MetadataRow> = BTreeMap::new();
+        let mut rows: BTreeMap<String, (MetadataRow, X)> = BTreeMap::new();
         let mut rows_bytes = 0_usize;
         loop {
             let mut open_through = rows
@@ -662,20 +747,22 @@ impl<'a, S: ObjectStore + ?Sized> VerifiedMetadataSegments<'a, S> {
                             break;
                         }
                         if rows.len() == bounds.max_rows {
-                            let (_, dropped) = rows.pop_last().expect("a full page has a last row");
+                            let (_, (dropped, _)) =
+                                rows.pop_last().expect("a full page has a last row");
                             rows_bytes -= dropped.heap_bytes();
                         }
                     }
                     let key = key.to_owned();
+                    let extra = X::of_head(iterator);
                     let row = iterator.take_head();
                     rows_bytes = rows_bytes.saturating_add(row.heap_bytes());
-                    rows.insert(key, row);
+                    rows.insert(key, (row, extra));
                     // The page ends with the row that takes it to its bytes,
                     // so the rows after that one leave.
                     while rows.len() > 1 {
                         let last_bytes = rows
                             .last_key_value()
-                            .map_or(0, |(_, last)| last.heap_bytes());
+                            .map_or(0, |(_, (last, _))| last.heap_bytes());
                         if rows_bytes - last_bytes < bounds.max_bytes {
                             break;
                         }

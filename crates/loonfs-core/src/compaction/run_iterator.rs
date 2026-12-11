@@ -5,13 +5,14 @@ use crate::error::Result;
 use crate::in_flight::STORE_READS_IN_FLIGHT;
 use crate::manifest::validate::validate_manifest_row_seq_range;
 use crate::segment::data_block_load::decode_data_blocks_from_object;
+use crate::segment::index_block_load::locate_segment_inline_extent_blocks;
 use crate::segment::VerifiedMetadataSegments;
 use bytes::Bytes;
 use futures::{stream, StreamExt, TryStreamExt};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{MetadataRow, MetadataRowFamily, MetadataSegmentRef};
-use loonfs_types::format::segment_blocks::{DecodedDataBlock, SegmentIndexEntry};
+use loonfs_types::format::segment_blocks::{BlockHandle, DecodedDataBlock, SegmentIndexEntry};
 use loonfs_types::CommitSeq;
 use std::collections::VecDeque;
 use std::future::Future;
@@ -104,6 +105,26 @@ pub trait SegmentBlockLoader<Row, Segment> {
         entries: Vec<SegmentIndexEntry>,
         max_decoded_bytes: usize,
     ) -> impl Future<Output = std::result::Result<Vec<Arc<DecodedDataBlock<Row>>>, Self::Error>>;
+
+    /// Returns the handle of each row's inline extent block in `block`, the
+    /// data block at `position` of `index`, the index of `segment`, or an
+    /// empty list when the segment has no inline extent blocks. The handles'
+    /// offsets come from the block's interval in the index.
+    fn locate_inline_extent_blocks(
+        &self,
+        segment: &Segment,
+        index: &[SegmentIndexEntry],
+        position: usize,
+        block: &DecodedDataBlock<Row>,
+    ) -> std::result::Result<Vec<Option<BlockHandle>>, Self::Error>;
+}
+
+/// A decoded data block that an iterator keeps, with the handle of each of
+/// its rows' inline extent blocks, or no handles when its segment has no
+/// inline extent blocks.
+struct ResidentBlock<Row> {
+    block: Arc<DecodedDataBlock<Row>>,
+    inline_extent_blocks: Vec<Option<BlockHandle>>,
 }
 
 /// Walks ordered segment rows with bounded decoded-block residency.
@@ -115,7 +136,7 @@ pub struct SegmentRowIterator<Row, Segment, SortKey> {
     /// open segment, with the segment's index.
     open: Option<(Segment, Arc<Vec<SegmentIndexEntry>>)>,
     next_block: usize,
-    blocks: VecDeque<Arc<DecodedDataBlock<Row>>>,
+    blocks: VecDeque<ResidentBlock<Row>>,
     row: usize,
     lower: Option<String>,
 }
@@ -140,17 +161,44 @@ impl<Row, Segment, SortKey> SegmentRowIterator<Row, Segment, SortKey> {
         &self.sort_key
     }
 
-    /// Returns the segment that owns the current row.
+    /// Returns the open segment, which owns the current row, as the
+    /// loader's [`SegmentBlockLoader::load_index`] returned it.
     pub fn current_segment(&self) -> Option<&Segment> {
-        self.next_segment
-            .checked_sub(1)
-            .and_then(|position| self.segments.get(position))
+        self.open.as_ref().map(|(segment, _)| segment)
     }
 
     /// Borrows the next row key and row.
     pub fn head(&self) -> Option<(&str, &Row)> {
-        let block = self.blocks.front()?;
+        let block = &self.blocks.front()?.block;
         Some((block.row_keys[self.row].as_str(), &block.rows[self.row]))
+    }
+
+    /// Returns the handle of the next row's inline extent block in
+    /// [`Self::current_segment`], or `None` when the row has no inline
+    /// extent.
+    pub fn head_inline_extent_block(&self) -> Option<&BlockHandle> {
+        self.blocks
+            .front()?
+            .inline_extent_blocks
+            .get(self.row)?
+            .as_ref()
+    }
+
+    /// Returns the handles of the inline extent blocks of the next row and
+    /// the rows after it that the iterator has decoded, in row order.
+    pub fn resident_inline_extent_blocks(&self) -> impl Iterator<Item = &BlockHandle> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .flat_map(move |(position, resident)| {
+                let first = if position == 0 { self.row } else { 0 };
+                resident
+                    .inline_extent_blocks
+                    .get(first..)
+                    .unwrap_or_default()
+                    .iter()
+                    .flatten()
+            })
     }
 
     pub(crate) fn loaded_through_key(&self) -> Option<&str> {
@@ -170,13 +218,14 @@ impl<Row, Segment, SortKey> SegmentRowIterator<Row, Segment, SortKey> {
             .blocks
             .front()
             .expect("an iterator with a head row should have a front block")
+            .block
             .rows[self.row]
             .clone();
         self.row += 1;
         while self
             .blocks
             .front()
-            .is_some_and(|block| self.row >= block.rows.len())
+            .is_some_and(|resident| self.row >= resident.block.rows.len())
         {
             self.blocks.pop_front();
             self.row = 0;
@@ -242,8 +291,18 @@ impl<Row, Segment, SortKey> SegmentRowIterator<Row, Segment, SortKey> {
                 !loaded.is_empty() && loaded.len() <= count,
                 "a refill should load a non-empty prefix of the blocks it asked for"
             );
-            self.next_block += loaded.len();
+            let (open_segment, _) = self
+                .open
+                .as_ref()
+                .expect("a refill loads the blocks of the open segment");
             for block in loaded {
+                let inline_extent_blocks = loader.locate_inline_extent_blocks(
+                    open_segment,
+                    &index,
+                    self.next_block,
+                    &block,
+                )?;
+                self.next_block += 1;
                 let next_row = self.lower.as_deref().map_or(0, |lower| {
                     block
                         .row_keys
@@ -253,7 +312,10 @@ impl<Row, Segment, SortKey> SegmentRowIterator<Row, Segment, SortKey> {
                     if self.blocks.is_empty() {
                         self.row = next_row;
                     }
-                    self.blocks.push_back(block);
+                    self.blocks.push_back(ResidentBlock {
+                        block,
+                        inline_extent_blocks,
+                    });
                 }
             }
         }
@@ -263,10 +325,10 @@ impl<Row, Segment, SortKey> SegmentRowIterator<Row, Segment, SortKey> {
 
 #[derive(Clone)]
 pub(crate) struct MetadataSegmentInput {
-    descriptor: MetadataSegmentRef,
+    pub(super) descriptor: MetadataSegmentRef,
     max_seq: CommitSeq,
     /// The whole segment object, once the index load has fetched it whole.
-    object: Option<Bytes>,
+    pub(super) object: Option<Bytes>,
 }
 
 pub(crate) type MetadataSegmentRowIterator =
@@ -342,6 +404,21 @@ impl<S: ObjectStore + ?Sized> SegmentBlockLoader<MetadataRow, MetadataSegmentInp
             segment.max_seq,
         )?;
         Ok(blocks)
+    }
+
+    fn locate_inline_extent_blocks(
+        &self,
+        segment: &MetadataSegmentInput,
+        index: &[SegmentIndexEntry],
+        position: usize,
+        block: &DecodedDataBlock<MetadataRow>,
+    ) -> Result<Vec<Option<BlockHandle>>> {
+        Ok(locate_segment_inline_extent_blocks(
+            &segment.descriptor,
+            index,
+            position,
+            block,
+        )?)
     }
 }
 
@@ -594,6 +671,7 @@ mod tests {
                         decoded_bytes: 100,
                         crc32c: 0,
                     },
+                    inline_extents_offset: None,
                 })
                 .collect();
             Self {
@@ -621,6 +699,17 @@ mod tests {
             let first = usize::try_from(entries[0].block.offset / 100).expect("block number");
             let count = entries.len().min(2);
             Ok(self.blocks[first..first + count].to_vec())
+        }
+
+        /// The segment of strings has no inline extent blocks.
+        fn locate_inline_extent_blocks(
+            &self,
+            _segment: &(),
+            _index: &[SegmentIndexEntry],
+            _position: usize,
+            _block: &DecodedDataBlock<String>,
+        ) -> Result<Vec<Option<BlockHandle>>, ()> {
+            Ok(Vec::new())
         }
     }
 

@@ -8,17 +8,19 @@ This note explains that layout and the read path. [Block-segment encoding](../sp
 
 ## Segment objects
 
-A segment contains sorted rows from one metadata family. The object contains data blocks, a Bloom filter, and an index, in that order. A `content_layouts` segment also has an extent filter between its data blocks and its filter:
+A segment contains sorted rows from one metadata family. The object contains data blocks, a Bloom filter, and an index, in that order. A `content_layouts` segment also has an inline extent block for each layout row with an [inline extent](../specs/glossary.md#inline-extent), and an extent filter, between its data blocks and its filter:
 
 ```text
 +------------+------------+-----+------------+--------+-------+
 | data block | data block | ... | data block | filter | index |
 +------------+------------+-----+------------+--------+-------+
 
-+------------+-----+------------+---------------+--------+-------+
-| data block | ... | data block | extent filter | filter | index |
-+------------+-----+------------+---------------+--------+-------+
++------------+-----+------------+--------------+-----+--------------+---------------+--------+-------+
+| data block | ... | data block | inline ext 0 | ... | inline ext n | extent filter | filter | index |
++------------+-----+------------+--------------+-----+--------------+---------------+--------+-------+
 ```
+
+An inline extent block stores the bytes of one layout row's inline extent, compressed with zstd as one section. The blocks are in row order, so the data blocks contain layout rows and no file bytes, and a lookup of a chain's layout reads a data block of a few hundred rows. The row records its block's stored length and checksum, and each index entry records where its data block's inline extent blocks start, so a reader finds a row's block from the index and the stored lengths of the blocks of the rows before it in the same data block ([Inline extent blocks](../specs/format.md#inline-extent-blocks)).
 
 The extent filter is a Bloom filter over the names of the content objects that the segment's layout rows reference, such as `con_3s0drmj8em84yb4mnetqkz2j0x` for a whole object. Garbage collection reads it to keep the objects that a rooted segment references without reading the segment's rows (see [Content collection](content-collection.md)). Lookups don't read it.
 
@@ -72,7 +74,7 @@ The implementation also combines reads when transferring some extra bytes is che
 
 - In one ranged GET, a scan fetches the next data blocks of its key range that no cache has, up to 1 MiB of stored bytes and the segment's share of the scan's 2 MiB decoded budget (always at least one block), and inserts each block into the block cache, as [What a read fetches](block-cache.md#what-a-read-fetches) describes. A scan of one directory's children reads ahead past the directory's rows, up to the same 1 MiB, because a recursive listing scans a tree's directories one after another, and the next directory's rows are often in the blocks that follow. A lookup of one key fetches one block. A lookup of an inode's rows for a diff page or a merge plan reads ahead instead, as [What a read fetches](block-cache.md#what-a-read-fetches) describes.
 - On a cold read, the filter and the index after it can be fetched together. The extent filter of a `content_layouts` segment comes before the filter, so that fetch doesn’t include it.
-- A segment of at most 256 KiB stored is read in one GET and decoded section by section. A compaction reads such an input segment the same way, and it decodes each data block only when a refill asks for the block, so the decoded input limit still applies.
+- A segment of at most 256 KiB stored is read in one GET and decoded section by section, inline extent blocks included. A compaction reads such an input segment the same way, and it decodes each data block only when a refill asks for the block, so the decoded input limit still applies.
 
 These optimizations change only how LoonFS reads a segment. They don't change block boundaries, checksum coverage, or the visibility rules applied to the rows.
 
@@ -96,7 +98,7 @@ Block sizes, segment targets, the scan refill, and ordinary maintenance budgets 
 | Scan refill | 1 MiB stored | A scan fetches the next blocks of its key range (and, for a directory's scan, the blocks after them) up to this size in one GET, and always takes the first block. |
 | Scan decoded budget | 2 MiB decoded | The segments that a scan has open share this budget equally, and each refill stops at its segment's share. Every block that a refill returns counts toward the share, whether the block cache had it or the refill fetched it, and a first block larger than the share is taken on its own. The scan keeps a refill's blocks until it has consumed them. |
 | Block memo | 2 MiB decoded | A read's memo of index, filter, and lookup blocks evicts its oldest blocks past this budget. |
-| Segment byte target | 8 MiB decoded | A segment can exceed the target by its final row. |
+| Segment byte target | 8 MiB decoded | Counts the decoded bytes of the rows and of the inline extent blocks. A segment can exceed the target by its final row. |
 | Segment row target | 65,536 rows | Segments are also split by row count. |
 | Filter | 10 bits per key | A filter has at least 64 bits. |
 | Extent filter | 20 bits per key | An extent filter has at least 4,096 bits. |

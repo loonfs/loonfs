@@ -38,8 +38,8 @@ pub enum MetadataRowFamily {
     CommitReceipts,
     /// Stores each retained commit's record in sequence order.
     Commits,
-    /// Lists the objects that store each chain, and the bytes of each
-    /// layout's inline extent.
+    /// Lists the objects that store each chain, and the inline extent
+    /// block of each layout that has an inline extent.
     ContentLayouts,
     /// Stores inode attribute revisions newest-first.
     ///
@@ -203,7 +203,7 @@ pub enum MetadataRow {
     /// rows.
     Merge(MergeIndexRecord),
     /// Lists the objects that store one chain as of a fold or commit, and
-    /// the bytes of the layout's inline extent.
+    /// describes the block that stores the layout's inline extent.
     ContentLayout(ContentLayoutRecord),
     /// Publishes one inode's complete attribute map at one revision.
     ///
@@ -431,52 +431,33 @@ pub struct ContentLayoutRecord {
     /// Objects in chain order, the length of the inline extent after them,
     /// and the chain's creator.
     pub layout: crate::ContentLayout,
-    /// The bytes of the layout's inline extent, which are the layout's last
-    /// `layout.inline_extent_bytes` bytes. Only a fold writes a layout row with an
-    /// inline extent, and a commit's layout has none, so the bytes are here
-    /// and not in [`crate::ContentLayout`], which WAL deltas carry. The
-    /// field is left out of the encoded row when it's empty.
-    #[serde(
-        default,
-        with = "inline_extent_serde",
-        skip_serializing_if = "bytes::Bytes::is_empty"
-    )]
-    pub inline_extent: bytes::Bytes,
+    /// The stored length and checksum of the inline extent block that stores
+    /// the layout's inline extent, which a row has exactly when its
+    /// `layout.inline_extent_bytes` isn't 0. Only a fold writes a layout row
+    /// with an inline extent, and a commit's layout has none, so the block is
+    /// described here and not in [`crate::ContentLayout`], which WAL deltas
+    /// include. The segment's index locates the block (see [block-segment
+    /// encoding](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a7-block-segment-encoding)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_extent_block: Option<InlineExtentBlock>,
 }
 
 impl ContentLayoutRecord {
-    /// Checks the layout against the row's `size_bytes`, and that
-    /// `inline_extent` holds exactly the layout's `inline_extent_bytes` bytes, so that
-    /// the row alone has every byte of its inline extent.
+    /// Checks the layout against the row's `size_bytes`.
     pub fn validate(&self) -> Result<(), crate::ContentLayoutError> {
-        self.layout.validate(self.size_bytes)?;
-        if crate::u64_from_usize(self.inline_extent.len()) != self.layout.inline_extent_bytes {
-            return Err(crate::ContentLayoutError {
-                reason: "the inline extent's bytes must be `inline_extent_bytes` long",
-            });
-        }
-        Ok(())
+        self.layout.validate(self.size_bytes)
     }
 }
 
-/// Encodes [`ContentLayoutRecord::inline_extent`] as a CBOR byte string, and
-/// decodes it into one buffer that every clone of the row shares.
-mod inline_extent_serde {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(
-        bytes: &bytes::Bytes,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serde_bytes::serialize(bytes.as_ref(), serializer)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<bytes::Bytes, D::Error> {
-        serde_bytes::ByteBuf::deserialize(deserializer)
-            .map(|buffer| bytes::Bytes::from(buffer.into_vec()))
-    }
+/// The stored length and the CRC32C of the inline extent block of one layout
+/// row. The block's decoded length is the layout's `inline_extent_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InlineExtentBlock {
+    /// The number of bytes that the block has in the segment object.
+    pub stored_bytes: u32,
+    /// The CRC32C of the block's stored bytes.
+    pub crc32c: u32,
 }
 
 /// Indexes one retained commit by the caller's idempotency key.

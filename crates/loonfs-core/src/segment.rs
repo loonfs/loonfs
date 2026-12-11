@@ -15,9 +15,10 @@
 //!   cache after the segment's PUT succeeds, and before the manifest that
 //!   lists the segment is published. These are the blocks that the first
 //!   fetch of the segment would insert: the index and filter blocks, and the
-//!   data blocks of a segment of 256 KiB or less. The first read after a
-//!   fold or a compaction then finds those blocks in the cache instead of
-//!   reading them from object storage.
+//!   data blocks and inline extent blocks of a segment of 256 KiB or less. A
+//!   fold also inserts the data blocks and inline extent blocks of a larger
+//!   segment. The first read after a fold or a compaction then finds those
+//!   blocks in the cache instead of reading them from object storage.
 //!
 //! A runtime can read blocks through the `loonfs` crate's implementation of
 //! [`SegmentBlockCache`] instead, which also writes every block that it
@@ -30,6 +31,7 @@ pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod data_block_load;
 pub(crate) mod index_block_load;
+pub(crate) mod inline_extent_block_load;
 pub(crate) mod keeper;
 pub(crate) mod row;
 pub(crate) mod runs;

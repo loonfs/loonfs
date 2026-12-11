@@ -14,6 +14,7 @@ pub(super) use crate::compaction::plan;
 pub(super) use crate::compaction::plan::MetadataCompactionSpec;
 pub(super) use crate::compaction::publication::input_segments;
 pub(super) use crate::compaction::retention::retention_clusters;
+use crate::compaction::retention::RowRetention;
 pub(super) use crate::compaction::run_iterator::locality_of;
 pub(super) use crate::compaction::step::MaintenanceCancellation;
 pub(super) use crate::compaction::{CompactionBuild, CompactionUnitOutcome};
@@ -280,7 +281,7 @@ pub(super) fn compact_rows_with_retention(
                 operator.close_group();
                 locality = Some(row_locality.to_owned());
             }
-            if let Some((family, row)) = operator.push(family, row, floor_seq)? {
+            if operator.push(family, &row, floor_seq)? == RowRetention::Keep {
                 kept.entry(family).or_default().push(row);
             }
         }

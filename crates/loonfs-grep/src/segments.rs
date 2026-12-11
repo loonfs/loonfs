@@ -26,8 +26,9 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::hex::hex_decode_bytes;
 use loonfs_types::format::manifest::{ExtensionSegmentRef, EXTENSION_SEGMENT_FORMAT_VERSION};
 use loonfs_types::format::segment_blocks::{
-    decode_filter_block, index_blocks_for_key_range, key_range_may_intersect, DecodedDataBlock,
-    SegmentBlocksBuilder, SegmentFilter, SegmentIndexEntry, DEFAULT_TARGET_SEGMENT_BYTES,
+    decode_filter_block, index_blocks_for_key_range, key_range_may_intersect, BlockHandle,
+    DecodedDataBlock, SegmentBlocksBuilder, SegmentFilter, SegmentIndexEntry,
+    DEFAULT_TARGET_SEGMENT_BYTES,
 };
 use loonfs_types::{Checksum, ChecksumAlgorithm, ExtensionSegmentId, NamespaceId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -272,6 +273,16 @@ impl<S: ObjectStore + ?Sized> SegmentBlockLoader<IndexRow, ExtensionSegmentRef>
             &entries,
         )
         .await
+    }
+    /// A gram index segment has no inline extent blocks.
+    fn locate_inline_extent_blocks(
+        &self,
+        _segment: &ExtensionSegmentRef,
+        _index: &[SegmentIndexEntry],
+        _position: usize,
+        _block: &DecodedDataBlock<IndexRow>,
+    ) -> Result<Vec<Option<BlockHandle>>> {
+        Ok(Vec::new())
     }
 }
 

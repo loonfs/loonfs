@@ -26,7 +26,7 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::lookup_keys::after_row_key;
 use loonfs_types::format::manifest::{ExtensionRunRef, ExtensionSegmentRef};
 use loonfs_types::format::segment_blocks::{
-    DecodedDataBlock, SegmentIndexEntry, DEFAULT_MAX_COMPACTION_INPUT_BYTES,
+    BlockHandle, DecodedDataBlock, SegmentIndexEntry, DEFAULT_MAX_COMPACTION_INPUT_BYTES,
     DEFAULT_MAX_COMPACTION_INPUT_RUNS,
 };
 use loonfs_types::{ExtensionSegmentId, RunNo};
@@ -736,6 +736,16 @@ impl<S: ObjectStore + ?Sized> SegmentBlockLoader<IndexRow, ExtensionSegmentRef>
         uncached
             .load_data_blocks(segment, entries, max_decoded_bytes)
             .await
+    }
+    /// A gram index segment has no inline extent blocks.
+    fn locate_inline_extent_blocks(
+        &self,
+        _segment: &ExtensionSegmentRef,
+        _index: &[SegmentIndexEntry],
+        _position: usize,
+        _block: &DecodedDataBlock<IndexRow>,
+    ) -> Result<Vec<Option<BlockHandle>>> {
+        Ok(Vec::new())
     }
 }
 

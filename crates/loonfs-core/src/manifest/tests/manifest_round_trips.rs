@@ -623,6 +623,9 @@ async fn manifest_run_rejects_rows_after_run_seq() {
     }
     .build_manifest_segments_from_rows(|family| {
         manifest_rows_for_family(&materialization.metadata_state, family)
+            .into_iter()
+            .map(crate::segment::build::SegmentRowWrite::new)
+            .collect()
     })
     .await
     .expect("write malformed run segments");
@@ -639,6 +642,9 @@ async fn manifest_run_rejects_rows_after_run_seq() {
             family,
             first,
         )
+        .into_iter()
+        .map(crate::segment::build::SegmentRowWrite::new)
+        .collect()
     })
     .await
     .expect("write empty metadata run segments");

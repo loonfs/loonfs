@@ -966,7 +966,7 @@ mod tests {
                         }],
                         inline_extent_bytes: 0,
                     },
-                    inline_extent: bytes::Bytes::new(),
+                    inline_extent_block: None,
                 }),
             ),
             (

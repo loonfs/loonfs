@@ -2,11 +2,11 @@
 //!
 //! A segment is a run of data blocks, then one filter block and one index
 //! block, for any CBOR row type, including [`MetadataRow`] and grep index
-//! rows. A `content_layouts` segment also has an extent filter between its
-//! data blocks and its filter block. [Appendix A.7](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a7-block-segment-encoding)
+//! rows. A `content_layouts` segment also has its inline extent blocks and an
+//! extent filter between its data blocks and its filter block. [Appendix A.7](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#a7-block-segment-encoding)
 //! defines the byte layout.
 
-use crate::format::manifest::MetadataRow;
+use crate::format::manifest::{InlineExtentBlock, MetadataRow};
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::num::NonZeroUsize;
@@ -99,14 +99,20 @@ pub struct SegmentIndexEntry {
     pub last_row_key: String,
     /// Data-section location and integrity metadata.
     pub block: BlockHandle,
+    /// The offset in the segment object where the inline extent blocks of
+    /// the data block's rows start. Every entry of a `content_layouts`
+    /// segment has it, and no entry of another family does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_extents_offset: Option<u64>,
 }
 
 /// A finished segment: the object bytes plus everything the manifest
 /// descriptor must include to read them back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuiltSegmentBlocks {
-    /// Complete immutable object body: the data sections, the extent filter
-    /// when there is one, the filter, and the index section.
+    /// Complete immutable object body: the data sections, the inline extent
+    /// blocks and the extent filter when there are any, the filter, and the
+    /// index section.
     pub bytes: Vec<u8>,
     /// Handle callers persist in the segment descriptor to bootstrap reads.
     pub index: BlockHandle,
@@ -237,6 +243,8 @@ pub struct SegmentBlocksBuilder {
     /// The hashes of the extent names, or `None` when the segment has no
     /// extent filter.
     extent_hashes: Option<Vec<(u64, u64)>>,
+    /// The inline extent blocks, or `None` when the segment has none.
+    inline_extent_blocks: Option<InlineExtentBlocks>,
     row_count: u64,
     min_row_key: String,
 }
@@ -261,9 +269,17 @@ impl SegmentBlocksBuilder {
             decoded_data_bytes: 0,
             filter_hashes: Vec::new(),
             extent_hashes: None,
+            inline_extent_blocks: None,
             row_count: 0,
             min_row_key: String::new(),
         }
+    }
+
+    /// Returns the builder with inline extent blocks, so every index entry
+    /// records where its rows' blocks start, even when no row has one.
+    pub fn with_inline_extent_blocks(mut self) -> Self {
+        self.inline_extent_blocks = Some(InlineExtentBlocks::default());
+        self
     }
 
     /// Returns the builder with an extent filter, which `build` emits even
@@ -317,6 +333,32 @@ impl SegmentBlocksBuilder {
         filter_key: &str,
         row: &R,
     ) -> Result<Vec<u8>, SegmentBlockCodecError> {
+        self.push_entry(row_key, filter_key, row, None)
+    }
+
+    /// Appends one row and, after the segment's data blocks, its inline
+    /// extent block, and returns the row's CBOR encoding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the builder has no inline extent blocks.
+    pub fn push_with_inline_extent_block<R: Serialize>(
+        &mut self,
+        row_key: &str,
+        filter_key: &str,
+        row: &R,
+        block: &StoredInlineExtentBlock,
+    ) -> Result<Vec<u8>, SegmentBlockCodecError> {
+        self.push_entry(row_key, filter_key, row, Some(block))
+    }
+
+    fn push_entry<R: Serialize>(
+        &mut self,
+        row_key: &str,
+        filter_key: &str,
+        row: &R,
+        block: Option<&StoredInlineExtentBlock>,
+    ) -> Result<Vec<u8>, SegmentBlockCodecError> {
         if self.row_count > 0 && row_key < self.previous_key.as_str() {
             return Err(SegmentBlockCodecError::RowKeysOutOfOrder {
                 previous: self.previous_key.clone(),
@@ -328,6 +370,20 @@ impl SegmentBlocksBuilder {
         }
         self.filter_hashes.push(filter_key_hashes(filter_key));
 
+        if let Some(blocks) = &mut self.inline_extent_blocks {
+            if self.entry_count == 0 {
+                blocks.block_starts.push(blocks.bytes.len() as u64);
+            }
+            if let Some(block) = block {
+                blocks.bytes.extend_from_slice(&block.stored);
+                self.decoded_data_bytes += block.decoded_bytes as usize;
+            }
+        } else {
+            assert!(
+                block.is_none(),
+                "a segment builder should have inline extent blocks before it takes one"
+            );
+        }
         let restart = self.entry_count.is_multiple_of(RESTART_INTERVAL);
         if restart {
             self.restarts.push(
@@ -380,6 +436,7 @@ impl SegmentBlocksBuilder {
         self.index.push(SegmentIndexEntry {
             last_row_key: self.previous_key.clone(),
             block,
+            inline_extents_offset: None,
         });
         Ok(())
     }
@@ -390,7 +447,7 @@ impl SegmentBlocksBuilder {
     }
 
     /// Returns the decoded data bytes accepted so far, including block restart
-    /// tables.
+    /// tables and the decoded bytes of the inline extent blocks.
     ///
     /// The open block's pending restart table is included.
     pub fn decoded_data_bytes(&self) -> usize {
@@ -409,7 +466,21 @@ impl SegmentBlocksBuilder {
         }
         self.finish_data_block()?;
         let mut bytes = self.bytes;
-        let index = self.index;
+        let mut index = self.index;
+        // The inline extent blocks follow the last data block, so their
+        // offsets are known only once every data block is in place.
+        let data_end = bytes.len() as u64;
+        if let Some(blocks) = self.inline_extent_blocks {
+            assert_eq!(
+                index.len(),
+                blocks.block_starts.len(),
+                "every data block should record where its rows' inline extent blocks start"
+            );
+            for (entry, start) in index.iter_mut().zip(&blocks.block_starts) {
+                entry.inline_extents_offset = Some(data_end + start);
+            }
+            bytes.extend_from_slice(&blocks.bytes);
+        }
 
         // The extent filter goes ahead of the filter, so the fetch of a
         // filter and the index after it doesn't read the extent filter.
@@ -494,7 +565,125 @@ pub fn decode_index_block(
         }
         previous = Some((&entry.last_row_key, end));
     }
+    let data_end = previous.map_or(0, |(_, end)| end);
+    check_inline_extents_offsets(&entries, data_end)?;
     Ok(entries)
+}
+
+/// Checks that either no index entry records where its rows' inline extent
+/// blocks start, or every entry does, the first at `data_end`, where the
+/// last data block ends, and none below the entry before it.
+fn check_inline_extents_offsets(
+    entries: &[SegmentIndexEntry],
+    data_end: u64,
+) -> Result<(), SegmentBlockCodecError> {
+    let offsets: Vec<Option<u64>> = entries
+        .iter()
+        .map(|entry| entry.inline_extents_offset)
+        .collect();
+    if offsets.iter().all(Option::is_none) {
+        return Ok(());
+    }
+    let Some(offsets) = offsets.into_iter().collect::<Option<Vec<u64>>>() else {
+        return Err(SegmentBlockCodecError::Malformed(
+            "some index entries record where their inline extent blocks start and others don't"
+                .to_owned(),
+        ));
+    };
+    if offsets[0] != data_end {
+        return Err(SegmentBlockCodecError::Malformed(format!(
+            "the inline extent blocks start at {}, not where the data blocks end at {data_end}",
+            offsets[0]
+        )));
+    }
+    if offsets.windows(2).any(|pair| pair[1] < pair[0]) {
+        return Err(SegmentBlockCodecError::Malformed(
+            "the index's inline extent block offsets decrease".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns the handle of each row's inline extent block in a decoded
+/// `content_layouts` data block, or `None` for a row without one.
+///
+/// `[start, end)` is the interval of the segment that the index assigns to
+/// the inline extent blocks of the block's rows. Each block's stored length
+/// is at least 1, so the offsets of a segment's blocks strictly increase
+/// and each one is one row's.
+/// A row has an `inline_extent_block` exactly when its layout's
+/// `inline_extent_bytes` isn't 0, and the rows' blocks are adjacent, in row
+/// order, and fill the interval exactly. So a block's offset always comes
+/// from the index and never from a row.
+pub fn locate_inline_extent_blocks(
+    block: &DecodedDataBlock,
+    start: u64,
+    end: u64,
+) -> Result<Vec<Option<BlockHandle>>, SegmentBlockCodecError> {
+    let mut offset = start;
+    let mut handles = Vec::with_capacity(block.rows.len());
+    for (row_key, row) in block.row_keys.iter().zip(&block.rows) {
+        let MetadataRow::ContentLayout(record) = row else {
+            return Err(SegmentBlockCodecError::Malformed(format!(
+                "row `{row_key}` of a block with inline extent blocks isn't a layout row"
+            )));
+        };
+        let inline_extent_bytes = record.layout.inline_extent_bytes;
+        let handle = match (record.inline_extent_block, inline_extent_bytes) {
+            (None, 0) => None,
+            (
+                Some(InlineExtentBlock {
+                    stored_bytes,
+                    crc32c,
+                }),
+                1..,
+            ) => {
+                // A zstd frame is never empty, and a block of 0 bytes would
+                // share its offset, and so its cache key, with the next
+                // row's block.
+                if stored_bytes == 0 {
+                    return Err(SegmentBlockCodecError::Malformed(format!(
+                        "the inline extent block of layout row `{row_key}` has a stored length of 0"
+                    )));
+                }
+                let decoded_bytes = u32::try_from(inline_extent_bytes).map_err(|_| {
+                    SegmentBlockCodecError::Malformed(format!(
+                        "layout row `{row_key}` has an inline extent of {inline_extent_bytes} bytes"
+                    ))
+                })?;
+                let handle = BlockHandle {
+                    offset,
+                    stored_bytes,
+                    decoded_bytes,
+                    crc32c,
+                };
+                offset = offset.checked_add(u64::from(stored_bytes)).ok_or_else(|| {
+                    SegmentBlockCodecError::Malformed(format!(
+                        "the inline extent block of layout row `{row_key}` runs past the address space"
+                    ))
+                })?;
+                Some(handle)
+            }
+            (Some(_), 0) => {
+                return Err(SegmentBlockCodecError::Malformed(format!(
+                    "layout row `{row_key}` has an inline extent block and no inline extent"
+                )));
+            }
+            (None, 1..) => {
+                return Err(SegmentBlockCodecError::Malformed(format!(
+                    "layout row `{row_key}` has an inline extent and no inline extent block"
+                )));
+            }
+        };
+        handles.push(handle);
+    }
+    if offset != end {
+        return Err(SegmentBlockCodecError::Malformed(format!(
+            "the inline extent blocks of a data block take the bytes from {start} to {offset}, \
+             but the index assigns them the bytes from {start} to {end}"
+        )));
+    }
+    Ok(handles)
 }
 
 /// Decodes one data block from exactly the bytes its handle names.
@@ -598,6 +787,86 @@ pub fn decode_data_block_rows<R: serde::de::DeserializeOwned>(
     row_keys.shrink_to_fit();
     rows.shrink_to_fit();
     Ok(DecodedDataBlock { row_keys, rows })
+}
+
+/// Decodes an inline extent block from exactly the bytes that its handle
+/// points to, and returns the inline extent's bytes.
+pub fn decode_inline_extent_block(
+    stored: &[u8],
+    handle: &BlockHandle,
+) -> Result<Vec<u8>, SegmentBlockCodecError> {
+    decode_section(stored, handle, true)
+}
+
+/// The stored bytes of one inline extent block, which LoonFS compressed from
+/// an inline extent or checked against the block's handle, with the block's
+/// stored length and checksum.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredInlineExtentBlock {
+    block: InlineExtentBlock,
+    decoded_bytes: u32,
+    stored: bytes::Bytes,
+}
+
+impl StoredInlineExtentBlock {
+    /// Compresses the bytes of an inline extent into the block that stores
+    /// them.
+    pub fn compress(inline_extent: &[u8]) -> Result<Self, SegmentBlockCodecError> {
+        let mut stored = Vec::new();
+        let handle = append_section(&mut stored, inline_extent, true)?;
+        Ok(Self {
+            block: InlineExtentBlock {
+                stored_bytes: handle.stored_bytes,
+                crc32c: handle.crc32c,
+            },
+            decoded_bytes: handle.decoded_bytes,
+            stored: stored.into(),
+        })
+    }
+
+    /// Checks `stored` against `handle` with the three checks of every
+    /// section, and returns the block.
+    pub fn verify(
+        stored: bytes::Bytes,
+        handle: &BlockHandle,
+    ) -> Result<Self, SegmentBlockCodecError> {
+        decode_section(&stored, handle, true)?;
+        Ok(Self {
+            block: InlineExtentBlock {
+                stored_bytes: handle.stored_bytes,
+                crc32c: handle.crc32c,
+            },
+            decoded_bytes: handle.decoded_bytes,
+            stored,
+        })
+    }
+
+    /// Returns the stored length and checksum that the block's layout row
+    /// records.
+    pub fn block(&self) -> InlineExtentBlock {
+        self.block
+    }
+
+    /// Returns the length of the inline extent that the block stores.
+    pub fn decoded_bytes(&self) -> u32 {
+        self.decoded_bytes
+    }
+
+    /// Returns the block's stored bytes.
+    pub fn stored(&self) -> &bytes::Bytes {
+        &self.stored
+    }
+}
+
+/// The inline extent blocks of an unfinished segment, which follow the data
+/// blocks when the segment is built.
+#[derive(Debug, Default)]
+struct InlineExtentBlocks {
+    /// The blocks' stored bytes, back to back in row order.
+    bytes: Vec<u8>,
+    /// For each data block, the offset in `bytes` where its rows' blocks
+    /// start.
+    block_starts: Vec<u64>,
 }
 
 /// Decodes a filter block or an extent filter from exactly the bytes its

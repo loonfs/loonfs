@@ -1693,8 +1693,12 @@ async fn a_strong_read_from_a_cached_head_below_a_claim_reads_the_newest_manifes
         line("get {ns} WalObject 00000000000000000012"),
         line("head {ns} MetadataManifest 00000000000000000019"),
         line("get {ns} Boundary"),
-        // The read from the newest manifest, whose segments hold the file's
-        // bytes in an inline extent, so the read gets no content object.
+        // The read from the newest manifest, whose layouts segment stores
+        // the file's bytes in an inline extent block, so the read gets no
+        // content object. The fixture's segment cache keeps nothing, so the
+        // read fetches the inline extent block with a GET of its own after
+        // the GET of the whole layouts segment.
+        line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
@@ -1854,9 +1858,12 @@ async fn a_strong_read_from_a_collected_manifest_reads_the_newest_manifest() {
         line("get {ns} WalObject 00000000000000000011"),
         line("head {ns} MetadataManifest 00000000000000000018"),
         line("get {ns} Boundary"),
-        // The second run's read from the newest manifest, whose segments
-        // hold the file's bytes in an inline extent, so the read gets no content
-        // object.
+        // The second run's read from the newest manifest, whose layouts
+        // segment stores the file's bytes in an inline extent block, so the
+        // read gets no content object. The fixture's segment cache keeps
+        // nothing, so the read fetches the inline extent block with a GET of
+        // its own after the GET of the whole layouts segment.
+        line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),
         line("get {ns} MetadataSegment"),

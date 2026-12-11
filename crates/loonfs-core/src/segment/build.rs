@@ -22,7 +22,9 @@ use loonfs_types::format::manifest::{
 };
 #[cfg(test)]
 pub(crate) use loonfs_types::format::segment_blocks::DEFAULT_MAX_INLINE_FILTER_BYTES as INLINE_SEGMENT_FILTER_MAX_BYTES;
-use loonfs_types::format::segment_blocks::{BuiltSegmentBlocks, SegmentBlocksBuilder};
+use loonfs_types::format::segment_blocks::{
+    BuiltSegmentBlocks, SegmentBlocksBuilder, StoredInlineExtentBlock,
+};
 use loonfs_types::{
     Checksum, ChecksumAlgorithm, CommitSeq, ContentId, MetadataSegmentId, NamespaceId,
 };
@@ -33,7 +35,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub(crate) async fn build_manifest_segments(
         &self,
         metadata_state: &MetadataState,
-        layouts: &HashMap<ContentId, ContentLayoutRecord>,
+        layouts: &HashMap<ContentId, SegmentRowWrite>,
     ) -> Result<Vec<MetadataFamilySegments>> {
         self.build_manifest_segments_from_rows(|family| {
             with_layouts(
@@ -49,7 +51,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         &self,
         after_seq: CommitSeq,
         metadata_state: &MetadataState,
-        layouts: &HashMap<ContentId, ContentLayoutRecord>,
+        layouts: &HashMap<ContentId, SegmentRowWrite>,
     ) -> Result<Vec<MetadataFamilySegments>> {
         self.build_manifest_segments_from_rows(|family| {
             with_layouts(
@@ -73,15 +75,15 @@ impl<S: ObjectStore> NamespaceStore<S> {
         mut rows_for_family: RowsForFamily,
     ) -> Result<Vec<MetadataFamilySegments>>
     where
-        RowsForFamily: FnMut(MetadataRowFamily) -> Vec<MetadataRow>,
+        RowsForFamily: FnMut(MetadataRowFamily) -> Vec<SegmentRowWrite>,
     {
         let mut puts =
             MetadataSegmentPuts::new(&self.store, &self.segment_cache, SegmentWriter::Fold);
         let mut segments_by_family = Vec::with_capacity(MetadataRowFamily::ALL.len());
         for family in MetadataRowFamily::ALL {
             let mut writer = MetadataSegmentWriter::new(family, &self.namespace_id);
-            for row in rows_for_family(family) {
-                writer.push(row, &mut |_| {});
+            for write in rows_for_family(family) {
+                writer.push(write, &mut |_| {});
                 writer
                     .roll_full_segments(&mut puts, self.run_policy)
                     .await?;
@@ -171,14 +173,94 @@ fn prepare_manifest_segment(
 }
 
 /// Returns the builder of one segment of `family`. A `content_layouts`
-/// segment has an extent filter over the names of the content objects that
-/// its rows' extents reference.
+/// segment has the inline extent blocks of its rows, and an extent filter
+/// over the names of the content objects that its rows' extents reference.
 fn segment_blocks_builder(family: MetadataRowFamily) -> SegmentBlocksBuilder {
     let builder = SegmentBlocksBuilder::default();
     if family == MetadataRowFamily::ContentLayouts {
-        builder.with_extent_filter()
+        builder.with_inline_extent_blocks().with_extent_filter()
     } else {
         builder
+    }
+}
+
+/// One row that a segment writer writes, with the inline extent block of a
+/// layout row that has an inline extent, so the row and the block's bytes
+/// can't disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SegmentRowWrite {
+    row: MetadataRow,
+    inline_extent_block: Option<StoredInlineExtentBlock>,
+}
+
+impl SegmentRowWrite {
+    /// Returns the write of `row`, which has no inline extent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `row` is a layout row with an inline extent, or that
+    /// records an inline extent block, whose bytes only
+    /// [`Self::with_inline_extent_block`] has.
+    pub(crate) fn new(row: MetadataRow) -> Self {
+        if let MetadataRow::ContentLayout(record) = &row {
+            assert_eq!(
+                record.layout.inline_extent_bytes, 0,
+                "a layout row with an inline extent should be written with its block"
+            );
+            assert_eq!(
+                record.inline_extent_block, None,
+                "a layout row without an inline extent should record no inline extent block"
+            );
+        }
+        Self {
+            row,
+            inline_extent_block: None,
+        }
+    }
+
+    /// Returns the write of the layout row `record` with `block`, the block
+    /// that stores its inline extent, and records the block's stored length
+    /// and checksum in the row.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the block doesn't store `inline_extent_bytes` bytes.
+    pub(crate) fn with_inline_extent_block(
+        mut record: ContentLayoutRecord,
+        block: StoredInlineExtentBlock,
+    ) -> Self {
+        assert_eq!(
+            u64::from(block.decoded_bytes()),
+            record.layout.inline_extent_bytes,
+            "an inline extent block should store the layout's inline extent"
+        );
+        assert_ne!(
+            record.layout.inline_extent_bytes, 0,
+            "a layout without an inline extent has no inline extent block"
+        );
+        record.inline_extent_block = Some(block.block());
+        Self {
+            row: MetadataRow::ContentLayout(record),
+            inline_extent_block: Some(block),
+        }
+    }
+
+    /// Returns the write of the layout row `record` whose inline extent is
+    /// `inline_extent`, for a test that builds layout rows.
+    #[cfg(test)]
+    pub(crate) fn layout(record: ContentLayoutRecord, inline_extent: &[u8]) -> Self {
+        if inline_extent.is_empty() {
+            Self::new(MetadataRow::ContentLayout(record))
+        } else {
+            Self::with_inline_extent_block(
+                record,
+                StoredInlineExtentBlock::compress(inline_extent).expect("compress"),
+            )
+        }
+    }
+
+    pub(crate) fn row(&self) -> &MetadataRow {
+        &self.row
     }
 }
 
@@ -241,6 +323,7 @@ impl<'a, S: ObjectStore + ?Sized> MetadataSegmentPuts<'a, S> {
         }
     }
 
+    /// Puts one segment.
     async fn put(&mut self, descriptor: &MetadataSegmentRef, bytes: Bytes) -> Result<()> {
         let byte_count = bytes.len();
         self.wait_for_capacity(byte_count).await?;
@@ -312,7 +395,15 @@ impl<'a> MetadataSegmentWriter<'a> {
         }
     }
 
-    pub(crate) fn push(&mut self, row: MetadataRow, fold_encoded_row: &mut impl FnMut(&[u8])) {
+    pub(crate) fn push(
+        &mut self,
+        write: SegmentRowWrite,
+        fold_encoded_row: &mut impl FnMut(&[u8]),
+    ) {
+        let SegmentRowWrite {
+            row,
+            inline_extent_block,
+        } = write;
         // Rows arrive in key order, so a parent's rows are adjacent, and
         // comparing with the previous row's parent adds each parent once.
         if let Some(parent_filter_key) = row.parent_filter_key_for_family(self.family) {
@@ -326,14 +417,18 @@ impl<'a> MetadataSegmentWriter<'a> {
                 self.builder.push_extent_name(&extent_object_name(extent));
             }
         }
-        let encoded = self
-            .builder
-            .push_with_encoded_row(
-                &row.row_key_for_family(self.family),
-                &row.filter_key_for_family(self.family),
-                &row,
-            )
-            .expect("a metadata segment row should encode in ascending key order");
+        let row_key = row.row_key_for_family(self.family);
+        let filter_key = row.filter_key_for_family(self.family);
+        let encoded = match &inline_extent_block {
+            Some(block) => {
+                self.builder
+                    .push_with_inline_extent_block(&row_key, &filter_key, &row, block)
+            }
+            None => self
+                .builder
+                .push_with_encoded_row(&row_key, &filter_key, &row),
+        }
+        .expect("a metadata segment row should encode in ascending key order");
         fold_encoded_row(&encoded);
     }
 
@@ -543,14 +638,14 @@ mod tests {
             let mut puts = MetadataSegmentPuts::new(&store, &cache, SegmentWriter::Fold);
             let mut segments = MetadataSegmentWriter::new(MetadataRowFamily::Inodes, &namespace_id);
             segments.push(
-                MetadataRow::Inode(InodeRecord {
+                SegmentRowWrite::new(MetadataRow::Inode(InodeRecord {
                     inode_id: InodeId(2),
                     inode_kind: InodeKind::File,
                     committed_seq: CommitSeq(1),
                     commit_id: CommitId::generate(),
                     committed_by: ActorId::loonfs(),
                     committed_at_ms: 1_000,
-                }),
+                })),
                 &mut |_| {},
             );
             let descriptor = segments.finish(&mut puts).await.expect("segment").remove(0);
@@ -592,7 +687,7 @@ mod tests {
                 inline_extent_bytes: 0,
                 extents: vec![extent.clone()],
             },
-            inline_extent: Bytes::new(),
+            inline_extent_block: None,
         });
         for writer in [SegmentWriter::Fold, SegmentWriter::Compaction] {
             let directory = tempdir().expect("tempdir");
@@ -601,7 +696,7 @@ mod tests {
             let mut puts = MetadataSegmentPuts::new(&store, &cache, writer);
             let mut segments =
                 MetadataSegmentWriter::new(MetadataRowFamily::ContentLayouts, &namespace_id);
-            segments.push(row.clone(), &mut |_| {});
+            segments.push(SegmentRowWrite::new(row.clone()), &mut |_| {});
             let descriptor = segments.finish(&mut puts).await.expect("segment").remove(0);
             puts.finish().await.expect("finish the puts");
             let handle = descriptor.extent_filter_block.expect("an extent filter");

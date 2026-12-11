@@ -5,12 +5,18 @@
 use super::*;
 use crate::compaction::plan::group_run_descriptors;
 use crate::metadata::RevisionRecord;
-use crate::segment::build::{MetadataSegmentPuts, MetadataSegmentWriter};
+use crate::segment::build::{MetadataSegmentPuts, MetadataSegmentWriter, SegmentRowWrite};
 use crate::segment::index_block_load::SegmentWriter;
-use loonfs_types::format::manifest::ContentLayoutRecord;
+use crate::segment::runs::MetadataFamilySegments;
+use bytes::Bytes;
+use loonfs_objectstore::keys::metadata_segment_object_key;
+use loonfs_test_support::stores::{KeyPredicate, RecordedOperation, RecordingStore};
+use loonfs_types::format::manifest::{ContentLayoutRecord, InlineExtentBlock};
+use loonfs_types::format::segment_blocks::{SegmentBlocksBuilder, StoredInlineExtentBlock};
 use loonfs_types::{
     ContentExtent, ContentId, ContentLayout, ContentRef, ExtentObject, SpanObjectId,
 };
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 const GROUP: MetadataFamilyGroup = MetadataFamilyGroup::ContentLayouts;
@@ -21,13 +27,13 @@ fn namespace_id() -> NamespaceId {
 
 /// A content ID that sorts in the order of `number`, so the tests don't
 /// depend on whether the revision filter matches a generated ID.
-fn content_id(number: u8) -> ContentId {
+fn content_id(number: u32) -> ContentId {
     ContentId::parse(format!("con_{number:026}")).expect("content id")
 }
 
 /// A layout row of `size_bytes` whose one span extent stores the first
 /// `extents_bytes` bytes, and whose inline extent stores the rest, where the
-/// chain's byte at offset `i` is `i`.
+/// chain's byte at offset `i` is [`chain_byte`] of `i`.
 fn layout(content_id: &ContentId, size_bytes: u64, extents_bytes: u64, seq: u64) -> MetadataRow {
     let extents = (extents_bytes > 0)
         .then(|| ContentExtent {
@@ -42,7 +48,7 @@ fn layout(content_id: &ContentId, size_bytes: u64, extents_bytes: u64, seq: u64)
         })
         .into_iter()
         .collect();
-    MetadataRow::ContentLayout(ContentLayoutRecord {
+    let row = MetadataRow::ContentLayout(ContentLayoutRecord {
         content_id: content_id.clone(),
         committed_seq: CommitSeq(seq),
         size_bytes,
@@ -51,10 +57,32 @@ fn layout(content_id: &ContentId, size_bytes: u64, extents_bytes: u64, seq: u64)
             extents,
             inline_extent_bytes: size_bytes - extents_bytes,
         },
-        inline_extent: (extents_bytes..size_bytes)
-            .map(|offset| u8::try_from(offset).expect("a short chain"))
-            .collect(),
-    })
+        inline_extent_block: None,
+    });
+    write_of(&row).row().clone()
+}
+
+/// Returns the write of `row`, whose inline extent's byte at chain offset
+/// `i` is [`chain_byte`] of `i`, as [`layout`] builds it.
+fn write_of(row: &MetadataRow) -> SegmentRowWrite {
+    match row {
+        MetadataRow::ContentLayout(record) => {
+            let extents_bytes = record.layout.extents_bytes();
+            let inline_extent: Vec<u8> =
+                (extents_bytes..record.size_bytes).map(chain_byte).collect();
+            SegmentRowWrite::layout(record.clone(), &inline_extent)
+        }
+        _ => SegmentRowWrite::new(row.clone()),
+    }
+}
+
+/// The byte at `offset` of every chain of these tests, which looks random
+/// so that an inline extent block doesn't compress.
+fn chain_byte(offset: u64) -> u8 {
+    let mut mixed = offset.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (mixed ^ (mixed >> 31)).to_le_bytes()[0]
 }
 
 fn family_of(row: &MetadataRow) -> ApiMetadataRowFamily {
@@ -70,8 +98,8 @@ fn family_of(row: &MetadataRow) -> ApiMetadataRowFamily {
 /// revisions, so it has to read a run that is newer than every run of the
 /// layouts group. Returns the runs newest first, which is the order a
 /// compaction's basis lists them in.
-async fn write_runs(
-    store: &LocalFsStore,
+async fn write_runs<S: ObjectStore + ?Sized>(
+    store: &S,
     revised: &[ContentId],
     mut runs: Vec<Vec<MetadataRow>>,
 ) -> Vec<MetadataRunManifest> {
@@ -113,7 +141,7 @@ async fn write_runs(
             }
             let mut writer = MetadataSegmentWriter::new(family, &namespace_id);
             for row in family_rows {
-                writer.push(row.clone(), &mut |_| {});
+                writer.push(write_of(row), &mut |_| {});
             }
             segments.push(MetadataFamilySegments {
                 family,
@@ -139,11 +167,39 @@ async fn write_runs(
 /// Compacts the layouts group over the runs in `window` (positions oldest
 /// first), as a base compaction when the window starts at the oldest run,
 /// and returns the rows of the output run in row-key order.
-async fn compact(
-    store: &LocalFsStore,
+async fn compact<S: ObjectStore + ?Sized>(
+    store: &S,
     runs: &[MetadataRunManifest],
     window: Range<u64>,
 ) -> crate::error::Result<Vec<MetadataRow>> {
+    Ok(compact_to_segments(store, runs, window).await?.0)
+}
+
+/// [`compact`], which also returns the output run's segments.
+async fn compact_to_segments<S: ObjectStore + ?Sized>(
+    store: &S,
+    runs: &[MetadataRunManifest],
+    window: Range<u64>,
+) -> crate::error::Result<(Vec<MetadataRow>, Vec<MetadataSegmentRef>)> {
+    compact_with(
+        store,
+        runs,
+        window,
+        MetadataRunPolicy::default(),
+        &MetadataSegmentCache::unshared(0),
+    )
+    .await
+}
+
+/// [`compact_to_segments`] under `policy`, which inserts the output
+/// segments' blocks into `cache` as a compaction does.
+async fn compact_with<S: ObjectStore + ?Sized>(
+    store: &S,
+    runs: &[MetadataRunManifest],
+    window: Range<u64>,
+    policy: MetadataRunPolicy,
+    cache: &MetadataSegmentCache,
+) -> crate::error::Result<(Vec<MetadataRow>, Vec<MetadataSegmentRef>)> {
     let head_seq = runs.iter().map(|run| run.run_seq).max().expect("runs");
     let layout_runs = runs
         .iter()
@@ -161,14 +217,13 @@ async fn compact(
     };
     let inputs = window.map(RunNo).collect();
     let spec = MetadataCompactionSpec::new(GROUP, inputs, 0, placement, head_seq);
-    let cache = MetadataSegmentCache::unshared(0);
-    let basis = scan::VerifiedMetadataSegments::from_runs(store, &cache, runs.to_vec());
+    let basis = scan::VerifiedMetadataSegments::from_runs(store, cache, runs.to_vec());
     let report = run_metadata_compaction(
         &basis,
-        &cache,
+        cache,
         &namespace_id(),
         &spec,
-        MetadataRunPolicy::default(),
+        policy,
         &MaintenanceCancellation::default(),
     )
     .await?
@@ -189,7 +244,7 @@ async fn compact(
             row.validate().expect("every kept layout row reads alone");
         }
     }
-    Ok(in_key_order(rows))
+    Ok((in_key_order(rows), report.output_segments))
 }
 
 fn in_key_order(mut rows: Vec<MetadataRow>) -> Vec<MetadataRow> {
@@ -284,3 +339,219 @@ async fn a_base_compaction_drops_an_unreferenced_chains_layout_rows_and_their_in
         "a delta compaction keeps the rows of every chain"
     );
 }
+
+/// Returns the stored bytes of each layout row's inline extent block in the
+/// segments of `segments`, by the row's key.
+async fn stored_inline_extent_blocks<S: ObjectStore + ?Sized>(
+    store: &S,
+    segments: &[MetadataSegmentRef],
+) -> BTreeMap<String, Bytes> {
+    let mut blocks = BTreeMap::new();
+    for descriptor in segments {
+        let object = store
+            .get(&metadata_segment_object_key(descriptor), None)
+            .await
+            .expect("get the segment")
+            .expect("a segment object");
+        for read in crate::test_support::segment_rows_with_inline_extents(store, descriptor).await {
+            if let Some(handle) = read.handle {
+                let start = loonfs_types::usize_from_u64(handle.offset);
+                blocks.insert(
+                    read.row.row_key(),
+                    object.slice(start..start + handle.stored_bytes as usize),
+                );
+            }
+        }
+    }
+    blocks
+}
+
+/// Returns the layout segments of the run of `runs` at position `position`
+/// in compaction order, oldest first.
+fn layout_segments_of(runs: &[MetadataRunManifest], position: usize) -> Vec<MetadataSegmentRef> {
+    let mut oldest_first: Vec<_> = runs
+        .iter()
+        .filter(|run| group_run_descriptors(run, GROUP).next().is_some())
+        .collect();
+    oldest_first.reverse();
+    group_run_descriptors(oldest_first[position], GROUP)
+        .cloned()
+        .collect()
+}
+
+/// Returns the ranges of the GETs that `store` recorded of `segments`'
+/// objects in the parts of the objects that their inline extent blocks take.
+async fn inline_extent_block_gets(
+    store: &RecordingStore<LocalFsStore>,
+    segments: &[MetadataSegmentRef],
+) -> Vec<loonfs_objectstore::ByteRange> {
+    let mut regions = BTreeMap::new();
+    for descriptor in segments {
+        let (index, _) =
+            index_block_load::load_segment_index_for_compaction(store.inner(), descriptor)
+                .await
+                .expect("index");
+        let start = index[0]
+            .inline_extents_offset
+            .expect("an inline extents offset");
+        let end = descriptor
+            .extent_filter_block
+            .expect("an extent filter")
+            .offset;
+        regions.insert(metadata_segment_object_key(descriptor), start..end);
+    }
+    store
+        .snapshot()
+        .into_iter()
+        .filter_map(|operation| match operation {
+            RecordedOperation::Get {
+                key,
+                range: Some(range),
+                ..
+            } => regions
+                .get(&key)
+                .filter(|region| {
+                    region.start <= range.start_inclusive && range.end_exclusive <= region.end
+                })
+                .map(|_| range),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Checks that a compaction copies the stored bytes of each kept row's
+/// inline extent block unchanged, and starts no fetch for a row that it
+/// drops. The chains' inline extents are 60 KiB of bytes that don't
+/// compress, so each input segment is larger than a segment that LoonFS
+/// fetches whole. A base compaction of the oldest run drops five
+/// unreferenced chains, whose keys sort before the referenced chain's, and
+/// fetches the referenced chain's block alone. A delta compaction of the
+/// newest run keeps every row and fetches its six blocks with one GET.
+#[tokio::test]
+async fn a_compaction_copies_the_blocks_of_the_rows_it_keeps_and_fetches_none_for_the_rows_it_drops(
+) {
+    const INLINE: u64 = 60 * 1024;
+    let directory = tempdir().expect("directory");
+    let store = RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::metadata_segment(),
+    );
+    let referenced = content_id(9);
+    let big_rows = |chains: &[ContentId], seq: u64| -> Vec<MetadataRow> {
+        chains
+            .iter()
+            .map(|chain| layout(chain, INLINE, 0, seq))
+            .collect()
+    };
+    let oldest = big_rows(&[1, 2, 3, 4, 5, 9].map(content_id), 1);
+    let newest = big_rows(&[11, 12, 13, 14, 15, 16].map(content_id), 2);
+    let runs = write_runs(
+        &store,
+        std::slice::from_ref(&referenced),
+        vec![oldest.clone(), newest.clone()],
+    )
+    .await;
+
+    for (window, position, kept) in [(0..1, 0, vec![oldest[5].clone()]), (1..2, 1, newest)] {
+        let input = layout_segments_of(&runs, position);
+        assert!(input
+            .iter()
+            .all(|segment| index_block_load::segment_object_bytes(segment) > 256 * 1024));
+        let input_blocks = stored_inline_extent_blocks(store.inner(), &input).await;
+        store.reset();
+        let (rows, output) = compact_to_segments(&store, &runs, window.clone())
+            .await
+            .expect("compact");
+        assert_eq!(rows, kept, "{window:?}");
+        let fetched = inline_extent_block_gets(&store, &input).await;
+        let output_blocks = stored_inline_extent_blocks(store.inner(), &output).await;
+        assert_eq!(output_blocks.len(), kept.len(), "{window:?}");
+        for (key, stored) in &output_blocks {
+            assert_eq!(Some(stored), input_blocks.get(key), "{window:?}: {key}");
+        }
+        assert_eq!(fetched.len(), 1, "{window:?}: {fetched:?}");
+        let fetched_bytes = fetched[0].end_exclusive - fetched[0].start_inclusive;
+        let kept_bytes: u64 = output_blocks
+            .values()
+            .map(|stored| stored.len() as u64)
+            .sum();
+        assert_eq!(
+            fetched_bytes, kept_bytes,
+            "{window:?}: the dropped rows start no fetch"
+        );
+    }
+}
+
+/// Checks that a compaction refuses an input layout row whose inline extent
+/// block fails its checksum or its decoded length, or whose stored length
+/// doesn't fill its data block's interval.
+#[tokio::test]
+async fn a_compaction_refuses_an_inline_extent_block_that_fails_its_checks() {
+    let inline_extent: Vec<u8> = (0..300).map(chain_byte).collect();
+    type Damage = fn(&mut InlineExtentBlock);
+    let damages: [(&str, &[u8], Damage, &str); 3] = [
+        (
+            "checksum",
+            &inline_extent,
+            |block| block.crc32c ^= 1,
+            "checksum mismatch",
+        ),
+        (
+            "stored length",
+            &inline_extent,
+            |block| block.stored_bytes -= 1,
+            "index assigns",
+        ),
+        (
+            "decoded length",
+            &inline_extent[1..],
+            |_| {},
+            "decoded length",
+        ),
+    ];
+    for (case, stored, damage, expected) in damages {
+        let directory = tempdir().expect("directory");
+        let store = LocalFsStore::new(directory.path()).expect("store");
+        let chain = content_id(1);
+        let MetadataRow::ContentLayout(record) = layout(&chain, 300, 0, 1) else {
+            panic!("a layout row");
+        };
+        let block = StoredInlineExtentBlock::compress(stored).expect("compress");
+        let mut recorded = block.block();
+        damage(&mut recorded);
+        let row = MetadataRow::ContentLayout(ContentLayoutRecord {
+            inline_extent_block: Some(recorded),
+            ..record
+        });
+        let family = ApiMetadataRowFamily::ContentLayouts;
+        let mut builder = SegmentBlocksBuilder::default()
+            .with_inline_extent_blocks()
+            .with_extent_filter();
+        let key = row.row_key_for_family(family);
+        builder
+            .push_with_inline_extent_block(&key, &row.filter_key_for_family(family), &row, &block)
+            .expect("push the row");
+        let segment = crate::test_support::namespace_store(&store, &namespace_id())
+            .write_manifest_segment(family, builder.build().expect("build the segment"))
+            .await
+            .expect("write the segment");
+        let mut runs = write_runs(&store, std::slice::from_ref(&chain), vec![vec![]]).await;
+        let oldest = runs.last_mut().expect("the revisions run");
+        oldest.segments.push(MetadataFamilySegments {
+            family,
+            segments: vec![segment],
+        });
+        let compacted = compact(&store, &runs, 0..1).await;
+        let Err(error) = compacted else {
+            panic!("{case}: the compaction should fail, got {compacted:?}");
+        };
+        assert_eq!(
+            error.code(),
+            crate::error::ErrorCode::NamespaceCorrupt,
+            "{case}"
+        );
+        assert!(error.to_string().contains(expected), "{case}: {error}");
+    }
+}
+
+mod blocks;

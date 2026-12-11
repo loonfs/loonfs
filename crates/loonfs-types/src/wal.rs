@@ -904,8 +904,8 @@ fn validate_wal_revision_layouts(payload: &WalObjectPayload) -> Result<(), WalCo
                 .validate(size_bytes)
                 .map_err(|error| invalid(error.reason))?;
             // Only a fold writes a layout with an inline extent, whose bytes are
-            // in the layout row. A commit's layout carries no bytes, so it
-            // can't have an inline extent.
+            // in the layout row's inline extent block. A commit's layout
+            // includes no file bytes, so it can't have an inline extent.
             if layout.inline_extent_bytes > 0 {
                 return Err(invalid("a commit's layout can't have an inline extent"));
             }

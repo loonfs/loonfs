@@ -18,7 +18,7 @@ The unit compacts the whole window it selects, whatever its size.
 | --- | --- |
 | Size tiering | Compacts a tier of at least four runs of similar size, or a window of a group's newest runs once the group has seven delta runs. |
 | Eight-run limit | Applies to every unit. |
-| Compaction input | At most 64 MiB of decoded data-block input in memory at once. |
+| Compaction input | At most 64 MiB of input in memory at once (decoded data blocks, plus the stored bytes of the inline extent blocks that the compaction fetched). |
 
 A large backlog needs several units. Each unit rewrites one window, and a `metadata` job runs units while one is due. Size tiering reduces repeated rewrites of the base, but obsolete metadata can stay until enough newer data builds up.
 
@@ -34,7 +34,9 @@ This section describes how a compaction reads its input and writes its output in
 
 The compaction reads the selected runs through sorted iterators, and it produces rows in family key order. Each iterator reads one run's segments in order. The input fan-in is limited to eight runs, so it doesn't grow with the total history.
 
-The output writer closes a data block at about 64 KiB decoded, and a segment at about 8 MiB decoded or 65,536 rows. A final row can exceed a byte target, and an oversized row is never split. Filters and indexes also use memory, so these targets don't guarantee a memory limit that's independent of row size.
+The output writer closes a data block at about 64 KiB decoded, and a segment at about 8 MiB decoded or 65,536 rows, where the 8 MiB counts the decoded bytes of the segment's rows and of its [inline extent blocks](../specs/format.md#inline-extent-blocks). A final row can exceed a byte target, and an oversized row is never split. Filters and indexes also use memory, so these targets don't guarantee a memory limit that's independent of row size.
+
+A compaction of the layouts group also copies the inline extent block of each layout row that it keeps. It checks the block with the three checks of every section ([Block-segment encoding](../specs/format.md#a7-block-segment-encoding)) and copies the block's stored bytes to its output unchanged. Each iterator keeps a range of adjacent inline extent blocks of its input that it fetched in one ranged GET, starting at the first kept row's block, and the compaction fetches a new range only when a row that it keeps has a block outside the current range. A dropped row never starts a fetch, so a long sequence of dropped blocks (the older rows of an appended chain, for example) is skipped. A range can still include the blocks of dropped rows between kept rows, and the compaction fetches those blocks but neither checks nor copies them. In the layouts group, each iterator's share of the decoded input bound is split in two halves. One half bounds the iterator's data blocks, and the other bounds its range, which takes at most 2 MiB of stored bytes and at most that half, but always includes the block that started the fetch. A range ends at the block of the last row that the iterator has decoded, and it's dropped when the iterator opens the next segment of its run. An input segment of at most 256 KiB stored is fetched whole, and its ranges are slices of that object.
 
 A compaction limits decoded input buffering, concurrent fetches, cached blocks, and output buffers, whatever the size of its window. Each family's retention operator keeps a constant number of fields and decides each row as it arrives, without keeping a row back. As a result, one inode's long attribute history, or one name's many binding versions, doesn't have to be kept in memory as a complete group.
 

@@ -13,6 +13,7 @@ use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
 use crate::namespace::state::NamespaceReadState;
 use crate::namespace::store::NamespaceStore;
+use crate::segment::build::SegmentRowWrite;
 use crate::segment::runs::flatten_manifest_segments;
 use crate::segment::scan::VerifiedMetadataSegments;
 use crate::segment::KeptBy;
@@ -21,7 +22,6 @@ use crate::time::{Observation, OperationClock};
 use crate::wal::ProjectedWalTail;
 use futures::{stream, TryStreamExt};
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::format::manifest::ContentLayoutRecord;
 use loonfs_types::format::manifest::{
     ManifestActivity, MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload, RunTier,
 };
@@ -73,7 +73,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub(super) async fn fold_tail_content(
         &self,
         projection: &ManifestProjection<'_, S>,
-    ) -> Result<HashMap<ContentId, ContentLayoutRecord>> {
+    ) -> Result<HashMap<ContentId, SegmentRowWrite>> {
         let tail = projection.tail_state.as_ref();
         // Each layout records the chain's creator, which is this namespace
         // for every chain in its own tail, and the source for a chain in the
@@ -343,7 +343,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub(super) async fn build_namespace_manifest_for_projection(
         &self,
         projection: &ManifestProjection<'_, S>,
-        layouts: &HashMap<ContentId, ContentLayoutRecord>,
+        layouts: &HashMap<ContentId, SegmentRowWrite>,
     ) -> Result<NamespaceManifestPayload> {
         let writes = FoldWrites {
             started_folded_wal_no: projection
@@ -365,7 +365,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     async fn write_fold_run(
         &self,
         projection: &ManifestProjection<'_, S>,
-        layouts: &HashMap<ContentId, ContentLayoutRecord>,
+        layouts: &HashMap<ContentId, SegmentRowWrite>,
     ) -> Result<Option<FoldRun>> {
         let previous = projection.manifest_segments.manifest().payload();
         let tail_state = projection.tail_state.combined_rows();

@@ -157,7 +157,7 @@ impl MetadataState {
                         committed_seq,
                         size_bytes: layout.size_bytes(),
                         layout: layout.clone(),
-                        inline_extent: bytes::Bytes::new(),
+                        inline_extent_block: None,
                     });
                 }
                 self.push_revision_record(RevisionRecord {

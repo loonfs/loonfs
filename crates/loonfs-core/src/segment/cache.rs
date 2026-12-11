@@ -30,6 +30,9 @@ pub enum SegmentBlockKind {
     /// segment's extents reference.
     ExtentFilter,
     Data,
+    /// The block that stores one layout row's inline extent in a
+    /// `content_layouts` segment.
+    InlineExtent,
     Manifest,
 }
 
@@ -73,6 +76,10 @@ pub enum DecodedSegmentBlock<Row, Manifest> {
         block: Arc<DecodedDataBlock<Row>>,
         decoded_bytes: usize,
     },
+    InlineExtent {
+        bytes: bytes::Bytes,
+        decoded_bytes: usize,
+    },
     Manifest {
         manifest: Manifest,
         decoded_bytes: usize,
@@ -85,6 +92,7 @@ impl<Row: Clone, Manifest: Clone> DecodedBlock for DecodedSegmentBlock<Row, Mani
             Self::Index { decoded_bytes, .. }
             | Self::Filter { decoded_bytes, .. }
             | Self::Data { decoded_bytes, .. }
+            | Self::InlineExtent { decoded_bytes, .. }
             | Self::Manifest { decoded_bytes, .. } => *decoded_bytes,
         }
     }
@@ -94,21 +102,30 @@ impl<Row, Manifest> DecodedSegmentBlock<Row, Manifest> {
     pub fn index(self) -> Option<Arc<Vec<SegmentIndexEntry>>> {
         match self {
             Self::Index { entries, .. } => Some(entries),
-            Self::Filter { .. } | Self::Data { .. } | Self::Manifest { .. } => None,
+            Self::Filter { .. }
+            | Self::Data { .. }
+            | Self::InlineExtent { .. }
+            | Self::Manifest { .. } => None,
         }
     }
 
     pub fn filter(self) -> Option<Arc<SegmentFilter>> {
         match self {
             Self::Filter { filter, .. } => Some(filter),
-            Self::Index { .. } | Self::Data { .. } | Self::Manifest { .. } => None,
+            Self::Index { .. }
+            | Self::Data { .. }
+            | Self::InlineExtent { .. }
+            | Self::Manifest { .. } => None,
         }
     }
 
     pub fn data(self) -> Option<Arc<DecodedDataBlock<Row>>> {
         match self {
             Self::Data { block, .. } => Some(block),
-            Self::Index { .. } | Self::Filter { .. } | Self::Manifest { .. } => None,
+            Self::Index { .. }
+            | Self::Filter { .. }
+            | Self::InlineExtent { .. }
+            | Self::Manifest { .. } => None,
         }
     }
 
@@ -139,6 +156,19 @@ impl<Row, Manifest> DecodedSegmentBlock<Row, Manifest> {
         match self {
             Self::Data { block, .. } => Ok(block),
             _ => Err(wrong_kind(object_key, "non-data block for a data key")),
+        }
+    }
+
+    pub(crate) fn into_inline_extent(
+        self,
+        object_key: &str,
+    ) -> Result<bytes::Bytes, ManifestLoadError> {
+        match self {
+            Self::InlineExtent { bytes, .. } => Ok(bytes),
+            _ => Err(wrong_kind(
+                object_key,
+                "non-inline-extent block for an inline extent key",
+            )),
         }
     }
 
@@ -233,7 +263,8 @@ impl SharedSegmentBlocks {
             SegmentBlockKind::Data
             | SegmentBlockKind::Index
             | SegmentBlockKind::Filter
-            | SegmentBlockKind::ExtentFilter => &self.blocks,
+            | SegmentBlockKind::ExtentFilter
+            | SegmentBlockKind::InlineExtent => &self.blocks,
             SegmentBlockKind::Manifest => &self.manifests,
         }
     }

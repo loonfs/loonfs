@@ -50,6 +50,11 @@ pub const fn arc_bytes<T>() -> usize {
     2 * size_of::<usize>() + size_of::<T>()
 }
 
+/// The bytes of a decoded inline extent block, which the caches share.
+pub(crate) fn inline_extent_block_heap_bytes(bytes: &bytes::Bytes) -> usize {
+    arc_bytes::<()>() + bytes.len()
+}
+
 /// A decoded data block behind the `Arc` the caches share.
 pub fn data_block_heap_bytes<R: HeapBytes>(block: &DecodedDataBlock<R>) -> usize {
     arc_bytes::<DecodedDataBlock<R>>() + block.row_keys.heap_bytes() + block.rows.heap_bytes()
@@ -538,11 +543,8 @@ impl HeapBytes for TrashRecord {
 }
 
 impl HeapBytes for ContentLayoutRecord {
-    /// Counts the inline extent's whole buffer, which a decoded row owns. A
-    /// clone shares the buffer, so a caller that keeps clones counts it
-    /// again.
     fn heap_bytes(&self) -> usize {
-        self.content_id.heap_bytes() + self.layout.heap_bytes() + self.inline_extent.len()
+        self.content_id.heap_bytes() + self.layout.heap_bytes()
     }
 }
 

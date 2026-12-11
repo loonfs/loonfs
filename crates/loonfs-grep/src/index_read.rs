@@ -277,6 +277,17 @@ fn decode_section(
         SegmentBlockKind::Index => {
             let entries = decode_index_block(stored, handle)
                 .map_err(|error| index_segment_corrupt(object_key, "index block", &error))?;
+            // A gram index segment has no inline extent blocks.
+            if entries
+                .iter()
+                .any(|entry| entry.inline_extents_offset.is_some())
+            {
+                return Err(index_segment_corrupt(
+                    object_key,
+                    "index block",
+                    &"an index entry records inline extent blocks",
+                ));
+            }
             Ok(DecodedGrepBlock::Index {
                 decoded_bytes: index_block_heap_bytes(&entries),
                 entries: Arc::new(entries),

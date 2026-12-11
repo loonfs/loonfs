@@ -82,6 +82,7 @@ fn index_entry(last_row_key: &str, offset: u64, stored_bytes: u32) -> SegmentInd
             decoded_bytes: stored_bytes,
             crc32c: 0,
         },
+        inline_extents_offset: None,
     }
 }
 
@@ -710,5 +711,336 @@ fn filters_reject_a_set_bit_past_the_bit_length() {
                 )
             );
         }
+    }
+}
+
+/// Returns a layout row of a chain of one inline extent of `bytes`, with the
+/// row's block taken from `block`.
+fn layout_row(
+    content_number: u64,
+    bytes: &[u8],
+    block: Option<&StoredInlineExtentBlock>,
+) -> MetadataRow {
+    MetadataRow::ContentLayout(crate::metadata_rows::ContentLayoutRecord {
+        content_id: crate::ContentId::parse(format!("con_{content_number:026}"))
+            .expect("content id"),
+        committed_seq: CommitSeq(1),
+        size_bytes: bytes.len() as u64,
+        layout: crate::ContentLayout {
+            creator_namespace_id: crate::NamespaceId::parse("blocks").expect("namespace"),
+            inline_extent_bytes: bytes.len() as u64,
+            extents: Vec::new(),
+        },
+        inline_extent_block: block.map(StoredInlineExtentBlock::block),
+    })
+}
+
+/// The inline extents of the rows of `layouts_segment`, in row order: two
+/// rows of each data block have one, and every third row has none.
+fn inline_extents() -> Vec<Vec<u8>> {
+    (0..12_u8)
+        .map(|row| {
+            if row % 3 == 2 {
+                Vec::new()
+            } else {
+                vec![row; 100 + usize::from(row)]
+            }
+        })
+        .collect()
+}
+
+/// Returns a `content_layouts` segment of the rows of [`inline_extents`], in
+/// data blocks of three rows.
+fn layouts_segment() -> BuiltSegmentBlocks {
+    layouts_segment_of(&inline_extents())
+}
+
+/// Returns a `content_layouts` segment whose rows have the inline extents
+/// `inline_extents`, in row order, in data blocks of about three rows.
+fn layouts_segment_of(inline_extents: &[Vec<u8>]) -> BuiltSegmentBlocks {
+    let mut builder = SegmentBlocksBuilder::new(NonZeroUsize::new(700).expect("block target"))
+        .with_inline_extent_blocks();
+    for (row, bytes) in inline_extents.iter().enumerate() {
+        let block = (!bytes.is_empty())
+            .then(|| StoredInlineExtentBlock::compress(bytes).expect("compress"));
+        let row = layout_row(row as u64, bytes, block.as_ref());
+        let key = row.row_key();
+        match &block {
+            Some(block) => builder
+                .push_with_inline_extent_block(&key, &key, &row, block)
+                .expect("push row"),
+            None => builder
+                .push_with_encoded_row(&key, &key, &row)
+                .expect("push row"),
+        };
+    }
+    builder.build().expect("build segment")
+}
+
+#[test]
+fn every_layouts_data_block_locates_its_rows_inline_extent_blocks() {
+    let built = layouts_segment();
+    let index =
+        decode_index_block(section(&built.bytes, &built.index), &built.index).expect("index");
+    assert!(index.len() >= 3, "{} data blocks", index.len());
+    let ends: Vec<u64> = index
+        .iter()
+        .skip(1)
+        .map(|entry| entry.inline_extents_offset.expect("an offset"))
+        .chain([built
+            .extent_filter
+            .map_or(built.filter.offset, |filter| filter.offset)])
+        .collect();
+    let mut handles = Vec::new();
+    for (entry, end) in index.iter().zip(ends) {
+        let block = decode_data_block(section(&built.bytes, &entry.block), &entry.block)
+            .expect("data block");
+        let start = entry.inline_extents_offset.expect("an offset");
+        handles.extend(locate_inline_extent_blocks(&block, start, end).expect("locate"));
+    }
+    let expected = inline_extents();
+    assert_eq!(handles.len(), expected.len());
+    let mut next = index[0].inline_extents_offset.expect("an offset");
+    for handle in handles.iter().flatten() {
+        assert_eq!(
+            handle.offset, next,
+            "the blocks are back to back in row order"
+        );
+        next += u64::from(handle.stored_bytes);
+    }
+    assert_eq!(
+        next,
+        built
+            .extent_filter
+            .map_or(built.filter.offset, |filter| filter.offset)
+    );
+    for (handle, bytes) in handles.iter().zip(&expected) {
+        match handle {
+            Some(handle) => assert_eq!(
+                &decode_inline_extent_block(section(&built.bytes, handle), handle)
+                    .expect("inline extent"),
+                bytes
+            ),
+            None => assert!(bytes.is_empty()),
+        }
+    }
+}
+
+#[test]
+fn a_data_block_whose_rows_disagree_with_its_interval_is_malformed() {
+    let built = layouts_segment();
+    let index =
+        decode_index_block(section(&built.bytes, &built.index), &built.index).expect("index");
+    let entry = &index[0];
+    let block =
+        decode_data_block(section(&built.bytes, &entry.block), &entry.block).expect("data block");
+    assert!(block.rows.len() >= 3, "{} rows", block.rows.len());
+    let start = entry.inline_extents_offset.expect("an offset");
+    let end = index[1].inline_extents_offset.expect("an offset");
+    locate_inline_extent_blocks(&block, start, end).expect("the block's own interval");
+    for (start, end) in [
+        (start, end + 1),
+        (start, end - 1),
+        (start + 1, end),
+        (end, start),
+    ] {
+        assert_matches!(
+            locate_inline_extent_blocks(&block, start, end),
+            Err(SegmentBlockCodecError::Malformed(message)) if message.contains("assigns"),
+            "{start}..{end}"
+        );
+    }
+
+    let with_field_and_no_inline_extent = |block: &mut DecodedDataBlock| {
+        let MetadataRow::ContentLayout(record) = &mut block.rows[2] else {
+            panic!("a layout row");
+        };
+        record.inline_extent_block = Some(InlineExtentBlock {
+            stored_bytes: 0,
+            crc32c: 0,
+        });
+    };
+    let with_inline_extent_and_no_field = |block: &mut DecodedDataBlock| {
+        let MetadataRow::ContentLayout(record) = &mut block.rows[0] else {
+            panic!("a layout row");
+        };
+        record.inline_extent_block = None;
+    };
+    let with_another_row = |block: &mut DecodedDataBlock| {
+        block.rows[2] = inode_row(1).2;
+    };
+    // The first row's block takes 0 bytes and the second row's block takes
+    // them, so the blocks still fill the interval, and the two blocks would
+    // share one offset.
+    let with_an_empty_block = |block: &mut DecodedDataBlock| {
+        let mut stored_lengths = block.rows[..2].iter_mut().map(|row| {
+            let MetadataRow::ContentLayout(record) = row else {
+                panic!("a layout row");
+            };
+            &mut record
+                .inline_extent_block
+                .as_mut()
+                .expect("an inline extent block")
+                .stored_bytes
+        });
+        let first = stored_lengths.next().expect("the first row");
+        let second = stored_lengths.next().expect("the second row");
+        *second += std::mem::take(first);
+    };
+    type Change<'a> = &'a dyn Fn(&mut DecodedDataBlock);
+    let changes: [(Change, &str); 4] = [
+        (&with_an_empty_block, "a stored length of 0"),
+        (
+            &with_field_and_no_inline_extent,
+            "an inline extent block and no inline extent",
+        ),
+        (
+            &with_inline_extent_and_no_field,
+            "an inline extent and no inline extent block",
+        ),
+        (&with_another_row, "isn't a layout row"),
+    ];
+    for (change, expected) in changes {
+        let mut changed = block.clone();
+        change(&mut changed);
+        assert_matches!(
+            locate_inline_extent_blocks(&changed, start, end),
+            Err(SegmentBlockCodecError::Malformed(message)) if message.contains(expected),
+            "{expected}"
+        );
+    }
+}
+
+/// Checks that a data block in the middle of a segment whose rows have no
+/// inline extent has an empty interval, and that an interval of any bytes,
+/// or a row that records a block, is malformed.
+#[test]
+fn a_middle_data_block_without_inline_extents_has_an_empty_interval() {
+    let extents: Vec<Vec<u8>> = (0..12_u8)
+        .map(|row| {
+            if (3..9).contains(&row) {
+                Vec::new()
+            } else {
+                vec![row; 100 + usize::from(row)]
+            }
+        })
+        .collect();
+    let built = layouts_segment_of(&extents);
+    let index =
+        decode_index_block(section(&built.bytes, &built.index), &built.index).expect("index");
+    let offset = |position: usize| -> u64 {
+        index[position]
+            .inline_extents_offset
+            .expect("an inline extents offset")
+    };
+    let position = (1..index.len() - 1)
+        .find(|&position| offset(position) == offset(position + 1))
+        .expect("a middle data block without inline extents");
+    let entry = &index[position];
+    let block =
+        decode_data_block(section(&built.bytes, &entry.block), &entry.block).expect("data block");
+    let start = offset(position);
+    assert_eq!(
+        locate_inline_extent_blocks(&block, start, start).expect("an empty interval"),
+        vec![None; block.rows.len()]
+    );
+    assert_matches!(
+        locate_inline_extent_blocks(&block, start, start + 1),
+        Err(SegmentBlockCodecError::Malformed(message)) if message.contains("assigns")
+    );
+    let mut changed = block.clone();
+    let MetadataRow::ContentLayout(record) = &mut changed.rows[0] else {
+        panic!("a layout row");
+    };
+    record.inline_extent_block = Some(InlineExtentBlock {
+        stored_bytes: 1,
+        crc32c: 0,
+    });
+    assert_matches!(
+        locate_inline_extent_blocks(&changed, start, start + 1),
+        Err(SegmentBlockCodecError::Malformed(message))
+            if message.contains("an inline extent block and no inline extent")
+    );
+}
+
+#[test]
+fn an_inline_extent_block_fails_its_checks_when_its_handle_disagrees() {
+    let stored = StoredInlineExtentBlock::compress(&[7; 1000]).expect("compress");
+    let handle = BlockHandle {
+        offset: 0,
+        stored_bytes: stored.block().stored_bytes,
+        decoded_bytes: 1000,
+        crc32c: stored.block().crc32c,
+    };
+    assert_eq!(
+        decode_inline_extent_block(stored.stored(), &handle).expect("decode"),
+        vec![7; 1000]
+    );
+    assert_eq!(
+        StoredInlineExtentBlock::verify(stored.stored().clone(), &handle).expect("verify"),
+        stored
+    );
+    let wrong_crc = BlockHandle {
+        crc32c: handle.crc32c ^ 1,
+        ..handle
+    };
+    let wrong_stored = BlockHandle {
+        stored_bytes: handle.stored_bytes + 1,
+        ..handle
+    };
+    let wrong_decoded = BlockHandle {
+        decoded_bytes: 999,
+        ..handle
+    };
+    for handle in [wrong_crc, wrong_stored, wrong_decoded] {
+        let decoded = decode_inline_extent_block(stored.stored(), &handle);
+        assert_matches!(
+            decoded,
+            Err(SegmentBlockCodecError::ChecksumMismatch { .. }
+                | SegmentBlockCodecError::StoredLengthMismatch { .. }
+                | SegmentBlockCodecError::DecodedLengthMismatch { .. }),
+            "{handle:?}"
+        );
+        assert_eq!(
+            StoredInlineExtentBlock::verify(stored.stored().clone(), &handle).err(),
+            decoded.err()
+        );
+    }
+}
+
+#[test]
+fn an_index_whose_inline_extent_offsets_disagree_with_its_data_blocks_is_malformed() {
+    let with_offsets = |offsets: [Option<u64>; 3]| {
+        let entries: Vec<_> = offsets
+            .iter()
+            .enumerate()
+            .map(|(position, offset)| SegmentIndexEntry {
+                inline_extents_offset: *offset,
+                ..index_entry(&format!("key-{position}"), position as u64 * 10, 10)
+            })
+            .collect();
+        let (bytes, handle) = encode_index(&entries);
+        decode_index_block(&bytes, &handle)
+    };
+    with_offsets([None; 3]).expect("no entry has an offset");
+    with_offsets([Some(30), Some(30), Some(45)]).expect("offsets from the data blocks' end");
+    for (offsets, expected) in [
+        ([Some(30), None, Some(45)], "others don't"),
+        ([None, Some(30), Some(30)], "others don't"),
+        (
+            [Some(29), Some(30), Some(45)],
+            "not where the data blocks end",
+        ),
+        (
+            [Some(31), Some(31), Some(45)],
+            "not where the data blocks end",
+        ),
+        ([Some(30), Some(40), Some(35)], "decrease"),
+    ] {
+        assert_matches!(
+            with_offsets(offsets),
+            Err(SegmentBlockCodecError::Malformed(message)) if message.contains(expected),
+            "{offsets:?}"
+        );
     }
 }

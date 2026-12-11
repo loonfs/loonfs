@@ -8,11 +8,13 @@ use super::content_location::{chain_object_key, ContentLocation, LayoutLookup, L
 use crate::error::{CoreError, Result};
 use crate::limits::MAX_LAYOUT_EXTENTS;
 use crate::namespace::state::NamespaceReadState;
+use crate::segment::build::SegmentRowWrite;
 use crate::wal::ProjectedContent;
 use crate::Permits;
 use bytes::Bytes;
 use loonfs_objectstore::{required_checksum, AssemblySource, ObjectStore, ObjectStoreError};
-use loonfs_types::format::manifest::ContentLayoutRecord;
+use loonfs_types::format::manifest::{ContentLayoutRecord, MetadataRow};
+use loonfs_types::format::segment_blocks::StoredInlineExtentBlock;
 use loonfs_types::{
     Checksum, ChecksumAlgorithm, ChecksumDigest, ContentExtent, ContentId, ContentLayout,
     ContentRef, ExtentObject, NamespaceId, PoolId, SpanObjectId,
@@ -180,7 +182,7 @@ pub(crate) async fn materialize_content_layout<S: ObjectStore + ?Sized, L: Layou
                     .await?
                     .map_or_else(
                         || content_writes.namespace_id.clone(),
-                        |row| row.layout.creator_namespace_id,
+                        |located| located.record.layout.creator_namespace_id,
                     ),
             };
             ContentLayout {
@@ -243,17 +245,19 @@ pub(crate) fn cut_layout(layout: &mut ContentLayout, size_bytes: u64) {
 /// Otherwise the fold writes a layout row with the greatest layout's object
 /// extents and an inline extent of the greatest layout row's inline extent
 /// followed by the bytes past the greatest layout's end, and sends no
-/// content request. The fold reads no row but the greatest layout row, which
-/// stores the earlier bytes of its inline extent. A zero-byte chain gets a
-/// layout of one empty whole extent, and no object, because no reader
-/// fetches an empty object.
+/// content request. The fold reads no row but the greatest layout row, and
+/// that row's inline extent block, which stores the earlier bytes of the
+/// inline extent, and it compresses the new inline extent into the block
+/// that the row's write includes. A zero-byte chain gets a layout of one
+/// empty whole extent, and no object, because no reader fetches an empty
+/// object.
 pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>(
     content_writes: ContentWrites<'_, S>,
     lookup: &L,
     content: &ProjectedContent,
     pieces: Vec<Bytes>,
     max_inline_extent_bytes: u64,
-) -> Result<Option<ContentLayoutRecord>> {
+) -> Result<Option<SegmentRowWrite>> {
     let newest = &content.content_ref;
     let pieces_start = content.pieces[0].offset;
     let greatest = lookup.content_layout(&newest.content_id).await?;
@@ -270,30 +274,36 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
         )));
     }
     if newest.size_bytes == 0 && greatest.is_none() {
-        return Ok(Some(ContentLayoutRecord {
-            content_id: newest.content_id.clone(),
-            committed_seq: content.committed_seq,
-            size_bytes: 0,
-            layout: ContentLayout {
-                creator_namespace_id: content.creator_namespace_id.clone(),
-                inline_extent_bytes: 0,
-                extents: vec![ContentExtent {
-                    content_id: newest.content_id.clone(),
-                    object: ExtentObject::Whole {},
-                    object_bytes: 0,
-                    object_checksum: Checksum::compute(
-                        content_writes.store.checksum_algorithm(),
-                        &[],
-                    ),
-                    offset: 0,
-                    length: 0,
-                }],
+        return Ok(Some(SegmentRowWrite::new(MetadataRow::ContentLayout(
+            ContentLayoutRecord {
+                content_id: newest.content_id.clone(),
+                committed_seq: content.committed_seq,
+                size_bytes: 0,
+                layout: ContentLayout {
+                    creator_namespace_id: content.creator_namespace_id.clone(),
+                    inline_extent_bytes: 0,
+                    extents: vec![ContentExtent {
+                        content_id: newest.content_id.clone(),
+                        object: ExtentObject::Whole {},
+                        object_bytes: 0,
+                        object_checksum: Checksum::compute(
+                            content_writes.store.checksum_algorithm(),
+                            &[],
+                        ),
+                        offset: 0,
+                        length: 0,
+                    }],
+                },
+                inline_extent_block: None,
             },
-            inline_extent: Bytes::new(),
-        }));
+        ))));
     }
-    let layout_end = greatest.as_ref().map_or(0, |row| row.size_bytes);
-    if layout_end < pieces_start || greatest.as_ref().is_some_and(|row| row.validate().is_err()) {
+    let layout_end = greatest.as_ref().map_or(0, |row| row.record.size_bytes);
+    if layout_end < pieces_start
+        || greatest
+            .as_ref()
+            .is_some_and(|row| row.record.validate().is_err())
+    {
         return Err(CoreError::NamespaceCorrupt(format!(
             "content `{}` requires a layout covering {pieces_start} bytes",
             newest.content_id
@@ -305,19 +315,14 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
     }
     let inline_extent_bytes = greatest
         .as_ref()
-        .map_or(0, |row| row.layout.inline_extent_bytes)
+        .map_or(0, |row| row.record.layout.inline_extent_bytes)
         + new_bytes;
-    let (creator_namespace_id, extents, inline_extent) = match greatest {
+    let (creator_namespace_id, extents) = match &greatest {
         Some(row) => (
-            row.layout.creator_namespace_id,
-            row.layout.extents,
-            row.inline_extent,
+            row.record.layout.creator_namespace_id.clone(),
+            row.record.layout.extents.clone(),
         ),
-        None => (
-            content.creator_namespace_id.clone(),
-            Vec::new(),
-            Bytes::new(),
-        ),
+        None => (content.creator_namespace_id.clone(), Vec::new()),
     };
     if inline_extent_bytes > max_inline_extent_bytes
         || (creator_namespace_id == *content_writes.namespace_id
@@ -331,8 +336,14 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
             CombinePolicy::OwnAndSharedBaseExtents,
         )
         .await?;
-        return Ok(Some(layout));
+        return Ok(Some(SegmentRowWrite::new(MetadataRow::ContentLayout(
+            layout,
+        ))));
     }
+    let inline_extent = match &greatest {
+        Some(row) => row.read_inline_extent(lookup).await?,
+        None => Bytes::new(),
+    };
     // A zero-byte chain is never appended to, so a layout with new bytes
     // after it has at least one byte and no empty extent. The new inline
     // extent is the old one followed by the new bytes.
@@ -344,17 +355,22 @@ pub(crate) async fn fold_chain_content<S: ObjectStore + ?Sized, L: LayoutLookup>
         skip -= skipped as u64;
         bytes.extend_from_slice(&piece[skipped..]);
     }
-    Ok(Some(ContentLayoutRecord {
-        content_id: newest.content_id.clone(),
-        committed_seq: content.committed_seq,
-        size_bytes: newest.size_bytes,
-        layout: ContentLayout {
-            creator_namespace_id,
-            extents,
-            inline_extent_bytes,
+    let block = StoredInlineExtentBlock::compress(&bytes)
+        .expect("an inline extent of at most the inline threshold should compress");
+    Ok(Some(SegmentRowWrite::with_inline_extent_block(
+        ContentLayoutRecord {
+            content_id: newest.content_id.clone(),
+            committed_seq: content.committed_seq,
+            size_bytes: newest.size_bytes,
+            layout: ContentLayout {
+                creator_namespace_id,
+                extents,
+                inline_extent_bytes,
+            },
+            inline_extent_block: None,
         },
-        inline_extent: bytes.into(),
-    }))
+        block,
+    )))
 }
 
 /// Writes a chain's tail pieces as its next extent under the pool's prefix,
@@ -397,7 +413,7 @@ pub(crate) async fn write_tail_content<S: ObjectStore + ?Sized, L: LayoutLookup>
         committed_seq: content.committed_seq,
         size_bytes: newest.size_bytes,
         layout,
-        inline_extent: Bytes::new(),
+        inline_extent_block: None,
     })
 }
 

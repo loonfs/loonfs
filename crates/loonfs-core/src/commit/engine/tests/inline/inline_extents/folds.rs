@@ -9,6 +9,7 @@ use crate::storage::content_admission::PreparedContent;
 use crate::ObjectRange;
 use loonfs_test_support::stores::{write_keys, MetadataMapStore};
 
+mod blocks;
 mod copies;
 
 /// The inline threshold at which the tests' folds run, the default.
@@ -709,7 +710,7 @@ async fn chain_layouts(file: &InlineFile) -> (Vec<(u64, u64)>, Vec<(u64, usize)>
     let layouts = runs
         .iter()
         .flat_map(|(_, rows)| rows)
-        .filter_map(|row| match row {
+        .filter_map(|(row, _)| match row {
             MetadataRow::ContentLayout(layout) => {
                 Some((layout.size_bytes, layout.layout.inline_extent_bytes))
             }

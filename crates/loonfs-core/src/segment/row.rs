@@ -1,8 +1,9 @@
 //! Converts in-memory metadata state into manifest rows, per family and in
 //! row-key order.
 
+use super::build::SegmentRowWrite;
 use crate::metadata::{trash_record_from_tombstone, MetadataState};
-use loonfs_types::format::manifest::{ContentLayoutRecord, MergeIndexRecord};
+use loonfs_types::format::manifest::MergeIndexRecord;
 use loonfs_types::format::manifest::{MetadataRow, MetadataRowFamily, TrashRowAction};
 use loonfs_types::{CommitSeq, ContentId};
 use std::collections::HashMap;
@@ -113,18 +114,23 @@ pub(crate) fn manifest_rows_for_family_after_seq(
         .collect()
 }
 
-/// Replaces tail layouts for chains the fold wrote and restores row-key order.
+/// Returns the writes of `rows`, with the layout rows of the chains that the
+/// fold wrote replaced by the fold's `layouts`, in row-key order.
 pub(super) fn with_layouts(
     family: MetadataRowFamily,
-    mut rows: Vec<MetadataRow>,
-    layouts: &HashMap<ContentId, ContentLayoutRecord>,
-) -> Vec<MetadataRow> {
+    rows: Vec<MetadataRow>,
+    layouts: &HashMap<ContentId, SegmentRowWrite>,
+) -> Vec<SegmentRowWrite> {
+    let mut writes: Vec<SegmentRowWrite> = rows
+        .into_iter()
+        .filter(|row| !matches!(row, MetadataRow::ContentLayout(record) if layouts.contains_key(&record.content_id)))
+        .map(SegmentRowWrite::new)
+        .collect();
     if family == MetadataRowFamily::ContentLayouts {
-        rows.retain(|row| !matches!(row, MetadataRow::ContentLayout(record) if layouts.contains_key(&record.content_id)));
-        rows.extend(layouts.values().cloned().map(MetadataRow::ContentLayout));
-        rows.sort_by_key(MetadataRow::row_key);
+        writes.extend(layouts.values().cloned());
+        writes.sort_by_key(|write| write.row().row_key());
     }
-    rows
+    writes
 }
 
 pub(crate) fn manifest_row_commit_seq(row: &MetadataRow) -> CommitSeq {

@@ -9,8 +9,22 @@ use loonfs_types::format::manifest::{
 use loonfs_types::MetadataFamilyGroup;
 use loonfs_types::{CommitSeq, InodeId, NameKey};
 
-/// One row a retention operator kept, and the family it belongs to.
-pub(super) type KeptRow = (MetadataRowFamily, MetadataRow);
+/// Whether a retention operator keeps a row or drops it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RowRetention {
+    Keep,
+    Drop,
+}
+
+impl RowRetention {
+    fn keep_if(keep: bool) -> Self {
+        if keep {
+            Self::Keep
+        } else {
+            Self::Drop
+        }
+    }
+}
 
 /// Retention rule assigned to a row cluster.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,22 +82,22 @@ pub(crate) enum RetentionOperator {
 }
 
 impl RetentionOperator {
-    /// Returns the retained row, or `None` when the row is dropped.
+    /// Returns whether the compaction keeps `row`, the next row of its
+    /// cluster in key order. A rule never changes a row that it keeps.
     pub(crate) fn push(
         &mut self,
         family: MetadataRowFamily,
-        row: MetadataRow,
+        row: &MetadataRow,
         floor_seq: CommitSeq,
-    ) -> Result<Option<KeptRow>> {
-        let kept = match self {
-            Self::KeepEveryRow => Some(row),
-            Self::FirstPerGroup(kept) => (!std::mem::replace(kept, true)).then_some(row),
+    ) -> Result<RowRetention> {
+        Ok(match self {
+            Self::KeepEveryRow => RowRetention::Keep,
+            Self::FirstPerGroup(kept) => RowRetention::keep_if(!std::mem::replace(kept, true)),
             Self::CommitHistory => keep_commit_history_row(row, floor_seq),
             Self::WholeState(state) => state.push(family, row, floor_seq)?,
             Self::Trash(state) => state.push(row, floor_seq),
             Self::Bindings(state) => state.push(family, row, floor_seq)?,
-        };
-        Ok(kept.map(|row| (family, row)))
+        })
     }
 
     /// Finishes the current key group. Every rule decides each row as it
@@ -99,14 +113,14 @@ impl RetentionOperator {
     }
 }
 
-fn keep_commit_history_row(row: MetadataRow, floor_seq: CommitSeq) -> Option<MetadataRow> {
-    match &row {
+fn keep_commit_history_row(row: &MetadataRow, floor_seq: CommitSeq) -> RowRetention {
+    match row {
         MetadataRow::CommitReceipt(crate::metadata::CommitReceiptRecord {
             committed_seq, ..
-        }) if *committed_seq < floor_seq => None,
-        MetadataRow::Commit(record) if record.committed_seq < floor_seq => None,
-        MetadataRow::Merge(record) if record.committed_seq < floor_seq => None,
-        _ => Some(row),
+        }) if *committed_seq < floor_seq => RowRetention::Drop,
+        MetadataRow::Commit(record) if record.committed_seq < floor_seq => RowRetention::Drop,
+        MetadataRow::Merge(record) if record.committed_seq < floor_seq => RowRetention::Drop,
+        _ => RowRetention::Keep,
     }
 }
 
@@ -152,14 +166,14 @@ impl WholeStateRetention {
     fn push(
         &mut self,
         family: MetadataRowFamily,
-        row: MetadataRow,
+        row: &MetadataRow,
         floor_seq: CommitSeq,
-    ) -> Result<Option<MetadataRow>> {
-        let Some((inode_id, version, committed_seq)) = whole_state_version(&row) else {
-            return Ok(Some(row));
+    ) -> Result<RowRetention> {
+        let Some((inode_id, version, committed_seq)) = whole_state_version(row) else {
+            return Ok(RowRetention::Keep);
         };
         if committed_seq > floor_seq {
-            return Ok(Some(row));
+            return Ok(RowRetention::Keep);
         }
         // Writer invariant: one inode's whole-state rows are numbered
         // without gaps or repeats, so "the newest at or below the floor"
@@ -177,10 +191,9 @@ impl WholeStateRetention {
                  `{revision}` at or below the retention floor; refusing to drop rows"
             )));
         }
-        if self.previous_at_floor.replace(version).is_some() {
-            return Ok(None);
-        }
-        Ok(Some(row))
+        Ok(RowRetention::keep_if(
+            self.previous_at_floor.replace(version).is_none(),
+        ))
     }
 
     fn close_group(&mut self) {
@@ -229,24 +242,26 @@ pub(crate) struct TrashRetention {
 }
 
 impl TrashRetention {
-    fn push(&mut self, row: MetadataRow, floor_seq: CommitSeq) -> Option<MetadataRow> {
+    fn push(&mut self, row: &MetadataRow, floor_seq: CommitSeq) -> RowRetention {
         let MetadataRow::Trash(crate::metadata::TrashRecord {
             action,
             deletion_seq,
             ..
-        }) = &row
+        }) = row
         else {
-            return Some(row);
+            return RowRetention::Keep;
         };
         match action {
             // Every removal marker goes; what this code determines is whether
             // the listed row goes with it.
             TrashRowAction::Removed { .. } => {
                 self.revoked = true;
-                None
+                RowRetention::Drop
             }
-            TrashRowAction::Listed { .. } if self.revoked || *deletion_seq <= floor_seq => None,
-            TrashRowAction::Listed { .. } => Some(row),
+            TrashRowAction::Listed { .. } if self.revoked || *deletion_seq <= floor_seq => {
+                RowRetention::Drop
+            }
+            TrashRowAction::Listed { .. } => RowRetention::Keep,
         }
     }
 
@@ -300,30 +315,30 @@ impl BindingRetention {
     fn push(
         &mut self,
         family: MetadataRowFamily,
-        row: MetadataRow,
+        row: &MetadataRow,
         floor_seq: CommitSeq,
-    ) -> Result<Option<MetadataRow>> {
-        let MetadataRow::DirentryBinding(binding) = &row else {
-            return Ok(Some(row));
+    ) -> Result<RowRetention> {
+        let MetadataRow::DirentryBinding(binding) = row else {
+            return Ok(RowRetention::Keep);
         };
         if binding.committed_seq > floor_seq {
-            return Ok(Some(row));
+            return Ok(RowRetention::Keep);
         }
         if !binding.is_binding_event() {
             let keep = self.floor_event != Some(FloorEvent::Unbound) && !self.floor_summary_seen;
             self.floor_summary_seen = true;
-            return Ok(keep.then_some(row));
+            return Ok(RowRetention::keep_if(keep));
         }
         if self.floor_event.is_some() {
-            return Ok(None);
+            return Ok(RowRetention::Drop);
         }
         if !binding.is_bound() {
             self.floor_event = Some(FloorEvent::Unbound);
-            return Ok(None);
+            return Ok(RowRetention::Drop);
         }
         self.floor_event = Some(FloorEvent::Bound);
         self.refuse_a_second_bound_edge(family, binding)?;
-        Ok(Some(row))
+        Ok(RowRetention::Keep)
     }
 
     /// Refuses a second edge bound at the floor in the slot of the last
@@ -499,7 +514,7 @@ mod tests {
                     }],
                     inline_extent_bytes: 0,
                 },
-                inline_extent: bytes::Bytes::new(),
+                inline_extent_block: None,
             })
         };
         let mut rows = vec![
@@ -520,7 +535,7 @@ mod tests {
                 operator.close_group();
                 previous = group.to_owned();
             }
-            if let Some((_, row)) = operator.push(family, row, CommitSeq(0)).expect("push") {
+            if operator.push(family, &row, CommitSeq(0)).expect("push") == RowRetention::Keep {
                 kept.push(row);
             }
         }
@@ -649,7 +664,7 @@ mod tests {
                 operator.close_group();
                 locality = Some(row_locality.to_owned());
             }
-            if let Some((_, row)) = operator.push(family, row, floor()).expect("push") {
+            if operator.push(family, &row, floor()).expect("push") == RowRetention::Keep {
                 kept.push(row);
             }
         }
@@ -666,14 +681,8 @@ mod tests {
             let mut kept = Vec::new();
             // Newest first: three above the floor, then two at or below it.
             for (revision, committed_seq) in [(5u64, 99u64), (4, 50), (3, 41), (2, 40), (1, 39)] {
-                if let Some((_, row)) = operator
-                    .push(
-                        family,
-                        whole_state_row(family, 7, revision, committed_seq),
-                        floor,
-                    )
-                    .expect("push")
-                {
+                let row = whole_state_row(family, 7, revision, committed_seq);
+                if operator.push(family, &row, floor).expect("push") == RowRetention::Keep {
                     kept.push(row);
                 }
             }
@@ -695,10 +704,10 @@ mod tests {
         for family in WHOLE_STATE_FAMILIES {
             let mut operator = RetentionRule::WholeState.operator();
             operator
-                .push(family, whole_state_row(family, 7, 5, 50), floor())
+                .push(family, &whole_state_row(family, 7, 5, 50), floor())
                 .expect("the first row at the floor is kept");
             let error = operator
-                .push(family, whole_state_row(family, 7, 5, 49), floor())
+                .push(family, &whole_state_row(family, 7, 5, 49), floor())
                 .expect_err("a repeated revision at the floor is refused");
             assert!(error
                 .to_string()
@@ -742,21 +751,25 @@ mod tests {
                 removed_seq: CommitSeq(4),
             },
         );
-        assert!(operator
-            .push(MetadataRowFamily::Trash, removed, CommitSeq(0))
-            .expect("push")
-            .is_none());
-        assert!(operator
-            .push(MetadataRowFamily::Trash, listed(3), CommitSeq(0))
-            .expect("push")
-            .is_none());
+        assert_eq!(
+            operator
+                .push(MetadataRowFamily::Trash, &removed, CommitSeq(0))
+                .expect("push"),
+            RowRetention::Drop
+        );
+        assert_eq!(
+            operator
+                .push(MetadataRowFamily::Trash, &listed(3), CommitSeq(0))
+                .expect("push"),
+            RowRetention::Drop
+        );
 
         operator.close_group();
-        assert!(
+        assert_eq!(
             operator
-                .push(MetadataRowFamily::Trash, listed(3), CommitSeq(0))
-                .expect("push")
-                .is_some(),
+                .push(MetadataRowFamily::Trash, &listed(3), CommitSeq(0))
+                .expect("push"),
+            RowRetention::Keep,
             "the next deletion is decided on its own markers, not the previous one's"
         );
     }
@@ -769,13 +782,11 @@ mod tests {
         let mut kept = Vec::new();
         for deletion_seq in [39, 40, 41, 99] {
             operator.close_group();
-            if let Some((_, row)) = operator
-                .push(
-                    MetadataRowFamily::Trash,
-                    listed(deletion_seq),
-                    CommitSeq(40),
-                )
+            let row = listed(deletion_seq);
+            if operator
+                .push(MetadataRowFamily::Trash, &row, CommitSeq(40))
                 .expect("push")
+                == RowRetention::Keep
             {
                 kept.push(row);
             }
@@ -931,19 +942,21 @@ mod tests {
     #[test]
     fn two_children_bound_in_one_slot_at_the_floor_are_refused() {
         let mut operator = RetentionRule::Bindings.operator();
-        assert!(operator
-            .push(
-                MetadataRowFamily::DirentryBindings,
-                bind_row(7, "a.txt", 2, 20),
-                floor(),
-            )
-            .expect("push")
-            .is_some());
+        assert_eq!(
+            operator
+                .push(
+                    MetadataRowFamily::DirentryBindings,
+                    &bind_row(7, "a.txt", 2, 20),
+                    floor(),
+                )
+                .expect("push"),
+            RowRetention::Keep
+        );
         operator.close_group();
         let error = operator
             .push(
                 MetadataRowFamily::DirentryBindings,
-                bind_row(7, "a.txt", 3, 10),
+                &bind_row(7, "a.txt", 3, 10),
                 floor(),
             )
             .expect_err("a second child bound in the slot at the floor is refused");
@@ -960,15 +973,15 @@ mod tests {
     fn two_edges_bound_for_one_child_at_the_floor_are_refused() {
         let mut operator = RetentionRule::Bindings.operator();
         for (parent, name, child) in [(9, "z.txt", 41), (7, "a.txt", 42)] {
-            assert!(
+            assert_eq!(
                 operator
                     .push(
                         MetadataRowFamily::DirentryBindingsByChild,
-                        bind_row(parent, name, child, 20),
+                        &bind_row(parent, name, child, 20),
                         floor(),
                     )
-                    .expect("push")
-                    .is_some(),
+                    .expect("push"),
+                RowRetention::Keep,
                 "one bound edge per child is kept"
             );
             operator.close_group();
@@ -976,7 +989,7 @@ mod tests {
         let error = operator
             .push(
                 MetadataRowFamily::DirentryBindingsByChild,
-                bind_row(8, "b.txt", 42, 10),
+                &bind_row(8, "b.txt", 42, 10),
                 floor(),
             )
             .expect_err("a second edge bound for the child at the floor is refused");

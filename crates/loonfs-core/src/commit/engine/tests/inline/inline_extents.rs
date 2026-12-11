@@ -7,15 +7,18 @@
 
 use super::*;
 use crate::compaction::plan::{group_run_descriptors, CompactionPlacement, MetadataCompactionSpec};
+use crate::error::ErrorCode;
+use crate::segment::build::SegmentRowWrite;
 use crate::segment::runs::{runs_in_compaction_order, runs_newest_first, MetadataFamilyGroup};
 use crate::storage::content_location::chain_object_key;
 use crate::storage::content_stream::StreamRange;
 use crate::{NamespaceEngine, RuntimeReadContext};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_types::format::manifest::{
-    ContentLayoutRecord, MetadataRow, MetadataRowFamily, MetadataRunRef, MetadataSegmentRef,
-    RunTier,
+    ContentLayoutRecord, InlineExtentBlock, MetadataRow, MetadataRowFamily, MetadataRunRef,
+    MetadataSegmentRef, RunTier,
 };
+use loonfs_types::format::segment_blocks::{SegmentBlocksBuilder, StoredInlineExtentBlock};
 use loonfs_types::options::ReadRange;
 use loonfs_types::{
     usize_from_u64, CommitSeq, ContentExtent, ContentLayout, ExtentObject, RunNo, SpanObjectId,
@@ -194,7 +197,7 @@ impl InlineFile {
 
     /// Returns a layout row of the file's chain at the head's sequence, whose
     /// inline extent is the `inline_extent_bytes` bytes of the file after `extents`.
-    fn layout(&self, extents: Vec<ContentExtent>, inline_extent_bytes: u64) -> MetadataRow {
+    fn layout(&self, extents: Vec<ContentExtent>, inline_extent_bytes: u64) -> SegmentRowWrite {
         let start: u64 = extents.iter().map(|extent| extent.length).sum();
         let tail = self.part(start, start + inline_extent_bytes).to_vec();
         self.layout_with_inline_extent(extents, &tail)
@@ -202,7 +205,11 @@ impl InlineFile {
 
     /// Returns a layout row of the file's chain at the head's sequence, whose
     /// inline extent stores `bytes`.
-    fn layout_with_inline_extent(&self, extents: Vec<ContentExtent>, bytes: &[u8]) -> MetadataRow {
+    fn layout_with_inline_extent(
+        &self,
+        extents: Vec<ContentExtent>,
+        bytes: &[u8],
+    ) -> SegmentRowWrite {
         self.layout_at(self.head_seq, extents, bytes)
     }
 
@@ -213,19 +220,22 @@ impl InlineFile {
         committed_seq: CommitSeq,
         extents: Vec<ContentExtent>,
         bytes: &[u8],
-    ) -> MetadataRow {
+    ) -> SegmentRowWrite {
         let layout = ContentLayout {
             creator_namespace_id: self.namespace_id.clone(),
             extents,
             inline_extent_bytes: bytes.len() as u64,
         };
-        MetadataRow::ContentLayout(ContentLayoutRecord {
-            content_id: self.content_ref.content_id.clone(),
-            committed_seq,
-            size_bytes: layout.size_bytes(),
-            layout,
-            inline_extent: Bytes::copy_from_slice(bytes),
-        })
+        SegmentRowWrite::layout(
+            ContentLayoutRecord {
+                content_id: self.content_ref.content_id.clone(),
+                committed_seq,
+                size_bytes: layout.size_bytes(),
+                layout,
+                inline_extent_block: None,
+            },
+            bytes,
+        )
     }
 
     /// Returns the extent of the object that the fold wrote for the file.
@@ -300,12 +310,12 @@ impl InlineFile {
     /// each of `runs`, written through the segment writer, at the newest
     /// sequence of the run's rows. Returns the layout segments of the runs
     /// that it adds.
-    async fn publish_runs(&self, runs: Vec<Vec<MetadataRow>>) -> Vec<MetadataSegmentRef> {
+    async fn publish_runs(&self, runs: Vec<Vec<SegmentRowWrite>>) -> Vec<MetadataSegmentRef> {
         let mut written = Vec::new();
         for rows in runs {
             let run_seq = rows
                 .iter()
-                .map(crate::segment::row::manifest_row_commit_seq)
+                .map(|write| crate::segment::row::manifest_row_commit_seq(write.row()))
                 .max()
                 .expect("a run has rows");
             written.push((run_seq, self.write_run(&rows).await));
@@ -315,15 +325,15 @@ impl InlineFile {
 
     /// Writes `rows` through the segment writer and returns the segments of
     /// one run.
-    async fn write_run(&self, rows: &[MetadataRow]) -> Vec<MetadataSegmentRef> {
+    async fn write_run(&self, rows: &[SegmentRowWrite]) -> Vec<MetadataSegmentRef> {
         let segments = crate::test_support::namespace_store(&self.store, &self.namespace_id)
             .build_manifest_segments_from_rows(|family| {
                 let mut rows: Vec<_> = rows
                     .iter()
-                    .filter(|row| row.row_key().starts_with(family.row_key_prefix()))
+                    .filter(|write| write.row().row_key().starts_with(family.row_key_prefix()))
                     .cloned()
                     .collect();
-                rows.sort_by_key(|row| row.row_key_for_family(family));
+                rows.sort_by_key(|write| write.row().row_key_for_family(family));
                 rows
             })
             .await
@@ -595,15 +605,15 @@ async fn collect(
 }
 
 /// Returns where the inline extent of each layout row in `runs` starts in the
-/// chain and how many bytes the row stores for it, in run order, for the
-/// layout rows that have an inline extent.
-fn inline_extents_of(runs: &[(RunTier, Vec<MetadataRow>)]) -> Vec<(u64, usize)> {
+/// chain and how many bytes the row's inline extent block stores, in run
+/// order, for the layout rows that have an inline extent.
+fn inline_extents_of(runs: &[(RunTier, Vec<(MetadataRow, Bytes)>)]) -> Vec<(u64, usize)> {
     runs.iter()
         .flat_map(|(_, rows)| rows)
-        .filter_map(|row| match row {
+        .filter_map(|(row, inline_extent)| match row {
             MetadataRow::ContentLayout(row) if row.layout.inline_extent_bytes > 0 => Some((
                 row.size_bytes - row.layout.inline_extent_bytes,
-                row.inline_extent.len(),
+                inline_extent.len(),
             )),
             _ => None,
         })
@@ -714,31 +724,131 @@ async fn tail_pieces_follow_an_inline_extent() {
     );
 }
 
-/// Checks that a layout row whose inline extent stores fewer or more bytes
-/// than its `inline_extent_bytes` is corruption that names the chain, in every read
-/// of the file's bytes, because a reader takes the inline extent's bytes from
-/// that row alone.
+/// Checks that an inline extent block that fails one of the three checks of
+/// every section (its stored bytes' checksum, or its decoded length against
+/// the row's `inline_extent_bytes`) is corruption in every read of the
+/// file's bytes, and so is a row whose block's stored length doesn't fill
+/// its data block's interval, because a reader takes the block's offset
+/// from the interval and its length and checksum from the row.
 #[tokio::test]
-async fn an_inline_extent_of_the_wrong_length_is_corruption_naming_the_content() {
-    let bytes = b"an inline extent of the wrong length";
+async fn an_inline_extent_block_that_fails_its_checks_is_corruption() {
+    let bytes = b"an inline extent block that fails its checks";
     let size = bytes.len() as u64;
-    for (case, stored) in [("short", 8..size - 1), ("long", 7..size)] {
+    let inline_extent = &bytes[8..];
+    type Damage = fn(&mut InlineExtentBlock);
+    let cases: [(&str, Vec<u8>, Damage); 3] = [
+        ("checksum", inline_extent.to_vec(), |block| {
+            block.crc32c ^= 1
+        }),
+        ("decoded length", inline_extent[1..].to_vec(), |_| {}),
+        ("stored length", inline_extent.to_vec(), |block| {
+            block.stored_bytes += 1;
+        }),
+    ];
+    for (case, stored, damage) in cases {
         let file = inline_file(bytes).await;
-        let MetadataRow::ContentLayout(mut row) =
-            file.layout(vec![file.object_prefix(8)], size - 8)
+        let block = StoredInlineExtentBlock::compress(&stored).expect("compress");
+        let mut recorded = block.block();
+        damage(&mut recorded);
+        let MetadataRow::ContentLayout(mut row) = file
+            .layout(vec![file.object_prefix(8)], size - 8)
+            .row()
+            .clone()
         else {
             panic!("a layout row");
         };
-        row.inline_extent = Bytes::copy_from_slice(file.part(stored.start, stored.end));
-        file.publish_runs(vec![vec![MetadataRow::ContentLayout(row)]])
+        row.inline_extent_block = Some(recorded);
+        let row = MetadataRow::ContentLayout(row);
+        let family = MetadataRowFamily::ContentLayouts;
+        let mut builder = SegmentBlocksBuilder::default()
+            .with_inline_extent_blocks()
+            .with_extent_filter();
+        let key = row.row_key_for_family(family);
+        builder
+            .push_with_inline_extent_block(&key, &row.filter_key_for_family(family), &row, &block)
+            .expect("push the row");
+        let namespace = crate::test_support::namespace_store(&file.store, &file.namespace_id);
+        let descriptor = namespace
+            .write_manifest_segment(family, builder.build().expect("build the segment"))
+            .await
+            .expect("write the segment");
+        file.publish_segment_runs(vec![(file.head_seq, vec![descriptor])], |_| false)
             .await;
-        let content_id = file.content_ref.content_id.to_string();
         for (way, result) in file.read_whole().await {
-            let Err(CoreError::NamespaceCorrupt(message)) = result else {
+            let Err(error) = result else {
                 panic!("{case}: {way} should report corruption, got {result:?}");
             };
-            assert!(message.contains(&content_id), "{case}: {way}: {message}");
+            assert_eq!(
+                error.code(),
+                ErrorCode::NamespaceCorrupt,
+                "{case}: {way}: {error}"
+            );
         }
+    }
+}
+
+/// Checks that a layout row whose inline extent block has a stored length
+/// of 0 is corruption in every read of the file, which the lookup finds
+/// when it decodes the row's data block, before it reads any inline extent
+/// block. The other row of the data block records the length that the first
+/// row's block takes, so the blocks still fill the data block's interval,
+/// and the two blocks would start at one offset.
+#[tokio::test]
+async fn an_inline_extent_block_with_a_stored_length_of_0_is_corruption() {
+    let bytes = b"an inline extent block of no bytes";
+    let size = bytes.len() as u64;
+    let file = inline_file(bytes).await;
+    let MetadataRow::ContentLayout(record) = file
+        .layout(vec![file.object_prefix(8)], size - 8)
+        .row()
+        .clone()
+    else {
+        panic!("a layout row");
+    };
+    let block = StoredInlineExtentBlock::compress(&bytes[8..]).expect("compress");
+    let other = ContentLayoutRecord {
+        content_id: ContentId::generate(),
+        ..record.clone()
+    };
+    let mut rows: Vec<_> = [record, other]
+        .into_iter()
+        .map(MetadataRow::ContentLayout)
+        .collect();
+    let family = MetadataRowFamily::ContentLayouts;
+    rows.sort_by_key(|row| row.row_key_for_family(family));
+    let stored_lengths = [0, 2 * block.block().stored_bytes];
+    let mut builder = SegmentBlocksBuilder::default()
+        .with_inline_extent_blocks()
+        .with_extent_filter();
+    for (row, stored_bytes) in rows.iter_mut().zip(stored_lengths) {
+        let MetadataRow::ContentLayout(record) = row else {
+            panic!("a layout row");
+        };
+        record.inline_extent_block = Some(InlineExtentBlock {
+            stored_bytes,
+            ..block.block()
+        });
+        let key = row.row_key_for_family(family);
+        builder
+            .push_with_inline_extent_block(&key, &row.filter_key_for_family(family), row, &block)
+            .expect("push the row");
+    }
+    let namespace = crate::test_support::namespace_store(&file.store, &file.namespace_id);
+    let descriptor = namespace
+        .write_manifest_segment(family, builder.build().expect("build the segment"))
+        .await
+        .expect("write the segment");
+    file.publish_segment_runs(vec![(file.head_seq, vec![descriptor])], |_| false)
+        .await;
+    for (way, result) in file.read_whole().await {
+        let Err(error) = result else {
+            panic!("{way} should report corruption, got {result:?}");
+        };
+        assert_eq!(error.code(), ErrorCode::NamespaceCorrupt, "{way}: {error}");
+        assert!(
+            error.to_string().contains("a stored length of 0"),
+            "{way}: {error}"
+        );
     }
 }
 
@@ -965,49 +1075,43 @@ impl InlineFile {
     }
 
     /// Returns the tier of each run of the layouts group, in compaction
-    /// order, with the layout rows of the file's chain that the run stores.
-    /// Checks that each row is valid, so that its inline extent holds
-    /// `inline_extent_bytes` bytes, and that a row no longer than the file stores the
-    /// file's bytes in its inline extent.
-    async fn chain_layouts_by_run(&self) -> Vec<(RunTier, Vec<MetadataRow>)> {
+    /// order, with the layout rows of the file's chain that the run stores,
+    /// each with the bytes of its inline extent block. Checks that each row
+    /// is valid, and that a row no longer than the file stores the file's
+    /// bytes in its inline extent.
+    async fn chain_layouts_by_run(&self) -> Vec<(RunTier, Vec<(MetadataRow, Bytes)>)> {
         let store = self.store.inner();
         let (_, runs) = self.layout_group_runs().await;
         let mut by_run = Vec::new();
         for run in &runs {
             let mut rows = Vec::new();
             for descriptor in group_run_descriptors(run, LAYOUTS) {
-                let (index, _) =
-                    crate::segment::index_block_load::load_segment_index_for_compaction(
-                        store, descriptor,
-                    )
-                    .await
-                    .expect("index");
-                let blocks = crate::segment::data_block_load::load_segment_data_block_span(
-                    store, None, None, descriptor, &index,
-                )
-                .await
-                .expect("blocks");
                 rows.extend(
-                    blocks
-                        .iter()
-                        .flat_map(|block| block.rows.iter())
-                        .filter(|row| match row {
+                    crate::test_support::segment_rows_with_inline_extents(store, descriptor)
+                        .await
+                        .into_iter()
+                        .map(|read| (read.row, read.inline_extent))
+                        .filter(|(row, _)| match row {
                             MetadataRow::ContentLayout(layout) => {
                                 layout.content_id == self.content_ref.content_id
                             }
                             _ => false,
-                        })
-                        .cloned(),
+                        }),
                 );
             }
-            for layout in rows.iter().filter_map(|row| match row {
-                MetadataRow::ContentLayout(layout) => Some(layout),
+            for (layout, inline_extent) in rows.iter().filter_map(|(row, bytes)| match row {
+                MetadataRow::ContentLayout(layout) => Some((layout, bytes)),
                 _ => None,
             }) {
                 layout.validate().expect("a valid layout row");
+                assert_eq!(
+                    inline_extent.len() as u64,
+                    layout.layout.inline_extent_bytes,
+                    "{layout:?}"
+                );
                 if layout.size_bytes <= self.bytes.len() as u64 {
                     assert_eq!(
-                        layout.inline_extent,
+                        inline_extent,
                         self.part(
                             layout.size_bytes - layout.layout.inline_extent_bytes,
                             layout.size_bytes

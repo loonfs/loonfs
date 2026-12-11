@@ -9,10 +9,12 @@ use super::row_decode::{
 };
 use crate::error::Result;
 use crate::metadata::{
-    AccessRevisionRecord, AttributesRevisionRecord, CommitReceiptRecord, ContentLayoutRecord,
-    DirentryBindingRecord, InodeRecord, RevisionRecord, SubtreeTombstoneRecord, TrashRecord,
+    AccessRevisionRecord, AttributesRevisionRecord, CommitReceiptRecord, DirentryBindingRecord,
+    InodeRecord, RevisionRecord, SubtreeTombstoneRecord, TrashRecord,
 };
+use crate::segment::inline_extent_block_load::InlineExtentBlockLocation;
 use crate::segment::{BlocksPerRefill, PageBounds, VerifiedMetadataSegments};
+use crate::storage::content_location::LocatedContentLayout;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::lookup_keys;
 use loonfs_types::format::manifest::{MergeIndexRecord, MetadataRow, MetadataRowFamily};
@@ -406,25 +408,36 @@ pub(super) async fn newest_tombstone_for_root<S: ObjectStore + ?Sized>(
 /// sequence. The callers that use a layout's own size or its presence
 /// (append planning and the published-content checks) run on views at or
 /// above the manifest's head.
+///
+/// The row comes with where its inline extent block is, which the scan
+/// takes from the row's segment, and the lookup reads no block.
 pub(super) async fn content_layout<S: ObjectStore + ?Sized>(
     segments: &VerifiedMetadataSegments<'_, S>,
     content_id: &loonfs_types::ContentId,
-) -> Result<Option<ContentLayoutRecord>> {
+) -> Result<Option<LocatedContentLayout>> {
     let prefix = lookup_keys::content_layout_prefix(content_id);
     let upper_bound = string_prefix_upper_bound(&prefix);
     let rows = segments
-        .scan_range(
+        .scan_range_recording::<Option<InlineExtentBlockLocation>>(
             MetadataRowFamily::ContentLayouts,
             &prefix,
             upper_bound.as_deref(),
-            1,
+            PageBounds {
+                max_rows: 1,
+                max_bytes: usize::MAX,
+            },
             Some(&lookup_keys::content_layout_probe(content_id)),
             BlocksPerRefill::One,
         )
         .await?;
     rows.into_iter()
         .next()
-        .map(|(_, row)| super::row_decode::content_layout_from_manifest_row(row))
+        .map(|(_, (row, inline_extent))| {
+            Ok(LocatedContentLayout {
+                record: super::row_decode::content_layout_from_manifest_row(row)?,
+                inline_extent,
+            })
+        })
         .transpose()
 }
 

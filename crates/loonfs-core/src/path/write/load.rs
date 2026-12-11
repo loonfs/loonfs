@@ -646,7 +646,11 @@ mod tests {
                 .expect("load metadata view");
             let view = view.metadata_view();
             let (content_id, layout) = chain_of(view, path).await;
-            assert_eq!(!layout.inline_extent.is_empty(), inline_extent, "{path}");
+            assert_eq!(
+                layout.layout.inline_extent_bytes != 0,
+                inline_extent,
+                "{path}"
+            );
 
             store.reset();
             let with_answer = view
@@ -714,7 +718,7 @@ mod tests {
             .await
             .expect("load metadata view");
         let (_, layout) = chain_of(view.metadata_view(), "/docs/a.txt").await;
-        assert!(layout.inline_extent.len() >= INLINE_EXTENT_BYTES);
+        assert!(layout.layout.inline_extent_bytes >= INLINE_EXTENT_BYTES as u64);
         let content_ref = staged(&store, &namespace_id).await;
         let replace = put(
             "replace",

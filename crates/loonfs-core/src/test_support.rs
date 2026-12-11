@@ -687,6 +687,71 @@ pub async fn content_layout<S: ObjectStore>(
         .map(|row| row.layout)
 }
 
+/// One row of a segment, with the handle of its inline extent block and the
+/// block's decoded bytes, or no handle and no bytes for a row without one.
+#[cfg(test)]
+pub(crate) struct SegmentRowWithInlineExtent {
+    pub(crate) row: loonfs_types::format::manifest::MetadataRow,
+    pub(crate) handle: Option<loonfs_types::format::segment_blocks::BlockHandle>,
+    pub(crate) inline_extent: bytes::Bytes,
+}
+
+/// Returns the rows of the segment `descriptor` in `store`, in row order,
+/// each with its inline extent block, for a test that checks what a fold or
+/// a compaction wrote.
+#[cfg(test)]
+pub(crate) async fn segment_rows_with_inline_extents<S: ObjectStore + ?Sized>(
+    store: &S,
+    descriptor: &loonfs_types::format::manifest::MetadataSegmentRef,
+) -> Vec<SegmentRowWithInlineExtent> {
+    let object = store
+        .get(
+            &loonfs_objectstore::keys::metadata_segment_object_key(descriptor),
+            None,
+        )
+        .await
+        .expect("get the segment")
+        .expect("a segment object");
+    let (index, _) =
+        crate::segment::index_block_load::load_segment_index_for_compaction(store, descriptor)
+            .await
+            .expect("index");
+    let blocks = crate::segment::data_block_load::load_segment_data_block_span(
+        store, None, None, descriptor, &index,
+    )
+    .await
+    .expect("blocks");
+    let mut rows = Vec::new();
+    for (position, block) in blocks.iter().enumerate() {
+        let handles = crate::segment::index_block_load::locate_segment_inline_extent_blocks(
+            descriptor, &index, position, block,
+        )
+        .expect("locate the inline extent blocks");
+        for (row_position, row) in block.rows.iter().enumerate() {
+            let handle = handles.get(row_position).copied().flatten();
+            let inline_extent = match handle {
+                Some(handle) => {
+                    let start = loonfs_types::usize_from_u64(handle.offset);
+                    bytes::Bytes::from(
+                        loonfs_types::format::segment_blocks::decode_inline_extent_block(
+                            &object[start..start + handle.stored_bytes as usize],
+                            &handle,
+                        )
+                        .expect("decode the inline extent block"),
+                    )
+                }
+                None => bytes::Bytes::new(),
+            };
+            rows.push(SegmentRowWithInlineExtent {
+                row: row.clone(),
+                handle,
+                inline_extent,
+            });
+        }
+    }
+    rows
+}
+
 /// Lists, in key order, the keys of the span objects of the chain
 /// `content_id` under the prefix of `pool_id`.
 ///

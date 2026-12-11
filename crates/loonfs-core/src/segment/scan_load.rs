@@ -3,7 +3,7 @@
 use super::block_memo::SessionBlockMemo;
 use super::cache::MetadataSegmentCache;
 use super::data_block_load::{load_segment_data_block_refill, load_segment_data_block_span};
-use super::index_block_load::load_segment_index;
+use super::index_block_load::{load_segment_index, locate_segment_inline_extent_blocks};
 use super::scan::BlocksPerRefill;
 use crate::compaction::run_iterator::SegmentBlockLoader;
 use crate::limits::MAX_SCAN_REFILL_BYTES;
@@ -13,7 +13,7 @@ use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{MetadataRow, MetadataSegmentRef};
 use loonfs_types::format::segment_blocks::{
-    index_blocks_for_key_range, DecodedDataBlock, SegmentIndexEntry,
+    index_blocks_for_key_range, BlockHandle, DecodedDataBlock, SegmentIndexEntry,
 };
 use loonfs_types::CommitSeq;
 use std::sync::Arc;
@@ -111,5 +111,15 @@ impl<'d, S: ObjectStore + ?Sized> SegmentBlockLoader<MetadataRow, ScanDescriptor
             segment.max_seq,
         )?;
         Ok(blocks)
+    }
+
+    fn locate_inline_extent_blocks(
+        &self,
+        segment: &ScanDescriptor<'d>,
+        index: &[SegmentIndexEntry],
+        position: usize,
+        block: &DecodedDataBlock<MetadataRow>,
+    ) -> Result<Vec<Option<BlockHandle>>, Self::Error> {
+        locate_segment_inline_extent_blocks(segment.descriptor, index, position, block)
     }
 }

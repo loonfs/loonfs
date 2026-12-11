@@ -167,6 +167,7 @@ impl SsdBlockKey {
             SegmentBlockKind::Data => 2,
             SegmentBlockKind::Manifest => 3,
             SegmentBlockKind::ExtentFilter => 4,
+            SegmentBlockKind::InlineExtent => 5,
         }]);
         hasher.update(key.block_offset.to_le_bytes());
         let digest = hasher.finalize();

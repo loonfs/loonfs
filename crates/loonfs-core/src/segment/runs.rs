@@ -55,7 +55,11 @@ pub struct MetadataRunPolicy {
     /// Complete logical runs one compaction unit may compact.
     pub max_input_runs_per_step: NonZeroUsize,
     /// Decoded data-block bytes one compaction keeps in memory across its open
-    /// inputs, though each input always keeps one whole block.
+    /// inputs, though each input always keeps one whole block. In the
+    /// layouts group, each input's share is split in two halves, one for its
+    /// data blocks and one for the stored bytes of its range of inline
+    /// extent blocks, and a range always keeps the one block that it was
+    /// fetched for.
     pub max_decoded_input_bytes_per_step: NonZeroUsize,
 }
 

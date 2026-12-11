@@ -106,7 +106,7 @@ async fn publish_layout<S: ObjectStore>(
                 length: 1,
             }],
         },
-        inline_extent: bytes::Bytes::new(),
+        inline_extent_block: None,
     });
     let manifest_no = current.manifest().manifest_no;
     let manifest = build_namespace_manifest_from_metadata_state(

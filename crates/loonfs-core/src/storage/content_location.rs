@@ -8,6 +8,7 @@ use super::content::{
 use crate::error::{CoreError, Result};
 use crate::in_flight::STORE_READS_IN_FLIGHT;
 use crate::object_cache::ObjectCache;
+use crate::segment::inline_extent_block_load::InlineExtentBlockLocation;
 use crate::wal::ProjectedContent;
 use bytes::Bytes;
 use futures::{stream, StreamExt, TryStreamExt};
@@ -22,7 +23,9 @@ use loonfs_types::{
 /// extent reads.
 #[async_trait::async_trait]
 pub(crate) trait LayoutLookup: Sync {
-    async fn content_layout(&self, content_id: &ContentId) -> Result<Option<ContentLayoutRecord>>;
+    /// Returns the chain's greatest layout row in the view, with where its
+    /// inline extent block is.
+    async fn content_layout(&self, content_id: &ContentId) -> Result<Option<LocatedContentLayout>>;
 
     /// Returns the greatest layout row of `content_id` in the segments of
     /// the view's basis, leaving out the layouts of the WAL tail.
@@ -30,6 +33,56 @@ pub(crate) trait LayoutLookup: Sync {
         &self,
         content_id: &ContentId,
     ) -> Result<Option<ContentLayoutRecord>>;
+
+    /// Loads the inline extent block at `location`, a location that
+    /// [`Self::content_layout`] returned, and returns the inline extent's
+    /// bytes.
+    async fn load_inline_extent_block(&self, location: &InlineExtentBlockLocation)
+        -> Result<Bytes>;
+}
+
+/// A chain's greatest layout row, with where its inline extent block is
+/// when the row has an inline extent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LocatedContentLayout {
+    pub(crate) record: ContentLayoutRecord,
+    /// The location of the row's inline extent block, which only a row from
+    /// a manifest segment has. A row from the WAL tail has no inline
+    /// extent, because a commit's layout includes no file bytes.
+    pub(crate) inline_extent: Option<InlineExtentBlockLocation>,
+}
+
+impl LocatedContentLayout {
+    /// Returns a layout row of the WAL tail, which has no inline extent
+    /// block.
+    pub(crate) fn unlocated(record: ContentLayoutRecord) -> Self {
+        Self {
+            record,
+            inline_extent: None,
+        }
+    }
+
+    /// Returns the bytes of the row's inline extent, which `lookup` loads
+    /// from the row's inline extent block, or no bytes when the row has no
+    /// inline extent.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the row has an inline extent and no location. The WAL
+    /// decoder rejects a commit's layout with an inline extent, so a tail
+    /// row has none, and a scan locates every segment row's block or fails.
+    pub(crate) async fn read_inline_extent<L: LayoutLookup + ?Sized>(
+        &self,
+        lookup: &L,
+    ) -> Result<Bytes> {
+        if self.record.layout.inline_extent_bytes == 0 {
+            return Ok(Bytes::new());
+        }
+        let location = self.inline_extent.as_ref().expect(
+            "a layout row with an inline extent should come from a segment that located its block",
+        );
+        lookup.load_inline_extent_block(location).await
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,9 +154,10 @@ impl ContentLocation {
     /// A nonzero folded prefix without a layout is corruption. Every key is
     /// under the prefix of `pool_id`, the reading namespace's pool.
     ///
-    /// The layout row is the only metadata that the location reads: the row
-    /// stores the bytes of its own inline extent, and the location keeps the
-    /// part that the reference reads without copying it.
+    /// The layout row is the only metadata that the location reads, and the
+    /// location reads the row's inline extent block only when the reference
+    /// reads part of the inline extent. The location keeps the part of the
+    /// block's bytes that the reference reads without copying it.
     pub(crate) async fn resolve<L: LayoutLookup>(
         lookup: &L,
         pool_id: &PoolId,
@@ -142,7 +196,7 @@ impl ContentLocation {
         let mut creator_namespace_id = None;
         let mut last_extent_cut_bytes = 0;
         if end > 0 {
-            let row = lookup
+            let located = lookup
                 .content_layout(&content_ref.content_id)
                 .await?
                 .ok_or_else(|| {
@@ -151,12 +205,21 @@ impl ContentLocation {
                         content_ref.content_id
                     ))
                 })?;
+            let row = &located.record;
             if row.size_bytes < end || row.validate().is_err() {
                 return Err(CoreError::NamespaceCorrupt(format!(
                     "content `{}` requires a layout covering {end} bytes",
                     content_ref.content_id
                 )));
             }
+            // The layout covers `end`, so when its extents end before `end`,
+            // the bytes after them are the first bytes of its inline extent.
+            let inline_extent_bytes = if row.layout.extents_bytes() < end {
+                Some(located.read_inline_extent(lookup).await?)
+            } else {
+                None
+            };
+            let row = located.record;
             creator_namespace_id = Some(row.layout.creator_namespace_id);
             let mut remaining = end;
             for mut extent in row.layout.extents {
@@ -170,14 +233,10 @@ impl ContentLocation {
                 remaining -= extent.length;
                 extents.push(LocatedExtent { object_key, extent });
             }
-            // The layout covers `end`, so the bytes after its extents are the
-            // first bytes of its inline extent.
-            if remaining > 0 {
+            if let Some(bytes) = inline_extent_bytes {
                 inline_extent = Some(LocatedInlineExtent {
                     start: end - remaining,
-                    bytes: row
-                        .inline_extent
-                        .slice(..loonfs_types::usize_from_u64(remaining)),
+                    bytes: bytes.slice(..loonfs_types::usize_from_u64(remaining)),
                 });
             }
         } else if content_ref.size_bytes == 0 && content.is_none() {

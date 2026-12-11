@@ -9,16 +9,18 @@ use super::cache::SegmentBlockKind;
 use super::cache::{DecodedMetadataSegmentBlock, MetadataSegmentCache, MetadataSegmentCacheKey};
 use super::data_block_load::decoded_data_cache_block;
 use super::segment_block_cache::LoadedSegmentBlock;
-use crate::heap_bytes::{filter_block_heap_bytes, index_block_heap_bytes};
+use crate::heap_bytes::{
+    filter_block_heap_bytes, index_block_heap_bytes, inline_extent_block_heap_bytes,
+};
 use crate::manifest::error::ManifestLoadError;
 use bytes::Bytes;
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::{ByteRange, ObjectStore};
 use loonfs_types::format::hex::hex_decode_bytes;
-use loonfs_types::format::manifest::MetadataSegmentRef;
+use loonfs_types::format::manifest::{MetadataRowFamily, MetadataSegmentRef};
 use loonfs_types::format::segment_blocks::{
-    decode_data_block, decode_filter_block, decode_index_block, BlockHandle, SegmentFilter,
-    SegmentIndexEntry,
+    decode_data_block, decode_filter_block, decode_index_block, decode_inline_extent_block,
+    locate_inline_extent_blocks, BlockHandle, DecodedDataBlock, SegmentFilter, SegmentIndexEntry,
 };
 use loonfs_types::Checksum;
 use std::sync::Arc;
@@ -99,7 +101,7 @@ fn verify_whole_segment(
     Ok(())
 }
 
-pub(super) fn segment_codec_error(
+pub(crate) fn segment_codec_error(
     object_key: &str,
     error: impl std::fmt::Display,
 ) -> ManifestLoadError {
@@ -131,6 +133,14 @@ pub fn decode_stored_block(
         SegmentBlockKind::Data => Ok(decoded_data_cache_block(
             decode_data_block(stored, handle).map_err(codec_error)?,
         )),
+        SegmentBlockKind::InlineExtent => {
+            let bytes =
+                Bytes::from(decode_inline_extent_block(stored, handle).map_err(codec_error)?);
+            Ok(DecodedMetadataSegmentBlock::InlineExtent {
+                decoded_bytes: inline_extent_block_heap_bytes(&bytes),
+                bytes,
+            })
+        }
         SegmentBlockKind::Manifest => Err(segment_codec_error(
             object_key,
             "a manifest isn't a segment block",
@@ -145,7 +155,7 @@ pub fn decode_stored_block(
 /// compaction decodes the input's data blocks from the same bytes. Sized to
 /// catch delta-run segments (one or two data blocks) while leaving base
 /// segments on the per-section path.
-const MAX_WHOLE_SEGMENT_LOAD_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_WHOLE_SEGMENT_LOAD_BYTES: u64 = 256 * 1024;
 
 /// A segment object's total stored length: the index block is the last
 /// section, so it ends the object.
@@ -164,7 +174,10 @@ async fn load_and_publish_segment_sections<S: ObjectStore + ?Sized>(
     let object_bytes = segment_object_bytes(descriptor);
     let whole_object = object_bytes <= MAX_WHOLE_SEGMENT_LOAD_BYTES;
     let fetch_offset = match want {
-        SegmentBlockKind::Data | SegmentBlockKind::ExtentFilter | SegmentBlockKind::Manifest => {
+        SegmentBlockKind::Data
+        | SegmentBlockKind::ExtentFilter
+        | SegmentBlockKind::InlineExtent
+        | SegmentBlockKind::Manifest => {
             return Err(segment_codec_error(
                 &object_key,
                 "segment section fetch supports only filter and index blocks",
@@ -186,13 +199,18 @@ async fn load_and_publish_segment_sections<S: ObjectStore + ?Sized>(
     if whole_object {
         verify_whole_segment(descriptor, &object_key, &bytes)?;
     }
+    let sections = if whole_object {
+        PublishedSections::Every
+    } else {
+        PublishedSections::IndexAndFilter
+    };
     let (index_block, filter_block) = publish_segment_sections(
         segment_cache,
         memo,
         descriptor,
         &bytes,
         fetch_offset,
-        whole_object,
+        sections,
     )?;
     let wanted = match want {
         SegmentBlockKind::Filter => filter_block,
@@ -220,29 +238,40 @@ pub(crate) enum SegmentWriter {
 
 /// Inserts the blocks of a segment that this process wrote into
 /// `segment_cache`, and returns an error if one of those blocks doesn't
-/// decode.
+/// decode or fails a reader's checks.
+///
+/// When it inserts inline extent blocks, it finds them from the index as a
+/// reader does. A compaction output that's too large to fetch whole passes
+/// the index check alone.
 ///
 /// A fold inserts every block of its segments. A compaction inserts each
 /// segment's index and filter blocks, and its extent filter when it has one,
-/// and it inserts the segment's data blocks only when the segment is small
-/// enough to fetch whole. The writer that just folded is the
-/// process most likely to read the folded rows next. No read asked for the
-/// rows that a compaction rewrites, so a compaction inserts only the blocks
-/// that the first fetch of the segment would insert. Each inserted block is
-/// charged to the cache's budget and evicted like any other block.
+/// and it inserts the segment's data blocks and inline extent blocks only
+/// when the segment is small enough to fetch whole. The writer that just
+/// folded is the process most likely to read the folded rows next, and its
+/// next fold of an appended chain reads the chain's inline extent. No read
+/// asked for the rows that a compaction rewrites, so a compaction inserts
+/// only the blocks that the first fetch of the segment would insert. Each
+/// inserted block is charged to the cache's budget and evicted like any
+/// other block.
 pub(super) fn insert_written_segment(
     segment_cache: &MetadataSegmentCache,
     descriptor: &MetadataSegmentRef,
     bytes: &Bytes,
     writer: SegmentWriter,
 ) -> Result<(), ManifestLoadError> {
-    let data_blocks = match writer {
+    let every_block = match writer {
         SegmentWriter::Fold => true,
         SegmentWriter::Compaction => {
             segment_object_bytes(descriptor) <= MAX_WHOLE_SEGMENT_LOAD_BYTES
         }
     };
-    publish_segment_sections(Some(segment_cache), None, descriptor, bytes, 0, data_blocks)?;
+    let sections = if every_block {
+        PublishedSections::Every
+    } else {
+        PublishedSections::IndexAndFilter
+    };
+    publish_segment_sections(Some(segment_cache), None, descriptor, bytes, 0, sections)?;
     if let Some(handle) = descriptor.extent_filter_block {
         let object_key = metadata_segment_object_key(descriptor);
         let start = usize::try_from(handle.offset)
@@ -272,21 +301,34 @@ pub(super) fn insert_written_segment(
     Ok(())
 }
 
+/// Which sections of a segment [`publish_segment_sections`] publishes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublishedSections {
+    /// The index and filter blocks.
+    IndexAndFilter,
+    /// Every block of a segment whose whole object a read fetched or this
+    /// process wrote. The handles of the inline extent blocks come from each
+    /// data block's interval in the index.
+    Every,
+}
+
 /// Decodes and publishes the index and filter sections in `bytes`, which
-/// start at `fetch_offset` in the segment object, and the data sections too
-/// when `data_blocks` is set, which requires `bytes` to be the whole object.
-/// Returns the index and filter blocks with their stored bytes, or `None`
-/// for a section outside `bytes`.
+/// start at `fetch_offset` in the segment object, and the data sections and
+/// inline extent blocks too when `sections` asks for every block, which
+/// requires `bytes` to be the whole object. Returns the index and filter
+/// blocks with their stored bytes, or `None` for a section outside `bytes`.
 ///
-/// Every section decodes before any is published, so a damaged section
-/// fails the load and leaves the memo and the block cache as they were.
+/// Every section decodes, and the index passes its check against the
+/// descriptor, before any is published, so a damaged section fails the load
+/// and leaves the memo and the block cache as they were. The memo never
+/// records an inline extent block, so a session doesn't keep file bytes.
 fn publish_segment_sections(
     segment_cache: Option<&MetadataSegmentCache>,
     memo: Option<&SessionBlockMemo>,
     descriptor: &MetadataSegmentRef,
     bytes: &Bytes,
     fetch_offset: u64,
-    data_blocks: bool,
+    sections: PublishedSections,
 ) -> Result<(Option<LoadedSegmentBlock>, Option<LoadedSegmentBlock>), ManifestLoadError> {
     let object_key = metadata_segment_object_key(descriptor);
     let decode =
@@ -299,23 +341,41 @@ fn publish_segment_sections(
         };
 
     let index_block = decode(SegmentBlockKind::Index, &descriptor.index_block)?;
+    let index = index_block
+        .as_ref()
+        .map(|loaded| checked_segment_index(descriptor, loaded.block.clone()))
+        .transpose()?;
     let filter_block = decode(SegmentBlockKind::Filter, &descriptor.filter_block)?;
     let mut data = Vec::new();
-    if data_blocks {
-        if let Some(LoadedSegmentBlock {
-            block: DecodedMetadataSegmentBlock::Index { entries, .. },
-            ..
-        }) = &index_block
-        {
-            for entry in entries.iter() {
-                let Some(data_block) = decode(SegmentBlockKind::Data, &entry.block)? else {
-                    return Err(segment_codec_error(
-                        &object_key,
-                        "data block outside the segment object bounds",
-                    ));
-                };
-                data.push((entry.block.offset, data_block));
-            }
+    let mut inline_extents = Vec::new();
+    let mut located = Vec::new();
+    if let (Some(entries), PublishedSections::Every) = (&index, sections) {
+        for (position, entry) in entries.iter().enumerate() {
+            let Some(data_block) = decode(SegmentBlockKind::Data, &entry.block)? else {
+                return Err(segment_codec_error(
+                    &object_key,
+                    "data block outside the segment object bounds",
+                ));
+            };
+            let block = data_block.block.clone().into_data(&object_key)?;
+            located.extend(
+                locate_segment_inline_extent_blocks(descriptor, entries, position, &block)?
+                    .into_iter()
+                    .flatten(),
+            );
+            data.push((entry.block.offset, data_block));
+        }
+    }
+    // Without a cache, nothing keeps an inline extent block.
+    if segment_cache.is_some() {
+        for handle in &located {
+            let Some(block) = decode(SegmentBlockKind::InlineExtent, handle)? else {
+                return Err(segment_codec_error(
+                    &object_key,
+                    "inline extent block outside the segment object bounds",
+                ));
+            };
+            inline_extents.push((handle.offset, block));
         }
     }
     let publish = |kind, offset, loaded: &LoadedSegmentBlock| {
@@ -343,6 +403,15 @@ fn publish_segment_sections(
     }
     for (offset, loaded) in &data {
         publish(SegmentBlockKind::Data, *offset, loaded);
+    }
+    for (offset, loaded) in &inline_extents {
+        publish_segment_block(
+            segment_cache,
+            None,
+            segment_block_cache_key(descriptor, SegmentBlockKind::InlineExtent, *offset),
+            &loaded.block,
+            &loaded.stored,
+        );
     }
 
     Ok((index_block, filter_block))
@@ -419,8 +488,100 @@ pub(crate) async fn load_segment_index<S: ObjectStore + ?Sized>(
         }
         None => fetch.await?.block,
     };
+    let entries = checked_segment_index(descriptor, block.clone())?;
     memo.record(&cache_key, &block);
-    block.into_index(&metadata_segment_object_key(descriptor))
+    Ok(entries)
+}
+
+/// Returns the entries of `block`, a decoded index block of `descriptor`,
+/// after it checks them against the descriptor: the entries of a
+/// `content_layouts` segment record where their rows' inline extent blocks
+/// start, and the last of those offsets is at most the extent filter's
+/// offset, and the entries of another family's segment record no such
+/// offset.
+///
+/// Every index passes this check before the memo records it or a reader
+/// uses it, whether a load decoded it or a cache returned it. An index that
+/// a load fetches from the store also passes it before the load inserts the
+/// index into the block cache. An index that the cache's SSD tier returns
+/// enters the memory tier before this check, because the tier reads a block
+/// by its key and handle alone, so a later hit runs the check again. The
+/// index decoder has already checked that every entry or none records an
+/// offset, and that the offsets start where the data blocks end and don't
+/// decrease.
+pub(crate) fn checked_segment_index(
+    descriptor: &MetadataSegmentRef,
+    block: DecodedMetadataSegmentBlock,
+) -> Result<Arc<Vec<SegmentIndexEntry>>, ManifestLoadError> {
+    let object_key = metadata_segment_object_key(descriptor);
+    let entries = block.into_index(&object_key)?;
+    let mismatch = |message: &str| ManifestLoadError::SegmentDescriptorMismatch {
+        object_key: object_key.clone(),
+        message: message.to_owned(),
+    };
+    let last_offset = entries.last().and_then(|entry| entry.inline_extents_offset);
+    match (descriptor.family, last_offset) {
+        (MetadataRowFamily::ContentLayouts, Some(last_offset)) => {
+            let extent_filter = descriptor
+                .extent_filter_block
+                .ok_or_else(|| mismatch("a `content_layouts` segment has no extent filter"))?;
+            if last_offset > extent_filter.offset {
+                return Err(mismatch(
+                    "the index's inline extent blocks start past the extent filter",
+                ));
+            }
+        }
+        (MetadataRowFamily::ContentLayouts, None) => {
+            return Err(mismatch(
+                "the index of a `content_layouts` segment doesn't record where its inline extent blocks start",
+            ));
+        }
+        (_, Some(_)) => {
+            return Err(mismatch(
+                "the index of a segment that isn't a `content_layouts` segment records inline extent blocks",
+            ));
+        }
+        (_, None) => {}
+    }
+    Ok(entries)
+}
+
+/// Checks the data block at `position` of `index`, a checked index of
+/// `descriptor`, against its interval of inline extent blocks, and returns
+/// the handle of each row's inline extent block, or nothing for a segment of
+/// another family.
+///
+/// A scan's refill and the load of a whole segment both decode a layouts
+/// data block with its index entry, and both call this function.
+pub(crate) fn locate_segment_inline_extent_blocks(
+    descriptor: &MetadataSegmentRef,
+    index: &[SegmentIndexEntry],
+    position: usize,
+    block: &DecodedDataBlock,
+) -> Result<Vec<Option<BlockHandle>>, ManifestLoadError> {
+    if descriptor.family != MetadataRowFamily::ContentLayouts {
+        return Ok(Vec::new());
+    }
+    let object_key = metadata_segment_object_key(descriptor);
+    let missing = || ManifestLoadError::SegmentDescriptorMismatch {
+        object_key: object_key.clone(),
+        message:
+            "a data block of a `content_layouts` segment has no interval of inline extent blocks"
+                .to_owned(),
+    };
+    let start = index
+        .get(position)
+        .and_then(|entry| entry.inline_extents_offset)
+        .ok_or_else(missing)?;
+    let end = match index.get(position + 1) {
+        Some(next) => next.inline_extents_offset.ok_or_else(missing)?,
+        None => descriptor
+            .extent_filter_block
+            .map(|filter| filter.offset)
+            .ok_or_else(missing)?,
+    };
+    locate_inline_extent_blocks(block, start, end)
+        .map_err(|error| segment_codec_error(&object_key, error))
 }
 
 /// Loads the index of a compaction input segment, without the memo or the
@@ -456,8 +617,10 @@ pub(crate) async fn load_segment_index_for_compaction<S: ObjectStore + ?Sized>(
     let stored = section_bytes(&bytes, fetch_offset, &handle).ok_or_else(|| {
         segment_codec_error(&object_key, "index block outside the segment object bounds")
     })?;
-    let index = decode_stored_block(&object_key, SegmentBlockKind::Index, &handle, &stored)?
-        .into_index(&object_key)?;
+    let index = checked_segment_index(
+        descriptor,
+        decode_stored_block(&object_key, SegmentBlockKind::Index, &handle, &stored)?,
+    )?;
     Ok((index, whole_object.then_some(bytes)))
 }
 

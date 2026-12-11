@@ -1352,7 +1352,9 @@ async fn install_synthetic_bindings_base(
     .build_manifest_segments_from_rows(|family| {
         let mut rows = rows_by_family.remove(&family).unwrap_or_default();
         rows.sort_by_key(|row| row.row_key_for_family(family));
-        rows
+        rows.into_iter()
+            .map(crate::segment::build::SegmentRowWrite::new)
+            .collect()
     })
     .await
     .expect("build the synthetic bindings run");
@@ -1682,7 +1684,11 @@ async fn attribute_compaction_inputs(
         }
         .build_manifest_segments_from_rows(|family| {
             if family == ApiMetadataRowFamily::AttributesRevisions {
-                rows.take().expect("one attributes family")
+                rows.take()
+                    .expect("one attributes family")
+                    .into_iter()
+                    .map(crate::segment::build::SegmentRowWrite::new)
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -3176,7 +3182,7 @@ async fn layout_compactions_prune_absent_chains_only_at_the_base_even_past_the_f
                     length: size_bytes,
                 }],
             },
-            inline_extent: bytes::Bytes::new(),
+            inline_extent_block: None,
         });
     }
     let state = state.build();

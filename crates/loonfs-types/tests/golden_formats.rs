@@ -3191,6 +3191,7 @@ fn sst_block_index_entry_schema_matches_golden_bytes() {
             decoded_bytes: 4096,
             crc32c: 0xdead_beef,
         },
+        inline_extents_offset: None,
     }];
     let mut encoded = Vec::new();
     ciborium::ser::into_writer(&entries, &mut encoded).expect("encode index entries");
@@ -3281,7 +3282,7 @@ fn sample_content_layout_row() -> MetadataRow {
                 },
             ],
         },
-        inline_extent: bytes::Bytes::new(),
+        inline_extent_block: None,
     })
 }
 
@@ -3318,39 +3319,60 @@ fn content_layout_rows_match_golden_bytes_and_lookup_grammar() {
     );
 }
 
-/// Checks that a layout row with an inline extent stores the extent's bytes as
-/// a CBOR byte string after the layout, that a row without one leaves the
-/// field out (so the golden row above has no `inline_extent`), and that the
-/// row round-trips.
+/// Checks that a layout row with an inline extent records its inline extent
+/// block's stored length and checksum after the layout, and no offset and no
+/// bytes, that a row without one leaves the field out (so the golden row
+/// above has no `inline_extent_block`), and that the row round-trips.
 #[test]
-fn a_layouts_inline_extent_is_a_byte_string_in_its_row() {
+fn a_layouts_inline_extent_block_is_its_stored_length_and_checksum() {
     let MetadataRow::ContentLayout(mut record) = sample_content_layout_row() else {
         panic!("the sample is a layout row");
     };
     assert!(
         cbor_map_of(&mut row_cbor(&MetadataRow::ContentLayout(record.clone())))
             .iter()
-            .all(|(key, _)| key.as_text() != Some("inline_extent"))
+            .all(|(key, _)| key.as_text() != Some("inline_extent_block"))
     );
     record.size_bytes += 11;
     record.layout.inline_extent_bytes = 11;
-    record.inline_extent = bytes::Bytes::from_static(b"golden tail");
-    record
-        .validate()
-        .expect("a layout row with its inline extent");
-    let row = MetadataRow::ContentLayout(record.clone());
-    assert_matches!(
-        cbor_entry(&mut row_cbor(&row), "inline_extent"),
-        ciborium::Value::Bytes(bytes) if bytes == b"golden tail"
+    record.inline_extent_block = Some(loonfs_types::format::manifest::InlineExtentBlock {
+        stored_bytes: 20,
+        crc32c: 0xdead_beef,
+    });
+    let row = MetadataRow::ContentLayout(record);
+    let mut encoded = row_cbor(&row);
+    let block = cbor_map_of(cbor_entry(&mut encoded, "inline_extent_block"));
+    let keys: Vec<_> = block.iter().filter_map(|(key, _)| key.as_text()).collect();
+    assert_eq!(keys, ["stored_bytes", "crc32c"]);
+    let mut bytes = Vec::new();
+    ciborium::ser::into_writer(&row, &mut bytes).expect("encode row");
+    assert_matches_golden(
+        "content_layout_row_with_inline_extent_block.v1.cbor",
+        &bytes,
     );
-    let mut encoded = Vec::new();
-    ciborium::ser::into_writer(&row, &mut encoded).expect("encode row");
-    let decoded: MetadataRow = ciborium::de::from_reader(encoded.as_slice()).expect("decode row");
+    let decoded: MetadataRow = ciborium::de::from_reader(bytes.as_slice()).expect("decode row");
     assert_eq!(decoded, row);
-    record.inline_extent = bytes::Bytes::from_static(b"golden");
-    record
-        .validate()
-        .expect_err("an inline extent whose bytes are shorter than `inline_extent_bytes`");
+}
+
+#[test]
+fn a_layouts_segment_index_entry_records_where_its_inline_extent_blocks_start() {
+    use loonfs_types::format::segment_blocks::{BlockHandle, SegmentIndexEntry};
+    let entries = vec![SegmentIndexEntry {
+        last_row_key: "content-layout-0".to_owned(),
+        block: BlockHandle {
+            offset: 0,
+            stored_bytes: 512,
+            decoded_bytes: 4096,
+            crc32c: 0xdead_beef,
+        },
+        inline_extents_offset: Some(512),
+    }];
+    let mut encoded = Vec::new();
+    ciborium::ser::into_writer(&entries, &mut encoded).expect("encode index entries");
+    assert_matches_golden("sst_block_index_entry_content_layouts.v1.cbor", &encoded);
+    let decoded: Vec<SegmentIndexEntry> =
+        ciborium::de::from_reader(encoded.as_slice()).expect("decode index entries");
+    assert_eq!(decoded, entries);
 }
 
 #[test]

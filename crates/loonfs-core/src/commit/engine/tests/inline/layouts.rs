@@ -41,8 +41,10 @@ impl LayoutLookup for Layout<'_> {
     async fn content_layout(
         &self,
         _: &ContentId,
-    ) -> crate::error::Result<Option<ContentLayoutRecord>> {
-        Ok(Some(self.0.clone()))
+    ) -> crate::error::Result<Option<crate::storage::content_location::LocatedContentLayout>> {
+        Ok(Some(
+            crate::storage::content_location::LocatedContentLayout::unlocated(self.0.clone()),
+        ))
     }
 
     /// The one layout row has no basis of its own.
@@ -51,6 +53,15 @@ impl LayoutLookup for Layout<'_> {
         _: &ContentId,
     ) -> crate::error::Result<Option<ContentLayoutRecord>> {
         Ok(None)
+    }
+
+    /// Every fold in these tests runs with an inline threshold of 0, so no
+    /// layout row has an inline extent.
+    async fn load_inline_extent_block(
+        &self,
+        _: &crate::segment::inline_extent_block_load::InlineExtentBlockLocation,
+    ) -> crate::error::Result<bytes::Bytes> {
+        panic!("a layout row without an inline extent has no inline extent block")
     }
 }
 

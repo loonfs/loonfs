@@ -12,22 +12,25 @@ use super::plan::MetadataCompactionSpec;
 use super::plan::{group_run_descriptors, CompactionPlacement};
 use super::retention::retention_clusters;
 use super::retention::RetentionCluster;
-use super::retention::{KeptRow, RetentionRule};
+use super::retention::{RetentionOperator, RetentionRule, RowRetention};
 use super::run_iterator::{
     locality_of, refill_iterators, select_next_iterator, MetadataSegmentBlockLoader,
-    MetadataSegmentRowIterator,
+    MetadataSegmentRowIterator, ITERATOR_FETCH_TARGET_BYTES,
 };
 use super::step::CompactionUnitOutcome;
 use super::step::MaintenanceCancellation;
 use crate::bloom_filter::BloomFilter;
 use crate::error::{CoreError, Result};
-use crate::segment::build::{MetadataSegmentPuts, MetadataSegmentWriter};
+use crate::segment::build::{MetadataSegmentPuts, MetadataSegmentWriter, SegmentRowWrite};
 use crate::segment::cache::MetadataSegmentCache;
 use crate::segment::index_block_load::{segment_object_bytes, SegmentWriter};
+use crate::segment::inline_extent_block_load::inline_extent_block_in_range;
 use crate::segment::runs::{MetadataFamilyGroup, MetadataRunManifest, MetadataRunPolicy};
 use crate::segment::scan::VerifiedMetadataSegments;
+use bytes::Bytes;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{MetadataRow, MetadataRowFamily, MetadataSegmentRef};
+use loonfs_types::format::segment_blocks::StoredInlineExtentBlock;
 use loonfs_types::{CommitSeq, MetadataSkippedWork, NamespaceId, RunNo};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -122,6 +125,18 @@ enum ChainFilter {
     NotNeeded,
     /// The content IDs the revisions name, which a kept layout row matches.
     Loaded(BloomFilter),
+}
+
+/// The stored bytes of a range of one input segment's inline extent blocks,
+/// which a compaction fetched to copy the blocks of the rows that it keeps.
+///
+/// An iterator has at most one range, which it drops when it opens its next
+/// segment.
+struct InlineExtentRange {
+    segment: MetadataSegmentRef,
+    /// The offset in the segment object where `bytes` start.
+    start: u64,
+    bytes: Bytes,
 }
 
 struct CompactionControl<'a> {
@@ -352,6 +367,8 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
                 }
             }
         }
+        let mut ranges: Vec<Option<InlineExtentRange>> = iterators.iter().map(|_| None).collect();
+        let max_range_bytes = ITERATOR_FETCH_TARGET_BYTES.min(self.iterator_share(&iterators) / 2);
         let mut writers: BTreeMap<MetadataRowFamily, MetadataSegmentWriter> = cluster
             .families
             .iter()
@@ -395,22 +412,51 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
                 locality = opened;
             }
             let family = *iterators[next].sort_key();
+            let iterator = &iterators[next];
+            let current = iterator
+                .current_segment()
+                .map(|segment| &segment.descriptor.segment_id);
+            if ranges[next]
+                .as_ref()
+                .is_some_and(|range| Some(&range.segment.segment_id) != current)
+            {
+                ranges[next] = None;
+            }
+            let (_, row) = iterator
+                .head()
+                .expect("the selected iterator should have a row");
+            let retention = self.retention(&mut operator, family, row, floor_seq)?;
+            // The block is copied while its row is still the iterator's
+            // head, so it's the kept row's own block.
+            let block = match (retention, iterator.head_inline_extent_block()) {
+                (RowRetention::Keep, Some(_)) => Some(
+                    puts.run(Box::pin(self.copy_inline_extent_block(
+                        &mut ranges[next],
+                        iterator,
+                        max_range_bytes,
+                    )))
+                    .await?,
+                ),
+                _ => None,
+            };
             let row = iterators[next].take_head();
             self.result.rows_read += 1;
             self.report_progress();
-            if let (ChainFilter::Loaded(filter), MetadataRow::ContentLayout(layout)) =
-                (&self.chain_filter, &row)
-            {
-                if !filter.may_contain(layout.content_id.as_str().as_bytes()) {
-                    continue;
-                }
-            }
-            if !self.kept_inodes.keeps(&row) {
+            if retention == RowRetention::Drop {
                 continue;
             }
-            if let Some(kept) = operator.push(family, row, floor_seq)? {
-                self.write_row(kept, &mut writers, puts).await?;
-            }
+            let write = match block {
+                Some(block) => {
+                    let record = match row {
+                        MetadataRow::ContentLayout(record) => Some(record),
+                        _ => None,
+                    }
+                    .expect("only a layout row should have an inline extent block");
+                    SegmentRowWrite::with_inline_extent_block(record, block)
+                }
+                None => SegmentRowWrite::new(row),
+            };
+            self.write_row(family, write, &mut writers, puts).await?;
         }
 
         for (_, writer) in writers {
@@ -448,24 +494,125 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
         );
     }
 
+    /// Returns whether the compaction keeps `row`. The layout filter and the
+    /// kept-inode filter drop a row first, and the cluster's rule applies to
+    /// the rest.
+    fn retention(
+        &self,
+        operator: &mut RetentionOperator,
+        family: MetadataRowFamily,
+        row: &MetadataRow,
+        floor_seq: CommitSeq,
+    ) -> Result<RowRetention> {
+        if let (ChainFilter::Loaded(filter), MetadataRow::ContentLayout(layout)) =
+            (&self.chain_filter, row)
+        {
+            if !filter.may_contain(layout.content_id.as_str().as_bytes()) {
+                return Ok(RowRetention::Drop);
+            }
+        }
+        if !self.kept_inodes.keeps(row) {
+            return Ok(RowRetention::Drop);
+        }
+        operator.push(family, row, floor_seq)
+    }
+
+    /// Returns each iterator's share of the input bound. In the layouts
+    /// group, half of the share is for the iterator's data blocks and half
+    /// for its range of inline extent blocks.
+    fn iterator_share(&self, iterators: &[MetadataSegmentRowIterator]) -> usize {
+        self.run_policy.max_decoded_input_bytes_per_step.get() / iterators.len().max(1)
+    }
+
     /// Fills every iterator that has run out of rows and records what the compaction
     /// then contains.
+    ///
+    /// In the layouts group, each iterator's data blocks take half of its
+    /// share of the input bound, and its range of inline extent blocks the
+    /// other half (see [`Self::copy_inline_extent_block`]).
     async fn refill(&mut self, iterators: &mut [MetadataSegmentRowIterator]) -> Result<()> {
+        let mut max_decoded_input_bytes = self.run_policy.max_decoded_input_bytes_per_step.get();
+        if self.group == MetadataFamilyGroup::ContentLayouts {
+            max_decoded_input_bytes /= 2;
+        }
         let resident = refill_iterators(
             &MetadataSegmentBlockLoader::new(self.basis),
             iterators,
-            self.run_policy.max_decoded_input_bytes_per_step.get(),
+            max_decoded_input_bytes,
         )
         .await?;
         self.result.peak_resident_blocks = self.result.peak_resident_blocks.max(resident);
         Ok(())
     }
 
+    /// Returns the inline extent block of `iterator`'s head row, which the
+    /// compaction keeps, from `range`, the iterator's range of stored
+    /// blocks, after the block passes the three checks of every section.
+    ///
+    /// When `range` doesn't have the block, the copy takes a new range: the
+    /// segment object, when the index load fetched it whole, or else one
+    /// ranged GET from the block's start through the blocks of the rows
+    /// after it that the iterator has decoded, up to `max_range_bytes`, and
+    /// always at least the one block. The range can include the blocks of
+    /// rows that the compaction drops, which it neither checks nor copies. A
+    /// range belongs to the iterator's open segment, because the compaction
+    /// drops it when the iterator opens its next segment.
+    async fn copy_inline_extent_block(
+        &self,
+        range: &mut Option<InlineExtentRange>,
+        iterator: &MetadataSegmentRowIterator,
+        max_range_bytes: usize,
+    ) -> Result<StoredInlineExtentBlock> {
+        let handle = *iterator
+            .head_inline_extent_block()
+            .expect("the compaction copies the block of a head row that has one");
+        let block_end = handle.offset + u64::from(handle.stored_bytes);
+        let has_block = range.as_ref().is_some_and(|range| {
+            range.start <= handle.offset && block_end <= range.start + range.bytes.len() as u64
+        });
+        if !has_block {
+            let segment = iterator
+                .current_segment()
+                .expect("an iterator with a head row has an open segment");
+            let (start, bytes) = match &segment.object {
+                Some(object) => (0, object.clone()),
+                None => {
+                    let limit = handle.offset.saturating_add(max_range_bytes as u64);
+                    let end = iterator
+                        .resident_inline_extent_blocks()
+                        .map(|block| block.offset + u64::from(block.stored_bytes))
+                        .take_while(|end| *end <= limit)
+                        .last()
+                        .unwrap_or(block_end)
+                        .max(block_end);
+                    let bytes = self
+                        .basis
+                        .load_inline_extent_block_range(&segment.descriptor, handle.offset, end)
+                        .await?;
+                    (handle.offset, bytes)
+                }
+            };
+            *range = Some(InlineExtentRange {
+                segment: segment.descriptor.clone(),
+                start,
+                bytes,
+            });
+        }
+        let range = range.as_ref().expect("the range was just filled");
+        Ok(inline_extent_block_in_range(
+            &range.segment,
+            range.start,
+            &range.bytes,
+            &handle,
+        )?)
+    }
+
     /// Writes one row a retention operator kept, rolling a segment when its
     /// family's builder fills.
     async fn write_row(
         &mut self,
-        (family, row): KeptRow,
+        family: MetadataRowFamily,
+        write: SegmentRowWrite,
         writers: &mut BTreeMap<MetadataRowFamily, MetadataSegmentWriter<'_>>,
         puts: &mut MetadataSegmentPuts<'_, S>,
     ) -> Result<()> {
@@ -476,17 +623,17 @@ impl<'a, S: ObjectStore + ?Sized> GroupCompaction<'a, S> {
         // The slot index's summary rows have no copy in the child index, so
         // the parity digest covers binding events alone.
         let summary_row = matches!(
-            &row,
+            write.row(),
             MetadataRow::DirentryBinding(binding) if !binding.is_binding_event()
         );
         match index_pair(self.group) {
             Some((canonical, _)) if family == canonical && !summary_row => {
-                writer.push(row, &mut |encoded| self.canonical_digest.fold(encoded));
+                writer.push(write, &mut |encoded| self.canonical_digest.fold(encoded));
             }
             Some((_, index)) if family == index => {
-                writer.push(row, &mut |encoded| self.index_digest.fold(encoded));
+                writer.push(write, &mut |encoded| self.index_digest.fold(encoded));
             }
-            _ => writer.push(row, &mut |_| {}),
+            _ => writer.push(write, &mut |_| {}),
         }
         writer.roll_full_segments(puts, self.run_policy).await
     }
