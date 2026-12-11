@@ -1,11 +1,12 @@
 //! The load of a commit request's rows, which the request's caller makes
 //! before the request is queued.
 
+use super::intent::{ChainHeadPreload, NamedTarget};
 use super::publish_path_planning::Target;
 use crate::commit::engine::CommitCandidate;
 use crate::error::Result;
 use crate::in_flight::STORE_READS_IN_FLIGHT;
-use crate::metadata::{LeafRevisionPreload, MetadataView};
+use crate::metadata::{LeafRevisionPreload, MetadataView, RevisionRecord, VisiblePathWalk};
 use crate::path::read::resolve_visible_inode;
 use futures::StreamExt as _;
 use loonfs_objectstore::ObjectStore;
@@ -19,7 +20,9 @@ use std::collections::HashMap;
 /// A path resolves as a stat resolves it, with its inode's newest revision,
 /// and an inode resolves up to the root, with its newest revision. Those are
 /// the lookups that the request's plan makes first, so its plan finds their
-/// answers in the rows. The load makes no receipt lookup, reads no content
+/// answers in the rows. For the target of an append, the load also looks up
+/// the head of the chain that the newest revision refers to, which the
+/// append's plan reads. The load makes no receipt lookup, reads no content
 /// and writes nothing, and it determines nothing: the plan composes the WAL
 /// tail and the batch's earlier commits on top of each answer, and reads
 /// every answer that the rows don't have.
@@ -34,34 +37,53 @@ pub(crate) async fn load_commit_rows<S: ObjectStore + ?Sized>(
 ) {
     let view = view.with_rows_to_load(candidate.loaded_rows());
     let targets = candidate.intent().named_targets();
-    // The closure takes an index, not a `Target`, because the compiler can't
-    // prove that the caller's boxed load is `Send` when the closure's
+    // The closure takes an index, not a `NamedTarget`, because the compiler
+    // can't prove that the caller's boxed load is `Send` when the closure's
     // argument has a lifetime.
     let mut resolutions = futures::stream::iter(0..targets.len())
-        .map(|index| resolve(view, targets[index]))
+        .map(|index| resolve(view, &targets[index]))
         .buffer_unordered(STORE_READS_IN_FLIGHT);
     while resolutions.next().await.is_some() {}
 }
 
-/// Resolves one target through `view`.
+/// Resolves one target through `view`, and looks up the head of the chain
+/// that the target's newest revision refers to when the target's
+/// `chain_head` is `ChainHeadPreload::Preload`.
 async fn resolve<S: ObjectStore + ?Sized>(
     view: MetadataView<'_, '_, S>,
-    target: Target<'_>,
+    target: &NamedTarget<'_>,
 ) -> Result<()> {
-    match target {
+    let revision = match target.target {
         Target::Path { path, .. } => {
-            view.session()
+            let mut session = view.session();
+            let walk = session
                 .walk_visible_path(path, LeafRevisionPreload::Preload)
                 .await?;
+            match walk {
+                // The walk preloaded the leaf's newest revision, so the
+                // session returns it without another lookup.
+                VisiblePathWalk::Found(resolved) => {
+                    session
+                        .latest_revision_head_of_visible(resolved.inode_id)
+                        .await?
+                }
+                VisiblePathWalk::Missing(_) => None,
+            }
         }
         Target::Inode(inode_id) => {
             let mut session = view.session();
             let mut ancestor_paths = HashMap::new();
-            futures::try_join!(
+            let (_, revision) = futures::try_join!(
                 resolve_visible_inode(&mut session, &mut ancestor_paths, inode_id),
                 view.latest_revision_record(inode_id),
             )?;
+            revision
         }
+    };
+    if let (ChainHeadPreload::Preload, Some(RevisionRecord { content_ref, .. })) =
+        (target.chain_head, revision)
+    {
+        view.content_head(&content_ref.content_id).await?;
     }
     Ok(())
 }
@@ -118,6 +140,33 @@ mod tests {
     /// Returns the keys of the current manifest's segments of the families
     /// that resolution reads.
     async fn resolution_segments(store: &Store, namespace_id: &NamespaceId) -> BTreeSet<String> {
+        segments_of(store, namespace_id, |family| {
+            matches!(
+                family,
+                MetadataRowFamily::Inodes
+                    | MetadataRowFamily::DirentryBindings
+                    | MetadataRowFamily::DirentryBindingsByChild
+                    | MetadataRowFamily::FileRevisions
+                    | MetadataRowFamily::Tombstones
+            )
+        })
+        .await
+    }
+
+    /// Returns the keys of the current manifest's segments of the layouts
+    /// family.
+    async fn layout_segments(store: &Store, namespace_id: &NamespaceId) -> BTreeSet<String> {
+        segments_of(store, namespace_id, |family| {
+            family == MetadataRowFamily::ContentLayouts
+        })
+        .await
+    }
+
+    async fn segments_of(
+        store: &Store,
+        namespace_id: &NamespaceId,
+        of_family: fn(MetadataRowFamily) -> bool,
+    ) -> BTreeSet<String> {
         cold(store, namespace_id)
             .load_current_manifest()
             .await
@@ -126,16 +175,7 @@ mod tests {
             .runs
             .iter()
             .flat_map(|run| &run.segments)
-            .filter(|segment| {
-                matches!(
-                    segment.family,
-                    MetadataRowFamily::Inodes
-                        | MetadataRowFamily::DirentryBindings
-                        | MetadataRowFamily::DirentryBindingsByChild
-                        | MetadataRowFamily::FileRevisions
-                        | MetadataRowFamily::Tombstones
-                )
-            })
+            .filter(|segment| of_family(segment.family))
             .map(loonfs_objectstore::keys::metadata_segment_object_key)
             .collect()
     }
@@ -224,7 +264,7 @@ mod tests {
         (result, store.take_get_keys())
     }
 
-    fn resolution_reads(reads: &[String], segments: &BTreeSet<String>) -> usize {
+    fn reads_in(reads: &[String], segments: &BTreeSet<String>) -> usize {
         reads.iter().filter(|key| segments.contains(*key)).count()
     }
 
@@ -249,9 +289,9 @@ mod tests {
         load(&store, &namespace_id, &loaded).await;
 
         let (with_rows, reads) = plan(&store, &namespace_id, &loaded).await;
-        assert_eq!(resolution_reads(&reads, &segments), 0, "{reads:?}");
+        assert_eq!(reads_in(&reads, &segments), 0, "{reads:?}");
         let (without_rows, reads) = plan(&store, &namespace_id, &replace()).await;
-        assert!(resolution_reads(&reads, &segments) > 0, "{reads:?}");
+        assert!(reads_in(&reads, &segments) > 0, "{reads:?}");
         assert_eq!(with_rows, without_rows);
         assert!(with_rows.is_ok());
     }
@@ -339,7 +379,7 @@ mod tests {
         let segments = resolution_segments(&store, &namespace_id).await;
 
         let (with_rows, reads) = plan(&store, &namespace_id, &loaded).await;
-        assert!(resolution_reads(&reads, &segments) > 0, "{reads:?}");
+        assert!(reads_in(&reads, &segments) > 0, "{reads:?}");
         let (without_rows, _) = plan(&store, &namespace_id, &replace()).await;
         assert_eq!(with_rows, without_rows);
         assert!(with_rows.is_ok());
@@ -363,7 +403,7 @@ mod tests {
 
         let (planned, reads) = plan(&store, &namespace_id, &unloaded).await;
         assert!(planned.is_ok(), "{planned:?}");
-        assert!(resolution_reads(&reads, &segments) > 0, "{reads:?}");
+        assert!(reads_in(&reads, &segments) > 0, "{reads:?}");
         assert_eq!(unloaded.loaded_rows().bytes(), 0);
     }
 
@@ -480,6 +520,219 @@ mod tests {
         let segments = resolution_segments(&store, &namespace_id).await;
         let (planned, reads) = plan(&store, &namespace_id, &loaded).await;
         assert!(planned.is_ok(), "{planned:?}");
-        assert!(resolution_reads(&reads, &segments) > 0, "{reads:?}");
+        assert!(reads_in(&reads, &segments) > 0, "{reads:?}");
+    }
+
+    fn append(commit_id: &str, path: &str, bytes: &[u8]) -> CommitCandidate {
+        CommitCandidate::new(CommitIntent::single(
+            CommitId::parse(commit_id).expect("valid commit id"),
+            loonfs_test_support::test_actor(),
+            None,
+            FilesystemOperation::AppendFile {
+                path: AbsolutePath::parse(path).expect("path"),
+                inline_content: bytes.to_vec(),
+                expected_inode_id: None,
+                expected_revision_no: None,
+            },
+        ))
+    }
+
+    /// Appends `bytes` to the file at `path` in a commit of its own.
+    async fn append_in_tail(store: &Store, namespace_id: &NamespaceId, path: &str, bytes: &[u8]) {
+        let commit_id = CommitId::generate();
+        let mut results = fixture(store, namespace_id)
+            .publish_candidates(vec![append(commit_id.as_str(), path, bytes)])
+            .await;
+        results.pop().expect("one result").expect("append");
+    }
+
+    /// A namespace with `/docs/a.txt` folded into its manifest and then
+    /// appended to and folded again, so that its chain's layout row in the
+    /// manifest has an inline extent.
+    async fn appended_namespace() -> (tempfile::TempDir, Store, NamespaceId) {
+        let (directory, store, namespace_id) = folded_namespace().await;
+        append_in_tail(&store, &namespace_id, "/docs/a.txt", b"two").await;
+        fixture(&store, &namespace_id)
+            .folded_manifest()
+            .await
+            .expect("fold the tail");
+        (directory, store, namespace_id)
+    }
+
+    /// Returns the content ID of the newest revision of the file at `path`,
+    /// and the chain's greatest layout row, through `view`.
+    async fn chain_of(
+        view: crate::metadata::MetadataView<'_, '_, &Store>,
+        path: &str,
+    ) -> (
+        loonfs_types::ContentId,
+        crate::metadata::ContentLayoutRecord,
+    ) {
+        let resolved = view
+            .resolve_visible_path(&AbsolutePath::parse(path).expect("path"))
+            .await
+            .expect("resolve");
+        let content_id = view
+            .latest_revision_record(resolved.inode_id)
+            .await
+            .expect("revision")
+            .expect("a file has a revision")
+            .content_ref
+            .content_id;
+        let layout = view
+            .content_layout(&content_id)
+            .await
+            .expect("layout")
+            .expect("the chain has a layout row");
+        (content_id, layout)
+    }
+
+    /// A loaded append plans from its rows and reads no segment of the
+    /// layouts family for the head of the chain that it extends, and the
+    /// same request without a load reads one.
+    #[tokio::test]
+    async fn a_loaded_append_plans_without_reading_layout_segments() {
+        let (_directory, store, namespace_id) = appended_namespace().await;
+        let layouts = layout_segments(&store, &namespace_id).await;
+        assert!(!layouts.is_empty());
+        let loaded = append("append", "/docs/a.txt", b"three");
+        load(&store, &namespace_id, &loaded).await;
+
+        let (with_rows, reads) = plan(&store, &namespace_id, &loaded).await;
+        assert_eq!(reads_in(&reads, &layouts), 0, "{reads:?}");
+        let (without_rows, reads) = plan(
+            &store,
+            &namespace_id,
+            &append("append", "/docs/a.txt", b"three"),
+        )
+        .await;
+        assert!(reads_in(&reads, &layouts) > 0, "{reads:?}");
+        assert_eq!(with_rows, without_rows);
+        assert!(with_rows.is_ok(), "{with_rows:?}");
+    }
+
+    /// The head of a chain is the same with the answer that an append's load
+    /// kept as through the view, and the view with the answer reads no
+    /// segment of the layouts family. The test covers a chain whose layout
+    /// row has an inline extent, a chain whose bytes are all in objects, and
+    /// a chain that the WAL tail appended to after the manifest.
+    #[tokio::test]
+    async fn a_loaded_chain_head_is_the_head_that_the_view_reads() {
+        let (_directory, store, namespace_id) = appended_namespace().await;
+        let fixture = fixture(&store, &namespace_id);
+        fixture
+            .write_file_bytes("/docs/objects.txt", b"in an object", None)
+            .await
+            .expect("write file");
+        fixture
+            .write_file_bytes("/docs/tail.txt", b"one", None)
+            .await
+            .expect("write file");
+        fixture.folded_manifest().await.expect("fold the tail");
+        append_in_tail(&store, &namespace_id, "/docs/tail.txt", b"two").await;
+        let layouts = layout_segments(&store, &namespace_id).await;
+
+        for (path, inline_extent) in [
+            ("/docs/a.txt", true),
+            ("/docs/objects.txt", false),
+            ("/docs/tail.txt", false),
+        ] {
+            let loaded = append("append", path, b"more");
+            load(&store, &namespace_id, &loaded).await;
+            let namespace = cold(&store, &namespace_id);
+            let view = namespace
+                .load_current_metadata_view()
+                .await
+                .expect("load metadata view");
+            let view = view.metadata_view();
+            let (content_id, layout) = chain_of(view, path).await;
+            assert_eq!(!layout.inline_extent.is_empty(), inline_extent, "{path}");
+
+            store.reset();
+            let with_answer = view
+                .with_loaded_rows(loaded.loaded_rows())
+                .content_head(&content_id)
+                .await
+                .expect("content head");
+            let reads = store.take_get_keys();
+            assert_eq!(reads_in(&reads, &layouts), 0, "{path}: {reads:?}");
+            let through_view = view.content_head(&content_id).await.expect("content head");
+            assert_eq!(with_answer, through_view, "{path}");
+            assert!(with_answer.is_some(), "{path}");
+        }
+    }
+
+    /// An append whose rows were loaded at one manifest reads the chain's
+    /// head through the view after a fold publishes the next manifest, and
+    /// plans as it would without the rows.
+    #[tokio::test]
+    async fn a_chain_head_loaded_at_a_replaced_manifest_is_read_again() {
+        let (_directory, store, namespace_id) = appended_namespace().await;
+        let loaded = append("append", "/docs/a.txt", b"three");
+        load(&store, &namespace_id, &loaded).await;
+        let fixture = fixture(&store, &namespace_id);
+        fixture
+            .write_file_bytes("/docs/b.txt", b"b", None)
+            .await
+            .expect("write file");
+        fixture.folded_manifest().await.expect("fold the tail");
+        let layouts = layout_segments(&store, &namespace_id).await;
+
+        let (with_rows, reads) = plan(&store, &namespace_id, &loaded).await;
+        assert!(reads_in(&reads, &layouts) > 0, "{reads:?}");
+        let (without_rows, _) = plan(
+            &store,
+            &namespace_id,
+            &append("append", "/docs/a.txt", b"three"),
+        )
+        .await;
+        assert_eq!(with_rows, without_rows);
+        assert!(with_rows.is_ok(), "{with_rows:?}");
+    }
+
+    /// The answer that an append's load keeps for a chain's head adds less
+    /// than 256 bytes to the request's loaded rows, not the size of the
+    /// chain's layout row, whose inline extent here is at least 60 KiB.
+    #[tokio::test]
+    async fn a_loaded_chain_head_is_charged_its_own_size() {
+        const INLINE_EXTENT_BYTES: usize = 60 * 1024;
+        let (_directory, store, namespace_id) = folded_namespace().await;
+        append_in_tail(
+            &store,
+            &namespace_id,
+            "/docs/a.txt",
+            &[7; INLINE_EXTENT_BYTES],
+        )
+        .await;
+        fixture(&store, &namespace_id)
+            .folded_manifest()
+            .await
+            .expect("fold the tail");
+        let namespace = cold(&store, &namespace_id);
+        let view = namespace
+            .load_current_metadata_view()
+            .await
+            .expect("load metadata view");
+        let (_, layout) = chain_of(view.metadata_view(), "/docs/a.txt").await;
+        assert!(layout.inline_extent.len() >= INLINE_EXTENT_BYTES);
+        let content_ref = staged(&store, &namespace_id).await;
+        let replace = put(
+            "replace",
+            "/docs/a.txt",
+            &content_ref,
+            DestinationBehavior::Replace,
+            None,
+        );
+        load(&store, &namespace_id, &replace).await;
+        let appended = append("append", "/docs/a.txt", b"more");
+        load(&store, &namespace_id, &appended).await;
+
+        let resolution = replace.loaded_rows().bytes();
+        let with_head = appended.loaded_rows().bytes();
+        assert!(
+            resolution < with_head && with_head - resolution < 256,
+            "{resolution} and {with_head}"
+        );
+        assert!(with_head < MAX_LOADED_ROWS_BYTES / 16, "{with_head}");
     }
 }

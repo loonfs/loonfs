@@ -5,6 +5,7 @@ use super::indexes::{access_order_key, attributes_order_key, revision_order_key}
 use super::manifest_index;
 use super::manifest_tail_combiner::{ManifestPage, ManifestTailCombiner, TieOrder};
 use crate::error::{CoreError, Result};
+use crate::heap_bytes::HeapBytes;
 use crate::metadata::view::newest;
 use crate::metadata::view::MetadataView;
 use crate::metadata::{
@@ -15,8 +16,8 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::lookup_keys;
 use loonfs_types::format::segment_blocks::string_prefix_upper_bound;
 use loonfs_types::{
-    AccessRevisionNo, AttributesProjection, AttributesRevisionNo, InodeId, InodeKind, NamespaceId,
-    RevisionNo,
+    AccessRevisionNo, AttributesProjection, AttributesRevisionNo, CommitSeq, ContentId, InodeId,
+    InodeKind, NamespaceId, RevisionNo,
 };
 use std::cmp::Ordering;
 
@@ -47,6 +48,36 @@ pub(crate) struct ContentHead {
     /// chain exists as revisions in the namespace's own unfolded tail, so the
     /// namespace created it.
     pub(crate) creator_namespace_id: Option<NamespaceId>,
+}
+
+/// The part of a chain's head that one layout row contributes: the row's
+/// size and commit, which order the chain's layout rows, and the creator that
+/// the row records.
+///
+/// A request's load keeps this for the chain's greatest layout row in the
+/// manifest's segments, in place of the row, because the row can also
+/// contain up to the inline threshold of the chain's bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LayoutHead {
+    size_bytes: u64,
+    committed_seq: CommitSeq,
+    creator_namespace_id: NamespaceId,
+}
+
+impl LayoutHead {
+    fn from_row(row: &ContentLayoutRecord) -> Self {
+        Self {
+            size_bytes: row.size_bytes,
+            committed_seq: row.committed_seq,
+            creator_namespace_id: row.layout.creator_namespace_id.clone(),
+        }
+    }
+}
+
+impl HeapBytes for LayoutHead {
+    fn heap_bytes(&self) -> usize {
+        self.creator_namespace_id.heap_bytes()
+    }
 }
 
 impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
@@ -299,10 +330,12 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     /// Returns the chain's head: its largest visible size, so a shorter
     /// restore or copy cannot shrink the head and allow conflicting appends,
     /// and the creator that its longest layout row records.
-    pub(crate) async fn content_head(
-        &self,
-        content_id: &loonfs_types::ContentId,
-    ) -> Result<Option<ContentHead>> {
+    ///
+    /// The manifest's part of the head is a manifest answer (see
+    /// [`Self::manifest_layout_head`]), so when a request's load kept it at
+    /// the planning view's manifest, the request's plan reads no layout
+    /// segment for it.
+    pub(crate) async fn content_head(&self, content_id: &ContentId) -> Result<Option<ContentHead>> {
         let visible_seq = self.visible_seq();
         let tail_size = self
             .row_states()
@@ -322,24 +355,29 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                 }
             })
             .max();
-        let layout = self.content_layout(content_id).await?;
+        let layout = newest(
+            self.row_content_layout(content_id)
+                .map(LayoutHead::from_row),
+            self.manifest_layout_head(content_id).await?,
+            |head| (head.size_bytes, head.committed_seq),
+        );
         let Some(size_bytes) = tail_size
             .into_iter()
-            .chain(layout.as_ref().map(|row| row.size_bytes))
+            .chain(layout.as_ref().map(|head| head.size_bytes))
             .max()
         else {
             return Ok(None);
         };
         Ok(Some(ContentHead {
             size_bytes,
-            creator_namespace_id: layout.map(|row| row.layout.creator_namespace_id),
+            creator_namespace_id: layout.map(|head| head.creator_namespace_id),
         }))
     }
 
-    pub(crate) async fn content_published(
-        &self,
-        content_id: &loonfs_types::ContentId,
-    ) -> Result<bool> {
+    /// Returns whether the view has a revision or a layout row of the chain.
+    /// The manifest's part is the same manifest answer that
+    /// [`Self::content_head`] reads.
+    pub(crate) async fn content_published(&self, content_id: &ContentId) -> Result<bool> {
         let visible_seq = self.visible_seq();
         if self.row_states().any(|state| {
             if state.indexed_seq() <= visible_seq {
@@ -352,16 +390,41 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         }) {
             return Ok(true);
         }
-        Ok(self.content_layout(content_id).await?.is_some())
+        Ok(self.row_content_layout(content_id).is_some()
+            || self.manifest_layout_head(content_id).await?.is_some())
+    }
+
+    /// Returns the part of the chain's head that the chain's greatest layout
+    /// row in the manifest's segments contributes, as a manifest answer.
+    async fn manifest_layout_head(&self, content_id: &ContentId) -> Result<Option<LayoutHead>> {
+        self.manifest_answer(
+            |answers| &mut answers.layout_heads,
+            content_id.clone(),
+            move || async move {
+                let row =
+                    manifest_index::content_layout(self.manifest_segments(), content_id).await?;
+                Ok(row.as_ref().map(LayoutHead::from_row))
+            },
+        )
+        .await
     }
 
     pub(crate) async fn content_layout(
         &self,
-        content_id: &loonfs_types::ContentId,
+        content_id: &ContentId,
     ) -> Result<Option<ContentLayoutRecord>> {
+        Ok(newest(
+            self.row_content_layout(content_id).cloned(),
+            manifest_index::content_layout(self.manifest_segments(), content_id).await?,
+            |row| (row.size_bytes, row.committed_seq),
+        ))
+    }
+
+    /// Returns the chain's greatest layout row in the row states at the
+    /// visible sequence.
+    fn row_content_layout(&self, content_id: &ContentId) -> Option<&'a ContentLayoutRecord> {
         let visible_seq = self.visible_seq();
-        let tail = self
-            .row_states()
+        self.row_states()
             .filter_map(|state| {
                 if state.indexed_seq() <= visible_seq {
                     state.indexes.content_layout(content_id)
@@ -375,12 +438,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
                         .max_by_key(|row| (row.size_bytes, row.committed_seq))
                 }
             })
-            .max_by_key(|row| (row.size_bytes, row.committed_seq));
-        Ok(newest(
-            tail.cloned(),
-            manifest_index::content_layout(self.manifest_segments(), content_id).await?,
-            |row| (row.size_bytes, row.committed_seq),
-        ))
+            .max_by_key(|row| (row.size_bytes, row.committed_seq))
     }
 
     /// Returns the inode's newest revision in the row states at the visible

@@ -119,6 +119,44 @@ async fn a_replace_reads_its_resolution_rows_before_it_is_queued() {
     );
 }
 
+/// An append through the public API reads the head of the chain that it
+/// extends before it is queued, where the chain's layout row has an inline
+/// extent, and its batch sends no segment GET.
+#[tokio::test]
+async fn an_append_reads_its_chain_head_before_it_is_queued() {
+    let directory = tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::metadata_segments(
+        LocalFsStore::new(directory.path()).expect("store"),
+    ));
+    let (writer, namespace) = folded_writer(store.clone(), ExecutionBudget::default()).await;
+    namespace
+        .append_file("/a.txt", b"two")
+        .await
+        .expect("append");
+    namespace.fold_wal().await.expect("fold");
+    let publisher = namespace.session().publisher.clone();
+    let permits = hold_every_publication_permit(&writer).await;
+    store.reset();
+    let append = tokio::spawn({
+        let namespace = namespace.clone();
+        async move { namespace.append_file("/a.txt", b"three").await }
+    });
+    bounded(
+        Duration::from_secs(10),
+        wait_for_queued_candidates(&publisher, 1),
+    )
+    .await
+    .expect("the append is queued");
+    let loaded = store.take_get_keys();
+    drop(permits);
+    append.await.expect("task").expect("append");
+    let planned = store.take_get_keys();
+    assert!(!loaded.is_empty());
+    assert!(planned.is_empty(), "{planned:?}");
+    let file = namespace.read_file("/a.txt").await.expect("read");
+    assert_eq!(file.bytes, b"onetwothree");
+}
+
 /// A commit whose caller finds no free read permit, because a kept view
 /// has the only one, is queued without rows and doesn't wait, and its plan
 /// reads the rows.
