@@ -6,13 +6,13 @@
 //! Duplicate commit IDs join in flight, and conflicting reuse is rejected. A
 //! namespace deletion and a retention advance run in their caller's task. A
 //! deletion pauses the commit queue for its fold and its tombstone, and an
-//! advance pauses it only for the fold of what arrived and the advance's
-//! manifest.
-//! Every manifest publication of the session other than an acquisition (a fold, a
-//! compaction unit, an extension entry, a window change, a retention
-//! advance's manifest, a deletion's manifests, and a snapshot's record put
-//! with its verification) takes its turn in the lane, and an acquisition keeps the
-//! lane and the commit queue while it runs. A commit of a session that has
+//! advance pauses it only while it raises the floor that the session
+//! validates against, which the session's next fold publishes.
+//! Every manifest publication of the session other than an acquisition (a
+//! fold, a compaction unit, an extension entry, a window change, a
+//! deletion's manifests, and a snapshot's record put with its verification)
+//! takes its turn in the lane, and an acquisition keeps the lane and the
+//! commit queue while it runs. A commit of a session that has
 //! its writer epoch never waits for a manifest put.
 //!
 //! A new commit that reaches the write stop waits at the front of the queue
@@ -42,7 +42,6 @@ mod queue;
 mod registry;
 mod retention_advance;
 mod session_tasks;
-mod two_folds;
 mod worker;
 mod write_stop;
 
@@ -553,7 +552,7 @@ impl NamespacePublisher {
     /// The releases of the lane and of the engine call this, so every
     /// manifest that the session publishes is recorded once, at the first
     /// release after its publication: a fold, an install, an extension
-    /// entry, a window change, a retention advance and a claim. A turn that
+    /// entry, a window change and a claim. A turn that
     /// publishes two manifests (a claim before the turn's own publication,
     /// or a deletion's fold before its tombstone) records the later one,
     /// which lists what the earlier one lists, and a tombstone ends the

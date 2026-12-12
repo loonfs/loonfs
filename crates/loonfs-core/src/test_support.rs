@@ -790,10 +790,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         lane: &crate::publish::PublicationLane,
         clock: &crate::time::OperationClock,
     ) -> crate::Result<crate::FoldedWalTail> {
-        let writes = match self.write_fold_segments(position, clock).await? {
-            crate::FoldWriteOutcome::AlreadyFolded(folded) => return Ok(folded),
-            crate::FoldWriteOutcome::Written(writes) => writes,
-        };
+        let writes = self.write_fold_segments(position, clock).await?;
         let mut guard = lane.lock().await;
         let turn = guard
             .turn()

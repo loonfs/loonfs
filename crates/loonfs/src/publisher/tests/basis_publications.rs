@@ -219,9 +219,8 @@ async fn an_explicit_fold_from_a_live_session_puts_on_its_basis_with_no_request_
 /// session checks the session's position as a strong read does, and then
 /// publishes its floor on the session's position. The check is a HEAD of the
 /// manifest after the position's manifest and a read of the manifest
-/// boundary. The tail is folded, so the advance's ordinary fold sends
-/// nothing, and the advance's manifest is the advance's one
-/// put.
+/// boundary. The tail is folded, so the advance's fold writes no segment,
+/// and its manifest, which raises the floor, is the advance's one put.
 #[tokio::test]
 async fn a_retention_advance_from_a_live_session_checks_the_position_and_folds_on_its_basis() {
     let clock = Arc::new(ManualClock::at_system_time());

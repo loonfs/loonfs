@@ -258,7 +258,7 @@ The sequence boundary below which full history is no longer guaranteed. Above th
 - Visible files and recoverable deleted files keep at least their newest revision, while compaction can drop older revisions, superseded bindings, old attribute/access rows, and commit receipts.
 - Deletions with `deletion_seq <= retention_floor_seq` expire (cannot be restored, leave trash, and have their hidden rows removed by base compaction).
 
-The floor only moves forward, in a manifest that the namespace's writer publishes for a retention advance while it pauses its commit queue for the fold of what arrived (ordering advances against restores), or in a fork's active manifest. A [read view's](#read-view) floor is its manifest's floor. Snapshots below the floor still protect their manifests. See [Advancing the retention floor](format.md#101-advancing-the-retention-floor).
+The floor only moves forward, in a fold's manifest that publishes the floor that a retention advance raised in the writer's session (the session validates its restores against the raised floor at once, which orders advances against restores), or in a fork's active manifest. A [read view's](#read-view) floor is its manifest's floor, and readers never see a session's floor before a fold publishes it. Snapshots below the floor still protect their manifests. See [Advancing the retention floor](format.md#101-advancing-the-retention-floor).
 
 ### Retention window
 

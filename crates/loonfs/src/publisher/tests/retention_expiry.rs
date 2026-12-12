@@ -97,11 +97,11 @@ fn is_manifest_put_with_floor(operation: &OperationContext<'_>, floor: CommitSeq
 /// acknowledged before the advance, an advance, and a second restore of the
 /// same deletion sent while the manifest with the new floor waits at its
 /// put. The first restore commits, the second restore returns
-/// `not_deleted`, as does a restore of another deletion that the new floor
-/// expired, and the advance's manifest contains the first
-/// restore.
+/// `not_deleted` before that put is released, as does a restore of another
+/// deletion that the new floor expired, and the advance's manifest contains
+/// the first restore.
 #[tokio::test]
-async fn an_advance_orders_the_restores_around_its_pause() {
+async fn an_advance_orders_the_restores_around_its_raise() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let clock = Arc::new(ManualClock::at_system_time());
@@ -156,24 +156,23 @@ async fn an_advance_orders_the_restores_around_its_pause() {
         let namespace = namespace.clone();
         tokio::spawn(async move { namespace.restore_deleted(inode_id, deletion_seq).await })
     };
-    // The restores wait behind the pause, at their admission or in the
-    // queue, until the manifest with the new floor is published.
-    let again = restore_deleted(restored, restored_seq);
-    let after = restore_deleted(expired, expired_seq);
-    for _ in 0..1_000 {
-        tokio::task::yield_now().await;
+    // The session validates the restores against the raised floor, so they
+    // are refused while the manifest with the new floor waits at its put.
+    for refused in [
+        restore_deleted(restored, restored_seq),
+        restore_deleted(expired, expired_seq),
+    ] {
+        let error = bounded(Duration::from_secs(10), refused)
+            .await
+            .expect("the restore is answered while the floor's put waits")
+            .expect("join")
+            .expect_err("a restore after the raise");
+        assert_eq!(error.code(), ErrorCode::NotDeleted, "{error:?}");
     }
     gated.release();
 
     let advanced = advance.await.expect("join").expect("the advance");
     assert_eq!(advanced.retention_floor_seq, expired_seq);
-    for refused in [again, after] {
-        let error = refused
-            .await
-            .expect("join")
-            .expect_err("a restore after the advance");
-        assert_eq!(error.code(), ErrorCode::NotDeleted, "{error:?}");
-    }
     let floor = current_manifest(gated.as_ref(), &namespace_id).await;
     assert_eq!(floor.retention_floor_seq, expired_seq);
     assert!(

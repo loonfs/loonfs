@@ -9,7 +9,7 @@ use super::{
 use crate::commit::publication_lane::{LaneGuard, LaneTurn};
 use crate::commit::publish_view::WriterPosition;
 use crate::commit::session_status::SharedWriterSessionStatus;
-use crate::commit::unit_report::UnitReport;
+use crate::commit::unit_report::{UnitBasis, UnitReport};
 use crate::engine::Administrator;
 use crate::error::Result;
 use crate::namespace::control::LoadedManifest;
@@ -91,32 +91,31 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
             "a publication takes its turn in its own session's lane"
         );
         self.claim_when_new(lane).await?;
-        self.writer()?;
+        self.kept_start()?;
         Ok(lane.acquired_turn())
     }
 
     /// Advances the retention floor to `target`, planned from `planned`, in
     /// the steps that the runtime takes: checks the segments of `planned`,
-    /// folds the tail as an ordinary fold, and then raises the floor in the
-    /// manifest of the fold of what arrived, in the session's own
-    /// publication lane (see [`Self::raise_retention_floor`]).
+    /// raises the session's floor (see [`Self::raise_retention_floor`]), and
+    /// folds, which publishes the floor (see [`Self::fold`]). The report's
+    /// value is the floor of the manifest that covers the tail after the
+    /// fold, and its basis is `UnitBasis::Store` when the fold published.
     pub async fn advance_retention_floor_alone(
         &mut self,
         planned: &LoadedManifest,
         target: CommitSeq,
     ) -> Result<UnitReport<CommitSeq>> {
         self.namespace.verify_planned_segments(planned).await?;
-        self.fold().await?;
-        let lane = self.publication_lane();
-        let mut guard = lane.lock().await;
-        self.claim_when_new(&guard).await?;
-        let raised = self.raise_retention_floor(&mut guard, target).await;
-        let retention_floor_seq = raised.value?;
-        drop(guard);
-        self.follow_alone();
+        self.claim_alone().await?;
+        self.raise_retention_floor(target).await?;
+        let folded = self.fold().await?;
         Ok(UnitReport {
-            value: retention_floor_seq,
-            basis: raised.basis,
+            value: folded.current.manifest().retention_floor_seq(),
+            basis: match folded.response.outcome {
+                crate::manifest::FoldWalOutcome::Published => UnitBasis::Store,
+                crate::manifest::FoldWalOutcome::AlreadyCurrent => UnitBasis::Session,
+            },
         })
     }
 
@@ -164,20 +163,15 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         let lane = self.publication_lane();
         let folded = async {
             let position = self.load_position_alone().await?;
-            match self
+            let writes = self
                 .namespace
                 .write_fold_segments(&position, &clock)
-                .await?
-            {
-                crate::manifest::FoldWriteOutcome::AlreadyFolded(folded) => Ok(folded),
-                crate::manifest::FoldWriteOutcome::Written(writes) => {
-                    let mut guard = lane.lock().await;
-                    let turn = self.lane_turn(&mut guard).await?;
-                    self.namespace
-                        .publish_fold_in_turn(turn, writes, &clock)
-                        .await
-                }
-            }
+                .await?;
+            let mut guard = lane.lock().await;
+            let turn = self.lane_turn(&mut guard).await?;
+            self.namespace
+                .publish_fold_in_turn(turn, writes, &clock)
+                .await
         }
         .await;
         let folded = folded.inspect_err(|error| {

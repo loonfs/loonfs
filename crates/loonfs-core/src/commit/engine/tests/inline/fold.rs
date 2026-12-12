@@ -876,9 +876,13 @@ async fn a_second_put_of_one_inline_value_during_a_fold_starts_a_new_chain() {
         let lane = engine.publication_lane();
         let mut guard = lane.lock().await;
         let turn = guard.turn().expect("the session has its epoch");
-        let folded = Box::pin(namespace.publish_fold_in_turn(turn, writes, &clock))
-            .await
-            .expect("the fold in flight publishes");
+        let folded = Box::pin(namespace.publish_fold_in_turn(
+            turn,
+            crate::FoldWriteOutcome::Written(writes),
+            &clock,
+        ))
+        .await
+        .expect("the fold in flight publishes");
         drop(guard);
         assert_eq!(folded.response.outcome, FoldWalOutcome::Published);
 

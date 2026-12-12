@@ -122,14 +122,15 @@ fn keep_commit_history_row(row: MetadataRow, floor_seq: CommitSeq) -> Option<Met
 /// inode that an expired deletion hides before they reach the operator. The
 /// operator processes this order without retaining the complete history.
 ///
-/// Only an advance's manifest and a fork's active manifest raise a
-/// manifest's floor, and every other publication copies its predecessor's
-/// floor. An
-/// advance's manifest includes the fold of what arrived, which the writer
-/// publishes with its commits paused, so it folds every WAL object written
-/// before it, and the writer validates every restore after it against the
-/// new floor. So every restore that copied a revision the advance passed is
-/// already folded into the basis
+/// Only a fold's manifest and a fork's active manifest raise a manifest's
+/// floor, and every other publication copies its predecessor's floor. A
+/// retention advance raises the floor that its writer session validates
+/// against while it keeps the commit queue, and the session's next fold,
+/// which reads its tail after that, publishes the floor. So the fold folds
+/// every WAL object written before the raise, and the writer validates
+/// every restore after the raise against the new floor. So every restore
+/// that copied a revision the advance passed is already folded into the
+/// basis
 /// ([format section 10.3](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#103-row-retention-during-a-base-compaction)).
 #[derive(Debug)]
 pub(crate) struct WholeStateRetention {

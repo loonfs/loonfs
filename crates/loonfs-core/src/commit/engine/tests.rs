@@ -1252,9 +1252,9 @@ async fn publish_views_reuse_cached_segment_blocks_across_publishes() {
 }
 
 /// Advances the retention floor to `target` the way a writer session does:
-/// folds the tail from the position as an ordinary fold, and then publishes
-/// the manifest of the fold of what arrived with the raised floor, which the
-/// position moves onto. Returns that manifest.
+/// raises the session's floor and folds the tail from the position, which
+/// publishes the raised floor in the fold's manifest, which the position
+/// moves onto. Returns that manifest.
 pub(super) async fn advance_in_session<S: ObjectStore>(
     engine: &mut NamespaceCommitEngine<S>,
     target: CommitSeq,

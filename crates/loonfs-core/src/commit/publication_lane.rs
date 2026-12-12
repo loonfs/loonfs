@@ -2,6 +2,7 @@
 //! publication of one writer session goes, the guard of the kept lane, and
 //! the turn that one publication takes.
 
+use super::engine::WriterSessionStatus;
 use super::session_epoch::SessionEpoch;
 use super::session_status::SharedWriterSessionStatus;
 use crate::error::CoreError;
@@ -9,6 +10,7 @@ use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
 use crate::namespace::store::NamespaceStore;
 use crate::namespace::writer_epoch::AcquiredWriter;
+use loonfs_types::CommitSeq;
 use std::sync::Arc;
 
 /// The publication lane of one writer session, a serial queue beside the
@@ -118,17 +120,19 @@ impl LaneGuard<'_> {
     /// }
     /// ```
     pub fn turn(&mut self) -> Option<LaneTurn<'_>> {
-        let acquired = self
-            .lane
-            .0
-            .status
-            .lock()
-            .acquired()
-            .map(|(writer, basis)| (writer.clone(), basis.clone()));
-        acquired.map(|(writer, basis)| LaneTurn {
+        let (writer, basis, retention_floor_seq) = match &*self.lane.0.status.lock() {
+            WriterSessionStatus::Acquired {
+                writer,
+                published,
+                retention_floor_seq,
+            } => (writer.clone(), published.clone(), *retention_floor_seq),
+            _ => return None,
+        };
+        Some(LaneTurn {
             guard: self,
             writer,
             basis,
+            retention_floor_seq,
         })
     }
 
@@ -147,9 +151,11 @@ impl LaneGuard<'_> {
     }
 }
 
-/// One publication's turn in the publication lane, from [`LaneGuard::turn`]:
-/// the kept lane, the session's writer epoch, and the session's newest
-/// published manifest, which the publication builds on.
+/// One publication's turn in the publication lane, from [`LaneGuard::turn`].
+///
+/// The turn keeps the lane, the session's writer epoch, the session's
+/// newest published manifest, which the publication builds on, and the
+/// floor that the session validates against, which only a fold publishes.
 ///
 /// Every core function that publishes a manifest of an active namespace
 /// other than a claim takes a turn, so only a publication of the session's
@@ -162,6 +168,7 @@ pub struct LaneTurn<'g> {
     guard: &'g LaneGuard<'g>,
     writer: AcquiredWriter,
     basis: Held<LoadedManifest>,
+    retention_floor_seq: CommitSeq,
 }
 
 impl LaneTurn<'_> {
@@ -169,6 +176,15 @@ impl LaneTurn<'_> {
     /// publication builds on.
     pub fn basis(&self) -> &Held<LoadedManifest> {
         &self.basis
+    }
+
+    /// Returns the floor that the session validates its commits against,
+    /// which a fold publishes (see
+    /// [`NamespaceStore::publish_fold_in_turn`]). Every other publication
+    /// copies the basis's floor, because its `folded_wal_no` is the basis's,
+    /// and a commit validated against the basis's floor can be above it.
+    pub(crate) fn retention_floor_seq(&self) -> CommitSeq {
+        self.retention_floor_seq
     }
 
     /// Returns the session's writer epoch.

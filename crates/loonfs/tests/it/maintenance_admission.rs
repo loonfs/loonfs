@@ -617,8 +617,8 @@ async fn a_window_change_that_changes_nothing_puts_nothing() {
 
 /// Builds a [`Gated`] whose gate parks manifest puts, after a fold of the
 /// first commit and a second commit, with the clock two grace windows
-/// ahead, so an advance plans a floor that moves and its ordinary fold
-/// puts a manifest.
+/// ahead, so an advance plans a floor that moves and its fold puts a
+/// manifest.
 async fn gated_advance(name: &str) -> Gated {
     let gated = gated(name, metadata_manifest_prefix).await;
     gated.handle.fold_wal().await.expect("fold the commit");
@@ -626,13 +626,13 @@ async fn gated_advance(name: &str) -> Gated {
         .handle
         .put_file("/b", b"b")
         .await
-        .expect("a commit for the advance's ordinary fold");
+        .expect("a commit for the advance's fold");
     gated.clock.advance_ms(2 * GC_GRACE_WINDOW_MS);
     gated
 }
 
 /// Checks that the session's close and the runtime's drain wait for a
-/// retention advance whose ordinary fold is in its manifest put, and that
+/// retention advance whose fold is in its manifest put, and that
 /// the advance then publishes its floor.
 #[tokio::test]
 async fn a_close_and_a_drain_wait_for_a_running_advance() {
@@ -720,7 +720,7 @@ async fn the_sessions_stop_ends_an_advances_wait_for_the_fold_lock() {
     gated.a.shutdown().await.expect("shutdown");
 }
 
-/// Checks that an advance whose ordinary fold's put waits while another
+/// Checks that an advance whose fold's put waits while another
 /// runtime claims the namespace returns `writer_fenced`, and that the floor
 /// in the store is the other writer's.
 #[tokio::test]

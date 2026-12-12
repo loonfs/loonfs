@@ -54,6 +54,7 @@ enum LoadedRowsUse<'a> {
 
 pub(crate) struct MetadataView<'a, 'store, S: ObjectStore + ?Sized> {
     visible_seq: CommitSeq,
+    retention_floor_seq: CommitSeq,
     sources: MetadataSourceStack<'a, 'store, S>,
 }
 
@@ -104,6 +105,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     ) -> Self {
         Self {
             visible_seq,
+            retention_floor_seq: manifest.manifest().payload().retention_floor_seq,
             sources: MetadataSourceStack {
                 overlay,
                 batch_accepted: None,
@@ -126,6 +128,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     ) -> Self {
         Self {
             visible_seq,
+            retention_floor_seq: segments.manifest().payload().retention_floor_seq,
             sources: MetadataSourceStack {
                 overlay: None,
                 batch_accepted: None,
@@ -149,6 +152,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     ) -> Self {
         Self {
             visible_seq: folded_head_seq,
+            retention_floor_seq: segments.manifest().payload().retention_floor_seq,
             sources: MetadataSourceStack {
                 overlay: None,
                 batch_accepted: None,
@@ -168,6 +172,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
     ) -> MetadataView<'view, 'store, S> {
         MetadataView {
             visible_seq,
+            retention_floor_seq: self.retention_floor_seq,
             sources: MetadataSourceStack {
                 overlay,
                 batch_accepted: Some(batch_accepted),
@@ -194,6 +199,7 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         );
         MetadataView {
             visible_seq,
+            retention_floor_seq: self.retention_floor_seq,
             sources: MetadataSourceStack {
                 overlay: self.sources.overlay,
                 batch_accepted: self.sources.batch_accepted,
@@ -205,14 +211,27 @@ impl<'a, 'store, S: ObjectStore + ?Sized> MetadataView<'a, 'store, S> {
         }
     }
 
-    /// The view's retention floor, which is its manifest's
-    /// `retention_floor_seq` (format spec, "Replaying the visible WAL"). A deletion at or below it has expired in the view.
+    /// The view's retention floor (format spec, "Replaying the visible
+    /// WAL"). A deletion at or below it has expired in the view. It is the
+    /// manifest's `retention_floor_seq`, except in a writer session's view
+    /// for validation, whose floor is the session's (see
+    /// [`Self::with_retention_floor`]).
     pub(crate) fn retention_floor_seq(&self) -> CommitSeq {
-        self.sources
-            .manifest
-            .manifest()
-            .payload()
-            .retention_floor_seq
+        self.retention_floor_seq
+    }
+
+    /// Raises the view's retention floor to `retention_floor_seq` when it is
+    /// above the manifest's: the floor that a writer session validates its
+    /// commits against, which a retention advance raises before the
+    /// session's next fold publishes it (format spec, "Advancing the
+    /// retention floor"). Only the session's view for validation has it,
+    /// and a reader's view keeps its manifest's floor.
+    pub(crate) fn with_retention_floor(
+        mut self,
+        retention_floor_seq: CommitSeq,
+    ) -> MetadataView<'a, 'store, S> {
+        self.retention_floor_seq = self.retention_floor_seq.max(retention_floor_seq);
+        self
     }
 
     /// Attaches a cache for durable lookups performed during one batch.

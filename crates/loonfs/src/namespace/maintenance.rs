@@ -199,14 +199,15 @@ impl Namespace<Writable> {
     /// fold of the namespace waits for the check, and commits don't. When
     /// the session's position already has a floor at or above the target
     /// once the call has the lock, such as after another advance, the call
-    /// sends no segment request and publishes nothing. Otherwise it folds the
-    /// tail as an ordinary fold while commits continue, and then keeps the
-    /// session's publication lane and pauses its commit queue, folds what
-    /// arrived, and publishes one manifest that includes that fold and whose
-    /// floor is the higher of the old floor and the target, even when
-    /// nothing arrived. So commits pause only for the fold of what arrived
-    /// and one manifest put, and the session's later commits are validated
-    /// against the new floor ([Advancing the retention
+    /// sends no segment request and publishes nothing. Otherwise it raises
+    /// the floor that the session validates its commits against to the
+    /// higher of the old floor and the target, which waits for the commit in
+    /// flight, and then folds the tail while commits continue, and the
+    /// fold's manifest records the floor, even when nothing arrived to fold.
+    /// So the session's commits are validated against the new floor from
+    /// the raise on, before the fold publishes it, and a fold that fails for
+    /// a known reason returns its error and leaves the session's floor
+    /// raised for the session's next fold to publish ([Advancing the retention
     /// floor](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#101-advancing-the-retention-floor)).
     ///
     /// The manifest that the advance plans from may be replaced, and its

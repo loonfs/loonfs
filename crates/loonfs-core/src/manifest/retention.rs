@@ -2,15 +2,13 @@
 //! floor, and the namespace's retention window through a verified successor
 //! manifest.
 
-use crate::commit::publication_lane::{LaneGuard, LaneTurn};
-use crate::commit::publish_view::WriterPosition;
+use crate::commit::publication_lane::LaneTurn;
 use crate::commit::unit_report::{UnitBasis, UnitReport};
-use crate::error::{CoreError, Result};
+use crate::error::Result;
 use crate::limits::GC_GRACE_WINDOW_MS;
 use crate::metadata::manifest_index::commits_after_page;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::store::NamespaceStore;
-use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::{
     CommitSeq, RetentionAdvanceDue, RetentionTarget, RetentionWindow, SetRetentionWindowResponse,
@@ -233,54 +231,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .segments
             .verify_segments_exist()
             .await
-    }
-
-    /// Folds the WAL tail of `position`, a writer session's position, and
-    /// publishes one manifest that includes that fold and whose floor is the
-    /// higher of the old floor and `target`, as one publication of the
-    /// session's publication lane (format spec, "Advancing the retention
-    /// floor"). It is a retention advance's last step, the fold of what
-    /// arrived during the advance's ordinary fold.
-    ///
-    /// The caller keeps `lane`, the session's publication lane, and the
-    /// session's commit queue for this whole step, after the WAL put in
-    /// flight was settled, so every commit written before the manifest is in
-    /// it, and every commit after it is validated against the new floor. The
-    /// manifest is published even when nothing arrived, because the floor is
-    /// in it, and nothing is published only when nothing arrived and the old
-    /// floor is already at or above `target`. The report's value is the floor
-    /// of the session's newest published manifest after the call. The report's
-    /// basis is `UnitBasis::Store` when the call put a manifest, and otherwise
-    /// `UnitBasis::Session`. A `target` above the position's head returns
-    /// `invalid_request` and writes nothing, because readers refuse a
-    /// manifest whose floor is above its head.
-    pub(crate) async fn raise_retention_floor(
-        &self,
-        position: &WriterPosition,
-        lane: &mut LaneGuard<'_>,
-        target: CommitSeq,
-        clock: &OperationClock,
-    ) -> Result<UnitReport<CommitSeq>> {
-        // The position is exact while the caller keeps both queues, so its
-        // head is the head after the fold of what arrived. A planned target
-        // is at most a head that the position has already passed.
-        let head_seq = position.read_basis().head().seq;
-        if target > head_seq {
-            return Err(CoreError::InvalidRetentionTarget { target, head_seq });
-        }
-        let published = self
-            .fold_while_paused(position, lane, clock, |payload| {
-                payload.retention_floor_seq = payload.retention_floor_seq.max(target);
-            })
-            .await?;
-        let turn = lane.acquired_turn();
-        Ok(UnitReport {
-            value: turn.basis().manifest().retention_floor_seq(),
-            basis: match published {
-                Some(_) => UnitBasis::Store,
-                None => UnitBasis::Session,
-            },
-        })
     }
 
     /// Publishes the manifest after the turn's basis, the newest manifest

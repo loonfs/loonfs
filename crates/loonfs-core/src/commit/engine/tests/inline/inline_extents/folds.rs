@@ -1119,7 +1119,7 @@ async fn a_copy_committed_while_an_inline_extent_fold_publishes_gives_the_chain_
         let mut guard = lane.lock().await;
         let turn = guard.turn().expect("the session has its epoch");
         store
-            .publish_fold_in_turn(turn, writes, &clock)
+            .publish_fold_in_turn(turn, crate::FoldWriteOutcome::Written(writes), &clock)
             .await
             .expect("publish the fold");
     }
@@ -1411,7 +1411,7 @@ async fn the_fold_after_an_in_flight_fold_extends_the_inline_extent_that_it_publ
         let mut guard = lane.lock().await;
         let turn = guard.turn().expect("the session has its epoch");
         store
-            .publish_fold_in_turn(turn, writes, &clock)
+            .publish_fold_in_turn(turn, crate::FoldWriteOutcome::Written(writes), &clock)
             .await
             .expect("publish the in-flight fold");
     }

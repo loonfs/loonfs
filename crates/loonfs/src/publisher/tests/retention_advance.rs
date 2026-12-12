@@ -1,14 +1,11 @@
-//! A retention advance's two folds: an ordinary fold while commits continue,
-//! and a pause of the commit queue for the fold of what arrived and the
-//! manifest that raises the floor.
+//! A retention advance, which raises the floor that its session validates
+//! against and publishes it with one fold while commits continue.
 
 use super::deletion::{
-    commit_now, fold_the_tail, is_commit_put, let_the_worker_run, newest_manifest,
-    seeded_publisher, two_fold_store, wait_until_the_lane_is_kept,
+    commit_now, fold_the_tail, is_commit_put, let_the_worker_run, newest_manifest, seeded_publisher,
 };
 use super::write_stop_wait::wait_until;
 use super::*;
-use loonfs_types::format::manifest::NamespaceManifestPayload;
 use loonfs_types::{DeleteDirectoryBehavior, FilesystemEvent, InodeId, ManifestNo};
 
 fn spawn_advance(
@@ -43,26 +40,6 @@ fn is_manifest_put_with_floor(operation: &OperationContext<'_>, floor: CommitSeq
     matches!(operation.kind(), OperationKind::Put { bytes, mode: PutMode::CreateIfAbsent }
         if loonfs_types::format::manifest::decode_namespace_manifest_json(bytes)
             .is_ok_and(|manifest| manifest.payload().retention_floor_seq == floor))
-}
-
-/// Returns the payload of manifest `manifest_no` of the namespace.
-async fn manifest_at<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
-    manifest_no: ManifestNo,
-) -> NamespaceManifestPayload {
-    let bytes = store
-        .get(
-            &loonfs_objectstore::keys::metadata_manifest_object(namespace_id, &manifest_no),
-            None,
-        )
-        .await
-        .expect("read the manifest")
-        .expect("the manifest exists");
-    loonfs_types::format::manifest::decode_namespace_manifest_json(&bytes)
-        .expect("decode the manifest")
-        .payload()
-        .clone()
 }
 
 /// Creates `/{name}` and deletes it, and returns the deleted directory with
@@ -123,21 +100,22 @@ fn admit_restore(
     )
 }
 
-/// Checks that an advance publishes its floor in its own manifest, with the
-/// fold of what arrived, and pauses commits only for that fold: a commit is acknowledged
-/// while the ordinary fold waits at its put, whose manifest keeps the old
-/// floor, and a commit sent while the manifest with the floor waits at its
-/// put is acknowledged only after it, above the manifest that folds the
-/// first commit and records the floor.
+/// Checks that an advance publishes its floor with one fold, and that
+/// commits continue while that fold waits at its put: a commit sent then is
+/// acknowledged above the fold's head, and the advance's manifest, the only
+/// one it publishes, has the fold's head and the floor.
 #[tokio::test]
-async fn an_advance_publishes_the_floor_with_the_fold_of_what_arrived() {
+async fn an_advance_publishes_the_floor_with_one_fold_while_commits_continue() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = two_fold_store(directory.path());
+    let store = Arc::new(BlockingStore::matching(
+        LocalFsStore::new(directory.path()).expect("store"),
+        |operation| is_manifest_put_with_floor(operation, CommitSeq(1)),
+    ));
     let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    let before = newest_manifest(store.as_ref(), &namespace_id).await;
 
     store.block_next();
-    store.inner().block_next();
     let advance = spawn_advance(&publisher, CommitSeq(1));
     store.wait_until_blocked().await;
     assert_eq!(
@@ -145,23 +123,9 @@ async fn an_advance_publishes_the_floor_with_the_fold_of_what_arrived() {
             .await
             .committed_seq,
         CommitSeq(2),
-        "a commit is acknowledged during the ordinary fold"
+        "a commit is acknowledged while the advance's fold waits at its put"
     );
     store.release();
-
-    store.inner().wait_until_blocked().await;
-    let mut paused = admit_commit(
-        &publisher,
-        &namespace_id,
-        create_directory_request("during-the-pause", "during-the-pause"),
-    );
-    let_the_worker_run().await;
-    assert_matches!(
-        paused.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty),
-        "no commit is acknowledged while the advance's fold of what arrived runs"
-    );
-    store.inner().release();
 
     assert_eq!(
         settle_advance(advance, "the advance")
@@ -169,32 +133,17 @@ async fn an_advance_publishes_the_floor_with_the_fold_of_what_arrived() {
             .expect("the advance"),
         CommitSeq(1)
     );
-    assert_eq!(
-        paused
-            .await
-            .expect("the paused commit's answer")
-            .expect("a commit queued at the pause")
-            .committed_seq,
-        CommitSeq(3)
-    );
     let floor = newest_manifest(store.as_ref(), &namespace_id).await;
+    assert_eq!(floor.manifest_no.0, before.manifest_no.0 + 1);
     assert_eq!(floor.retention_floor_seq, CommitSeq(1));
-    assert_eq!(floor.head_seq, CommitSeq(2));
-    let fold = manifest_at(
-        store.as_ref(),
-        &namespace_id,
-        ManifestNo(floor.manifest_no.0 - 1),
-    )
-    .await;
-    assert_eq!(fold.head_seq, CommitSeq(1));
-    assert_eq!(fold.retention_floor_seq, CommitSeq(0));
+    assert_eq!(floor.head_seq, CommitSeq(1));
 }
 
-/// Checks that the advance's pause waits for the restore whose WAL put is in
+/// Checks that the advance's raise waits for the restore whose WAL put is in
 /// flight, which was validated against the old floor, so the manifest that
 /// records the floor folds the restore.
 #[tokio::test]
-async fn a_restore_in_flight_at_the_pause_is_folded_below_the_floor_manifest() {
+async fn a_restore_in_flight_at_the_raise_is_folded_into_the_floor_manifest() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(BlockingStore::matching(
@@ -209,7 +158,7 @@ async fn a_restore_in_flight_at_the_pause_is_folded_below_the_floor_manifest() {
     let in_flight = admit_restore(&publisher, "restore-in-flight", gone, deletion_seq);
     store.wait_until_blocked().await;
     let advance = spawn_advance(&publisher, deletion_seq);
-    wait_until_the_lane_is_kept(&publisher).await;
+    let_the_worker_run().await;
     store.release();
 
     let restored = recv_commit(in_flight, "the restore in flight").await;
@@ -227,11 +176,12 @@ async fn a_restore_in_flight_at_the_pause_is_folded_below_the_floor_manifest() {
     );
 }
 
-/// Checks that a restore sent while the manifest that raises the floor waits
-/// at its put is validated at its turn against the new floor, so a restore
-/// of a deletion that the floor expired returns `not_deleted`.
+/// Checks that a restore sent while the fold that publishes the floor waits
+/// at its put is validated against the new floor and refused at once: a
+/// restore of a deletion that the floor expires returns `not_deleted`
+/// before the floor is published.
 #[tokio::test]
-async fn a_restore_queued_behind_the_pause_is_validated_against_the_new_floor() {
+async fn a_restore_sent_during_the_advances_fold_is_refused_against_the_new_floor() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(BlockingStore::matching(
@@ -246,8 +196,22 @@ async fn a_restore_queued_behind_the_pause_is_validated_against_the_new_floor() 
     store.block_next();
     let advance = spawn_advance(&publisher, deletion_seq);
     store.wait_until_blocked().await;
-    let queued = admit_restore(&publisher, "restore-queued", gone, deletion_seq);
-    let_the_worker_run().await;
+    let refused = bounded(
+        Duration::from_secs(10),
+        admit_restore(&publisher, "restore-during-the-fold", gone, deletion_seq),
+    )
+    .await
+    .expect("the restore is answered while the floor's put waits")
+    .expect("the restore's answer")
+    .expect_err("a restore of a deletion that the floor expires");
+    assert_eq!(refused.code(), ErrorCode::NotDeleted, "{refused:?}");
+    assert_eq!(
+        newest_manifest(store.as_ref(), &namespace_id)
+            .await
+            .retention_floor_seq,
+        CommitSeq(0),
+        "the floor isn't published yet"
+    );
     store.release();
 
     assert_eq!(
@@ -256,17 +220,14 @@ async fn a_restore_queued_behind_the_pause_is_validated_against_the_new_floor() 
             .expect("the advance"),
         deletion_seq
     );
-    let refused = queued
-        .await
-        .expect("the queued restore's answer")
-        .expect_err("a restore of a deletion that the floor expired");
-    assert_eq!(refused.code(), ErrorCode::NotDeleted, "{refused:?}");
 }
 
-/// Checks that an advance whose ordinary fold fails returns the fold's error
-/// and leaves the floor where it was.
+/// Checks that an advance whose fold fails returns the fold's error and
+/// leaves the session's floor raised: the newest manifest keeps the old
+/// floor, a restore of a deletion at the new floor returns `not_deleted`,
+/// and the session's next fold publishes the new floor.
 #[tokio::test]
-async fn a_failed_first_fold_leaves_the_floor_where_it_was() {
+async fn a_failed_fold_keeps_the_raised_floor_for_the_next_fold() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(FailStore::matching(
@@ -278,23 +239,30 @@ async fn a_failed_first_fold_leaves_the_floor_where_it_was() {
         InjectedError::PermissionDenied("segment puts refused".to_owned()),
     ));
     let (_runtime, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    let (gone, deletion_seq) = create_and_delete(&publisher, "gone").await;
 
     store.fail_all();
-    settle_advance(spawn_advance(&publisher, CommitSeq(1)), "the advance")
+    settle_advance(spawn_advance(&publisher, deletion_seq), "the advance")
         .await
-        .expect_err("the ordinary fold can't write its segments");
+        .expect_err("the fold can't write its segments");
     store.clear();
     let newest = newest_manifest(store.as_ref(), &namespace_id).await;
     assert_eq!(newest.retention_floor_seq, CommitSeq(0));
     assert_eq!(newest.head_seq, CommitSeq(0), "nothing was folded");
-    assert_eq!(
-        commit_now(&publisher, "after").await.committed_seq,
-        CommitSeq(2)
-    );
+    let refused = admit_restore(&publisher, "restore-after", gone, deletion_seq)
+        .await
+        .expect("the restore's answer")
+        .expect_err("a restore of a deletion at the session's floor");
+    assert_eq!(refused.code(), ErrorCode::NotDeleted, "{refused:?}");
+
+    fold_the_tail(&publisher).await;
+    let floor = newest_manifest(store.as_ref(), &namespace_id).await;
+    assert_eq!(floor.retention_floor_seq, deletion_seq);
+    assert_eq!(floor.head_seq, deletion_seq);
 }
 
-/// Checks that an advance whose session loses its writer epoch before the
-/// pause returns `writer_session_closed` and publishes nothing. The advance
+/// Checks that an advance whose session loses its writer epoch before its
+/// raise returns `writer_session_closed` and publishes nothing. The advance
 /// waits for the fold lock while a commit's put is written but its answer
 /// is lost, which ends the session. The same commit, sent again, opens a new
 /// session, which claims and finds the commit's receipt. The advance then
@@ -302,7 +270,7 @@ async fn a_failed_first_fold_leaves_the_floor_where_it_was() {
 /// session's claim, and an advance of the new session publishes the floor
 /// under the claim's epoch.
 #[tokio::test]
-async fn an_advance_whose_session_loses_its_epoch_before_the_pause_returns_writer_session_closed() {
+async fn an_advance_whose_session_loses_its_epoch_before_its_raise_returns_writer_session_closed() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(
@@ -360,15 +328,15 @@ async fn an_advance_whose_session_loses_its_epoch_before_the_pause_returns_write
     );
 }
 
-/// Checks that an advance whose session loses its writer epoch at the pause
-/// returns `writer_session_closed` and publishes nothing. The commit whose
-/// put was in flight at the pause was written but its answer was lost,
+/// Checks that an advance whose session loses its writer epoch while its
+/// raise waits for the commit queue returns `writer_session_closed` and
+/// publishes nothing. The commit whose put was in flight was written but its answer was lost,
 /// which ends the session. A new session claims at its open, and its claim's
 /// discovery finds the written commit, so its advance publishes the floor
 /// in a manifest that folds that commit, and the commit sent again finds
 /// its receipt.
 #[tokio::test]
-async fn an_advance_whose_session_loses_its_epoch_at_the_pause_returns_writer_session_closed() {
+async fn an_advance_whose_session_loses_its_epoch_at_its_raise_returns_writer_session_closed() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(BlockingStore::matching(
@@ -393,7 +361,7 @@ async fn an_advance_whose_session_loses_its_epoch_at_the_pause_returns_writer_se
     );
     store.wait_until_blocked().await;
     let advance = spawn_advance(&publisher, CommitSeq(1));
-    wait_until_the_lane_is_kept(&publisher).await;
+    let_the_worker_run().await;
     store.release();
 
     let refused = settle_advance(advance, "the advance")
@@ -486,7 +454,7 @@ async fn an_advance_with_nothing_to_fold_still_publishes_its_floor() {
 }
 
 /// Checks that two advances at once take turns at the fold lock: the second
-/// waits while the first folds, then folds from the manifest that the first
+/// waits while the first folds, then finds the floor that the first
 /// published, and publishes nothing.
 #[tokio::test]
 async fn two_advances_at_once_take_turns_and_the_second_publishes_nothing() {
@@ -516,8 +484,8 @@ async fn two_advances_at_once_take_turns_and_the_second_publishes_nothing() {
     assert_eq!(newest.retention_floor_seq, CommitSeq(1));
     assert_eq!(
         newest.manifest_no.0,
-        before.manifest_no.0 + 2,
-        "the first advance's fold and floor, and nothing from the second"
+        before.manifest_no.0 + 1,
+        "the first advance's fold, and nothing from the second"
     );
 }
 

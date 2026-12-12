@@ -85,8 +85,8 @@ async fn delete<S: ObjectStore>(
 }
 
 /// Checks that a session's own advance orders the session's restores around
-/// the new floor. The advance folds the tail and then publishes a manifest
-/// with the new floor, which the position follows, so a restore of a
+/// the new floor. The advance raises the session's floor and folds, which
+/// publishes a manifest with the new floor that the position follows, so a restore of a
 /// deletion at the new floor returns `not_deleted`, and one above it
 /// succeeds. The manifest with the floor contains the restore made before
 /// the advance, the advance writes no WAL object, and the session acquires no
@@ -165,12 +165,11 @@ async fn a_sessions_advance_orders_its_restores_around_the_floor() {
     .expect("a restore above the new floor");
 }
 
-/// Checks that an advance publishes its floor in its own manifest, after the
-/// fold of what arrived, and puts no WAL object: its ordinary fold publishes the tail with
-/// the old floor, and the manifest after it, with nothing more to fold, has
-/// the fold's head and the new floor.
+/// Checks that an advance publishes its floor in the manifest of its fold,
+/// which folds the tail, and puts no WAL object: one manifest after the
+/// planned one, with the tail's head and the new floor.
 #[tokio::test]
-async fn an_advance_publishes_its_floor_in_a_manifest_and_puts_no_wal_object() {
+async fn an_advance_publishes_its_floor_with_its_fold_and_puts_no_wal_object() {
     let temp_dir = tempdir().expect("tempdir");
     let store = RecordingStore::new(
         LocalFsStore::new(temp_dir.path()).expect("store"),
@@ -209,26 +208,68 @@ async fn an_advance_publishes_its_floor_in_a_manifest_and_puts_no_wal_object() {
         .recorded()
         .expect("the manifest with the floor");
     let floor = floor.manifest().payload();
-    let fold = engine
-        .namespace
-        .load_manifest_if_present(loonfs_types::ManifestNo(floor.manifest_no.0 - 1))
-        .await
-        .expect("load the ordinary fold's manifest")
-        .expect("the ordinary fold's manifest");
-    let fold = fold.payload();
-    assert_eq!(fold.manifest_no.0, planned.payload().manifest_no.0 + 1);
-    assert_eq!(fold.retention_floor_seq, CommitSeq(0));
-    assert_eq!(fold.head_seq, deletion_seq);
+    assert_eq!(floor.manifest_no.0, planned.payload().manifest_no.0 + 1);
     assert_eq!(floor.retention_floor_seq, deletion_seq);
-    assert_eq!(floor.head_seq, fold.head_seq);
-    assert_eq!(floor.folded_wal_no, fold.folded_wal_no);
-    assert_eq!(floor.runs, fold.runs, "nothing arrived to fold");
+    assert_eq!(floor.head_seq, deletion_seq, "the fold folds the tail");
+}
+
+/// Checks the floor that a session validates against before its fold
+/// publishes it: a restore of a deletion at the raised floor returns
+/// `not_deleted`, a new reader still reads the old floor, and a new session
+/// of the writer starts from the published floor, so the same restore
+/// succeeds there.
+#[tokio::test]
+async fn a_raised_floor_refuses_restores_before_a_fold_publishes_it() {
+    let temp_dir = tempdir().expect("tempdir");
+    let store = LocalFsStore::new(temp_dir.path()).expect("store");
+    let namespace_id = NamespaceId::parse("raised-floor").expect("valid namespace id");
+    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context("writer"))
+        .create()
+        .await
+        .expect("bootstrap");
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        context("writer").writer_id,
+    );
+    let (expired, expired_seq) = delete(&mut engine, "expired").await;
+    engine
+        .raise_retention_floor(expired_seq)
+        .await
+        .expect("raise the session's floor");
+
+    let error = publish(
+        &mut engine,
+        restore_deleted("restore-expired", expired, expired_seq),
+    )
+    .await
+    .expect_err("a restore at the raised floor");
+    assert_eq!(error.code(), ErrorCode::NotDeleted, "{error:?}");
+    let reader = crate::test_support::namespace_store(&store, &namespace_id)
+        .load_read_anchor(crate::test_support::observed_now())
+        .await
+        .expect("a new reader opens the namespace");
+    assert_eq!(
+        reader.current_manifest().retention_floor_seq(),
+        CommitSeq(0),
+        "a reader doesn't see the session's floor"
+    );
+
+    let mut next = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        context("writer").writer_id,
+    );
+    publish(
+        &mut next,
+        restore_deleted("restore-expired", expired, expired_seq),
+    )
+    .await
+    .expect("a new session validates against the published floor");
 }
 
 /// Checks that an advance of a session without its writer epoch acquires it
 /// first and publishes the floor in a manifest of the new epoch, and that a
-/// session that the claim displaced publishes nothing: its ordinary fold's
-/// put collides with the claim's manifests, and the advance returns
+/// session that the claim displaced publishes nothing: its fold's put
+/// collides with the claim's manifests, and the advance returns
 /// `writer_fenced`.
 #[tokio::test]
 async fn an_advance_acquires_first_or_returns_writer_fenced() {
@@ -285,8 +326,8 @@ async fn an_advance_acquires_first_or_returns_writer_fenced() {
         "the head's floor is the target"
     );
 
-    // The first session was displaced by that claim. Its ordinary fold's put
-    // collides with a manifest of the claim's epoch.
+    // The first session was displaced by that claim. Its fold's put collides
+    // with a manifest of the claim's epoch.
     let fenced = engine
         .advance_retention_floor_alone(&planned, second_seq)
         .await
@@ -373,9 +414,9 @@ async fn an_advance_above_the_head_is_refused_and_one_at_the_head_is_accepted() 
 }
 
 /// Checks that the advance's manifest has the higher of the old floor and
-/// the target: a paused step toward a target below the floor, with a
-/// commit that arrived after the ordinary fold, publishes the fold of what
-/// arrived with the old floor.
+/// the target: an advance toward a target below the floor, with a commit
+/// that arrived after the first advance, publishes the fold of that commit
+/// with the old floor.
 #[tokio::test]
 async fn the_floor_is_the_higher_of_the_old_floor_and_the_target() {
     let temp_dir = tempdir().expect("tempdir");
@@ -400,15 +441,17 @@ async fn the_floor_is_the_higher_of_the_old_floor_and_the_target() {
         .await
         .expect("the first advance");
     let (_, arrived) = delete(&mut engine, "arrived").await;
-
-    let lane = engine.publication_lane();
-    let mut guard = lane.lock().await;
-    let raised = engine
-        .raise_retention_floor(&mut guard, CommitSeq(old_floor.0 - 1))
+    let planned = engine
+        .namespace
+        .load_current_manifest()
         .await
-        .value
-        .expect("an advance toward a lower target");
-    drop(guard);
+        .expect("the planned manifest");
+
+    let raised = engine
+        .advance_retention_floor_alone(&planned, CommitSeq(old_floor.0 - 1))
+        .await
+        .expect("an advance toward a lower target")
+        .value;
     assert_eq!(raised, old_floor);
     let current = engine
         .namespace

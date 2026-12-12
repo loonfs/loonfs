@@ -805,7 +805,7 @@ async fn a_rounds_advance_publishes_its_floor_as_the_namespaces_writer() {
     assert_eq!(
         manifest_and_wal_puts(&operations, &held_id),
         (1, 0),
-        "the advance's manifest, after an ordinary fold with nothing to fold"
+        "the advance's fold, with nothing to fold, puts the manifest that raises the floor"
     );
 
     assert_eq!(server.retention_floor(&idle_id).await, idle_seq);
@@ -816,8 +816,8 @@ async fn a_rounds_advance_publishes_its_floor_as_the_namespaces_writer() {
     );
     assert_eq!(
         manifest_and_wal_puts(&operations, &idle_id),
-        (3, 1),
-        "the claim's fence and manifest, the ordinary fold of the fence, and the advance's manifest"
+        (2, 1),
+        "the claim's fence and manifest, and the fold of the fence, which raises the floor"
     );
 
     assert_eq!(server.retention_floor(&recent_id).await, recent_floor);

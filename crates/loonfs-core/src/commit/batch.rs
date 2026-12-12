@@ -446,6 +446,7 @@ mod tests {
         let view = namespace
             .load_publish_metadata_view(
                 acquired,
+                loonfs_types::CommitSeq(0),
                 crate::commit::publish_view::ViewStart::Load,
                 crate::test_support::observed_now(),
             )
@@ -528,6 +529,7 @@ mod tests {
         let mut view = namespace
             .load_publish_metadata_view(
                 acquired_writer,
+                loonfs_types::CommitSeq(0),
                 crate::commit::publish_view::ViewStart::Load,
                 crate::test_support::observed_now(),
             )

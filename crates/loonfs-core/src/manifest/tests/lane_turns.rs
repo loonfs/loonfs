@@ -163,7 +163,11 @@ async fn a_fold_publication_refuses_another_namespaces_writes() {
     let mut guard = lane.lock().await;
     let _ = other
         .namespace()
-        .publish_fold_in_turn(guard.acquired_turn(), writes, &deadline())
+        .publish_fold_in_turn(
+            guard.acquired_turn(),
+            FoldWriteOutcome::Written(writes),
+            &deadline(),
+        )
         .await;
 }
 
@@ -391,7 +395,11 @@ async fn a_fold_publishes_over_a_unit_of_its_session() {
     let lane = writer.engine.publication_lane();
     let folded = writer
         .namespace()
-        .publish_fold_in_turn(lane.lock().await.acquired_turn(), fold, &deadline())
+        .publish_fold_in_turn(
+            lane.lock().await.acquired_turn(),
+            FoldWriteOutcome::Written(fold),
+            &deadline(),
+        )
         .await
         .expect("publish the fold");
     assert_eq!(folded.response.outcome, FoldWalOutcome::Published);

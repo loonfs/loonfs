@@ -1,6 +1,6 @@
 //! Folds the visible WAL tail and publishes the next manifest number.
 
-use crate::commit::publication_lane::{LaneGuard, LaneTurn};
+use crate::commit::publication_lane::LaneTurn;
 use crate::commit::publish_view::WriterPosition;
 use crate::error::CoreError;
 use crate::error::Result;
@@ -179,16 +179,24 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ///
     /// The manifest is the turn's basis, the session's newest published
     /// manifest, with the fold's run listed after whatever runs the basis
-    /// lists, the fold's head, and the basis's floor (format spec,
-    /// "Publishing a manifest"). The session's folds run one at a time from
-    /// the session's position, and a publication of the session in between,
-    /// such as a compaction unit, a window change or the session's own
-    /// claim, doesn't change the head or the folded WAL number, so the basis
-    /// has the `folded_wal_no` that the fold started from. When another
-    /// writer folded the tail before the session's claim, the basis covers
-    /// the fold's tail, and the call publishes nothing. A basis that covers
-    /// only part of the fold's tail is bad stored state, and the call returns
-    /// `namespace_corrupt`.
+    /// lists, the fold's head, and the higher of the basis's floor and the
+    /// floor that the session validates against (format spec, "Publishing a
+    /// manifest" and "Advancing the retention floor"). A fold is the only
+    /// publication that raises the floor this way, and every fold of a
+    /// session runs under the namespace's fold lock, under which a retention
+    /// advance raises the session's floor, so a fold that publishes a raised
+    /// floor read its tail after the raise.
+    ///
+    /// The session's folds run one at a time from the session's position,
+    /// and a publication of the session in between, such as a compaction
+    /// unit, a window change or the session's own claim, doesn't change the
+    /// head or the folded WAL number, so the basis has the `folded_wal_no`
+    /// that the fold started from. When the position's manifest already
+    /// folded the tail, or another writer folded it before the session's
+    /// claim, the manifest is the basis with the floor raised, and the call
+    /// publishes nothing when that leaves the basis as it is. A basis that
+    /// covers only part of the fold's tail is bad stored state, and the call
+    /// returns `namespace_corrupt`.
     ///
     /// # Panics
     ///
@@ -197,84 +205,37 @@ impl<S: ObjectStore> NamespaceStore<S> {
     pub async fn publish_fold_in_turn(
         &self,
         turn: LaneTurn<'_>,
-        writes: Box<FoldWrites>,
+        writes: FoldWriteOutcome,
         clock: &OperationClock,
     ) -> Result<FoldedWalTail> {
-        let Some(payload) = fold_payload_over(
-            &self.namespace_id,
-            turn.basis().manifest().payload(),
-            &writes,
-        )?
-        else {
-            return Ok(FoldedWalTail::new(
-                &self.namespace_id,
-                writes.head.seq,
-                turn.basis().clone(),
-                FoldWalOutcome::AlreadyCurrent,
-            ));
+        let basis = turn.basis().manifest().payload();
+        let (folded, unchanged) = match writes {
+            FoldWriteOutcome::Written(writes) => (
+                fold_payload_over(&self.namespace_id, basis, &writes)?,
+                FoldedWalTail::new(
+                    &self.namespace_id,
+                    writes.head.seq,
+                    turn.basis().clone(),
+                    FoldWalOutcome::AlreadyCurrent,
+                ),
+            ),
+            FoldWriteOutcome::AlreadyFolded(folded) => (None, folded),
         };
+        let mut payload = folded.unwrap_or_else(|| basis.clone());
+        payload.retention_floor_seq = payload.retention_floor_seq.max(turn.retention_floor_seq());
+        if payload == *basis {
+            return Ok(unchanged);
+        }
+        let target_head_seq = unchanged.response.target_head_seq;
         let published = self
             .publish_manifest_in_turn(turn, payload, AddedSegments::WrittenUnderClock, clock)
             .await?;
         Ok(FoldedWalTail::new(
             &self.namespace_id,
-            writes.head.seq,
+            target_head_seq,
             published,
             FoldWalOutcome::Published,
         ))
-    }
-
-    /// Folds the WAL tail of `position`, a writer session's position, and
-    /// publishes that fold with `change` applied as one manifest, one
-    /// publication of the session's publication lane, while the caller keeps
-    /// `lane` and the session's commit queue, so commits are paused. It is
-    /// the fold of an operation whose last manifest has to cover every
-    /// commit written before it: a namespace deletion, which folds the whole
-    /// tail, changes nothing in the fold's manifest and then publishes its
-    /// tombstone, and a retention advance, which folds what arrived during
-    /// its ordinary fold and raises the floor in the fold's manifest (format
-    /// spec, "Deleting a namespace" and "Advancing the retention floor").
-    ///
-    /// When the tail is already folded, the manifest is the session's newest
-    /// published manifest with `change` applied, and the call publishes
-    /// nothing when `change` leaves that manifest as it is. The session's newest published manifest then
-    /// covers the position's tip. Returns the manifest that the call
-    /// published, or `None` when it published none.
-    pub(crate) async fn fold_while_paused(
-        &self,
-        position: &WriterPosition,
-        lane: &mut LaneGuard<'_>,
-        clock: &OperationClock,
-        change: impl FnOnce(&mut NamespaceManifestPayload),
-    ) -> Result<Option<Held<LoadedManifest>>> {
-        async {
-            let folded = match self.write_fold_segments(position, clock).await? {
-                FoldWriteOutcome::Written(writes) => Some(writes),
-                FoldWriteOutcome::AlreadyFolded(_) => None,
-            };
-            let turn = lane.acquired_turn();
-            let basis = turn.basis().manifest().payload();
-            let folded = match folded {
-                Some(writes) => fold_payload_over(&self.namespace_id, basis, &writes)?,
-                None => None,
-            };
-            let mut payload = folded.unwrap_or_else(|| basis.clone());
-            change(&mut payload);
-            if payload == *basis {
-                return Ok(None);
-            }
-            Ok(Some(
-                self.publish_manifest_in_turn(
-                    turn,
-                    payload,
-                    AddedSegments::WrittenUnderClock,
-                    clock,
-                )
-                .await?,
-            ))
-        }
-        .instrument(crate::phase_span!(crate::Phase::WalFold))
-        .await
     }
 
     /// Returns the manifest and the WAL tail of this namespace's head:

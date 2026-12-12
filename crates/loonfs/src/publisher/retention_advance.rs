@@ -1,8 +1,8 @@
 //! A retention floor advance through the namespace's writer session, which
 //! runs in its caller's task as admitted maintenance.
 
-use super::NamespacePublisher;
-use crate::{CommitSeq, CoreError, Error, Result};
+use super::{FoldWhen, NamespacePublisher};
+use crate::{CommitSeq, CoreError, FoldWalOutcome, Result};
 use loonfs_core::control::LoadedManifest;
 use loonfs_core::publish::{UnitBasis, UnitReport, WriterSessionStatus};
 
@@ -15,25 +15,25 @@ impl NamespacePublisher {
     /// The advance takes the namespace's fold lock and a fold permit (see
     /// [`Self::fold_turn`]), and then checks that every segment of `planned`
     /// exists, so a fold of the namespace waits for the check, and commits
-    /// don't. When the session's position already has a floor at or above
-    /// `target` once the advance has the lock, such as after another advance
-    /// that this one waited for, the advance sends no segment request and
-    /// writes nothing, and returns that floor once the session's check
-    /// confirms the position (see [`Self::run_confirmed`]). Otherwise it
-    /// folds the tail as an ordinary fold while commits continue, and then,
-    /// with the session's publication lane and its commit queue kept, folds
-    /// what arrived and publishes the advance's manifest, whose floor is the
-    /// higher of the old floor and `target` (see `FoldTurn::fold_then_pause`
-    /// and
-    /// [`NamespaceCommitEngine::raise_retention_floor`](loonfs_core::publish::NamespaceCommitEngine::raise_retention_floor)).
-    /// So a commit acknowledged before the pause, such as a restore that was
-    /// validated against the old floor, is in that manifest, and a commit
-    /// that is still queued at the pause is validated against the new floor.
+    /// don't. When the session's newest published manifest already has a
+    /// floor at or above `target` once the advance has the lock, such as
+    /// after another advance that this one waited for, the advance sends no
+    /// segment request and writes nothing, and returns that floor once the
+    /// session's check confirms the position (see [`Self::run_confirmed`]).
+    /// Otherwise it raises the floor that the session validates its commits
+    /// against (see `FoldTurn::raise_retention_floor`), which waits for the
+    /// commit in flight, and then folds (see [`Self::fold_under_turn`]),
+    /// which publishes the higher of the old floor and `target` in the
+    /// fold's manifest while commits continue. So a commit acknowledged
+    /// before the raise, such as a restore that was validated against the
+    /// old floor, is in that manifest, and a commit validated after it is
+    /// validated against the new floor.
     ///
-    /// An advance that publishes nothing, because nothing arrived and the
-    /// floor is already at or above `target`, returns the floor of the
-    /// session's newest published manifest, which the session's check
-    /// confirms first.
+    /// The advance returns the floor of the manifest that its fold
+    /// published, even when the session ended after the put, and the fold's
+    /// error when the fold failed. A fold that failed for a known reason
+    /// leaves the session's floor raised, so commits are still validated
+    /// against it, and the session's next fold publishes it.
     pub(super) async fn advance_retention_floor(
         &self,
         planned: &LoadedManifest,
@@ -61,17 +61,21 @@ impl NamespacePublisher {
             };
             if let Some(retention_floor_seq) = reached {
                 return Ok(UnitReport {
-                    value: Ok(retention_floor_seq),
+                    value: retention_floor_seq,
                     basis: UnitBasis::Session,
                 });
             }
             namespace.verify_planned_segments(planned).await?;
-            turn.fold_then_pause(async move |lane, engine| {
-                engine.raise_retention_floor(lane, target).await
+            turn.raise_retention_floor(target).await?;
+            let folded = self.fold_under_turn(FoldWhen::Always).await?;
+            Ok(UnitReport {
+                value: folded.current.manifest().retention_floor_seq(),
+                basis: match folded.response.outcome {
+                    FoldWalOutcome::Published => UnitBasis::Store,
+                    FoldWalOutcome::AlreadyCurrent => UnitBasis::Session,
+                },
             })
-            .await
         })
         .await
-        .and_then(|raised| raised.map_err(Error::from))
     }
 }

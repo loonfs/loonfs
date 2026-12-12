@@ -13,7 +13,7 @@ use loonfs_core::control::{
 use loonfs_core::limits::{fold_at_inline_bytes, FOLD_AT_WAL_BYTES, MAX_CONTENTION_ATTEMPTS};
 use loonfs_core::publish::{LaneGuard, LaneTurn, WalTailReport, WriterPosition};
 use loonfs_core::time::OperationClock;
-use loonfs_core::{BudgetPermit, FoldWriteOutcome, FoldedWalTail, Phase};
+use loonfs_core::{BudgetPermit, FoldedWalTail, Phase};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::Mutex as AsyncMutex;
@@ -343,9 +343,13 @@ impl NamespacePublisher {
     /// from (see
     /// [`NamespaceStore::publish_fold_in_turn`](loonfs_core::NamespaceStore::publish_fold_in_turn)).
     /// So the fold keeps the lane only for its put and the boundary read
-    /// after it. The lane comes after the fold lock and the fold permit, and
-    /// before the engine, which the fold locks only to load a position that
-    /// the session doesn't keep. A fold that has its permit runs to its end,
+    /// after it. A fold whose position's manifest already folded the tail
+    /// takes its turn too, because it publishes the floor that a retention
+    /// advance raised in the session when the session's newest published
+    /// manifest has a lower one (see [`FoldTurn::raise_retention_floor`]),
+    /// and otherwise publishes nothing. The lane comes after the fold lock
+    /// and the fold permit, and before the engine, which the fold locks only
+    /// to load a position that the session doesn't keep. A fold that has its permit runs to its end,
     /// so the session's stop doesn't end its wait for the lane.
     ///
     /// Under [`FoldWhen::PositionHasCommit`], the fold starts only from the
@@ -382,10 +386,6 @@ impl NamespacePublisher {
                     })
                     .await?
                 }
-            };
-            let writes = match writes {
-                FoldWriteOutcome::AlreadyFolded(folded) => return Ok(folded),
-                FoldWriteOutcome::Written(writes) => writes,
             };
             let mut lane = self.lock_lane().await;
             let turn = self.lane_turn(&mut lane)?;
@@ -576,5 +576,55 @@ impl NamespacePublisher {
         self.read_position
             .current()
             .map(|position| WriterPosition::clone(&position))
+    }
+}
+
+/// The namespace's fold lock and a fold permit, which a deletion and a
+/// retention advance keep until they end (see
+/// [`NamespacePublisher::fold_turn`]).
+pub(super) struct FoldTurn<'a> {
+    publisher: &'a NamespacePublisher,
+    _lock: tokio::sync::MutexGuard<'a, ()>,
+    _permit: BudgetPermit<'a>,
+}
+
+impl NamespacePublisher {
+    /// Takes the namespace's fold lock and then a fold permit, the first
+    /// step of a deletion and of a retention advance (format spec, "Deleting
+    /// a namespace" and "Advancing the retention floor"). The returned turn
+    /// keeps both, so no other fold of the namespace runs until the
+    /// operation ends, and commits continue. The session's stop ends the
+    /// waits for the lock and the permit with the session's refusal.
+    pub(super) async fn fold_turn(&self) -> Result<FoldTurn<'_>> {
+        let core = &self.context.runtime_core;
+        let lock = self
+            .unless_stopped(self.turns.fold.lock().instrument(phase_span!(
+                core,
+                Phase::WaitForFoldLock,
+                self.namespace_id
+            )))
+            .await?;
+        // A session that keeps no position loads it before the wait for a
+        // fold permit, because the load takes a read permit.
+        self.writer_position().await?;
+        let permit = self.unless_stopped(self.fold_permit()).await?;
+        Ok(FoldTurn {
+            publisher: self,
+            _lock: lock,
+            _permit: permit,
+        })
+    }
+}
+
+impl FoldTurn<'_> {
+    /// Raises the floor that the session validates its commits against to
+    /// `target`, under the fold lock that this turn keeps, with the engine,
+    /// the commit queue, locked for the call (see
+    /// [`NamespaceCommitEngine::raise_retention_floor`](loonfs_core::publish::NamespaceCommitEngine::raise_retention_floor)).
+    /// The session's next fold publishes the raised floor, and the turn
+    /// keeps every other fold from publishing it first.
+    pub(super) async fn raise_retention_floor(&self, target: crate::CommitSeq) -> Result<()> {
+        let mut engine = self.publisher.lock_engine().await;
+        Ok(engine.raise_retention_floor(target).await?)
     }
 }

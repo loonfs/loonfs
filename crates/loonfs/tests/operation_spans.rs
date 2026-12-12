@@ -172,19 +172,19 @@ fn a_compaction_units_manifest_put_is_in_its_compaction_span() {
     assert_eq!(units, report.compaction_units);
 }
 
-/// Checks that the manifest of a retention advance, which folds what arrived
-/// after the advance's ordinary fold and raises the floor in the same
-/// manifest, is put in a `wal_fold` phase span, as every fold's manifest is.
+/// Checks that the manifest of a retention advance, which its fold publishes
+/// with the raised floor, is put in a `wal_fold` phase span, as every fold's
+/// manifest is, even when the tail is already folded.
 #[test]
-fn a_retention_advances_paused_fold_puts_its_manifest_in_a_fold_span() {
+fn a_retention_advances_fold_puts_its_manifest_in_a_fold_span() {
     let temp_dir = tempdir().expect("tempdir");
-    let namespace_id = namespace_id("paused-fold-span");
+    let namespace_id = namespace_id("advance-fold-span");
     let (captured, _guard) = capture::capture(true);
 
     let (advanced, log) = block_on(async {
-        let base = capture::writer(temp_dir.path(), "paused-fold-span-base").await;
+        let base = capture::writer(temp_dir.path(), "advance-fold-span-base").await;
         let (writer, clock) =
-            loonfs::test_support::writer_with_offset_clock(base.object_store(), "paused-fold")
+            loonfs::test_support::writer_with_offset_clock(base.object_store(), "advance-fold")
                 .await;
         writer
             .create_namespace(&namespace_id)
@@ -198,8 +198,8 @@ fn a_retention_advances_paused_fold_puts_its_manifest_in_a_fold_span() {
             .put_file("/note", b"data")
             .await
             .expect("put file");
-        // With the tail folded, the advance's ordinary fold publishes
-        // nothing, so its one put is the manifest of the paused fold.
+        // With the tail folded, the advance's fold folds nothing, so its one
+        // put is the manifest that raises the floor.
         namespace.fold_wal().await.expect("fold");
         let _setup_log = take_log(&captured);
         let advanced = clock
@@ -217,7 +217,7 @@ fn a_retention_advances_paused_fold_puts_its_manifest_in_a_fold_span() {
     assert_eq!(puts.len(), 1, "one manifest put for the advance:\n{log}");
     assert!(
         puts[0].iter().any(|span| span["phase"] == "wal_fold"),
-        "the paused fold's manifest put is outside a fold span: {:?}",
+        "the advance's manifest put is outside a fold span: {:?}",
         puts[0]
     );
 }

@@ -20,20 +20,6 @@ fn is_tombstone_put(operation: &OperationContext<'_>) -> bool {
             .is_ok_and(|manifest| manifest.payload().status.is_deleted()))
 }
 
-/// A store that parks a retention advance's ordinary fold at the put of its
-/// manifest, whose head is 1, and its fold of what arrived at the put of its
-/// manifest, whose head is 2, each once the test arms it.
-pub(super) type TwoFoldStore = BlockingStore<BlockingStore<LocalFsStore>>;
-
-pub(super) fn two_fold_store(root: &Path) -> Arc<TwoFoldStore> {
-    Arc::new(BlockingStore::matching(
-        BlockingStore::matching(LocalFsStore::new(root).expect("store"), |operation| {
-            is_fold_at(operation, CommitSeq(2))
-        }),
-        |operation| is_fold_at(operation, CommitSeq(1)),
-    ))
-}
-
 /// Returns the session's publisher of a new namespace in `store`, in an
 /// unpaced writer runtime, whose session committed one directory at
 /// sequence 1, which is unfolded.
@@ -84,7 +70,7 @@ pub(super) async fn commit_now(publisher: &NamespacePublisher, name: &str) -> Co
 
 /// Yields until a task keeps the session's publication lane, which in these
 /// tests is a deletion's or an advance's pause.
-pub(super) async fn wait_until_the_lane_is_kept(publisher: &NamespacePublisher) {
+async fn wait_until_the_lane_is_kept(publisher: &NamespacePublisher) {
     bounded(Duration::from_secs(10), async {
         loop {
             let kept = {

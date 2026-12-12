@@ -13,12 +13,13 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::NamespaceStatus;
 use loonfs_types::options::DeleteNamespaceOptions;
 use loonfs_types::DeleteNamespaceResponse;
+use tracing::Instrument;
 
 impl<S: ObjectStore> NamespaceStore<S> {
     /// Publishes the namespace's tombstone from `position`, a writer
     /// session's position whose head the caller checked against the
     /// request's expected head, after a fold of the position's WAL tail (see
-    /// [`Self::fold_while_paused`]).
+    /// [`Self::write_fold_segments`] and [`Self::publish_fold_in_turn`]).
     ///
     /// The caller keeps `lane`, the publication lane of the session, and the
     /// session's commit queue for this whole step, so the head is exact, the
@@ -35,8 +36,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
         // The deletion's whole run is bounded by the publication budget, so
         // a deletion past it writes nothing.
         clock.ensure_metadata_publication_budget(&self.namespace_id)?;
-        self.fold_while_paused(&position, lane, clock, |_| {})
-            .await?;
+        async {
+            let writes = self.write_fold_segments(&position, clock).await?;
+            self.publish_fold_in_turn(lane.acquired_turn(), writes, clock)
+                .await
+        }
+        .instrument(crate::phase_span!(crate::Phase::WalFold))
+        .await?;
         let turn = lane.acquired_turn();
         let payload = turn
             .basis()

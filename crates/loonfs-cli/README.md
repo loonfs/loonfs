@@ -469,9 +469,8 @@ Maintenance
     under the window comes due, run the command with --window then. An
     embedded advance runs as the
     namespace's writer, so it claims the namespace first and fences a
-    server's session for it. The new floor is recorded in a manifest
-    after a fold, and commits pause only for the fold of the commits that
-    arrived during that fold.
+    server's session for it. The new floor is recorded in the manifest
+    of a fold, and commits continue while the fold runs.
 
   loonfs maintenance retention window (--retention-window-ms <ms> | --clear)
     Set or clear the namespace's retention window. An advance under the

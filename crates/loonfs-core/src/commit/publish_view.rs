@@ -18,11 +18,16 @@ use crate::time::Observation;
 use crate::wal::ProjectedWalTail;
 use crate::Permits;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::CommitId;
+use loonfs_types::{CommitId, CommitSeq};
 use std::sync::Arc;
 
 pub(crate) struct PublishMetadataView<'a, S: ObjectStore + ?Sized> {
     pub(super) acquired_writer: AcquiredWriter,
+    /// The floor that the batch validates against: the session's floor,
+    /// which can be above the manifest's while a retention advance waits for
+    /// the session's next fold to publish it (see
+    /// [`MetadataView::with_retention_floor`]).
+    retention_floor_seq: CommitSeq,
     /// Where each content write that the batch's planning sends takes its
     /// permit.
     content_write_permits: &'a Permits,
@@ -114,12 +119,15 @@ impl<S: ObjectStore + ?Sized> PublishMetadataView<'_, S> {
         ContentWrites::new(self.store(), self.content_write_permits, self.head())
     }
 
+    /// Returns the view that the batch validates against, at the view's
+    /// head, with the session's floor.
     pub(crate) fn metadata_view(&self) -> MetadataView<'_, '_, S> {
         MetadataView::over_loaded_basis(
             &self.manifest_segments,
             &self.position.tail,
             self.head().seq,
         )
+        .with_retention_floor(self.retention_floor_seq)
     }
 
     pub(crate) fn wal_tail(&self) -> &ProjectedWalTail {
@@ -294,10 +302,13 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// boundary (see `load_held_manifest`) starts from the writer's load
     /// instead, as a session without a position does, from the namespace's
     /// current state in the store, found by a discovery that began after
-    /// `attempt`, an observation that the caller read before the call.
+    /// `attempt`, an observation that the caller read before the call. The
+    /// view validates against `retention_floor_seq`, the session's floor,
+    /// where it is above the manifest's.
     pub(crate) async fn load_publish_metadata_view(
         &self,
         acquired_writer: AcquiredWriter,
+        retention_floor_seq: CommitSeq,
         start: ViewStart,
         attempt: Observation,
     ) -> Result<PublishMetadataView<'_, S>> {
@@ -339,6 +350,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         );
         Ok(PublishMetadataView {
             acquired_writer,
+            retention_floor_seq,
             content_write_permits: &self.content_writes,
             inline_content_threshold_bytes: self.inline_content_threshold_bytes,
             tail_discovered,

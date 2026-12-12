@@ -389,9 +389,9 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
     ///
     /// The advance plans the floor from the current manifest's floor, and
     /// returns that floor when the floor would not move. Otherwise, the
-    /// session checks the segments of the manifest it planned from, folds
-    /// the WAL tail as an ordinary fold, and then publishes the manifest of
-    /// the fold of what arrived with the raised floor (see
+    /// session checks the segments of the manifest it planned from,
+    /// raises the session's floor, and folds the WAL tail, which publishes
+    /// the raised floor (see
     /// [`NamespaceCommitEngine::advance_retention_floor_alone`](crate::publish::NamespaceCommitEngine::advance_retention_floor_alone)).
     pub async fn advance_retention_floor(
         &self,

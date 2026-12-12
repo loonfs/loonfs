@@ -60,20 +60,34 @@ impl PositionState {
         start: UnitStart,
     ) -> Result<LoadedPublishView<'a, S>> {
         let attempt = clock.observe();
-        let (acquired_writer, start) = match start {
-            UnitStart::Kept(acquired_writer) => {
+        let (acquired_writer, retention_floor_seq, start) = match start {
+            UnitStart::Kept {
+                writer,
+                retention_floor_seq,
+            } => {
                 let start = match self.current.take() {
                     Some(position) => ViewStart::Position(Box::new(position)),
                     None => ViewStart::Load,
                 };
-                (acquired_writer, start)
+                (writer, retention_floor_seq, start)
             }
             UnitStart::Acquired(acquisition) => {
-                (acquisition.writer, ViewStart::Anchor(acquisition.anchor))
+                let retention_floor_seq =
+                    acquisition.anchor.current_manifest().retention_floor_seq();
+                (
+                    acquisition.writer,
+                    retention_floor_seq,
+                    ViewStart::Anchor(acquisition.anchor),
+                )
             }
         };
         let loaded = namespace
-            .load_publish_metadata_view(acquired_writer, start, attempt.clone())
+            .load_publish_metadata_view(
+                acquired_writer,
+                retention_floor_seq,
+                start,
+                attempt.clone(),
+            )
             .await;
         let view = match loaded {
             Ok(view) => view,

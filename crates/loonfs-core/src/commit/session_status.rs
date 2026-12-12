@@ -11,6 +11,7 @@ use crate::error::CoreError;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
 use crate::namespace::writer_epoch::AcquiredWriter;
+use loonfs_types::CommitSeq;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// One writer session's status with its newest published manifest, which
@@ -178,12 +179,30 @@ impl LockedWriterSessionStatus<'_> {
 
     /// Starts the writer epoch `writer`, which the session acquired, with
     /// `claimed`, the claim's manifest, as the session's newest published
-    /// manifest.
+    /// manifest, and the claim's floor as the floor that the session
+    /// validates against.
     pub(crate) fn acquire(&mut self, writer: AcquiredWriter, claimed: Held<LoadedManifest>) {
+        let retention_floor_seq = claimed.manifest().retention_floor_seq();
         self.set(WriterSessionStatus::Acquired {
             writer,
             published: claimed,
+            retention_floor_seq,
         });
+    }
+
+    /// Raises the floor that the session validates against to `target`,
+    /// when `target` is above it (see
+    /// [`NamespaceCommitEngine::raise_retention_floor`](crate::publish::NamespaceCommitEngine::raise_retention_floor)).
+    /// A session without its writer epoch keeps no floor, and its next fold
+    /// returns its refusal.
+    pub(crate) fn raise_retention_floor(&mut self, target: CommitSeq) {
+        if let WriterSessionStatus::Acquired {
+            retention_floor_seq,
+            ..
+        } = &mut *self.status
+        {
+            *retention_floor_seq = (*retention_floor_seq).max(target);
+        }
     }
 
     /// Records `published`, a manifest that the session's runtime published
@@ -193,6 +212,9 @@ impl LockedWriterSessionStatus<'_> {
     /// its epoch records nothing, because a known outcome of one put never
     /// restores an epoch that an unknown outcome of another put ended.
     ///
+    /// The floor that the session validates against stays at least the
+    /// recorded manifest's floor.
+    ///
     /// A tombstone ends the namespace, so recording one sets the session's
     /// status to [`WriterSessionStatus::NamespaceGone`]. So no later
     /// publication of the session builds on the tombstone. Every unit that
@@ -201,6 +223,7 @@ impl LockedWriterSessionStatus<'_> {
     pub(crate) fn record(&mut self, published: &Held<LoadedManifest>) {
         let WriterSessionStatus::Acquired {
             published: recorded,
+            retention_floor_seq,
             ..
         } = &mut *self.status
         else {
@@ -210,6 +233,8 @@ impl LockedWriterSessionStatus<'_> {
             self.set(WriterSessionStatus::NamespaceGone);
             return;
         }
+        *retention_floor_seq =
+            (*retention_floor_seq).max(published.manifest().retention_floor_seq());
         if recorded.manifest_no() >= published.manifest_no() {
             recorded.merge(published);
         } else {
@@ -228,6 +253,7 @@ impl LockedWriterSessionStatus<'_> {
         let WriterSessionStatus::Acquired {
             writer,
             published: recorded,
+            ..
         } = &*self.status
         else {
             return FollowOutcome::Dropped;

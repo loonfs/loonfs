@@ -5,7 +5,7 @@
 use super::publication_lane::{LaneGuard, PublicationLane};
 use super::publish_view::WriterPosition;
 use super::session_status::{KeptPosition, LockedWriterSessionStatus, ReplacedPositions};
-use super::unit_report::{UnitBasis, UnitReport};
+use super::unit_report::UnitBasis;
 use crate::error::{CoreError, Result, WriterFence};
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::held::Held;
@@ -32,7 +32,8 @@ pub struct NamespaceCommitEnginePublishOutcome {
     /// scheduling, or `None` when it loaded no projection.
     pub wal_tail: Option<WalTailReport>,
     /// What the results rest on, which says whether the session confirms
-    /// its position before it returns them (see [`UnitReport`]).
+    /// its position before it returns them (see
+    /// [`UnitReport`](super::unit_report::UnitReport)).
     pub basis: UnitBasis,
 }
 
@@ -88,6 +89,13 @@ pub enum WriterSessionStatus {
         /// the claim's or a later one, which every copy of the session's
         /// position follows (see [`SharedWriterSessionStatus::follow`](crate::commit::session_status::SharedWriterSessionStatus::follow)).
         published: Held<LoadedManifest>,
+        /// The floor that the session validates its commits against (format
+        /// spec, "Advancing the retention floor"). It starts at the claim's
+        /// floor, is at least the floor of `published`, and never falls
+        /// during the session. A retention advance raises it under the
+        /// namespace's fold lock, and the session's next fold publishes it.
+        /// Readers never see it, and it ends with the session.
+        retention_floor_seq: CommitSeq,
     },
     /// A put of either of the session's queues had an unknown outcome, which
     /// ended the session's epoch (format spec, "Failed and unknown
@@ -105,17 +113,6 @@ pub enum WriterSessionStatus {
     /// `namespace_deleted` without a request to the store, and a runtime
     /// that keeps sessions open reads this record to end the session.
     NamespaceGone,
-}
-
-impl WriterSessionStatus {
-    /// Returns the session's writer epoch and its newest published manifest,
-    /// or `None` when the session doesn't have its epoch.
-    pub(crate) fn acquired(&self) -> Option<(&AcquiredWriter, &Held<LoadedManifest>)> {
-        match self {
-            Self::Acquired { writer, published } => Some((writer, published)),
-            _ => None,
-        }
-    }
 }
 
 /// A writer session for one namespace: it publishes batches of candidates
@@ -226,16 +223,24 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         self.position.current.stored().cloned()
     }
 
-    /// Returns the writer epoch that the session's units and publications
-    /// run under. A fenced session returns `writer_fenced`, a session whose
-    /// namespace is gone returns `namespace_deleted`, and a session whose
-    /// epoch ended returns `writer_session_closed`, each without a request
-    /// to the store. A session claims before its first unit (see
-    /// [`Self::claim`]), so a session that hasn't claimed starts none, and
-    /// returns `writer_session_closed` too.
-    fn writer(&self) -> Result<AcquiredWriter> {
+    /// Returns the start of a unit of the session: the writer epoch that the
+    /// session's units and publications run under, with the floor that the
+    /// session validates against. A fenced session returns `writer_fenced`,
+    /// a session whose namespace is gone returns `namespace_deleted`, and a
+    /// session whose epoch ended returns `writer_session_closed`, each
+    /// without a request to the store. A session claims before its first
+    /// unit (see [`Self::claim`]), so a session that hasn't claimed starts
+    /// none, and returns `writer_session_closed` too.
+    fn kept_start(&self) -> Result<UnitStart> {
         match &*self.position.lock_session() {
-            WriterSessionStatus::Acquired { writer, .. } => Ok(writer.clone()),
+            WriterSessionStatus::Acquired {
+                writer,
+                retention_floor_seq,
+                ..
+            } => Ok(UnitStart::Kept {
+                writer: writer.clone(),
+                retention_floor_seq: *retention_floor_seq,
+            }),
             WriterSessionStatus::Fenced(fence) => Err(CoreError::WriterFenced(fence.clone())),
             WriterSessionStatus::NamespaceGone => Err(CoreError::NamespaceDeleted {
                 namespace_id: self.namespace.namespace_id.clone(),
@@ -301,8 +306,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// fold or a compaction unit, starts from a position that this stored,
     /// so it publishes only while the session has its epoch.
     pub async fn load_position(&mut self) -> Result<WriterPosition> {
-        let writer = self.writer()?;
-        self.load_from(UnitStart::Kept(writer)).await
+        let start = self.kept_start()?;
+        self.load_from(start).await
     }
 
     /// Loads the session's position from `start` and keeps it (see
@@ -323,53 +328,32 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         Ok(held)
     }
 
-    /// Raises the retention floor to `target` in the manifest of the fold of
-    /// what arrived, the last step of a retention advance (format spec,
-    /// "Advancing the retention floor").
+    /// Raises the floor that this session validates its commits against to
+    /// `target`, the step of a retention advance before its fold (format
+    /// spec, "Advancing the retention floor"). Every commit that the session
+    /// validates after the call is validated against the raised floor, and
+    /// the session's next fold publishes it (see
+    /// [`NamespaceStore::publish_fold_in_turn`]).
     ///
-    /// The caller keeps `lane`, the session's publication lane, and the
-    /// engine for this whole step, after the advance's ordinary fold (see
-    /// the runtime's `fold_then_pause`), so the WAL put in flight is settled
-    /// and no commit is written until the step ends. The step loads the
-    /// session's position (see [`Self::load_position`]), and then publishes
-    /// one manifest that includes the
-    /// fold of the position's tail and whose floor is the higher of the old
-    /// floor and `target` (see [`NamespaceStore::raise_retention_floor`]).
-    /// Every commit after the step is validated against that floor, because
-    /// the position follows the manifest.
+    /// The caller keeps the namespace's fold lock and the engine. The engine
+    /// is the commit queue, so the unit in flight has settled its WAL put,
+    /// and every commit validated against the lower floor is in the position
+    /// that the next fold reads. The fold lock keeps a fold that read its
+    /// tail before the call from publishing the raised floor. The runtime
+    /// takes both through its fold turn.
     ///
-    /// The value is the floor of the session's newest published manifest. A
-    /// step that publishes nothing, because nothing arrived and the floor is
-    /// already at or above `target`, is computed from the session's own
-    /// state ([`UnitBasis::Session`]), so the session confirms its position
-    /// before it returns the floor. A `target` above the position's head
-    /// returns `invalid_request` and writes nothing.
-    pub async fn raise_retention_floor(
-        &mut self,
-        lane: &mut LaneGuard<'_>,
-        target: CommitSeq,
-    ) -> UnitReport<Result<CommitSeq>> {
-        let clock = self.namespace.start_clock();
-        let raised = async {
-            let position = self.load_position().await?;
-            self.namespace
-                .raise_retention_floor(&position, lane, target, &clock)
-                .await
+    /// The call loads the session's position (see [`Self::load_position`]),
+    /// and a `target` above the position's head returns `invalid_request`
+    /// and changes nothing, because readers refuse a manifest whose floor is
+    /// above its head. A target at or below the session's floor changes
+    /// nothing. The call sends no request when the engine keeps its position.
+    pub async fn raise_retention_floor(&mut self, target: CommitSeq) -> Result<()> {
+        let head_seq = self.load_position().await?.read_basis().head().seq;
+        if target > head_seq {
+            return Err(CoreError::InvalidRetentionTarget { target, head_seq });
         }
-        .await;
-        match raised {
-            Ok(report) => UnitReport {
-                value: Ok(report.value),
-                basis: report.basis,
-            },
-            // An error needs no check of the position. A target above the
-            // head depends only on the caller's argument and on the position
-            // that the session loaded with both queues kept.
-            Err(error) => {
-                self.position.record_session_error(&error);
-                UnitReport::from_store(Err(error))
-            }
-        }
+        self.position.lock_session().raise_retention_floor(target);
+        Ok(())
     }
 
     /// Publishes `candidates` as one batch. Retries share
@@ -393,8 +377,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
                 basis: UnitBasis::Store,
             };
         }
-        let start = match self.writer() {
-            Ok(writer) => UnitStart::Kept(writer),
+        let start = match self.kept_start() {
+            Ok(start) => start,
             Err(error) => return failed_publication(candidates.len(), error),
         };
         let Self {
@@ -418,8 +402,12 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
 #[derive(Debug)]
 enum UnitStart {
     /// The session has this writer epoch, and the unit starts from the
-    /// session's position or from the writer's load.
-    Kept(AcquiredWriter),
+    /// session's position or from the writer's load, and validates against
+    /// the session's floor.
+    Kept {
+        writer: AcquiredWriter,
+        retention_floor_seq: CommitSeq,
+    },
     /// The session's claim, whose position starts from the acquisition's
     /// discovery.
     Acquired(WriterAcquisition),
