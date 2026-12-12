@@ -3,20 +3,24 @@
 //! the segments again.
 
 use super::durable_cache::ParentNameCacheKey;
+use super::view_revisions::LayoutHead;
 use super::{DirentryBindingRecord, InodeRecord, RevisionRecord, SubtreeTombstoneRecord};
 use crate::heap_bytes::HeapBytes;
 use crate::limits::MAX_LOADED_ROWS_BYTES;
 use loonfs_types::format::control::ManifestRef;
 use loonfs_types::format::manifest::NamespaceManifestEnvelope;
-use loonfs_types::InodeId;
+use loonfs_types::{ContentId, InodeId};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::mem::size_of;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// The answers that one request's lookups found in the segments of one
-/// manifest, for the five lookups that resolution makes. An answer that
-/// found no row is an answer too.
+/// manifest.
+///
+/// The answers are for the five lookups that resolution makes, and for the
+/// head of each chain that the request appends to. An answer can be empty,
+/// when the manifest has no row for the key.
 ///
 /// A request starts with no answers, so its rows match no manifest. The
 /// caller's load fills them, through one view of one manifest, before the
@@ -49,6 +53,7 @@ pub(super) struct ManifestAnswers {
     pub(super) binds_for_child: HashMap<InodeId, Vec<DirentryBindingRecord>>,
     pub(super) tombstones_for_root: HashMap<InodeId, Option<SubtreeTombstoneRecord>>,
     pub(super) revisions: HashMap<InodeId, Option<RevisionRecord>>,
+    pub(super) layout_heads: HashMap<ContentId, Option<LayoutHead>>,
 }
 
 /// Picks the answers of one lookup.
@@ -122,6 +127,7 @@ impl ManifestAnswers {
             binds_for_child: HashMap::new(),
             tombstones_for_root: HashMap::new(),
             revisions: HashMap::new(),
+            layout_heads: HashMap::new(),
         }
     }
 }
