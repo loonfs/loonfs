@@ -38,17 +38,21 @@ impl NamespacePublisher {
         let remaining_ms = oldest_enqueued_at
             .saturating_add(self.context.admission.write_stop_wait_budget_ms())
             .saturating_sub(started_at_ms);
-        tokio::select! {
-            _ = fold_published.changed() => {}
-            () = wait_for_fold_task_exit(fold_task) => {}
-            () = sleep_ms(remaining_ms) => {}
-        }
+        let woken = tokio::select! {
+            changed = fold_published.changed() => changed.is_ok(),
+            () = wait_for_fold_task_exit(fold_task) => false,
+            () = sleep_ms(remaining_ms) => false,
+        };
         self.context
             .runtime_core
             .instruments()
             .publisher
             .write_stop_wait_duration(self.elapsed_ms_since(started_at_ms));
-        self.end_write_stop_wait();
+        // A fold that published since the publish freed room, so a stop that
+        // the engine found before it is no reason to refuse a commit, even
+        // when the wait ended at its deadline.
+        let published = woken || fold_published.has_changed().unwrap_or(false);
+        self.end_write_stop_wait(published);
     }
 
     /// Records each queued commit that waited at the write stop for the first
@@ -57,8 +61,10 @@ impl NamespacePublisher {
     /// write-stop wait, measured from when it entered the queue.
     ///
     /// A commit queued behind those publishes next, so the engine examines
-    /// it before it can be refused.
-    pub(super) fn end_write_stop_wait(&self) {
+    /// it before it can be refused. When a fold `published` after the
+    /// engine's refusals, no commit is refused: the worker publishes them
+    /// again, and the engine examines them against the fold's manifest.
+    pub(super) fn end_write_stop_wait(&self, published: bool) {
         let budget_ms = self.context.admission.write_stop_wait_budget_ms();
         let now_ms = self.context.runtime_core.timer().monotonic_now_ms();
         let mut first_waits = 0;
@@ -74,7 +80,7 @@ impl NamespacePublisher {
                     }
                     let past = elapsed_ms_from(candidate.enqueued_at, now_ms) >= budget_ms;
                     match &candidate.write_stop_reason {
-                        Some(reason) if past => {
+                        Some(reason) if past && !published => {
                             refused.push(candidate.request.clone());
                             reasons.push(reason.clone());
                             false

@@ -14,24 +14,10 @@ pub(super) fn is_commit_put(operation: &OperationContext<'_>) -> bool {
 }
 
 /// Whether `operation` is the put of a tombstone.
-fn is_tombstone_put(operation: &OperationContext<'_>) -> bool {
+pub(super) fn is_tombstone_put(operation: &OperationContext<'_>) -> bool {
     matches!(operation.kind(), OperationKind::Put { bytes, mode: PutMode::CreateIfAbsent }
         if loonfs_types::format::manifest::decode_namespace_manifest_json(bytes)
             .is_ok_and(|manifest| manifest.payload().status.is_deleted()))
-}
-
-/// A store that parks a retention advance's ordinary fold at the put of its
-/// manifest, whose head is 1, and its fold of what arrived at the put of its
-/// manifest, whose head is 2, each once the test arms it.
-pub(super) type TwoFoldStore = BlockingStore<BlockingStore<LocalFsStore>>;
-
-pub(super) fn two_fold_store(root: &Path) -> Arc<TwoFoldStore> {
-    Arc::new(BlockingStore::matching(
-        BlockingStore::matching(LocalFsStore::new(root).expect("store"), |operation| {
-            is_fold_at(operation, CommitSeq(2))
-        }),
-        |operation| is_fold_at(operation, CommitSeq(1)),
-    ))
 }
 
 /// Returns the session's publisher of a new namespace in `store`, in an
@@ -101,12 +87,17 @@ pub(super) async fn wait_until_the_lane_is_kept(publisher: &NamespacePublisher) 
     .expect("the deletion keeps the lane");
 }
 
-/// Yields many times, so the session's worker would acknowledge a commit
-/// that it could publish.
-pub(super) async fn let_the_worker_run() {
-    for _ in 0..1_000 {
-        tokio::task::yield_now().await;
-    }
+/// Waits until the session's worker has taken every queued commit, so the
+/// worker would acknowledge a commit that it could publish as soon as it
+/// has the engine.
+async fn wait_until_the_worker_takes_the_queue(publisher: &NamespacePublisher) {
+    bounded(Duration::from_secs(10), async {
+        while queued_candidates(&publisher_state(publisher)) > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the worker takes the queued commits");
 }
 
 /// Returns the payload of the namespace's newest manifest.
@@ -143,7 +134,7 @@ async fn a_deletion_pauses_commits_for_its_fold() {
         &namespace_id,
         create_directory_request("during-the-fold", "during-the-fold"),
     );
-    let_the_worker_run().await;
+    wait_until_the_worker_takes_the_queue(&publisher).await;
     assert_matches!(
         paused.try_recv(),
         Err(oneshot::error::TryRecvError::Empty),
@@ -619,25 +610,33 @@ async fn an_initializing_namespace_is_deleted_without_a_session() {
 
 /// Checks that a deletion with a stale expected head, on a new session of a
 /// namespace that another runtime's session committed to, returns
-/// `stale_head` without a fold: the refusal reports the epoch of the open's
-/// claim, which the session's check confirms.
+/// `stale_head` without a put: the session keeps the writer epoch of the
+/// open's claim, which the session's check confirms.
 #[tokio::test]
 async fn a_stale_deletion_on_a_new_session_returns_stale_head_without_a_fold() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
     let (_seeded, _publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
     let writer = test_writer(store.clone() as SharedStore).await;
     let namespace = writer.open_namespace(&namespace_id).await.expect("open");
-    assert!(
-        matches!(
-            *namespace.session().publisher.lane.session_status().lock(),
-            WriterSessionStatus::Acquired { .. }
-        ),
+    let claimed = newest_manifest(store.as_ref(), &namespace_id).await;
+    let session_epoch = || match &*namespace.session().publisher.lane.session_status().lock() {
+        WriterSessionStatus::Acquired { published, .. } => {
+            Some(published.manifest().payload().writer_epoch)
+        }
+        _ => None,
+    };
+    assert_eq!(
+        session_epoch(),
+        Some(claimed.writer_epoch),
         "the open claims"
     );
-    let before = newest_manifest(store.as_ref(), &namespace_id).await;
 
+    store.reset();
     let refused = namespace
         .delete_with_options(&DeleteNamespaceOptions {
             expected_head_seq: Some(CommitSeq(5)),
@@ -645,18 +644,71 @@ async fn a_stale_deletion_on_a_new_session_returns_stale_head_without_a_fold() {
         .await
         .expect_err("the head is 1");
     assert_eq!(refused.code(), ErrorCode::StaleHead);
+    assert_eq!(store.counts().puts, 0, "the refusal writes nothing");
     assert_eq!(
-        newest_manifest(store.as_ref(), &namespace_id).await,
-        before,
-        "the refusal publishes nothing"
+        session_epoch(),
+        Some(claimed.writer_epoch),
+        "the session keeps the epoch of the open's claim"
     );
     writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a tombstone put that fails with a known outcome returns its
+/// error, leaves the namespace active and ends the pause: a commit sent
+/// while the put is in flight is unanswered until the put fails, and is
+/// then committed above the deletion's fold.
+#[tokio::test]
+async fn a_failed_tombstone_put_lets_the_queued_commit_proceed() {
+    let directory = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("namespace");
+    let store = Arc::new(BlockingStore::matching(
+        FailStore::matching(
+            LocalFsStore::new(directory.path()).expect("store"),
+            is_tombstone_put,
+            InjectedError::PermissionDenied("tombstone put refused".to_owned()),
+        ),
+        is_tombstone_put,
+    ));
+    let (_seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+
+    store.block_next();
+    store.inner().fail_next(1);
+    let delete = spawn_delete(&publisher, DeleteNamespaceOptions::default());
+    store.wait_until_blocked().await;
+    let mut queued = admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("queued", "queued"),
+    );
+    wait_until_the_worker_takes_the_queue(&publisher).await;
+    assert_matches!(
+        queued.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty),
+        "no commit is answered while the tombstone's put is in flight"
+    );
+    store.release();
+
+    let failed = settle_delete(delete, "the deletion")
+        .await
+        .expect_err("the tombstone's put is refused");
+    assert_ne!(failed.code(), ErrorCode::NamespaceDeleted);
+    let newest = newest_manifest(store.as_ref(), &namespace_id).await;
+    assert!(newest.status.is_active());
+    assert_eq!(
+        newest.head_seq,
+        CommitSeq(1),
+        "the deletion's fold published"
+    );
+    assert_eq!(
+        recv_commit(queued, "queued").await.committed_seq,
+        CommitSeq(2)
+    );
 }
 
 /// Checks that work still queued after a deletion returns
 /// `namespace_deleted` at its start without a request to the store: a
 /// commit sent while the tombstone's put is in flight waits for the pause,
-/// and the store sees no request after the tombstone's put and the boundary
+/// unanswered until the put settles, and the store sees no request after the tombstone's put and the boundary
 /// read that settles it.
 #[tokio::test]
 async fn work_queued_after_a_deletion_returns_namespace_deleted_without_a_request() {
@@ -680,7 +732,13 @@ async fn work_queued_after_a_deletion_returns_namespace_deleted_without_a_reques
         &namespace_id,
         create_directory_request("queued", "queued"),
     );
-    let_the_worker_run().await;
+    wait_until_the_worker_takes_the_queue(&publisher).await;
+    let mut queued = queued;
+    assert_matches!(
+        queued.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty),
+        "no commit is answered while the tombstone's put is in flight"
+    );
     store.inner().release();
 
     settle_delete(delete, "the deletion")

@@ -2,8 +2,9 @@
 //! that a fold serves, and the locks that keep a namespace's folds apart and
 //! its compaction units apart.
 
+use super::position::PositionLocks;
 use super::worker::elapsed_ms_from;
-use super::NamespacePublisher;
+use super::{KeptLane, LockedEngine, NamespacePublisher};
 use crate::runtime_core::RuntimeCore;
 use crate::trace::phase_span;
 use crate::{CoreError, Error, FoldDue, FoldWalOutcome, Result};
@@ -230,7 +231,10 @@ impl NamespacePublisher {
     ///
     /// Every fold of a namespace in this runtime runs here, as a fold of the
     /// namespace's writer session, with the session's fold lock, so a fold
-    /// waits for a fold in progress instead of folding the same tail. Under
+    /// waits for a fold in progress instead of folding the same tail, except
+    /// the folds of a deletion and a retention advance, which keep a fold
+    /// turn and fold under it (see [`Self::fold_turn`] and
+    /// [`Self::fold_under_turn`]). Under
     /// [`FoldWhen::Always`], a fold that took its input after the call
     /// arrived serves the call. A fenced session returns `writer_fenced`
     /// before it checks anything.
@@ -286,7 +290,7 @@ impl NamespacePublisher {
         let _permit = self
             .wait_unless_refused(when_stopped, self.fold_permit())
             .await?;
-        self.fold_under_turn(when)
+        self.fold_under_turn(when, PositionLocks::Taken)
             .await
             .map(|folded| NamespaceFold::Folded(Box::new(folded)))
     }
@@ -333,10 +337,11 @@ impl NamespacePublisher {
 
     /// Folds the tail from the session's position, with the fold lock and
     /// the fold permit that the caller has. Every fold of the session runs
-    /// here.
+    /// here, the fold of a deletion too.
     ///
-    /// The fold writes its content objects and segments from the session's
-    /// position before it takes the session's publication lane (see
+    /// Under [`PositionLocks::Taken`], the fold writes its content objects
+    /// and segments from the session's position before it takes the
+    /// session's publication lane (see
     /// [`NamespaceStore::write_fold_segments`](loonfs_core::NamespaceStore::write_fold_segments)),
     /// and then publishes them in one turn of the lane, over the session's
     /// newest published manifest, which has the head that the fold started
@@ -346,13 +351,26 @@ impl NamespacePublisher {
     /// after it. The lane comes after the fold lock and the fold permit, and
     /// before the engine, which the fold locks only to load a position that
     /// the session doesn't keep. A fold that has its permit runs to its end,
-    /// so the session's stop doesn't end its wait for the lane.
+    /// so the session's stop doesn't end its wait for the lane. Under
+    /// [`PositionLocks::Paused`], a deletion's pause, the caller keeps the
+    /// lane and the engine for the whole fold, so the fold starts from the
+    /// engine's position, which is exact, and commits wait for it.
+    ///
+    /// Either way a position found replaced is settled (see
+    /// [`Self::run_from_position_under`]), the fold's duration is recorded,
+    /// and a fold that publishes wakes the commits that wait at the write
+    /// stop when it records its manifest, before the caller releases the
+    /// lane or the engine.
     ///
     /// Under [`FoldWhen::PositionHasCommit`], the fold starts only from the
     /// position that the session keeps, and returns the session's refusal of
     /// new work (see [`Self::stopped_refusal`]) when the session keeps none,
     /// so it loads no position.
-    pub(super) async fn fold_under_turn(&self, when: FoldWhen) -> Result<FoldedWalTail> {
+    pub(super) async fn fold_under_turn<'p>(
+        &'p self,
+        when: FoldWhen,
+        mut locks: PositionLocks<'_, 'p>,
+    ) -> Result<FoldedWalTail> {
         let core = &self.context.runtime_core;
         let namespace_id = &self.namespace_id;
         let round = self.turns.start_round();
@@ -376,7 +394,7 @@ impl NamespacePublisher {
                     namespace.write_fold_segments(&position, &clock).await?
                 }
                 FoldWhen::Always | FoldWhen::Due { .. } => {
-                    self.run_from_position(|position| {
+                    self.run_from_position_under(&mut locks, |position| {
                         let (namespace, clock) = (&namespace, &clock);
                         async move { namespace.write_fold_segments(&position, clock).await }
                     })
@@ -387,8 +405,15 @@ impl NamespacePublisher {
                 FoldWriteOutcome::AlreadyFolded(folded) => return Ok(folded),
                 FoldWriteOutcome::Written(writes) => writes,
             };
-            let mut lane = self.lock_lane().await;
-            let turn = self.lane_turn(&mut lane)?;
+            let mut taken;
+            let lane = match locks {
+                PositionLocks::Taken => {
+                    taken = self.lock_lane().await;
+                    &mut taken
+                }
+                PositionLocks::Paused(paused) => &mut paused.lane,
+            };
+            let turn = self.lane_turn(lane)?;
             Ok(namespace.publish_fold_in_turn(turn, writes, &clock).await?)
         }
         .instrument(fold_span.clone())
@@ -479,7 +504,10 @@ impl NamespacePublisher {
         // fold permit, because the load takes a read permit.
         self.writer_position().await?;
         let _permit = self.unless_stopped(self.fold_permit()).await?;
-        Ok(self.fold_under_turn(FoldWhen::Always).await?.current)
+        Ok(self
+            .fold_under_turn(FoldWhen::Always, PositionLocks::Taken)
+            .await?
+            .current)
     }
 
     /// Returns what a fold under `when` reports without folding, or `None`
@@ -576,5 +604,63 @@ impl NamespacePublisher {
         self.read_position
             .current()
             .map(|position| WriterPosition::clone(&position))
+    }
+}
+
+/// The namespace's fold lock and a fold permit, which a deletion and a
+/// retention advance keep until they end (see
+/// [`NamespacePublisher::fold_turn`]).
+pub(super) struct FoldTurn<'a> {
+    publisher: &'a NamespacePublisher,
+    _lock: tokio::sync::MutexGuard<'a, ()>,
+    _permit: BudgetPermit<'a>,
+}
+
+/// The session's publication lane and its engine, which is the commit
+/// queue, kept together under a fold turn (see [`FoldTurn::pause`]).
+pub(super) struct Paused<'a> {
+    pub(super) lane: KeptLane<'a>,
+    pub(super) engine: LockedEngine<'a>,
+}
+
+impl NamespacePublisher {
+    /// Takes the namespace's fold lock and then a fold permit, the first
+    /// step of a deletion and of a retention advance (format spec, "Deleting
+    /// a namespace" and "Advancing the retention floor"). The returned turn
+    /// keeps both, so no other fold of the namespace runs until the
+    /// operation ends, and commits continue. The session's stop ends the
+    /// waits for the lock and the permit with the session's refusal.
+    pub(super) async fn fold_turn(&self) -> Result<FoldTurn<'_>> {
+        let core = &self.context.runtime_core;
+        let lock = self
+            .unless_stopped(self.turns.fold.lock().instrument(phase_span!(
+                core,
+                Phase::WaitForFoldLock,
+                self.namespace_id
+            )))
+            .await?;
+        // A session that keeps no position loads it before the wait for a
+        // fold permit, because the load takes a read permit.
+        self.writer_position().await?;
+        let permit = self.unless_stopped(self.fold_permit()).await?;
+        Ok(FoldTurn {
+            publisher: self,
+            _lock: lock,
+            _permit: permit,
+        })
+    }
+}
+
+impl<'a> FoldTurn<'a> {
+    /// Keeps the session's publication lane and locks the engine, which is
+    /// the commit queue, in the lock order (the fold lock, the lane, the
+    /// engine): the lock waits for the unit in flight, whose WAL put is then
+    /// settled, and no commit is written until the returned guards drop, the
+    /// pause. A fold under the pause is [`NamespacePublisher::fold_under_turn`]
+    /// with [`PositionLocks::Paused`].
+    pub(super) async fn pause(&self) -> Paused<'a> {
+        let lane = self.publisher.lock_lane().await;
+        let engine = self.publisher.lock_engine().await;
+        Paused { lane, engine }
     }
 }

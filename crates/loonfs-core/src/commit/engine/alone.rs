@@ -120,6 +120,44 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
         })
     }
 
+    /// Deletes the namespace in `lane`, the session's publication lane, in
+    /// the steps that the runtime takes while it keeps the fold lock, the
+    /// lane and the engine: checks the expected head (see
+    /// [`Self::start_deletion`]), folds the position's tail, and publishes
+    /// the tombstone (see [`Self::publish_tombstone`]).
+    pub async fn delete_namespace(
+        &mut self,
+        lane: &mut LaneGuard<'_>,
+        administrator: &Administrator,
+        options: DeleteNamespaceOptions,
+    ) -> UnitReport<Result<DeleteNamespaceResponse>> {
+        let clock = self.namespace.start_clock();
+        let started = self.start_deletion(administrator, options, &clock).await;
+        if let Err(error) = started.value {
+            return UnitReport {
+                value: Err(error),
+                basis: started.basis,
+            };
+        }
+        let deleted = async {
+            let position = self.load_position().await?;
+            let writes = self
+                .namespace
+                .write_fold_segments(&position, &clock)
+                .await?;
+            if let crate::manifest::FoldWriteOutcome::Written(writes) = writes {
+                self.namespace
+                    .publish_fold_in_turn(lane.acquired_turn(), writes, &clock)
+                    .await?;
+            }
+            self.publish_tombstone(lane, &clock).await
+        }
+        .await;
+        UnitReport::from_store(
+            deleted.inspect_err(|error| self.position.record_session_error(error)),
+        )
+    }
+
     /// Deletes the namespace in the session's own publication lane (see
     /// [`Self::delete_namespace`]).
     pub async fn delete_namespace_alone(

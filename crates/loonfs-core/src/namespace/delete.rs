@@ -1,7 +1,6 @@
 //! Namespace deletion status published as successive manifests.
 
 use crate::commit::publication_lane::LaneGuard;
-use crate::commit::publish_view::WriterPosition;
 use crate::engine::{Administrator, NamespaceEngine};
 use crate::error::{CoreError, Result};
 use crate::manifest::publish::{AddedSegments, ManifestPublicationOutcome};
@@ -15,28 +14,22 @@ use loonfs_types::options::DeleteNamespaceOptions;
 use loonfs_types::DeleteNamespaceResponse;
 
 impl<S: ObjectStore> NamespaceStore<S> {
-    /// Publishes the namespace's tombstone from `position`, a writer
-    /// session's position whose head the caller checked against the
-    /// request's expected head, after a fold of the position's WAL tail (see
-    /// [`Self::fold_while_paused`]).
+    /// Publishes the namespace's tombstone as one publication of `lane`, the
+    /// publication lane of a writer session whose deletion folded the
+    /// position's WAL tail (see
+    /// [`NamespaceCommitEngine::start_deletion`](crate::publish::NamespaceCommitEngine::start_deletion)).
     ///
-    /// The caller keeps `lane`, the publication lane of the session, and the
-    /// session's commit queue for this whole step, so the head is exact, the
-    /// fold and the tombstone are publications of the lane, and no commit is
-    /// written between them. The tombstone puts once (see
+    /// The caller keeps `lane` and the session's commit queue from the
+    /// deletion's head check to this call, so no commit is written after the
+    /// fold. The tombstone puts once (see
     /// [`NamespaceStore::publish_manifest_in_turn`]), builds on the fold's
-    /// manifest, and its `folded_wal_no` is the position's tip.
-    pub(crate) async fn delete_namespace(
+    /// manifest, the session's newest published manifest, and its
+    /// `folded_wal_no` is the position's tip.
+    pub(crate) async fn publish_tombstone(
         &self,
-        position: WriterPosition,
         lane: &mut LaneGuard<'_>,
         clock: &OperationClock,
     ) -> Result<DeleteNamespaceResponse> {
-        // The deletion's whole run is bounded by the publication budget, so
-        // a deletion past it writes nothing.
-        clock.ensure_metadata_publication_budget(&self.namespace_id)?;
-        self.fold_while_paused(&position, lane, clock, |_| {})
-            .await?;
         let turn = lane.acquired_turn();
         let payload = turn
             .basis()
@@ -99,7 +92,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// when that manifest isn't initializing, or when the manifest that
     /// activates the namespace wins the tombstone's number, so that the
     /// caller deletes the namespace through its writer session (see
-    /// [`NamespaceCommitEngine::delete_namespace`](crate::publish::NamespaceCommitEngine::delete_namespace)).
+    /// [`NamespaceCommitEngine::start_deletion`](crate::publish::NamespaceCommitEngine::start_deletion)).
     ///
     /// An initializing namespace has no writer and no WAL objects, so its
     /// deletion needs no writer session: it publishes the tombstone as the

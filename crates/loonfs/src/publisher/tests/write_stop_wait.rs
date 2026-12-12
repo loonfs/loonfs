@@ -48,11 +48,31 @@ async fn seeded_fixture(
     ) -> crate::LoonFsBuilder<crate::Writable>,
     seeded_objects: Option<u64>,
 ) -> Fixture {
+    let prefix = metadata_manifest_prefix(&namespace_id());
+    seeded_fixture_parking(configure, seeded_objects, move |operation| {
+        operation.key().starts_with(&prefix) && is_fold(operation)
+    })
+    .await
+}
+
+fn namespace_id() -> NamespaceId {
+    NamespaceId::parse("stopped").expect("valid namespace id")
+}
+
+/// Creates a fixture as [`seeded_fixture`] does, over a store that parks the
+/// next operation that `parks` matches once the test arms it.
+async fn seeded_fixture_parking(
+    configure: impl FnOnce(
+        crate::LoonFsBuilder<crate::Writable>,
+    ) -> crate::LoonFsBuilder<crate::Writable>,
+    seeded_objects: Option<u64>,
+    parks: impl Fn(&OperationContext<'_>) -> bool + Send + Sync + 'static,
+) -> Fixture {
     let directory = tempdir().expect("tempdir");
-    let namespace_id = NamespaceId::parse("stopped").expect("valid namespace id");
-    let store = Arc::new(blocking_fold_store(
+    let namespace_id = namespace_id();
+    let store = Arc::new(BlockingStore::matching(
         LocalFsStore::new(directory.path()).expect("store"),
-        metadata_manifest_prefix(&namespace_id),
+        parks,
     ));
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let builder = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
@@ -642,6 +662,86 @@ async fn a_commit_queued_behind_an_expired_wait_is_refused_after_the_engine_exam
         2
     );
     fixture.store.release();
+    fixture.writer.shutdown().await.expect("shut down writer");
+}
+
+/// Checks that a commit that waits at the write stop while a deletion
+/// waits for its fold permit is woken by the deletion's fold, and isn't
+/// refused once its wait expires while the tombstone's put is in flight:
+/// it waits for the deletion's pause and returns `namespace_deleted`.
+#[tokio::test]
+async fn a_commit_at_the_write_stop_is_woken_by_a_deletions_fold() {
+    let clock = Arc::new(ManualClock::new(0));
+    let timer = Arc::clone(&clock);
+    let fixture = seeded_fixture_parking(
+        |builder| {
+            builder
+                .monotonic_timer(timer)
+                .execution_budget(one_fold_at_a_time())
+                .config(crate::RuntimeConfig {
+                    min_publish_interval_ms: 0,
+                    publication: crate::PublicationPolicy {
+                        write_stop_wait_budget_ms: MANUAL_WRITE_STOP_WAIT_BUDGET_MS,
+                        ..crate::PublicationPolicy::default()
+                    },
+                    ..crate::RuntimeConfig::default()
+                })
+        },
+        Some(MAX_UNFOLDED_WAL_OBJECTS),
+        super::deletion::is_tombstone_put,
+    )
+    .await;
+    let publisher = fixture.namespace.session().publisher.clone();
+    let budget = fixture.writer.execution_budget().clone();
+    let permit = budget.fold_permit().await;
+    fixture.store.block_next();
+    let namespace = fixture.namespace.clone();
+    let delete = tokio::spawn(async move {
+        namespace
+            .delete_with_options(&crate::DeleteNamespaceOptions::default())
+            .await
+    });
+    wait_for_fold_waiters(&fixture.writer, 1).await;
+    let commit = spawn_commit(
+        &fixture.namespace,
+        CommitCandidate::new(create_directory_request("at-the-stop", "at-the-stop")),
+    );
+    wait_until(
+        || {
+            let state = publisher_state(&publisher);
+            state.fold.is_some() && queued_candidates(&state) == 1
+        },
+        "the commit waits at the write stop",
+    )
+    .await;
+
+    drop(permit);
+    fixture.store.wait_until_blocked().await;
+    clock.advance_ms(MANUAL_WRITE_STOP_WAIT_BUDGET_MS);
+    wait_until(
+        || queued_candidates(&publisher_state(&publisher)) == 0 || commit.is_finished(),
+        "the commit leaves the queue",
+    )
+    .await;
+    assert!(
+        !commit.is_finished(),
+        "the woken commit waits for the deletion's pause"
+    );
+    fixture.store.release();
+
+    bounded(Duration::from_secs(10), delete)
+        .await
+        .expect("the deletion settles")
+        .expect("join the deletion")
+        .expect("the deletion");
+    let refused = settle_commit(commit)
+        .await
+        .expect_err("a commit queued at the pause");
+    assert_eq!(refused.code(), ErrorCode::NamespaceDeleted);
+    assert_eq!(
+        counter(&fixture.recorder, "loonfs.publisher.write_stop_refusals"),
+        0
+    );
     fixture.writer.shutdown().await.expect("shut down writer");
 }
 

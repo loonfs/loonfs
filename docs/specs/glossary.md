@@ -363,7 +363,7 @@ A process's active right to write a namespace's WAL and publish its manifests, i
 
 ### Publication lane
 
-The second serial queue of a [writer session](#writer-session), beside the queue that sends its WAL puts, through which every manifest publication of the session other than a claim goes: a fold, a compaction result, an extension entry, a retention window change, a retention floor advance, a deletion's manifests, and a snapshot's record put with its verification. The lane sends one manifest put at a time, and each publication builds on the manifest that the one before it published, so two publications of one session never put at the same manifest number, and a commit's WAL put doesn't wait for a manifest put. A claim keeps the lane and the queue of WAL puts while it runs, so it waits for the publication in flight. See [Publishing a manifest](format.md#72-publishing-a-manifest).
+The second serial queue of a [writer session](#writer-session), beside the queue that sends its WAL puts, through which every manifest publication of the session other than a claim goes: a fold, a compaction result, an extension entry, a retention window change, a retention floor advance, a deletion's manifests, and a snapshot's record put with its verification. The lane sends one manifest put at a time, and each publication builds on the manifest that the one before it published, so two publications of one session never put at the same manifest number, and a commit's WAL put waits for a manifest put only during a deletion's or a retention advance's pause. A claim keeps the lane and the queue of WAL puts while it runs, so it waits for the publication in flight. See [Publishing a manifest](format.md#72-publishing-a-manifest).
 
 ### Writer epoch
 

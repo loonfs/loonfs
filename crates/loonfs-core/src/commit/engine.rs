@@ -329,7 +329,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     ///
     /// The caller keeps `lane`, the session's publication lane, and the
     /// engine for this whole step, after the advance's ordinary fold (see
-    /// the runtime's `fold_then_pause`), so the WAL put in flight is settled
+    /// the runtime's `advance_retention_floor`), so the WAL put in flight is settled
     /// and no commit is written until the step ends. The step loads the
     /// session's position (see [`Self::load_position`]), and then publishes
     /// one manifest that includes the

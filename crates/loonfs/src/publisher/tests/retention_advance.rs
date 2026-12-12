@@ -3,13 +3,34 @@
 //! manifest that raises the floor.
 
 use super::deletion::{
-    commit_now, fold_the_tail, is_commit_put, let_the_worker_run, newest_manifest,
-    seeded_publisher, two_fold_store, wait_until_the_lane_is_kept,
+    commit_now, fold_the_tail, is_commit_put, newest_manifest, seeded_publisher,
+    wait_until_the_lane_is_kept,
 };
 use super::write_stop_wait::wait_until;
 use super::*;
 use loonfs_types::format::manifest::NamespaceManifestPayload;
 use loonfs_types::{DeleteDirectoryBehavior, FilesystemEvent, InodeId, ManifestNo};
+
+/// A store that parks a retention advance's ordinary fold at the put of its
+/// manifest, whose head is 1, and its fold of what arrived at the put of its
+/// manifest, whose head is 2, each once the test arms it.
+type TwoFoldStore = BlockingStore<BlockingStore<LocalFsStore>>;
+
+fn two_fold_store(root: &Path) -> Arc<TwoFoldStore> {
+    Arc::new(BlockingStore::matching(
+        BlockingStore::matching(LocalFsStore::new(root).expect("store"), |operation| {
+            is_fold_at(operation, CommitSeq(2))
+        }),
+        |operation| is_fold_at(operation, CommitSeq(1)),
+    ))
+}
+
+/// Yields many times, so a task that could run would run.
+async fn let_the_worker_run() {
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
+}
 
 fn spawn_advance(
     publisher: &NamespacePublisher,

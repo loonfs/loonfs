@@ -1,7 +1,9 @@
 //! A retention floor advance through the namespace's writer session, which
 //! runs in its caller's task as admitted maintenance.
 
-use super::NamespacePublisher;
+use super::folds::Paused;
+use super::position::PositionLocks;
+use super::{FoldWhen, NamespacePublisher};
 use crate::{CommitSeq, CoreError, Error, Result};
 use loonfs_core::control::LoadedManifest;
 use loonfs_core::publish::{UnitBasis, UnitReport, WriterSessionStatus};
@@ -23,8 +25,8 @@ impl NamespacePublisher {
     /// folds the tail as an ordinary fold while commits continue, and then,
     /// with the session's publication lane and its commit queue kept, folds
     /// what arrived and publishes the advance's manifest, whose floor is the
-    /// higher of the old floor and `target` (see `FoldTurn::fold_then_pause`
-    /// and
+    /// higher of the old floor and `target` (see
+    /// [`FoldTurn::pause`](super::folds::FoldTurn::pause) and
     /// [`NamespaceCommitEngine::raise_retention_floor`](loonfs_core::publish::NamespaceCommitEngine::raise_retention_floor)).
     /// So a commit acknowledged before the pause, such as a restore that was
     /// validated against the old floor, is in that manifest, and a commit
@@ -66,10 +68,21 @@ impl NamespacePublisher {
                 });
             }
             namespace.verify_planned_segments(planned).await?;
-            turn.fold_then_pause(async move |lane, engine| {
-                engine.raise_retention_floor(lane, target).await
-            })
-            .await
+            // An ordinary fold while commits continue, and then, under the
+            // pause, the fold of what arrived with the raised floor, so
+            // commits pause only for that fold and the advance's manifest.
+            self.fold_under_turn(FoldWhen::Always, PositionLocks::Taken)
+                .await?;
+            let Paused {
+                mut lane,
+                mut engine,
+            } = turn.pause().await;
+            let raised = engine.raise_retention_floor(&mut lane, target).await;
+            // Wakes the commits that wait at the write stop after the fold
+            // of what arrived, whether or not it published, because a woken
+            // commit that still finds the stop waits again.
+            self.fold_published.send_replace(());
+            Ok(raised)
         })
         .await
         .and_then(|raised| raised.map_err(Error::from))

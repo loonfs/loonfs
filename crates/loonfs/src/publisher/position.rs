@@ -12,7 +12,8 @@
 //! the session to settle its position (see
 //! [`NamespacePublisher::settle_replaced_position`]).
 
-use super::NamespacePublisher;
+use super::folds::Paused;
+use super::{LockedEngine, NamespacePublisher};
 use crate::runtime_core::CheckedPosition;
 use crate::{CoreError, Error, Result};
 use loonfs_core::publish::{UnitBasis, UnitReport, WriterPosition};
@@ -57,7 +58,19 @@ impl NamespacePublisher {
         if follows_newer(self.current_position()) {
             return Ok(());
         }
-        let mut engine = self.lock_engine().await;
+        self.reload_replaced_position(&mut self.lock_engine().await, replaced)
+            .await
+    }
+
+    /// Runs the writer's load with `engine`, which the caller locked with the
+    /// session's publication lane kept, when the session keeps its writer
+    /// epoch and the engine's position is on `replaced` or an earlier
+    /// manifest (see [`Self::settle_replaced_position`]).
+    async fn reload_replaced_position(
+        &self,
+        engine: &mut LockedEngine<'_>,
+        replaced: ManifestNo,
+    ) -> std::result::Result<(), CoreError> {
         match engine.writer_position() {
             Some(position) if position.basis().manifest_no() <= replaced => {}
             _ => return Ok(()),
@@ -168,27 +181,84 @@ impl NamespacePublisher {
     /// `writer_fenced`, or the second run's error.
     pub(super) async fn run_from_position<T, Fut>(
         &self,
+        run: impl FnMut(WriterPosition) -> Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = loonfs_core::Result<T>>,
+    {
+        self.run_from_position_under(&mut PositionLocks::Taken, run)
+            .await
+    }
+
+    /// Runs `run` as [`Self::run_from_position`] does, with the locks that
+    /// `locks` says the caller keeps: under [`PositionLocks::Paused`], the
+    /// position is the engine's, and a settle runs the writer's load with
+    /// the caller's engine instead of waiting for the lane.
+    pub(super) async fn run_from_position_under<T, Fut>(
+        &self,
+        locks: &mut PositionLocks<'_, '_>,
         mut run: impl FnMut(WriterPosition) -> Fut,
     ) -> Result<T>
     where
         Fut: Future<Output = loonfs_core::Result<T>>,
     {
-        let position = self.writer_position().await?;
+        let position = self.position_under(locks).await?;
         let replaced = position.basis().manifest_no();
         match run(position).await {
             Err(CoreError::HeadMoved(_) | CoreError::ManifestReplaced { .. }) => {
-                self.settle_replaced_position(replaced).await?;
+                self.settle_under(locks, replaced).await?;
             }
             settled => return settled.map_err(Error::from),
         }
-        let position = self.writer_position().await?;
+        let position = self.position_under(locks).await?;
         let replaced = position.basis().manifest_no();
         match run(position).await {
             Err(behind @ (CoreError::HeadMoved(_) | CoreError::ManifestReplaced { .. })) => {
-                self.settle_replaced_position(replaced).await?;
+                self.settle_under(locks, replaced).await?;
                 Err(behind.into())
             }
             settled => settled.map_err(Error::from),
         }
     }
+
+    /// Returns the session's position (see [`Self::writer_position`]), or,
+    /// under [`PositionLocks::Paused`], the position of the caller's engine.
+    async fn position_under(&self, locks: &mut PositionLocks<'_, '_>) -> Result<WriterPosition> {
+        match locks {
+            PositionLocks::Taken => self.writer_position().await,
+            PositionLocks::Paused(paused) => {
+                drop(self.live_session()?);
+                paused.engine.load_position().await.map_err(Error::from)
+            }
+        }
+    }
+
+    /// Settles a position found replaced (see
+    /// [`Self::settle_replaced_position`]), with the caller's engine under
+    /// [`PositionLocks::Paused`].
+    async fn settle_under(
+        &self,
+        locks: &mut PositionLocks<'_, '_>,
+        replaced: ManifestNo,
+    ) -> std::result::Result<(), CoreError> {
+        match locks {
+            PositionLocks::Taken => self.settle_replaced_position(replaced).await,
+            PositionLocks::Paused(paused) => {
+                self.reload_replaced_position(&mut paused.engine, replaced)
+                    .await
+            }
+        }
+    }
+}
+
+/// The locks that a run from the session's position keeps (see
+/// [`NamespacePublisher::run_from_position_under`]).
+pub(super) enum PositionLocks<'g, 'p> {
+    /// The run takes the engine only to load a position that the session
+    /// doesn't keep, and a settle waits for the lane.
+    Taken,
+    /// A deletion's pause: the caller keeps the session's publication lane
+    /// and the engine (see
+    /// [`FoldTurn::pause`](super::folds::FoldTurn::pause)).
+    Paused(&'g mut Paused<'p>),
 }

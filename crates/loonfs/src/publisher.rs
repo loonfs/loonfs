@@ -13,7 +13,8 @@
 //! advance's manifest, a deletion's manifests, and a snapshot's record put
 //! with its verification) takes its turn in the lane, and an acquisition keeps the
 //! lane and the commit queue while it runs. A commit of a session that has
-//! its writer epoch never waits for a manifest put.
+//! its writer epoch waits for a manifest put only during a deletion's or an
+//! advance's pause.
 //!
 //! A new commit that reaches the write stop waits at the front of the queue
 //! for the session's fold, for at most the publication policy's write-stop
@@ -42,7 +43,6 @@ mod queue;
 mod registry;
 mod retention_advance;
 mod session_tasks;
-mod two_folds;
 mod worker;
 mod write_stop;
 

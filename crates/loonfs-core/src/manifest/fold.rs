@@ -228,17 +228,15 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// publishes that fold with `change` applied as one manifest, one
     /// publication of the session's publication lane, while the caller keeps
     /// `lane` and the session's commit queue, so commits are paused. It is
-    /// the fold of an operation whose last manifest has to cover every
-    /// commit written before it: a namespace deletion, which folds the whole
-    /// tail, changes nothing in the fold's manifest and then publishes its
-    /// tombstone, and a retention advance, which folds what arrived during
-    /// its ordinary fold and raises the floor in the fold's manifest (format
-    /// spec, "Deleting a namespace" and "Advancing the retention floor").
+    /// the fold of a retention advance, which folds what arrived during its
+    /// ordinary fold and raises the floor in the fold's manifest, so the
+    /// manifest covers every commit written before it (format spec,
+    /// "Advancing the retention floor").
     ///
     /// When the tail is already folded, the manifest is the session's newest
     /// published manifest with `change` applied, and the call publishes
-    /// nothing when `change` leaves that manifest as it is. The session's newest published manifest then
-    /// covers the position's tip. Returns the manifest that the call
+    /// nothing when `change` leaves that manifest as it is. The session's
+    /// newest published manifest then covers the position's tip. Returns the manifest that the call
     /// published, or `None` when it published none.
     pub(crate) async fn fold_while_paused(
         &self,

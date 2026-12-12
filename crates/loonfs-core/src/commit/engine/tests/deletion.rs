@@ -168,9 +168,15 @@ async fn rejected_deletion_writes_nothing_before_folding_inline_content() {
     let deadline = OperationClock::start(context.now_ms, clock.clone());
     clock.advance_ms(crate::limits::METADATA_PUBLICATION_BUDGET_MS + 1);
     store.reset();
-    let error = crate::test_support::namespace_store(&store, &namespace_id)
-        .delete_namespace(position, &mut lane.lock().await, &deadline)
+    let _lane = lane.lock().await;
+    let error = engine
+        .start_deletion(
+            &crate::test_support::administrator_of(&store, &namespace_id),
+            DeleteNamespaceOptions::default(),
+            &deadline,
+        )
         .await
+        .value
         .expect_err("deletion rejected before folding");
     assert_matches!(error, CoreError::MetadataPublicationBudgetExceeded { .. });
     assert_eq!(store.counts().puts, 0);
