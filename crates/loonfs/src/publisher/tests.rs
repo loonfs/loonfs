@@ -2295,15 +2295,11 @@ async fn a_first_commit_with_an_unknown_outcome_drops_the_cached_head() {
 async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_commit() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    let first_fold = Arc::new(BlockingStore::matching(
-        BlockingStore::matching(
-            PanicWalPutStore::new(temp_dir.path(), &namespace_id),
-            |operation| is_fold_at(operation, CommitSeq(2)),
-        ),
+    let store = Arc::new(BlockingStore::matching(
+        PanicWalPutStore::new(temp_dir.path(), &namespace_id),
         |operation| is_fold_at(operation, CommitSeq(1)),
     ));
-    let paused_fold = first_fold.inner();
-    let writer = test_writer(first_fold.clone() as SharedStore).await;
+    let writer = test_writer(store.clone() as SharedStore).await;
     writer
         .create_namespace(&namespace_id)
         .await
@@ -2320,35 +2316,24 @@ async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_co
         .expect("a commit before the deletion");
     let publisher = namespace.session().publisher.clone();
 
-    // The deletion's ordinary fold waits at its put while a second commit
-    // is acknowledged, so the deletion's fold at the pause has that commit
-    // to fold, and waits at its own put while a third commit queues.
-    first_fold.block_next();
-    paused_fold.block_next();
+    // The deletion's fold waits at its put while a second commit queues.
+    store.block_next();
     let delete = spawn_delete(&publisher, DeleteNamespaceOptions::default());
-    first_fold.wait_until_blocked().await;
-    namespace
-        .commit_candidate(CommitCandidate::new(create_directory_request(
-            "second", "second",
-        )))
-        .await
-        .expect("a commit during the deletion's ordinary fold");
-    first_fold.release();
-    paused_fold.wait_until_blocked().await;
+    store.wait_until_blocked().await;
     let queued = admit_commit(
         &publisher,
         &namespace_id,
         create_directory_request("queued", "queued"),
     );
-    paused_fold.inner().arm_panic_after_put();
-    paused_fold.release();
+    store.inner().arm_panic_after_put();
+    store.release();
 
     let panicked = bounded(Duration::from_secs(10), delete)
         .await
         .expect("the panicked deletion must settle, not hang")
         .expect_err("the deletion panicked after its tombstone put");
     assert!(panicked.is_panic());
-    let manifest = loonfs_core::test_support::namespace_store(first_fold.as_ref(), &namespace_id)
+    let manifest = loonfs_core::test_support::namespace_store(store.as_ref(), &namespace_id)
         .load_current_manifest()
         .await
         .expect("the current manifest");
@@ -2356,7 +2341,7 @@ async fn a_deletion_that_panics_after_its_tombstone_put_acknowledges_no_later_co
         manifest.payload().status.is_deleted(),
         "the tombstone is durable"
     );
-    assert_eq!(manifest.payload().head_seq, CommitSeq(2));
+    assert_eq!(manifest.payload().head_seq, CommitSeq(1));
     let queued_error = bounded(Duration::from_secs(10), queued)
         .await
         .expect("the queued commit settles")
@@ -3530,8 +3515,7 @@ async fn a_deletion_that_runs_when_admission_closes_publishes_and_is_terminal() 
         .expect("open namespace");
 
     // A publication parks at its WAL put with the engine locked, so the
-    // deletion's ordinary fold, which has its fold permit, waits for the
-    // engine to load the session's position.
+    // deletion, which has its fold permit, waits for the engine.
     store.block_next();
     let active = {
         let namespace = namespace.clone();

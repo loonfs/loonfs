@@ -1,7 +1,7 @@
-//! The two folds of an operation that ends with a manifest that has to
-//! cover every commit written before it, a namespace deletion or a retention
+//! The namespace's fold turn, which a namespace deletion and a retention
+//! advance keep for their whole run, and the two folds of a retention
 //! advance: an ordinary fold while commits continue, then a short pause of
-//! the commit queue for the fold of what arrived and the last manifest.
+//! the commit queue for the fold of what arrived and the advance's manifest.
 
 use super::{FoldWhen, KeptLane, LockedEngine, NamespacePublisher};
 use crate::trace::phase_span;
@@ -9,8 +9,8 @@ use crate::Result;
 use loonfs_core::{BudgetPermit, Phase};
 use tracing::Instrument;
 
-/// The namespace's fold lock and a fold permit, which an operation with two
-/// folds keeps from before its ordinary fold until its pause ends (see
+/// The namespace's fold lock and a fold permit, which a deletion and a
+/// retention advance keep until they end (see
 /// [`NamespacePublisher::fold_turn`]).
 pub(super) struct FoldTurn<'a> {
     publisher: &'a NamespacePublisher,
@@ -56,15 +56,13 @@ impl FoldTurn<'_> {
     /// while it runs. Then the call keeps the lane and locks the engine,
     /// which is the commit queue: the lock waits for the unit in flight,
     /// whose WAL put is then settled, and no commit is written until
-    /// `paused` returns. `paused` is the operation's last step in the
+    /// `paused` returns. `paused` is the advance's last step in the
     /// session's commit engine, which loads the session's position (exact,
-    /// because the call keeps the lane and the commit queue) and checks what
-    /// its caller requires, and which folds what arrived during the ordinary
-    /// fold with core's `NamespaceStore::fold_while_paused`, which publishes
-    /// that fold with the operation's change as one manifest. A deletion
-    /// publishes its tombstone after that manifest, and an advance raises
-    /// the floor in it. So commits pause only for that fold and the
-    /// operation's last manifest.
+    /// because the call keeps the lane and the commit queue), and which
+    /// folds what arrived during the ordinary fold with core's
+    /// `NamespaceStore::fold_while_paused`, which publishes that fold with
+    /// the raised floor as one manifest. So commits pause only for that fold
+    /// and the advance's manifest.
     ///
     /// An ordinary fold that fails returns its error, and `paused` doesn't
     /// run. A session whose epoch ends after the ordinary fold's publication

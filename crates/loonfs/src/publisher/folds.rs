@@ -319,8 +319,9 @@ impl NamespacePublisher {
     }
 
     /// Returns the wait for a fold permit, traced as `WaitForFoldPermit`.
-    /// Every fold takes one before it folds, and so does an operation that
-    /// keeps one across two folds (see [`Self::fold_turn`]).
+    /// Every fold takes one before it folds, and so does a deletion or a
+    /// retention advance, which keeps one until it ends (see
+    /// [`Self::fold_turn`]).
     pub(super) fn fold_permit(&self) -> impl Future<Output = BudgetPermit<'_>> + '_ {
         let core = &self.context.runtime_core;
         core.fold_permit().instrument(phase_span!(

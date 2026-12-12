@@ -11,11 +11,12 @@ impl NamespacePublisher {
     /// publications govern its tombstone too (format spec, "Deleting a
     /// namespace").
     ///
-    /// The deletion folds the tail as an ordinary fold while commits
-    /// continue, and then, with the session's publication lane and its commit
-    /// queue kept, checks the expected head against the session's position,
-    /// folds what arrived, and publishes the tombstone (see
-    /// [`Self::fold_turn`] and `FoldTurn::fold_then_pause` and
+    /// The deletion takes the namespace's fold lock and a fold permit (see
+    /// [`Self::fold_turn`]), and then keeps the session's publication lane
+    /// and locks the engine, which is the commit queue, so it waits for the
+    /// unit in flight, and no commit is written until the deletion ends (the
+    /// pause). Under the pause it checks the expected head against the
+    /// session's position, folds the tail, and publishes the tombstone (see
     /// [`NamespaceCommitEngine::delete_namespace`](loonfs_core::publish::NamespaceCommitEngine::delete_namespace)).
     /// So a commit acknowledged before the pause is covered by the
     /// tombstone, or, with an expected head, moves the head, so the deletion
@@ -38,12 +39,17 @@ impl NamespacePublisher {
             return Err(CoreError::ShuttingDown.into());
         };
         self.run_confirmed(move || async move {
-            self.fold_turn()
-                .await?
-                .fold_then_pause(async move |lane, engine| {
-                    engine.delete_namespace(lane, administrator, options).await
-                })
-                .await
+            let _turn = self.fold_turn().await?;
+            let mut lane = self.lock_lane().await;
+            let mut engine = self.lock_engine().await;
+            let deleted = engine
+                .delete_namespace(&mut lane, administrator, options)
+                .await;
+            // Wakes the commits that wait at the write stop, whether or not
+            // the deletion's fold published, because a woken commit that
+            // still finds the stop waits again.
+            self.fold_published.send_replace(());
+            Ok(deleted)
         })
         .await
         .and_then(|deleted| deleted.map_err(Error::from))

@@ -4,9 +4,10 @@
 //! which sends its WAL puts, and the publication lane, which sends its
 //! manifest puts. Concurrent commits may share a WAL object and head update.
 //! Duplicate commit IDs join in flight, and conflicting reuse is rejected. A
-//! namespace deletion and a retention advance run in their caller's task,
-//! and pause the commit queue only for the fold of what arrived and their
-//! last manifest: the tombstone, or the advance's manifest.
+//! namespace deletion and a retention advance run in their caller's task. A
+//! deletion pauses the commit queue for its fold and its tombstone, and an
+//! advance pauses it only for the fold of what arrived and the advance's
+//! manifest.
 //! Every manifest publication of the session other than an acquisition (a fold, a
 //! compaction unit, an extension entry, a window change, a retention
 //! advance's manifest, a deletion's manifests, and a snapshot's record put

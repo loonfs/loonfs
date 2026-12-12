@@ -18,9 +18,8 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// [`Self::publish_batch`]. Fenced sessions fail before accessing the store,
     /// and a put that another writer's claim won fences the session. A
     /// deletion first checks the request's expected head
-    /// against the position's head, then folds what arrived in the WAL tail
-    /// since the deletion's ordinary fold, and then publishes the tombstone
-    /// over the fold's manifest (see [`NamespaceStore::delete_namespace`](crate::namespace::store::NamespaceStore::delete_namespace)).
+    /// against the position's head, then folds the position's WAL tail, and
+    /// then publishes the tombstone over the fold's manifest (see [`NamespaceStore::delete_namespace`](crate::namespace::store::NamespaceStore::delete_namespace)).
     /// Recording the tombstone sets the session's status to
     /// `NamespaceGone`, so the session has no writer epoch. A deletion whose
     /// expected head doesn't match the session's kept position sends no put,
@@ -33,11 +32,10 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// deletion is
     /// [`NamespaceEngine::delete_initializing`](crate::engine::NamespaceEngine::delete_initializing).
     ///
-    /// The caller keeps `lane`, the session's publication lane, and the
-    /// engine for this whole step, after the deletion's ordinary fold (see
-    /// the runtime's `fold_then_pause`), so the head is exact, both of the
-    /// step's manifests are publications of the lane, and no commit is
-    /// written between the fold and the tombstone.
+    /// The caller keeps the namespace's fold lock, `lane`, the session's
+    /// publication lane, and the engine for this whole step, so the head is
+    /// exact, both of the step's manifests are publications of the lane, and
+    /// no commit is written between the head check and the tombstone.
     ///
     /// `administrator` proves the caller administers the namespace, because
     /// deletion is only for the administrator.

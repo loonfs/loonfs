@@ -88,9 +88,8 @@ impl Namespace<Writable> {
     /// [`LoonFs::delete_initializing_namespace`](crate::LoonFs::delete_initializing_namespace)
     /// deletes it.
     ///
-    /// The deletion folds the tail while commits continue, and then pauses
-    /// the session's commits (the pause) for the fold of what arrived and the
-    /// tombstone. A commit acknowledged before the pause is covered by the
+    /// The deletion pauses the session's commits (the pause) for its fold of
+    /// the tail and the tombstone. A commit acknowledged before the pause is covered by the
     /// tombstone, or, with `expected_head_seq`, moves the head so that the
     /// deletion returns `stale_head`. A commit that is still queued at the
     /// pause returns `namespace_deleted`, even if it was sent before this

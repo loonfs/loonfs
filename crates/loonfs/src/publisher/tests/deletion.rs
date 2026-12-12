@@ -1,6 +1,5 @@
-//! A namespace deletion's two folds: an ordinary fold while commits
-//! continue, and a pause of the commit queue for the fold of what arrived
-//! and the tombstone.
+//! A namespace deletion, which pauses the commit queue for its fold and
+//! its tombstone.
 
 use super::*;
 use loonfs_test_support::stores::RecordedOperation;
@@ -21,7 +20,7 @@ fn is_tombstone_put(operation: &OperationContext<'_>) -> bool {
             .is_ok_and(|manifest| manifest.payload().status.is_deleted()))
 }
 
-/// A store that parks an operation's ordinary fold at the put of its
+/// A store that parks a retention advance's ordinary fold at the put of its
 /// manifest, whose head is 1, and its fold of what arrived at the put of its
 /// manifest, whose head is 2, each once the test arms it.
 pub(super) type TwoFoldStore = BlockingStore<BlockingStore<LocalFsStore>>;
@@ -56,8 +55,8 @@ pub(super) async fn seeded_publisher(
     (session, publisher)
 }
 
-/// Folds the session's tail, so an operation's ordinary fold finds nothing
-/// to fold and takes the lane at once for its pause.
+/// Folds the session's tail, so the next fold finds nothing to fold and an
+/// operation takes the lane at once for its pause.
 pub(super) async fn fold_the_tail(publisher: &NamespacePublisher) {
     publisher
         .fold(FoldWhen::Always, WhenStopped::Continue)
@@ -123,48 +122,39 @@ pub(super) async fn newest_manifest<S: ObjectStore>(
         .clone()
 }
 
-/// Checks that a deletion folds the tail while commits continue, and pauses
-/// commits only for the fold of what arrived: a commit is acknowledged while
-/// the ordinary fold waits at its put, the fold of what arrived folds that
-/// commit, and a commit sent while that fold waits at its put is never
-/// acknowledged and returns `namespace_deleted`.
+/// Checks that a deletion pauses commits for its fold: a commit sent while
+/// the deletion's fold waits at its put is never acknowledged and returns
+/// `namespace_deleted`.
 #[tokio::test]
-async fn a_deletion_folds_while_commits_continue_and_pauses_only_for_what_arrived() {
+async fn a_deletion_pauses_commits_for_its_fold() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = two_fold_store(directory.path());
+    let store = Arc::new(BlockingStore::matching(
+        LocalFsStore::new(directory.path()).expect("store"),
+        |operation| is_fold_at(operation, CommitSeq(1)),
+    ));
     let (_seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
 
     store.block_next();
-    store.inner().block_next();
     let delete = spawn_delete(&publisher, DeleteNamespaceOptions::default());
     store.wait_until_blocked().await;
-    assert_eq!(
-        commit_now(&publisher, "during-the-fold")
-            .await
-            .committed_seq,
-        CommitSeq(2)
-    );
-    store.release();
-
-    store.inner().wait_until_blocked().await;
     let mut paused = admit_commit(
         &publisher,
         &namespace_id,
-        create_directory_request("during-the-pause", "during-the-pause"),
+        create_directory_request("during-the-fold", "during-the-fold"),
     );
     let_the_worker_run().await;
     assert_matches!(
         paused.try_recv(),
         Err(oneshot::error::TryRecvError::Empty),
-        "no commit is acknowledged while the deletion's fold of what arrived runs"
+        "no commit is acknowledged while the deletion's fold runs"
     );
-    store.inner().release();
+    store.release();
 
     let deleted = settle_delete(delete, "the deletion")
         .await
         .expect("the deletion");
-    assert_eq!(deleted.head_seq, CommitSeq(2));
+    assert_eq!(deleted.head_seq, CommitSeq(1));
     let paused = paused
         .await
         .expect("the paused commit's answer")
@@ -172,48 +162,7 @@ async fn a_deletion_folds_while_commits_continue_and_pauses_only_for_what_arrive
     assert_eq!(paused.code(), ErrorCode::NamespaceDeleted);
     let tombstone = newest_manifest(store.as_ref(), &namespace_id).await;
     assert!(tombstone.status.is_deleted());
-    assert_eq!(tombstone.head_seq, CommitSeq(2));
-}
-
-/// Checks that a deletion checks its expected head once commits are paused,
-/// not before its ordinary fold: a commit acknowledged during the ordinary
-/// fold moves the head, so the deletion returns `stale_head` and the
-/// namespace stays active.
-#[tokio::test]
-async fn a_deletion_checks_its_expected_head_once_commits_are_paused() {
-    let directory = tempdir().expect("tempdir");
-    let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = two_fold_store(directory.path());
-    let (_seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
-
-    store.block_next();
-    let delete = spawn_delete(
-        &publisher,
-        DeleteNamespaceOptions {
-            expected_head_seq: Some(CommitSeq(1)),
-        },
-    );
-    store.wait_until_blocked().await;
-    assert_eq!(
-        commit_now(&publisher, "during-the-fold")
-            .await
-            .committed_seq,
-        CommitSeq(2)
-    );
-    store.release();
-
-    let refused = settle_delete(delete, "the deletion")
-        .await
-        .expect_err("the head moved during the ordinary fold");
-    assert_eq!(refused.code(), ErrorCode::StaleHead);
-    assert!(newest_manifest(store.as_ref(), &namespace_id)
-        .await
-        .status
-        .is_active());
-    assert_eq!(
-        commit_now(&publisher, "after").await.committed_seq,
-        CommitSeq(3)
-    );
+    assert_eq!(tombstone.head_seq, CommitSeq(1));
 }
 
 /// Checks that a deletion's pause waits for the commit whose WAL put is in
@@ -254,60 +203,6 @@ async fn a_commit_in_flight_at_the_pause_is_settled_before_the_head_check() {
         .await
         .expect("the head includes the commit that was in flight");
     assert_eq!(deleted.head_seq, CommitSeq(2));
-}
-
-/// Checks that the tombstone is published with commits still paused: a
-/// commit acknowledged during the ordinary fold is covered by the
-/// tombstone, and a commit sent while the tombstone's put is in flight is
-/// never acknowledged and returns `namespace_deleted`.
-#[tokio::test]
-async fn the_tombstone_is_published_with_commits_still_paused() {
-    let directory = tempdir().expect("tempdir");
-    let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = Arc::new(BlockingStore::matching(
-        BlockingStore::matching(
-            LocalFsStore::new(directory.path()).expect("store"),
-            is_tombstone_put,
-        ),
-        |operation| is_fold_at(operation, CommitSeq(1)),
-    ));
-    let (_seeded, publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
-
-    store.block_next();
-    store.inner().block_next();
-    let delete = spawn_delete(&publisher, DeleteNamespaceOptions::default());
-    store.wait_until_blocked().await;
-    assert_eq!(
-        commit_now(&publisher, "during-the-fold")
-            .await
-            .committed_seq,
-        CommitSeq(2)
-    );
-    store.release();
-
-    store.inner().wait_until_blocked().await;
-    let mut paused = admit_commit(
-        &publisher,
-        &namespace_id,
-        create_directory_request("during-the-tombstone", "during-the-tombstone"),
-    );
-    let_the_worker_run().await;
-    assert_matches!(
-        paused.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty),
-        "no commit is acknowledged while the tombstone's put is in flight"
-    );
-    store.inner().release();
-
-    let deleted = settle_delete(delete, "the deletion")
-        .await
-        .expect("the deletion");
-    assert_eq!(deleted.head_seq, CommitSeq(2));
-    let paused = paused
-        .await
-        .expect("the paused commit's answer")
-        .expect_err("a commit sent during the tombstone's put");
-    assert_eq!(paused.code(), ErrorCode::NamespaceDeleted);
 }
 
 /// Checks that a deletion whose session loses its writer epoch at the pause
@@ -390,10 +285,10 @@ async fn a_deletion_whose_session_loses_its_epoch_at_the_pause_returns_writer_se
     );
 }
 
-/// Checks that a deletion whose ordinary fold fails returns the fold's
-/// error and leaves the namespace active.
+/// Checks that a deletion whose fold fails returns the fold's error, leaves
+/// the namespace active, and ends its pause.
 #[tokio::test]
-async fn a_failed_first_fold_leaves_the_namespace_active() {
+async fn a_failed_fold_leaves_the_namespace_active() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(FailStore::matching(
@@ -412,7 +307,7 @@ async fn a_failed_first_fold_leaves_the_namespace_active() {
         "the deletion",
     )
     .await
-    .expect_err("the ordinary fold can't write its segments");
+    .expect_err("the fold can't write its segments");
     assert_ne!(failed.code(), ErrorCode::NamespaceDeleted);
     store.clear();
     let newest = newest_manifest(store.as_ref(), &namespace_id).await;
@@ -552,14 +447,14 @@ async fn an_unknown_tombstone_put_ends_the_session_and_an_open_finds_the_tombsto
     assert_eq!(found.code(), ErrorCode::NamespaceDeleted);
 }
 
-/// Checks that a deletion whose future is dropped while its ordinary fold's
-/// put is in flight leaves the outcome of that put unknown, which ends the
+/// Checks that a deletion whose future is dropped while its fold's put is
+/// in flight leaves the outcome of that put unknown, which ends the
 /// session, and leaves nothing locked: a commit and a fold of the session
 /// return `writer_session_closed`, the session's work ends, the runtime's
 /// budget is free, and a commit, a fold and a second deletion of a new
 /// session run, and the second deletion ends the new session.
 #[tokio::test]
-async fn a_deletion_dropped_during_its_ordinary_fold_ends_the_session_and_leaves_nothing_locked() {
+async fn a_deletion_dropped_during_its_fold_ends_the_session_and_leaves_nothing_locked() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
     let store = Arc::new(HeldFoldAnswer::new(directory.path(), &namespace_id));
@@ -723,17 +618,16 @@ async fn an_initializing_namespace_is_deleted_without_a_session() {
 }
 
 /// Checks that a deletion with a stale expected head, on a new session of a
-/// namespace that another runtime's session committed to, runs its ordinary
-/// fold and its pause once: the refusal reports the epoch of the open's
+/// namespace that another runtime's session committed to, returns
+/// `stale_head` without a fold: the refusal reports the epoch of the open's
 /// claim, which the session's check confirms.
 #[tokio::test]
-async fn a_stale_deletion_on_a_new_session_folds_once() {
+async fn a_stale_deletion_on_a_new_session_returns_stale_head_without_a_fold() {
     let directory = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store")) as SharedStore;
-    let (_seeded, _publisher) = seeded_publisher(store.clone(), &namespace_id).await;
-    let recorder = Arc::new(DefaultMetricsRecorder::new());
-    let writer = test_writer_with_cache(store, MetadataCache::default(), recorder.clone()).await;
+    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let (_seeded, _publisher) = seeded_publisher(store.clone() as SharedStore, &namespace_id).await;
+    let writer = test_writer(store.clone() as SharedStore).await;
     let namespace = writer.open_namespace(&namespace_id).await.expect("open");
     assert!(
         matches!(
@@ -742,6 +636,7 @@ async fn a_stale_deletion_on_a_new_session_folds_once() {
         ),
         "the open claims"
     );
+    let before = newest_manifest(store.as_ref(), &namespace_id).await;
 
     let refused = namespace
         .delete_with_options(&DeleteNamespaceOptions {
@@ -751,12 +646,9 @@ async fn a_stale_deletion_on_a_new_session_folds_once() {
         .expect_err("the head is 1");
     assert_eq!(refused.code(), ErrorCode::StaleHead);
     assert_eq!(
-        crate::test_support::histogram_count(
-            &recorder.snapshot(),
-            "loonfs.publisher.wal_fold_seconds"
-        ),
-        1,
-        "one ordinary fold"
+        newest_manifest(store.as_ref(), &namespace_id).await,
+        before,
+        "the refusal publishes nothing"
     );
     writer.shutdown().await.expect("shutdown");
 }

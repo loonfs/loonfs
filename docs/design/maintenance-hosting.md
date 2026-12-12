@@ -14,7 +14,7 @@ A [fold](../specs/glossary.md#fold) writes the commits in a namespace's WAL tail
 - a merge or a rebase, which folds the fork before it plans when a commit in the fork's WAL tail is more than 11 hours and 45 minutes old (see [Cross-namespace copies and moves](../specs/format.md#97-cross-namespace-copies-and-moves)),
 - a fork created from the current head, which folds the source first when a commit in the source's WAL tail is more than 11 hours and 45 minutes old, and then reads the source's head again (see [Forking a namespace](../specs/format.md#92-forking-a-namespace)),
 - a snapshot of the current head, which folds the tail first, and
-- a retention advance and a namespace deletion, which fold the tail while commits continue, and then pause commits for the fold of what arrived and their last manifest: the advance's manifest, or the tombstone.
+- a retention advance, which folds the tail while commits continue, and then pauses commits for the fold of what arrived and the advance's manifest, and a namespace deletion, which pauses commits for its fold and the tombstone.
 
 If two of them folded the same tail at once, both would write every content object in the tail, and one of the two manifest puts would fail. If two compaction units planned from the same manifest, one of them would do its work for nothing.
 

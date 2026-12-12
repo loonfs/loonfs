@@ -17,8 +17,7 @@ use loonfs_types::DeleteNamespaceResponse;
 impl<S: ObjectStore> NamespaceStore<S> {
     /// Publishes the namespace's tombstone from `position`, a writer
     /// session's position whose head the caller checked against the
-    /// request's expected head, after a fold of what arrived in the
-    /// position's WAL tail since the deletion's ordinary fold (see
+    /// request's expected head, after a fold of the position's WAL tail (see
     /// [`Self::fold_while_paused`]).
     ///
     /// The caller keeps `lane`, the publication lane of the session, and the
