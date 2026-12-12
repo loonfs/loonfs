@@ -264,12 +264,7 @@ async fn a_candidate_charged_before_fencing_is_refused_at_queue_insertion() {
     writer.drain().await.expect("fenced work ends");
     let _replacement = writer.open_namespace(old.id()).await.expect("replacement");
     let (sender, _receiver) = oneshot::channel();
-    let admission = publisher.admit(
-        candidate.candidate.commit_id().clone(),
-        candidate,
-        AdmittedWaiter::new(sender, &permit),
-        0,
-    );
+    let admission = publisher.admit(candidate, AdmittedWaiter::new(sender, &permit), 0);
     assert!(matches!(admission, Err(CoreError::WriterFenced(_))));
     drop(permit);
     assert_no_work(publisher);

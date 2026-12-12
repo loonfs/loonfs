@@ -447,13 +447,12 @@ async fn a_replay_returns_outcome_unknown_when_its_batchs_put_has_an_unknown_out
         .publish_candidates(vec![settled(), unresolved])
         .await;
 
-    for (result, label) in results.into_iter().zip(["the replay", "the new commit"]) {
-        assert_eq!(
-            result.expect_err(label).code(),
-            ErrorCode::OutcomeUnknown,
-            "{label}"
-        );
-    }
+    // The replay and the new commit.
+    let codes: Vec<_> = results
+        .iter()
+        .map(|result| result.as_ref().err().map(|error| error.code()))
+        .collect();
+    assert_eq!(codes, [Some(ErrorCode::OutcomeUnknown); 2]);
 }
 
 #[tokio::test]

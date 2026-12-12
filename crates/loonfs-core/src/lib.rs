@@ -210,7 +210,7 @@ pub mod publish {
     pub use crate::commit::session_status::{
         FollowOutcome, LockedWriterSessionStatus, ReplacedPositions, SharedWriterSessionStatus,
     };
-    pub use crate::commit::unit_report::{UnitBasis, UnitReport};
+    pub use crate::commit::unit_report::{stands_without_confirmation, UnitBasis, UnitReport};
     pub use crate::commit::CommitFingerprint;
     pub use crate::namespace::writer_epoch::{AcquiredWriter, WriterAcquisition};
     pub use crate::path::write::{CommitIntent, FilesystemOperation};

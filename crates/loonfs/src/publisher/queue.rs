@@ -208,15 +208,10 @@ impl NamespacePublisher {
         candidate: PreparedCandidate,
         permit: &Arc<AdmissionPermit>,
     ) -> Result<Commit> {
-        let commit_id = candidate.candidate.commit_id().clone();
         let enqueued_at = self.context.runtime_core.timer().monotonic_now_ms();
         let (sender, receiver) = oneshot::channel();
-        let queue_depth = self.admit(
-            commit_id,
-            candidate,
-            AdmittedWaiter::new(sender, permit),
-            enqueued_at,
-        )?;
+        let queue_depth =
+            self.admit(candidate, AdmittedWaiter::new(sender, permit), enqueued_at)?;
         self.trace_enqueue(queue_depth);
         receiver.await.map_err(|_| {
             CoreError::WalPublish(WalPublishError::OutcomeUnknown(
@@ -230,7 +225,6 @@ impl NamespacePublisher {
     /// traces once the state lock is released.
     pub(super) fn admit(
         &self,
-        commit_id: CommitId,
         candidate: PreparedCandidate,
         waiter: RequestWaiter,
         enqueued_at: u64,
@@ -238,7 +232,7 @@ impl NamespacePublisher {
         let mut state = self.lock_state();
         let session = self.admitted_session(&state)?;
         let request = QueuedRequest {
-            commit_id,
+            commit_id: candidate.candidate.commit_id().clone(),
             admission_no: state.admissions,
         };
         state.admissions += 1;

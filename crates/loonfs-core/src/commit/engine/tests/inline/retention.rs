@@ -453,11 +453,10 @@ async fn a_fenced_batch_doesnt_replay_a_receipt_that_the_new_writer_pruned_and_r
         )
         .await
         .results;
-    for (result, label) in results.iter().zip(["the retry", "the other request"]) {
-        assert_eq!(
-            result.as_ref().expect_err(label).code(),
-            ErrorCode::WriterFenced,
-            "{label}"
-        );
-    }
+    // The retry and the other request.
+    let codes: Vec<_> = results
+        .iter()
+        .map(|result| result.as_ref().err().map(CoreError::code))
+        .collect();
+    assert_eq!(codes, [Some(ErrorCode::WriterFenced); 2]);
 }

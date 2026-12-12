@@ -473,7 +473,7 @@ The server evaluates a commit request in strict order:
 2. Evaluate `preconditions` in array order. The first failure returns that precondition's error with zero-based `precondition_index`.
 3. Plan and run `operations` in order.
 
-A failed precondition reserves no sequence or inode and leaves the planning view untouched. A commit whose batch's WAL put fails returns the put's error instead of the result of these steps, even a replay or a failed precondition, because the put didn't confirm the state that the steps read ([Failed and unknown outcomes](format.md#64-failed-and-unknown-outcomes)). A commit that is planned again, such as after a put whose outcome wasn't observed, re-evaluates its preconditions against the new tip. Preconditions are admission-time guards: they enter durable storage only through the commit fingerprint and are never re-evaluated during replay.
+A failed precondition reserves no sequence or inode and leaves the planning view untouched. A commit whose batch's WAL put fails returns the put's error instead of the result of these steps, even a replay or a failed precondition, because the put didn't confirm the state that the steps read. The one exception is a commit whose preparation panicked, which returns `server_error` ([Failed and unknown outcomes](format.md#64-failed-and-unknown-outcomes)). A commit that is planned again, such as after a put whose outcome wasn't observed, re-evaluates its preconditions against the new tip. Preconditions are admission-time guards: they enter durable storage only through the commit fingerprint and are never re-evaluated during replay.
 
 ### Actor attribution
 
@@ -554,7 +554,7 @@ To retry a commit safely (for example, after `outcome_unknown`, a transport erro
 - If the original request didn't commit, this attempt can commit normally.
 - If `commit_id` was used for a different request (including changed preconditions, bytes, or actor), the retry returns `commit_id_reuse_conflict`, reporting the original `committed_seq`.
 
-Each retry gets its own answer, from a state that the writer confirmed after the retry arrived, even when an identical request is still in flight. If the WAL put of the retry's batch fails, the retry returns the put's error instead of a replay or a conflict, and the caller sends it again.
+Each retry gets its own answer, from a state that the writer confirmed after the retry arrived, even when an identical request is still in flight. If the WAL put of the retry's batch fails, the retry returns the put's error instead of a replay or a conflict, unless its preparation panicked, and the caller sends it again.
 
 LoonFS serves a retry from its receipt before checking commit limits. A previously committed request still replays if a later release lowers a limit below it, and an over-limit request reusing an existing ID returns `commit_id_reuse_conflict` rather than `invalid_request`.
 

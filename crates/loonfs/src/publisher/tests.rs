@@ -610,7 +610,6 @@ fn try_admit_prepared_candidate(
     namespace_id: &NamespaceId,
     candidate: PreparedCandidate,
 ) -> Result<oneshot::Receiver<crate::Result<Commit>>, CoreError> {
-    let commit_id = candidate.candidate.commit_id().clone();
     drop(publisher.admitted_session(&publisher.lock_state())?);
     let permit = publisher
         .context
@@ -618,7 +617,6 @@ fn try_admit_prepared_candidate(
         .acquire_candidate(namespace_id, &candidate)?;
     let (sender, receiver) = oneshot::channel();
     publisher.admit(
-        commit_id,
         candidate,
         AdmittedWaiter::new(sender, &permit),
         publisher.context.runtime_core.timer().monotonic_now_ms(),
@@ -639,10 +637,8 @@ fn try_admit_merge(
         candidate.wal_record_bytes_upper_bound,
         &reservation.allowance(),
     )?;
-    let commit_id = candidate.candidate.commit_id().clone();
     let (sender, receiver) = oneshot::channel();
     publisher.admit(
-        commit_id,
         candidate,
         AdmittedWaiter::new(sender, &reservation.permit),
         publisher.context.runtime_core.timer().monotonic_now_ms(),
@@ -1610,6 +1606,44 @@ async fn a_sequential_follow_up_publishes_at_once() {
         .expect("a request after its predecessor settled must not be paced")
         .expect("commit");
     }
+}
+
+/// Checks that a session's `last_published_seq` counts only commits that
+/// the session wrote, and not a replay of another session's commit.
+#[tokio::test]
+async fn a_replay_leaves_the_sessions_last_published_seq_alone() {
+    let temp_dir = tempdir().expect("tempdir");
+    let store = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store")) as SharedStore;
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let first_writer = test_writer(store.clone()).await;
+    first_writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("bootstrap");
+    let request = || CommitCandidate::new(create_directory_request("reused", "reused"));
+    let committed = first_writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace")
+        .commit_candidate(request())
+        .await
+        .expect("first commit");
+
+    let second_writer = test_writer(store).await;
+    let namespace = second_writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace again");
+    let replayed = namespace.commit_candidate(request()).await.expect("replay");
+    assert_eq!(replayed, committed);
+    assert_eq!(namespace.last_published_seq(), None);
+    let next = namespace
+        .commit_candidate(CommitCandidate::new(create_directory_request(
+            "next", "next",
+        )))
+        .await
+        .expect("next commit");
+    assert_eq!(namespace.last_published_seq(), Some(next.committed_seq));
 }
 
 /// Checks that a commit whose WAL put is written and loses its answer

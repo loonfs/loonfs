@@ -7,7 +7,7 @@ use crate::commit::engine::CommitCandidate;
 use crate::commit::publish_view::{ViewStart, WriterPosition};
 use crate::commit::session_epoch::SessionEpoch;
 use crate::commit::session_status::{KeptPosition, LockedWriterSessionStatus};
-use crate::commit::unit_report::UnitBasis;
+use crate::commit::unit_report::{stands_without_confirmation, UnitBasis};
 use crate::error::{CoreError, Result};
 use crate::namespace::read_anchor::ensure_stored_writer_epoch;
 use crate::namespace::store::NamespaceStore;
@@ -130,6 +130,10 @@ impl PositionState {
             PublishViewEffect::Unchanged if !wal_tail_discovered => UnitBasis::Session,
             _ => UnitBasis::Store,
         };
+        let published_seq = match &published.effect {
+            PublishViewEffect::Advanced { head, .. } => Some(head.seq),
+            PublishViewEffect::Unchanged | PublishViewEffect::Invalidated => None,
+        };
         let update = self.update_publish_tail_projection(
             &namespace.namespace_id,
             position,
@@ -149,6 +153,7 @@ impl PositionState {
                 },
             }),
             basis,
+            published_seq,
         }
     }
 
@@ -275,9 +280,10 @@ fn is_number_taken(result: &Result<Commit>) -> bool {
 /// manifest, where the caller publishes that result's candidate again.
 ///
 /// A batch that wrote nothing found its view replaced, and nothing confirms
-/// that view, so every result of the batch except a preparation panic's error
-/// takes the `ManifestReplaced` error, and the caller publishes every
-/// candidate again. A batch whose put succeeded keeps its other results,
+/// that view, so every result of the batch takes the `ManifestReplaced`
+/// error, except a result that stands without confirmation (see
+/// [`stands_without_confirmation`]), and the caller publishes those
+/// candidates again. A batch whose put succeeded keeps its other results,
 /// because the put confirmed its view.
 fn drop_replaced_basis(mut report: PublishBatchReport) -> PublishBatchReport {
     let Some(replaced) = report
@@ -290,7 +296,7 @@ fn drop_replaced_basis(mut report: PublishBatchReport) -> PublishBatchReport {
     };
     if matches!(report.effect, PublishViewEffect::Unchanged) {
         for result in &mut report.results {
-            if !matches!(result, Err(CoreError::CommitPreparationPanicked(_))) {
+            if !stands_without_confirmation(result) {
                 *result = replaced.clone();
             }
         }

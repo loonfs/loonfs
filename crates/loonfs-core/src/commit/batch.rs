@@ -8,6 +8,7 @@ use super::candidates::{
 use super::engine::CommitCandidate;
 use super::publish_view::PublishMetadataView;
 use super::session_epoch::SessionEpoch;
+use super::unit_report::stands_without_confirmation;
 use super::wal_payload_from_commit_plan;
 use crate::changes::committed_change_from_wal_record;
 use crate::error::{CoreError, Result};
@@ -103,8 +104,8 @@ pub(crate) struct PublicationClock<'a> {
 /// admission refuses the candidate with its own error. A result that an
 /// earlier plan settled without the batch stands, and the candidate isn't
 /// prepared again, so a commit whose preparation panicked keeps that error.
-/// Each plan after the first accepts fewer candidates than the plan before
-/// it, so the batch plans at most once per candidate.
+/// Each plan after the first settles at least one more candidate, the one
+/// whose evidence expired, so the batch plans at most once per candidate.
 ///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
@@ -363,22 +364,16 @@ fn settle_admission(slot: BatchOutcomeSlot, has_accepted_commits: bool) -> Batch
 }
 
 /// Replaces every result of a batch that wrote nothing with the publication
-/// error, except a preparation panic's error.
-///
-/// Every other result, a replay included, was computed from the batch's view,
-/// and a put that fails doesn't confirm that view, so after another writer's
-/// claim the result could be false. A panic's error says that the server hit
-/// a bug, which stays true whatever the view.
+/// error, except a result that stands without confirmation (see
+/// [`stands_without_confirmation`]), because a put that fails doesn't confirm
+/// the batch's view.
 fn fail_unpublished_slots(slots: &mut [BatchOutcomeSlot], error: &CoreError) {
     for slot in slots {
-        let panicked = matches!(
+        let stands = matches!(
             slot,
-            BatchOutcomeSlot::Settled {
-                outcome: Err(CoreError::CommitPreparationPanicked(_)),
-                ..
-            }
+            BatchOutcomeSlot::Settled { outcome, .. } if stands_without_confirmation(outcome)
         );
-        if !panicked {
+        if !stands {
             *slot = BatchOutcomeSlot::Settled {
                 outcome: Err(error.clone()),
                 depends_on_batch: false,

@@ -221,7 +221,7 @@ pub(super) fn estimated_admission_bytes(
     namespace_id: &NamespaceId,
     estimated_request_bytes: usize,
 ) -> usize {
-    // Include the channel, ID copies, fingerprint and queue bookkeeping.
+    // Include the channel, the commit ID copy and the queue bookkeeping.
     // Candidate bytes include any proof or rejection data retained while
     // waiting to publish.
     estimated_request_bytes

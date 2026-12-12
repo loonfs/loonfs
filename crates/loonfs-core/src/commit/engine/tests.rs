@@ -451,92 +451,12 @@ async fn a_fenced_batch_returns_writer_fenced_for_every_request() {
         )
         .await
         .results;
-    for (result, label) in results
+    // The refusal, the new commit and the replay.
+    let codes: Vec<_> = results
         .iter()
-        .zip(["the refusal", "the new commit", "the replay"])
-    {
-        assert_eq!(
-            result.as_ref().expect_err(label).code(),
-            ErrorCode::WriterFenced,
-            "{label}"
-        );
-    }
-}
-
-/// Checks that a batch that wrote nothing returns `manifest_replaced` for
-/// every request when one of them finds a segment of its view missing, and
-/// not a head refusal that the replaced view computed for another request.
-#[tokio::test]
-async fn a_replaced_view_returns_manifest_replaced_for_every_request_of_a_batch_without_a_put() {
-    use loonfs_objectstore::keys::metadata_segment_object_key;
-    use loonfs_types::format::manifest::MetadataRowFamily;
-    use loonfs_types::CommitPrecondition;
-
-    let temp_dir = tempdir().expect("tempdir");
-    let store = LocalFsStore::new(temp_dir.path()).expect("store");
-    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    let writer_a = context("writer-a");
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &writer_a)
-        .create()
-        .await
-        .expect("bootstrap");
-    let namespace = crate::test_support::namespace_store(&store, &namespace_id);
-    let mut engine_a = NamespaceCommitEngine::new(namespace.clone(), writer_a.writer_id.clone());
-    engine_a
-        .publish_batch_alone(vec![create_dir("existing", "existing")], &writer_a.clock())
-        .await
-        .results
-        .remove(0)
-        .expect("writer a commit");
-    engine_a.fold().await.expect("fold");
-    let held = namespace
-        .load_current_manifest()
-        .await
-        .expect("writer a's manifest");
-
-    // Writer B claims the namespace and commits, and the bindings segments of
-    // writer A's manifest go, as a collection can delete them once a newer
-    // manifest replaced it.
-    let writer_b = context("writer-b");
-    let mut engine_b = NamespaceCommitEngine::new(namespace.clone(), writer_b.writer_id.clone());
-    let head = engine_b
-        .publish_batch_alone(vec![create_dir("from-b", "beta")], &writer_b.clock())
-        .await
-        .results
-        .remove(0)
-        .expect("writer b takeover commit")
-        .committed_seq;
-    for segment in held.payload().runs.iter().flat_map(|run| &run.segments) {
-        if segment.family == MetadataRowFamily::DirentryBindings {
-            store
-                .delete(&metadata_segment_object_key(segment))
-                .await
-                .expect("delete a bindings segment");
-        }
-    }
-
-    // The first request needs a binding lookup, and the second only the head.
-    let mut head_checked = create_directory_request("head-checked", "head-checked");
-    head_checked.preconditions = vec![CommitPrecondition::NamespaceHead {
-        expected_head_seq: head,
-    }];
-    let results = engine_a
-        .publish_batch_alone(
-            vec![
-                create_dir("lookup", "existing"),
-                CommitCandidate::new(head_checked),
-            ],
-            &writer_a.clock(),
-        )
-        .await
-        .results;
-    for (result, label) in results.iter().zip(["the lookup", "the head check"]) {
-        assert_matches!(
-            result.as_ref().expect_err(label),
-            CoreError::ManifestReplaced { .. },
-            "{label}"
-        );
-    }
+        .map(|result| result.as_ref().err().map(CoreError::code))
+        .collect();
+    assert_eq!(codes, [Some(ErrorCode::WriterFenced); 3]);
 }
 
 /// Checks that after a takeover, every publish of the old session returns

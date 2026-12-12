@@ -20,6 +20,19 @@ pub enum UnitBasis {
     Session,
 }
 
+/// Returns whether a commit's `result` stands without a confirmed view.
+///
+/// Nothing confirms the view that an attempt planned from when its WAL put
+/// fails, when the view turns out replaced, or when the session's check
+/// doesn't confirm the position. Only a preparation panic's error stands. It says that the server hit a
+/// bug, which stays true whatever the view, and the commit isn't prepared
+/// again, so the panic is recorded once. Every other result, a replay
+/// included, came from the view, and after another writer's claim it could
+/// be false.
+pub fn stands_without_confirmation(result: &crate::Result<loonfs_types::Commit>) -> bool {
+    matches!(result, Err(crate::CoreError::CommitPreparationPanicked(_)))
+}
+
 /// The value of one unit of a writer session, and what the value rests on.
 #[derive(Debug)]
 pub struct UnitReport<T> {

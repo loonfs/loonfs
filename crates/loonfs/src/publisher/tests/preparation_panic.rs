@@ -227,3 +227,50 @@ async fn a_failed_put_after_a_panic_in_preparation_keeps_the_panics_result() {
         assert_eq!(store.inner().attempts(), 1, "{case}: one WAL put");
     }
 }
+
+/// Checks that a commit whose preparation panics keeps `server_error`, and
+/// that `loonfs.publisher.panics` records the panic once, when the session's
+/// check of the batch, which wrote nothing, fails. The check's failure
+/// replaces only results that its confirmation would have backed.
+#[tokio::test]
+async fn a_failed_check_after_a_panic_in_preparation_keeps_the_panics_result() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&namespace_id);
+    let store = Arc::new(panicking_store(FailStore::matching(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        move |operation| {
+            operation.key().starts_with(&manifests)
+                && matches!(operation.kind(), OperationKind::Head)
+        },
+        InjectedError::Transport("check unavailable".to_owned()),
+    )));
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let (_session, publisher) = session_publisher(
+        store.clone(),
+        &namespace_id,
+        TestCore {
+            metrics_recorder: Some(recorder.clone()),
+            ..TestCore::unpaced()
+        },
+    )
+    .await;
+    for candidate in setup_candidates() {
+        let label = candidate.commit_id().to_string();
+        let receiver =
+            try_admit_candidate(&publisher, &namespace_id, candidate).expect("admit setup commit");
+        recv_commit(receiver, &label).await;
+    }
+
+    store.arm();
+    store.inner().fail_next(1);
+    let error = try_admit_candidate(&publisher, &namespace_id, panicking())
+        .expect("admit the panicking commit")
+        .await
+        .expect("panicking receiver")
+        .expect_err("the panicking commit fails");
+    assert_preparation_panicked(&error);
+    assert_eq!(store.inner().attempts(), 1, "the check ran and failed");
+    assert_eq!(store.attempts(), 1, "prepared once");
+    assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
+}

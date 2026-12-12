@@ -836,6 +836,8 @@ async fn new_rejected_preparation_fails_before_path_planning_without_content_ope
     assert_content_counts(harness.recording.snapshot(), 0, 0, 0, 0);
 }
 
+/// Checks that a duplicate of a request whose WAL put is in flight replays
+/// the request's commit with no content request of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_flight_duplicate_performs_no_additional_content_operations() {
     let temp_dir = tempdir().expect("tempdir");
@@ -858,7 +860,8 @@ async fn in_flight_duplicate_performs_no_additional_content_operations() {
         .into_content_ref();
     let intent = put_request("in-flight-put", "/file.txt", content_ref.clone());
     // Full preparation deliberately costs one content HEAD and one GET; do it
-    // before the reset so this phase isolates publication and duplicate join.
+    // before the reset so this phase isolates publication and the duplicate's
+    // replay.
     let prepared = prepare_content(&store, &namespace_id, &content_ref).await;
     recording.reset();
 
@@ -877,12 +880,9 @@ async fn in_flight_duplicate_performs_no_additional_content_operations() {
     let primary_counts = recording.snapshot();
     assert_content_counts(primary_counts, 0, 0, 0, 0);
 
-    let mut duplicate =
-        Box::pin(namespace.commit_candidate(CommitCandidate::prepared(intent, vec![prepared])));
-    assert!(
-        futures::poll!(duplicate.as_mut()).is_pending(),
-        "the duplicate must join the in-flight primary"
-    );
+    // The duplicate waits in a later batch than the primary, and its receipt
+    // lookup replays the primary's commit.
+    let duplicate = namespace.commit_candidate(CommitCandidate::prepared(intent, vec![prepared]));
     blocking.release();
 
     let duplicate_receipt = duplicate.await.expect("duplicate receipt");
