@@ -20,6 +20,7 @@ use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup, MetadataRunMa
 use futures::{stream, StreamExt};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
+use loonfs_types::format::manifest::RunTier;
 use loonfs_types::format::manifest::{
     MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload,
 };
@@ -224,16 +225,19 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// head must be at or above the head of the manifest that the build
     /// planned from: a result planned from a manifest with a higher head
     /// shows that another process published since, so the install puts
-    /// nothing. The output
-    /// is placed at the tier that the build planned: the group's base at the
-    /// head of the manifest that the build planned from, or a delta at its
-    /// newest input's sequence, and its run number is the basis's
-    /// `next_run_no`. An empty output drops the inputs and adds no run, and
-    /// the replacement keeps every other run of the basis. A basis that
-    /// fails a check, an output that is too old immediately before the put, and
-    /// a replacement that a reader would refuse publish nothing and return
-    /// the refusal (see [`InstallRefusal`]). A refusal puts nothing, so its
-    /// report's basis is `UnitBasis::Session`.
+    /// nothing. A build that planned a base dropped rows that an older run's
+    /// rows need, so the basis must not list a run of the group older than
+    /// every input run; a correct builder's result meets one only at a
+    /// session whose manifest is behind the manifest that the build planned
+    /// from. The output is placed at the tier that the build planned: the
+    /// group's base at the head of the manifest that the build planned from,
+    /// or a delta at its newest input's sequence, and its run number is the
+    /// basis's `next_run_no`. An empty output drops the inputs and adds no
+    /// run, and the replacement keeps every other run of the basis. A basis
+    /// that fails a check, an output that is too old immediately before the
+    /// put, and a replacement that a reader would refuse publish nothing and
+    /// return the refusal (see [`InstallRefusal`]). A refusal puts nothing,
+    /// so its report's basis is `UnitBasis::Session`.
     pub(crate) async fn install_compaction_in_turn(
         &self,
         turn: LaneTurn<'_>,
@@ -257,6 +261,20 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 planned_head_seq: build.planned_from.head_seq,
                 basis_head_seq: basis.head_seq,
             }));
+        }
+        // A base's build dropped rows that an older run's rows need, so its
+        // output must not stand above an older run of the group. A correct
+        // builder's result meets one only at a session whose manifest is
+        // behind the manifest that the build planned from. `runs` is newest
+        // first, so its last run with rows of the group is the oldest.
+        if build.planned_tier == RunTier::Base
+            && runs
+                .iter()
+                .rev()
+                .find(|run| group_run_descriptors(run, build.group).next().is_some())
+                .is_some_and(|oldest| !build.input_runs.contains(&oldest.run_no))
+        {
+            return Ok(refused(InstallRefusal::OlderRunBelowBase));
         }
         // The basis lists every input run, and a run keeps its sequence, so
         // a delta's sequence is the one that the build planned.

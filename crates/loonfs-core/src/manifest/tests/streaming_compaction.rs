@@ -2703,30 +2703,15 @@ async fn a_unit_built_before_a_retention_advance_installs_after_it() {
     assert_eq!(unit.run_seq, planned_head_seq);
 }
 
-/// The rows of `group` that a read at or above the retention floor can see,
-/// in the current manifest.
-async fn group_rows_at_or_above_floor<S: ObjectStore + ?Sized>(
-    store: &S,
-    namespace_id: &NamespaceId,
-    group: MetadataFamilyGroup,
-) -> BTreeMap<ApiMetadataRowFamily, Vec<MetadataRow>> {
-    let segments = load_current_manifest_segments(store, namespace_id).await;
-    let floor_seq = segments.manifest().payload().retention_floor_seq;
-    let mut rows = group_rows_from_manifest(&segments, group).await;
-    for family_rows in rows.values_mut() {
-        family_rows.retain(|row| manifest_row_commit_seq(row) >= floor_seq);
-    }
-    rows
-}
-
 /// Checks that a unit built as a delta, whose group's older runs a base
 /// install with an empty output replaced before it, installs as a delta at
-/// its newest input's sequence, below the newer run outside its window, and
-/// that in either order of the two installs a read at or above the floor
-/// sees the rows that it saw before either install.
+/// its newest input's sequence, so the group's runs are that delta and the
+/// newer run outside its window, and that in either order of the two installs
+/// the group's rows are the rows of every run but the two that the base
+/// replaced.
 ///
 /// The group is the commit history, whose base drops every row below the
-/// floor, so the base over the two oldest runs, all below the floor, writes
+/// floor, so the base over the two oldest runs, both below the floor, writes
 /// nothing.
 #[tokio::test]
 async fn a_delta_whose_older_runs_were_replaced_installs_as_a_delta_with_the_same_rows() {
@@ -2749,10 +2734,10 @@ async fn a_delta_whose_older_runs_were_replaced_installs_as_a_delta_with_the_sam
             .expect("write file");
         writer.folded_manifest().await.expect("fold");
     };
-    // Four runs below the floor, the first of them the group's base, and
-    // one above it.
+    // Four runs, the first of them the group's base, then the floor at the
+    // fourth run's commit, then one run above it.
     for file in 0..4 {
-        write_and_fold(&format!("/below-{file}.txt")).await;
+        write_and_fold(&format!("/f{file}.txt")).await;
     }
     clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
     writer
@@ -2763,11 +2748,15 @@ async fn a_delta_whose_older_runs_were_replaced_installs_as_a_delta_with_the_sam
     write_and_fold("/above.txt").await;
 
     let group = MetadataFamilyGroup::Commits;
+    let group_runs = |manifest: &NamespaceManifestEnvelope| {
+        let mut runs = input_runs_for_group(manifest, group);
+        runs.reverse();
+        runs
+    };
     let current = load_current_manifest_segments(&store, &namespace)
         .await
         .loaded_manifest();
-    let mut runs = input_runs_for_group(&current.envelope, group);
-    runs.reverse();
+    let runs = group_runs(&current.envelope);
     assert_eq!(runs.len(), 5, "a base and four delta runs");
     let spec = |window: &[MetadataRunManifest], placement| {
         MetadataCompactionSpec::new(
@@ -2812,42 +2801,43 @@ async fn a_delta_whose_older_runs_were_replaced_installs_as_a_delta_with_the_sam
     let base_result = compact(&base).await;
     let delta_result = compact(&delta).await;
     assert!(base_result.output_segments.is_empty(), "{base_result:?}");
-    let before = group_rows_at_or_above_floor(&store, &namespace, group).await;
-    assert!(before.values().any(|rows| !rows.is_empty()), "{before:?}");
+    // Each run holds the commits of one fold, so the rows of the two runs
+    // that the base replaces are the rows at or below the second run's
+    // sequence.
+    let mut expected = group_rows_of_current_manifest(&store, &namespace, group).await;
+    for rows in expected.values_mut() {
+        rows.retain(|row| manifest_row_commit_seq(row) > runs[1].run_seq);
+    }
+    let expected_runs = vec![
+        (RunTier::Delta, delta_seq),
+        (RunTier::Delta, runs[4].run_seq),
+    ];
     let other_directory = tempdir().expect("tempdir");
     copy_store_tree(directory.path(), other_directory.path());
     let other = LocalFsStore::new(other_directory.path()).expect("store");
 
     let base_first = maintenance(&store, &namespace);
     publish_streaming_compaction(&base_first, &base, &base_input, &base_result).await;
-    let CompactionUnitOutcome::Published { manifest, .. } =
-        finalize_streaming_compaction(&base_first, &delta, &delta_input, &delta_result).await
-    else {
-        panic!("the delta's inputs are still listed");
-    };
-    let installed = manifest.manifest().payload();
-    let unit = installed
-        .runs
-        .iter()
-        .max_by_key(|run| run.run_no)
-        .expect("the unit's run");
-    assert_eq!(
-        (unit.tier, unit.run_seq),
-        (RunTier::Delta, delta_seq),
-        "the delta installs as a delta at its newest input's sequence"
-    );
-    assert_eq!(
-        group_rows_at_or_above_floor(&store, &namespace, group).await,
-        before
-    );
-
+    publish_streaming_compaction(&base_first, &delta, &delta_input, &delta_result).await;
     let delta_first = maintenance(&other, &namespace);
     publish_streaming_compaction(&delta_first, &delta, &delta_input, &delta_result).await;
     publish_streaming_compaction(&delta_first, &base, &base_input, &base_result).await;
-    assert_eq!(
-        group_rows_at_or_above_floor(&other, &namespace, group).await,
-        before
-    );
+    for installed in [&store, &other] {
+        let manifest = load_current_manifest_segments(installed, &namespace)
+            .await
+            .loaded_manifest();
+        assert_eq!(
+            group_runs(&manifest.envelope)
+                .iter()
+                .map(|run| (run.tier, run.run_seq))
+                .collect::<Vec<_>>(),
+            expected_runs
+        );
+        assert_eq!(
+            group_rows_of_current_manifest(installed, &namespace, group).await,
+            expected
+        );
+    }
 }
 
 /// Checks that a session's claim discovers the current manifest once, and

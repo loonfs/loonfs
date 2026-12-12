@@ -227,6 +227,13 @@ pub enum InstallRefusal {
         /// The head of the manifest that the install publishes over.
         basis_head_seq: CommitSeq,
     },
+    /// The build planned its output as the group's base, and the manifest that the install
+    /// publishes over has a run of the group older than every input run. A base's build drops
+    /// rows that an older run's rows would need, so the install doesn't place such an output
+    /// above that run. A correct builder's result meets this only at a writer whose newest
+    /// manifest is behind the manifest that the build planned from, which returns
+    /// `writer_fenced` instead.
+    OlderRunBelowBase,
     /// An output's descriptor records another namespace as the segment's owner.
     OutputOfAnotherNamespace {
         /// The output's object key.

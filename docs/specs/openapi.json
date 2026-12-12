@@ -3302,6 +3302,7 @@
           "mapping": {
             "inputs_gone": "#/components/schemas/InstallRefusalInputsGone",
             "invalid_manifest": "#/components/schemas/InstallRefusalInvalidManifest",
+            "older_run_below_base": "#/components/schemas/InstallRefusalOlderRunBelowBase",
             "output_checksum_mismatch": "#/components/schemas/InstallRefusalOutputChecksumMismatch",
             "output_missing": "#/components/schemas/InstallRefusalOutputMissing",
             "output_no_provider_timestamp": "#/components/schemas/InstallRefusalOutputNoProviderTimestamp",
@@ -3317,6 +3318,9 @@
           },
           {
             "$ref": "#/components/schemas/InstallRefusalPlannedAheadOfBasis"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalOlderRunBelowBase"
           },
           {
             "$ref": "#/components/schemas/InstallRefusalOutputOfAnotherNamespace"
@@ -3369,6 +3373,21 @@
         },
         "required": [
           "message",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalOlderRunBelowBase": {
+        "description": "The build planned its output as the group's base, and the manifest that the install\npublishes over has a run of the group older than every input run. A base's build drops\nrows that an older run's rows would need, so the install doesn't place such an output\nabove that run. A correct builder's result meets this only at a writer whose newest\nmanifest is behind the manifest that the build planned from, which returns\n`writer_fenced` instead.",
+        "properties": {
+          "kind": {
+            "enum": [
+              "older_run_below_base"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
           "kind"
         ],
         "type": "object"

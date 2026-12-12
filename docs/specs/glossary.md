@@ -241,7 +241,7 @@ Rewriting a window of runs within one family group (up to 8 runs by default) int
 
 ### Build
 
-The work of a [compaction](#compaction) unit or of an extension's steps, such as grep's, without its publication. A build reads the namespace as any reader does, plans from the manifest that it read, writes output segments with fresh IDs, and publishes nothing. Its "build result" lists the manifest that it planned from, its inputs (a family group's input runs with their segments, or the change number of the extension entry that the build started from) and its outputs (output segments, or the segments that the extension's change adds), and refers to no writer, so any process can build and the namespace's writer installs the result. A builder writes the result to the namespace's store as a "build result object" under a fresh `build_id`, and the writer's process reads the object by that ID. No manifest lists the object, and a collection deletes it by its age. See [Streaming compaction](format.md#104-streaming-compaction).
+The work of a [compaction](#compaction) unit or of an extension's steps, such as grep's, without its publication. A build reads the namespace as any reader does, plans from the manifest that it read, writes output segments with fresh IDs, and publishes nothing. Its "build result" lists the manifest that it planned from, its inputs (a family group, the tier that the build planned its output for, and the input runs with their segments, or the change number of the extension entry that the build started from) and its outputs (output segments, or the segments that the extension's change adds), and refers to no writer, so any process can build and the namespace's writer installs the result. A builder writes the result to the namespace's store as a "build result object" under a fresh `build_id`, and the writer's process reads the object by that ID. No manifest lists the object, and a collection deletes it by its age. See [Streaming compaction](format.md#104-streaming-compaction).
 
 ### Builder
 
@@ -249,7 +249,7 @@ A process that builds outside the namespace's writer, through a read-only handle
 
 ### Install
 
-The one publication of a [build](#build) result, by the namespace's writer, in a turn of its [publication lane](#publication-lane). The install checks each output with a HEAD before the turn, refuses the result when its inputs are gone or an output is missing, too old or unreadable, and otherwise publishes the manifest that lists the outputs in place of the inputs. The writer's own compaction units and grep steps install the same way as a builder's results, which a builder sends to the writer's server as an `install` maintenance job. See [Streaming compaction](format.md#104-streaming-compaction).
+The one publication of a [build](#build) result, by the namespace's writer, in a turn of its [publication lane](#publication-lane). The install checks each output with a HEAD before the turn, refuses the result when its inputs are gone, when it planned from a manifest ahead of the writer's, when it planned a base above an older run of the group, or when an output is missing, too old or unreadable, and otherwise publishes the manifest that lists the outputs in place of the inputs. The writer's own compaction units and grep steps install the same way as a builder's results, which a builder sends to the writer's server as an `install` maintenance job. See [Streaming compaction](format.md#104-streaming-compaction).
 
 ### Retention floor
 

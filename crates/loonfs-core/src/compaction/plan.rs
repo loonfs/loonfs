@@ -157,7 +157,8 @@ pub(crate) fn plan_group(
 /// one base run.
 ///
 /// A compaction that starts above the oldest run writes a delta-tier run and
-/// preserves every input row. The output uses its newest input sequence so it
+/// keeps every input row except superseded content layouts (format spec,
+/// "Row retention during a base compaction"). The output uses its newest input sequence so it
 /// remains in the same position relative to runs outside the selected window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionPlacement {
@@ -167,7 +168,8 @@ pub(crate) enum CompactionPlacement {
     /// "Retention and compaction").
     Base { output_seq: CommitSeq },
     /// The window started above the group's oldest run. The output is a delta
-    /// run at the newest input's sequence, and nothing is dropped.
+    /// run at the newest input's sequence, and only superseded content
+    /// layouts are dropped.
     Delta { output_seq: CommitSeq },
 }
 

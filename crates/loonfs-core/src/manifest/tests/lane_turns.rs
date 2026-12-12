@@ -248,6 +248,55 @@ async fn a_unit_whose_input_segments_differ_from_the_basis_is_refused() {
     }
 }
 
+/// Checks that a result that planned its output as the group's base is
+/// refused in its turn, without a request, when the manifest that the
+/// install publishes over lists a run of the group older than every input
+/// run, at the head that the result planned from, so no output that dropped
+/// a base's rows stands above that run. A displaced session whose manifest
+/// still lists runs that a newer manifest's install replaced meets such a
+/// result. The result's inputs are the built unit's window without the
+/// group's oldest run, which the manifest still lists, and its output is
+/// empty, as a base's is when the floor drops every row, so the candidate
+/// would pass every other check.
+#[tokio::test]
+async fn a_unit_planned_as_a_base_above_an_older_run_is_refused() {
+    let mut writer = Writer::open_namespace("base-above-older-run").await;
+    let position = writer.fold_until_compaction_due().await;
+    let built = writer.write_unit(&position).await;
+    let current = writer
+        .namespace()
+        .load_current_manifest()
+        .await
+        .expect("the manifest that the unit planned from");
+    let runs = crate::segment::runs::runs_newest_first(current.payload());
+    let above_oldest = match built.planned_tier {
+        RunTier::Base => built.input_runs[1..].to_vec(),
+        RunTier::Delta => built.input_runs.clone(),
+    };
+    let input_segments =
+        crate::compaction::publication::input_segments(&runs, built.group, &above_oldest)
+            .expect("the manifest lists the window's runs");
+    let build = CompactionBuild::from_parts(
+        built.planned_from().clone(),
+        built.group,
+        RunTier::Base,
+        above_oldest,
+        input_segments,
+        Vec::new(),
+    )
+    .expect("a result with inputs");
+    let verified = writer.verify_unit(build).await;
+    writer.store.reset();
+    assert_matches!(
+        writer.install_unit(verified).await,
+        crate::InstallTurnOutcome::Refused(crate::InstallRefusal::OlderRunBelowBase)
+    );
+    assert_eq!(
+        loonfs_test_support::stores::request_lines(&writer.store.take()),
+        Vec::<String>::new()
+    );
+}
+
 /// Checks that a compaction unit whose input runs a publication of its
 /// session replaced before the unit's turn (here a unit of the same group,
 /// planned from the same position) publishes nothing, sends no request in
