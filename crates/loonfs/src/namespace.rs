@@ -196,10 +196,11 @@ impl Namespace<Writable> {
         self.session().status()
     }
 
-    /// Returns the highest seq this session has committed, or `None` before its
-    /// first commit.
+    /// Returns the highest seq that this session knows it published, or `None`
+    /// before its first known publication.
     ///
-    /// Reads memory only. A commit from another session or another process does
+    /// A commit whose WAL put has an unknown outcome, and a replay of a commit
+    /// that an earlier put published, leave it unchanged. Reads memory only. A commit from another session or another process does
     /// not change it.
     pub fn last_published_seq(&self) -> Option<CommitSeq> {
         self.session().last_published_seq()

@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use loonfs::content_tokens::ContentTokenError;
+use loonfs::metrics::{DefaultMetricsRecorder, MetricValue};
 use loonfs::publish::{
     parse_mutation_path, CommitCandidate, CommitIntent, ContentPreparationError,
     FilesystemOperation, PreparedContent,
@@ -150,8 +151,26 @@ async fn build_initialized_writer(
     namespace_id: &NamespaceId,
     writer_id: &str,
 ) -> LoonFs<Writable> {
+    build_initialized_writer_recording(
+        store,
+        namespace_id,
+        writer_id,
+        Arc::new(DefaultMetricsRecorder::new()),
+    )
+    .await
+}
+
+/// Builds a writer as [`build_initialized_writer`] does, whose metrics go to
+/// `recorder`.
+async fn build_initialized_writer_recording(
+    store: SharedObjectStore,
+    namespace_id: &NamespaceId,
+    writer_id: &str,
+    recorder: Arc<DefaultMetricsRecorder>,
+) -> LoonFs<Writable> {
     let writer = LoonFs::builder_with_store(store, loonfs::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id(writer_id))
+        .metrics_recorder(recorder)
         .config(loonfs::RuntimeConfig {
             inline_content: loonfs::InlineContentPolicy {
                 inline_content_threshold_bytes: 0,
@@ -836,8 +855,22 @@ async fn new_rejected_preparation_fails_before_path_planning_without_content_ope
     assert_content_counts(harness.recording.snapshot(), 0, 0, 0, 0);
 }
 
-/// Checks that a duplicate of a request whose WAL put is in flight replays
-/// the request's commit with no content request of its own.
+/// Returns the requests that the writer's namespace queues hold.
+fn queue_depth(recorder: &DefaultMetricsRecorder) -> i64 {
+    let snapshot = recorder.snapshot();
+    let entry = snapshot
+        .by_name("loonfs.publisher.queue_depth")
+        .next()
+        .expect("the counter is registered");
+    match entry.value {
+        MetricValue::UpDownCounter(depth) => depth,
+        ref other => panic!("expected an up-down counter, found {other:?}"),
+    }
+}
+
+/// Checks that a duplicate of a request, queued while the request's WAL put
+/// is in flight, replays the request's commit with no content request of its
+/// own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn in_flight_duplicate_performs_no_additional_content_operations() {
     let temp_dir = tempdir().expect("tempdir");
@@ -848,7 +881,14 @@ async fn in_flight_duplicate_performs_no_additional_content_operations() {
         crate::common::data_wal_put_for(&namespace_id),
     ));
     let store: SharedObjectStore = blocking.clone();
-    let writer = build_initialized_writer(store.clone(), &namespace_id, "duplicate-writer").await;
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let writer = build_initialized_writer_recording(
+        store.clone(),
+        &namespace_id,
+        "duplicate-writer",
+        recorder.clone(),
+    )
+    .await;
     let namespace = writer
         .open_namespace(&namespace_id)
         .await
@@ -880,12 +920,30 @@ async fn in_flight_duplicate_performs_no_additional_content_operations() {
     let primary_counts = recording.snapshot();
     assert_content_counts(primary_counts, 0, 0, 0, 0);
 
-    // The duplicate waits in a later batch than the primary, and its receipt
-    // lookup replays the primary's commit.
-    let duplicate = namespace.commit_candidate(CommitCandidate::prepared(intent, vec![prepared]));
+    // The duplicate enters the queue while the primary's put waits, so it
+    // waits in a later batch, and its receipt lookup replays the primary's
+    // commit.
+    let duplicate = {
+        let namespace = namespace.clone();
+        tokio::spawn(async move {
+            namespace
+                .commit_candidate(CommitCandidate::prepared(intent, vec![prepared]))
+                .await
+        })
+    };
+    loonfs_test_support::clock::bounded(std::time::Duration::from_secs(10), async {
+        while queue_depth(&recorder) != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the duplicate enters the queue");
     blocking.release();
 
-    let duplicate_receipt = duplicate.await.expect("duplicate receipt");
+    let duplicate_receipt = duplicate
+        .await
+        .expect("duplicate task")
+        .expect("duplicate receipt");
     let primary_receipt = primary
         .await
         .expect("primary task")

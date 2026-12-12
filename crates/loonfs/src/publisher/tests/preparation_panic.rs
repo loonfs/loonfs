@@ -230,8 +230,9 @@ async fn a_failed_put_after_a_panic_in_preparation_keeps_the_panics_result() {
 
 /// Checks that a commit whose preparation panics keeps `server_error`, and
 /// that `loonfs.publisher.panics` records the panic once, when the session's
-/// check of the batch, which wrote nothing, fails. The check's failure
-/// replaces only results that its confirmation would have backed.
+/// check of the batch fails. The batch wrote nothing because the neighbor
+/// was refused, and the check's failure replaces only the neighbor's
+/// refusal, the one result that its confirmation would have backed.
 #[tokio::test]
 async fn a_failed_check_after_a_panic_in_preparation_keeps_the_panics_result() {
     let temp_dir = tempdir().expect("tempdir");
@@ -264,13 +265,65 @@ async fn a_failed_check_after_a_panic_in_preparation_keeps_the_panics_result() {
 
     store.arm();
     store.inner().fail_next(1);
+    let failed = try_admit_candidate(&publisher, &namespace_id, panicking())
+        .expect("admit the panicking commit");
+    // `/a` is a file, so the neighbor is refused and the batch puts nothing.
+    let neighbor = admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("neighbor", "a"),
+    );
+    let error = failed
+        .await
+        .expect("panicking receiver")
+        .expect_err("the panicking commit fails");
+    assert_preparation_panicked(&error);
+    let neighbor = neighbor
+        .await
+        .expect("neighbor receiver")
+        .expect_err("the check fails");
+    assert_matches!(
+        neighbor,
+        Error::Core(CoreError::ControlObjectLoad(_)),
+        "the check's error replaces the refusal"
+    );
+    assert_eq!(store.inner().attempts(), 1, "the check ran and failed");
+    assert_eq!(store.attempts(), 1, "prepared once");
+    assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
+}
+
+/// Checks that a batch whose only commit's preparation panicked returns the
+/// panic's `server_error` without a check of the session's position, so a
+/// panic in that check can't replace it.
+#[tokio::test]
+async fn a_batch_of_a_panic_in_preparation_alone_sends_no_check() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&namespace_id);
+    let store = Arc::new(panicking_store(PanicStore::panicking_on(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        move |operation| {
+            operation.key().starts_with(&manifests)
+                && matches!(operation.kind(), OperationKind::Head)
+        },
+    )));
+    let (_session, publisher) =
+        session_publisher(store.clone(), &namespace_id, TestCore::unpaced()).await;
+    for candidate in setup_candidates() {
+        let label = candidate.commit_id().to_string();
+        let receiver =
+            try_admit_candidate(&publisher, &namespace_id, candidate).expect("admit setup commit");
+        recv_commit(receiver, &label).await;
+    }
+
+    store.arm();
+    store.inner().arm();
     let error = try_admit_candidate(&publisher, &namespace_id, panicking())
         .expect("admit the panicking commit")
         .await
         .expect("panicking receiver")
         .expect_err("the panicking commit fails");
     assert_preparation_panicked(&error);
-    assert_eq!(store.inner().attempts(), 1, "the check ran and failed");
+    assert_eq!(store.inner().attempts(), 0, "no check");
     assert_eq!(store.attempts(), 1, "prepared once");
-    assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
 }

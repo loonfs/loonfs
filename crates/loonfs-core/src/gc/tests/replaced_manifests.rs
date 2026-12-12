@@ -239,6 +239,75 @@ async fn a_batch_without_a_put_on_a_collected_view_plans_every_request_again() {
     );
 }
 
+/// Checks that a batch whose WAL put succeeds reports the sequence it
+/// published when another of its requests finds a segment of its view
+/// missing, because the same writer installed a compaction during the batch
+/// and a collection deleted the replaced segments. The published request
+/// keeps its commit, and only the other request returns `manifest_replaced`.
+#[tokio::test]
+async fn a_batch_with_a_put_on_a_collected_view_reports_its_published_sequence() {
+    use crate::test_support::create_directory_request;
+    use loonfs_objectstore::keys::metadata_segment_prefix;
+    use loonfs_test_support::stores::{BlockingStore, OperationSelector};
+
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("replaced").expect("namespace");
+    let store = BlockingStore::new(
+        MetadataMapStore::aged(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::any(),
+        ),
+        KeyPredicate::prefix(metadata_segment_prefix(&namespace_id)),
+        OperationSelector::Read,
+    );
+    let (fixture, _previous) = seed_segments(&store, &namespace_id).await;
+    let mut session = fixture.session().await;
+    let position = session.writer_position().expect("the session's position");
+    let lane = session.publication_lane();
+
+    // The first request's path sorts before every binding, so it reads no
+    // segment, and the second request needs the bindings that the
+    // compaction drops.
+    let candidates = vec![
+        CommitCandidate::new(create_directory_request("fresh", "a-fresh")),
+        CommitCandidate::new(create_directory_request("lookup", "docs/one")),
+    ];
+    let clock = context(NOW_MS).clock();
+    store.block_next();
+    let batch = session.publish_batch_alone(&candidates, &clock);
+    // The same writer installs a compaction through its lane while the batch
+    // reads a binding segment, and a collection then deletes the segments
+    // that only the replaced manifest lists.
+    let install_and_collect = async {
+        store.wait_until_blocked().await;
+        let outcome = fixture
+            .engine()
+            .compact_in_lane(&position, &lane)
+            .await
+            .expect("compact bindings");
+        assert_matches!(outcome, CompactionUnitOutcome::Published { .. });
+        let recent = MetadataMapStore::new(
+            &store,
+            KeyPredicate::manifest(&namespace_id),
+            |mut metadata| {
+                metadata.last_modified_at_ms = Some(NOW_MS - 1_000);
+                metadata
+            },
+        );
+        crate::test_support::namespace_store(&recent, &namespace_id)
+            .gc(&context(NOW_MS).clock())
+            .await
+            .expect("collection");
+        store.release();
+    };
+    let (published, ()) = tokio::join!(batch, install_and_collect);
+
+    let [Ok(commit), Err(CoreError::ManifestReplaced { .. })] = published.results.as_slice() else {
+        panic!("one commit and one replaced view: {:?}", published.results);
+    };
+    assert_eq!(published.published_seq, Some(commit.committed_seq));
+}
+
 /// Checks that a collection keeps a replaced manifest, and the segments that
 /// only it lists, while they are younger than the grace window, and that they
 /// go at the first collection once they are at least as old as the grace

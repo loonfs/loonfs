@@ -113,6 +113,12 @@ impl PositionState {
         )
         .await;
         let position = publish_view.into_position();
+        // Read before a replaced view invalidates the effect: a put that
+        // succeeded beside a `manifest_replaced` still published its commits.
+        let published_seq = match &published.effect {
+            PublishViewEffect::Advanced { head, .. } => Some(head.seq),
+            PublishViewEffect::Unchanged | PublishViewEffect::Invalidated => None,
+        };
         let mut published = drop_replaced_basis(published);
         if published.results.iter().any(is_number_taken) {
             let error = self
@@ -126,13 +132,16 @@ impl PositionState {
                 *result = Err(error.clone());
             }
         }
+        // Results that all stand without confirmation rest on no position,
+        // so the session doesn't check one for them.
         let basis = match published.effect {
-            PublishViewEffect::Unchanged if !wal_tail_discovered => UnitBasis::Session,
+            PublishViewEffect::Unchanged
+                if !wal_tail_discovered
+                    && !published.results.iter().all(stands_without_confirmation) =>
+            {
+                UnitBasis::Session
+            }
             _ => UnitBasis::Store,
-        };
-        let published_seq = match &published.effect {
-            PublishViewEffect::Advanced { head, .. } => Some(head.seq),
-            PublishViewEffect::Unchanged | PublishViewEffect::Invalidated => None,
         };
         let update = self.update_publish_tail_projection(
             &namespace.namespace_id,

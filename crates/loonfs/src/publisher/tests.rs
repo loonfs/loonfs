@@ -507,21 +507,20 @@ fn one_fold_at_a_time() -> ExecutionBudget {
         .build()
 }
 
-/// Yields until `expected` requests that have `commit_id` are queued or
-/// being published.
+/// Yields until `expected` requests that have `commit_id` are queued.
 async fn wait_for_commit_waiters(
     publisher: &NamespacePublisher,
     commit_id: &CommitId,
     expected: usize,
 ) {
     loop {
-        let waiters = publisher_state(publisher)
-            .in_flight
-            .keys()
-            .filter(|request| request.commit_id == *commit_id)
+        let queued = publisher_state(publisher)
+            .queue
+            .iter()
+            .flat_map(|batch| &batch.candidates)
+            .filter(|queued| queued.candidate.commit_id() == commit_id)
             .count();
-        let ready = waiters >= expected;
-        if ready {
+        if queued >= expected {
             return;
         }
         tokio::task::yield_now().await;
@@ -1155,9 +1154,11 @@ async fn publisher_admits_pending_batch_while_active_publish_blocks() {
     assert_eq!(wal_keys.len(), 3);
 }
 
-/// Checks that a retry of a request that committed replays its commit while
-/// another request with the same commit ID waits in the queue, and that the
-/// other request gets the conflict with the first request's receipt.
+/// Checks that a retry of a request that committed replays its commit, and
+/// that another request with the same commit ID, queued before the retry
+/// while a publication waits in the store, gets the conflict with the first
+/// request's receipt. The other request enters the queue first, so it
+/// finishes in a batch before the retry's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_retry_of_a_committed_request_replays_beside_another_request_under_its_commit_id() {
     let temp_dir = tempdir().expect("tempdir");
@@ -1176,7 +1177,8 @@ async fn a_retry_of_a_committed_request_replays_beside_another_request_under_its
     assert_eq!(committed.committed_seq, CommitSeq(1));
 
     // Another commit's publication waits in the store, so the requests that
-    // follow wait in the queue together.
+    // follow wait in the queue, in later batches because they share a commit
+    // ID.
     store.block_next();
     let blocked = admit_commit(
         &publisher,
@@ -1249,7 +1251,7 @@ async fn another_request_under_a_commit_id_in_flight_gets_the_conflict_with_the_
         tokio::spawn(async move { publisher.submit(CommitCandidate::new(request)).await })
     };
     let active_commit_id = CommitId::parse("active").expect("valid commit id");
-    wait_for_commit_waiters(&publisher, &active_commit_id, 3).await;
+    wait_for_commit_waiters(&publisher, &active_commit_id, 2).await;
 
     store.release();
     let active_response = recv_commit(active, "active").await;

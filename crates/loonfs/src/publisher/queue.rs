@@ -34,7 +34,7 @@ impl OpenBatch {
     fn has_commit_id(&self, commit_id: &CommitId) -> bool {
         self.candidates
             .iter()
-            .any(|candidate| candidate.request.commit_id == *commit_id)
+            .any(|candidate| candidate.candidate.commit_id() == commit_id)
     }
 }
 
@@ -57,7 +57,8 @@ impl PreparedCandidate {
 #[derive(Clone)]
 pub(super) struct BatchCandidate {
     pub(super) permit: Arc<AdmissionPermit>,
-    pub(super) request: QueuedRequest,
+    /// The request's number in admission order, which keys its caller.
+    pub(super) admission_no: u64,
     pub(super) candidate: CommitCandidate,
     pub(super) enqueued_at: u64,
     /// Whether this commit was queued when a wait at the write stop ended, so
@@ -71,19 +72,6 @@ pub(super) struct BatchCandidate {
     /// another publish, because the engine returns a retry's result from its
     /// receipt.
     pub(super) write_stop_reason: Option<String>,
-}
-
-/// One admitted request: its commit ID and its number in admission order.
-///
-/// Every call is a request of its own, with a candidate of its own and one
-/// caller, even when it sends the same request as a call in flight. A
-/// request with the commit ID of a request in the tail batch goes into a
-/// later batch, and the engine decides it from the commit's receipt first,
-/// against a view that it confirms after the request arrived.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) struct QueuedRequest {
-    pub(super) commit_id: CommitId,
-    pub(super) admission_no: u64,
 }
 
 /// The caller that waits for one request's result.
@@ -220,9 +208,14 @@ impl NamespacePublisher {
         })?
     }
 
-    /// Queues `candidate`, whose result goes to `waiter` (see
-    /// [`QueuedRequest`]), and returns the queue depth that the admission
-    /// traces once the state lock is released.
+    /// Queues `candidate`, whose result goes to `waiter`, and returns the
+    /// queue depth that the admission traces once the state lock is released.
+    ///
+    /// Every call is a request of its own, with a candidate of its own and
+    /// one caller, even when it sends the same request as a call in flight.
+    /// A request with the commit ID of a request in the tail batch goes into
+    /// a later batch, and the engine decides it from the commit's receipt
+    /// first, against a view that it confirms after the request arrived.
     pub(super) fn admit(
         &self,
         candidate: PreparedCandidate,
@@ -231,10 +224,7 @@ impl NamespacePublisher {
     ) -> std::result::Result<usize, CoreError> {
         let mut state = self.lock_state();
         let session = self.admitted_session(&state)?;
-        let request = QueuedRequest {
-            commit_id: candidate.candidate.commit_id().clone(),
-            admission_no: state.admissions,
-        };
+        let admission_no = state.admissions;
         state.admissions += 1;
         let queued = queued_candidates(&state);
         let is_merge = candidate.candidate.is_merge();
@@ -256,7 +246,7 @@ impl NamespacePublisher {
             .inline_content_bytes_upper_bound(threshold);
         let candidate = BatchCandidate {
             permit: Arc::clone(&waiter.permit),
-            request: request.clone(),
+            admission_no,
             candidate: candidate.candidate,
             enqueued_at,
             write_stop_wait_recorded: false,
@@ -272,7 +262,7 @@ impl NamespacePublisher {
             Some(batch)
                 if !is_merge
                     && !batch.is_merge()
-                    && !batch.has_commit_id(&request.commit_id)
+                    && !batch.has_commit_id(candidate.candidate.commit_id())
                     && batch
                         .wal_record_bytes_upper_bound
                         .saturating_add(wal_record_bytes_upper_bound)
@@ -293,7 +283,7 @@ impl NamespacePublisher {
                 inline_content_bytes,
             }),
         }
-        state.in_flight.insert(request, waiter);
+        state.in_flight.insert(admission_no, waiter);
         self.spawn_worker_if_idle(&mut state);
         let change = self.count_queued(&mut state);
         // The report runs host code, which may read this session's status,

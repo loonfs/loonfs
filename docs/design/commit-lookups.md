@@ -29,7 +29,7 @@ What can change between the load and the plan is the [WAL tail](../specs/glossar
 
 The namespace's queue is where a request gets its place in the publication order, and where the worker takes the request over. On the first poll of the caller's future, `NamespacePublisher::submit_candidate` checks that the session accepts commits, takes the request's admission permit (taking the permit charges the namespace's admission limits, and LoonFS returns `commit_queue_full` when they're reached), and checks that the request fits one WAL object. (A merge is submitted through a path of its own, which this note doesn't change.)
 
-Once the caller's task has the admission permit, it runs a "load", which reads from the manifest the rows that the request's plan will look up. The request enters the queue when its load ends, and from then on the worker publishes the request even if the caller goes away. The session check runs again under the queue's lock when the request enters the queue, so a request whose session was fenced during its load is refused. Every request enters the queue on its own, even one identical to a request in flight, and a request whose commit ID is in the queue's last batch goes into a later batch, so each request gets its own answer. The [write-stop wait](write-stop-wait.md) is measured from when the request enters the queue.
+Once the caller's task has the admission permit, it runs a "load", which reads from the manifest the rows that the request's plan will look up. The request enters the queue after its load ends, when its task takes the queue's lock, and from then on the worker publishes the request even if the caller goes away. The session check runs again under the queue's lock when the request enters the queue, so a request whose session was fenced during its load is refused. Every request enters the queue on its own, even one identical to a request in flight, and a request whose commit ID is in the queue's last batch goes into a later batch, so each request gets its own answer. The [write-stop wait](write-stop-wait.md) is measured from when the request enters the queue.
 
 ### The caller loads
 
@@ -90,9 +90,9 @@ A load whose store read fails keeps the answers it already has and stops. The pl
 
 ## What changes for a caller
 
-- **When a request is queued.** The first poll of a commit admits the request and starts its load, and the request enters the queue when its load ends. A caller that goes away during its load has published nothing, and its admission is released. If a caller goes away after its request enters the queue, the worker still publishes the request. A caller that retries with the same commit ID is safe in both cases.
-- **Order between concurrent requests.** Two requests in flight at the same time enter the queue in the order their loads end, which can differ from the order their calls began. Requests that one caller awaits one after another keep their order. LoonFS doesn't promise an order between concurrent requests.
-- **A commit's latency includes its own load.** The load runs in the caller's task before the request enters the queue, and not while the engine is locked.
+- **When a request is queued.** The first poll of a commit admits the request and starts its load, and the request enters the queue after its load ends. A caller that goes away during its load has published nothing, and its admission is released. If a caller goes away after its request enters the queue, the worker still publishes the request. A caller that retries with the same commit ID is safe in both cases.
+- **Order between concurrent requests.** Two requests in flight at the same time enter the queue in the order that their tasks take the queue's lock after their loads, which can differ from the order their loads end and from the order their calls began. Requests that one caller awaits one after another keep their order. LoonFS doesn't promise an order between concurrent requests.
+- **A commit's latency includes its own load.** The load runs in the caller's task before the request enters the queue. It doesn't need the engine, so it can run while the worker has the engine locked for another batch.
 - **A commit's load can be skipped under heavy reads.** Under heavy reads, a commit's load can find no free read permit (an execution budget has 64 by default). The worker then reads that request's rows in order, as today. A commit never waits for a read permit.
 
 ## Reasons for each part of the design
@@ -105,7 +105,7 @@ Why does the load stop at the resolution and an append's chain head? Past those,
 
 ## Costs
 
-- A refused request (a stale revision or a missing parent, for example) has still loaded its rows. Today it pays for those reads too, but while the engine is locked.
+- A refused request (a stale revision or a missing parent, for example) has still loaded its rows. Its plan would read the same rows while the engine is locked, so the load moves those reads and doesn't add them.
 - A retry of a commit that's already published pays for a load that it doesn't need.
 - A queued request keeps its loaded rows in memory until its batch, up to 64 KiB, and the rows are charged to its admission. So a namespace whose queue is close to its byte limit queues more of its requests without rows, and refuses a new request with `commit_queue_full` sooner than it would without the rows. A replace of a file at depth 3 keeps about 2 to 3 KB (three bindings by name, three bindings by child, and the newest revision, with no tombstones), and an append keeps about 100 bytes more for the chain's head. This is an estimate from the sizes of the record types, not a measurement.
 - After the session publishes a manifest, the requests already in the queue have rows for the old manifest, and the worker reads their rows in order, as today. Their callers read the same blocks moments earlier, so most of those reads are block-cache hits unless the cache has evicted the blocks.

@@ -105,7 +105,8 @@ pub(crate) struct PublicationClock<'a> {
 /// earlier plan settled without the batch stands, and the candidate isn't
 /// prepared again, so a commit whose preparation panicked keeps that error.
 /// Each plan after the first settles at least one more candidate, the one
-/// whose evidence expired, so the batch plans at most once per candidate.
+/// whose evidence expired, so a batch of N candidates plans again at most N
+/// times, N + 1 plans in all.
 ///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
