@@ -703,83 +703,44 @@ async fn a_step_whose_turn_comes_after_the_sessions_disable_publishes_nothing() 
     assert_eq!(found.matches.len(), 2);
 }
 
-/// Checks that an enable and a disable whose put loses its response read
-/// the number back: they return `Enabled` and `Disabled` when the put was
-/// written, and `writer_fenced` when another writer claimed the namespace
-/// and published at that number first, which the server sends once more in
-/// a new session.
+/// Checks that an enable whose put loses to another writer, which claimed
+/// the namespace and published at that number first, returns
+/// `writer_fenced`, which the server sends once more in a new session.
 #[tokio::test]
-async fn an_enable_or_disable_whose_put_loses_its_response_reads_back_whose_manifest_it_is() {
-    for rival in [false, true] {
-        let directory = tempfile::tempdir().expect("directory");
-        let base: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-        let namespace_id = namespace_id("lost-response");
-        let writer = seed(&base, &namespace_id, &["/a"]).await;
-        writer.shutdown().await.expect("shutdown");
-        let manifests = KeyPredicate::prefix(metadata_manifest_prefix(&namespace_id));
-        let failing = FailStore::new(
-            base.clone(),
-            manifests.clone(),
-            OperationSelector::PutCreateIfAbsent,
-            InjectedError::Transport("lost response".to_owned()),
-        );
-        // Without a rival, the put is written and its response is lost. With
-        // one, the put waits while the rival publishes, and then fails before
-        // it reaches the store.
-        let failing = if rival {
-            failing
-        } else {
-            failing.apply_then_fail()
-        };
-        let gate = Arc::new(BlockingStore::new(
-            failing,
-            manifests,
-            OperationSelector::PutCreateIfAbsent,
-        ));
-        let gated: SharedObjectStore = gate.clone();
-        let host = GrepHost::new(&gated).await;
-        let rival_store: SharedObjectStore =
-            Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-        let other = GrepHost::new(&rival_store).await;
-        // The host's session claims the namespace first, so the injected
-        // failures hit the grep publications' puts.
-        let held = writer_session(&gated, &namespace_id).await;
-        held.put_file("/claim", b"claim")
-            .await
-            .expect("the session claims the namespace with a commit");
-        let arm = || {
-            gate.inner().fail_next(1);
-            if rival {
-                gate.block_next();
-            }
-        };
-
-        arm();
-        let (enabled, ()) = tokio::join!(host.enable_of(&namespace_id), async {
-            if rival {
-                gate.wait_until_blocked().await;
-                assert_matches!(
-                    other.enable_of(&namespace_id).await,
-                    Ok(GrepEnableOutcome::Enabled { .. })
-                );
-                gate.release();
-            }
-        });
-        if rival {
-            let error = enabled.expect_err("the rival's claim fences the session");
-            assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
-            assert_eq!(gate.inner().remaining(), 0);
-            continue;
-        }
-        assert_matches!(enabled, Ok(GrepEnableOutcome::Enabled { .. }));
-        arm();
+async fn an_enable_whose_put_loses_to_another_writer_returns_writer_fenced() {
+    let directory = tempfile::tempdir().expect("directory");
+    let base: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let namespace_id = namespace_id("lost-race");
+    let writer = seed(&base, &namespace_id, &["/a"]).await;
+    writer.shutdown().await.expect("shutdown");
+    let gate = Arc::new(BlockingStore::new(
+        base.clone(),
+        KeyPredicate::prefix(metadata_manifest_prefix(&namespace_id)),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let gated: SharedObjectStore = gate.clone();
+    let host = GrepHost::new(&gated).await;
+    let rival_store: SharedObjectStore =
+        Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let other = GrepHost::new(&rival_store).await;
+    // The host's session claims the namespace first, so the put that waits is
+    // the grep publication's put.
+    let held = writer_session(&gated, &namespace_id).await;
+    held.put_file("/claim", b"claim")
+        .await
+        .expect("the session claims the namespace with a commit");
+    gate.block_next();
+    let (enabled, ()) = tokio::join!(host.enable_of(&namespace_id), async {
+        gate.wait_until_blocked().await;
         assert_matches!(
-            host.disable_of(&namespace_id).await,
-            Ok(GrepDisableOutcome::Disabled)
+            other.enable_of(&namespace_id).await,
+            Ok(GrepEnableOutcome::Enabled { .. })
         );
-        assert_eq!(gate.inner().remaining(), 0);
-        drop(held);
-    }
+        gate.release();
+    });
+    let error = enabled.expect_err("the rival's claim fences the session");
+    assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
+    drop(held);
 }
 
 /// Checks that a builder, a runtime other than the namespace's writer,

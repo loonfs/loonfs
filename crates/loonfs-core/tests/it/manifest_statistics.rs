@@ -604,7 +604,9 @@ async fn failed_and_unacknowledged_fold_publications_do_not_double_count() {
         let result = namespace_engine(&store, &ns, &context)
             .fold_in_new_session()
             .await;
-        assert_eq!(result.is_ok(), applied);
+        // A put whose acknowledgment is lost has an unknown outcome, so the
+        // fold fails either way, and only the applied put counts.
+        assert!(result.is_err());
         let observed = namespace_store(&store, &ns)
             .load_statistics()
             .await

@@ -5,7 +5,7 @@ use crate::test_support::WriterAt;
 use loonfs_objectstore::keys::metadata_manifest_object;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::clock::ManualClock;
-use loonfs_test_support::stores::{KeyPredicate, OperationSelector, RecordingStore};
+use loonfs_test_support::stores::{KeyPredicate, RecordingStore};
 use loonfs_types::AbsolutePath;
 use std::assert_matches;
 use tempfile::tempdir;
@@ -177,75 +177,40 @@ async fn rejected_deletion_writes_nothing_before_folding_inline_content() {
     assert_eq!(store.counts().compare_and_swaps, 0);
 }
 
-/// How a deletion's tombstone put ends, in a case whose outcome the
-/// deletion learns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LearnedTombstonePut {
-    /// The put is created.
-    Created,
-    /// The put is created, and its response is lost.
-    CreatedResponseLost,
-}
-
 /// Checks that a deletion returns its response when it learns the outcome
-/// of its tombstone put, whether the put's response arrives or is lost and
-/// the deletion reads the tombstone back, and that the session's status is
-/// then `NamespaceGone`, not that of a session whose put had an unknown
-/// outcome (format spec, "Failed and unknown outcomes").
+/// of its tombstone put, and that the session's status is then
+/// `NamespaceGone`, not that of a session whose put had an unknown outcome
+/// (format spec, "Failed and unknown outcomes").
 #[tokio::test]
 async fn a_tombstone_put_whose_outcome_the_deletion_learns_leaves_the_session_gone() {
-    use loonfs_test_support::stores::{FailStore, InjectedError};
-
-    for put in [
-        LearnedTombstonePut::Created,
-        LearnedTombstonePut::CreatedResponseLost,
-    ] {
-        let directory = tempdir().expect("directory");
-        let namespace_id = NamespaceId::parse("lost-tombstone").expect("namespace");
-        let base = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-        let context = context();
-        crate::test_support::NamespaceFixture::new(&base, &namespace_id, &context)
-            .create()
-            .await
-            .expect("bootstrap");
-        // The deletion claims the writer epoch at manifest 3, folds the
-        // claim's fence into manifest 4, and puts its tombstone at manifest 5.
-        let tombstone = metadata_manifest_object(&namespace_id, &loonfs_types::ManifestNo(5));
-        let store = FailStore::new(
-            base.clone(),
-            KeyPredicate::exact(&tombstone),
-            OperationSelector::PutCreateIfAbsent,
-            InjectedError::Transport("lost response".to_owned()),
-        );
-        let store = match put {
-            LearnedTombstonePut::CreatedResponseLost => {
-                let store = store.apply_then_fail();
-                store.fail_next(1);
-                store
-            }
-            LearnedTombstonePut::Created => store,
-        };
-        let mut engine = NamespaceCommitEngine::new(
-            crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
-                .namespace()
-                .clone(),
-            context.writer_id.clone(),
-        );
-        let administrator = crate::test_support::administrator_of(&store, &namespace_id);
-        let deleted = engine
-            .delete_namespace_alone(&administrator, Default::default())
-            .await;
-        assert_eq!(store.remaining(), 0, "{put:?}");
-        assert_eq!(deleted.expect("the deletion").namespace_id, namespace_id);
-        assert_matches!(
-            *engine.session_status().lock(),
-            WriterSessionStatus::NamespaceGone,
-            "{put:?}"
-        );
-        let newest = newest_manifest(&base, &namespace_id).await;
-        assert_eq!(newest.manifest_no, loonfs_types::ManifestNo(5), "{put:?}");
-        assert!(newest.status.is_deleted(), "{put:?}");
-    }
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("lost-tombstone").expect("namespace");
+    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let context = context();
+    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+        .create()
+        .await
+        .expect("bootstrap");
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+            .namespace()
+            .clone(),
+        context.writer_id.clone(),
+    );
+    let administrator = crate::test_support::administrator_of(&store, &namespace_id);
+    let deleted = engine
+        .delete_namespace_alone(&administrator, Default::default())
+        .await;
+    assert_eq!(deleted.expect("the deletion").namespace_id, namespace_id);
+    assert_matches!(
+        *engine.session_status().lock(),
+        WriterSessionStatus::NamespaceGone
+    );
+    // The deletion claims the writer epoch at manifest 3, folds the claim's
+    // fence into manifest 4, and puts its tombstone at manifest 5.
+    let newest = newest_manifest(&store, &namespace_id).await;
+    assert_eq!(newest.manifest_no, loonfs_types::ManifestNo(5));
+    assert!(newest.status.is_deleted());
 }
 
 /// Returns the payload of the newest manifest of `namespace_id`.

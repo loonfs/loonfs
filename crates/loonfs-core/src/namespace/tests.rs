@@ -460,78 +460,6 @@ async fn a_new_namespace_is_looked_up_before_its_first_write() {
     );
 }
 
-/// Checks that identical bytes at manifest 1 confirm a create and a fork
-/// after a lost response, that both then publish manifest 2, and that a
-/// create of the existing namespace with `allow_existing` returns the
-/// namespace and writes no member entry.
-#[tokio::test]
-async fn an_ambiguous_first_manifest_confirms_a_create_and_a_fork() {
-    let directory = tempdir().expect("directory");
-    let source = NamespaceId::parse("source").expect("source");
-    let target = NamespaceId::parse("target").expect("target");
-    let source_key = metadata_manifest_object(&source, &ManifestNo(1));
-    let target_key = metadata_manifest_object(&target, &ManifestNo(1));
-    let store = FailStore::new(
-        LocalFsStore::new(directory.path()).expect("store"),
-        KeyPredicate::new(move |key| key == source_key || key == target_key),
-        OperationSelector::PutCreateIfAbsent,
-        InjectedError::Transport("response lost".to_owned()),
-    )
-    .apply_then_fail();
-    store.fail_next(1);
-    let actor_id = loonfs_test_support::test_actor();
-    let created = crate::test_support::NamespaceFixture::new(&store, &source, &context())
-        .create()
-        .await
-        .expect("the pool ID proves authorship from matching bytes");
-    assert_eq!(store.attempts(), 1);
-    let adopted = crate::test_support::NamespaceFixture::new(&store, &source, &context())
-        .engine()
-        .bootstrap_namespace(
-            &actor_id,
-            &loonfs_types::options::CreateNamespaceOptions {
-                allow_existing: true,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("allow existing returns the created namespace");
-    assert_eq!(adopted, created);
-    assert_eq!(
-        member_entry_keys(&store).await,
-        vec![pool_member(&created.pool_id, &source)]
-    );
-    store.fail_next(1);
-    let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &context());
-    let forked = fixture
-        .engine()
-        .fork_namespace(
-            &crate::test_support::administrator(&fixture.engine()),
-            fixture
-                .engine()
-                .find_fork_target(&target)
-                .await
-                .expect("find the fork target"),
-            &actor_id,
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
-        )
-        .await
-        .expect("fork snapshot proves authorship from matching bytes")
-        .created()
-        .expect("a fork of a tail with no old commit");
-    assert!(forked.fork_basis.is_some());
-    assert_eq!(store.attempts(), 1);
-    assert_eq!(store.remaining(), 0);
-    let manifests = manifest_payloads(&store, &target).await;
-    assert_eq!(
-        manifests
-            .iter()
-            .map(|manifest| manifest.status)
-            .collect::<Vec<_>>(),
-        [NamespaceStatus::Initializing {}, NamespaceStatus::Active {}]
-    );
-}
-
 /// Checks that a create whose member entry put has an unknown outcome sends
 /// the put again after its read-back finds no entry, and that a create whose
 /// manifest 1 put has an unknown outcome writes no entry, so a later create
@@ -1320,58 +1248,32 @@ async fn delete<S: ObjectStore + Clone>(
 }
 
 /// Checks that a delete of an initializing namespace whose tombstone put
-/// loses its response returns the deletion's response when the put was
-/// written, and `namespace_deleted` when another delete published the same
-/// tombstone content at that number first.
+/// loses to another delete's tombstone, which has the same content at that
+/// number, returns `namespace_deleted`.
 #[tokio::test]
-async fn a_delete_of_an_initializing_namespace_whose_put_loses_its_response_reads_back_whose_tombstone_it_is(
+async fn a_delete_of_an_initializing_namespace_whose_put_loses_to_another_tombstone_returns_namespace_deleted(
 ) {
-    for rival in [false, true] {
-        let directory = tempdir().expect("directory");
-        let base = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-        let (source, target) = source_and_target();
-        crate::test_support::half_done_fork(&base, &source, &target, &context()).await;
-        let tombstone = metadata_manifest_object(&target, &ManifestNo(2));
-        let failing = FailStore::new(
-            base.clone(),
-            KeyPredicate::exact(&tombstone),
-            OperationSelector::PutCreateIfAbsent,
-            InjectedError::Transport("lost response".to_owned()),
-        );
-        // Without a rival, the put is written and its response is lost. With
-        // one, the put waits while the rival publishes, and then fails before
-        // it reaches the store.
-        let failing = if rival {
-            failing
-        } else {
-            failing.apply_then_fail()
-        };
-        failing.fail_next(1);
-        let store = BlockingStore::new(
-            failing,
-            KeyPredicate::exact(&tombstone),
-            OperationSelector::PutCreateIfAbsent,
-        );
-        if rival {
-            store.block_next();
-        }
-        let (deleted, ()) = tokio::join!(delete(&store, &target), async {
-            if rival {
-                store.wait_until_blocked().await;
-                delete(&base, &target).await.expect("the rival delete");
-                store.release();
-            }
-        });
-        assert_eq!(store.inner().remaining(), 0);
-        if rival {
-            assert_matches!(deleted, Err(CoreError::NamespaceDeleted { .. }));
-        } else {
-            assert_eq!(deleted.expect("the delete").namespace_id, target);
-        }
-        let manifests = manifest_payloads(&base, &target).await;
-        assert_eq!(manifests.len(), 2);
-        assert!(manifests[1].status.is_deleted());
-    }
+    let directory = tempdir().expect("directory");
+    let base = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let (source, target) = source_and_target();
+    crate::test_support::half_done_fork(&base, &source, &target, &context()).await;
+    let tombstone = metadata_manifest_object(&target, &ManifestNo(2));
+    // The put waits while the rival publishes.
+    let store = BlockingStore::new(
+        base.clone(),
+        KeyPredicate::exact(&tombstone),
+        OperationSelector::PutCreateIfAbsent,
+    );
+    store.block_next();
+    let (deleted, ()) = tokio::join!(delete(&store, &target), async {
+        store.wait_until_blocked().await;
+        delete(&base, &target).await.expect("the rival delete");
+        store.release();
+    });
+    assert_matches!(deleted, Err(CoreError::NamespaceDeleted { .. }));
+    let manifests = manifest_payloads(&base, &target).await;
+    assert_eq!(manifests.len(), 2);
+    assert!(manifests[1].status.is_deleted());
 }
 
 /// Checks that a call that finishes a fork after the fork's temporary
