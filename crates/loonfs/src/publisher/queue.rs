@@ -30,6 +30,13 @@ impl OpenBatch {
             .iter()
             .any(|candidate| candidate.candidate.is_merge())
     }
+
+    /// Returns whether a request in the batch has `commit_id`.
+    fn has_commit_id(&self, commit_id: &CommitId) -> bool {
+        self.candidates
+            .iter()
+            .any(|candidate| candidate.request.commit_id == *commit_id)
+    }
 }
 
 pub(super) struct PreparedCandidate {
@@ -72,8 +79,8 @@ pub(super) struct BatchCandidate {
 /// Callers that send the same request share one queued candidate and its
 /// result. A request with another request's commit ID and another
 /// fingerprint is a request of its own, so it gets a candidate of its own,
-/// and the engine decides what each of the two gets, from the commit's
-/// receipt first.
+/// in a later batch than the other request's, and the engine decides it from
+/// the commit's receipt first.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct QueuedRequest {
     pub(super) commit_id: CommitId,
@@ -281,10 +288,14 @@ impl NamespacePublisher {
         match state.queue.back_mut() {
             // Coalesce with the tail batch while its bound stays under the
             // WAL object limit. A full batch opens a batch behind it. A merge
-            // opens a batch of its own, and nothing joins a merge's batch.
+            // opens a batch of its own, and nothing joins a merge's batch. A
+            // request whose commit ID is in the tail batch opens a batch
+            // behind it, so the earlier request is settled before this one is
+            // planned, and the receipt lookup decides this one.
             Some(batch)
                 if !is_merge
                     && !batch.is_merge()
+                    && !batch.has_commit_id(&request.commit_id)
                     && batch
                         .wal_record_bytes_upper_bound
                         .saturating_add(wal_record_bytes_upper_bound)

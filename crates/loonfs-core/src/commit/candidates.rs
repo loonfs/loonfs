@@ -1,6 +1,6 @@
 //! Per-candidate admission for publish batches: single-pass commit
-//! preparation, commit-id validation, and duplicate resolution against
-//! durable receipts and same-batch primaries.
+//! preparation, commit-id validation, and commit-id reuse resolution against
+//! durable receipts.
 
 use super::batch::BatchOutcomeSlot;
 use super::engine::{CommitCandidate, ContentPreparation, ContentPreparationError};
@@ -35,51 +35,6 @@ impl CandidateAdmission {
     }
 }
 
-#[derive(Debug, Clone)]
-struct InBatchRequest {
-    primary_index: usize,
-    semantic_identity: CommitFingerprint,
-}
-
-/// Tracks the first request for each commit ID in the batch.
-#[derive(Default)]
-pub(super) struct BatchDedup {
-    in_batch_requests: HashMap<CommitId, InBatchRequest>,
-}
-
-impl BatchDedup {
-    /// Returns an alias or conflict when the commit ID already exists in the batch.
-    fn admit(
-        &mut self,
-        index: usize,
-        commit_id: &CommitId,
-        semantic_identity: &CommitFingerprint,
-    ) -> Option<CandidateAdmission> {
-        let Some(existing) = self.in_batch_requests.get(commit_id) else {
-            self.in_batch_requests.insert(
-                commit_id.clone(),
-                InBatchRequest {
-                    primary_index: index,
-                    semantic_identity: semantic_identity.clone(),
-                },
-            );
-            return None;
-        };
-        if existing.semantic_identity != *semantic_identity {
-            // No commit was written, so the conflict has no sequence.
-            return Some(CandidateAdmission::independent(Err(
-                CoreError::CommitIdReuseConflict {
-                    commit_id: commit_id.to_string(),
-                    committed: None,
-                },
-            )));
-        }
-        Some(CandidateAdmission::Settled(BatchOutcomeSlot::AliasOf(
-            existing.primary_index,
-        )))
-    }
-}
-
 /// Prepares a request and resolves commit-ID reuse.
 ///
 /// `admission_now_ms` is the time that content evidence is checked at; the
@@ -88,9 +43,7 @@ pub(super) async fn prepare_candidate_request<S: ObjectStore + ?Sized>(
     view: &PublishMetadataView<'_, S>,
     session: &PublishPlanningSession<'_, S>,
     candidate: &CommitCandidate,
-    index: usize,
     admission_now_ms: u64,
-    dedup: &mut BatchDedup,
 ) -> CandidateAdmission {
     let namespace_id = &view.head().namespace_id;
     let authorizer = candidate.authorizer();
@@ -98,15 +51,7 @@ pub(super) async fn prepare_candidate_request<S: ObjectStore + ?Sized>(
         return CandidateAdmission::independent(Err(error));
     }
     let semantic_identity = candidate.semantic_identity(namespace_id);
-    match resolve_commit_id_reuse(
-        view,
-        dedup,
-        index,
-        candidate.commit_id(),
-        &semantic_identity,
-    )
-    .await
-    {
+    match resolve_commit_id_reuse(view, candidate.commit_id(), &semantic_identity).await {
         Ok(Some(admission)) => return admission,
         Ok(None) => {}
         Err(error) => return CandidateAdmission::independent(Err(error)),
@@ -134,8 +79,7 @@ pub(super) async fn prepare_candidate_request<S: ObjectStore + ?Sized>(
     // A batch contains other callers' commits, so the batch is designed to
     // continue after a panic in one commit's preparation. That commit fails
     // with `server_error`, which no caller retries, and the batch prepares
-    // the rest as if the commit had never been in it. (A later candidate
-    // with the same commit ID gets the same error.) A merge's rights check
+    // the rest as if the commit had never been in it. A merge's rights check
     // also prepares a commit, but in its caller's own task, so a panic there
     // fails that one request as a panic on a read path does.
     //
@@ -186,11 +130,9 @@ pub(super) fn validate_candidate_content_references(
     }
 }
 
-/// Resolves a commit ID against durable receipts and earlier requests in the batch.
+/// Resolves a commit ID against its durable receipt.
 async fn resolve_commit_id_reuse<S: ObjectStore + ?Sized>(
     view: &PublishMetadataView<'_, S>,
-    dedup: &mut BatchDedup,
-    index: usize,
     commit_id: &CommitId,
     semantic_identity: &CommitFingerprint,
 ) -> Result<Option<CandidateAdmission>> {
@@ -205,7 +147,7 @@ async fn resolve_commit_id_reuse<S: ObjectStore + ?Sized>(
             .await,
         )));
     }
-    Ok(dedup.admit(index, commit_id, semantic_identity))
+    Ok(None)
 }
 
 /// Builds a replay response from the commit receipt and its retained commit
@@ -239,10 +181,10 @@ pub(crate) async fn commit_response_from_commit_receipt<S: ObjectStore + ?Sized>
     if commit.semantic_commit_fingerprint != *semantic_identity {
         return Err(CoreError::CommitIdReuseConflict {
             commit_id: record.commit_id.to_string(),
-            committed: Some(CommittedReceipt {
+            committed: CommittedReceipt {
                 committed_seq: record.committed_seq,
                 committed_fingerprint: commit.semantic_commit_fingerprint.clone(),
-            }),
+            },
         });
     }
     crate::changes::committed_change_from_wal_record(namespace_id, &commit)

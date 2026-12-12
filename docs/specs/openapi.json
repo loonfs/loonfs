@@ -1581,12 +1581,12 @@
             "description": "The idempotency key of the commit that the error is about."
           },
           "committed_fingerprint": {
-            "description": "The fingerprint of the mutation that was committed under `commit_id`. This field is present\nexactly when `committed_seq` is present.",
+            "description": "The fingerprint of the mutation that was committed under `commit_id`. It's present in every\n`commit_id_reuse_conflict` error.",
             "type": "string"
           },
           "committed_seq": {
             "$ref": "#/components/schemas/CommitSeq",
-            "description": "The sequence that `commit_id` was already committed at. The server includes it when a\ndurable commit receipt records that commit."
+            "description": "The sequence that `commit_id` was already committed at. It's present in every\n`commit_id_reuse_conflict` error."
           },
           "conflict": {
             "$ref": "#/components/schemas/MergeConflict",

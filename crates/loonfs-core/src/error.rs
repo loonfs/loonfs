@@ -178,10 +178,9 @@ pub enum CoreError {
     CommitIdReuseConflict {
         commit_id: String,
         /// Sequence and fingerprint of the commit that already used this ID,
-        /// when a durable receipt exists. This is `None` when two concurrent
-        /// requests claim the same ID before either one commits. The
-        /// fingerprint lets a retry verify that it represents the same request.
-        committed: Option<CommittedReceipt>,
+        /// from its durable receipt. The fingerprint lets a retry verify that
+        /// it represents the same request.
+        committed: CommittedReceipt,
     },
     /// A merge doesn't start where the previous merge from its fork stopped,
     /// or, for the fork's first merge, at the fork point.
@@ -866,7 +865,7 @@ impl CoreError {
                 committed,
             } => Some(ErrorDetails {
                 commit_id: CommitId::parse(commit_id).ok(),
-                committed: committed.clone(),
+                committed: Some(committed.clone()),
                 ..ErrorDetails::default()
             }),
             CoreError::MergeRangeConflict {
@@ -1182,16 +1181,16 @@ mod tests {
             })
         );
 
-        // A conflict decided against a durable receipt names where the
-        // commit id was committed and what was committed there, which is what a retry
-        // reads back and proves itself against.
+        // A conflict names where the commit id was committed and what was
+        // committed there, which is what a retry reads back and proves itself
+        // against.
         let receipt = CommittedReceipt {
             committed_seq: CommitSeq(9),
             committed_fingerprint: loonfs_test_support::ids::commit_fingerprint("abc"),
         };
         let reuse = CoreError::CommitIdReuseConflict {
             commit_id: "retry-key-1".to_owned(),
-            committed: Some(receipt.clone()),
+            committed: receipt.clone(),
         };
         let details = reuse.details().expect("reuse details");
         assert_eq!(
@@ -1199,15 +1198,6 @@ mod tests {
             Some(CommitId::parse("retry-key-1").expect("valid commit id"))
         );
         assert_eq!(details.committed, Some(receipt));
-
-        // A conflict between two live claims has no commit to name,
-        // so it carries neither half of the receipt.
-        let contended = CoreError::CommitIdReuseConflict {
-            commit_id: "retry-key-1".to_owned(),
-            committed: None,
-        };
-        let details = contended.details().expect("reuse details");
-        assert_eq!(details.committed, None);
 
         let stale = CoreError::CommitValidation(CommitValidationError::BaseRevisionMismatch {
             inode_id: InodeId(7),

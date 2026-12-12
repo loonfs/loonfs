@@ -209,7 +209,7 @@ async fn inline_receipt_retention_keeps_the_boundary_and_reuses_only_pruned_ids(
     assert_matches!(
         publish(&mut engine, &context, replace(b"before")).await,
         Err(CoreError::CommitIdReuseConflict {
-            committed: Some(loonfs_types::CommittedReceipt { committed_seq: seq, .. }),
+            committed: loonfs_types::CommittedReceipt { committed_seq: seq, .. },
             ..
         }) if seq == reused.committed_seq
     );
