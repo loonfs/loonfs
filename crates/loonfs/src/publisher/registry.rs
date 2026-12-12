@@ -366,6 +366,22 @@ impl HeadPositions for RegistryShared {
             .map(|live| Arc::clone(&live.publisher.read_position))
     }
 
+    fn run_in_session_lane<'a>(
+        &'a self,
+        namespace_id: &'a NamespaceId,
+        run: BoxFuture<'a, ()>,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            match self.live_publisher(namespace_id) {
+                Some(publisher) => {
+                    let _lane = publisher.lock_lane().await;
+                    run.await;
+                }
+                None => run.await,
+            }
+        })
+    }
+
     fn settle_replaced_position<'a>(
         &'a self,
         namespace_id: &'a NamespaceId,

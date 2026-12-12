@@ -596,6 +596,49 @@ async fn the_writers_snapshot_is_not_refused_by_its_own_window_change() {
     fixture.shut_down().await;
 }
 
+/// Checks that a snapshot without a session, taken in the runtime that has
+/// the namespace's writer session, isn't refused by that session's window
+/// change: the snapshot keeps the session's lane from its read of the
+/// manifest to its verification, so a window change that starts while the
+/// record's put is in flight waits for the verification, and the snapshot
+/// writes one record.
+#[tokio::test]
+async fn a_snapshot_in_the_writers_runtime_is_not_refused_by_its_window_change() {
+    let fixture = Fixture::new(|builder| builder).await;
+    fixture.namespace.fold_wal().await.expect("fold the tail");
+    fixture.writer.drain().await.expect("drain");
+    fixture.reset_requests();
+    fixture.snapshot_gate.block_next();
+    let snapshotting = fixture.writer.namespace(&fixture.namespace_id);
+    let snapshot = tokio::spawn(async move { snapshotting.create_snapshot_if_folded().await });
+    bounded(
+        Duration::from_secs(10),
+        fixture.snapshot_gate.wait_until_blocked(),
+    )
+    .await
+    .expect("the snapshot reaches its record put");
+    {
+        let mut change = std::pin::pin!(fixture
+            .namespace
+            .set_retention_window(Some(retention_window(0))));
+        assert_matches!(
+            bounded(Duration::from_millis(200), change.as_mut()).await,
+            Err(_),
+            "the window change waits for the snapshot's verification"
+        );
+        fixture.snapshot_gate.release();
+        change.await.expect("change the window");
+    }
+    bounded(Duration::from_secs(10), snapshot)
+        .await
+        .expect("the snapshot settles")
+        .expect("join the snapshot")
+        .expect("the snapshot is verified at its first attempt")
+        .expect("the folded tail takes a snapshot");
+    assert_eq!(fixture.snapshot_record_puts(), 1);
+    fixture.shut_down().await;
+}
+
 /// Checks that a new session's claim comes before every item of its
 /// publication lane: the open of the session publishes the claim's
 /// manifest, the session writes a snapshot's record as an item of its

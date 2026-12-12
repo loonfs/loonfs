@@ -100,8 +100,14 @@ impl<M: crate::Mode> Namespace<M> {
     /// The call reads the manifest and the tail as a read does, under a
     /// read permit that also covers the check of the subject's rights,
     /// writes the snapshot's record on that manifest and verifies it, and
-    /// claims nothing. A verification that finds the manifest replaced reads the
-    /// manifest and the tail again, up to `MAX_CONTENTION_ATTEMPTS` attempts
+    /// claims nothing. When this runtime has the namespace's writer session,
+    /// each attempt keeps the session's publication lane from that read to
+    /// the verification, so the session's own publications wait for the
+    /// attempt and don't replace its manifest. The attempt still starts from
+    /// its own read, not from the session's position, and doesn't fail with
+    /// the session's end. A verification that finds the manifest replaced,
+    /// by another process's publication, reads the manifest and the tail
+    /// again, up to `MAX_CONTENTION_ATTEMPTS` attempts
     /// in all, and then returns `store_contention` (format spec, "Creating
     /// and verifying a snapshot"). Each attempt checks that the handle's
     /// subject administers the namespace at the head that the attempt read,
@@ -121,14 +127,18 @@ impl<M: crate::Mode> Namespace<M> {
                     .map(|ttl_ms| expires_at_ms(self.core.now_ms(), ttl_ms));
                 let store = self.core.namespace_store(&self.namespace_id);
                 let engine = self.core.reader_engine(&self.namespace_id);
+                let core = &self.core;
                 let mut attempts = 1;
                 loop {
                     // One read permit covers the load and the check of the
                     // subject's rights, which reads metadata at the same
                     // head. The permit goes before the record is written.
-                    let (anchor, administrator) = {
-                        let _permit = self.core.read_permit().await;
-                        let anchor = store.load_live_read_anchor(self.core.observation()).await?;
+                    // It comes before the session's lane, in the order of a
+                    // read that settles the session's position, because no
+                    // holder of the lane waits for a read permit.
+                    let permit = core.read_permit().await;
+                    let attempt = async {
+                        let anchor = store.load_live_read_anchor(core.observation()).await?;
                         let administrator = match engine.find_administrator_without_read() {
                             Some(administrator) => administrator,
                             None => {
@@ -136,26 +146,34 @@ impl<M: crate::Mode> Namespace<M> {
                                 engine.verify_administrator(&head).await?
                             }
                         };
-                        (anchor, administrator)
+                        drop(permit);
+                        if WalTailState::from(&anchor).has_commit() {
+                            return Ok(None);
+                        }
+                        let created = engine
+                            .create_snapshot(
+                                &administrator,
+                                options.name.clone(),
+                                expires_at_ms,
+                                anchor.held().clone(),
+                            )
+                            .await;
+                        Ok::<_, Error>(Some(created))
                     };
-                    if WalTailState::from(&anchor).has_commit() {
-                        return Ok(None);
-                    }
-                    let created = engine
-                        .create_snapshot(
-                            &administrator,
-                            options.name.clone(),
-                            expires_at_ms,
-                            anchor.held().clone(),
-                        )
-                        .await;
+                    let created = self
+                        .core
+                        .run_in_writer_session_lane(&self.namespace_id, attempt)
+                        .await?;
                     match created {
-                        Err(CoreError::HeadMoved(_)) if attempts < MAX_CONTENTION_ATTEMPTS => {
+                        None => return Ok(None),
+                        Some(Err(CoreError::HeadMoved(_)))
+                            if attempts < MAX_CONTENTION_ATTEMPTS =>
+                        {
                             attempts += 1;
                             self.core
                                 .invalidate_namespace_read_cache(&self.namespace_id);
                         }
-                        created => return Ok(Some(created?)),
+                        Some(created) => return Ok(Some(created?)),
                     }
                 }
             },
