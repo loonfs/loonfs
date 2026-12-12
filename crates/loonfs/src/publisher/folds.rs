@@ -10,7 +10,7 @@ use crate::{CoreError, Error, FoldDue, FoldWalOutcome, Result};
 use loonfs_core::control::{
     Held, LoadedManifest, NamespaceReadAnchor, NamespaceStorageDiagnostics,
 };
-use loonfs_core::limits::{fold_at_inline_bytes, FOLD_AT_WAL_BYTES};
+use loonfs_core::limits::{fold_at_inline_bytes, FOLD_AT_WAL_BYTES, MAX_CONTENTION_ATTEMPTS};
 use loonfs_core::publish::{LaneGuard, LaneTurn, WalTailReport, WriterPosition};
 use loonfs_core::time::OperationClock;
 use loonfs_core::{BudgetPermit, FoldWriteOutcome, FoldedWalTail, Phase};
@@ -410,46 +410,58 @@ impl NamespacePublisher {
     }
 
     /// Runs `create` at the manifest that covers the tail of this session's
-    /// namespace, as one item of the session's publication lane (format
+    /// namespace, as one item of the session's publication lane, and repeats
+    /// it while the snapshot finds that manifest replaced before its
+    /// verification, for at most `MAX_CONTENTION_ATTEMPTS` snapshots (format
     /// spec, "Creating and verifying a snapshot").
     ///
     /// The manifest that covers the tail is a fold's, so a snapshot folds.
-    /// It uses a fold that took its input after the snapshot arrived, and
-    /// folds only when no such fold has completed (see [`Self::fold`]).
+    /// Each attempt uses a fold that took its input after the attempt
+    /// arrived, and folds only when no such fold has completed (see
+    /// [`Self::fold`]).
     ///
-    /// The snapshot then keeps the session's publication lane while `create`
+    /// The attempt then keeps the session's publication lane while `create`
     /// writes the snapshot's record and verifies it, and takes the newer of
     /// that manifest and the newest manifest that the session published,
     /// which also covers the tail (see
     /// [`LaneGuard::basis_over`](loonfs_core::publish::LaneGuard::basis_over)).
     /// So no publication of the session replaces the snapshot's manifest
     /// before the snapshot is verified, and snapshots take their turns in the
-    /// lane. Only another writer's claim can replace the manifest, so a
-    /// snapshot that finds its manifest replaced settles the session's
-    /// position (see [`Self::settle_replaced_position`]), which returns
-    /// `writer_fenced` after that claim. A session that has no position left
-    /// to settle returns the snapshot's `store_contention`.
+    /// lane. Another process can still replace the manifest. An attempt that
+    /// finds its manifest replaced drops the namespace's cached head, and the
+    /// session settles its position (see [`Self::settle_replaced_position`]),
+    /// which returns `writer_fenced` when another writer claimed the
+    /// namespace, so the next attempt reads the newest manifest.
     pub(super) async fn snapshot_after_fold<T, SnapshotFuture>(
         &self,
-        create: impl FnOnce(Held<LoadedManifest>) -> SnapshotFuture,
+        mut create: impl FnMut(Held<LoadedManifest>) -> SnapshotFuture,
     ) -> Result<T>
     where
         SnapshotFuture: Future<Output = loonfs_core::Result<T>>,
     {
-        let arrival = self.turns.started();
-        let basis = self.snapshot_basis(arrival).await?;
-        let lane = self.unless_stopped(self.lock_lane()).await?;
-        let basis = lane.basis_over(basis);
-        let replaced = basis.manifest_no();
-        let created = create(basis).await.map_err(Error::from);
-        drop(lane);
-        if let Err(Error::Core(CoreError::HeadMoved(_))) = &created {
-            self.settle_replaced_position(replaced).await?;
+        let mut attempts = 1;
+        loop {
+            let arrival = self.turns.started();
+            let basis = self.snapshot_basis(arrival).await?;
+            let lane = self.unless_stopped(self.lock_lane()).await?;
+            let basis = lane.basis_over(basis);
+            let replaced = basis.manifest_no();
+            let created = create(basis).await.map_err(Error::from);
+            drop(lane);
+            match created {
+                Err(Error::Core(CoreError::HeadMoved(_))) if attempts < MAX_CONTENTION_ATTEMPTS => {
+                    attempts += 1;
+                    self.context
+                        .runtime_core
+                        .invalidate_namespace_read_cache(&self.namespace_id);
+                    self.settle_replaced_position(replaced).await?;
+                }
+                created => return created,
+            }
         }
-        created
     }
 
-    /// Returns the manifest that covers the tail for a snapshot that
+    /// Returns the manifest that covers the tail for a snapshot attempt that
     /// arrived at `arrival` (see [`Self::snapshot_after_fold`]), under the
     /// namespace's fold lock, which the call releases before the snapshot
     /// takes the publication lane. The session's stop ends the waits for the

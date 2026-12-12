@@ -92,20 +92,22 @@ impl<M: crate::Mode> Namespace<M> {
     /// writer session, when that manifest covers the namespace's head.
     ///
     /// Returns `None` when the WAL tail above the current manifest has a
-    /// commit, or when a handle in this runtime has the namespace's open
-    /// writer session. A snapshot of the head then needs a fold of the tail,
-    /// which only the namespace's writer session publishes, or belongs in
-    /// the lane of that open session, so that no
-    /// publication of the session replaces the snapshot's manifest before
-    /// its verification. Either way the session takes the snapshot (see
+    /// commit. A snapshot of the head then needs a fold of the tail, which
+    /// only the namespace's writer session publishes (see
     /// [`Namespace::<Writable>::create_snapshot_with_options`](Namespace::create_snapshot_with_options)).
     /// A tail of only fences counts as empty.
     ///
     /// The call reads the manifest and the tail as a read does, under a
     /// read permit that also covers the check of the subject's rights,
     /// writes the snapshot's record on that manifest and verifies it, and
-    /// claims nothing. A verification that finds the manifest replaced reads the
-    /// manifest and the tail again, up to `MAX_CONTENTION_ATTEMPTS` attempts
+    /// claims nothing. When this runtime has the namespace's writer session,
+    /// each attempt keeps the session's publication lane from that read to
+    /// the verification, so the session's own publications wait for the
+    /// attempt and don't replace its manifest. The attempt still starts from
+    /// its own read, not from the session's position, and doesn't fail with
+    /// the session's end. A verification that finds the manifest replaced,
+    /// by another process's publication, reads the manifest and the tail
+    /// again, up to `MAX_CONTENTION_ATTEMPTS` attempts
     /// in all, and then returns `store_contention` (format spec, "Creating
     /// and verifying a snapshot"). Each attempt checks that the handle's
     /// subject administers the namespace at the head that the attempt read,
@@ -120,22 +122,23 @@ impl<M: crate::Mode> Namespace<M> {
         trace::in_operation(
             operation_span!(self.core, "create_snapshot_if_folded", self.namespace_id),
             async {
-                if self.core.has_open_writer_session(&self.namespace_id) {
-                    return Ok(None);
-                }
                 let expires_at_ms = options
                     .ttl_ms
                     .map(|ttl_ms| expires_at_ms(self.core.now_ms(), ttl_ms));
                 let store = self.core.namespace_store(&self.namespace_id);
                 let engine = self.core.reader_engine(&self.namespace_id);
+                let core = &self.core;
                 let mut attempts = 1;
                 loop {
                     // One read permit covers the load and the check of the
                     // subject's rights, which reads metadata at the same
                     // head. The permit goes before the record is written.
-                    let (anchor, administrator) = {
-                        let _permit = self.core.read_permit().await;
-                        let anchor = store.load_live_read_anchor(self.core.observation()).await?;
+                    // It comes before the session's lane, in the order of a
+                    // read that settles the session's position, because no
+                    // holder of the lane waits for a read permit.
+                    let permit = core.read_permit().await;
+                    let attempt = async {
+                        let anchor = store.load_live_read_anchor(core.observation()).await?;
                         let administrator = match engine.find_administrator_without_read() {
                             Some(administrator) => administrator,
                             None => {
@@ -143,26 +146,34 @@ impl<M: crate::Mode> Namespace<M> {
                                 engine.verify_administrator(&head).await?
                             }
                         };
-                        (anchor, administrator)
+                        drop(permit);
+                        if WalTailState::from(&anchor).has_commit() {
+                            return Ok(None);
+                        }
+                        let created = engine
+                            .create_snapshot(
+                                &administrator,
+                                options.name.clone(),
+                                expires_at_ms,
+                                anchor.held().clone(),
+                            )
+                            .await;
+                        Ok::<_, Error>(Some(created))
                     };
-                    if WalTailState::from(&anchor).has_commit() {
-                        return Ok(None);
-                    }
-                    let created = engine
-                        .create_snapshot(
-                            &administrator,
-                            options.name.clone(),
-                            expires_at_ms,
-                            anchor.held().clone(),
-                        )
-                        .await;
+                    let created = self
+                        .core
+                        .run_in_writer_session_lane(&self.namespace_id, attempt)
+                        .await?;
                     match created {
-                        Err(CoreError::HeadMoved(_)) if attempts < MAX_CONTENTION_ATTEMPTS => {
+                        None => return Ok(None),
+                        Some(Err(CoreError::HeadMoved(_)))
+                            if attempts < MAX_CONTENTION_ATTEMPTS =>
+                        {
                             attempts += 1;
                             self.core
                                 .invalidate_namespace_read_cache(&self.namespace_id);
                         }
-                        created => return Ok(Some(created?)),
+                        Some(created) => return Ok(Some(created?)),
                     }
                 }
             },
@@ -261,14 +272,14 @@ impl Namespace<Writable> {
     /// written on the current manifest and verified, and the call claims
     /// nothing. Either way the record's put and its verification are one
     /// publication of the session's lane, so no publication of the session
-    /// replaces the snapshot's manifest before the verification. Only another
-    /// writer's claim can, so a verification that finds the manifest replaced
-    /// returns the claim's `writer_fenced`, or `store_contention` when the
-    /// session has no position left to settle (format spec, "Creating and
-    /// verifying a snapshot").
+    /// replaces the snapshot's manifest before the verification. A
+    /// verification that finds the manifest replaced tries again, up to
+    /// `MAX_CONTENTION_ATTEMPTS` attempts in all, and then returns
+    /// `store_contention` (format spec, "Creating and verifying a
+    /// snapshot").
     ///
     /// The call checks that the handle's subject administers the namespace
-    /// before it folds, and again at the manifest that the snapshot
+    /// before it folds, and again at the manifest that each attempt
     /// captures. A subject that a commit under that manifest replaced as
     /// administrator is refused with `forbidden`, and no record is written.
     pub async fn create_snapshot_with_options(
@@ -290,9 +301,9 @@ impl Namespace<Writable> {
                         let engine = self.engine();
                         async move {
                             // The fold covers commits that arrived after the
-                            // check above, so the snapshot checks the
+                            // check above, so each attempt checks the
                             // subject's rights again, at the manifest that
-                            // it captures. The snapshot keeps the session's
+                            // it captures. The attempt keeps the session's
                             // publication lane, so it takes no read permit:
                             // a read that settles its position waits for the
                             // lane with its permit.

@@ -819,8 +819,7 @@ async fn a_handle_without_a_session_uploads_and_edits_snapshots() {
 /// Checks that a handle without a writer session creates a snapshot of a
 /// namespace whose manifest covers its head and claims nothing, and that it
 /// returns `None` while the WAL tail has a commit, which only the writer
-/// session's snapshot folds, and while a handle in its runtime has the
-/// namespace's open session, whose lane takes the snapshot.
+/// session's snapshot folds.
 #[tokio::test]
 async fn a_handle_without_a_session_snapshots_a_folded_head_only() {
     let temp_dir = tempdir().expect("tempdir");
@@ -864,28 +863,10 @@ async fn a_handle_without_a_session_snapshots_a_folded_head_only() {
     );
     let folded = writer.create_snapshot().await.expect("fold and snapshot");
     assert_eq!(folded.captured_seq, CommitSeq(1));
-    assert!(
-        namespace
-            .create_snapshot_if_folded()
-            .await
-            .expect("check the session")
-            .is_none(),
-        "a handle in the runtime has the namespace's session"
-    );
-    let other = open_runtime_async(store.clone(), "snapshot-without-a-session-other").await;
-    let after = other
-        .writer
-        .namespace(&namespace_id)
+    let after = namespace
         .create_snapshot_if_folded()
         .await
         .expect("snapshot the folded head")
         .expect("the fold's manifest covers the head");
     assert_eq!(after.captured_seq, CommitSeq(1));
-    drop(writer);
-    let released = namespace
-        .create_snapshot_if_folded()
-        .await
-        .expect("snapshot the folded head")
-        .expect("no handle has the session");
-    assert_eq!(released.captured_seq, CommitSeq(1));
 }

@@ -25,8 +25,8 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     ///
     /// Every call generates a fresh `SnapshotId`, and `name` is an optional
     /// label, not a key. A manifest that stopped being current before the
-    /// snapshot's verification returns `store_contention`. A snapshot with
-    /// `expires_at_ms` can't be read
+    /// snapshot's verification returns `store_contention`, so the caller folds and
+    /// snapshots again. A snapshot with `expires_at_ms` can't be read
     /// after that time, and it stays listed until collection deletes it.
     /// `None` keeps the snapshot until it's deleted. `administrator` proves
     /// the caller administers the namespace, because snapshots are only for

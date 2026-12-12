@@ -233,14 +233,28 @@ impl RuntimeCore {
         );
     }
 
-    /// Whether a handle in this runtime has the namespace's open writer
-    /// session.
-    pub(crate) fn has_open_writer_session(&self, namespace_id: &NamespaceId) -> bool {
-        self.inner
-            .head_positions
-            .get()
-            .and_then(Weak::upgrade)
-            .is_some_and(|positions| positions.has_open_session(namespace_id))
+    /// Runs `run` while it keeps the publication lane of the namespace's
+    /// writer session in this runtime, or without a lane when the runtime
+    /// has no session for the namespace (see
+    /// [`HeadPositions::run_in_session_lane`]).
+    pub(crate) async fn run_in_writer_session_lane<T: Send>(
+        &self,
+        namespace_id: &NamespaceId,
+        run: impl std::future::Future<Output = T> + Send,
+    ) -> T {
+        let Some(positions) = self.inner.head_positions.get().and_then(Weak::upgrade) else {
+            return run.await;
+        };
+        let mut output = None;
+        positions
+            .run_in_session_lane(
+                namespace_id,
+                Box::pin(async {
+                    output = Some(run.await);
+                }),
+            )
+            .await;
+        output.expect("the lane runs its future to its end")
     }
 
     /// Returns the position of the namespace's writer session in this

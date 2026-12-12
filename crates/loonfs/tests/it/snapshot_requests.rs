@@ -612,8 +612,8 @@ async fn a_snapshot_without_a_session_whose_retry_finds_a_commit_in_its_tail_ret
 
 /// Checks that a snapshot whose verification finds another writer's claim
 /// returns `writer_fenced`: the rival's open claims the namespace and
-/// refuses the record, and the fenced session publishes nothing, so the
-/// rival keeps the namespace and no snapshot is listed.
+/// refuses the first record, and the retry of the fenced session publishes
+/// nothing, so the rival keeps the namespace and no snapshot is listed.
 #[tokio::test]
 async fn a_snapshot_whose_verification_finds_another_writers_claim_is_fenced() {
     let (recording, namespace_id, _writer, _held) = quiet_writer("snapshot-claimed", true).await;

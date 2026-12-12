@@ -30,9 +30,16 @@ pub(crate) trait HeadPositions: Send + Sync {
     /// `None` when the runtime has no session for the namespace.
     fn read_position_slot(&self, namespace_id: &NamespaceId) -> Option<Arc<ReadPositionSlot>>;
 
-    /// Whether the namespace's writer session is open and a handle refers to
-    /// it.
-    fn has_open_session(&self, namespace_id: &NamespaceId) -> bool;
+    /// Runs `run` while it keeps the publication lane of the namespace's
+    /// writer session, so that no publication of the session runs
+    /// meanwhile. A runtime without a session for the namespace runs `run`
+    /// without a lane. `run` never fails with the session's end, because it
+    /// only waits for the lane.
+    fn run_in_session_lane<'a>(
+        &'a self,
+        namespace_id: &'a NamespaceId,
+        run: BoxFuture<'a, ()>,
+    ) -> BoxFuture<'a, ()>;
 
     /// Settles the position of the namespace's writer session after a read's
     /// check found its manifest, manifest `replaced`, replaced (see
