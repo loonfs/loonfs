@@ -92,8 +92,12 @@ impl<M: crate::Mode> Namespace<M> {
     /// writer session, when that manifest covers the namespace's head.
     ///
     /// Returns `None` when the WAL tail above the current manifest has a
-    /// commit. A snapshot of the head then needs a fold of the tail, which
-    /// only the namespace's writer session publishes (see
+    /// commit, or when a handle in this runtime has the namespace's open
+    /// writer session. A snapshot of the head then needs a fold of the tail,
+    /// which only the namespace's writer session publishes, or belongs in
+    /// the lane of that open session, so that no
+    /// publication of the session replaces the snapshot's manifest before
+    /// its verification. Either way the session takes the snapshot (see
     /// [`Namespace::<Writable>::create_snapshot_with_options`](Namespace::create_snapshot_with_options)).
     /// A tail of only fences counts as empty.
     ///
@@ -116,6 +120,9 @@ impl<M: crate::Mode> Namespace<M> {
         trace::in_operation(
             operation_span!(self.core, "create_snapshot_if_folded", self.namespace_id),
             async {
+                if self.core.has_open_writer_session(&self.namespace_id) {
+                    return Ok(None);
+                }
                 let expires_at_ms = options
                     .ttl_ms
                     .map(|ttl_ms| expires_at_ms(self.core.now_ms(), ttl_ms));
@@ -254,14 +261,14 @@ impl Namespace<Writable> {
     /// written on the current manifest and verified, and the call claims
     /// nothing. Either way the record's put and its verification are one
     /// publication of the session's lane, so no publication of the session
-    /// replaces the snapshot's manifest before the verification. A
-    /// verification that finds the manifest replaced tries again, up to
-    /// `MAX_CONTENTION_ATTEMPTS` attempts in all, and then returns
-    /// `store_contention` (format spec, "Creating and verifying a
-    /// snapshot").
+    /// replaces the snapshot's manifest before the verification. Only another
+    /// writer's claim can, so a verification that finds the manifest replaced
+    /// returns the claim's `writer_fenced`, or `store_contention` when the
+    /// session has no position left to settle (format spec, "Creating and
+    /// verifying a snapshot").
     ///
     /// The call checks that the handle's subject administers the namespace
-    /// before it folds, and again at the manifest that each attempt
+    /// before it folds, and again at the manifest that the snapshot
     /// captures. A subject that a commit under that manifest replaced as
     /// administrator is refused with `forbidden`, and no record is written.
     pub async fn create_snapshot_with_options(
@@ -283,9 +290,9 @@ impl Namespace<Writable> {
                         let engine = self.engine();
                         async move {
                             // The fold covers commits that arrived after the
-                            // check above, so each attempt checks the
+                            // check above, so the snapshot checks the
                             // subject's rights again, at the manifest that
-                            // it captures. The attempt keeps the session's
+                            // it captures. The snapshot keeps the session's
                             // publication lane, so it takes no read permit:
                             // a read that settles its position waits for the
                             // lane with its permit.

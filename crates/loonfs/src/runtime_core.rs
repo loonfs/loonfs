@@ -233,6 +233,16 @@ impl RuntimeCore {
         );
     }
 
+    /// Whether a handle in this runtime has the namespace's open writer
+    /// session.
+    pub(crate) fn has_open_writer_session(&self, namespace_id: &NamespaceId) -> bool {
+        self.inner
+            .head_positions
+            .get()
+            .and_then(Weak::upgrade)
+            .is_some_and(|positions| positions.has_open_session(namespace_id))
+    }
+
     /// Returns the position of the namespace's writer session in this
     /// runtime, or `None` when the runtime has no session for the namespace
     /// or the session has no position.

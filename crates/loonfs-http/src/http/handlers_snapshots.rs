@@ -61,8 +61,10 @@ pub(super) async fn create_snapshot(
         ttl_ms: request.ttl_ms,
     };
     let to_response = |error| ApiResponseError::runtime(error).with_body_field_params(&["/name"]);
-    // A manifest that covers the head needs no fold, so the snapshot opens
-    // no session, whose open would claim the namespace.
+    // A manifest that covers the head needs no fold, so a server that keeps
+    // no session of the namespace snapshots it without opening one, whose
+    // open would claim the namespace. A server that keeps the session open
+    // snapshots in the session's lane.
     let folded = state
         .runtime_for(context.clone())
         .namespace(&namespace_id)

@@ -366,6 +366,15 @@ impl HeadPositions for RegistryShared {
             .map(|live| Arc::clone(&live.publisher.read_position))
     }
 
+    fn has_open_session(&self, namespace_id: &NamespaceId) -> bool {
+        self.lock_state()
+            .sessions
+            .get(namespace_id)
+            .is_some_and(|live| {
+                live.is_held() && live.publisher.status() == NamespaceSessionStatus::Open
+            })
+    }
+
     fn settle_replaced_position<'a>(
         &'a self,
         namespace_id: &'a NamespaceId,
