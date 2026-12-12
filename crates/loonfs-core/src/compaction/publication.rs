@@ -5,7 +5,7 @@
 //! The checks of a build's outputs and the refusals of an install are every
 //! install's, an extension's included (see [`crate::manifest::extension`]).
 
-use super::plan::{group_run_descriptors, installed_placement, CompactionPlacement};
+use super::plan::{compaction_placement, group_run_descriptors, CompactionPlacement};
 use super::step::CompactionBuild;
 use crate::commit::publication_lane::LaneTurn;
 use crate::commit::unit_report::{UnitBasis, UnitReport};
@@ -221,19 +221,16 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// lane, whose turn is `turn` (see [`Self::publish_manifest_in_turn`]).
     ///
     /// The turn's basis, the session's newest published manifest, must still
-    /// list the input runs with the segments that the build read, and its
-    /// head must be at or above the head of the manifest that the build
-    /// planned from. The output is the group's base at the planned head when
-    /// the build's window includes the group's oldest run in the basis, and
-    /// otherwise a delta at its newest input's sequence, and its run number
-    /// is the basis's `next_run_no`. A build that planned a base dropped the
-    /// rows that a base may drop, so the basis must not place its output as
-    /// a delta. An empty output drops the inputs and
-    /// adds no run, and the replacement keeps every other run of the basis.
-    /// A basis that fails a check, an output that is too old immediately
-    /// before the put, and a replacement that a reader would refuse publish
-    /// nothing and return the refusal (see [`InstallRefusal`]). A refusal
-    /// puts nothing, so its report's basis is `UnitBasis::Session`.
+    /// list the input runs with the segments that the build read. The output
+    /// is placed at the tier that the build planned: the group's base at the
+    /// head of the manifest that the build planned from, or a delta at its
+    /// newest input's sequence, and its run number is the basis's
+    /// `next_run_no`. An empty output drops the inputs and adds no run, and
+    /// the replacement keeps every other run of the basis. A basis without
+    /// the inputs, an output that is too old immediately before the put, and
+    /// a replacement that a reader would refuse publish nothing and return
+    /// the refusal (see [`InstallRefusal`]). A refusal puts nothing, so its
+    /// report's basis is `UnitBasis::Session`.
     pub(crate) async fn install_compaction_in_turn(
         &self,
         turn: LaneTurn<'_>,
@@ -252,21 +249,15 @@ impl<S: ObjectStore> NamespaceStore<S> {
         {
             return Ok(refused(InstallRefusal::InputsGone));
         }
-        if build.planned_from.head_seq > basis.head_seq {
-            return Ok(refused(InstallRefusal::PlannedAheadOfBasis {
-                planned_head_seq: build.planned_from.head_seq,
-                basis_head_seq: basis.head_seq,
-            }));
-        }
-        let placement = installed_placement(
-            &runs,
-            build.group,
-            &build.input_runs,
+        // The basis lists every input run, and a run keeps its sequence, so
+        // a delta's sequence is the one that the build planned.
+        let placement = compaction_placement(
+            build.planned_tier == RunTier::Base,
+            runs.iter()
+                .filter(|run| build.input_runs.contains(&run.run_no))
+                .map(|run| run.run_seq),
             build.planned_from.head_seq,
         );
-        if build.planned_tier == RunTier::Base && placement.output_tier() == RunTier::Delta {
-            return Ok(refused(InstallRefusal::OlderRunBelowBase));
-        }
         let manifest = self.replacement_manifest(basis, build, placement)?;
         match self
             .publish_manifest_in_turn(turn, manifest, *added, &publication)
@@ -308,12 +299,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
             surviving,
             ReplacementOutput {
                 segments: build.output_segments.clone(),
-                // The build dropped rows by the tier that it planned, and
-                // the install places the output from its basis. The install
-                // refused a build that planned a base and whose output the
-                // basis would place as a delta. A build planned as a delta
-                // whose older runs were replaced meanwhile becomes the base,
-                // and keeps every row.
                 placement,
             },
         )

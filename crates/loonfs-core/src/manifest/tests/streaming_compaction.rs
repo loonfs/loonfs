@@ -2478,37 +2478,6 @@ async fn a_second_install_of_one_result_is_refused_because_its_inputs_are_gone()
     );
 }
 
-/// Checks that an install of a result planned from a manifest whose head is
-/// above the session's newest published manifest is refused, and publishes
-/// nothing, because a base output would stand above that manifest's head.
-#[tokio::test]
-async fn an_install_planned_ahead_of_its_basis_is_refused() {
-    let mut built = built_bindings("planned-ahead").await;
-    let fixture = maintenance(&built.store, &built.namespace);
-    fixture
-        .session()
-        .await
-        .load_position_alone()
-        .await
-        .expect("claim the namespace");
-    let claimed = load_current_manifest_segments(&built.store, &built.namespace)
-        .await
-        .loaded_manifest()
-        .manifest();
-    built.input.planned_from.head_seq = CommitSeq(claimed.head_seq.0 + 1);
-    assert_eq!(
-        finalize_streaming_compaction(&fixture, &built.spec, &built.input, &built.result).await,
-        CompactionUnitOutcome::Refused(crate::InstallRefusal::PlannedAheadOfBasis {
-            planned_head_seq: CommitSeq(claimed.head_seq.0 + 1),
-            basis_head_seq: claimed.head_seq,
-        })
-    );
-    assert_eq!(
-        current_manifest_number(&built.store, &built.namespace).await,
-        claimed.manifest_no
-    );
-}
-
 /// Checks that an install whose replacement manifest a reader would refuse
 /// (here, an output that is a segment that another run lists) is refused with
 /// the reader's error, and publishes nothing.
@@ -2703,11 +2672,12 @@ async fn a_unit_built_before_a_retention_advance_installs_after_it() {
 }
 
 /// Checks that a unit built as a delta, whose group's older runs a rival
-/// install replaced before it (here with an empty output), installs as the
-/// group's base, and that readers see the same rows as when the delta
-/// installs first and the rival after it.
+/// install replaced before it (here with an empty output), installs as a
+/// delta at its newest input's sequence, the group's oldest run, and that
+/// readers see the same rows as when the delta installs first and the rival
+/// after it.
 #[tokio::test]
-async fn a_delta_whose_older_runs_were_replaced_installs_as_the_base_with_the_same_rows() {
+async fn a_delta_whose_older_runs_were_replaced_installs_as_a_delta_with_the_same_rows() {
     let built = built_bindings("delta-becomes-base").await;
     let group = MetadataFamilyGroup::Bindings;
     let current = load_current_manifest_segments(&built.store, &built.namespace)
@@ -2735,10 +2705,11 @@ async fn a_delta_whose_older_runs_were_replaced_installs_as_the_base_with_the_sa
             output_seq: current.payload().head_seq,
         },
     );
+    let delta_seq = runs[1..].iter().map(|run| run.run_seq).max().expect("runs");
     let delta = spec(
         &runs[1..],
         plan::CompactionPlacement::Delta {
-            output_seq: runs.iter().map(|run| run.run_seq).max().expect("runs"),
+            output_seq: delta_seq,
         },
     );
     let rival_input = input_keys_now(&built.store, &built.namespace, &rival).await;
@@ -2772,8 +2743,8 @@ async fn a_delta_whose_older_runs_were_replaced_installs_as_the_base_with_the_sa
         .expect("the unit's run");
     assert_eq!(
         (unit.tier, unit.run_seq),
-        (RunTier::Base, current.payload().head_seq),
-        "the delta installs as the base at the head it planned from"
+        (RunTier::Delta, delta_seq),
+        "the delta installs as a delta at its newest input's sequence"
     );
 
     let delta_first = maintenance(&other, &built.namespace);

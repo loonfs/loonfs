@@ -218,20 +218,6 @@ pub enum InstallRefusal {
     /// unit's input runs with the segments that the build read, or an extension's entry at the
     /// change number that the build started from, with the runs that the result keeps.
     InputsGone,
-    /// The build planned from a manifest whose head is above the head of the manifest that the
-    /// install publishes over. The writer's newest manifest is behind such a manifest only after
-    /// another writer's claim, so a writer that was fenced returns `writer_fenced` instead.
-    PlannedAheadOfBasis {
-        /// The head of the manifest that the build planned from.
-        planned_head_seq: CommitSeq,
-        /// The head of the manifest that the install publishes over.
-        basis_head_seq: CommitSeq,
-    },
-    /// The build planned its output as the group's base, and the manifest that the install
-    /// publishes over has an older run of the group below the result's inputs. A base's build
-    /// drops rows that an older run's rows would need, so the install doesn't place such an
-    /// output as a delta.
-    OlderRunBelowBase,
     /// An output's descriptor records another namespace as the segment's owner.
     OutputOfAnotherNamespace {
         /// The output's object key.

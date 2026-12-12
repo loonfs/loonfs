@@ -187,7 +187,7 @@ impl CompactionPlacement {
 /// Where the output of the selected window stands, from whether the window
 /// includes the group's oldest run, the sequences of the window's runs, and
 /// the head of the manifest that the unit planned from.
-fn compaction_placement(
+pub(super) fn compaction_placement(
     bottom_anchored: bool,
     input_seqs: impl Iterator<Item = CommitSeq>,
     planned_head_seq: CommitSeq,
@@ -202,34 +202,6 @@ fn compaction_placement(
             .max()
             .expect("a delta compaction window should hold at least one run"),
     }
-}
-
-/// Returns where the output of a unit over `inputs`, a window of `group`'s
-/// runs that `runs` lists, stands among `runs`, the runs of the manifest that
-/// an install publishes over.
-///
-/// The output is the group's base at `planned_head_seq`, the head of the
-/// manifest that the unit planned from, when the window includes the group's
-/// oldest run in `runs`, and otherwise a delta at the newest input's
-/// sequence.
-pub(crate) fn installed_placement(
-    runs: &[MetadataRunManifest],
-    group: MetadataFamilyGroup,
-    inputs: &[RunNo],
-    planned_head_seq: CommitSeq,
-) -> CompactionPlacement {
-    let candidates = group_candidates(runs, group);
-    let bottom_anchored = candidates
-        .first()
-        .is_some_and(|oldest| inputs.contains(&oldest.run_no));
-    compaction_placement(
-        bottom_anchored,
-        candidates
-            .iter()
-            .filter(|run| inputs.contains(&run.run_no))
-            .map(|run| run.run_seq),
-        planned_head_seq,
-    )
 }
 
 fn group_candidates(
