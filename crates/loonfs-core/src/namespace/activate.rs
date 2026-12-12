@@ -11,7 +11,6 @@ use crate::namespace::store::NamespaceStore;
 use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::NamespaceStatus;
-use loonfs_types::format::manifest::NamespaceManifestPayload;
 
 impl<S: ObjectStore> NamespaceStore<S> {
     /// Publishes manifest 2 of this namespace, `manifest_1` with the status
@@ -37,7 +36,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         clock: &OperationClock,
     ) -> Result<Held<LoadedManifest>> {
         let winner = match self
-            .publish_over_initializing(manifest_1, clock, NamespaceManifestPayload::activated)
+            .publish_over_initializing(manifest_1, clock, |payload| Ok(payload.activated()))
             .await?
         {
             ManifestPublicationOutcome::Published(active) => {

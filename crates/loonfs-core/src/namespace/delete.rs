@@ -60,14 +60,28 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// namespace becomes deleted or active, never both, and the caller returns
     /// a result that depends on the manifest that won a lost put (see
     /// [`Self::publish_over_initializing`]).
+    ///
+    /// The request's expected head in `options` is checked against the head
+    /// of every manifest that the tombstone is built on, `current` and a
+    /// fork's manifest 2 that won the first put, so a head that moved returns
+    /// `stale_head` before the put.
     pub(crate) async fn tombstone_initializing_namespace(
         &self,
         current: Held<LoadedManifest>,
+        options: DeleteNamespaceOptions,
         clock: &OperationClock,
     ) -> Result<ManifestPublicationOutcome> {
         let deleted_at_ms = clock.request_at_ms();
-        self.publish_over_initializing(current, clock, |payload| payload.tombstone(deleted_at_ms))
-            .await
+        self.publish_over_initializing(current, clock, |payload| match options.expected_head_seq {
+            Some(expected) if expected != payload.head_seq => {
+                Err(CoreError::StaleHeadPrecondition {
+                    expected,
+                    actual: payload.head_seq,
+                })
+            }
+            _ => Ok(payload.tombstone(deleted_at_ms)),
+        })
+        .await
     }
 }
 
@@ -105,9 +119,9 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// An initializing namespace has no writer and no WAL objects, so its
     /// deletion needs no writer session: it publishes the tombstone as the
     /// next manifest (see
-    /// [`NamespaceStore::tombstone_initializing_namespace`]), after it
-    /// checks the request's expected head against the initializing
-    /// manifest's head. `administrator` proves the caller administers the
+    /// [`NamespaceStore::tombstone_initializing_namespace`]), which checks
+    /// the request's expected head against the head of each manifest that
+    /// the tombstone is built on. `administrator` proves the caller administers the
     /// namespace at that manifest (see
     /// [`Self::verify_deletion_administrator`]), because deletion is only
     /// for the administrator.
@@ -126,17 +140,8 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             return Ok(None);
         }
         let clock = namespace.start_clock();
-        let head_seq = payload.head_seq;
-        if let Some(expected) = options.expected_head_seq {
-            if head_seq != expected {
-                return Err(CoreError::StaleHeadPrecondition {
-                    expected,
-                    actual: head_seq,
-                });
-            }
-        }
         let winner = match namespace
-            .tombstone_initializing_namespace(initializing, &clock)
+            .tombstone_initializing_namespace(initializing, options, &clock)
             .await?
         {
             ManifestPublicationOutcome::Published(tombstone) => {

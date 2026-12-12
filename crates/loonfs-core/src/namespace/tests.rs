@@ -1290,6 +1290,64 @@ async fn a_delete_of_an_initializing_namespace_refuses_an_active_manifest() {
     assert_eq!(manifest_payloads(&store, &namespace_id).await, before);
 }
 
+/// Checks that a deletion of an initializing fork whose tombstone put loses
+/// to the fork's own manifest 2 checks its expected head again on that
+/// manifest: the head moved to the fork point, so the deletion returns
+/// `stale_head` and publishes nothing.
+#[tokio::test]
+async fn a_delete_of_an_initializing_fork_checks_its_expected_head_on_the_forks_manifest_two() {
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let (source, target) = source_and_target();
+    fork_of_a_tail_stopped_after_manifest_one(directory.path(), &source, &target).await;
+    let engine =
+        crate::NamespaceEngine::reader(crate::test_support::namespace_store(&store, &target));
+    let namespace = &engine.namespace;
+    let manifest_1 = namespace
+        .find_initializing_manifest(namespace.start_clock().origin())
+        .await
+        .expect("find manifest 1")
+        .expect("manifest 1 is initializing");
+    let administrator = engine
+        .verify_deletion_administrator(&manifest_1)
+        .await
+        .expect("the administrator");
+    // A call that finishes the fork publishes its manifest 2 after the
+    // deletion found manifest 1, and stops before the active manifest.
+    let refusing = FailStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::exact(metadata_manifest_object(&target, &ManifestNo(3))),
+        OperationSelector::PutCreateIfAbsent,
+        InjectedError::PermissionDenied("refused".to_owned()),
+    );
+    refusing.fail_next(1);
+    fork_head(
+        &NamespaceFixture::new(&refusing, &source, &context()),
+        &target,
+    )
+    .await
+    .expect_err("the fork stops at the active manifest");
+    let before = manifest_payloads(&store, &target).await;
+    let expected = manifest_1.manifest().payload().head_seq;
+    let fork_point = before[1].head_seq;
+    assert!(fork_point > expected);
+    let deleted = engine
+        .delete_initializing(
+            &administrator,
+            manifest_1,
+            loonfs_types::options::DeleteNamespaceOptions {
+                expected_head_seq: Some(expected),
+            },
+        )
+        .await;
+    assert_matches!(
+        deleted,
+        Err(CoreError::StaleHeadPrecondition { expected: e, actual })
+            if e == expected && actual == fork_point
+    );
+    assert_eq!(manifest_payloads(&store, &target).await, before);
+}
+
 /// Deletes the namespace of `engine` when its newest manifest is
 /// initializing, as a runtime does: it finds the manifest, checks the
 /// engine's reader against it, and publishes the tombstone.

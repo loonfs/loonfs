@@ -167,16 +167,17 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// after manifest 1 of an initializing namespace (a fork's manifest 2,
     /// the activation, and the tombstone), so the second put's outcome
     /// settles the namespace's status, and the caller returns a result that
-    /// depends on the manifest that won.
+    /// depends on the manifest that won. An error from `next` refuses the
+    /// manifest it was given, and the call returns that error without a put.
     pub(crate) async fn publish_over_initializing(
         &self,
         current: Held<LoadedManifest>,
         clock: &OperationClock,
-        next: impl Fn(&NamespaceManifestPayload) -> NamespaceManifestPayload,
+        next: impl Fn(&NamespaceManifestPayload) -> Result<NamespaceManifestPayload>,
     ) -> Result<ManifestPublicationOutcome> {
         let outcome = self
             .publish_manifest_from(
-                next(current.manifest().payload()),
+                next(current.manifest().payload())?,
                 AddedSegments::WrittenUnderClock,
                 clock,
                 Some(&current),
@@ -190,7 +191,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 ) =>
             {
                 self.publish_manifest_from(
-                    next(winner.manifest().payload()),
+                    next(winner.manifest().payload())?,
                     AddedSegments::WrittenUnderClock,
                     clock,
                     Some(&winner),
