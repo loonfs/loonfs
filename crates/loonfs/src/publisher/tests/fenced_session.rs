@@ -255,7 +255,6 @@ async fn a_candidate_charged_before_fencing_is_refused_at_queue_insertion() {
     let candidate = PreparedCandidate::new(CommitCandidate::new(create_directory_request(
         "late", "late",
     )));
-    let identity = candidate.candidate.semantic_identity(old.id());
     let permit = publisher
         .context
         .admission
@@ -268,7 +267,6 @@ async fn a_candidate_charged_before_fencing_is_refused_at_queue_insertion() {
     let admission = publisher.admit(
         candidate.candidate.commit_id().clone(),
         candidate,
-        identity,
         AdmittedWaiter::new(sender, &permit),
         0,
     );

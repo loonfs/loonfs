@@ -363,26 +363,22 @@ fn settle_admission(slot: BatchOutcomeSlot, has_accepted_commits: bool) -> Batch
 }
 
 /// Replaces every result of a batch that wrote nothing with the publication
-/// error, except a replay of a committed request and a preparation panic's
-/// error.
+/// error, except a preparation panic's error.
 ///
-/// A replay and a panic's error state facts that stay true whatever another
-/// writer did since the batch's view was loaded, but every other result
-/// describes the namespace's state as that view saw it, and only a put that
-/// succeeds confirms the view.
+/// Every other result, a replay included, was computed from the batch's view,
+/// and a put that fails doesn't confirm that view, so after another writer's
+/// claim the result could be false. A panic's error says that the server hit
+/// a bug, which stays true whatever the view.
 fn fail_unpublished_slots(slots: &mut [BatchOutcomeSlot], error: &CoreError) {
     for slot in slots {
-        let stands = matches!(
+        let panicked = matches!(
             slot,
             BatchOutcomeSlot::Settled {
-                outcome: Ok(_),
-                depends_on_batch: false,
-            } | BatchOutcomeSlot::Settled {
                 outcome: Err(CoreError::CommitPreparationPanicked(_)),
                 ..
             }
         );
-        if !stands {
+        if !panicked {
             *slot = BatchOutcomeSlot::Settled {
                 outcome: Err(error.clone()),
                 depends_on_batch: false,

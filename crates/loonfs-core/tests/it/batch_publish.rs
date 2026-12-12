@@ -405,11 +405,12 @@ async fn an_ack_lost_wal_put_commits_once_and_the_request_sent_again_returns_the
     assert_eq!(data_wal_keys(&store).await.len(), 1);
 }
 
-/// Checks that a replay of a committed request keeps the result of its
-/// receipt when the WAL put of its batch is written and loses its answer,
-/// and that the batch's new commit returns `outcome_unknown`.
+/// Checks that a replay of a committed request returns `outcome_unknown`
+/// with the batch's new commit when the WAL put of its batch is written and
+/// loses its answer, because the put didn't confirm the view that the replay
+/// read its receipt from.
 #[tokio::test]
-async fn a_replay_keeps_its_result_when_its_batchs_put_has_an_unknown_outcome() {
+async fn a_replay_returns_outcome_unknown_when_its_batchs_put_has_an_unknown_outcome() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let context = default_writer();
@@ -427,7 +428,7 @@ async fn a_replay_keeps_its_result_when_its_batchs_put_has_an_unknown_outcome() 
             },
         ))
     };
-    let first = NamespaceFixture::new(&inner, &namespace_id, &context)
+    NamespaceFixture::new(&inner, &namespace_id, &context)
         .publish_candidates(vec![settled()])
         .await
         .pop()
@@ -442,22 +443,17 @@ async fn a_replay_keeps_its_result_when_its_batchs_put_has_an_unknown_outcome() 
             parents: false,
         },
     ));
-    let mut results = NamespaceFixture::new(&store, &namespace_id, &context)
+    let results = NamespaceFixture::new(&store, &namespace_id, &context)
         .publish_candidates(vec![settled(), unresolved])
         .await;
 
-    let unresolved = results.pop().expect("second result");
-    assert_eq!(
-        unresolved
-            .expect_err("the lost answer stays unknown")
-            .code(),
-        ErrorCode::OutcomeUnknown
-    );
-    let replayed = results
-        .pop()
-        .expect("first result")
-        .expect("the replay's result doesn't depend on the batch's put");
-    assert_eq!(replayed.committed_seq, first.committed_seq);
+    for (result, label) in results.into_iter().zip(["the replay", "the new commit"]) {
+        assert_eq!(
+            result.expect_err(label).code(),
+            ErrorCode::OutcomeUnknown,
+            "{label}"
+        );
+    }
 }
 
 #[tokio::test]

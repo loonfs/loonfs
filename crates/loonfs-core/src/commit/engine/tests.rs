@@ -399,15 +399,11 @@ async fn a_stored_manifest_below_the_sessions_writer_epoch_is_corrupt() {
     }
 }
 
-/// Checks that after a takeover, the old session's next publish returns
-/// `store_contention` and every later one returns `writer_fenced`, and that the
-/// head keeps the new writer's epoch.
 /// Checks that a batch whose WAL put finds another writer's fence returns
-/// `writer_fenced` for a refusal that its stale view computed, as for the
-/// commit that it tried to write, and still returns a replay of a committed
-/// request from its receipt.
+/// `writer_fenced` for every request that its stale view decided: a refusal,
+/// the commit that it tried to write, and a replay of a committed request.
 #[tokio::test]
-async fn a_fenced_batch_returns_writer_fenced_for_a_refusal_and_keeps_a_replay() {
+async fn a_fenced_batch_returns_writer_fenced_for_every_request() {
     let temp_dir = tempdir().expect("tempdir");
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
@@ -421,7 +417,7 @@ async fn a_fenced_batch_returns_writer_fenced_for_a_refusal_and_keeps_a_replay()
         crate::test_support::namespace_store(&store, &namespace_id),
         writer_a.writer_id.clone(),
     );
-    let first = engine_a
+    engine_a
         .publish_batch_alone(vec![create_dir("from-a-first", "alpha")], &writer_a.clock())
         .await
         .results
@@ -455,16 +451,96 @@ async fn a_fenced_batch_returns_writer_fenced_for_a_refusal_and_keeps_a_replay()
         )
         .await
         .results;
-    for (result, label) in results[..2].iter().zip(["the refusal", "the new commit"]) {
+    for (result, label) in results
+        .iter()
+        .zip(["the refusal", "the new commit", "the replay"])
+    {
         assert_eq!(
             result.as_ref().expect_err(label).code(),
             ErrorCode::WriterFenced,
             "{label}"
         );
     }
-    assert_eq!(results[2].as_ref().expect("the replay"), &first);
 }
 
+/// Checks that a batch that wrote nothing returns `manifest_replaced` for
+/// every request when one of them finds a segment of its view missing, and
+/// not a head refusal that the replaced view computed for another request.
+#[tokio::test]
+async fn a_replaced_view_returns_manifest_replaced_for_every_request_of_a_batch_without_a_put() {
+    use loonfs_objectstore::keys::metadata_segment_object_key;
+    use loonfs_types::format::manifest::MetadataRowFamily;
+    use loonfs_types::CommitPrecondition;
+
+    let temp_dir = tempdir().expect("tempdir");
+    let store = LocalFsStore::new(temp_dir.path()).expect("store");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let writer_a = context("writer-a");
+    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &writer_a)
+        .create()
+        .await
+        .expect("bootstrap");
+    let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+    let mut engine_a = NamespaceCommitEngine::new(namespace.clone(), writer_a.writer_id.clone());
+    engine_a
+        .publish_batch_alone(vec![create_dir("existing", "existing")], &writer_a.clock())
+        .await
+        .results
+        .remove(0)
+        .expect("writer a commit");
+    engine_a.fold().await.expect("fold");
+    let held = namespace
+        .load_current_manifest()
+        .await
+        .expect("writer a's manifest");
+
+    // Writer B claims the namespace and commits, and the bindings segments of
+    // writer A's manifest go, as a collection can delete them once a newer
+    // manifest replaced it.
+    let writer_b = context("writer-b");
+    let mut engine_b = NamespaceCommitEngine::new(namespace.clone(), writer_b.writer_id.clone());
+    let head = engine_b
+        .publish_batch_alone(vec![create_dir("from-b", "beta")], &writer_b.clock())
+        .await
+        .results
+        .remove(0)
+        .expect("writer b takeover commit")
+        .committed_seq;
+    for segment in held.payload().runs.iter().flat_map(|run| &run.segments) {
+        if segment.family == MetadataRowFamily::DirentryBindings {
+            store
+                .delete(&metadata_segment_object_key(segment))
+                .await
+                .expect("delete a bindings segment");
+        }
+    }
+
+    // The first request needs a binding lookup, and the second only the head.
+    let mut head_checked = create_directory_request("head-checked", "head-checked");
+    head_checked.preconditions = vec![CommitPrecondition::NamespaceHead {
+        expected_head_seq: head,
+    }];
+    let results = engine_a
+        .publish_batch_alone(
+            vec![
+                create_dir("lookup", "existing"),
+                CommitCandidate::new(head_checked),
+            ],
+            &writer_a.clock(),
+        )
+        .await
+        .results;
+    for (result, label) in results.iter().zip(["the lookup", "the head check"]) {
+        assert_matches!(
+            result.as_ref().expect_err(label),
+            CoreError::ManifestReplaced { .. },
+            "{label}"
+        );
+    }
+}
+
+/// Checks that after a takeover, every publish of the old session returns
+/// `writer_fenced`, and that the head keeps the new writer's epoch.
 #[tokio::test]
 async fn a_fenced_session_stays_fenced_and_leaves_the_head_alone() {
     let temp_dir = tempdir().expect("tempdir");

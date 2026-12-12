@@ -273,13 +273,28 @@ fn is_number_taken(result: &Result<Commit>) -> bool {
 /// Returns `report` with the batch's effect set to drop the position when a
 /// result is `ManifestReplaced`, so the next unit plans on the current
 /// manifest, where the caller publishes that result's candidate again.
+///
+/// A batch that wrote nothing found its view replaced, and nothing confirms
+/// that view, so every result of the batch except a preparation panic's error
+/// takes the `ManifestReplaced` error, and the caller publishes every
+/// candidate again. A batch whose put succeeded keeps its other results,
+/// because the put confirmed its view.
 fn drop_replaced_basis(mut report: PublishBatchReport) -> PublishBatchReport {
-    let replaced = report
+    let Some(replaced) = report
         .results
         .iter()
-        .any(|result| matches!(result, Err(CoreError::ManifestReplaced { .. })));
-    if replaced {
-        report.effect = PublishViewEffect::Invalidated;
+        .find(|result| matches!(result, Err(CoreError::ManifestReplaced { .. })))
+        .cloned()
+    else {
+        return report;
+    };
+    if matches!(report.effect, PublishViewEffect::Unchanged) {
+        for result in &mut report.results {
+            if !matches!(result, Err(CoreError::CommitPreparationPanicked(_))) {
+                *result = replaced.clone();
+            }
+        }
     }
+    report.effect = PublishViewEffect::Invalidated;
     report
 }

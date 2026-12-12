@@ -158,7 +158,6 @@ impl NamespacePublisher {
             requests
                 .into_iter()
                 .filter_map(|request| state.in_flight.remove(&request))
-                .flatten()
                 .collect::<Vec<_>>()
         };
         for waiter in waiters {
@@ -336,8 +335,8 @@ impl NamespacePublisher {
             );
             for (request, result) in requests.into_iter().zip(results) {
                 wait_traces.push((result_label(&result), self.elapsed_ms_since(selected_at)));
-                for waiter in state.in_flight.remove(&request).into_iter().flatten() {
-                    deliveries.push((waiter, result.clone()));
+                if let Some(waiter) = state.in_flight.remove(&request) {
+                    deliveries.push((waiter, result));
                 }
             }
         }

@@ -29,7 +29,7 @@ async fn inline_unknown_publish_recovers_after_terminal_reload_failure() {
 }
 
 #[tokio::test]
-async fn receipt_replay_survives_another_requests_terminal_reload_failure() {
+async fn a_replay_in_the_batch_of_a_terminal_reload_failure_returns_outcome_unknown() {
     check_terminal_reload_failure(true).await;
 }
 
@@ -68,7 +68,9 @@ fn lost_wal_ack_store(
 /// while the reads that would recover its outcome fail, returns
 /// `outcome_unknown` and ends the session, and that the same request sent
 /// again through a new session replays the put. With `include_replay`, a
-/// replay of an earlier request in the same batch keeps its receipt.
+/// replay of an earlier request in the same batch returns `outcome_unknown`
+/// too, because the put didn't confirm the view that it read the receipt
+/// from.
 async fn check_terminal_reload_failure(include_replay: bool) {
     let directory = tempdir().expect("directory");
     let namespace = NamespaceId::parse("inline-unknown").expect("namespace");
@@ -114,7 +116,7 @@ async fn check_terminal_reload_failure(include_replay: bool) {
         .expect("open namespace");
     let mut warmup_options = crate::CreateDirectoryOptions::default();
     warmup_options.commit.commit_id = Some(CommitId::parse("warmup").expect("commit"));
-    let warmup = namespace_writer
+    namespace_writer
         .create_directory_with_options("/warmup", &warmup_options)
         .await
         .expect("writer epoch");
@@ -140,8 +142,10 @@ async fn check_terminal_reload_failure(include_replay: bool) {
             }
         );
         assert_eq!(
-            replayed.expect("independent receipt remains successful"),
-            warmup
+            replayed
+                .expect_err("the replay shares the batch's unknown outcome")
+                .code(),
+            ErrorCode::OutcomeUnknown
         );
         first.expect_err("WAL acknowledgement and recovery reads lost")
     } else {
