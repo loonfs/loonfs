@@ -51,7 +51,7 @@ A fold in another process can still run at the same time. Both folds try to crea
 - **The winner is a new writer's claim.** The rebuild folds the new writer's log.
 - **The winner is a namespace tombstone.** The fold stops.
 
-A fold resolves a put whose outcome is unknown the same way every publication does, by checking whether the manifest at its number is its own.
+A fold sends its put again after a transport error, as every publication does, and when a send after the first is refused, the fold checks whether the manifest at its number is its own.
 
 A writer session's [position](../specs/glossary.md#writer-position) moves onto a fold's manifest as it moves onto any manifest under the session's writer epoch, whether this process or another published it, and never moves onto a manifest with a newer writer epoch. So a fold needs no binding to the writer epoch to keep the old writer's reads off a new writer's log, because the position's epoch rule already keeps them off, and the session finds that it's fenced at its next commit.
 
