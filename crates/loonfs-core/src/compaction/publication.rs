@@ -20,7 +20,6 @@ use crate::segment::runs::{runs_newest_first, MetadataFamilyGroup, MetadataRunMa
 use futures::{stream, StreamExt};
 use loonfs_objectstore::keys::metadata_segment_object_key;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::format::manifest::RunTier;
 use loonfs_types::format::manifest::{
     MetadataRunRef, MetadataSegmentRef, NamespaceManifestPayload,
 };
@@ -221,13 +220,17 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// lane, whose turn is `turn` (see [`Self::publish_manifest_in_turn`]).
     ///
     /// The turn's basis, the session's newest published manifest, must still
-    /// list the input runs with the segments that the build read. The output
+    /// list the input runs with the segments that the build read, and its
+    /// head must be at or above the head of the manifest that the build
+    /// planned from: a result planned from a manifest with a higher head
+    /// shows that another process published since, so the install puts
+    /// nothing. The output
     /// is placed at the tier that the build planned: the group's base at the
     /// head of the manifest that the build planned from, or a delta at its
     /// newest input's sequence, and its run number is the basis's
     /// `next_run_no`. An empty output drops the inputs and adds no run, and
-    /// the replacement keeps every other run of the basis. A basis without
-    /// the inputs, an output that is too old immediately before the put, and
+    /// the replacement keeps every other run of the basis. A basis that
+    /// fails a check, an output that is too old immediately before the put, and
     /// a replacement that a reader would refuse publish nothing and return
     /// the refusal (see [`InstallRefusal`]). A refusal puts nothing, so its
     /// report's basis is `UnitBasis::Session`.
@@ -249,10 +252,16 @@ impl<S: ObjectStore> NamespaceStore<S> {
         {
             return Ok(refused(InstallRefusal::InputsGone));
         }
+        if build.planned_from.head_seq > basis.head_seq {
+            return Ok(refused(InstallRefusal::PlannedAheadOfBasis {
+                planned_head_seq: build.planned_from.head_seq,
+                basis_head_seq: basis.head_seq,
+            }));
+        }
         // The basis lists every input run, and a run keeps its sequence, so
         // a delta's sequence is the one that the build planned.
         let placement = compaction_placement(
-            build.planned_tier == RunTier::Base,
+            build.planned_tier,
             runs.iter()
                 .filter(|run| build.input_runs.contains(&run.run_no))
                 .map(|run| run.run_seq),

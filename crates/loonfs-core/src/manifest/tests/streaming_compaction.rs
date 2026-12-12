@@ -2478,6 +2478,38 @@ async fn a_second_install_of_one_result_is_refused_because_its_inputs_are_gone()
     );
 }
 
+/// Checks that an install of a result planned from a manifest whose head is
+/// above the session's newest published manifest is refused, and publishes
+/// nothing, because such a result shows that another process published
+/// since.
+#[tokio::test]
+async fn an_install_planned_ahead_of_its_basis_is_refused() {
+    let mut built = built_bindings("planned-ahead").await;
+    let fixture = maintenance(&built.store, &built.namespace);
+    fixture
+        .session()
+        .await
+        .load_position_alone()
+        .await
+        .expect("claim the namespace");
+    let claimed = load_current_manifest_segments(&built.store, &built.namespace)
+        .await
+        .loaded_manifest()
+        .manifest();
+    built.input.planned_from.head_seq = CommitSeq(claimed.head_seq.0 + 1);
+    assert_eq!(
+        finalize_streaming_compaction(&fixture, &built.spec, &built.input, &built.result).await,
+        CompactionUnitOutcome::Refused(crate::InstallRefusal::PlannedAheadOfBasis {
+            planned_head_seq: CommitSeq(claimed.head_seq.0 + 1),
+            basis_head_seq: claimed.head_seq,
+        })
+    );
+    assert_eq!(
+        current_manifest_number(&built.store, &built.namespace).await,
+        claimed.manifest_no
+    );
+}
+
 /// Checks that an install whose replacement manifest a reader would refuse
 /// (here, an output that is a segment that another run lists) is refused with
 /// the reader's error, and publishes nothing.
@@ -2671,21 +2703,72 @@ async fn a_unit_built_before_a_retention_advance_installs_after_it() {
     assert_eq!(unit.run_seq, planned_head_seq);
 }
 
-/// Checks that a unit built as a delta, whose group's older runs a rival
-/// install replaced before it (here with an empty output), installs as a
-/// delta at its newest input's sequence, the group's oldest run, and that
-/// readers see the same rows as when the delta installs first and the rival
-/// after it.
+/// The rows of `group` that a read at or above the retention floor can see,
+/// in the current manifest.
+async fn group_rows_at_or_above_floor<S: ObjectStore + ?Sized>(
+    store: &S,
+    namespace_id: &NamespaceId,
+    group: MetadataFamilyGroup,
+) -> BTreeMap<ApiMetadataRowFamily, Vec<MetadataRow>> {
+    let segments = load_current_manifest_segments(store, namespace_id).await;
+    let floor_seq = segments.manifest().payload().retention_floor_seq;
+    let mut rows = group_rows_from_manifest(&segments, group).await;
+    for family_rows in rows.values_mut() {
+        family_rows.retain(|row| manifest_row_commit_seq(row) >= floor_seq);
+    }
+    rows
+}
+
+/// Checks that a unit built as a delta, whose group's older runs a base
+/// install with an empty output replaced before it, installs as a delta at
+/// its newest input's sequence, below the newer run outside its window, and
+/// that in either order of the two installs a read at or above the floor
+/// sees the rows that it saw before either install.
+///
+/// The group is the commit history, whose base drops every row below the
+/// floor, so the base over the two oldest runs, all below the floor, writes
+/// nothing.
 #[tokio::test]
 async fn a_delta_whose_older_runs_were_replaced_installs_as_a_delta_with_the_same_rows() {
-    let built = built_bindings("delta-becomes-base").await;
-    let group = MetadataFamilyGroup::Bindings;
-    let current = load_current_manifest_segments(&built.store, &built.namespace)
+    let directory = tempdir().expect("tempdir");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let namespace = NamespaceId::parse("delta-at-the-bottom").expect("namespace");
+    let context = test_context();
+    bootstrap_namespace(&store, &namespace, &context)
+        .await
+        .expect("bootstrap");
+    let clock = Arc::new(ManualClock::new(context.now_ms));
+    let writer = crate::test_support::NamespaceFixture::writer(
+        crate::test_support::namespace_store_with_wall_clock(&store, &namespace, clock.clone()),
+        context.writer_id.clone(),
+    );
+    let write_and_fold = async |path: &str| {
+        writer
+            .write_file_bytes(path, b"body", None)
+            .await
+            .expect("write file");
+        writer.folded_manifest().await.expect("fold");
+    };
+    // Four runs below the floor, the first of them the group's base, and
+    // one above it.
+    for file in 0..4 {
+        write_and_fold(&format!("/below-{file}.txt")).await;
+    }
+    clock.advance_ms(crate::limits::GC_GRACE_WINDOW_MS);
+    writer
+        .advance_retention_floor(RetentionTarget::Head {})
+        .await
+        .expect("advance the floor to the head");
+    clock.set_ms(context.now_ms);
+    write_and_fold("/above.txt").await;
+
+    let group = MetadataFamilyGroup::Commits;
+    let current = load_current_manifest_segments(&store, &namespace)
         .await
         .loaded_manifest();
     let mut runs = input_runs_for_group(&current.envelope, group);
     runs.reverse();
-    assert!(runs.len() >= 3, "a base and at least two delta runs");
+    assert_eq!(runs.len(), 5, "a base and four delta runs");
     let spec = |window: &[MetadataRunManifest], placement| {
         MetadataCompactionSpec::new(
             group,
@@ -2699,39 +2782,46 @@ async fn a_delta_whose_older_runs_were_replaced_installs_as_a_delta_with_the_sam
             current.payload().retention_floor_seq,
         )
     };
-    let rival = spec(
-        &runs[..1],
+    let base = spec(
+        &runs[..2],
         plan::CompactionPlacement::Base {
             output_seq: current.payload().head_seq,
         },
     );
-    let delta_seq = runs[1..].iter().map(|run| run.run_seq).max().expect("runs");
+    let delta_seq = runs[3].run_seq;
     let delta = spec(
-        &runs[1..],
+        &runs[2..4],
         plan::CompactionPlacement::Delta {
             output_seq: delta_seq,
         },
     );
-    let rival_input = input_keys_now(&built.store, &built.namespace, &rival).await;
-    let delta_input = input_keys_now(&built.store, &built.namespace, &delta).await;
-    let delta_result = run_compaction(
-        &built.store,
-        &built.namespace,
-        &delta,
-        small_segment_policy(),
-        &MaintenanceCancellation::default(),
-    )
-    .await
-    .expect("compact the delta window");
+    assert!(delta_seq < current.payload().head_seq);
+    let base_input = input_keys_now(&store, &namespace, &base).await;
+    let delta_input = input_keys_now(&store, &namespace, &delta).await;
+    let compact = async |spec| {
+        run_compaction(
+            &store,
+            &namespace,
+            spec,
+            small_segment_policy(),
+            &MaintenanceCancellation::default(),
+        )
+        .await
+        .expect("compact")
+    };
+    let base_result = compact(&base).await;
+    let delta_result = compact(&delta).await;
+    assert!(base_result.output_segments.is_empty(), "{base_result:?}");
+    let before = group_rows_at_or_above_floor(&store, &namespace, group).await;
+    assert!(before.values().any(|rows| !rows.is_empty()), "{before:?}");
     let other_directory = tempdir().expect("tempdir");
-    copy_store_tree(built._directory.path(), other_directory.path());
+    copy_store_tree(directory.path(), other_directory.path());
     let other = LocalFsStore::new(other_directory.path()).expect("store");
-    let empty = GroupCompactionReport::default();
 
-    let rival_first = maintenance(&built.store, &built.namespace);
-    publish_streaming_compaction(&rival_first, &rival, &rival_input, &empty).await;
+    let base_first = maintenance(&store, &namespace);
+    publish_streaming_compaction(&base_first, &base, &base_input, &base_result).await;
     let CompactionUnitOutcome::Published { manifest, .. } =
-        finalize_streaming_compaction(&rival_first, &delta, &delta_input, &delta_result).await
+        finalize_streaming_compaction(&base_first, &delta, &delta_input, &delta_result).await
     else {
         panic!("the delta's inputs are still listed");
     };
@@ -2746,18 +2836,18 @@ async fn a_delta_whose_older_runs_were_replaced_installs_as_a_delta_with_the_sam
         (RunTier::Delta, delta_seq),
         "the delta installs as a delta at its newest input's sequence"
     );
-
-    let delta_first = maintenance(&other, &built.namespace);
-    publish_streaming_compaction(&delta_first, &delta, &delta_input, &delta_result).await;
-    publish_streaming_compaction(&delta_first, &rival, &rival_input, &empty).await;
     assert_eq!(
-        group_rows_of_current_manifest(&built.store, &built.namespace, group).await,
-        group_rows_of_current_manifest(&other, &built.namespace, group).await,
+        group_rows_at_or_above_floor(&store, &namespace, group).await,
+        before
     );
-    assert!(metadata_states_equivalent(
-        &current_metadata_state(&built.store, &built.namespace).await,
-        &current_metadata_state(&other, &built.namespace).await,
-    ));
+
+    let delta_first = maintenance(&other, &namespace);
+    publish_streaming_compaction(&delta_first, &delta, &delta_input, &delta_result).await;
+    publish_streaming_compaction(&delta_first, &base, &base_input, &base_result).await;
+    assert_eq!(
+        group_rows_at_or_above_floor(&other, &namespace, group).await,
+        before
+    );
 }
 
 /// Checks that a session's claim discovers the current manifest once, and

@@ -859,7 +859,7 @@ In a `metadata` job, `max_wal_tail_objects` overrides the WAL-object fold thresh
 
 An `install` job installs one build result of a [builder](glossary.md#builder), a process that builds compaction output or index segments outside the namespace's writer (see [Building outside the writer](../design/one-writer-per-namespace.md#building-outside-the-writer)). A builder builds through the embedded runtime (`Namespace::build_compaction_unit` on a read-only handle, or `GrepWorker::build` for the grep index), writes the result to the namespace's store with `Namespace::put_build`, and sends the ID that the write returns as the job's `build_id`. The result is a build result object, whose key and payload the format spec defines (see [Streaming compaction](format.md#104-streaming-compaction) and [Control and manifest payloads](format.md#a4-control-and-manifest-payloads)), and the job's body doesn't include it. The reference server builds through its own writer sessions and sends no `install` job itself. A result's `kind` is one of these:
 
-- `compaction`: a compaction unit's result, which lists the manifest that the build planned from, the family group, the input runs with their segments, and the output segments.
+- `compaction`: a compaction unit's result, which lists the manifest that the build planned from, the family group, the tier that the build planned its output for, which the install places it at, the input runs with their segments, and the output segments.
 - `extension`: an extension's result, such as grep's, which lists its change of the extension's entry against the change number of the entry that the build started from (see [Extensions](format.md#124-extensions)). The entry's members that core doesn't read are the extension's own, so the server copies them into the manifest without reading them.
 
 For example, a builder sends:
@@ -883,6 +883,7 @@ The response's `outcome` has a `kind` (clients MUST tolerate unknown values). It
 | `kind` | Fields | The install refused the result because | The builder |
 | --- | --- | --- | --- |
 | `inputs_gone` | None | The manifest that the install publishes over doesn't have the result's inputs, whatever replaced them, including an earlier install of the same result. An extension's inputs are its entry at the change number that the build started from, with the runs that the result keeps. | Plans again from the current manifest. |
+| `planned_ahead_of_basis` | `planned_head_seq`, `basis_head_seq` | The build planned from a manifest whose head is above the head of the manifest that the install publishes over. | Plans again from the current manifest. |
 | `output_missing` | `object_key` | An output's HEAD found no segment. | Builds again. |
 | `output_checksum_mismatch` | `object_key` | An output's stored checksum differs from its descriptor's. | Builds again. |
 | `output_no_provider_timestamp` | `object_key` | An output's HEAD returned no modification time. | Builds again. |

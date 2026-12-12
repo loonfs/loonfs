@@ -3306,13 +3306,17 @@
             "output_missing": "#/components/schemas/InstallRefusalOutputMissing",
             "output_no_provider_timestamp": "#/components/schemas/InstallRefusalOutputNoProviderTimestamp",
             "output_of_another_namespace": "#/components/schemas/InstallRefusalOutputOfAnotherNamespace",
-            "output_too_old": "#/components/schemas/InstallRefusalOutputTooOld"
+            "output_too_old": "#/components/schemas/InstallRefusalOutputTooOld",
+            "planned_ahead_of_basis": "#/components/schemas/InstallRefusalPlannedAheadOfBasis"
           },
           "propertyName": "kind"
         },
         "oneOf": [
           {
             "$ref": "#/components/schemas/InstallRefusalInputsGone"
+          },
+          {
+            "$ref": "#/components/schemas/InstallRefusalPlannedAheadOfBasis"
           },
           {
             "$ref": "#/components/schemas/InstallRefusalOutputOfAnotherNamespace"
@@ -3474,6 +3478,31 @@
         "required": [
           "oldest_written_at_ms",
           "now_ms",
+          "kind"
+        ],
+        "type": "object"
+      },
+      "InstallRefusalPlannedAheadOfBasis": {
+        "description": "The build planned from a manifest whose head is above the head of the manifest that the\ninstall publishes over. The writer's newest manifest is behind such a manifest only after\nanother writer's claim, so a writer that was fenced returns `writer_fenced` instead.",
+        "properties": {
+          "basis_head_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The head of the manifest that the install publishes over."
+          },
+          "kind": {
+            "enum": [
+              "planned_ahead_of_basis"
+            ],
+            "type": "string"
+          },
+          "planned_head_seq": {
+            "$ref": "#/components/schemas/CommitSeq",
+            "description": "The head of the manifest that the build planned from."
+          }
+        },
+        "required": [
+          "planned_head_seq",
+          "basis_head_seq",
           "kind"
         ],
         "type": "object"

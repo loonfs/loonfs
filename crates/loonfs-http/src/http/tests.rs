@@ -91,6 +91,7 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "output_of_another_namespace",
     "output_segments",
     "output_too_old",
+    "planned_ahead_of_basis",
     "planned_from",
     "planned_tier",
     "snapshot_id",
