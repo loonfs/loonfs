@@ -246,13 +246,11 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                     CoreError::contention_exhausted(&object_key),
                 )),
                 Err(error @ ObjectStoreError::Transport { .. }) => {
-                    // This read checks whether an earlier compare-and-swap was
-                    // written. It doesn't start a new extension, so an expiry
-                    // after that write doesn't turn the success into a failure.
-                    let current = ensure_live(
-                        self.namespace.load_user_snapshot(snapshot_id).await?,
-                        clock.request_at_ms(),
-                    )?;
+                    // This read confirms that an earlier compare-and-swap wrote
+                    // the requested expiry. It doesn't test again whether the
+                    // snapshot is live: this attempt found it live, and an
+                    // expiry that passes after that write doesn't undo it.
+                    let current = self.namespace.load_user_snapshot(snapshot_id).await?;
                     if current
                         .state
                         .owner
