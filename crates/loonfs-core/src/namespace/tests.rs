@@ -1293,11 +1293,14 @@ async fn a_delete_of_an_initializing_namespace_refuses_an_active_manifest() {
 /// Checks that a deletion of an initializing fork whose tombstone put loses
 /// to the fork's own manifest 2 checks its expected head again on that
 /// manifest: the head moved to the fork point, so the deletion returns
-/// `stale_head` and publishes nothing.
+/// `stale_head` after its one put, and publishes nothing.
 #[tokio::test]
 async fn a_delete_of_an_initializing_fork_checks_its_expected_head_on_the_forks_manifest_two() {
     let directory = tempdir().expect("directory");
-    let store = LocalFsStore::new(directory.path()).expect("store");
+    let store = RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::any(),
+    );
     let (source, target) = source_and_target();
     fork_of_a_tail_stopped_after_manifest_one(directory.path(), &source, &target).await;
     let engine =
@@ -1321,16 +1324,19 @@ async fn a_delete_of_an_initializing_fork_checks_its_expected_head_on_the_forks_
         InjectedError::PermissionDenied("refused".to_owned()),
     );
     refusing.fail_next(1);
-    fork_head(
+    let stopped = fork_head(
         &NamespaceFixture::new(&refusing, &source, &context()),
         &target,
     )
     .await
     .expect_err("the fork stops at the active manifest");
+    assert_eq!(stopped.code(), ErrorCode::StoragePermissionDenied);
+    assert_eq!(refusing.remaining(), 0);
     let before = manifest_payloads(&store, &target).await;
     let expected = manifest_1.manifest().payload().head_seq;
     let fork_point = before[1].head_seq;
     assert!(fork_point > expected);
+    store.reset();
     let deleted = engine
         .delete_initializing(
             &administrator,
@@ -1344,6 +1350,18 @@ async fn a_delete_of_an_initializing_fork_checks_its_expected_head_on_the_forks_
         deleted,
         Err(CoreError::StaleHeadPrecondition { expected: e, actual })
             if e == expected && actual == fork_point
+    );
+    let manifest_puts = store
+        .take()
+        .into_iter()
+        .filter(|operation| {
+            matches!(operation, RecordedOperation::Put { key, .. } if key.starts_with(&metadata_manifest_prefix(&target)))
+        })
+        .map(|operation| operation.key().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        manifest_puts,
+        [metadata_manifest_object(&target, &ManifestNo(2))]
     );
     assert_eq!(manifest_payloads(&store, &target).await, before);
 }

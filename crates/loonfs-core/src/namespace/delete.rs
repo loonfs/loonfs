@@ -61,10 +61,10 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// a result that depends on the manifest that won a lost put (see
     /// [`Self::publish_over_initializing`]).
     ///
-    /// The request's expected head in `options` is checked against the head
-    /// of every manifest that the tombstone is built on, `current` and a
-    /// fork's manifest 2 that won the first put, so a head that moved returns
-    /// `stale_head` before the put.
+    /// The request's expected head in `options` is compared with the head of
+    /// every manifest that a tombstone is built on (`current`, and a fork's
+    /// manifest 2 that won the first put), so a head that moved returns
+    /// `stale_head` without that tombstone's put.
     pub(crate) async fn tombstone_initializing_namespace(
         &self,
         current: Held<LoadedManifest>,
@@ -111,20 +111,21 @@ impl<S: ObjectStore> NamespaceStore<S> {
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Deletes the namespace whose newest manifest is `initializing` (from
     /// [`NamespaceStore::find_initializing_manifest`]), and returns `None`
-    /// when that manifest isn't initializing, or when the manifest that
-    /// activates the namespace wins the tombstone's number, so that the
-    /// caller deletes the namespace through its writer session (see
+    /// when that manifest isn't initializing, or when the newest manifest
+    /// after a lost put is active, so that the caller deletes the namespace
+    /// through its writer session (see
     /// [`NamespaceCommitEngine::delete_namespace`](crate::publish::NamespaceCommitEngine::delete_namespace)).
     ///
     /// An initializing namespace has no writer and no WAL objects, so its
     /// deletion needs no writer session: it publishes the tombstone as the
     /// next manifest (see
-    /// [`NamespaceStore::tombstone_initializing_namespace`]), which checks
-    /// the request's expected head against the head of each manifest that
-    /// the tombstone is built on. `administrator` proves the caller administers the
-    /// namespace at that manifest (see
-    /// [`Self::verify_deletion_administrator`]), because deletion is only
-    /// for the administrator.
+    /// [`NamespaceStore::tombstone_initializing_namespace`]), which compares
+    /// the request's expected head with the head of each manifest that a
+    /// tombstone is built on. `administrator` proves the caller administers
+    /// the namespace at the head of `initializing`, the manifest that the
+    /// caller first found (see [`Self::verify_deletion_administrator`]),
+    /// because deletion is only for the administrator. A tombstone built
+    /// again on a fork's manifest 2 uses that proof too.
     pub async fn delete_initializing(
         &self,
         administrator: &Administrator,
