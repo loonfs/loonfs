@@ -380,6 +380,11 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// load, with the engine alone. A session that can't start a unit (see
     /// [`Self::writer`]) returns its refusal for every candidate, without a
     /// request to the store.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a commit ID appears more than once in `candidates`, or if a
+    /// merge shares the batch with another candidate.
     pub async fn publish_batch(
         &mut self,
         candidates: impl AsRef<[CommitCandidate]>,

@@ -172,7 +172,7 @@ async fn a_reused_commit_id_replays_the_same_merge_and_conflicts_with_another_ra
         .expect_err("a different range reuses the commit ID");
         assert_matches!(
             error,
-            CoreError::CommitIdReuseConflict { committed: Some(receipt), .. }
+            CoreError::CommitIdReuseConflict { committed: receipt, .. }
                 if receipt.committed_seq == original.committed_seq,
             "folded: {folded}"
         );

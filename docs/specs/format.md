@@ -672,7 +672,7 @@ acknowledge
 
 To publish a batch ("group commit" bundles multiple requests at contiguous sequences inside one WAL object while keeping each request a separate commit):
 
-1. Resolve retained `commit_id` receipts, then validate remaining requests sequentially against the current view and earlier accepted requests in the batch.
+1. Resolve retained `commit_id` receipts, then validate remaining requests sequentially against the current view and earlier accepted requests in the batch. A batch MUST NOT contain two requests with the same `commit_id`, so a request whose `commit_id` is already in a batch goes into a later batch. By the time the later request is planned, the earlier request's batch has ended, so the receipt lookup decides the later request: if the earlier request committed, a different later request returns `commit_id_reuse_conflict` with that commit's receipt, and otherwise the later request is validated as a new commit.
 2. If the unfolded WAL is at a write-stop threshold (bytes, objects counting fences, or inline content bytes), pause new commits in the queue until a fold frees room. Requests waiting past the [write-stop wait](#73-recovery-material-and-maintenance-policy) fail with `maintenance_required`.
 3. Assign contiguous sequences and build WAL object `tip + 1`.
 4. Re-verify content-admission evidence immediately before put-if-absent. If any request's evidence expired, write nothing, and plan the batch again against the same view at the time of that check, so that request is refused with its own error.

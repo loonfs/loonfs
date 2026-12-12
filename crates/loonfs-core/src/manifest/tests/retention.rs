@@ -1884,26 +1884,23 @@ async fn publish_backpressure_rejects_at_the_longest_tail_the_head_describes() {
         .publish_batch_alone(
             vec![
                 CommitCandidate::new(request),
-                CommitCandidate::new(new_request.clone()),
                 CommitCandidate::new(new_request),
             ],
             &context.clock(),
         )
         .await;
-    assert_eq!(mixed.results.len(), 3);
+    assert_eq!(mixed.results.len(), 2);
     assert_eq!(
         mixed.results[0].as_ref().expect("mixed batch replay"),
         &original
     );
-    for result in &mixed.results[1..] {
-        assert_eq!(
-            result
-                .as_ref()
-                .expect_err("new primary and alias refused")
-                .code(),
-            ErrorCode::MaintenanceRequired
-        );
-    }
+    assert_eq!(
+        mixed.results[1]
+            .as_ref()
+            .expect_err("new request refused")
+            .code(),
+        ErrorCode::MaintenanceRequired
+    );
     assert_eq!(
         mixed.wal_tail.map(|tail| tail.objects),
         Some(crate::limits::MAX_UNFOLDED_WAL_OBJECTS)

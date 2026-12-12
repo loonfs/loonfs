@@ -68,8 +68,8 @@ pub struct ErrorDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub commit_id: Option<CommitId>,
-    /// The commit that already used `commit_id`, when a durable commit receipt records that
-    /// commit.
+    /// The commit that already used `commit_id`, which every `commit_id_reuse_conflict` error
+    /// includes.
     #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(nullable = false))]
     pub committed: Option<CommittedReceipt>,
@@ -276,12 +276,12 @@ impl ErrorCause {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct CommittedReceipt {
-    /// The sequence that `commit_id` was already committed at. The server includes it when a
-    /// durable commit receipt records that commit.
+    /// The sequence that `commit_id` was already committed at. It's present in every
+    /// `commit_id_reuse_conflict` error.
     #[cfg_attr(feature = "openapi", schema(required = false))]
     pub committed_seq: CommitSeq,
-    /// The fingerprint of the mutation that was committed under `commit_id`. This field is present
-    /// exactly when `committed_seq` is present.
+    /// The fingerprint of the mutation that was committed under `commit_id`. It's present in every
+    /// `commit_id_reuse_conflict` error.
     #[cfg_attr(feature = "openapi", schema(value_type = String, required = false))]
     pub committed_fingerprint: CommitFingerprint,
 }

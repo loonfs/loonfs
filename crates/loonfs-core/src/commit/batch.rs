@@ -3,8 +3,7 @@
 //! candidate slot.
 
 use super::candidates::{
-    prepare_candidate_request, validate_candidate_content_references, BatchDedup,
-    CandidateAdmission,
+    prepare_candidate_request, validate_candidate_content_references, CandidateAdmission,
 };
 use super::engine::CommitCandidate;
 use super::publish_view::PublishMetadataView;
@@ -24,6 +23,7 @@ use loonfs_types::format::wal::{
 };
 use loonfs_types::Commit;
 use loonfs_types::NamespaceId;
+use std::collections::HashSet;
 use tracing::Instrument;
 
 #[derive(Debug, Clone)]
@@ -73,26 +73,23 @@ pub(super) enum BatchOutcomeSlot {
         outcome: Result<Commit>,
         depends_on_batch: bool,
     },
-    AliasOf(usize),
 }
 
 impl BatchOutcomeSlot {
     fn settled(&self) -> Option<&Result<Commit>> {
         match self {
             Self::Settled { outcome, .. } => Some(outcome),
-            Self::Accepted | Self::AliasOf(_) => None,
+            Self::Accepted => None,
         }
     }
 
     /// Returns whether another plan of the same batch leaves this slot as it
-    /// is: a result that doesn't depend on the batch's accepted commits, or
-    /// an alias, which follows its primary's slot.
+    /// is: a result that doesn't depend on the batch's accepted commits.
     fn stands_without_the_batch(&self) -> bool {
         match self {
             Self::Settled {
                 depends_on_batch, ..
             } => !depends_on_batch,
-            Self::AliasOf(_) => true,
             Self::Accepted => false,
         }
     }
@@ -132,6 +129,14 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     assert!(
         candidates.len() == 1 || !candidates.iter().any(CommitCandidate::is_merge),
         "a merge should be published in a batch of its own"
+    );
+    // The publisher puts a request whose commit ID is already in a batch in a
+    // later batch, so the receipt lookup decides it after the earlier
+    // request's batch has ended, and no candidate's result depends on another
+    // candidate under its commit ID.
+    assert!(
+        commit_ids_are_unique(candidates),
+        "a commit ID should appear once in a batch"
     );
     let namespace_id = &view.head().namespace_id;
     let mut admission_now_ms = clock.batch.observed_at_ms(&clock.attempt);
@@ -182,6 +187,14 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
     }
 }
 
+/// Returns whether no two of `candidates` have the same commit ID.
+fn commit_ids_are_unique(candidates: &[CommitCandidate]) -> bool {
+    let mut commit_ids = HashSet::with_capacity(candidates.len());
+    candidates
+        .iter()
+        .all(|candidate| commit_ids.insert(candidate.commit_id()))
+}
+
 /// Plans `candidates` in order against `view`, with content evidence checked
 /// at `admission_now_ms`. A candidate whose slot `settled` has, from an
 /// earlier plan of the batch, keeps that slot and isn't prepared again.
@@ -208,7 +221,6 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
     let mut accepted_payloads = Vec::new();
     let mut wal_bytes = WAL_OBJECT_OVERHEAD_BYTES;
     let mut wal_inline_bytes = 0_usize;
-    let mut dedup = BatchDedup::default();
 
     let prepare_span = crate::phase_span!(
         Phase::PrepareBatch,
@@ -221,16 +233,9 @@ async fn plan_batch<S: ObjectStore + ?Sized>(
                 slots.push(slot.clone());
                 continue;
             }
-            let admission = prepare_candidate_request(
-                view,
-                &session,
-                candidate,
-                index,
-                admission_now_ms,
-                &mut dedup,
-            )
-            .instrument(crate::phase_span!(Phase::PrepareCommit))
-            .await;
+            let admission = prepare_candidate_request(view, &session, candidate, admission_now_ms)
+                .instrument(crate::phase_span!(Phase::PrepareCommit))
+                .await;
             let plan = match admission {
                 CandidateAdmission::Prepared(plan) => plan,
                 CandidateAdmission::Settled(slot) => {
@@ -384,19 +389,14 @@ fn fail_unpublished_slots(slots: &mut [BatchOutcomeSlot], error: &CoreError) {
     }
 }
 
-/// Resolves aliases and rejects any slot that did not settle.
+/// Returns each slot's result, and rejects any slot that did not settle.
 fn finish_batch_outcomes(slots: &[BatchOutcomeSlot]) -> Vec<Result<Commit>> {
     slots
         .iter()
         .map(|slot| {
-            match slot {
-                BatchOutcomeSlot::AliasOf(primary_index) => slots
-                    .get(*primary_index)
-                    .and_then(BatchOutcomeSlot::settled),
-                slot => slot.settled(),
-            }
-            .cloned()
-            .expect("batch outcome should be settled")
+            slot.settled()
+                .cloned()
+                .expect("batch outcome should be settled")
         })
         .collect()
 }
