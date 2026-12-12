@@ -461,7 +461,7 @@ async fn a_replay_keeps_its_result_when_its_batchs_put_has_an_unknown_outcome() 
 }
 
 #[tokio::test]
-async fn failed_wal_write_fails_rejections_decided_against_in_batch_state() {
+async fn a_failed_wal_write_fails_every_rejection_in_its_batch() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let context = default_writer();
@@ -522,10 +522,14 @@ async fn failed_wal_write_fails_rejections_decided_against_in_batch_state() {
         .publish_candidates(batch().await)
         .await;
 
-    let materialization_rejection = failed[0]
+    let durable_rejection = failed[0]
         .as_ref()
-        .expect_err("materialization-decided rejection");
-    assert_eq!(materialization_rejection.code(), ErrorCode::PathNotFound);
+        .expect_err("rejection decided against durable state");
+    assert_matches!(
+        durable_rejection,
+        CoreError::WalPublish(WalPublishError::Write { .. }),
+        "a failed put doesn't confirm the view that the rejection was computed from"
+    );
     let accepted = failed[1].as_ref().expect_err("accepted candidate fails");
     assert_matches!(
         accepted,
@@ -564,7 +568,7 @@ async fn failed_wal_write_fails_rejections_decided_against_in_batch_state() {
 }
 
 #[tokio::test]
-async fn failed_batch_preserves_an_independent_commit_id_conflict() {
+async fn failed_batch_returns_its_put_error_for_a_commit_id_conflict() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let context = default_writer();
@@ -613,12 +617,10 @@ async fn failed_batch_preserves_an_independent_commit_id_conflict() {
         failed[0],
         Err(CoreError::WalPublish(WalPublishError::Write { .. }))
     );
-    assert_eq!(
-        failed[1]
-            .as_ref()
-            .expect_err("commit ID conflict must stand")
-            .code(),
-        ErrorCode::CommitIdReuseConflict
+    assert_matches!(
+        failed[1],
+        Err(CoreError::WalPublish(WalPublishError::Write { .. })),
+        "a failed put doesn't confirm the view that the conflict was computed from"
     );
 }
 
@@ -816,7 +818,7 @@ async fn request_with_4097_operations_under_a_committed_id_returns_the_reuse_con
 }
 
 #[tokio::test]
-async fn visible_commit_id_retry_aliases_across_writer_takeover() {
+async fn visible_commit_id_retry_replays_across_writer_takeover() {
     let temp_dir = tempdir().expect("tempdir");
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");

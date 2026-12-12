@@ -3,7 +3,9 @@
 //! Each namespace writer session has two serial queues: the commit queue,
 //! which sends its WAL puts, and the publication lane, which sends its
 //! manifest puts. Concurrent commits may share a WAL object and head update.
-//! Duplicate commit IDs join in flight, and conflicting reuse is rejected. A
+//! A request with the commit ID and fingerprint of a request in flight joins
+//! that request, and a request with only its commit ID goes into a later
+//! batch. A
 //! namespace deletion and a retention advance run in their caller's task,
 //! and pause the commit queue only for the fold of what arrived and their
 //! last manifest: the tombstone, or the advance's manifest.

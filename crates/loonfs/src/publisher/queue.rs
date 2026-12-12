@@ -290,8 +290,8 @@ impl NamespacePublisher {
             // WAL object limit. A full batch opens a batch behind it. A merge
             // opens a batch of its own, and nothing joins a merge's batch. A
             // request whose commit ID is in the tail batch opens a batch
-            // behind it, so the earlier request is settled before this one is
-            // planned, and the receipt lookup decides this one.
+            // behind it, so the earlier request's batch has ended before this
+            // one is planned.
             Some(batch)
                 if !is_merge
                     && !batch.is_merge()
