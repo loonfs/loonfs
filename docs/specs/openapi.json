@@ -3302,7 +3302,6 @@
           "mapping": {
             "inputs_gone": "#/components/schemas/InstallRefusalInputsGone",
             "invalid_manifest": "#/components/schemas/InstallRefusalInvalidManifest",
-            "older_run_below_base": "#/components/schemas/InstallRefusalOlderRunBelowBase",
             "output_checksum_mismatch": "#/components/schemas/InstallRefusalOutputChecksumMismatch",
             "output_missing": "#/components/schemas/InstallRefusalOutputMissing",
             "output_no_provider_timestamp": "#/components/schemas/InstallRefusalOutputNoProviderTimestamp",
@@ -3318,9 +3317,6 @@
           },
           {
             "$ref": "#/components/schemas/InstallRefusalPlannedAheadOfBasis"
-          },
-          {
-            "$ref": "#/components/schemas/InstallRefusalOlderRunBelowBase"
           },
           {
             "$ref": "#/components/schemas/InstallRefusalOutputOfAnotherNamespace"
@@ -3373,21 +3369,6 @@
         },
         "required": [
           "message",
-          "kind"
-        ],
-        "type": "object"
-      },
-      "InstallRefusalOlderRunBelowBase": {
-        "description": "The build planned its output as the group's base, and the manifest that the install\npublishes over has an older run of the group below the result's inputs. A base's build\ndrops rows that an older run's rows would need, so the install doesn't place such an\noutput as a delta.",
-        "properties": {
-          "kind": {
-            "enum": [
-              "older_run_below_base"
-            ],
-            "type": "string"
-          }
-        },
-        "required": [
           "kind"
         ],
         "type": "object"

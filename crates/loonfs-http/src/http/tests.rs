@@ -85,7 +85,6 @@ const API_SPEC_NON_ERROR_CODE_TOKENS: &[&str] = &[
     "input_segments",
     "inputs_gone",
     "invalid_manifest",
-    "older_run_below_base",
     "output_checksum_mismatch",
     "output_missing",
     "output_no_provider_timestamp",

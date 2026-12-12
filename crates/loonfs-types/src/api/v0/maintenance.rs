@@ -227,11 +227,6 @@ pub enum InstallRefusal {
         /// The head of the manifest that the install publishes over.
         basis_head_seq: CommitSeq,
     },
-    /// The build planned its output as the group's base, and the manifest that the install
-    /// publishes over has an older run of the group below the result's inputs. A base's build
-    /// drops rows that an older run's rows would need, so the install doesn't place such an
-    /// output as a delta.
-    OlderRunBelowBase,
     /// An output's descriptor records another namespace as the segment's owner.
     OutputOfAnotherNamespace {
         /// The output's object key.

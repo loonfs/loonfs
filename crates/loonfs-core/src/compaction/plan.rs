@@ -121,7 +121,12 @@ pub(crate) fn plan_group(
 ) -> Option<MetadataCompactionSpec> {
     let candidates = group_candidates(runs, group);
     let range = select_compaction_window(&candidates, group, run_policy)?;
-    let bottom_anchored = range.start == 0;
+    // A window that includes the group's oldest run writes the base.
+    let tier = if range.start == 0 {
+        RunTier::Base
+    } else {
+        RunTier::Delta
+    };
     let selected = candidates[range]
         .iter()
         .map(|run| (*run).clone())
@@ -135,7 +140,7 @@ pub(crate) fn plan_group(
             .map(|descriptor| descriptor.row_count)
             .sum(),
         compaction_placement(
-            bottom_anchored,
+            tier,
             selected.iter().map(|run| run.run_seq),
             payload.head_seq,
         ),
@@ -145,14 +150,15 @@ pub(crate) fn plan_group(
 
 /// Determines a compaction's output level, sequence, and retention behavior.
 ///
-/// A compaction that includes the group's oldest run writes a base-tier run at the
-/// manifest head. Its input includes the previous base run and all older rows
-/// needed by retention rules, so it may remove rows below the retention floor.
-/// Replacing the previous base leaves the group with at most one base run.
+/// A compaction that includes the group's oldest run writes a base-tier run at
+/// the manifest head. Its input includes the group's base run, if the group has
+/// one, and all older rows needed by retention rules, so it may remove rows
+/// below the retention floor. Replacing that base leaves the group with at most
+/// one base run.
 ///
-/// A compaction that starts above the base writes a delta-tier run and preserves
-/// every input row. The output uses its newest input sequence so it remains in
-/// the same position relative to runs outside the selected window.
+/// A compaction that starts above the oldest run writes a delta-tier run and
+/// preserves every input row. The output uses its newest input sequence so it
+/// remains in the same position relative to runs outside the selected window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionPlacement {
     /// The window includes the group's oldest run. The output is the base run,
@@ -184,52 +190,24 @@ impl CompactionPlacement {
     }
 }
 
-/// Where the output of the selected window stands, from whether the window
-/// includes the group's oldest run, the sequences of the window's runs, and
-/// the head of the manifest that the unit planned from.
-fn compaction_placement(
-    bottom_anchored: bool,
+/// Where the output of a window stands, from `tier`, the tier that the unit
+/// plans its output for, the sequences of the window's runs, and the head of
+/// the manifest that the unit planned from.
+pub(super) fn compaction_placement(
+    tier: RunTier,
     input_seqs: impl Iterator<Item = CommitSeq>,
     planned_head_seq: CommitSeq,
 ) -> CompactionPlacement {
-    if bottom_anchored {
-        return CompactionPlacement::Base {
+    match tier {
+        RunTier::Base => CompactionPlacement::Base {
             output_seq: planned_head_seq,
-        };
+        },
+        RunTier::Delta => CompactionPlacement::Delta {
+            output_seq: input_seqs
+                .max()
+                .expect("a delta compaction window should hold at least one run"),
+        },
     }
-    CompactionPlacement::Delta {
-        output_seq: input_seqs
-            .max()
-            .expect("a delta compaction window should hold at least one run"),
-    }
-}
-
-/// Returns where the output of a unit over `inputs`, a window of `group`'s
-/// runs that `runs` lists, stands among `runs`, the runs of the manifest that
-/// an install publishes over.
-///
-/// The output is the group's base at `planned_head_seq`, the head of the
-/// manifest that the unit planned from, when the window includes the group's
-/// oldest run in `runs`, and otherwise a delta at the newest input's
-/// sequence.
-pub(crate) fn installed_placement(
-    runs: &[MetadataRunManifest],
-    group: MetadataFamilyGroup,
-    inputs: &[RunNo],
-    planned_head_seq: CommitSeq,
-) -> CompactionPlacement {
-    let candidates = group_candidates(runs, group);
-    let bottom_anchored = candidates
-        .first()
-        .is_some_and(|oldest| inputs.contains(&oldest.run_no));
-    compaction_placement(
-        bottom_anchored,
-        candidates
-            .iter()
-            .filter(|run| inputs.contains(&run.run_no))
-            .map(|run| run.run_seq),
-        planned_head_seq,
-    )
 }
 
 fn group_candidates(

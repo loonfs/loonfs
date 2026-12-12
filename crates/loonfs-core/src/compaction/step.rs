@@ -146,18 +146,18 @@ impl CompactionBuildSummary {
 /// segments that the build read from them, and the output segments, which
 /// the build wrote with fresh IDs. It records no clock, retention floor or
 /// run number, because the install dates the outputs by their provider
-/// timestamps and places the output run in the manifest that it publishes
-/// over. The install refuses a result that planned a base when it would
-/// place the output as a delta. It is plain data, so a process other than
-/// the writer can build it and send it to the writer.
+/// timestamps and takes the output run's number from the manifest that it
+/// publishes over. It is plain data, so a process other than the writer can
+/// build it and send it to the writer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompactionBuild {
     /// The manifest that the build planned from, whose head a base output
     /// is placed at.
     pub(crate) planned_from: ManifestRef,
     pub(crate) group: MetadataFamilyGroup,
-    /// The tier that the build planned its output for. A build that planned
-    /// a base dropped the rows that a base may drop.
+    /// The tier that the build planned its output for, which the install
+    /// places the output at. A build that planned a base dropped the rows
+    /// that a base may drop.
     pub(crate) planned_tier: RunTier,
     /// The input runs, in compaction order.
     pub(crate) input_runs: Vec<RunNo>,
