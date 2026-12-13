@@ -105,13 +105,13 @@ impl RuntimeCore {
             // newer manifest, or the boundary above the view's manifest.
             // Whether the check is due is decided after the probe's
             // response too: a probe that waits past the interval may have
-            // waited past such a fold and collection.
-            let observed = self.observation();
+            // waited past such a fold and collection. The check records its
+            // own observation, taken before its HEAD request.
             let probed = head
                 .probe_wal(
                     self.store(),
                     &self.inner.head_and_wal_tail_cache,
-                    observed.clone(),
+                    self.observation(),
                 )
                 .instrument(phase_span!(self, Phase::ValidationWalProbe, namespace_id))
                 .await
@@ -121,7 +121,7 @@ impl RuntimeCore {
             let current = probed
                 && (!check_due
                     || head
-                        .check_manifest(&namespace, observed)
+                        .check_manifest(&namespace, self.observation())
                         .instrument(phase_span!(
                             self,
                             Phase::ValidationManifestProbe,

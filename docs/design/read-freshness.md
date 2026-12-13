@@ -29,18 +29,18 @@ While a session has a position, LoonFS doesn't copy the position into the read c
 
 A "refresh" confirms the view in a process without the writer session. A refresh:
 
-1. Takes its observation time before it sends anything.
+1. Takes its observation time before it sends the WAL probe.
 2. Sends the "WAL probe", a GET of the WAL number after the view's tip, and applies each WAL object it finds until a number is missing.
-3. If the view's check time is older than the manifest check interval (`manifest_revalidation_interval_ms`, 1,000 ms by default), sends the "successor probe", a HEAD of the manifest number after the view's manifest, after the WAL probe's responses arrive.
+3. If the view's check time is older than the manifest check interval (`manifest_revalidation_interval_ms`, 1,000 ms by default), sends the "successor probe", a HEAD of the manifest number after the view's manifest, after the WAL probe's responses arrive. It takes a second observation time before it sends the successor probe.
 4. If the successor probe found nothing, reads the manifest boundary, with a conditional read when the view keeps the boundary's version. If the read fails, the refresh returns the error to the read.
 5. Runs discovery instead if it finds a successor, a missing WAL number below a present one, a WAL object with another writer epoch, or a boundary at or above the view's manifest. Discovery finds the newest manifest from the manifest boundary (see [Resolving the metadata basis](../specs/format.md#41-resolving-the-metadata-basis)) and replays the WAL above it.
-6. Otherwise, moves the confirmation time to its observation time, with the head at the last WAL object it applied, and moves the check time there too if it sent the successor probe.
+6. Otherwise, moves the confirmation time to its observation time, with the head at the last WAL object it applied, and moves the check time to the second observation time if it sent the successor probe.
 
 The WAL probe comes first because a fold can move a WAL object above the view's tip into a newer manifest, and garbage collection can then delete that WAL object. A successor probe sent after the WAL probe finds that newer manifest, or the boundary read finds that garbage collection deleted that manifest too. If the successor probe came first, the WAL probe could find nothing where the deleted WAL object was, and the view would miss the commits in that WAL object.
 
 One refresh runs per namespace per process at a time. A read that needs a refresh while one is in flight waits for that refresh, because it might have sent its probes before the read started. After that, an `eventual` read takes the view if the refresh confirmed it within the maximum staleness, and any other read shares the next refresh, which every read that arrives during the first refresh shares. A refresh that finished before a `strong` read started doesn't serve that read, and a wave of concurrent `strong` reads costs at most two refreshes.
 
-Why one procedure and not a probe per question? Both probes ask one question (whether the view is current), and the rules about which response confirms what are needed when the probes are sent from different places at different times. A refresh sends both probes from one place, with one observation time, so one rule covers both responses.
+Why one procedure and not a probe per question? Both probes ask one question (whether the view is current), and the rules about which response confirms what are needed when the probes are sent from different places at different times. A refresh sends both probes from one place, so one rule covers both responses.
 
 ## What a read promises
 

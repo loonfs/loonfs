@@ -934,34 +934,44 @@ async fn an_eventual_page_ahead_of_the_head_confirms_it_once_at_zero_staleness()
     fixture.shutdown().await;
 }
 
-/// Checks that a strong read's refresh decides whether the manifest check
-/// is due once its WAL probe's responses arrive: a probe that takes longer
-/// than the manifest check interval is followed by a successor probe, even
-/// though the check wasn't due when the refresh began.
+/// Checks that a strong read whose WAL probe waits longer than the manifest
+/// check interval sends the manifest check after the probe's response, and
+/// returns a commit that a fold and a collection moved out of the WAL while
+/// the probe waited.
 ///
-/// A fold and a collection can delete the WAL objects above the cached head
-/// while the probe waits, so the probe finds nothing, and only the manifest
-/// check finds the newer manifest.
+/// The reader's view is at a manifest with a WAL object above its tip that
+/// it hasn't read, and its manifest check isn't due when the read starts.
+/// While the WAL probe is parked, the clock passes the interval, a fold
+/// folds that WAL object into a newer manifest, and a collection deletes the
+/// WAL object. The probe then finds nothing, so only the manifest check
+/// finds the newer manifest.
 #[tokio::test]
 async fn a_wal_probe_longer_than_the_interval_is_followed_by_a_manifest_check() {
     let namespace_id = namespace_id("long-probe");
-    let wal = wal_prefix(&namespace_id);
-    let recording = Arc::new(RecordingStore::new(
-        BlockingStore::new(
-            MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
-            KeyPredicate::prefix(wal.clone()),
-            OperationSelector::Get,
-        ),
-        KeyPredicate::any(),
+    let blocking = Arc::new(BlockingStore::new(
+        MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+        OperationSelector::Get,
     ));
-    let store: SharedObjectStore = recording.clone();
+    let store: SharedObjectStore = blocking.clone();
+    // Records the reader's requests only.
+    let recording = Arc::new(RecordingStore::new(blocking.clone(), KeyPredicate::any()));
     let writer = writer(store.clone(), "long-probe").await;
     writer
         .create_namespace(&namespace_id)
         .await
         .expect("namespace");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
+    namespace
+        .put_file("/file.txt", b"file")
+        .await
+        .expect("commit file");
+    writer.drain().await.expect("drain");
     let clock = Arc::new(ManualClock::new(1_000_000));
-    let reader = LoonFs::builder_with_store(store, loonfs::Context::Service)
+    let reader = LoonFs::builder_with_store(recording.clone(), loonfs::Context::Service)
         .read_only()
         .monotonic_timer(clock.clone())
         .config(loonfs::RuntimeConfig {
@@ -972,28 +982,78 @@ async fn a_wal_probe_longer_than_the_interval_is_followed_by_a_manifest_check() 
         .await
         .expect("reader")
         .namespace(&namespace_id);
-    reader.stat("/").await.expect("cache a view");
-    let gate = recording.inner();
-    gate.block_next();
+    reader.stat("/file.txt").await.expect("cache a view");
+    let unread = loonfs_core::test_support::namespace_store(&store, &namespace_id)
+        .load_read_state()
+        .await
+        .expect("load head")
+        .wal_no
+        .successor()
+        .expect("next WAL number");
+    let next = namespace
+        .put_file("/next.txt", b"next")
+        .await
+        .expect("commit above the view");
+    writer.drain().await.expect("drain");
+
     recording.reset();
+    blocking.block_next();
     let strong = reader.strong();
-    let (read, ()) = futures::join!(strong.stat("/"), async {
-        gate.wait_until_blocked().await;
-        clock.advance_ms(INTERVAL_MS);
-        gate.release();
+    let (entry, ()) = futures::join!(strong.stat("/next.txt"), async {
+        blocking.wait_until_blocked().await;
+        clock.advance_ms(INTERVAL_MS + 1);
+        writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open namespace")
+            .fold_wal()
+            .await
+            .expect("fold the WAL");
+        store
+            .delete(&crate::common::wal_key(&namespace_id, unread))
+            .await
+            .expect("collect the folded WAL object");
+        blocking.release();
     });
-    read.expect("the strong read");
+    let entry = entry.expect("the read returns the folded commit");
+    assert_eq!(entry.head_seq, next.committed_seq);
+    let unread_key = crate::common::wal_key(&namespace_id, unread);
+    let next_key =
+        crate::common::wal_key(&namespace_id, unread.successor().expect("next WAL number"));
+    let manifests = metadata_manifest_prefix(&namespace_id);
+    let boundary = loonfs_objectstore::keys::boundary(&namespace_id);
+    let segments = loonfs_objectstore::keys::metadata_segment_prefix(&namespace_id);
     let operations = recording.take();
-    let probe = operations
-        .iter()
-        .position(|operation| operation.key().starts_with(&wal))
-        .unwrap_or_else(|| panic!("a WAL probe: {operations:?}"));
-    assert!(
-        operations[probe..].iter().any(|operation| matches!(
-            operation,
-            RecordedOperation::Head { key } if key.starts_with(&metadata_manifest_prefix(&namespace_id))
-        )),
-        "a successor probe after the WAL probe: {operations:?}"
+    // The WAL probe finds nothing, and the manifest check after it finds the
+    // fold's manifest, so the read runs discovery: a boundary read, a
+    // listing, the manifest load, a conditional boundary read, the WAL probe
+    // above the manifest, and the check of that manifest. The read then
+    // loads the segments.
+    assert_matches!(
+        operations.as_slice(),
+        [
+            RecordedOperation::Get { key: probe, range: None, result_bytes: 0 },
+            RecordedOperation::Head { key: check },
+            RecordedOperation::GetWithMetadata { key: discovery_boundary, .. },
+            RecordedOperation::List { prefix: listing },
+            RecordedOperation::Get { key: manifest, range: None, .. },
+            RecordedOperation::GetWithMetadata { key: discovered_boundary, .. },
+            RecordedOperation::Get { key: discovered_probe, range: None, result_bytes: 0 },
+            RecordedOperation::Head { key: discovered_check },
+            RecordedOperation::GetWithMetadata { key: checked_boundary, .. },
+            loads @ ..,
+        ] if *probe == unread_key
+            && check.starts_with(&manifests)
+            && *discovery_boundary == boundary
+            && *listing == manifests
+            && manifest == check
+            && *discovered_boundary == boundary
+            && *discovered_probe == next_key
+            && discovered_check.starts_with(&manifests)
+            && *checked_boundary == boundary
+            && !loads.is_empty()
+            && loads.iter().all(|load| load.key().starts_with(&segments)),
+        "{operations:?}"
     );
     writer.shutdown().await.expect("writer shutdown");
 }
