@@ -14,7 +14,6 @@ use crate::segment::runs::runs_newest_first;
 use crate::time::{Observation, OperationClock};
 use bytes::Bytes;
 use loonfs_objectstore::keys::metadata_manifest_object;
-use loonfs_objectstore::ObjectStoreExtension;
 use loonfs_objectstore::{ObjectStore, ObjectStoreError};
 use loonfs_types::format::control::{ManifestRef, NamespaceStatus};
 use loonfs_types::format::envelope::EncodedEnvelope;
@@ -32,11 +31,6 @@ pub(crate) enum ManifestPublicationOutcome {
     Published(Held<LoadedManifest>),
     /// Another publication's manifest is current, so the put was lost.
     Lost(Held<LoadedManifest>),
-}
-
-enum ManifestKind {
-    Installable,
-    Settled(ManifestPublicationOutcome),
 }
 
 /// How a manifest publication shows that the segments it adds are young
@@ -280,12 +274,14 @@ impl<S: ObjectStore> NamespaceStore<S> {
     }
 
     /// Publishes `payload` once with put-if-absent, as the successor of
-    /// `current`, or as manifest 1 when `current` is `None`.
+    /// `current`, or as manifest 1 when `current` is `None`. The put is sent
+    /// again while it fails with a retryable transport error, as a WAL put is
+    /// (see [`ObjectStore::put_if_absent_retried`]).
     ///
     /// Every manifest put goes through this call, which assigns the
     /// payload's manifest number and replaces its `publication_id` with a
-    /// new ID before it encodes the payload, so a manifest with the same
-    /// reference is this call's own put (format spec, "Conflicting and
+    /// new ID before it encodes the payload, so stored bytes equal to the
+    /// candidate's are this call's own put (format spec, "Conflicting and
     /// unknown installations"). A writer session's put comes through
     /// [`Self::publish_manifest_in_turn`], and a claim's and an initializing
     /// publication's put come here directly.
@@ -296,9 +292,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     ///
     /// After a put that succeeds, the call reads the manifest boundary (see
     /// [`Self::settle_against_boundary`]). The call returns
-    /// `outcome_unknown` when the put, or a check after it, failed in a way
-    /// that leaves the put's outcome unknown, and every other result shows
-    /// the outcome.
+    /// `outcome_unknown` when the put returns a transport failure, or a check
+    /// after it fails in a way that leaves the put's outcome unknown, and
+    /// every other result shows the outcome.
     ///
     /// Before any request, the call returns
     /// [`CoreError::InvalidManifestCandidate`] when the candidate fails the
@@ -350,11 +346,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 max_bytes: MAX_NAMESPACE_MANIFEST_BYTES,
             });
         }
-        let expected_predecessor = manifest_no
-            .0
-            .checked_sub(1)
-            .filter(|number| *number > 0)
-            .map(ManifestNo);
         let candidate = LoadedManifest {
             object_key,
             manifest_bytes: manifest.as_bytes().len() as u64,
@@ -363,7 +354,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         assert_legal_successor(manifest.envelope().payload(), current);
         clock.ensure_metadata_publication_budget(namespace_id)?;
         added.ensure_young_enough(namespace_id, clock.now_ms())?;
-        self.put_manifest(manifest, &candidate, current, expected_predecessor, clock)
+        self.put_manifest(manifest, &candidate, current, clock)
             .await
     }
 
@@ -374,21 +365,19 @@ impl<S: ObjectStore> NamespaceStore<S> {
         manifest: EncodedEnvelope<NamespaceManifestPayload>,
         candidate: &LoadedManifest,
         current: Option<&Held<LoadedManifest>>,
-        expected_predecessor: Option<ManifestNo>,
         clock: &OperationClock,
     ) -> Result<ManifestPublicationOutcome> {
         let namespace_id = &self.namespace_id;
         let object_key = candidate.object_key.as_str();
         let outcome = match self
             .store
-            .put_if_absent(object_key, Bytes::from(manifest.into_bytes()))
+            .put_if_absent_retried(object_key, Bytes::from(manifest.into_bytes()))
             .await
         {
             Ok(_) => {
                 let outcome = self
                     .settle_against_boundary(
                         candidate,
-                        expected_predecessor,
                         current
                             .map(|current| current.boundary().clone())
                             .unwrap_or_default(),
@@ -406,13 +395,21 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 }
                 outcome
             }
-            Err(ObjectStoreError::PreconditionFailed { .. }) => self
-                .classify_current_manifest(current, candidate, expected_predecessor, clock)
-                .await?
-                .settled_after_conflict(namespace_id)?,
+            Err(ObjectStoreError::PreconditionFailed { .. }) => ManifestPublicationOutcome::Lost(
+                self.find_winning_manifest(current, candidate, clock)
+                    .await?,
+            ),
             Err(error @ ObjectStoreError::Transport { .. }) => {
-                self.settle_unconfirmed_put(&error, candidate, current, expected_predecessor, clock)
-                    .await?
+                tracing::error!(
+                    namespace_id = %namespace_id,
+                    object_key = %object_key,
+                    error = %error,
+                    "the outcome of a manifest publication is unknown"
+                );
+                return Err(CoreError::OutcomeUnknown {
+                    object_key: object_key.to_owned(),
+                    message: error.public_message().into_owned(),
+                });
             }
             Err(error) => {
                 tracing::error!(
@@ -427,117 +424,20 @@ impl<S: ObjectStore> NamespaceStore<S> {
         Ok(outcome)
     }
 
-    /// Settles a manifest put whose response was lost: the put took effect
-    /// only if the manifest at the candidate's number is the candidate, or a
-    /// later manifest covers it.
-    ///
-    /// A manifest found at the candidate's number is checked against the
-    /// manifest boundary first. When the number is at or below the boundary,
-    /// the call classifies the candidate against the newest manifest from the
-    /// boundary instead, as [`Self::settle_against_boundary`] does, so the
-    /// caller's next attempt builds on a manifest above the boundary. A read
-    /// that fails leaves the outcome unknown, as a classification that can't
-    /// tell does, so the call returns `outcome_unknown` for both.
-    async fn settle_unconfirmed_put(
-        &self,
-        error: &ObjectStoreError,
-        candidate: &LoadedManifest,
-        current: Option<&Held<LoadedManifest>>,
-        expected_predecessor: Option<ManifestNo>,
-        clock: &OperationClock,
-    ) -> Result<ManifestPublicationOutcome> {
-        let message = match self
-            .classify_unconfirmed_put(candidate, current, expected_predecessor, clock)
-            .await
-        {
-            Ok(ManifestKind::Settled(outcome)) => return Ok(outcome),
-            Ok(ManifestKind::Installable) => error.public_message().into_owned(),
-            Err(
-                settled @ (CoreError::OutcomeUnknown { .. }
-                | CoreError::NamespaceExists { .. }
-                | CoreError::NamespaceDeleted { .. }),
-            ) => return Err(settled),
-            Err(read) => read.to_string(),
-        };
-        let object_key = &candidate.object_key;
-        tracing::error!(
-            namespace_id = %self.namespace_id,
-            object_key = %object_key,
-            error = %error,
-            "the outcome of a manifest publication is unknown"
-        );
-        Err(CoreError::OutcomeUnknown {
-            object_key: object_key.clone(),
-            message,
-        })
-    }
-
-    /// Classifies `candidate`, whose put's response was lost, against the
-    /// manifest at its number or the manifest that's current (see
-    /// [`Self::settle_unconfirmed_put`]).
-    async fn classify_unconfirmed_put(
-        &self,
-        candidate: &LoadedManifest,
-        current: Option<&Held<LoadedManifest>>,
-        expected_predecessor: Option<ManifestNo>,
-        clock: &OperationClock,
-    ) -> Result<ManifestKind> {
-        // Only the exact manifest at this number confirms the put;
-        // a later manifest may already cover it.
-        let found = self
-            .load_manifest_by_no(candidate.payload().manifest_no)
-            .await
-            .map_err(CoreError::ControlObjectLoad)?;
-        let Some(found) = found else {
-            return self
-                .classify_current_manifest(current, candidate, expected_predecessor, clock)
-                .await;
-        };
-        let kept = current
-            .map(|current| current.boundary().clone())
-            .unwrap_or_default();
-        let (above, boundary) = self.candidate_above_boundary(candidate, kept).await?;
-        if !above {
-            return self
-                .classify_current_manifest(None, candidate, expected_predecessor, clock)
-                .await;
-        }
-        let checked = if found.manifest() == candidate.manifest() {
-            // This call's own put, after the clock started.
-            clock.origin()
-        } else if let Some(current) = current {
-            // Another publication's manifest after `current`: the check that
-            // found `current` found no manifest after it, so none after this
-            // later manifest either.
-            current.checked().clone()
-        } else {
-            // Another creation's manifest 1, which a create reports as
-            // `namespace_exists` or `namespace_deleted`.
-            return Err(existing_namespace(self.namespace_id.clone(), &found));
-        };
-        Ok(classify_current(
-            &Held::new(found, checked, boundary),
-            candidate,
-            expected_predecessor,
-        ))
-    }
-
     /// Reads the manifest boundary after a put of `candidate` that succeeded,
     /// and returns `Published` when the candidate is above the boundary or the
     /// boundary object is missing (format spec, "Publishing a manifest").
     ///
     /// A candidate at or below the boundary is at a number that a collection
     /// emptied, so the put counts as lost. The call then finds the newest
-    /// manifest from the boundary and classifies the candidate against that
-    /// manifest, without a probe above the caller's basis, which is at or below
-    /// the boundary too.
+    /// manifest from the boundary, without a probe above the caller's basis,
+    /// which is at or below the boundary too.
     ///
     /// The read is conditional on `kept`, the boundary of the publication's
     /// basis (see [`Self::candidate_above_boundary`]).
     async fn settle_against_boundary(
         &self,
         candidate: &LoadedManifest,
-        expected_predecessor: Option<ManifestNo>,
         kept: KeptBoundary,
         clock: &OperationClock,
     ) -> Result<ManifestPublicationOutcome> {
@@ -549,9 +449,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 boundary,
             )));
         }
-        self.classify_current_manifest(None, candidate, expected_predecessor, clock)
-            .await?
-            .settled_after_conflict(&self.namespace_id)
+        self.find_winning_manifest(None, candidate, clock)
+            .await
+            .map(ManifestPublicationOutcome::Lost)
     }
 
     /// Returns whether `candidate`, a manifest that this call put or read
@@ -581,31 +481,47 @@ impl<S: ObjectStore> NamespaceStore<S> {
             })
     }
 
-    /// Classifies `candidate` against the manifest that's current after the
-    /// candidate's put.
+    /// Returns the manifest that won the number of `candidate`, whose put
+    /// was refused or was written at or below the manifest boundary: the
+    /// manifest that's current after the put.
     ///
     /// The function finds that manifest by probing above `basis` (see
     /// [`find_current_above`]), or from the manifest boundary when `basis` is
-    /// `None`. That manifest is checked at the start of `clock`.
-    async fn classify_current_manifest(
+    /// `None`. That manifest is checked at the start of `clock`. It is never
+    /// the candidate, because a refused put stored nothing, a resend that
+    /// read the candidate's bytes back succeeded, and the boundary covers a
+    /// put at or below it. A current manifest below the candidate's number
+    /// returns `namespace_corrupt`, because no manifest covers the taken
+    /// number.
+    async fn find_winning_manifest(
         &self,
         basis: Option<&Held<LoadedManifest>>,
         candidate: &LoadedManifest,
-        expected_predecessor: Option<ManifestNo>,
         clock: &OperationClock,
-    ) -> Result<ManifestKind> {
+    ) -> Result<Held<LoadedManifest>> {
         let current = match basis {
             Some(basis) => {
                 self.find_current_above(basis.manifest(), basis.boundary().clone(), clock.origin())
                     .await?
             }
             None => match self.find_newest_manifest(clock.origin()).await? {
-                NewestManifest::Absent => return Ok(ManifestKind::Installable),
+                NewestManifest::Absent => return Err(self.no_manifest_covers(candidate)),
                 NewestManifest::Retired(_) => return Err(self.namespace_deleted()),
                 NewestManifest::Manifest(current) => current,
             },
         };
-        Ok(classify_current(&current, candidate, expected_predecessor))
+        if current.manifest_no() < candidate.payload().manifest_no {
+            return Err(self.no_manifest_covers(candidate));
+        }
+        Ok(current)
+    }
+
+    fn no_manifest_covers(&self, candidate: &LoadedManifest) -> CoreError {
+        CoreError::NamespaceCorrupt(format!(
+            "namespace `{}` has no current manifest covering taken manifest number {}",
+            self.namespace_id,
+            candidate.payload().manifest_no
+        ))
     }
 }
 
@@ -636,37 +552,6 @@ fn assert_legal_successor(
         None => Err("has no predecessor".to_owned()),
     };
     legal.expect("a candidate manifest should be a legal successor of the current manifest");
-}
-
-fn classify_current(
-    basis: &Held<LoadedManifest>,
-    candidate: &LoadedManifest,
-    expected_predecessor: Option<ManifestNo>,
-) -> ManifestKind {
-    let current = basis.manifest();
-    // Only this call's put stores the candidate's publication ID.
-    let outcome = if current.manifest() == candidate.manifest() {
-        ManifestPublicationOutcome::Published(basis.clone())
-    } else if Some(current.manifest().manifest_no) == expected_predecessor {
-        return ManifestKind::Installable;
-    } else {
-        ManifestPublicationOutcome::Lost(basis.clone())
-    };
-    ManifestKind::Settled(outcome)
-}
-
-impl ManifestKind {
-    fn settled_after_conflict(
-        self,
-        namespace_id: &NamespaceId,
-    ) -> Result<ManifestPublicationOutcome> {
-        match self {
-            Self::Settled(outcome) => Ok(outcome),
-            Self::Installable => Err(CoreError::NamespaceCorrupt(format!(
-                "namespace `{namespace_id}` has no current manifest covering a taken manifest number"
-            ))),
-        }
-    }
 }
 
 pub(crate) fn manifest_ref_for(manifest: &NamespaceManifestEnvelope) -> ManifestRef {

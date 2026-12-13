@@ -46,6 +46,8 @@ mod test_support;
 mod transfer_timeouts;
 
 pub use configured::{ConfiguredObjectStore, ConfiguredObjectStoreKind};
+#[cfg(feature = "test-support")]
+pub use immutable_write::create_retried_through_put;
 pub use object_store::{
     required_checksum, required_etag, AssemblySource, ByteRange, ByteStream, GetIfChangedOutcome,
     ListedObject, MultipartPart, ObjectBody, ObjectMetadata, ObjectStore, ObjectStoreError,

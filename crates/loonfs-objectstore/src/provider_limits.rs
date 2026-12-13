@@ -78,12 +78,12 @@ pub const PROVIDER_TRANSFER_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(120)
 /// The provider client checks its retry deadline before backoff, so a
 /// resent request may finish one backoff and one payload attempt after that
 /// deadline. The bound is the sum of the operation deadline, the largest
-/// retry backoff, and the transfer attempt timeout, rounded up to 5 minutes.
-/// A conditional manifest put is one attempt, and each send of a WAL put is
-/// one attempt under the same retry policy, even with a payload-sized body,
-/// so the bound still applies to them. This does not bound
-/// response-body consumption or prove that a timed-out request cannot take
-/// effect remotely.
+/// retry backoff, and the transfer attempt timeout, rounded up to 5 minutes,
+/// and the assertion below checks only that sum. The work before a request
+/// goes out (a checksum, credentials) isn't in it, and neither retry loop
+/// enforces the bound, so the format spec states it as an operational
+/// requirement. This does not bound response-body consumption or prove that
+/// a timed-out request cannot take effect remotely.
 pub const PROVIDER_PUBLICATION_REQUEST_BOUND: Duration = Duration::from_secs(5 * 60);
 
 const _: () = assert!(

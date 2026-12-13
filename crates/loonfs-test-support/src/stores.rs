@@ -18,6 +18,7 @@ mod operation;
 mod panic_store;
 mod recording_store;
 mod replace;
+mod resending_store;
 
 pub use crate::delegate_object_store;
 pub use blocking_store::{BlockingInterceptor, BlockingStore};
@@ -46,6 +47,7 @@ pub use operation::{
 pub use panic_store::{PanicInterceptor, PanicStore};
 pub use recording_store::{RecordedGet, RecordingInterceptor, RecordingStore, StoreCounts};
 pub use replace::replace_object;
+pub use resending_store::ResendingStore;
 
 #[cfg(test)]
 mod tests;

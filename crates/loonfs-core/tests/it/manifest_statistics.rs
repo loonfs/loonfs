@@ -604,7 +604,20 @@ async fn failed_and_unacknowledged_fold_publications_do_not_double_count() {
         let result = namespace_engine(&store, &ns, &context)
             .fold_in_new_session()
             .await;
-        assert_eq!(result.is_ok(), applied);
+        // A put whose acknowledgment is lost has an unknown outcome, and a
+        // refused put returns the store's refusal.
+        let Err(error) = result else {
+            panic!("the fold's put fails");
+        };
+        assert_eq!(
+            error.code(),
+            if applied {
+                loonfs_types::ErrorCode::OutcomeUnknown
+            } else {
+                loonfs_types::ErrorCode::StoragePermissionDenied
+            },
+            "{error:?}"
+        );
         let observed = namespace_store(&store, &ns)
             .load_statistics()
             .await

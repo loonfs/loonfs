@@ -3284,15 +3284,10 @@ async fn layout_compactions_prune_absent_chains_only_at_the_base_even_past_the_f
     }
 }
 
-/// Checks that a unit whose output has no segments, and whose manifest put
-/// is written but loses its acknowledgment, reports `Published`, and that
-/// its manifest drops the inputs and adds no run. The output adds no segment
-/// to the manifest, so the unit can recognize the manifest it reads back as
-/// its own only by the publication ID.
+/// Checks that a unit whose output has no segments reports `Published`, and
+/// that its manifest drops the inputs and adds no run.
 #[tokio::test]
-async fn an_empty_output_whose_put_loses_its_acknowledgment_is_published() {
-    use loonfs_test_support::stores::{FailStore, InjectedError};
-
+async fn an_empty_output_is_published() {
     let directory = tempdir().expect("tempdir");
     let namespace = NamespaceId::parse("demo").expect("namespace");
     let store = LocalFsStore::new(directory.path()).expect("store");
@@ -3310,15 +3305,6 @@ async fn an_empty_output_whose_put_loses_its_acknowledgment_is_published() {
     .expect("compaction");
     // Clear the segments to simulate an output in which every row was dropped.
     result.output_segments.clear();
-    let store = FailStore::new(
-        store,
-        KeyPredicate::manifest(&namespace),
-        OperationSelector::Put,
-        InjectedError::Transport("lost acknowledgment".to_owned()),
-    )
-    .apply_then_fail();
-    // The maintenance session claims the namespace before the fault is
-    // armed, so the fault is the unit's own manifest put.
     let fixture = maintenance(&store, &namespace);
     fixture
         .session()
@@ -3335,7 +3321,6 @@ async fn an_empty_output_whose_put_loses_its_acknowledgment_is_published() {
         .manifest()
         .payload()
         .next_run_no;
-    store.fail_next(1);
     let outcome = finalize_streaming_compaction(&fixture, &spec, &input, &result).await;
     let CompactionUnitOutcome::Published {
         manifest,

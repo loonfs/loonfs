@@ -13,7 +13,7 @@ async-trait.workspace = true
 bytes.workspace = true
 futures.workspace = true
 loonfs-types.workspace = true
-loonfs-objectstore.workspace = true
+loonfs-objectstore = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 ureq.workspace = true
