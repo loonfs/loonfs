@@ -218,10 +218,9 @@ async fn a_batch_that_plans_again_keeps_a_preparation_panic() {
     );
 }
 
-/// Checks that a panic in one commit's preparation fails that commit, and a
-/// later candidate with its commit ID, and that the batch commits its other
-/// candidates at consecutive sequences as if the failed commit had never
-/// been in it. A candidate that needs the failed commit's directory doesn't
+/// Checks that a panic in one commit's preparation fails that commit, and
+/// that the batch commits its other candidates at consecutive sequences as
+/// if the failed commit had never been in it. A candidate that needs the failed commit's directory doesn't
 /// find it. The panic released the content write's permit, and the failed
 /// commit, sent again, fails the same way while the store panics and
 /// commits once the store stops.
@@ -241,7 +240,6 @@ async fn a_panic_in_one_commits_preparation_fails_only_that_commit() {
             [
                 create_dir("before", "before"),
                 panicking(),
-                panicking(),
                 CommitCandidate::new(request("dependent", vec![create_directory("/made/child")])),
                 create_dir("after", "after"),
             ],
@@ -257,11 +255,10 @@ async fn a_panic_in_one_commits_preparation_fails_only_that_commit() {
             .committed_seq
     };
     assert_eq!(committed(0), CommitSeq(head.0 + 1));
-    assert_eq!(committed(4), CommitSeq(head.0 + 2));
+    assert_eq!(committed(3), CommitSeq(head.0 + 2));
     assert_preparation_panicked(&results[1]);
-    assert_preparation_panicked(&results[2]);
     assert_eq!(
-        results[3].as_ref().expect_err("no `/made`").code(),
+        results[2].as_ref().expect_err("no `/made`").code(),
         ErrorCode::PathNotFound
     );
     assert_eq!(

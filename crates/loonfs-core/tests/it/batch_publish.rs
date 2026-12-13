@@ -405,11 +405,12 @@ async fn an_ack_lost_wal_put_commits_once_and_the_request_sent_again_returns_the
     assert_eq!(data_wal_keys(&store).await.len(), 1);
 }
 
-/// Checks that a replay of a committed request keeps the result of its
-/// receipt when the WAL put of its batch is written and loses its answer,
-/// and that the batch's new commit returns `outcome_unknown`.
+/// Checks that a replay of a committed request returns `outcome_unknown`
+/// with the batch's new commit when the WAL put of its batch is written and
+/// loses its answer, because the put didn't confirm the view that the replay
+/// read its receipt from.
 #[tokio::test]
-async fn a_replay_keeps_its_result_when_its_batchs_put_has_an_unknown_outcome() {
+async fn a_replay_returns_outcome_unknown_when_its_batchs_put_has_an_unknown_outcome() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let context = default_writer();
@@ -427,7 +428,7 @@ async fn a_replay_keeps_its_result_when_its_batchs_put_has_an_unknown_outcome() 
             },
         ))
     };
-    let first = NamespaceFixture::new(&inner, &namespace_id, &context)
+    NamespaceFixture::new(&inner, &namespace_id, &context)
         .publish_candidates(vec![settled()])
         .await
         .pop()
@@ -442,26 +443,20 @@ async fn a_replay_keeps_its_result_when_its_batchs_put_has_an_unknown_outcome() 
             parents: false,
         },
     ));
-    let mut results = NamespaceFixture::new(&store, &namespace_id, &context)
+    let results = NamespaceFixture::new(&store, &namespace_id, &context)
         .publish_candidates(vec![settled(), unresolved])
         .await;
 
-    let unresolved = results.pop().expect("second result");
-    assert_eq!(
-        unresolved
-            .expect_err("the lost answer stays unknown")
-            .code(),
-        ErrorCode::OutcomeUnknown
-    );
-    let replayed = results
-        .pop()
-        .expect("first result")
-        .expect("the replay's result doesn't depend on the batch's put");
-    assert_eq!(replayed.committed_seq, first.committed_seq);
+    // The replay and the new commit.
+    let codes: Vec<_> = results
+        .iter()
+        .map(|result| result.as_ref().err().map(|error| error.code()))
+        .collect();
+    assert_eq!(codes, [Some(ErrorCode::OutcomeUnknown); 2]);
 }
 
 #[tokio::test]
-async fn failed_wal_write_fails_rejections_decided_against_in_batch_state() {
+async fn a_failed_wal_write_fails_every_rejection_in_its_batch() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let context = default_writer();
@@ -515,29 +510,6 @@ async fn failed_wal_write_fails_rejections_decided_against_in_batch_state() {
                 ),
             )
             .await,
-            CommitCandidate::new(commit_request(
-                "reject-materialization",
-                FilesystemOperation::DeletePath {
-                    path: AbsolutePath::parse("/missing.txt").expect("path"),
-                    behavior: DeleteDirectoryBehavior::NonRecursive,
-                    expected_inode_id: None,
-                },
-            )),
-            prepared_candidate(
-                &store,
-                &namespace_id,
-                commit_request(
-                    "accept-a",
-                    FilesystemOperation::PutFile {
-                        path: AbsolutePath::parse("/docs/a.txt").expect("path"),
-                        content: loonfs_types::FileContent::Ref(content.content_ref().clone()),
-                        behavior: DestinationBehavior::NoReplace,
-                        expected_inode_id: None,
-                        expected_revision_no: None,
-                    },
-                ),
-            )
-            .await,
         ]
     };
 
@@ -545,10 +517,14 @@ async fn failed_wal_write_fails_rejections_decided_against_in_batch_state() {
         .publish_candidates(batch().await)
         .await;
 
-    let materialization_rejection = failed[0]
+    let durable_rejection = failed[0]
         .as_ref()
-        .expect_err("materialization-decided rejection");
-    assert_eq!(materialization_rejection.code(), ErrorCode::PathNotFound);
+        .expect_err("rejection decided against durable state");
+    assert_matches!(
+        durable_rejection,
+        CoreError::WalPublish(WalPublishError::Write { .. }),
+        "a failed put doesn't confirm the view that the rejection was computed from"
+    );
     let accepted = failed[1].as_ref().expect_err("accepted candidate fails");
     assert_matches!(
         accepted,
@@ -560,15 +536,6 @@ async fn failed_wal_write_fails_rejections_decided_against_in_batch_state() {
         CoreError::WalPublish(WalPublishError::Write { .. }),
         "rejection decided against unpublished in-batch state must take the \
          batch error, got {speculative:?}"
-    );
-    let alias = failed[3].as_ref().expect_err("alias mirrors its primary");
-    assert_eq!(alias.code(), ErrorCode::PathNotFound);
-    let accepted_alias = failed[4]
-        .as_ref()
-        .expect_err("alias of an accepted candidate fails with it");
-    assert_matches!(
-        accepted_alias,
-        CoreError::WalPublish(WalPublishError::Write { .. })
     );
 
     let head = namespace_store(&store, &namespace_id)
@@ -593,18 +560,10 @@ async fn failed_wal_write_fails_rejections_decided_against_in_batch_state() {
             .code(),
         ErrorCode::PathConflict
     );
-    assert_eq!(
-        retried[3].as_ref().expect_err("still missing").code(),
-        ErrorCode::PathNotFound
-    );
-    assert_eq!(
-        retried[4].as_ref().expect("alias commits with its primary"),
-        committed
-    );
 }
 
 #[tokio::test]
-async fn failed_batch_preserves_an_independent_commit_id_conflict() {
+async fn failed_batch_returns_its_put_error_for_a_commit_id_conflict() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let context = default_writer();
@@ -653,62 +612,10 @@ async fn failed_batch_preserves_an_independent_commit_id_conflict() {
         failed[0],
         Err(CoreError::WalPublish(WalPublishError::Write { .. }))
     );
-    assert_eq!(
-        failed[1]
-            .as_ref()
-            .expect_err("commit ID conflict must stand")
-            .code(),
-        ErrorCode::CommitIdReuseConflict
-    );
-}
-
-#[tokio::test]
-async fn batch_commit_aliases_duplicate_commit_id_with_same_fingerprint() {
-    let temp_dir = tempdir().expect("tempdir");
-    let store = LocalFsStore::new(temp_dir.path()).expect("store");
-    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    let context = default_writer();
-    NamespaceFixture::new(&store, &namespace_id, &context)
-        .create()
-        .await
-        .expect("bootstrap");
-
-    let duplicated = commit_request(
-        "req-duplicate",
-        FilesystemOperation::CreateDirectory {
-            path: AbsolutePath::parse("/alpha").expect("path"),
-            parents: false,
-        },
-    );
-
-    let responses = submit_commits_batch(
-        &store,
-        &namespace_id,
-        vec![duplicated.clone(), duplicated],
-        &context,
-    )
-    .await;
-    let first = responses[0].as_ref().expect("primary commit");
-    let duplicate = responses[1].as_ref().expect("duplicate commit");
-    assert_eq!(first, duplicate);
-
-    let wal_keys = data_wal_keys(&store).await;
-    assert_eq!(wal_keys.len(), 1);
-    let wal_bytes = store
-        .get(&wal_keys[0], None)
-        .await
-        .expect("read wal")
-        .expect("wal exists");
-    let wal_object = decode_wal_object_envelope_zstd(&wal_bytes).expect("decode WAL object");
-    assert_eq!(wal_object.payload().records().len(), 1);
-
-    let changes = list_changes_after(&store, &namespace_id, CommitSeq(0))
-        .await
-        .expect("changes");
-    assert_eq!(changes.changes.len(), 1);
-    assert_eq!(
-        changes.changes[0].commit_id,
-        CommitId::parse("req-duplicate").expect("valid commit id")
+    assert_matches!(
+        failed[1],
+        Err(CoreError::WalPublish(WalPublishError::Write { .. })),
+        "a failed put doesn't confirm the view that the conflict was computed from"
     );
 }
 
@@ -823,56 +730,6 @@ async fn empty_request_is_rejected_before_commit_id_reuse() {
     assert_eq!(error.code(), ErrorCode::InvalidRequest);
 }
 
-#[tokio::test]
-async fn same_batch_over_limit_proof_duplicate_joins_its_primary() {
-    let temp_dir = tempdir().expect("tempdir");
-    let store = LocalFsStore::new(temp_dir.path()).expect("store");
-    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    let context = default_writer();
-    NamespaceFixture::new(&store, &namespace_id, &context)
-        .create()
-        .await
-        .expect("bootstrap");
-    let stored = namespace_store(&store, &namespace_id)
-        .store_bytes_as_content(b"batch proof")
-        .await
-        .expect("store content");
-    let live_context = namespace_store(&store, &namespace_id)
-        .load_manifest_context()
-        .await
-        .expect("load the namespace's read context");
-    let prepared =
-        prepare_existing_content_ref(&store, &live_context, stored.content_ref().clone())
-            .await
-            .expect("prepare content");
-    let put = commit_request(
-        "over-proof-duplicate",
-        FilesystemOperation::PutFile {
-            path: AbsolutePath::parse("/batch-proof.txt").expect("path"),
-            content: loonfs_types::FileContent::Ref(stored.into_content_ref()),
-            behavior: DestinationBehavior::NoReplace,
-            expected_inode_id: None,
-            expected_revision_no: None,
-        },
-    );
-
-    let responses = NamespaceFixture::new(&store, &namespace_id, &context)
-        .publish_candidates(vec![
-            CommitCandidate::prepared(put.clone(), vec![prepared.clone()]),
-            CommitCandidate::prepared(
-                put,
-                vec![prepared; loonfs_core::limits::MAX_COMMIT_CONTENT_TOKENS + 1],
-            ),
-        ])
-        .await;
-
-    let primary = responses[0].as_ref().expect("primary commit");
-    let duplicate = responses[1]
-        .as_ref()
-        .expect("over-limit duplicate must join primary");
-    assert_eq!(duplicate, primary);
-}
-
 /// One more operation than a commit accepts, each a distinct directory create.
 fn over_operation_limit_intent(commit_id: &str) -> CommitIntent {
     CommitIntent {
@@ -949,14 +806,14 @@ async fn request_with_4097_operations_under_a_committed_id_returns_the_reuse_con
     assert_matches!(
         error,
         CoreError::CommitIdReuseConflict {
-            committed: Some(loonfs_types::CommittedReceipt { committed_seq, .. }),
+            committed: loonfs_types::CommittedReceipt { committed_seq, .. },
             ..
         } if committed_seq == original.committed_seq
     );
 }
 
 #[tokio::test]
-async fn visible_commit_id_retry_aliases_across_writer_takeover() {
+async fn visible_commit_id_retry_replays_across_writer_takeover() {
     let temp_dir = tempdir().expect("tempdir");
     let store = LocalFsStore::new(temp_dir.path()).expect("store");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
@@ -1066,80 +923,13 @@ async fn snapshot_commit_row_keeps_the_response_after_the_commit_wal_is_compacte
         error,
         CoreError::CommitIdReuseConflict {
             commit_id,
-            committed: Some(loonfs_types::CommittedReceipt {
+            committed: loonfs_types::CommittedReceipt {
                 committed_seq,
                 committed_fingerprint: fingerprint,
-            }),
+            },
         } if commit_id == "attributed-receipt"
             && committed_seq == first.committed_seq
             && fingerprint.as_str().starts_with("v1:sha256:")
-    );
-}
-
-#[tokio::test]
-async fn batch_commit_rejects_duplicate_commit_id_with_different_fingerprint() {
-    let temp_dir = tempdir().expect("tempdir");
-    let store = LocalFsStore::new(temp_dir.path()).expect("store");
-    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
-    let context = default_writer();
-    NamespaceFixture::new(&store, &namespace_id, &context)
-        .create()
-        .await
-        .expect("bootstrap");
-
-    let responses = submit_commits_batch(
-        &store,
-        &namespace_id,
-        vec![
-            commit_request(
-                "req-conflict",
-                FilesystemOperation::CreateDirectory {
-                    path: AbsolutePath::parse("/alpha").expect("path"),
-                    parents: false,
-                },
-            ),
-            commit_request(
-                "req-conflict",
-                FilesystemOperation::CreateDirectory {
-                    path: AbsolutePath::parse("/beta").expect("path"),
-                    parents: false,
-                },
-            ),
-        ],
-        &context,
-    )
-    .await;
-
-    responses[0].as_ref().expect("primary commit");
-    let error = responses[1].as_ref().expect_err("duplicate conflict");
-    // Neither claim had committed when the batch admitted them, so the
-    // conflict has no receipt to name: neither the sequence nor the
-    // fingerprint a retry would reconcile against.
-    assert_matches!(
-        error,
-        CoreError::CommitIdReuseConflict {
-            commit_id,
-            committed: None,
-        } if commit_id == "req-conflict"
-    );
-
-    let wal_keys = data_wal_keys(&store).await;
-    assert_eq!(wal_keys.len(), 1);
-    let wal_bytes = store
-        .get(&wal_keys[0], None)
-        .await
-        .expect("read wal")
-        .expect("wal exists");
-    let wal_object = decode_wal_object_envelope_zstd(&wal_bytes).expect("decode WAL object");
-    assert_eq!(wal_object.payload().records().len(), 1);
-
-    let changes = list_changes_after(&store, &namespace_id, CommitSeq(0))
-        .await
-        .expect("changes");
-    assert_eq!(changes.changes.len(), 1);
-    assert_eq!(
-        changes.changes[0].commit_id,
-        CommitId::parse("req-conflict").expect("valid commit id")
     );
 }
 
@@ -1198,10 +988,10 @@ async fn path_publishes_use_durable_path_commit_receipt_index() {
         conflict,
         CoreError::CommitIdReuseConflict {
             commit_id,
-            committed: Some(loonfs_types::CommittedReceipt {
+            committed: loonfs_types::CommittedReceipt {
                 committed_seq,
                 committed_fingerprint: fingerprint,
-            }),
+            },
         } if commit_id == "same-path-request"
             && committed_seq == first.committed_seq
             && fingerprint.as_str().starts_with("v1:sha256:")
@@ -1319,7 +1109,7 @@ async fn delete_path_commit_id_reuse_includes_expected_inode_id() {
             error,
             CoreError::CommitIdReuseConflict {
                 commit_id: reused,
-                committed: Some(_),
+                committed: _,
             } if reused == commit_id
         );
     }

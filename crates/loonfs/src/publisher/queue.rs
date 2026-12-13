@@ -8,7 +8,6 @@ use crate::publish::CommitCandidate;
 use crate::trace::phase_event;
 use crate::{CoreError, Result};
 use futures::future::BoxFuture;
-use loonfs_core::commit::CommitFingerprint;
 use loonfs_core::publish::WalPublishError;
 use loonfs_core::Phase;
 use loonfs_types::format::wal::{MAX_WAL_OBJECT_BYTES, WAL_OBJECT_OVERHEAD_BYTES};
@@ -30,6 +29,13 @@ impl OpenBatch {
             .iter()
             .any(|candidate| candidate.candidate.is_merge())
     }
+
+    /// Returns whether a request in the batch has `commit_id`.
+    fn has_commit_id(&self, commit_id: &CommitId) -> bool {
+        self.candidates
+            .iter()
+            .any(|candidate| candidate.candidate.commit_id() == commit_id)
+    }
 }
 
 pub(super) struct PreparedCandidate {
@@ -50,8 +56,8 @@ impl PreparedCandidate {
 
 #[derive(Clone)]
 pub(super) struct BatchCandidate {
-    pub(super) permit: Arc<AdmissionPermit>,
-    pub(super) request: QueuedRequest,
+    /// The request's number in admission order, which keys its caller.
+    pub(super) admission_no: u64,
     pub(super) candidate: CommitCandidate,
     pub(super) enqueued_at: u64,
     /// Whether this commit was queued when a wait at the write stop ended, so
@@ -67,28 +73,8 @@ pub(super) struct BatchCandidate {
     pub(super) write_stop_reason: Option<String>,
 }
 
-/// One request in flight: its commit ID and its semantic fingerprint.
-///
-/// Callers that send the same request share one queued candidate and its
-/// result. A request with another request's commit ID and another
-/// fingerprint is a request of its own, so it gets a candidate of its own,
-/// and the engine decides what each of the two gets, from the commit's
-/// receipt first.
-#[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) struct QueuedRequest {
-    pub(super) commit_id: CommitId,
-    pub(super) semantic_identity: CommitFingerprint,
-}
-
-/// The callers that wait for one request's result.
-pub(super) type RequestWaiters = Vec<AdmittedWaiter<Result<Commit>>>;
-
-/// The queue depth and the reason that an admitted submission traces once
-/// the state lock is released.
-pub(super) struct AdmittedSubmission {
-    pub(super) queue_depth: usize,
-    pub(super) reason: &'static str,
-}
+/// The caller that waits for one request's result.
+pub(super) type RequestWaiter = AdmittedWaiter<Result<Commit>>;
 
 impl NamespacePublisher {
     /// Admits the candidate, loads the rows that its plan reads first, and
@@ -209,18 +195,11 @@ impl NamespacePublisher {
         candidate: PreparedCandidate,
         permit: &Arc<AdmissionPermit>,
     ) -> Result<Commit> {
-        let commit_id = candidate.candidate.commit_id().clone();
         let enqueued_at = self.context.runtime_core.timer().monotonic_now_ms();
-        let semantic_identity = candidate.candidate.semantic_identity(&self.namespace_id);
         let (sender, receiver) = oneshot::channel();
-        let admitted = self.admit(
-            commit_id,
-            candidate,
-            semantic_identity,
-            AdmittedWaiter::new(sender, permit),
-            enqueued_at,
-        )?;
-        self.trace_enqueue(admitted.queue_depth, admitted.reason);
+        let queue_depth =
+            self.admit(candidate, AdmittedWaiter::new(sender, permit), enqueued_at)?;
+        self.trace_enqueue(queue_depth);
         receiver.await.map_err(|_| {
             CoreError::WalPublish(WalPublishError::OutcomeUnknown(
                 "publisher task stopped before reporting an outcome".to_owned(),
@@ -228,30 +207,24 @@ impl NamespacePublisher {
         })?
     }
 
-    /// Queues `candidate`, or adds `waiter` to the request in flight that has
-    /// the candidate's commit ID and fingerprint (see [`QueuedRequest`]).
+    /// Queues `candidate`, whose result goes to `waiter`, and returns the
+    /// queue depth that the admission traces once the state lock is released.
+    ///
+    /// Every call is a request of its own, with a candidate of its own and
+    /// one caller, even when it sends the same request as a call in flight.
+    /// A request with the commit ID of a request in the tail batch goes into
+    /// a later batch, and the engine decides it from the commit's receipt
+    /// first, against a view that it confirms after the request arrived.
     pub(super) fn admit(
         &self,
-        commit_id: CommitId,
         candidate: PreparedCandidate,
-        semantic_identity: CommitFingerprint,
-        waiter: AdmittedWaiter<Result<Commit>>,
+        waiter: RequestWaiter,
         enqueued_at: u64,
-    ) -> std::result::Result<AdmittedSubmission, CoreError> {
-        let request = QueuedRequest {
-            commit_id,
-            semantic_identity,
-        };
+    ) -> std::result::Result<usize, CoreError> {
         let mut state = self.lock_state();
         let session = self.admitted_session(&state)?;
-        if let Some(waiters) = state.in_flight.get_mut(&request) {
-            waiters.push(waiter);
-            return Ok(AdmittedSubmission {
-                queue_depth: queued_candidates(&state),
-                reason: "duplicate",
-            });
-        }
-
+        let admission_no = state.admissions;
+        state.admissions += 1;
         let queued = queued_candidates(&state);
         let is_merge = candidate.candidate.is_merge();
         let inline_content = &self.context.runtime_core.config().inline_content;
@@ -271,8 +244,7 @@ impl NamespacePublisher {
             .candidate
             .inline_content_bytes_upper_bound(threshold);
         let candidate = BatchCandidate {
-            permit: Arc::clone(&waiter.permit),
-            request: request.clone(),
+            admission_no,
             candidate: candidate.candidate,
             enqueued_at,
             write_stop_wait_recorded: false,
@@ -281,10 +253,14 @@ impl NamespacePublisher {
         match state.queue.back_mut() {
             // Coalesce with the tail batch while its bound stays under the
             // WAL object limit. A full batch opens a batch behind it. A merge
-            // opens a batch of its own, and nothing joins a merge's batch.
+            // opens a batch of its own, and nothing joins a merge's batch. A
+            // request whose commit ID is in the tail batch opens a batch
+            // behind it, so the earlier request's batch has ended before this
+            // one is planned.
             Some(batch)
                 if !is_merge
                     && !batch.is_merge()
+                    && !batch.has_commit_id(candidate.candidate.commit_id())
                     && batch
                         .wal_record_bytes_upper_bound
                         .saturating_add(wal_record_bytes_upper_bound)
@@ -305,7 +281,7 @@ impl NamespacePublisher {
                 inline_content_bytes,
             }),
         }
-        state.in_flight.insert(request, vec![waiter]);
+        state.in_flight.insert(admission_no, waiter);
         self.spawn_worker_if_idle(&mut state);
         let change = self.count_queued(&mut state);
         // The report runs host code, which may read this session's status,
@@ -313,20 +289,16 @@ impl NamespacePublisher {
         drop(session);
         drop(state);
         self.report_queued(change);
-        Ok(AdmittedSubmission {
-            queue_depth: queued + 1,
-            reason: "new",
-        })
+        Ok(queued + 1)
     }
 
-    fn trace_enqueue(&self, queue_depth: usize, reason: &'static str) {
+    fn trace_enqueue(&self, queue_depth: usize) {
         phase_event!(
             self.context.runtime_core,
             Phase::Enqueue,
             self.namespace_id,
             tracing::Level::DEBUG,
-            queue_depth = u64_from_usize(queue_depth),
-            reason
+            queue_depth = u64_from_usize(queue_depth)
         );
     }
 }

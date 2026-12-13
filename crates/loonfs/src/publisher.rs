@@ -3,7 +3,8 @@
 //! Each namespace writer session has two serial queues: the commit queue,
 //! which sends its WAL puts, and the publication lane, which sends its
 //! manifest puts. Concurrent commits may share a WAL object and head update.
-//! Duplicate commit IDs join in flight, and conflicting reuse is rejected. A
+//! A request with the commit ID of a queued request goes into a later batch,
+//! even when it is the same request, so every request gets its own result. A
 //! namespace deletion and a retention advance run in their caller's task,
 //! and pause the commit queue only for the fold of what arrived and their
 //! last manifest: the tombstone, or the advance's manifest.
@@ -61,7 +62,7 @@ use loonfs_core::time::Observation;
 use loonfs_core::MaintenanceCancellation;
 use loonfs_types::{CommitSeq, NamespaceId, WriterId};
 pub(crate) use maintenance::AdmittedMaintenance;
-use queue::{OpenBatch, QueuedRequest, RequestWaiters};
+use queue::{OpenBatch, RequestWaiter};
 use registry::RegistryShared;
 pub use registry::{CloseNamespaceReport, ClosedSession, NamespaceSessionStatus, SessionEnd};
 pub(crate) use registry::{MergeReservation, NamespaceSession, PublisherRegistry};
@@ -253,8 +254,11 @@ struct NamespacePublisherState {
     /// Admitted commits in admission order, which coalesce into the tail
     /// batch.
     queue: VecDeque<OpenBatch>,
-    /// The waiters of each request that is queued or being published.
-    in_flight: HashMap<QueuedRequest, RequestWaiters>,
+    /// The caller of each request that is queued or being published, by the
+    /// request's number in admission order.
+    in_flight: HashMap<u64, RequestWaiter>,
+    /// The number of requests admitted so far, which numbers the next one.
+    admissions: u64,
     admission: PublisherAdmissionStatus,
     /// The worker draining `queue`, while one is running. A live entry is
     /// what makes the loop single-flight: a worker installs itself under
@@ -328,6 +332,7 @@ impl NamespacePublisher {
             state: Arc::new(Mutex::new(NamespacePublisherState {
                 queue: VecDeque::new(),
                 in_flight: HashMap::new(),
+                admissions: 0,
                 admission: PublisherAdmissionStatus::Open,
                 worker: None,
                 fold: None,
@@ -599,7 +604,8 @@ impl NamespacePublisher {
                 // of either queue that ends while the session has no epoch
                 // drops the cached head itself before its caller hears the
                 // outcome, whether or not the slot had a position, see
-                // `SessionEpoch` in core.)
+                // `SessionEpoch` in core, and so does every commit batch that
+                // wrote a sequence, see `publish_once`.)
                 if self.read_position.clear() {
                     self.context
                         .runtime_core

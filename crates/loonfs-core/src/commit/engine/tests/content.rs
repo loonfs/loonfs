@@ -279,11 +279,10 @@ async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
         .expect("head");
     engine.invalidate_projection();
     let publication = context(setup.now_ms + COMPLETED_UPLOAD_ADMISSION_WINDOW_MS - 1);
-    let primary = put_candidate(&completed);
-    let alias = CommitCandidate::new(primary.intent().clone());
+    let expired = put_candidate(&completed);
     let later = CommitCandidate::new(create_directory_request("later", "later"));
     store.block_next();
-    let candidates = vec![primary, alias, later, replay];
+    let candidates = vec![expired, later, replay];
     let batch = OperationClock::start(publication.now_ms, timer.clone());
     // The batch's first plan finds the proof expired after loading its view,
     // sends nothing, and plans again against the same view.
@@ -296,27 +295,28 @@ async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
         store.release();
     };
     let (result, ()) = futures::join!(publish, advance);
-    for outcome in &result.results[..2] {
-        assert_eq!(
-            outcome.as_ref().expect_err("expired evidence").code(),
-            loonfs_types::ErrorCode::ContentNotPrepared
-        );
-    }
     assert_eq!(
-        result.results[2]
+        result.results[0]
+            .as_ref()
+            .expect_err("expired evidence")
+            .code(),
+        loonfs_types::ErrorCode::ContentNotPrepared
+    );
+    assert_eq!(
+        result.results[1]
             .as_ref()
             .expect("valid peer")
             .committed_seq,
         CommitSeq(2)
     );
     assert_eq!(
-        result.results[2]
+        result.results[1]
             .as_ref()
             .expect("valid peer")
             .committed_at_ms,
         publication.now_ms
     );
-    assert_eq!(result.results[3].as_ref().expect("replay"), &original);
+    assert_eq!(result.results[2].as_ref().expect("replay"), &original);
     let head_after = crate::test_support::namespace_store(&store, &namespace_id)
         .load_read_state()
         .await
@@ -401,12 +401,11 @@ async fn content_expiring_after_the_put_starts_does_not_undo_the_commit() {
         .await
         .expect("head");
     let publication = context(setup.now_ms + COMPLETED_UPLOAD_ADMISSION_WINDOW_MS - 1);
-    let primary = put_candidate(&completed);
-    let alias = CommitCandidate::new(primary.intent().clone());
+    let put = put_candidate(&completed);
     let later = CommitCandidate::new(create_directory_request("later", "later"));
     store.block_next();
     let batch = OperationClock::start(publication.now_ms, timer.clone());
-    let publish = engine.publish_batch_alone(vec![primary, alias, later, replay], &batch);
+    let publish = engine.publish_batch_alone(vec![put, later, replay], &batch);
     let advance = async {
         store.wait_until_blocked().await;
         timer.0.store(2, Ordering::SeqCst);
@@ -414,19 +413,15 @@ async fn content_expiring_after_the_put_starts_does_not_undo_the_commit() {
     };
     let (result, ()) = futures::join!(publish, advance);
     assert_eq!(
-        result.results[0].as_ref().expect("primary").committed_seq,
+        result.results[0].as_ref().expect("put").committed_seq,
         CommitSeq(2)
     );
     assert_eq!(
-        result.results[0].as_ref().expect("primary"),
-        result.results[1].as_ref().expect("alias")
-    );
-    assert_eq!(
-        result.results[2].as_ref().expect("later").committed_seq,
+        result.results[1].as_ref().expect("later").committed_seq,
         CommitSeq(3)
     );
     assert_eq!(
-        result.results[3].as_ref().expect("independent replay"),
+        result.results[2].as_ref().expect("independent replay"),
         &original
     );
     let head_after = crate::test_support::namespace_store(&store, &namespace_id)

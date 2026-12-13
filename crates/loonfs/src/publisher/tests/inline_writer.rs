@@ -24,13 +24,13 @@ fn policy() -> InlineContentPolicy {
 }
 
 #[tokio::test]
-async fn inline_unknown_publish_recovers_after_terminal_reload_failure() {
-    check_terminal_reload_failure(false).await;
+async fn an_inline_put_whose_wal_answer_is_lost_replays_in_a_new_session() {
+    check_lost_wal_answer(false).await;
 }
 
 #[tokio::test]
-async fn receipt_replay_survives_another_requests_terminal_reload_failure() {
-    check_terminal_reload_failure(true).await;
+async fn a_replay_in_the_batch_of_a_lost_wal_answer_returns_outcome_unknown() {
+    check_lost_wal_answer(true).await;
 }
 
 /// Builds a store over `root` that writes the next WAL publication after
@@ -64,31 +64,18 @@ fn lost_wal_ack_store(
     (store, lost)
 }
 
-/// Checks that an inline put whose WAL put is written and loses its answer,
-/// while the reads that would recover its outcome fail, returns
-/// `outcome_unknown` and ends the session, and that the same request sent
-/// again through a new session replays the put. With `include_replay`, a
-/// replay of an earlier request in the same batch keeps its receipt.
-async fn check_terminal_reload_failure(include_replay: bool) {
+/// Checks that an inline put whose WAL put is written and loses its answer
+/// returns `outcome_unknown` and ends the session, because the store sends
+/// a put once, and that the same request sent again through a new session
+/// replays the put. With `include_replay`, a replay of an earlier request in
+/// the same batch returns `outcome_unknown` too, because the put didn't
+/// confirm the view that it read the receipt from.
+async fn check_lost_wal_answer(include_replay: bool) {
     let directory = tempdir().expect("directory");
     let namespace = NamespaceId::parse("inline-unknown").expect("namespace");
     let armed = Arc::new(AtomicBool::new(false));
-    let (lost_ack, unreadable) = lost_wal_ack_store(directory.path(), &namespace, &armed);
-    let read_unreadable = Arc::clone(&unreadable);
-    let store = Arc::new(FailStore::matching(
-        lost_ack,
-        move |operation| {
-            read_unreadable.load(Ordering::SeqCst)
-                && matches!(
-                    operation.kind(),
-                    OperationKind::Get { .. }
-                        | OperationKind::GetWithMetadata
-                        | OperationKind::Head
-                )
-        },
-        InjectedError::Transport("recovery reads unavailable".to_owned()),
-    ));
-    store.fail_all();
+    let (store, lost) = lost_wal_ack_store(directory.path(), &namespace, &armed);
+    let store = Arc::new(store);
     let writer = crate::LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(loonfs_test_support::ids::writer_id("inline-writer"))
         .config(crate::RuntimeConfig {
@@ -114,7 +101,7 @@ async fn check_terminal_reload_failure(include_replay: bool) {
         .expect("open namespace");
     let mut warmup_options = crate::CreateDirectoryOptions::default();
     warmup_options.commit.commit_id = Some(CommitId::parse("warmup").expect("commit"));
-    let warmup = namespace_writer
+    namespace_writer
         .create_directory_with_options("/warmup", &warmup_options)
         .await
         .expect("writer epoch");
@@ -140,17 +127,17 @@ async fn check_terminal_reload_failure(include_replay: bool) {
             }
         );
         assert_eq!(
-            replayed.expect("independent receipt remains successful"),
-            warmup
+            replayed
+                .expect_err("the replay shares the batch's unknown outcome")
+                .code(),
+            ErrorCode::OutcomeUnknown
         );
-        first.expect_err("WAL acknowledgement and recovery reads lost")
+        first.expect_err("the WAL acknowledgement is lost")
     } else {
-        first
-            .await
-            .expect_err("WAL acknowledgement and recovery reads lost")
+        first.await.expect_err("the WAL acknowledgement is lost")
     };
-    assert!(unreadable.load(Ordering::SeqCst));
-    let durable = loonfs_core::test_support::namespace_store(store.inner().inner(), &namespace)
+    assert!(lost.load(Ordering::SeqCst));
+    let durable = loonfs_core::test_support::namespace_store(store.inner(), &namespace)
         .load_wal_tail_usage()
         .await
         .expect("raw durable tail");
@@ -177,7 +164,6 @@ async fn check_terminal_reload_failure(include_replay: bool) {
     );
     assert_eq!(first_error.code(), ErrorCode::OutcomeUnknown);
 
-    unreadable.store(false, Ordering::SeqCst);
     let namespace_writer = writer
         .open_namespace(&namespace)
         .await
@@ -199,7 +185,7 @@ async fn check_terminal_reload_failure(include_replay: bool) {
         .put_file_with_options("/next", b"next", &put_options("next"))
         .await
         .expect("the next value publishes inline");
-    let recovered = loonfs_core::test_support::namespace_store(store.inner().inner(), &namespace)
+    let recovered = loonfs_core::test_support::namespace_store(store.inner(), &namespace)
         .load_wal_tail_usage()
         .await
         .expect("recovered usage");

@@ -34,6 +34,10 @@ pub struct NamespaceCommitEnginePublishOutcome {
     /// What the results rest on, which says whether the session confirms
     /// its position before it returns them (see [`UnitReport`]).
     pub basis: UnitBasis,
+    /// The sequence of the last commit in the WAL object that this attempt
+    /// wrote, or `None` when it wrote none, such as when every result is a
+    /// refusal or a replay of an earlier commit.
+    pub published_seq: Option<CommitSeq>,
 }
 
 /// The WAL tail one publish attempt loaded.
@@ -380,6 +384,11 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
     /// load, with the engine alone. A session that can't start a unit (see
     /// [`Self::writer`]) returns its refusal for every candidate, without a
     /// request to the store.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a commit ID appears more than once in `candidates`, or if a
+    /// merge shares the batch with another candidate.
     pub async fn publish_batch(
         &mut self,
         candidates: impl AsRef<[CommitCandidate]>,
@@ -391,6 +400,7 @@ impl<S: ObjectStore> NamespaceCommitEngine<S> {
                 results: Vec::new(),
                 wal_tail: None,
                 basis: UnitBasis::Store,
+                published_seq: None,
             };
         }
         let start = match self.writer() {
@@ -435,6 +445,7 @@ fn failed_publication(count: usize, error: CoreError) -> NamespaceCommitEnginePu
         results: repeated_error(count, error),
         wal_tail: None,
         basis: UnitBasis::Store,
+        published_seq: None,
     }
 }
 

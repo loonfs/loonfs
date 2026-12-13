@@ -399,9 +399,68 @@ async fn a_stored_manifest_below_the_sessions_writer_epoch_is_corrupt() {
     }
 }
 
-/// Checks that after a takeover, the old session's next publish returns
-/// `store_contention` and every later one returns `writer_fenced`, and that the
-/// head keeps the new writer's epoch.
+/// Checks that a batch whose WAL put finds another writer's fence returns
+/// `writer_fenced` for every request that its stale view decided: a refusal,
+/// the commit that it tried to write, and a replay of a committed request.
+#[tokio::test]
+async fn a_fenced_batch_returns_writer_fenced_for_every_request() {
+    let temp_dir = tempdir().expect("tempdir");
+    let store = LocalFsStore::new(temp_dir.path()).expect("store");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let writer_a = context("writer-a");
+    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &writer_a)
+        .create()
+        .await
+        .expect("bootstrap");
+
+    let mut engine_a = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        writer_a.writer_id.clone(),
+    );
+    engine_a
+        .publish_batch_alone(vec![create_dir("from-a-first", "alpha")], &writer_a.clock())
+        .await
+        .results
+        .remove(0)
+        .expect("writer a first commit");
+
+    // Writer B claims the namespace and fences writer A's next WAL number,
+    // while writer A keeps its position.
+    let writer_b = context("writer-b");
+    let mut engine_b = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(&store, &namespace_id),
+        writer_b.writer_id.clone(),
+    );
+    engine_b
+        .publish_batch_alone(vec![create_dir("from-b-first", "beta")], &writer_b.clock())
+        .await
+        .results
+        .remove(0)
+        .expect("writer b takeover commit");
+
+    let results = engine_a
+        .publish_batch_alone(
+            // The refusal comes first, so it doesn't depend on the batch's
+            // new commit.
+            vec![
+                create_dir("refused", "alpha"),
+                create_dir("from-a-second", "gamma"),
+                create_dir("from-a-first", "alpha"),
+            ],
+            &writer_a.clock(),
+        )
+        .await
+        .results;
+    // The refusal, the new commit and the replay.
+    let codes: Vec<_> = results
+        .iter()
+        .map(|result| result.as_ref().err().map(CoreError::code))
+        .collect();
+    assert_eq!(codes, [Some(ErrorCode::WriterFenced); 3]);
+}
+
+/// Checks that after a takeover, every publish of the old session returns
+/// `writer_fenced`, and that the head keeps the new writer's epoch.
 #[tokio::test]
 async fn a_fenced_session_stays_fenced_and_leaves_the_head_alone() {
     let temp_dir = tempdir().expect("tempdir");

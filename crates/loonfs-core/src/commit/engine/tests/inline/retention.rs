@@ -209,7 +209,7 @@ async fn inline_receipt_retention_keeps_the_boundary_and_reuses_only_pruned_ids(
     assert_matches!(
         publish(&mut engine, &context, replace(b"before")).await,
         Err(CoreError::CommitIdReuseConflict {
-            committed: Some(loonfs_types::CommittedReceipt { committed_seq: seq, .. }),
+            committed: loonfs_types::CommittedReceipt { committed_seq: seq, .. },
             ..
         }) if seq == reused.committed_seq
     );
@@ -378,4 +378,85 @@ async fn a_candidate_published_again_after_its_receipt_is_pruned_starts_a_new_ch
             );
         }
     }
+}
+
+/// Checks that a displaced writer whose batch hits the new writer's fence
+/// returns `writer_fenced` for a retry, and not the commit of an older
+/// receipt that the new writer pruned before it committed the identical
+/// request again under the same commit ID.
+#[tokio::test]
+async fn a_fenced_batch_doesnt_replay_a_receipt_that_the_new_writer_pruned_and_reused() {
+    let (_directory, store, mut old_writer, context) = setup().await;
+    let namespace_id = old_writer.namespace.namespace_id.clone();
+    // Compaction merges two runs, so a fold of an earlier commit writes the
+    // first.
+    let filler = candidate("filler", vec![inline(Bytes::from_static(b"padding"))]);
+    publish(&mut old_writer, &context, filler)
+        .await
+        .expect("filler");
+    old_writer.fold().await.expect("first fold");
+    let request = replace(b"before");
+    let first = publish(&mut old_writer, &context, request.clone())
+        .await
+        .expect("first commit");
+    let deleted = commit_operation(
+        &mut old_writer,
+        &context,
+        "delete",
+        FilesystemOperation::DeletePath {
+            path: AbsolutePath::parse("/file").expect("path"),
+            behavior: loonfs_types::DeleteDirectoryBehavior::Recursive,
+            expected_inode_id: None,
+        },
+    )
+    .await;
+    old_writer.fold().await.expect("fold");
+
+    // A new writer claims the namespace while the old writer keeps its
+    // position, prunes the first commit's receipt, and commits the identical
+    // request again under its commit ID.
+    let new_context = WriterAt {
+        writer_id: WriterId::parse("new-writer").expect("writer"),
+        now_ms: context.now_ms,
+    };
+    let mut new_writer = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(Arc::clone(&store), &namespace_id),
+        new_context.writer_id.clone(),
+    );
+    new_writer
+        .load_position_alone()
+        .await
+        .expect("the new writer claims the namespace");
+    crate::commit::engine::tests::advance_in_session(&mut new_writer, deleted.committed_seq).await;
+    compact_and_check_pair(
+        &store,
+        &mut new_writer,
+        &first.commit_id,
+        first.committed_seq,
+    )
+    .await;
+    new_writer.invalidate_projection();
+    let again = publish(&mut new_writer, &new_context, request.clone())
+        .await
+        .expect("the new writer commits the request again");
+    assert!(again.committed_seq > deleted.committed_seq);
+
+    // The old writer still reads the first commit's receipt, so the retry
+    // would replay it, but the batch's put finds the fence.
+    let results = old_writer
+        .publish_batch_alone(
+            vec![
+                request,
+                crate::commit::engine::tests::create_dir("other", "other"),
+            ],
+            &context.clock(),
+        )
+        .await
+        .results;
+    // The retry and the other request.
+    let codes: Vec<_> = results
+        .iter()
+        .map(|result| result.as_ref().err().map(CoreError::code))
+        .collect();
+    assert_eq!(codes, [Some(ErrorCode::WriterFenced); 2]);
 }

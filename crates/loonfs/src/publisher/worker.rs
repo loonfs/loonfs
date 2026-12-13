@@ -1,10 +1,9 @@
 //! The worker that drains a namespace's queue in admission order, publishes
 //! each batch, delivers the results, and paces the publications.
 
-use super::admission::AdmissionPermit;
 use super::folds::{fold_due, WalTailState};
 use super::metrics::PublishOutcome;
-use super::queue::{queued_candidates, BatchCandidate, OpenBatch, QueuedRequest};
+use super::queue::{queued_candidates, BatchCandidate, OpenBatch};
 use super::session_tasks::WorkerHandle;
 use super::{NamespacePublisher, NamespacePublisherState};
 use crate::metrics::RESULT_OK;
@@ -13,7 +12,10 @@ use crate::trace::{phase_event, phase_span};
 use crate::FoldDue;
 use crate::{CoreError, Error, Result};
 use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
-use loonfs_core::publish::{settle_publish_attempt, TailSource, UnitReport, WalPublishError};
+use loonfs_core::publish::{
+    settle_publish_attempt, stands_without_confirmation, TailSource, UnitBasis, UnitReport,
+    WalPublishError,
+};
 use loonfs_core::time::OperationClock;
 use loonfs_core::Phase;
 use loonfs_types::u64_from_usize;
@@ -86,7 +88,7 @@ impl NamespacePublisher {
             } = batch;
             let requests = candidates
                 .iter()
-                .map(|candidate| candidate.request.clone())
+                .map(|candidate| candidate.admission_no)
                 .collect::<Vec<_>>();
             let waiting = match self
                 .contain_panic("publish", self.publish_taken_batch(candidates))
@@ -152,13 +154,12 @@ impl NamespacePublisher {
     /// original result from the durable receipt. (A panic in one commit's preparation doesn't
     /// reach the worker, because the core fails only that commit, before the
     /// WAL put.)
-    fn fail_panicked_commits(&self, requests: Vec<QueuedRequest>) {
+    fn fail_panicked_commits(&self, requests: Vec<u64>) {
         let waiters = {
             let mut state = self.lock_state();
             requests
                 .into_iter()
                 .filter_map(|request| state.in_flight.remove(&request))
-                .flatten()
                 .collect::<Vec<_>>()
         };
         for waiter in waiters {
@@ -186,10 +187,6 @@ impl NamespacePublisher {
                 wait_ms = elapsed_ms_from(candidate.enqueued_at, selected_at)
             );
         }
-        let permits: Vec<_> = candidates
-            .iter()
-            .map(|candidate| Arc::clone(&candidate.permit))
-            .collect();
         let queued: Vec<_> = candidates
             .iter()
             .map(|candidate| (candidate.enqueued_at, candidate.write_stop_wait_recorded))
@@ -199,7 +196,7 @@ impl NamespacePublisher {
         let mut stopped = vec![None; candidates.len()];
         let (requests, candidates): (Vec<_>, Vec<_>) = candidates
             .into_iter()
-            .map(|candidate| (candidate.request, candidate.candidate))
+            .map(|candidate| (candidate.admission_no, candidate.candidate))
             .unzip();
 
         let publish_span = phase_span!(
@@ -219,7 +216,7 @@ impl NamespacePublisher {
         drop(publish_span);
 
         let (waiting, delivered_requests, delivered) =
-            split_write_stop_waiters(requests, results, stopped, &queued, &permits);
+            split_write_stop_waiters(requests, results, stopped, &queued);
         self.deliver_batch_results(delivered_requests, delivered, selected_at);
         waiting
     }
@@ -229,39 +226,116 @@ impl NamespacePublisher {
     ///
     /// A batch that sends no put from the session's kept position, such as
     /// one whose commits were all refused, is confirmed by the session's check
-    /// before its results are returned (see [`Self::run_confirmed`]), so a session that another
-    /// writer displaced returns `writer_fenced` for the batch's requests
-    /// instead of refusals computed from a replaced manifest.
+    /// before its results are returned (see [`Self::run_confirmed`]), so a
+    /// session that another writer displaced returns `writer_fenced` for the
+    /// batch's requests instead of refusals computed from a replaced manifest.
+    /// A result that stands without confirmation (see
+    /// [`stands_without_confirmation`]) is final: a second run publishes only
+    /// the other candidates, and a check that fails replaces only their
+    /// results, so a commit whose preparation panicked is never prepared again.
     pub(super) async fn publish_through_engine(
         &self,
         candidates: &[CommitCandidate],
         clock: &OperationClock,
     ) -> Vec<std::result::Result<Commit, CoreError>> {
-        let confirmed: std::result::Result<_, CoreError> = self
-            .run_confirmed(move || async move {
-                let mut engine = self.lock_engine().await;
-                // Boxing erases the engine's deeply nested publish future.
-                // Without it, callers awaiting a put or commit (CLI, server,
-                // embedding crates) exceed rustc's type-recursion depth.
-                let publish = Box::pin(engine.publish_batch(candidates, clock)).await;
-                let fold_start = self.record_publication(&publish);
-                drop(engine);
-                if let Some(start) = fold_start {
-                    let _ = start.send(());
+        // The runs share the results, and no run keeps them locked across an
+        // await.
+        let results = &std::sync::Mutex::new(Vec::new());
+        let lock = || {
+            results
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        let confirmed = self
+            .run_confirmed(|| async move {
+                let pending: Vec<usize> = {
+                    let results = lock();
+                    if results.is_empty() {
+                        (0..candidates.len()).collect()
+                    } else {
+                        (0..results.len())
+                            .filter(|index| !stands_without_confirmation(&results[*index]))
+                            .collect()
+                    }
+                };
+                let (published, basis) = if pending.len() == candidates.len() {
+                    self.publish_once(candidates, clock).await
+                } else {
+                    let retried: Vec<_> = pending
+                        .iter()
+                        .map(|index| candidates[*index].clone())
+                        .collect();
+                    self.publish_once(&retried, clock).await
+                };
+                assert_eq!(
+                    published.len(),
+                    pending.len(),
+                    "the engine should return one result per candidate"
+                );
+                let mut results = lock();
+                if pending.len() == candidates.len() {
+                    *results = published;
+                } else {
+                    for (index, result) in pending.into_iter().zip(published) {
+                        results[index] = result;
+                    }
                 }
-                Ok(UnitReport {
-                    value: publish.results,
-                    basis: publish.basis,
-                })
+                Ok::<_, CoreError>(UnitReport { value: (), basis })
             })
             .await;
-        match confirmed {
-            Ok(results) => results,
-            Err(error) => candidates.iter().map(|_| Err(error.clone())).collect(),
+        let mut results = std::mem::take(&mut *lock());
+        if let Err(error) = confirmed {
+            for result in results
+                .iter_mut()
+                .filter(|result| !stands_without_confirmation(result))
+            {
+                *result = Err(error.clone());
+            }
         }
+        results
     }
 
-    /// Records the newest commit that `publish` published, and starts a fold
+    /// Publishes `candidates` through the engine once, records each
+    /// preparation panic in the results and the publication (see
+    /// [`Self::record_publication`]), and returns the results with what they
+    /// rest on.
+    async fn publish_once(
+        &self,
+        candidates: &[CommitCandidate],
+        clock: &OperationClock,
+    ) -> (Vec<std::result::Result<Commit, CoreError>>, UnitBasis) {
+        let mut engine = self.lock_engine().await;
+        // Boxing erases the engine's deeply nested publish future.
+        // Without it, callers awaiting a put or commit (CLI, server,
+        // embedding crates) exceed rustc's type-recursion depth.
+        let publish = Box::pin(engine.publish_batch(candidates, clock)).await;
+        let fold_start = self.record_publication(&publish);
+        // A publication that wrote a sequence invalidates the cached head,
+        // which a read may have cached below the put, before any caller hears
+        // the outcome. Whether the session keeps a position can still change
+        // before the engine's release, because the lane can fence the session,
+        // so the rule doesn't ask.
+        if publish.published_seq.is_some() {
+            self.context
+                .runtime_core
+                .invalidate_namespace_read_cache(&self.namespace_id);
+        }
+        drop(engine);
+        if let Some(start) = fold_start {
+            let _ = start.send(());
+        }
+        // The core contains a panic in one commit's preparation and returns
+        // it as that commit's result, and no later attempt prepares the
+        // commit again, so each panic is recorded here once.
+        for result in &publish.results {
+            if let Err(CoreError::CommitPreparationPanicked(panic)) = result {
+                self.record_panic("commit_preparation", panic);
+            }
+        }
+        (publish.results, publish.basis)
+    }
+
+    /// Records the newest commit that `publish` wrote, and starts a fold
     /// when a fold of the tail it left is due (see [`fold_due`]) or a commit
     /// reached the write stop. The caller sends the returned start once it
     /// releases the engine.
@@ -297,13 +371,7 @@ impl NamespacePublisher {
         } else {
             None
         };
-        let committed_seq = publish
-            .results
-            .iter()
-            .filter_map(|result| result.as_ref().ok())
-            .map(|commit| commit.committed_seq)
-            .max();
-        if let Some(committed_seq) = committed_seq {
+        if let Some(committed_seq) = publish.published_seq {
             let mut state = self.lock_state();
             state.last_published_seq = Some(
                 state
@@ -316,7 +384,7 @@ impl NamespacePublisher {
 
     pub(super) fn deliver_batch_results(
         &self,
-        requests: Vec<QueuedRequest>,
+        requests: Vec<u64>,
         results: Vec<Result<Commit>>,
         selected_at: u64,
     ) {
@@ -336,8 +404,8 @@ impl NamespacePublisher {
             );
             for (request, result) in requests.into_iter().zip(results) {
                 wait_traces.push((result_label(&result), self.elapsed_ms_since(selected_at)));
-                for waiter in state.in_flight.remove(&request).into_iter().flatten() {
-                    deliveries.push((waiter, result.clone()));
+                if let Some(waiter) = state.in_flight.remove(&request) {
+                    deliveries.push((waiter, result));
                 }
             }
         }
@@ -421,14 +489,6 @@ impl NamespacePublisher {
                     .map(|_| Err(CoreError::ShuttingDown))
                     .collect(),
             };
-            // The core contains a panic in one commit's preparation and
-            // returns it as that commit's result, so each panic is recorded
-            // here, in the attempt that hit it, whatever the caller gets.
-            for result in &observed {
-                if let Err(CoreError::CommitPreparationPanicked(panic)) = result {
-                    self.record_panic("commit_preparation", panic);
-                }
-            }
             for ((index, candidate), result) in indices.iter().zip(&candidates).zip(&observed) {
                 if result.as_ref().err().is_some_and(is_maintenance_required) {
                     stopped[*index] = Some(candidate.clone());
@@ -458,12 +518,11 @@ impl NamespacePublisher {
 /// refused at the write stop, which wait in the queue for a fold, and the
 /// requests and results of the others, which go to their callers.
 fn split_write_stop_waiters(
-    requests: Vec<QueuedRequest>,
+    requests: Vec<u64>,
     results: Vec<Result<Commit>>,
     mut stopped: Vec<Option<CommitCandidate>>,
     queued: &[(u64, bool)],
-    permits: &[Arc<AdmissionPermit>],
-) -> (Vec<BatchCandidate>, Vec<QueuedRequest>, Vec<Result<Commit>>) {
+) -> (Vec<BatchCandidate>, Vec<u64>, Vec<Result<Commit>>) {
     let mut waiting = Vec::new();
     let (mut delivered_requests, mut delivered) = (Vec::new(), Vec::new());
     for (index, (request, result)) in requests.into_iter().zip(results).enumerate() {
@@ -475,8 +534,7 @@ fn split_write_stop_waiters(
             (Some(candidate), Some(reason)) => {
                 let (enqueued_at, write_stop_wait_recorded) = queued[index];
                 waiting.push(BatchCandidate {
-                    permit: Arc::clone(&permits[index]),
-                    request,
+                    admission_no: request,
                     candidate,
                     enqueued_at,
                     write_stop_wait_recorded,

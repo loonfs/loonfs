@@ -227,3 +227,241 @@ async fn a_failed_put_after_a_panic_in_preparation_keeps_the_panics_result() {
         assert_eq!(store.inner().attempts(), 1, "{case}: one WAL put");
     }
 }
+
+/// Checks that a commit whose preparation panics keeps `server_error`, and
+/// that `loonfs.publisher.panics` records the panic once, when the session's
+/// check of the batch fails. The batch wrote nothing because the neighbor
+/// was refused, and the check's failure replaces only the neighbor's
+/// refusal, the one result that its confirmation would have backed.
+#[tokio::test]
+async fn a_failed_check_after_a_panic_in_preparation_keeps_the_panics_result() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&namespace_id);
+    let store = Arc::new(panicking_store(FailStore::matching(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        move |operation| {
+            operation.key().starts_with(&manifests)
+                && matches!(operation.kind(), OperationKind::Head)
+        },
+        InjectedError::Transport("check unavailable".to_owned()),
+    )));
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let (_session, publisher) = session_publisher(
+        store.clone(),
+        &namespace_id,
+        TestCore {
+            metrics_recorder: Some(recorder.clone()),
+            ..TestCore::unpaced()
+        },
+    )
+    .await;
+    for candidate in setup_candidates() {
+        let label = candidate.commit_id().to_string();
+        let receiver =
+            try_admit_candidate(&publisher, &namespace_id, candidate).expect("admit setup commit");
+        recv_commit(receiver, &label).await;
+    }
+
+    store.arm();
+    store.inner().fail_next(1);
+    let failed = try_admit_candidate(&publisher, &namespace_id, panicking())
+        .expect("admit the panicking commit");
+    // `/a` is a file, so the neighbor is refused and the batch puts nothing.
+    let neighbor = admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("neighbor", "a"),
+    );
+    let error = failed
+        .await
+        .expect("panicking receiver")
+        .expect_err("the panicking commit fails");
+    assert_preparation_panicked(&error);
+    let neighbor = neighbor
+        .await
+        .expect("neighbor receiver")
+        .expect_err("the check fails");
+    assert_matches!(
+        neighbor,
+        Error::Core(CoreError::ControlObjectLoad(_)),
+        "the check's error replaces the refusal"
+    );
+    assert_eq!(store.inner().attempts(), 1, "the check ran and failed");
+    assert_eq!(store.attempts(), 1, "prepared once");
+    assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
+}
+
+/// Checks that a batch whose only commit's preparation panicked returns the
+/// panic's `server_error` without a check of the session's position, so a
+/// panic in that check can't replace it.
+#[tokio::test]
+async fn a_batch_of_a_panic_in_preparation_alone_sends_no_check() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let manifests = loonfs_objectstore::keys::metadata_manifest_prefix(&namespace_id);
+    let store = Arc::new(panicking_store(PanicStore::panicking_on(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        move |operation| {
+            operation.key().starts_with(&manifests)
+                && matches!(operation.kind(), OperationKind::Head)
+        },
+    )));
+    let (_session, publisher) =
+        session_publisher(store.clone(), &namespace_id, TestCore::unpaced()).await;
+    for candidate in setup_candidates() {
+        let label = candidate.commit_id().to_string();
+        let receiver =
+            try_admit_candidate(&publisher, &namespace_id, candidate).expect("admit setup commit");
+        recv_commit(receiver, &label).await;
+    }
+
+    store.arm();
+    store.inner().arm();
+    let error = try_admit_candidate(&publisher, &namespace_id, panicking())
+        .expect("admit the panicking commit")
+        .await
+        .expect("panicking receiver")
+        .expect_err("the panicking commit fails");
+    assert_preparation_panicked(&error);
+    assert_eq!(store.inner().attempts(), 0, "no check");
+    assert_eq!(store.attempts(), 1, "prepared once");
+}
+
+/// Checks that when the session's check doesn't confirm a batch that wrote
+/// nothing, only the requests whose results don't stand are planned again:
+/// the batch's commit whose preparation panics, between two refused
+/// requests, keeps `server_error` and is prepared once, the panic is
+/// recorded once, the two refused requests are planned again from a load,
+/// and each request gets its own answer.
+#[tokio::test]
+async fn an_unconfirmed_check_plans_again_only_the_results_that_dont_stand() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let store = Arc::new(panicking_store(BlockingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::Head,
+    )));
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let (session, publisher) = session_publisher(
+        store.clone(),
+        &namespace_id,
+        TestCore {
+            metrics_recorder: Some(recorder.clone()),
+            ..TestCore::unpaced()
+        },
+    )
+    .await;
+    for candidate in setup_candidates() {
+        let label = candidate.commit_id().to_string();
+        let receiver =
+            try_admit_candidate(&publisher, &namespace_id, candidate).expect("admit setup commit");
+        recv_commit(receiver, &label).await;
+    }
+    let replays = counter(&recorder, "loonfs.publisher.tail_replays");
+    // The test runs on one thread, so this thread's subscriber sees the
+    // worker's spans.
+    let (spans, _subscriber) = capture_closed_spans();
+
+    store.arm();
+    store.inner().block_next();
+    // `/a` is a file and `/missing` doesn't exist, so both neighbors are
+    // refused, each with its own error, and the batch puts nothing.
+    let first = admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("first", "a"),
+    );
+    let failed = try_admit_candidate(&publisher, &namespace_id, panicking())
+        .expect("admit the panicking commit");
+    let third = admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("third", "missing/child"),
+    );
+    bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
+        .await
+        .expect("the session checks its position");
+    // Without a position, the check doesn't confirm the batch.
+    session
+        ._writer
+        .mode
+        .publisher
+        .drop_session_view(&namespace_id)
+        .await;
+    store.inner().release();
+
+    let first = first
+        .await
+        .expect("first receiver")
+        .expect_err("the first request is refused");
+    let error = failed
+        .await
+        .expect("panicking receiver")
+        .expect_err("the panicking commit fails");
+    let third = third
+        .await
+        .expect("third receiver")
+        .expect_err("the third request is refused");
+    assert_eq!(
+        (first.code(), third.code()),
+        (ErrorCode::PathConflict, ErrorCode::PathNotFound)
+    );
+    assert_preparation_panicked(&error);
+    assert_eq!(store.attempts(), 1, "prepared once");
+    assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
+    assert_eq!(
+        counter(&recorder, "loonfs.publisher.tail_replays"),
+        replays + 1,
+        "the refused requests are planned again from a load"
+    );
+    let log = String::from_utf8(spans.lock().expect("spans lock").clone()).expect("utf8 log");
+    // A line names the closing span last in its chain of spans.
+    let prepared: Vec<_> = log
+        .lines()
+        .filter(|line| line.ends_with("close") || line.contains(": close "))
+        .filter_map(|line| line.rsplit("loonfs.phase{").next())
+        .filter_map(|span| span.split('}').next())
+        .filter(|fields| fields.contains("phase=\"prepare_batch\""))
+        .filter_map(|fields| fields.split("batch_size=").nth(1))
+        .filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .collect();
+    assert_eq!(
+        prepared,
+        ["3", "2"],
+        "the second preparation plans both refused requests"
+    );
+}
+
+/// A writer into a shared buffer, for [`capture_closed_spans`].
+struct SpanSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SpanSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("spans lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Installs a debug-level subscriber on this thread that writes a line for
+/// each span that closes, with the span's fields, into the returned buffer,
+/// until the guard drops.
+fn capture_closed_spans() -> (
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_writer(move || SpanSink(Arc::clone(&sink)))
+        .finish();
+    (captured, tracing::subscriber::set_default(subscriber))
+}

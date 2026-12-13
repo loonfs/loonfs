@@ -7,7 +7,7 @@ use crate::commit::engine::CommitCandidate;
 use crate::commit::publish_view::{ViewStart, WriterPosition};
 use crate::commit::session_epoch::SessionEpoch;
 use crate::commit::session_status::{KeptPosition, LockedWriterSessionStatus};
-use crate::commit::unit_report::UnitBasis;
+use crate::commit::unit_report::{stands_without_confirmation, UnitBasis};
 use crate::error::{CoreError, Result};
 use crate::namespace::read_anchor::ensure_stored_writer_epoch;
 use crate::namespace::store::NamespaceStore;
@@ -113,6 +113,12 @@ impl PositionState {
         )
         .await;
         let position = publish_view.into_position();
+        // Read before a replaced view invalidates the effect: a put that
+        // succeeded beside a `manifest_replaced` still published its commits.
+        let published_seq = match &published.effect {
+            PublishViewEffect::Advanced { head, .. } => Some(head.seq),
+            PublishViewEffect::Unchanged | PublishViewEffect::Invalidated => None,
+        };
         let mut published = drop_replaced_basis(published);
         if published.results.iter().any(is_number_taken) {
             let error = self
@@ -126,8 +132,15 @@ impl PositionState {
                 *result = Err(error.clone());
             }
         }
+        // Results that all stand without confirmation rest on no position,
+        // so the session doesn't check one for them.
         let basis = match published.effect {
-            PublishViewEffect::Unchanged if !wal_tail_discovered => UnitBasis::Session,
+            PublishViewEffect::Unchanged
+                if !wal_tail_discovered
+                    && !published.results.iter().all(stands_without_confirmation) =>
+            {
+                UnitBasis::Session
+            }
             _ => UnitBasis::Store,
         };
         let update = self.update_publish_tail_projection(
@@ -149,6 +162,7 @@ impl PositionState {
                 },
             }),
             basis,
+            published_seq,
         }
     }
 
@@ -273,13 +287,29 @@ fn is_number_taken(result: &Result<Commit>) -> bool {
 /// Returns `report` with the batch's effect set to drop the position when a
 /// result is `ManifestReplaced`, so the next unit plans on the current
 /// manifest, where the caller publishes that result's candidate again.
+///
+/// A batch that wrote nothing found its view replaced, and nothing confirms
+/// that view, so every result of the batch takes the `ManifestReplaced`
+/// error, except a result that stands without confirmation (see
+/// [`stands_without_confirmation`]), and the caller publishes those
+/// candidates again. A batch whose put succeeded keeps its other results,
+/// because the put confirmed its view.
 fn drop_replaced_basis(mut report: PublishBatchReport) -> PublishBatchReport {
-    let replaced = report
+    let Some(replaced) = report
         .results
         .iter()
-        .any(|result| matches!(result, Err(CoreError::ManifestReplaced { .. })));
-    if replaced {
-        report.effect = PublishViewEffect::Invalidated;
+        .find(|result| matches!(result, Err(CoreError::ManifestReplaced { .. })))
+        .cloned()
+    else {
+        return report;
+    };
+    if matches!(report.effect, PublishViewEffect::Unchanged) {
+        for result in &mut report.results {
+            if !stands_without_confirmation(result) {
+                *result = replaced.clone();
+            }
+        }
     }
+    report.effect = PublishViewEffect::Invalidated;
     report
 }

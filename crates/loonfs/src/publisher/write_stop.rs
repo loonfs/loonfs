@@ -75,7 +75,7 @@ impl NamespacePublisher {
                     let past = elapsed_ms_from(candidate.enqueued_at, now_ms) >= budget_ms;
                     match &candidate.write_stop_reason {
                         Some(reason) if past => {
-                            refused.push(candidate.request.clone());
+                            refused.push(candidate.admission_no);
                             reasons.push(reason.clone());
                             false
                         }

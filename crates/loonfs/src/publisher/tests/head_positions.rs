@@ -1075,3 +1075,186 @@ async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publ
         .expect("the commit settles");
     writer.shutdown().await.expect("shutdown");
 }
+
+/// Checks that a read after a commit's acknowledgement sees the commit when
+/// the commit's WAL put succeeded beside a request that found a segment of
+/// the batch's view missing, so the session kept no position, and a read
+/// during the batch cached a head below the commit. The other request's
+/// second attempt fails its load, so nothing restores a position before the
+/// commit is acknowledged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
+    use crate::MetadataCache;
+    use loonfs_test_support::stores::MetadataMapStore;
+    use loonfs_types::format::segment_blocks::DEFAULT_MAX_DELTA_RUNS;
+
+    let now_ms = loonfs_core::limits::GC_GRACE_WINDOW_MS + 1;
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    // Every object reports an ancient age, so a collection deletes the
+    // segments that only a replaced manifest lists. A segment read can be
+    // held, and once armed, every manifest request after a WAL put fails.
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let put = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (wal, manifests) = (
+        wal_prefix(&namespace_id),
+        metadata_manifest_prefix(&namespace_id),
+    );
+    let store = Arc::new(FailStore::matching(
+        BlockingStore::new(
+            MetadataMapStore::aged(
+                LocalFsStore::new(temp_dir.path()).expect("store"),
+                KeyPredicate::any(),
+            ),
+            KeyPredicate::metadata_segment(),
+            OperationSelector::Read,
+        ),
+        {
+            let (armed, put) = (Arc::clone(&armed), Arc::clone(&put));
+            move |operation| {
+                if !armed.load(AtomicOrdering::SeqCst) {
+                    return false;
+                }
+                if operation.key().starts_with(&wal)
+                    && matches!(
+                        operation.kind(),
+                        OperationKind::Put {
+                            mode: PutMode::CreateIfAbsent,
+                            ..
+                        }
+                    )
+                {
+                    put.store(true, AtomicOrdering::SeqCst);
+                    return false;
+                }
+                put.load(AtomicOrdering::SeqCst) && operation.key().starts_with(&manifests)
+            }
+        },
+        InjectedError::Transport("manifests unavailable".to_owned()),
+    ));
+    store.fail_all();
+    // The writer keeps no segment block, so each plan reads its bindings
+    // from the store.
+    let writer =
+        crate::LoonFs::builder_with_store(store.clone() as SharedStore, crate::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("writer-a"))
+            .config(crate::RuntimeConfig {
+                min_publish_interval_ms: 0,
+                max_staleness_ms: 60_000,
+                ..crate::RuntimeConfig::default()
+            })
+            .monotonic_timer(Arc::new(ManualClock::new(1_000_000)))
+            .metadata_cache(MetadataCache::builder().max_segment_bytes(0).build())
+            .build()
+            .await
+            .expect("build writer")
+            .with_actor(loonfs_test_support::test_actor());
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("create namespace");
+    let namespace = writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace");
+    for index in 0..2 * DEFAULT_MAX_DELTA_RUNS.get() {
+        namespace
+            .create_directory(&format!("/note-{index}"))
+            .await
+            .expect("commit");
+        namespace.fold_wal().await.expect("fold");
+    }
+    let publisher = namespace.session().publisher.clone();
+    let position = publisher
+        .lock_engine()
+        .await
+        .writer_position()
+        .expect("the session's position");
+    writer.mode.publisher.drop_session_view(&namespace_id).await;
+
+    // `/a-fresh` sorts before every binding, so its plan reads no segment,
+    // and `/note-0`'s plan reads the bindings that the compaction drops.
+    let slots = hold_every_publication_permit(&writer).await;
+    let commit = |commit_id: &'static str, path: &'static str| {
+        let namespace = namespace.clone();
+        tokio::spawn(async move {
+            namespace
+                .commit_candidate(CommitCandidate::new(create_directory_request(
+                    commit_id, path,
+                )))
+                .await
+        })
+    };
+    let fresh = commit("fresh", "a-fresh");
+    let lookup = commit("lookup", "note-0");
+    bounded(
+        Duration::from_secs(10),
+        wait_for_queued_candidates(&publisher, 2),
+    )
+    .await
+    .expect("both requests queued");
+    store.inner().block_next();
+    drop(slots);
+    bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
+        .await
+        .expect("the batch reads a binding segment");
+
+    // The same writer publishes a compaction through its lane, with the
+    // store's own ages, a collection deletes the replaced segments, and a
+    // read caches the head below the commit.
+    let compacted = loonfs_core::NamespaceWriterEngine::writer(
+        loonfs_core::test_support::namespace_store(store.inner().inner().inner(), &namespace_id),
+        loonfs_test_support::ids::writer_id("writer-a"),
+    )
+    .compact_in_lane(&position, &publisher.lane)
+    .await
+    .expect("compact");
+    assert_matches!(
+        compacted,
+        loonfs_core::CompactionUnitOutcome::Published { .. }
+    );
+    let recent = MetadataMapStore::new(
+        store.inner().inner(),
+        KeyPredicate::manifest(&namespace_id),
+        move |mut metadata| {
+            metadata.last_modified_at_ms = Some(now_ms - 1_000);
+            metadata
+        },
+    );
+    loonfs_core::test_support::namespace_store(&recent, &namespace_id)
+        .gc(&WriterAt {
+            writer_id: loonfs_test_support::ids::writer_id("collector"),
+            now_ms,
+        }
+        .clock())
+        .await
+        .expect("collection");
+    namespace
+        .stat("/a-fresh")
+        .await
+        .expect_err("the commit isn't written yet");
+
+    armed.store(true, AtomicOrdering::SeqCst);
+    store.inner().release();
+    let committed = bounded(Duration::from_secs(10), fresh)
+        .await
+        .expect("the commit settles")
+        .expect("join the commit")
+        .expect("the commit is acknowledged");
+    let failed = bounded(Duration::from_secs(10), lookup)
+        .await
+        .expect("the other request settles")
+        .expect("join the other request")
+        .expect_err("the other request's second load fails");
+    assert_matches!(failed, Error::Core(CoreError::Store { .. }));
+    armed.store(false, AtomicOrdering::SeqCst);
+    assert_eq!(
+        namespace.last_published_seq(),
+        Some(committed.committed_seq)
+    );
+    namespace
+        .stat("/a-fresh")
+        .await
+        .expect("the read after the acknowledgement sees the commit");
+    writer.shutdown().await.expect("shutdown");
+}

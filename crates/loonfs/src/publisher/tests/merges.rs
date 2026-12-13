@@ -77,7 +77,7 @@ async fn a_merge_is_published_alone_in_its_wal_object() {
         CommitCandidate::new(create_directory_request("after-2", "after-2")),
     ] {
         let admitted = if candidate.is_merge() {
-            try_admit_merge(&publisher, &namespace_id, candidate)
+            try_admit_merge(&publisher, candidate)
         } else {
             try_admit_candidate(&publisher, &namespace_id, candidate)
         };
@@ -172,14 +172,10 @@ async fn merges_that_fit_the_allowance_are_admitted_together() {
         ),
         Err(CoreError::CommitQueueFull)
     );
-    let first = try_admit_merge(&publisher, &namespace_id, merge("merge", "merged"))
+    let first = try_admit_merge(&publisher, merge("merge", "merged"))
         .expect("admit a merge above the namespace allowance and the byte total");
-    let second = try_admit_merge(
-        &publisher,
-        &namespace_id,
-        merge_through("later", "second", 7, 9),
-    )
-    .expect("admit a second merge beside the first");
+    let second = try_admit_merge(&publisher, merge_through("later", "second", 7, 9))
+        .expect("admit a second merge beside the first");
     assert_eq!(budget.stats().admitted_merges, 2);
     assert_eq!(budget.stats().admitted_merge_bytes, allowance);
     assert!(recv_commit(first, "merge").await.merge.is_some());
@@ -196,7 +192,7 @@ async fn merges_that_fit_the_allowance_are_admitted_together() {
         .expect("open namespace");
     let smaller = namespace.session().publisher.clone();
     assert_matches!(
-        try_admit_merge(&smaller, &namespace_id, merge("merge", "merged")),
+        try_admit_merge(&smaller, merge("merge", "merged")),
         Err(CoreError::MergeTooLarge {
             bound: loonfs_core::MergeBound::MergeAllowance,
             estimated_bytes,
