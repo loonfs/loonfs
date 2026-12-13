@@ -1,27 +1,25 @@
-//! Forks a namespace: the fork reads the source's head and publishes its
-//! manifest 1 with the status `initializing`, built from the source's
-//! manifest, folds the source's WAL tail into its own manifest 2, writes its
-//! fork point snapshot, its member entry, and its fork snapshot on the
-//! source, and then publishes its active manifest. The source publishes
-//! nothing. A later fork call with the same request finishes a fork that
-//! stopped before its active manifest, and no segment or content object of
-//! the source is copied.
+//! Forks a namespace from a snapshot of it: the fork publishes its manifest 1
+//! with the status `initializing`, built from the snapshot's manifest, writes
+//! its fork point snapshot, its member entry, and its fork snapshot on the
+//! source, and then publishes its active manifest. A fork of the source's
+//! head into a free target is built from a snapshot of the head that the
+//! caller takes first. A later fork call with the same request finishes a
+//! fork that stopped before its active manifest while the snapshot that
+//! manifest 1 records lives, and never finishes a fork that older code made
+//! by folding the source's WAL tail into it. No segment or content object of the source is copied.
 
-use crate::commit::publish_view::WriterPosition;
-use crate::engine::{Administrator, NamespaceEngine, Writable};
+use crate::engine::{Administrator, NamespaceEngine, RuntimeReadContext, Writable};
 use crate::error::{CoreError, Result};
-use crate::limits::{MAX_CONTENTION_ATTEMPTS, OPERATION_SNAPSHOT_TTL_MS};
-use crate::manifest::fold::ManifestProjection;
 use crate::manifest::load_namespace_manifest_envelope;
 use crate::manifest::publish::ExistingNamespace;
-use crate::manifest::ForkPointTail;
 use crate::merge::merge_start;
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::control::NewestManifest;
 use crate::namespace::held::Held;
+use crate::namespace::state::NamespaceReadState;
 use crate::namespace::store::NamespaceStore;
-use crate::snapshot::ensure_live;
 use crate::snapshot::record::write_snapshot_record;
+use crate::snapshot::{ensure_live, ensure_record_live, VerifiedSnapshot};
 use crate::time::{Observation, OperationClock};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::{ForkBasis, RebasedFrom, SnapshotOwner, SnapshotPayload};
@@ -38,114 +36,83 @@ struct Rebase<'a> {
     fork_point_seq: CommitSeq,
 }
 
-/// The state that a fork starts from.
+/// A fork of a namespace's head, with the state that the caller found at the
+/// fork's target.
+///
+/// A free target comes with the snapshot of the head that the fork is built
+/// from, and an initializing target's manifest 1 records the snapshot that
+/// the fork finishes from.
 #[allow(
     clippy::large_enum_variant,
-    reason = "one value per fork call, borrowed until the call ends: indirection would buy an allocation and save nothing"
+    reason = "one value per fork call: indirection would buy an allocation and save nothing"
 )]
-enum ForkAt<'a> {
-    /// This namespace's head. `held` is the position of this namespace's
-    /// writer session that the caller has, which the first read of the
-    /// head starts from, and without one the read is a discovery. A rebase's
-    /// new fork records `rebase`.
+#[derive(Debug)]
+pub enum ForkHead {
+    /// A fork into `target` from `snapshot`, a snapshot of the head that the
+    /// caller took and verified (see
+    /// [`NamespaceEngine::create_verified_snapshot`]).
+    ///
+    /// The caller guarantees that `snapshot` is a temporary snapshot that it
+    /// took for this fork, expiring `OPERATION_SNAPSHOT_TTL_MS` after a time
+    /// no later than its creation: the fork's protection from a collection
+    /// assumes that lifetime, and the call reads neither the snapshot's
+    /// record nor its manifest again before it writes manifest 1. The runtime
+    /// is the only caller. The fork panics before its first write when
+    /// `snapshot` is a snapshot of another namespace.
+    Start {
+        target: FreeTarget,
+        snapshot: VerifiedSnapshot,
+    },
+    /// The fork into `target` that an earlier call started, finished from
+    /// the snapshot that its manifest 1 records, so the caller takes no
+    /// snapshot.
+    Finish(InitializingTarget),
+}
+
+/// A fork call's request: a fork of this namespace's head, which a rebase's
+/// new fork makes with `rebase`, or a fork of the unexpired user snapshot
+/// `snapshot_id` of this namespace.
+enum ForkRequest<'a> {
     Head {
-        held: Option<WriterPosition>,
+        head: &'a ForkHead,
         rebase: Option<Rebase<'a>>,
     },
-    /// An unexpired snapshot of this namespace.
-    Snapshot(&'a SnapshotId),
+    Snapshot {
+        target: &'a ForkTarget,
+        snapshot_id: &'a SnapshotId,
+    },
 }
 
-impl ForkAt<'_> {
-    fn rebase(&self) -> Option<Rebase<'_>> {
+impl<'a> ForkRequest<'a> {
+    fn rebase(&self) -> Option<Rebase<'a>> {
         match self {
             Self::Head { rebase, .. } => *rebase,
-            Self::Snapshot(_) => None,
+            Self::Snapshot { .. } => None,
         }
     }
-}
 
-/// How a fork of a namespace's head ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[allow(
-    clippy::large_enum_variant,
-    reason = "one value per fork call, which the caller matches right away: a box would buy an allocation and save nothing"
-)]
-pub enum ForkOutcome {
-    /// The fork is active, with this state.
-    Created(NamespaceMetadata),
-    /// A commit in the WAL tail that the fork read is older than
-    /// [`MAX_TAIL_COMMIT_AGE_MS`](crate::limits::MAX_TAIL_COMMIT_AGE_MS), so
-    /// the fork wrote nothing. The caller folds the source and forks again
-    /// ([format spec](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#92-forking-a-namespace)).
-    SourceTailTooOld,
-}
-
-impl ForkOutcome {
-    /// Returns the fork's state, or `None` when the source's tail was too old
-    /// for the fork to fold.
-    pub fn created(self) -> Option<NamespaceMetadata> {
-        match self {
-            Self::Created(created) => Some(created),
-            Self::SourceTailTooOld => None,
-        }
-    }
-}
-
-/// The time by which a fork that folds the source's WAL tail has to have
-/// written everything, which the garbage collection timing argument reserves
-/// for the content that the fork takes from the tail
-/// ([format spec](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#92-forking-a-namespace)).
-pub(crate) enum ForkDeadline {
-    /// The fork folds a tail, and writes nothing at or after `ends_at_ms`,
-    /// which is `OPERATION_SNAPSHOT_TTL_MS` after the temporary snapshot
-    /// `snapshot_id` was created. An extension of the snapshot doesn't move
-    /// the deadline, because the snapshot's creation time can't change.
-    Tail {
-        snapshot_id: SnapshotId,
-        ends_at_ms: u64,
-    },
-    /// The fork folds no tail, so only the publication budget bounds it.
-    NoTail,
-}
-
-impl ForkDeadline {
-    /// Returns the deadline of the fork whose fork basis is `fork_basis`, and
-    /// which is built from `snapshot`, the snapshot that the fork basis
+    /// Returns the target's ID, and for a free target, the snapshot that the
+    /// new fork is built from. An initializing target has no such snapshot,
+    /// because the call finishes the fork from the one that manifest 1
     /// records.
-    ///
-    /// The fork folds a tail when its fork point is above the head of the
-    /// source manifest. Only a fork of the head can, so `snapshot` is then
-    /// the temporary snapshot, whose creation time is the first call's start.
-    fn new(fork_basis: &ForkBasis, snapshot: &SnapshotPayload) -> Self {
-        assert_eq!(
-            fork_basis.forked_from_snapshot_id, snapshot.snapshot_id,
-            "a fork's deadline runs from the snapshot that its fork basis records"
-        );
-        if fork_basis.fork_point_seq > fork_basis.manifest.head_seq {
-            Self::Tail {
-                snapshot_id: snapshot.snapshot_id.clone(),
-                ends_at_ms: snapshot
-                    .created_at_ms
-                    .saturating_add(OPERATION_SNAPSHOT_TTL_MS),
+    fn target(&self) -> (&'a NamespaceId, Option<BuiltFrom<'a>>) {
+        match *self {
+            Self::Head {
+                head: ForkHead::Start { target, snapshot },
+                ..
+            } => (&target.0, Some(BuiltFrom::Head(snapshot))),
+            Self::Head {
+                head: ForkHead::Finish(target),
+                ..
             }
-        } else {
-            Self::NoTail
-        }
-    }
-
-    /// Returns `snapshot_not_found` for the temporary snapshot once `clock`
-    /// reads the deadline of a fork that folds a tail, or later, the same
-    /// outcome as after the temporary snapshot ended.
-    pub(crate) fn ensure_before(&self, clock: &OperationClock) -> Result<()> {
-        match self {
-            Self::Tail {
+            | Self::Snapshot {
+                target: ForkTarget::Initializing(target),
+                ..
+            } => (&target.0, None),
+            Self::Snapshot {
+                target: ForkTarget::Free(target),
                 snapshot_id,
-                ends_at_ms,
-            } if clock.now_ms() >= *ends_at_ms => Err(CoreError::SnapshotNotFound {
-                snapshot_id: snapshot_id.clone(),
-            }),
-            Self::Tail { .. } | Self::NoTail => Ok(()),
+            } => (&target.0, Some(BuiltFrom::Snapshot(snapshot_id))),
         }
     }
 }
@@ -162,21 +129,35 @@ impl ForkDeadline {
 /// again after its publication budget starts, because the budget that protects
 /// its fork snapshot has to start before the fork reads the target.
 #[derive(Clone, Debug)]
-pub struct ForkTarget {
-    namespace_id: NamespaceId,
-    /// Whether the target was initializing when the caller found it, rather
-    /// than free.
-    initializing: bool,
+pub enum ForkTarget {
+    /// The ID had no manifest when the caller found it.
+    Free(FreeTarget),
+    /// The ID's newest manifest was initializing when the caller found it.
+    Initializing(InitializingTarget),
+}
+
+/// A fork's target that had no manifest when the caller found it.
+#[derive(Clone, Debug)]
+pub struct FreeTarget(NamespaceId);
+
+/// A fork's target whose newest manifest was initializing when the caller
+/// found it.
+#[derive(Clone, Debug)]
+pub struct InitializingTarget(NamespaceId);
+
+/// The snapshot that a new fork is built from.
+enum BuiltFrom<'a> {
+    /// A snapshot of the head that the caller took and verified.
+    Head(&'a VerifiedSnapshot),
+    /// An unexpired user snapshot.
+    Snapshot(&'a SnapshotId),
 }
 
 /// A fork whose manifest 1 this call published.
-struct StartedFork<'a, S: ObjectStore> {
+struct StartedFork {
     manifest_1: Held<LoadedManifest>,
     /// The source's newest manifest as the call read it.
     source: Held<LoadedManifest>,
-    /// The source's head, when the fork folds its WAL tail into manifest 2.
-    head: Option<ManifestProjection<'a, S>>,
-    deadline: ForkDeadline,
 }
 
 impl<S: ObjectStore> NamespaceEngine<S, Writable> {
@@ -191,41 +172,38 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     pub async fn find_fork_target(&self, new_namespace_id: &NamespaceId) -> Result<ForkTarget> {
         let target = self.namespace.with_namespace(new_namespace_id.clone());
         let observed = Observation::now(Arc::clone(&self.namespace.timer));
-        let initializing = match target.find_existing_namespace(observed).await? {
-            None => false,
-            Some(ExistingNamespace::Initializing(_)) => true,
-            Some(ExistingNamespace::Active) => {
-                return Err(CoreError::NamespaceExists {
-                    namespace_id: new_namespace_id.clone(),
-                })
+        let id = new_namespace_id.clone();
+        match target.find_existing_namespace(observed).await? {
+            None => Ok(ForkTarget::Free(FreeTarget(id))),
+            Some(ExistingNamespace::Initializing(_)) => {
+                Ok(ForkTarget::Initializing(InitializingTarget(id)))
             }
-        };
-        Ok(ForkTarget {
-            namespace_id: new_namespace_id.clone(),
-            initializing,
-        })
+            Some(ExistingNamespace::Active) => Err(CoreError::NamespaceExists { namespace_id: id }),
+        }
     }
 
-    /// Creates a new namespace at this namespace's head, whose first read
-    /// starts from `held`, the position of this namespace's writer session,
-    /// or from a discovery when `held` is `None`.
+    /// Creates a new namespace at this namespace's head, as `head` says: into
+    /// a free target from a snapshot of the head that the caller took and
+    /// verified, or into an initializing target from the snapshot that the
+    /// target's manifest 1 records.
     ///
     /// The fork shares immutable file bytes but gets its own metadata
     /// history, and this namespace publishes nothing. Returns the target's
-    /// state after its active manifest, or
-    /// [`ForkOutcome::SourceTailTooOld`] when the fork has to wait for a fold
-    /// of this namespace. `administrator` proves the caller administers this
-    /// namespace, because forking it is only for the administrator.
+    /// state after its active manifest. `administrator` proves the caller
+    /// administers this namespace, because forking it is only for the
+    /// administrator.
     pub async fn fork_namespace(
         &self,
         administrator: &Administrator,
-        target: ForkTarget,
+        head: ForkHead,
         actor_id: &loonfs_types::ActorId,
-        held: Option<WriterPosition>,
-    ) -> Result<ForkOutcome> {
+    ) -> Result<NamespaceMetadata> {
         administrator.assert_for(&self.namespace.namespace_id);
-        self.install_fork(target, actor_id, ForkAt::Head { held, rebase: None })
-            .await
+        let request = ForkRequest::Head {
+            head: &head,
+            rebase: None,
+        };
+        self.install_fork(request, actor_id).await
     }
 
     /// Creates a new namespace at the unexpired snapshot `snapshot_id`, as
@@ -238,11 +216,11 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
         snapshot_id: &SnapshotId,
     ) -> Result<NamespaceMetadata> {
         administrator.assert_for(&self.namespace.namespace_id);
-        Ok(self
-            .install_fork(target, actor_id, ForkAt::Snapshot(snapshot_id))
-            .await?
-            .created()
-            .expect("a fork of a user snapshot reads no WAL tail, so no tail is too old"))
+        let request = ForkRequest::Snapshot {
+            target: &target,
+            snapshot_id,
+        };
+        self.install_fork(request, actor_id).await
     }
 
     /// Creates a new namespace at this namespace's head for a rebase of
@@ -252,33 +230,33 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     ///
     /// The new fork's fork basis records `rebased_from`, with the fork
     /// sequence that the fork's next merge into this namespace would start
-    /// after, read from the head that the new fork starts from. A fork point
-    /// below the retention floor of that head returns
-    /// `below_retention_floor`, and the call then creates no namespace. It
-    /// takes the proof that [`Self::fork_namespace`] takes.
+    /// after, read from the manifest of the snapshot of the head that the new
+    /// fork starts from. A fork point below the retention floor of that
+    /// manifest returns `below_retention_floor`, and the call then creates no
+    /// namespace. It takes the proof and the head that
+    /// [`Self::fork_namespace`] takes.
     pub async fn fork_namespace_for_rebase(
         &self,
         administrator: &Administrator,
-        target: ForkTarget,
+        head: ForkHead,
         actor_id: &loonfs_types::ActorId,
         source_namespace_id: &NamespaceId,
         fork_point_seq: CommitSeq,
-        held: Option<WriterPosition>,
-    ) -> Result<ForkOutcome> {
+    ) -> Result<NamespaceMetadata> {
         administrator.assert_for(&self.namespace.namespace_id);
         let rebase = Rebase {
             source_namespace_id,
             fork_point_seq,
         };
-        let at = ForkAt::Head {
-            held,
+        let request = ForkRequest::Head {
+            head: &head,
             rebase: Some(rebase),
         };
-        self.install_fork(target, actor_id, at).await
+        self.install_fork(request, actor_id).await
     }
 
-    /// Forks this namespace into `target`, or finishes a fork into it that
-    /// stopped before its active manifest
+    /// Forks this namespace as `request` says, or finishes a fork into the
+    /// request's target that stopped before its active manifest
     /// ([format spec](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#92-forking-a-namespace)).
     ///
     /// 1. The caller finds the newest manifest of the target's ID with
@@ -288,86 +266,57 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     ///    target's newest manifest again after its publication budget starts,
     ///    and finishes the fork (see [`Self::finish_initializing_fork`]).
     /// 2. Takes the snapshot that the fork is built from: the user snapshot
-    ///    that `at` identifies, or a temporary snapshot of the manifest of
-    ///    this namespace's head, without a fold, which expires
-    ///    `OPERATION_SNAPSHOT_TTL_MS` after the call starts. The fork point
-    ///    is the head. When a commit in the WAL tail that the call read is
-    ///    older than `MAX_TAIL_COMMIT_AGE_MS`, the call writes nothing and
-    ///    returns [`ForkOutcome::SourceTailTooOld`] (see
-    ///    [`Self::snapshot_head`]).
+    ///    that `at` identifies, or the snapshot of this namespace's head that
+    ///    the caller took, which has to be unexpired when the call's clock
+    ///    starts. The fork point is the snapshot's head.
     /// 3. For a rebase, checks the fork point against the retention floor of
-    ///    the head.
+    ///    the snapshot's manifest.
     /// 4. Publishes manifest 1 with the status `initializing`, whose fork
     ///    basis records the fork point, the snapshot of step 2, and generated
     ///    IDs for the fork snapshot and the fork point snapshot. When another
     ///    call's manifest 1 put succeeded first, the call finds the target
     ///    again and continues as step 1 describes.
-    /// 5. When the head's WAL tail has commits, publishes manifest 2, which
-    ///    folds the tail (see [`NamespaceStore::publish_fork_point_manifest`]).
-    /// 6. Writes the fork point snapshot, the fork's member entry, and the
-    ///    fork snapshot on this namespace, checks this namespace and the
-    ///    snapshot of step 2, and publishes the active manifest (see
-    ///    [`Self::finish_fork`]).
-    ///
-    /// For a fork that folds the source's WAL tail, each write after step 2
-    /// first checks that `OPERATION_SNAPSHOT_TTL_MS` hasn't passed since the
-    /// temporary snapshot was created, and a call that's later writes nothing
-    /// more and returns `snapshot_not_found` (see [`ForkDeadline`]).
+    /// 5. Writes the fork point snapshot on manifest 1, the fork's member
+    ///    entry, and the fork snapshot on this namespace, checks this
+    ///    namespace and the snapshot of step 2, and publishes the active
+    ///    manifest (see [`Self::finish_fork`]).
     ///
     /// The source's collection keeps every fork snapshot, the target's
     /// collection keeps its fork point snapshot, and the target's retirement
     /// deletes both. The call never deletes a snapshot.
     async fn install_fork(
         &self,
-        target: ForkTarget,
+        request: ForkRequest<'_>,
         actor_id: &loonfs_types::ActorId,
-        at: ForkAt<'_>,
-    ) -> Result<ForkOutcome> {
+    ) -> Result<NamespaceMetadata> {
         let clock = self.namespace.start_clock();
-        let new_namespace_id = &target.namespace_id;
+        let (new_namespace_id, built_from) = request.target();
         let target_store = self.namespace.with_namespace(new_namespace_id.clone());
-        let newest = if target.initializing {
-            load_initializing_target(&target_store, &clock).await?
-        } else {
-            match self
-                .publish_fork_manifest_1(&target_store, actor_id, &at, &clock)
+        let newest = match built_from {
+            None => load_initializing_target(&target_store, &clock).await?,
+            Some(built_from) => match self
+                .publish_fork_manifest_1(
+                    &target_store,
+                    actor_id,
+                    built_from,
+                    request.rebase(),
+                    &clock,
+                )
                 .await
             {
-                Ok(None) => return Ok(ForkOutcome::SourceTailTooOld),
-                Ok(Some(started)) => {
-                    let newest = match &started.head {
-                        Some(head) => {
-                            target_store
-                                .publish_fork_point_manifest(
-                                    started.manifest_1,
-                                    &ForkPointTail::from_projection(head),
-                                    &started.deadline,
-                                    &clock,
-                                )
-                                .await?
-                        }
-                        None => started.manifest_1,
-                    };
+                Ok(started) => {
                     return self
-                        .finish_fork(
-                            &target_store,
-                            newest,
-                            started.source,
-                            &started.deadline,
-                            &clock,
-                        )
-                        .await
-                        .map(ForkOutcome::Created);
+                        .finish_fork(&target_store, started.manifest_1, started.source, &clock)
+                        .await;
                 }
                 Err(CoreError::NamespaceExists { .. }) => {
                     load_initializing_target(&target_store, &clock).await?
                 }
                 Err(error) => return Err(error),
-            }
+            },
         };
-        self.finish_initializing_fork(&target_store, newest, &at, &clock)
+        self.finish_initializing_fork(&target_store, newest, &request, &clock)
             .await
-            .map(ForkOutcome::Created)
     }
 
     /// Finishes the fork into `target`, whose newest manifest `newest` is
@@ -375,88 +324,61 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     /// ([format spec](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#finishing-an-initializing-namespace)).
     ///
     /// The call returns `namespace_exists` when the fork basis doesn't match
-    /// the request. It then checks that this namespace is active and that the
-    /// snapshot that the fork was built from hasn't ended, and, for a fork
-    /// that folds the source's WAL tail, that `OPERATION_SNAPSHOT_TTL_MS`
-    /// hasn't passed since that snapshot was created. It writes nothing for a deleted source or a
-    /// snapshot that ended. When `newest` is
-    /// manifest 1 and the fork point is above its head, the fork point
-    /// snapshot is on manifest 2, so the call folds the source's WAL tail
-    /// again, from the source's WAL objects, and publishes manifest 2. That
-    /// manifest 2 is the one that the first call published or would have
-    /// published.
+    /// the request, or when the fork point is above the head of the source
+    /// manifest that the fork basis records, as in a fork from older code
+    /// that stopped before its active manifest, which is deleted and forked
+    /// again. It then checks that this namespace is active and that the
+    /// snapshot that the fork was built from hasn't ended, and returns
+    /// `namespace_deleted` or `snapshot_not_found` otherwise. It writes
+    /// nothing in each of these cases. So a half-made fork can be finished
+    /// while the snapshot that its manifest 1 records lives.
     async fn finish_initializing_fork(
         &self,
         target: &NamespaceStore<&S>,
         newest: Held<LoadedManifest>,
-        at: &ForkAt<'_>,
+        request: &ForkRequest<'_>,
         clock: &OperationClock,
     ) -> Result<NamespaceMetadata> {
-        let fork_basis = self
-            .ensure_fork_request_matches(newest.manifest().payload(), at)?
-            .clone();
+        let fork_basis = self.ensure_fork_request_matches(newest.manifest().payload(), request)?;
+        if fork_basis.fork_point_seq > fork_basis.manifest.head_seq {
+            return Err(CoreError::NamespaceExists {
+                namespace_id: target.namespace_id().clone(),
+            });
+        }
+        let forked_from_snapshot_id = fork_basis.forked_from_snapshot_id.clone();
         let source = self.namespace.load_current_basis(clock.origin()).await?;
         // The call that wrote manifest 1 found the snapshot of step 2 live
         // after it started, and the budget of the fork snapshot write runs
         // from that observation. This call made no such observation, so it
         // checks that this namespace is active and reads the snapshot before
-        // its writes, and writes nothing for a deleted source or a snapshot
-        // that ended. The snapshot's record stores its creation time, from
-        // which the deadline of a fork that folds a tail runs.
-        let snapshot = self
-            .namespace
-            .load_snapshot_fork_basis(&fork_basis.forked_from_snapshot_id, &source, clock)
+        // its writes.
+        self.namespace
+            .load_snapshot_fork_basis(&forked_from_snapshot_id, &source, clock)
             .await?;
-        let deadline = ForkDeadline::new(&fork_basis, &snapshot);
-        let newest = if newest.manifest().payload().manifest_no == ManifestNo(1)
-            && fork_basis.fork_point_seq > newest.manifest().payload().head_seq
-        {
-            let tail = self
-                .namespace
-                .load_fork_point_tail(&fork_basis, source.manifest().payload().writer_epoch)
-                .await?;
-            target
-                .publish_fork_point_manifest(newest, &tail, &deadline, clock)
-                .await?
-        } else {
-            newest
-        };
-        self.finish_fork(target, newest, source, &deadline, clock)
-            .await
+        self.finish_fork(target, newest, source, clock).await
     }
 
-    /// Writes the fork point snapshot on `newest`, the fork's manifest at its
-    /// fork point, the member entry, and the fork snapshot on this namespace
-    /// that `newest` records, and publishes the active manifest. `source` is
-    /// a manifest of this namespace that the call read, from which the checks
-    /// after the fork snapshot start. Each write first checks `deadline`.
+    /// Writes the fork point snapshot on `newest`, the fork's manifest 1, the
+    /// member entry, and the fork snapshot on this namespace that `newest`
+    /// records, and publishes the active manifest. `source` is a manifest of
+    /// this namespace that the call read, from which the checks after the
+    /// fork snapshot start.
     ///
     /// When another call already made the fork active, the function returns
-    /// the state of the newest manifest that this call found, and installs no
-    /// cached head (see
+    /// the state of the active manifest that this call found, and installs
+    /// no cached head (see
     /// [`NamespaceStore::publish_active_manifest`]).
     async fn finish_fork(
         &self,
         target: &NamespaceStore<&S>,
         newest: Held<LoadedManifest>,
         source: Held<LoadedManifest>,
-        deadline: &ForkDeadline,
         clock: &OperationClock,
     ) -> Result<NamespaceMetadata> {
         let payload = newest.manifest().payload();
-        if payload.status.is_active() {
-            return crate::namespace::status::created_namespace(payload);
-        }
-        deadline.ensure_before(clock)?;
         target.write_fork_point_snapshot(&newest, clock).await?;
-        deadline.ensure_before(clock)?;
         target.write_member_entry(&payload.pool_id, clock).await?;
-        // The check after the fork snapshot's put checks `deadline` last, so it
-        // is also the check before the active manifest.
-        if let Err(error) = self
-            .write_fork_snapshot(payload, source, deadline, clock)
-            .await
-        {
+        if let Err(error) = self.write_fork_snapshot(payload, source, clock).await {
             // Another call that finished the fork may have used the same fork
             // snapshot, so the call deletes nothing.
             return match target.find_newest_manifest(clock.origin()).await {
@@ -475,39 +397,44 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     /// Takes the snapshot that a new fork is built from, and publishes the
     /// fork's manifest 1 (steps 2 to 4 of [`Self::install_fork`]).
     ///
-    /// Returns manifest 1, this namespace's newest manifest as the call read
-    /// it, the head whose WAL tail the fork folds, and the fork's deadline, or
-    /// `namespace_exists` when another call's manifest 1 won the put. Returns
-    /// `None`, and writes nothing, when the head's WAL tail has a commit older
-    /// than `MAX_TAIL_COMMIT_AGE_MS`.
+    /// Returns manifest 1 and this namespace's newest manifest as the call
+    /// read it, or `namespace_exists` when another call's manifest 1 won the
+    /// put.
     async fn publish_fork_manifest_1(
         &self,
         target: &NamespaceStore<&S>,
         actor_id: &loonfs_types::ActorId,
-        at: &ForkAt<'_>,
+        built_from: BuiltFrom<'_>,
+        rebase: Option<Rebase<'_>>,
         clock: &OperationClock,
-    ) -> Result<Option<StartedFork<'_, S>>> {
-        let (built_from, source, head) = match at {
-            ForkAt::Head { held, .. } => {
-                let Some((built_from, source, head)) =
-                    self.snapshot_head(held.clone(), clock).await?
-                else {
-                    return Ok(None);
-                };
-                (built_from, source, Some(head))
+    ) -> Result<StartedFork> {
+        let (built_from, source) = match built_from {
+            BuiltFrom::Head(created) => {
+                assert_eq!(
+                    created.record().namespace_id,
+                    self.namespace.namespace_id,
+                    "a fork of a namespace's head is built from a snapshot of that namespace"
+                );
+                // The fork snapshot's budget runs from the clock's start, so
+                // the check that the snapshot of the head is unexpired at
+                // that start keeps the fork snapshot's write within the
+                // snapshot's lifetime and the budget of its creation, as a
+                // read of the record does for a user snapshot.
+                ensure_record_live(created.record(), clock.now_ms())?;
+                (created.record().clone(), created.verified().clone())
             }
-            ForkAt::Snapshot(snapshot_id) => {
+            BuiltFrom::Snapshot(snapshot_id) => {
                 let source = self.namespace.load_current_basis(clock.origin()).await?;
                 let built_from = self
                     .namespace
                     .load_snapshot_fork_basis(snapshot_id, &source, clock)
                     .await?;
-                (built_from, source, None)
+                (built_from, source)
             }
         };
-        let rebased_from = match (at.rebase(), &head) {
-            (Some(rebase), Some(head)) => Some(rebased_from(head, rebase).await?),
-            _ => None,
+        let rebased_from = match rebase {
+            Some(rebase) => Some(self.rebased_from(&source, rebase).await?),
+            None => None,
         };
         // A fork of the head, or of a user snapshot of the newest manifest,
         // copies the manifest that the call holds. A fork of an older user
@@ -530,25 +457,14 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
             &built_from.manifest(),
             &source_manifest,
         )?;
-        // Only a head whose tail has commits has a manifest 2, which folds the
-        // tail. A tail of fences changes nothing that the fork keeps, so the
-        // fork point is the source manifest's head.
-        let head = head.filter(|head| head.head().seq > built_from.head_seq);
         let fork_basis = ForkBasis {
             manifest: built_from.manifest(),
-            fork_point_seq: head
-                .as_ref()
-                .map_or(built_from.head_seq, |head| head.head().seq),
+            fork_point_seq: built_from.head_seq,
             source_snapshot_id: SnapshotId::generate(built_from.snapshot_id.manifest_no()),
             forked_from_snapshot_id: built_from.snapshot_id.clone(),
-            fork_point_snapshot_id: SnapshotId::generate(ManifestNo(if head.is_some() {
-                2
-            } else {
-                1
-            })),
+            fork_point_snapshot_id: SnapshotId::generate(ManifestNo(1)),
             rebased_from,
         };
-        let deadline = ForkDeadline::new(&fork_basis, &built_from);
         let manifest_1 = NamespaceManifestPayload::initial_fork(
             target.namespace_id.clone(),
             clock.request_at_ms(),
@@ -556,79 +472,43 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
             fork_basis,
             source_manifest.payload(),
         );
-        deadline.ensure_before(clock)?;
         let manifest_1 = target.publish_first_manifest(manifest_1, clock).await?;
-        Ok(Some(StartedFork {
-            manifest_1,
-            source,
-            head,
-            deadline,
-        }))
+        Ok(StartedFork { manifest_1, source })
     }
 
-    /// Reads this namespace's head, starting from `held`, and takes the
-    /// temporary snapshot that a fork of the head is built from on the
-    /// manifest that the head was read above, without a fold (format spec,
-    /// "Creating and verifying a snapshot").
+    /// Returns the `rebased_from` of a rebase's new fork that starts from
+    /// `source`, the manifest of the snapshot that the new fork is built
+    /// from, with the fork sequence that the next merge of `rebase`'s fork
+    /// into this namespace starts after (see [`merge_start`]), or
+    /// `below_retention_floor` when the fork point is below the retention
+    /// floor of `source`, or `invalid_request` when a rebase's new fork
+    /// already merged the fork's work into this namespace.
     ///
-    /// Returns the snapshot record, this namespace's newest manifest with the
-    /// manifest boundary that the snapshot's verification read, and the head.
-    /// When a newer manifest became current before the verification, the call
-    /// reads the head again with a discovery, up to
-    /// `MAX_CONTENTION_ATTEMPTS` times, and then returns `store_contention`.
-    ///
-    /// Each read of the head is checked before the snapshot is written: when
-    /// a commit in its WAL tail is older than `MAX_TAIL_COMMIT_AGE_MS` at the
-    /// time that the call started, the call writes nothing and returns `None`,
-    /// and the caller folds this namespace first. The check runs on the tail
-    /// that the fork folds, whichever read found it, and not on the position
-    /// `held` that the read started from.
-    async fn snapshot_head(
+    /// The new fork's state at its fork point is `source`, so the floor check
+    /// and the merge index read describe exactly the history that the new
+    /// fork inherits.
+    async fn rebased_from(
         &self,
-        mut held: Option<WriterPosition>,
-        clock: &OperationClock,
-    ) -> Result<
-        Option<(
-            SnapshotPayload,
-            Held<LoadedManifest>,
-            ManifestProjection<'_, S>,
-        )>,
-    > {
-        let expires_at_ms = clock
-            .request_at_ms()
-            .saturating_add(OPERATION_SNAPSHOT_TTL_MS);
-        for _ in 0..MAX_CONTENTION_ATTEMPTS {
-            let head = self
-                .namespace
-                .load_head_projection(held.take(), clock)
-                .await?;
-            if head
-                .tail_state
-                .has_commit_older_than_max_age(head.head().seq, clock.request_at_ms())
-            {
-                return Ok(None);
-            }
-            match self
-                .namespace
-                .create_verified_snapshot_record(
-                    None,
-                    Some(expires_at_ms),
-                    &head.manifest_segments.loaded_manifest(),
-                    head.basis.boundary().clone(),
-                    clock,
-                )
-                .await
-            {
-                Ok((record, basis)) => return Ok(Some((record, basis, head))),
-                Err(CoreError::HeadMoved(_)) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(CoreError::HeadMoved(format!(
-            "a newer manifest of namespace `{}` became current before each of \
-             {MAX_CONTENTION_ATTEMPTS} temporary snapshots was verified",
-            self.namespace.namespace_id
-        )))
+        source: &Held<LoadedManifest>,
+        rebase: Rebase<'_>,
+    ) -> Result<RebasedFrom> {
+        let head = source.with_head(NamespaceReadState::from(source.manifest().payload()));
+        let view = self
+            .namespace
+            .load_metadata_view(&RuntimeReadContext::new(&head, None)?)
+            .await?;
+        let resume_after_seq = merge_start(
+            &view.metadata_view(),
+            view.head(),
+            rebase.source_namespace_id,
+            rebase.fork_point_seq,
+        )
+        .await??
+        .after_seq;
+        Ok(RebasedFrom {
+            source_namespace_id: rebase.source_namespace_id.clone(),
+            resume_after_seq,
+        })
     }
 
     /// Checks that `manifest`, the newest manifest of an initializing
@@ -636,18 +516,18 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     /// returns its fork basis, or `namespace_exists` otherwise.
     ///
     /// The request matches when the manifest records this namespace as the
-    /// source, the snapshot that `at` identifies (any snapshot for a fork of
+    /// source, the snapshot that `request` identifies (any snapshot for a fork of
     /// the head), and the same rebased fork. The creator and the creation
     /// time aren't compared.
     fn ensure_fork_request_matches<'m>(
         &self,
         manifest: &'m NamespaceManifestPayload,
-        at: &ForkAt<'_>,
+        request: &ForkRequest<'_>,
     ) -> Result<&'m ForkBasis> {
         let fork_basis = manifest.fork_basis.as_ref().filter(|fork_basis| {
-            let same_snapshot = match at {
-                ForkAt::Head { .. } => true,
-                ForkAt::Snapshot(snapshot_id) => {
+            let same_snapshot = match request {
+                ForkRequest::Head { .. } => true,
+                ForkRequest::Snapshot { snapshot_id, .. } => {
                     fork_basis.forked_from_snapshot_id == **snapshot_id
                 }
             };
@@ -657,7 +537,7 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
                 .map(|rebased_from| &rebased_from.source_namespace_id);
             fork_basis.manifest.owner_namespace_id == self.namespace.namespace_id
                 && same_snapshot
-                && rebased_fork == at.rebase().map(|rebase| rebase.source_namespace_id)
+                && rebased_fork == request.rebase().map(|rebase| rebase.source_namespace_id)
         });
         fork_basis.ok_or_else(|| CoreError::NamespaceExists {
             namespace_id: manifest.namespace_id.clone(),
@@ -673,8 +553,7 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
     /// snapshot the fork was built from still keeps the source manifest: that
     /// record is deleted no earlier than the grace window after the snapshot
     /// ends, and the grace window is at least the publication completion
-    /// bound. A call that stalled past its budget writes nothing. The write
-    /// and the check after it also check `deadline`.
+    /// bound. A call that stalled past its budget writes nothing.
     ///
     /// The check finds this namespace's newest manifest from `source`, the
     /// manifest that the call holds, with a HEAD request for the successor
@@ -685,14 +564,12 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
         &self,
         fork: &NamespaceManifestPayload,
         source: Held<LoadedManifest>,
-        deadline: &ForkDeadline,
         clock: &OperationClock,
     ) -> Result<()> {
         let fork_basis = fork
             .fork_basis
             .as_ref()
             .expect("a fork's manifest records its fork basis");
-        deadline.ensure_before(clock)?;
         write_snapshot_record(
             &self.namespace.store,
             &SnapshotPayload {
@@ -715,7 +592,7 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
         self.namespace
             .load_snapshot_fork_basis(&fork_basis.forked_from_snapshot_id, &source, clock)
             .await?;
-        deadline.ensure_before(clock)
+        Ok(())
     }
 }
 
@@ -740,34 +617,6 @@ async fn load_initializing_target<S: ObjectStore>(
             target.namespace_id()
         ))),
     }
-}
-
-/// Returns the `rebased_from` of a rebase's new fork that starts from `head`,
-/// with the fork sequence that the next merge of `rebase`'s fork into the
-/// namespace of `head` starts after (see [`merge_start`]), or
-/// `below_retention_floor` when the fork point is below the retention floor
-/// of `head`, or `invalid_request` when a rebase's new fork already merged
-/// the fork's work into that namespace.
-///
-/// The new fork's state at its fork point is `head`, so the floor check and
-/// the merge index read describe exactly the history that the new fork
-/// inherits.
-async fn rebased_from<S: ObjectStore + ?Sized>(
-    head: &ManifestProjection<'_, S>,
-    rebase: Rebase<'_>,
-) -> Result<RebasedFrom> {
-    let resume_after_seq = merge_start(
-        &head.metadata_view(),
-        head.head(),
-        rebase.source_namespace_id,
-        rebase.fork_point_seq,
-    )
-    .await??
-    .after_seq;
-    Ok(RebasedFrom {
-        source_namespace_id: rebase.source_namespace_id.clone(),
-        resume_after_seq,
-    })
 }
 
 impl<S: ObjectStore> NamespaceStore<S> {
@@ -797,11 +646,15 @@ impl<S: ObjectStore> NamespaceStore<S> {
             .fork_basis
             .as_ref()
             .expect("a fork's manifest records its fork basis");
-        assert_eq!(
-            fork_basis.fork_point_snapshot_id.manifest_no(),
-            payload.manifest_no,
-            "the fork point snapshot is on the fork's manifest at the fork point"
-        );
+        // Every fork that a call finishes records its fork point snapshot on
+        // manifest 1, its newest manifest: a call refuses the forks from
+        // older code that record it on manifest 2 before it writes.
+        if fork_basis.fork_point_snapshot_id.manifest_no() != payload.manifest_no {
+            return Err(CoreError::NamespaceCorrupt(format!(
+                "the fork point snapshot of fork `{}` isn't on its manifest {}",
+                self.namespace_id, payload.manifest_no
+            )));
+        }
         let manifest = newest.manifest().manifest();
         write_snapshot_record(
             &self.store,

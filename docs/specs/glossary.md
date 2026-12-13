@@ -171,7 +171,7 @@ Any content object of a chain other than the chain's "whole object" (`content/{c
 
 ### Piece
 
-A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to [inline extents](#inline-extent) or to content objects before publishing a manifest covering that WAL object. Validation of a copy or a restore that keeps its source's reference (one whose source's resolved location has an object extent, or whose source is over the inline threshold), merge planning, and forking a source with a WAL tail can also materialize another member's pieces into extents so they don't wait for that member's fold. Any other copy or restore includes the source's bytes as a new piece, which is what the commit's WAL object stores. The commit queue charges every copy or restore the inline threshold before planning, whichever way it goes.
+A range of file bytes stored inside a WAL object (either a complete inline file or appended bytes). Folds write pieces to [inline extents](#inline-extent) or to content objects before publishing a manifest covering that WAL object. Validation of a copy or a restore that keeps its source's reference (one whose source's resolved location has an object extent, or whose source is over the inline threshold), and merge planning can also materialize another member's pieces into extents so they don't wait for that member's fold. Any other copy or restore includes the source's bytes as a new piece, which is what the commit's WAL object stores. The commit queue charges every copy or restore the inline threshold before planning, whichever way it goes.
 
 ### Inline content
 
@@ -233,7 +233,7 @@ Writing committed records from the WAL tail into new metadata segments and publi
 
 ### Fold age
 
-A setting, in milliseconds, of how old the oldest unfolded commit of a [WAL tail](#wal-tail) can be before a [fold](#fold) of the tail is due, whatever the tail's size. It's measured from the commit's `committed_at_ms`, so a tail below the fold thresholds is folded even while its writer keeps committing. For example, with the default of 15 minutes, a writer that commits every 10 minutes has its commits at 0 and 10 minutes folded at 15 minutes. The fold age always applies, and it has to be below `MAX_TAIL_COMMIT_AGE_MS` (11 hours and 45 minutes), the age at which a fork or a merge folds a tail first. A tail without a commit (a tail of fences alone) never comes due by age. See [Recovery material and maintenance policy](format.md#73-recovery-material-and-maintenance-policy).
+A setting, in milliseconds, of how old the oldest unfolded commit of a [WAL tail](#wal-tail) can be before a [fold](#fold) of the tail is due, whatever the tail's size. It's measured from the commit's `committed_at_ms`, so a tail below the fold thresholds is folded even while its writer keeps committing. For example, with the default of 15 minutes, a writer that commits every 10 minutes has its commits at 0 and 10 minutes folded at 15 minutes. The fold age always applies, and it has to be below `MAX_TAIL_COMMIT_AGE_MS` (11 hours and 45 minutes), the age at which a merge folds its fork's tail first. A tail without a commit (a tail of fences alone) never comes due by age. See [Recovery material and maintenance policy](format.md#73-recovery-material-and-maintenance-policy).
 
 ### Compaction
 
@@ -289,7 +289,7 @@ The maintenance snapshot inventory lists both kinds. See [Snapshots](format.md#8
 
 ### Fork
 
-A new namespace created as a zero-copy clone of another namespace at a point in history. A fork joins its source's [pool](#pool), writes an `initializing` manifest 1, folds any source WAL tail into an initializing manifest of its own (folding the source first only if a tail commit exceeds `MAX_TAIL_COMMIT_AGE_MS`), installs its fork snapshots and pool [member entry](#member-entry), and publishes its `active` manifest. Later commits stay separate unless applied via [merge](#merge). See [Forking a namespace](format.md#92-forking-a-namespace).
+A new namespace created as a zero-copy clone of another namespace at a point in history. A fork starts from a user snapshot of its source: one that the caller names, or a temporary snapshot of the source's head, which folds the source's WAL tail first when the tail has a commit. It joins its source's [pool](#pool), writes an `initializing` manifest 1 at that snapshot's head, installs its fork snapshots and pool [member entry](#member-entry), and publishes its `active` manifest. Later commits stay separate unless applied via [merge](#merge). See [Forking a namespace](format.md#92-forking-a-namespace).
 
 ### Source
 
@@ -301,7 +301,11 @@ The namespace that a [merge](#merge) or a [rebase](#rebase)'s replay commit comm
 
 ### Fork point
 
-The source sequence at which a fork was created (`fork_basis.fork_point_seq`), including the source's WAL tail for live-head forks or the snapshot's folded head for snapshot forks. The fork's initial retention floor, fork point snapshot, and first merge or rebase all start at this sequence.
+The source sequence at which a fork was created (`fork_basis.fork_point_seq`): the folded head of the snapshot that the fork started from, a temporary snapshot of the source's head for a live-head fork. A fork that older code made from the source's WAL tail has a fork point above that head. The fork's active manifest raises its retention floor to the fork point, its fork point snapshot keeps its state at the fork point, and its first merge or rebase starts after it.
+
+### Fork basis
+
+The field of a fork's manifests (`fork_basis`) that records where the fork came from: the source manifest that it was built from, the [fork point](#fork-point), the user snapshot that it started from, the IDs of its two fork snapshots, and for a [rebase](#rebase)'s new fork, the fork whose commits the rebase replays. Every manifest of the fork copies it. See [Forking a namespace](format.md#92-forking-a-namespace).
 
 ### Pool
 

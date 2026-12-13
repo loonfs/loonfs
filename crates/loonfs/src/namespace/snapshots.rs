@@ -3,16 +3,18 @@
 use super::lifecycle::AdministratorRead;
 use crate::pagers::SnapshotsPager;
 use crate::publisher::WalTailState;
+use crate::runtime_core::RuntimeCore;
 use crate::trace::{self, operation_span};
 use crate::{
     CoreError, CreateSnapshotOptions, DeleteSnapshotResponse, Error, ListSnapshotsResponse,
     Namespace, Result, Snapshot, Writable,
 };
+use loonfs_core::control::{Held, LoadedManifest};
 use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
 use loonfs_core::RuntimeReadContext;
 use loonfs_core::SnapshotPageCursor;
-use loonfs_types::PageRequest;
-use loonfs_types::SnapshotId;
+use loonfs_core::{NamespaceWriterEngine, VerifiedSnapshot};
+use loonfs_types::{NamespaceId, PageRequest, SnapshotId};
 use std::num::NonZeroU64;
 
 /// Returns the expiry of a snapshot whose lifetime of `ttl_ms` starts at
@@ -120,53 +122,68 @@ impl<M: crate::Mode> Namespace<M> {
                 let expires_at_ms = options
                     .ttl_ms
                     .map(|ttl_ms| expires_at_ms(self.core.now_ms(), ttl_ms));
-                let store = self.core.namespace_store(&self.namespace_id);
-                let engine = self.core.reader_engine(&self.namespace_id);
-                let mut attempts = 1;
-                loop {
-                    // One read permit covers the load and the check of the
-                    // subject's rights, which reads metadata at the same
-                    // head. The permit goes before the record is written.
-                    let (anchor, administrator) = {
-                        let _permit = self.core.read_permit().await;
-                        let anchor = store.load_live_read_anchor(self.core.observation()).await?;
-                        let administrator = match engine.find_administrator_without_read() {
-                            Some(administrator) => Ok(administrator),
-                            None => {
-                                let head = RuntimeReadContext::new(&anchor.held_basis(), None)?;
-                                engine.verify_administrator(&head).await
-                            }
-                        };
-                        (anchor, administrator)
-                    };
-                    let created = match administrator {
-                        Ok(_) if WalTailState::from(&anchor).has_commit() => return Ok(None),
-                        Ok(administrator) => {
-                            engine
-                                .create_snapshot(
-                                    &administrator,
-                                    options.name.clone(),
-                                    expires_at_ms,
-                                    anchor.held().clone(),
-                                )
-                                .await
-                        }
-                        Err(error) => Err(error),
-                    };
-                    match created {
-                        Err(CoreError::HeadMoved(_) | CoreError::ManifestReplaced { .. })
-                            if attempts < MAX_CONTENTION_ATTEMPTS =>
-                        {
-                            attempts += 1;
-                            self.core
-                                .invalidate_namespace_read_cache(&self.namespace_id);
-                        }
-                        created => return Ok(Some(created?)),
-                    }
-                }
+                let created = self
+                    .create_verified_snapshot_if_folded(options.name.clone(), expires_at_ms)
+                    .await?;
+                Ok(created.map(|created| created.snapshot()))
             },
         )
         .await
+    }
+
+    /// Creates a snapshot with the label `name` that expires at
+    /// `expires_at_ms`, as [`Self::create_snapshot_if_folded_with_options`]
+    /// does, and returns it with the newest manifest and the manifest
+    /// boundary that its verification read.
+    pub(crate) async fn create_verified_snapshot_if_folded(
+        &self,
+        name: Option<String>,
+        expires_at_ms: Option<u64>,
+    ) -> Result<Option<VerifiedSnapshot>> {
+        let store = self.core.namespace_store(&self.namespace_id);
+        let engine = self.core.reader_engine(&self.namespace_id);
+        let mut attempts = 1;
+        loop {
+            // One read permit covers the load and the check of the subject's
+            // rights, which reads metadata at the same head. The permit goes
+            // before the record is written.
+            let (anchor, administrator) = {
+                let _permit = self.core.read_permit().await;
+                let anchor = store.load_live_read_anchor(self.core.observation()).await?;
+                let administrator = match engine.find_administrator_without_read() {
+                    Some(administrator) => Ok(administrator),
+                    None => {
+                        let head = RuntimeReadContext::new(&anchor.held_basis(), None)?;
+                        engine.verify_administrator(&head).await
+                    }
+                };
+                (anchor, administrator)
+            };
+            let created = match administrator {
+                Ok(_) if WalTailState::from(&anchor).has_commit() => return Ok(None),
+                Ok(administrator) => {
+                    engine
+                        .create_verified_snapshot_for(
+                            &administrator,
+                            name.clone(),
+                            expires_at_ms,
+                            anchor.held().clone(),
+                        )
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match created {
+                Err(CoreError::HeadMoved(_) | CoreError::ManifestReplaced { .. })
+                    if attempts < MAX_CONTENTION_ATTEMPTS =>
+                {
+                    attempts += 1;
+                    self.core
+                        .invalidate_namespace_read_cache(&self.namespace_id);
+                }
+                created => return Ok(Some(created?)),
+            }
+        }
     }
 
     /// Moves an unexpired snapshot's expiry to `ttl_ms` from now. The expiry
@@ -283,33 +300,110 @@ impl Namespace<Writable> {
                 // This check refuses a subject that isn't the administrator
                 // before the session folds or claims for the snapshot.
                 self.administrator().await?;
-                self.session()
+                let created = self
+                    .session()
                     .admit()?
                     .snapshot_after_fold(|basis| {
-                        let engine = self.engine();
-                        async move {
-                            // The fold covers commits that arrived after the
-                            // check above, so each attempt checks the
-                            // subject's rights again, at the manifest that
-                            // it captures. The attempt keeps the session's
-                            // publication lane, so it takes no read permit:
-                            // a read that settles its position waits for the
-                            // lane with its permit.
-                            let administrator =
-                                engine.verify_administrator_at_manifest(&basis).await?;
-                            engine
-                                .create_snapshot(
-                                    &administrator,
-                                    options.name.clone(),
-                                    expires_at_ms,
-                                    basis,
-                                )
-                                .await
-                        }
+                        administered_snapshot(
+                            self.engine(),
+                            options.name.clone(),
+                            expires_at_ms,
+                            basis,
+                        )
                     })
-                    .await
+                    .await?;
+                Ok(created.snapshot())
             },
         )
         .await
+    }
+}
+
+/// Checks that `engine`'s subject administers the namespace at `basis`, the
+/// manifest that the snapshot captures, and creates the snapshot of `basis`
+/// with the label `name` that expires at `expires_at_ms`. A subject that a
+/// commit under `basis` replaced as administrator is refused with
+/// `forbidden`, and no record is written.
+///
+/// A snapshot that a writer session takes after its fold checks the
+/// subject's rights this way, because the fold covers commits that arrived
+/// after the caller's first check. The snapshot keeps the session's
+/// publication lane, so the check takes no read permit: a read that settles
+/// its position waits for the lane with its permit.
+async fn administered_snapshot(
+    engine: NamespaceWriterEngine<crate::SharedObjectStore>,
+    name: Option<String>,
+    expires_at_ms: Option<u64>,
+    basis: Held<LoadedManifest>,
+) -> loonfs_core::Result<VerifiedSnapshot> {
+    let administrator = engine.verify_administrator_at_manifest(&basis).await?;
+    engine
+        .create_verified_snapshot_for(&administrator, name, expires_at_ms, basis)
+        .await
+}
+
+impl Writable {
+    /// Folds `namespace_id`'s WAL tail as the namespace's writer session in
+    /// `core`'s runtime, and takes an unnamed snapshot that expires at
+    /// `expires_at_ms` of the manifest that covers the tail, for a merge's
+    /// snapshot of its fork. Returns the snapshot with the newest manifest
+    /// and the manifest boundary that its verification read. The snapshot
+    /// makes no administrator check (see
+    /// [`NamespaceWriterEngine::create_verified_snapshot`]).
+    ///
+    /// The open of the session claims the namespace when this runtime isn't
+    /// its writer, and fails with the session's `writer_fenced` when this
+    /// runtime's session of the namespace is fenced (see
+    /// [`PublisherRegistry::open_session_for_fold`](crate::publisher::PublisherRegistry::open_session_for_fold)).
+    /// The fold is the namespace's one fold path, so when the session is
+    /// already folding, the fold waits for that fold instead of folding the
+    /// same tail, and the record's put and its verification are one item of
+    /// the session's publication lane (see
+    /// [`AdmittedMaintenance::snapshot_after_fold`](crate::publisher::AdmittedMaintenance::snapshot_after_fold)).
+    pub(crate) async fn snapshot_after_fold(
+        &self,
+        core: &RuntimeCore,
+        namespace_id: &NamespaceId,
+        expires_at_ms: u64,
+    ) -> Result<VerifiedSnapshot> {
+        let session = self.publisher.open_session_for_fold(namespace_id).await?;
+        let created = session
+            .admit()?
+            .snapshot_after_fold(|manifest| {
+                let engine = core.writer_engine(&self.writer.writer_id, namespace_id);
+                async move {
+                    engine
+                        .create_verified_snapshot(None, Some(expires_at_ms), manifest)
+                        .await
+                }
+            })
+            .await?;
+        Ok(created)
+    }
+
+    /// Takes the snapshot as [`Self::snapshot_after_fold`] does, for a
+    /// fork's snapshot of its source's head, and checks that the runtime's
+    /// subject administers the namespace at the manifest that the snapshot
+    /// captures, as a user snapshot does (see
+    /// [`Namespace::<Writable>::create_snapshot_with_options`](Namespace::create_snapshot_with_options)).
+    pub(crate) async fn administered_snapshot_after_fold(
+        &self,
+        core: &RuntimeCore,
+        namespace_id: &NamespaceId,
+        expires_at_ms: u64,
+    ) -> Result<VerifiedSnapshot> {
+        let session = self.publisher.open_session_for_fold(namespace_id).await?;
+        let created = session
+            .admit()?
+            .snapshot_after_fold(|manifest| {
+                administered_snapshot(
+                    core.writer_engine(&self.writer.writer_id, namespace_id),
+                    None,
+                    Some(expires_at_ms),
+                    manifest,
+                )
+            })
+            .await?;
+        Ok(created)
     }
 }

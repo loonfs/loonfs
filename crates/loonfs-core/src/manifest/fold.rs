@@ -17,7 +17,9 @@ use crate::segment::runs::flatten_manifest_segments;
 use crate::segment::scan::VerifiedMetadataSegments;
 use crate::segment::KeptBy;
 use crate::storage::tail_content::{assemble_tail_content, fold_chain_content, ContentWrites};
-use crate::time::{Observation, OperationClock};
+#[cfg(test)]
+use crate::time::Observation;
+use crate::time::OperationClock;
 use crate::wal::ProjectedWalTail;
 use futures::{stream, TryStreamExt};
 use loonfs_objectstore::ObjectStore;
@@ -56,28 +58,18 @@ pub struct FoldWalResponse {
 }
 
 impl<S: ObjectStore> NamespaceStore<S> {
-    async fn load_fold_projection(
-        &self,
-        observed: Observation,
-    ) -> Result<ManifestProjection<'_, S>> {
-        self.load_manifest_projection(observed)
-            .instrument(crate::phase_span!(crate::Phase::ScanNamespaceState))
-            .await
-    }
-
     /// Writes the pending pieces of each chain in the projection's tail into
     /// the chain's layout row or to a content object under the pool's
     /// prefix, under the rule of [`fold_chain_content`] with this runtime's
     /// inline threshold, and returns the layout row of each chain that it
     /// wrote, which records the chain's creator.
-    pub(super) async fn fold_tail_content(
+    async fn fold_tail_content(
         &self,
         projection: &ManifestProjection<'_, S>,
     ) -> Result<HashMap<ContentId, ContentLayoutRecord>> {
         let tail = projection.tail_state.as_ref();
         // Each layout records the chain's creator, which is this namespace
-        // for every chain in its own tail, and the source for a chain in the
-        // source's tail that a fork folds.
+        // for every chain in its own tail.
         let head = projection.head();
         let assembled = tail
             .contents()
@@ -279,27 +271,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
         .await
     }
 
-    /// Returns the manifest and the WAL tail of this namespace's head:
-    /// `held`, a writer session's position, whatever its age, or what a
-    /// discovery finds when `held` is `None` or its manifest is missing from
-    /// the store and at or below the manifest boundary (see
-    /// `load_held_manifest`). A fork reads its source's head here, and
-    /// publishes nothing on the source.
-    pub(crate) async fn load_head_projection(
-        &self,
-        held: Option<WriterPosition>,
-        clock: &OperationClock,
-    ) -> Result<ManifestProjection<'_, S>> {
-        let held = match held {
-            Some(held) => self.load_position_projection(held).await?,
-            None => None,
-        };
-        match held {
-            Some(projection) => Ok(projection),
-            None => self.load_fold_projection(clock.observe()).await,
-        }
-    }
-
     /// Returns the manifest and the WAL tail of `held`, a writer session's
     /// position, or `None` when its manifest is missing from the store and
     /// at or below the manifest boundary (see `load_held_manifest`).
@@ -323,6 +294,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         }))
     }
 
+    #[cfg(test)]
     pub(super) async fn load_manifest_projection(
         &self,
         observed: Observation,
@@ -335,27 +307,6 @@ impl<S: ObjectStore> NamespaceStore<S> {
             manifest_segments: loaded_basis.segments,
             tail_state,
         })
-    }
-
-    /// Returns the manifest after `projection`'s manifest that folds the
-    /// projection's tail, whose content objects `layouts` describe, after it
-    /// writes the tail's segments.
-    pub(super) async fn build_namespace_manifest_for_projection(
-        &self,
-        projection: &ManifestProjection<'_, S>,
-        layouts: &HashMap<ContentId, ContentLayoutRecord>,
-    ) -> Result<NamespaceManifestPayload> {
-        let writes = FoldWrites {
-            started_folded_wal_no: projection
-                .manifest_segments
-                .manifest()
-                .payload()
-                .folded_wal_no,
-            head: projection.head().clone(),
-            tail_activity: projection.tail_state.activity(),
-            run: self.write_fold_run(projection, layouts).await?,
-        };
-        fold_payload(projection.manifest_segments.manifest().payload(), &writes)
     }
 
     /// Writes the segments of `projection`'s tail as the fold's new run: the

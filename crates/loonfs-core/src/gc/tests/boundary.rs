@@ -354,12 +354,16 @@ async fn deleted_fork<S: ObjectStore>(
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(target)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(target)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -491,18 +495,22 @@ async fn every_request_to_a_retired_namespace_returns_namespace_deleted() {
     let setup = context(1_000);
     let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &setup);
     fixture.create().await.expect("create the source");
-    let held = fixture.fold_before_fork().await.expect("fold the WAL tail");
-    fixture
-        .engine()
-        .fork_namespace(
-            &crate::test_support::administrator(&fixture.engine()),
+    let head = fixture
+        .fork_head(
             fixture
                 .engine()
                 .find_fork_target(&target)
                 .await
                 .expect("find the fork target"),
+        )
+        .await
+        .expect("snapshot the head");
+    fixture
+        .engine()
+        .fork_namespace(
+            &crate::test_support::administrator(&fixture.engine()),
+            head,
             &loonfs_test_support::test_actor(),
-            held,
         )
         .await
         .expect("fork");

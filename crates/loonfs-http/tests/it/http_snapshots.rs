@@ -367,9 +367,14 @@ async fn http_user_and_maintenance_snapshot_listings_list_the_same_snapshot() {
         .position(|snapshot| snapshot.name.is_none())
         .expect("the fork's temporary snapshot is listed");
     let temporary = snapshots.remove(temporary);
-    assert_eq!(
-        temporary.expires_at_ms,
-        Some(temporary.created_at_ms + loonfs_core::limits::OPERATION_SNAPSHOT_TTL_MS)
+    // The fork sets the expiry before the snapshot's creation reads its
+    // clock, so the snapshot lives at most `OPERATION_SNAPSHOT_TTL_MS`.
+    let lifetime = temporary.expires_at_ms.expect("an expiry") - temporary.created_at_ms;
+    assert!(
+        (loonfs_core::limits::OPERATION_SNAPSHOT_TTL_MS - 10_000
+            ..=loonfs_core::limits::OPERATION_SNAPSHOT_TTL_MS)
+            .contains(&lifetime),
+        "{lifetime}"
     );
     snapshots.sort_by(|left, right| left.name.cmp(&right.name));
     assert_eq!(snapshots, vec![expiring, unexpiring]);

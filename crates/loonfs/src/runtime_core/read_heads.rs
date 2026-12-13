@@ -15,13 +15,13 @@ use crate::{Consistency, CoreError, NamespaceId, SnapshotId};
 use crate::{Error, Result};
 use loonfs_core::cache::{CachedHead, ProjectedWalTail, WalTailCacheKey};
 use loonfs_core::control::{
-    project_anchor_tail, Held, LoadedManifest, NamespaceReadAnchor, ReadBasis, SnapshotReadBasis,
+    project_anchor_tail, Held, NamespaceReadAnchor, ReadBasis, SnapshotReadBasis,
 };
 use loonfs_core::limits::READ_REVALIDATION_BOUND_MS;
 use loonfs_core::time::Observation;
 use loonfs_core::Phase;
-use loonfs_core::{MetadataProjectionLoadError, RuntimeReadContext};
-use loonfs_types::format::control::{NamespaceStatus, SnapshotPayload};
+use loonfs_core::{MetadataProjectionLoadError, RuntimeReadContext, VerifiedSnapshot};
+use loonfs_types::format::control::NamespaceStatus;
 use std::sync::Arc;
 use tracing::Instrument;
 
@@ -319,20 +319,19 @@ impl RuntimeCore {
     }
 
     /// Pins the metadata view of the snapshot `created`, which this runtime
-    /// wrote on the namespace, from the record in memory.
+    /// wrote on the namespace and verified, from the record in memory.
     ///
-    /// `verified` is the newest manifest, with the check that the snapshot's
-    /// verification made after the record write. That check confirms the
-    /// position of the namespace's writer session for the live head, as a
-    /// `strong` read would. Without a position that the check confirms, the
-    /// live head is confirmed as a `strong` read confirms it.
+    /// The newest manifest that the snapshot's verification read after the
+    /// record write confirms the position of the namespace's writer session
+    /// for the live head, as a `strong` read would. Without a position that
+    /// the check confirms, the live head is confirmed as a `strong` read
+    /// confirms it.
     pub(crate) async fn pinned_read_at_created_snapshot(
         &self,
         namespace_id: &NamespaceId,
-        created: &SnapshotPayload,
-        verified: &Held<LoadedManifest>,
+        created: &VerifiedSnapshot,
     ) -> Result<PinnedRead> {
-        let checked_position = self.record_writer_position_check(namespace_id, verified);
+        let checked_position = self.record_writer_position_check(namespace_id, created.verified());
         let live = match checked_position {
             Some(position) => {
                 self.inner.instruments.read_head(ReadHeadSource::Position);
@@ -345,7 +344,7 @@ impl RuntimeCore {
         };
         let basis = self
             .namespace_store(namespace_id)
-            .load_created_snapshot_read_basis(live.read_basis().head(), created.clone())
+            .load_created_snapshot_read_basis(live.read_basis().head(), created.record().clone())
             .await
             .map_err(Error::from)?;
         Ok(self.pinned_read_at_basis(namespace_id, basis, live))

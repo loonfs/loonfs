@@ -56,32 +56,18 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// Publishes the tombstone of a namespace whose newest manifest, `current`,
     /// is initializing, as the next manifest, without a writer session: the
     /// namespace has no writer and no WAL objects, so there is nothing to fence
-    /// or fold. The tombstone competes with manifest 2 for one number, so the
-    /// namespace becomes deleted or active, never both, and the caller returns
-    /// a result that depends on the manifest that won a lost put (see
+    /// or fold. The tombstone competes with the activation for one number, so
+    /// the namespace becomes deleted or active, never both, and the caller
+    /// returns a result that depends on the manifest that won a lost put (see
     /// [`Self::publish_over_initializing`]).
-    ///
-    /// The request's expected head in `options` is compared with the head of
-    /// every manifest that a tombstone is built on (`current`, and a fork's
-    /// manifest 2 that won the first put), so a head that moved returns
-    /// `stale_head` without that tombstone's put.
     pub(crate) async fn tombstone_initializing_namespace(
         &self,
         current: Held<LoadedManifest>,
-        options: DeleteNamespaceOptions,
         clock: &OperationClock,
     ) -> Result<ManifestPublicationOutcome> {
         let deleted_at_ms = clock.request_at_ms();
-        self.publish_over_initializing(current, clock, |payload| match options.expected_head_seq {
-            Some(expected) if expected != payload.head_seq => {
-                Err(CoreError::StaleHeadPrecondition {
-                    expected,
-                    actual: payload.head_seq,
-                })
-            }
-            _ => Ok(payload.tombstone(deleted_at_ms)),
-        })
-        .await
+        self.publish_over_initializing(current, clock, |payload| payload.tombstone(deleted_at_ms))
+            .await
     }
 }
 
@@ -111,21 +97,23 @@ impl<S: ObjectStore> NamespaceStore<S> {
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Deletes the namespace whose newest manifest is `initializing` (from
     /// [`NamespaceStore::find_initializing_manifest`]), and returns `None`
-    /// when that manifest isn't initializing, or when the newest manifest
-    /// after a lost put is active, so that the caller deletes the namespace
-    /// through its writer session (see
+    /// when that manifest isn't initializing, or when the manifest that
+    /// activates the namespace wins the tombstone's number, so that the
+    /// caller deletes the namespace through its writer session (see
     /// [`NamespaceCommitEngine::delete_namespace`](crate::publish::NamespaceCommitEngine::delete_namespace)).
+    /// When an initializing manifest wins the number, the call returns
+    /// `store_contention`, so that the same request sent again checks the
+    /// newer manifest.
     ///
     /// An initializing namespace has no writer and no WAL objects, so its
     /// deletion needs no writer session: it publishes the tombstone as the
     /// next manifest (see
-    /// [`NamespaceStore::tombstone_initializing_namespace`]), which compares
-    /// the request's expected head with the head of each manifest that a
-    /// tombstone is built on. `administrator` proves the caller administers
-    /// the namespace at the head of `initializing`, the manifest that the
-    /// caller first found (see [`Self::verify_deletion_administrator`]),
-    /// because deletion is only for the administrator. A tombstone built
-    /// again on a fork's manifest 2 uses that proof too.
+    /// [`NamespaceStore::tombstone_initializing_namespace`]), after it
+    /// checks the request's expected head against the initializing
+    /// manifest's head. `administrator` proves the caller administers the
+    /// namespace at that manifest (see
+    /// [`Self::verify_deletion_administrator`]), because deletion is only
+    /// for the administrator.
     pub async fn delete_initializing(
         &self,
         administrator: &Administrator,
@@ -141,8 +129,17 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             return Ok(None);
         }
         let clock = namespace.start_clock();
+        let head_seq = payload.head_seq;
+        if let Some(expected) = options.expected_head_seq {
+            if head_seq != expected {
+                return Err(CoreError::StaleHeadPrecondition {
+                    expected,
+                    actual: head_seq,
+                });
+            }
+        }
         let winner = match namespace
-            .tombstone_initializing_namespace(initializing, options, &clock)
+            .tombstone_initializing_namespace(initializing, &clock)
             .await?
         {
             ManifestPublicationOutcome::Published(tombstone) => {
@@ -158,8 +155,14 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             NamespaceStatus::Deleted { .. } => Err(CoreError::NamespaceDeleted {
                 namespace_id: namespace.namespace_id.clone(),
             }),
-            NamespaceStatus::Initializing {} => Err(CoreError::NamespaceCorrupt(format!(
-                "manifest {} of namespace `{}` is initializing after a fork's manifest 2",
+            // A fork from older code that stopped after its manifest 1 can
+            // still publish its initializing manifest 2, from a put that was
+            // delayed. The checks of this call were made at manifest 1, so it
+            // publishes nothing, and the same request sent again checks and
+            // deletes the namespace at manifest 2.
+            NamespaceStatus::Initializing {} => Err(CoreError::HeadMoved(format!(
+                "manifest {} of initializing namespace `{}` replaced the manifest that the \
+                 deletion checked",
                 winner.manifest_no(),
                 namespace.namespace_id
             ))),

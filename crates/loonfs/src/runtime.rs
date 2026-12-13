@@ -26,24 +26,23 @@
 //! `builder_with_store` only when the supplied store is safe to use from
 //! that Tokio runtime.
 
-use crate::publisher::{FoldWhen, NamespaceSession, PublisherRegistry};
+use crate::publisher::{NamespaceSession, PublisherRegistry, WalTailState};
 use crate::runtime_core::RuntimeCore;
-use crate::trace::{self, operation_span, phase_span};
+use crate::trace::{self, operation_span};
 use crate::{
     ActorId, CapabilityDocument, CreateNamespaceOptions, DeleteNamespaceOptions,
     DeleteNamespaceResponse, Error, ExecutionBudget, ForkNamespaceOptions, InlineContentPolicy,
     Maintenance, MetadataCache, Namespace, NamespaceId, Result, SharedObjectStore, StoreConfig,
 };
-use loonfs_core::control::{ForkOutcome, ForkTarget};
-use loonfs_core::publish::WriterPosition;
-use loonfs_core::{CoreError, NamespaceWriterEngine, Phase};
+use loonfs_core::control::{ForkHead, ForkTarget};
+use loonfs_core::limits::OPERATION_SNAPSHOT_TTL_MS;
+use loonfs_core::NamespaceWriterEngine;
 use loonfs_types::{
     u64_from_usize, Context, WriterId, FEATURE_COMMIT_INLINE_CONTENT, FEATURE_MERGES,
     LIMIT_COMMIT_MAX_INLINE_CONTENT_BYTES_PER_OPERATION,
 };
 use std::fmt;
 use std::sync::Arc;
-use tracing::Instrument;
 
 mod builder;
 mod namespace_list;
@@ -532,16 +531,14 @@ impl LoonFs<Writable> {
 
     /// Forks `source_namespace_id` into `new_namespace_id` at the selected current head or unexpired snapshot.
     ///
-    /// A fork of the current head folds the source's WAL tail into the fork's
-    /// own manifest, and the source publishes nothing, unless a commit in the
-    /// tail is older than
-    /// [`MAX_TAIL_COMMIT_AGE_MS`](loonfs_core::limits::MAX_TAIL_COMMIT_AGE_MS)
-    /// (11 hours and 45 minutes). The source is then folded first, and the
-    /// fork starts from the manifest that the fold published. The fork waits
-    /// for a fold permit from the runtime's execution budget whether or not
-    /// the source has a tail, and it reads the source's head from the
-    /// position of the source's writer session in this runtime, when there is
-    /// one. A fork of a snapshot never folds and takes no fold permit.
+    /// A fork of the current head into a free target first takes a snapshot
+    /// of the source's head, as a user snapshot of the head is taken, and
+    /// forks from it (see [`Self::fork_source_head`]). When the source's WAL
+    /// tail has a commit, the source's writer session in this runtime folds
+    /// the tail for the snapshot, and a runtime that isn't the source's
+    /// writer claims the source. A fork into an initializing target finishes
+    /// from the snapshot that the target's manifest 1 records, and a fork of
+    /// a snapshot never folds.
     pub async fn fork_namespace_with_options(
         &self,
         source_namespace_id: &NamespaceId,
@@ -557,27 +554,28 @@ impl LoonFs<Writable> {
                 let target = self
                     .find_fork_target(source_namespace_id, new_namespace_id)
                     .await?;
-                match options.snapshot_id.as_ref() {
-                    Some(snapshot_id) => {
-                        let result = self
-                            .engine(source_namespace_id)
-                            .fork_namespace_at_snapshot(administrator, target, actor, snapshot_id)
-                            .await
-                            .map_err(Error::from);
-                        self.finish_fork(source_namespace_id, result).await
-                    }
-                    None => {
-                        self.install_fork(source_namespace_id, |engine, held| {
-                            let target = target.clone();
-                            async move {
-                                engine
-                                    .fork_namespace(administrator, target, actor, held)
-                                    .await
-                            }
-                        })
+                let engine = self.engine(source_namespace_id);
+                let result = match options.snapshot_id.as_ref() {
+                    Some(snapshot_id) => engine
+                        .fork_namespace_at_snapshot(administrator, target, actor, snapshot_id)
                         .await
-                    }
-                }
+                        .map_err(Error::from),
+                    None => match self.fork_source_head(source_namespace_id, target).await {
+                        Ok(head) => engine
+                            .fork_namespace(administrator, head, actor)
+                            .await
+                            .map_err(Error::from),
+                        Err(error) => Err(error),
+                    },
+                };
+                // The fork wrote snapshot records on the source, which no
+                // view tracks, and a fold of the source for the fork's
+                // snapshot moved the source's views as every fold of its
+                // writer session does, so the source's views stay, as they
+                // do after a user snapshot. The fork installed its active
+                // manifest as the new namespace's cached head.
+                self.core
+                    .finish_namespace_mutation(source_namespace_id, result)
             },
         )
         .await
@@ -602,79 +600,57 @@ impl LoonFs<Writable> {
             .map_err(Error::from)
     }
 
-    /// Installs the fork of `source_namespace_id`'s current head that `fork`
-    /// makes with the source's engine, and keeps this runtime's views of the
-    /// source (see [`Self::finish_fork`]).
+    /// Returns the fork of `source_namespace_id`'s head into `target`, with
+    /// the snapshot of the head that the fork is built from (format spec,
+    /// "Forking a namespace").
     ///
-    /// The fork folds the source's WAL tail into its own manifest, so it
-    /// waits for a fold permit, and `fork` reads the source's head from the
-    /// position of the source's writer session in this runtime, when there is
-    /// one. When a commit in the tail that `fork` read is older than
-    /// [`MAX_TAIL_COMMIT_AGE_MS`](loonfs_core::limits::MAX_TAIL_COMMIT_AGE_MS),
-    /// `fork` writes nothing, and the call releases its permit, folds the
-    /// source as a writer session of the source in this runtime, which
-    /// claims the source when the session has no writer epoch, and runs
-    /// `fork` once more. The fold covers every commit of that tail, so a
-    /// second tail with such a commit returns `store_contention`. The fold
-    /// runs without the fork's permit, so the two folds never hold permits
-    /// at the same time.
-    pub(crate) async fn install_fork<Fork>(
+    /// For an initializing target, that's the snapshot that the target's
+    /// manifest 1 records, and the call takes no snapshot, claims nothing
+    /// and folds nothing. For a free target, the call takes an unnamed
+    /// snapshot that expires `OPERATION_SNAPSHOT_TTL_MS` after the call
+    /// starts, as a user snapshot of the head is taken, with the check that
+    /// the runtime's subject administers the source at the manifest that the
+    /// snapshot captures. When the source's WAL tail has a commit above its
+    /// manifest's head, the source's writer session in this runtime folds
+    /// the tail and takes the snapshot in its publication lane (see
+    /// [`Writable::administered_snapshot_after_fold`]), so a runtime that
+    /// isn't the source's writer claims the source. Otherwise the snapshot
+    /// is taken on the manifest that the call reads, without a session (see
+    /// [`Namespace::create_snapshot_if_folded_with_options`]). A runtime
+    /// whose writer session of the source has a position with a commit
+    /// folds without reading the source first. Either way, the fork is built
+    /// only from a snapshot whose verification the call completed.
+    pub(crate) async fn fork_source_head(
         &self,
         source_namespace_id: &NamespaceId,
-        fork: impl Fn(NamespaceWriterEngine<SharedObjectStore>, Option<WriterPosition>) -> Fork,
-    ) -> Result<crate::NamespaceMetadata>
-    where
-        Fork: std::future::Future<Output = loonfs_core::Result<ForkOutcome>>,
-    {
-        let fork_once = || async {
-            let _permit = self
-                .core
-                .fold_permit()
-                .instrument(phase_span!(
-                    self.core,
-                    Phase::WaitForFoldPermit,
-                    source_namespace_id
-                ))
-                .await;
-            let held = self.mode.publisher.current_position(source_namespace_id);
-            fork(self.engine(source_namespace_id), held).await
+        target: ForkTarget,
+    ) -> Result<ForkHead> {
+        let target = match target {
+            ForkTarget::Free(target) => target,
+            ForkTarget::Initializing(target) => return Ok(ForkHead::Finish(target)),
         };
-        let result = async {
-            if let ForkOutcome::Created(created) = fork_once().await? {
-                return Ok(created);
-            }
-            let source = self
-                .mode
-                .publisher
-                .open_session_for_fold(source_namespace_id)
-                .await?;
-            source.admit()?.fold(FoldWhen::Always).await?;
-            match fork_once().await? {
-                ForkOutcome::Created(created) => Ok(created),
-                ForkOutcome::SourceTailTooOld => Err(Error::from(CoreError::HeadMoved(format!(
-                    "the WAL tail of namespace `{source_namespace_id}` still had a commit older \
-                     than the max age after a fold"
-                )))),
+        let expires_at_ms = self.core.now_ms().saturating_add(OPERATION_SNAPSHOT_TTL_MS);
+        let position_has_commit = self
+            .mode
+            .publisher
+            .current_position(source_namespace_id)
+            .is_some_and(|position| WalTailState::from(&position).has_commit());
+        if !position_has_commit {
+            if let Some(created) = self
+                .namespace(source_namespace_id)
+                .create_verified_snapshot_if_folded(None, Some(expires_at_ms))
+                .await?
+            {
+                return Ok(ForkHead::Start {
+                    target,
+                    snapshot: created,
+                });
             }
         }
-        .await;
-        self.finish_fork(source_namespace_id, result).await
-    }
-
-    /// Moves this runtime's views of `source_namespace_id` past a fork whose
-    /// result is `result`.
-    async fn finish_fork(
-        &self,
-        source_namespace_id: &NamespaceId,
-        result: Result<crate::NamespaceMetadata>,
-    ) -> Result<crate::NamespaceMetadata> {
-        // The fork wrote snapshot records on the source, which no view
-        // tracks, and published nothing of the source. So the source's views
-        // stay, as they do after a user snapshot. The runtime's view of the
-        // new namespace is the active manifest that the fork published or
-        // found, which the fork installed as the new namespace's cached head.
-        self.core
-            .finish_namespace_mutation(source_namespace_id, result)
+        self.mode
+            .administered_snapshot_after_fold(&self.core, source_namespace_id, expires_at_ms)
+            .await
+            .map(|snapshot| ForkHead::Start { target, snapshot })
     }
 }
 
@@ -783,27 +759,26 @@ mod tests {
 
     /// Checks the exact requests of a fork of a namespace with a WAL tail in
     /// a writer runtime whose writer session has a fresh position on the
-    /// source. The source publishes nothing.
+    /// source.
     ///
     /// - The target: the fork finds the target's newest manifest once, with
     ///   a boundary read, a listing, and a second boundary read, and finds no
     ///   namespace.
-    /// - The source's head: the fork reads it from the session's position,
-    ///   which sends nothing.
-    /// - The temporary snapshot: a record put on the source's manifest 3,
+    /// - The source's head: the session's position has a commit, so the
+    ///   session folds the tail in its publication lane: a metadata segment
+    ///   under the source's prefix for each family that the commit touched,
+    ///   with the layout row of the tail's small file, which stores the
+    ///   file's bytes, so no content write, and the source's manifest 4, a
+    ///   put and a boundary read.
+    /// - The temporary snapshot: a record put on the source's manifest 4,
     ///   verified with a successor HEAD on the source and a boundary read.
     /// - Manifest 1: a put and a boundary read.
-    /// - The fold of the source's tail into the fork: a metadata segment
-    ///   under the fork's prefix for each family that the commit touched,
-    ///   with the layout row of the tail's small file, which stores the
-    ///   file's bytes, so no content write, and manifest 2, a put and a
-    ///   boundary read.
-    /// - The fork point snapshot: a record put on the fork's manifest 2.
+    /// - The fork point snapshot: a record put on the fork's manifest 1.
     /// - The member entry: one put.
     /// - The fork snapshot: a record put on the source, and the check after
     ///   it, a successor HEAD and a boundary read to find the source active,
     ///   and a read of the temporary snapshot's record to find it live.
-    /// - The active manifest 3: a put and a boundary read.
+    /// - The active manifest 2: a put and a boundary read.
     #[tokio::test]
     async fn a_fork_with_a_fresh_position_sends_these_requests_in_order() {
         let source = source_with_a_tail().await;
@@ -818,27 +793,27 @@ mod tests {
                 "get source-fork Boundary",
                 "list namespaces/source-fork/manifests/",
                 "get source-fork Boundary",
+                "put source MetadataSegment",
+                "put source MetadataSegment",
+                "put source MetadataSegment",
+                "put source MetadataSegment",
+                "put source MetadataSegment",
+                "put source MetadataSegment",
+                "put source MetadataSegment",
+                "put source MetadataManifest 00000000000000000004",
+                "get source Boundary",
                 "put source Snapshot",
-                "head source MetadataManifest 00000000000000000004",
+                "head source MetadataManifest 00000000000000000005",
                 "get source Boundary",
                 "put source-fork MetadataManifest 00000000000000000001",
-                "get source-fork Boundary",
-                "put source-fork MetadataSegment",
-                "put source-fork MetadataSegment",
-                "put source-fork MetadataSegment",
-                "put source-fork MetadataSegment",
-                "put source-fork MetadataSegment",
-                "put source-fork MetadataSegment",
-                "put source-fork MetadataSegment",
-                "put source-fork MetadataManifest 00000000000000000002",
                 "get source-fork Boundary",
                 "put source-fork Snapshot",
                 "put pool PoolMember",
                 "put source Snapshot",
-                "head source MetadataManifest 00000000000000000004",
+                "head source MetadataManifest 00000000000000000005",
                 "get source Boundary",
                 "get source Snapshot",
-                "put source-fork MetadataManifest 00000000000000000003",
+                "put source-fork MetadataManifest 00000000000000000002",
                 "get source-fork Boundary",
             ]
         );
@@ -850,16 +825,14 @@ mod tests {
     /// - The target: a boundary read, a listing, and a second boundary read,
     ///   as in `a_fork_with_a_fresh_position_sends_these_requests_in_order`.
     /// - The source's head: the runtime has no writer session on the source,
-    ///   so core's fork reads the source with a discovery, which finds the
-    ///   newest manifest from the boundary (a boundary read, a listing, the
-    ///   manifest, and a second boundary read), reads the WAL object after the
-    ///   folded one, which finds the tail empty, and checks the manifest with
-    ///   a successor HEAD and a boundary read. The check of the tail's age
-    ///   reads that head and sends no request.
-    /// - The temporary snapshot and manifest 1, as with a fresh position.
-    /// - The tail is empty, so the fork has no manifest 2, and the fork point
-    ///   snapshot is a record put on the fork's manifest 1.
-    /// - The member entry, the fork snapshot and its check, and the active
+    ///   so the snapshot of the head reads the source with a discovery, which
+    ///   finds the newest manifest from the boundary (a boundary read, a
+    ///   listing, the manifest, and a second boundary read), reads the WAL
+    ///   object after the folded one, which finds the tail without a commit,
+    ///   and checks the manifest with a successor HEAD and a boundary read.
+    ///   The tail has nothing to fold, so the snapshot takes no session.
+    /// - The temporary snapshot, manifest 1, the fork point snapshot, the
+    ///   member entry, the fork snapshot and its check, and the active
     ///   manifest 2, as with a fresh position.
     #[tokio::test]
     async fn a_fork_with_nothing_cached_sends_these_requests_in_order() {

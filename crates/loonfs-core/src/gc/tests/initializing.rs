@@ -134,11 +134,7 @@ async fn a_deleted_namespaces_fork_point_snapshot_on_a_missing_manifest_is_left_
     };
     let deleted_at_ms = 1_000 + GC_GRACE_WINDOW_MS;
     namespace
-        .tombstone_initializing_namespace(
-            found.clone(),
-            Default::default(),
-            &context(deleted_at_ms).clock(),
-        )
+        .tombstone_initializing_namespace(found.clone(), &context(deleted_at_ms).clock())
         .await
         .expect("delete the target");
     let aged = MetadataMapStore::aged(

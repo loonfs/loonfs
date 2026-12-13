@@ -370,14 +370,19 @@ impl Namespace<Writable> {
     ///
     /// When the fork's tail has a commit older than
     /// [`MAX_TAIL_COMMIT_AGE_MS`](loonfs_core::limits::MAX_TAIL_COMMIT_AGE_MS),
-    /// the call folds the fork instead (see
-    /// [`Self::snapshot_after_fork_fold`]).
+    /// the call folds the fork instead, takes the snapshot of the manifest
+    /// that covers its tail (see [`Writable::snapshot_after_fold`]), and reads
+    /// the fork through the snapshot, so the merge's range ends at the fork's
+    /// folded head. The read starts from the snapshot record in memory, and
+    /// the snapshot's verification after the record write is the check of
+    /// the fork's position that the read's live head needs (see
+    /// [`RuntimeCore::pinned_read_at_created_snapshot`](crate::runtime_core::RuntimeCore::pinned_read_at_created_snapshot)).
     pub(super) async fn snapshot_fork(
         &self,
         fork_id: &NamespaceId,
         prepared_at_ms: u64,
     ) -> Result<PinnedRead> {
-        let expires_at_ms = Some(prepared_at_ms + OPERATION_SNAPSHOT_TTL_MS);
+        let expires_at_ms = prepared_at_ms + OPERATION_SNAPSHOT_TTL_MS;
         let engine = self
             .core
             .writer_engine(&self.mode.writer.writer_id, fork_id);
@@ -395,10 +400,17 @@ impl Namespace<Writable> {
                 })
                 .await?;
             if folds {
-                return self.snapshot_after_fork_fold(fork_id, expires_at_ms).await;
+                let created = self
+                    .mode
+                    .snapshot_after_fold(&self.core, fork_id, expires_at_ms)
+                    .await?;
+                return self
+                    .core
+                    .pinned_read_at_created_snapshot(fork_id, &created)
+                    .await;
             }
             match engine
-                .create_verified_snapshot_of_view(expires_at_ms, &fork.context)
+                .create_verified_snapshot_of_view(Some(expires_at_ms), &fork.context)
                 .await
             {
                 Err(CoreError::HeadMoved(_)) if attempts < MAX_CONTENTION_ATTEMPTS => {
@@ -412,43 +424,6 @@ impl Namespace<Writable> {
                 }
             }
         }
-    }
-
-    /// Folds the fork, takes a snapshot of the manifest that covers its tail,
-    /// and reads the fork through the snapshot, so the merge's range ends at
-    /// the fork's folded head.
-    ///
-    /// The fold runs as a writer session of the fork in this runtime, whose
-    /// open claims the fork. It's the
-    /// namespace's one fold path, so when the fork's writer session is
-    /// already folding, the fold waits for that fold instead of folding the
-    /// same tail. The read of the fork starts
-    /// from the snapshot record in memory, and the snapshot's verification
-    /// after the record write is the check of the fork's position that the
-    /// read's live head needs (see
-    /// [`RuntimeCore::pinned_read_at_created_snapshot`](crate::runtime_core::RuntimeCore::pinned_read_at_created_snapshot)).
-    async fn snapshot_after_fork_fold(
-        &self,
-        fork_id: &NamespaceId,
-        expires_at_ms: Option<u64>,
-    ) -> Result<PinnedRead> {
-        let fork = self.mode.publisher.open_session_for_fold(fork_id).await?;
-        let (created, verified) = fork
-            .admit()?
-            .snapshot_after_fold(|manifest| {
-                let engine = self
-                    .core
-                    .writer_engine(&self.mode.writer.writer_id, fork_id);
-                async move {
-                    engine
-                        .create_verified_snapshot(None, expires_at_ms, manifest)
-                        .await
-                }
-            })
-            .await?;
-        self.core
-            .pinned_read_at_created_snapshot(fork_id, &created, &verified)
-            .await
     }
 }
 

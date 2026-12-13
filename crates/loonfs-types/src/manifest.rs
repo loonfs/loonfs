@@ -594,20 +594,14 @@ impl NamespaceManifestPayload {
         match &self.fork_basis {
             Some(basis) => {
                 if basis.manifest.head_seq != self.head_seq
-                    || basis.fork_point_seq < self.head_seq
+                    || basis.fork_point_seq != self.head_seq
                     || self.retention_floor_seq > self.head_seq
                 {
                     return invalid("head_seq");
                 }
-                // The fork point snapshot is on manifest 2 exactly when the
-                // fork folds the source's WAL tail, which it does when the
-                // fork point is above manifest 1's head.
-                let snapshot_manifest_no = ManifestNo(if basis.fork_point_seq > self.head_seq {
-                    2
-                } else {
-                    1
-                });
-                if basis.fork_point_snapshot_id.manifest_no() != snapshot_manifest_no {
+                // The fork point snapshot keeps manifest 1, the fork's
+                // manifest at its fork point.
+                if basis.fork_point_snapshot_id.manifest_no() != ManifestNo(1) {
                     return invalid("fork_basis");
                 }
             }
@@ -633,8 +627,7 @@ impl NamespaceManifestPayload {
     /// its predecessor (format spec, "Publishing a manifest"): the next
     /// manifest number, the same identity fields, no decreasing counter, the
     /// same activity at the same head, no manifest after a tombstone, and
-    /// after an initializing manifest, only a fork's manifest 2, its
-    /// activation, or its tombstone.
+    /// after an initializing manifest, only its activation or its tombstone.
     pub fn ensure_successor(&self, successor: &Self) -> Result<(), ManifestChainError> {
         let invalid = |field: &str| {
             Err(ManifestChainError {
@@ -678,11 +671,6 @@ impl NamespaceManifestPayload {
             return invalid("status");
         }
         match (self.status, successor.status) {
-            (NamespaceStatus::Initializing {}, NamespaceStatus::Initializing {}) => {
-                if !self.is_followed_by_fork_point_manifest(successor) {
-                    return invalid("status");
-                }
-            }
             (_, NamespaceStatus::Initializing {}) => return invalid("status"),
             // An active manifest or a tombstone after an initializing manifest
             // is that manifest activated (for a fork, with the floor raised to
@@ -714,35 +702,6 @@ impl NamespaceManifestPayload {
             return invalid("activity");
         }
         Ok(())
-    }
-
-    /// Returns whether `successor` is the manifest 2 of a fork whose manifest
-    /// 1 is this manifest: this manifest with the fork's fold of the source's
-    /// WAL tail, which lists one new run at the fork point and raises the head
-    /// to the fork point, and nothing else (format spec, "Forking a
-    /// namespace").
-    fn is_followed_by_fork_point_manifest(&self, successor: &Self) -> bool {
-        let Some(basis) = &self.fork_basis else {
-            return false;
-        };
-        let Some((kept, [run])) = successor.runs.split_at_checked(self.runs.len()) else {
-            return false;
-        };
-        let expected = Self {
-            manifest_no: ManifestNo(2),
-            publication_id: successor.publication_id.clone(),
-            head_seq: basis.fork_point_seq,
-            next_run_no: successor.next_run_no,
-            runs: successor.runs.clone(),
-            ..self.clone()
-        };
-        self.manifest_no == ManifestNo(1)
-            && basis.fork_point_seq > self.head_seq
-            && *successor == expected
-            && kept == self.runs.as_slice()
-            && run.run_no == self.next_run_no
-            && run.run_seq == basis.fork_point_seq
-            && self.next_run_no.successor().ok() == Some(successor.next_run_no)
     }
 }
 
@@ -1048,31 +1007,34 @@ mod tests {
         }
     }
 
-    /// A fork of a head whose WAL tail has commits publishes a manifest 2 that
-    /// folds the tail at the fork point, still initializing, with manifest
-    /// 1's retention floor, and its active manifest 3 raises the floor to the
-    /// fork point.
+    /// A fork's manifest 1 is at its fork point, the head of the source
+    /// manifest, with the source manifest's retention floor and its fork
+    /// point snapshot on manifest 1, and its activation raises the floor to
+    /// the fork point.
     #[test]
-    fn a_forks_manifest_2_folds_the_tail_and_its_activation_raises_the_floor() {
-        let source = NamespaceManifestPayload::initial(
-            NamespaceId::parse("source").expect("namespace"),
-            pool_id(),
-            1_000,
-            crate::ActorId::parse("test").expect("actor"),
-        )
-        .activated();
+    fn a_forks_manifest_1_is_at_its_fork_point_and_its_activation_raises_the_floor() {
+        let source = NamespaceManifestPayload {
+            head_seq: CommitSeq(5),
+            ..NamespaceManifestPayload::initial(
+                NamespaceId::parse("source").expect("namespace"),
+                pool_id(),
+                1_000,
+                crate::ActorId::parse("test").expect("actor"),
+            )
+            .activated()
+        };
         let snapshot_id = |manifest_no: u64| crate::SnapshotId::generate(ManifestNo(manifest_no));
         let fork_basis = crate::control::ForkBasis {
             manifest: crate::control::ManifestRef {
                 owner_namespace_id: source.namespace_id.clone(),
                 manifest_no: ManifestNo(1),
-                head_seq: CommitSeq(0),
+                head_seq: CommitSeq(5),
                 payload_digest: crate::sha256_digest(b"source"),
             },
             fork_point_seq: CommitSeq(5),
             source_snapshot_id: snapshot_id(1),
             forked_from_snapshot_id: snapshot_id(1),
-            fork_point_snapshot_id: snapshot_id(2),
+            fork_point_snapshot_id: snapshot_id(1),
             rebased_from: None,
         };
         let manifest_1 = NamespaceManifestPayload::initial_fork(
@@ -1085,79 +1047,36 @@ mod tests {
         manifest_1
             .ensure_first_manifest()
             .expect("manifest 1 is at the source manifest's head");
-        let manifest_2 = NamespaceManifestPayload {
-            manifest_no: ManifestNo(2),
-            publication_id: crate::PublicationId::generate(),
-            head_seq: CommitSeq(5),
-            next_run_no: crate::RunNo(1),
-            runs: vec![super::MetadataRunRef {
-                run_no: crate::RunNo(0),
-                run_seq: CommitSeq(5),
-                tier: super::RunTier::Base,
-                segments: Vec::new(),
-            }],
-            ..manifest_1.clone()
-        };
-        manifest_1
-            .ensure_successor(&manifest_2)
-            .expect("manifest 2 folds the tail at the fork point");
         let active = NamespaceManifestPayload {
-            manifest_no: ManifestNo(3),
-            ..manifest_2.activated()
+            manifest_no: ManifestNo(2),
+            ..manifest_1.activated()
         };
         assert_eq!(active.retention_floor_seq, CommitSeq(5));
-        manifest_2
+        manifest_1
             .ensure_successor(&active)
-            .expect("manifest 3 activates manifest 2 at the fork point");
-
-        for refused in [
-            NamespaceManifestPayload {
-                head_seq: CommitSeq(4),
-                ..manifest_2.clone()
-            },
-            NamespaceManifestPayload {
-                head_seq: CommitSeq(6),
-                ..manifest_2.clone()
-            },
-            NamespaceManifestPayload {
-                retention_floor_seq: CommitSeq(3),
-                ..manifest_2.clone()
-            },
-            NamespaceManifestPayload {
-                runs: Vec::new(),
-                next_run_no: crate::RunNo(0),
-                ..manifest_2.clone()
-            },
-            NamespaceManifestPayload {
-                retention_window_ms: crate::RetentionWindow::new(crate::limits::GC_GRACE_WINDOW_MS)
-                    .ok(),
-                ..manifest_2.clone()
-            },
-        ] {
-            manifest_1
-                .ensure_successor(&refused)
-                .expect_err("manifest 2 should fold the tail at the fork point");
-        }
+            .expect("manifest 2 activates manifest 1 at the fork point");
         let unraised = NamespaceManifestPayload {
-            retention_floor_seq: manifest_2.retention_floor_seq,
+            retention_floor_seq: manifest_1.retention_floor_seq,
             ..active
         };
-        manifest_2
+        manifest_1
             .ensure_successor(&unraised)
             .expect_err("the active manifest raises the floor to the fork point");
 
-        let mut snapshot_on_manifest_1 = fork_basis.clone();
-        snapshot_on_manifest_1.fork_point_snapshot_id = snapshot_id(1);
-        let mut no_tail_on_manifest_2 = fork_basis;
-        no_tail_on_manifest_2.fork_point_seq = CommitSeq(0);
-        for (refused, reason) in [
+        let mut above_the_head = fork_basis.clone();
+        above_the_head.fork_point_seq = CommitSeq(6);
+        let mut snapshot_on_manifest_2 = fork_basis;
+        snapshot_on_manifest_2.fork_point_snapshot_id = snapshot_id(2);
+        for (refused, field, reason) in [
             (
-                snapshot_on_manifest_1,
-                "a fork point above manifest 1 has its snapshot on manifest 2",
+                above_the_head,
+                "head_seq",
+                "the fork point is manifest 1's head",
             ),
             (
-                no_tail_on_manifest_2,
-                "a fork point at manifest 1's head has its snapshot on manifest 1",
+                snapshot_on_manifest_2,
+                "fork_basis",
+                "the fork point snapshot is on manifest 1",
             ),
         ] {
             assert_eq!(
@@ -1168,7 +1087,7 @@ mod tests {
                 .ensure_first_manifest()
                 .expect_err(reason)
                 .field,
-                "fork_basis"
+                field
             );
         }
     }

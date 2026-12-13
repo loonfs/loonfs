@@ -337,12 +337,16 @@ async fn a_source_keeps_content_its_fork_inherited_while_the_fork_snapshot_exist
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&clone)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&clone)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");

@@ -842,3 +842,128 @@ async fn a_writer_sessions_snapshot_checks_rights_at_the_manifest_it_captures() 
         "the snapshot's fold covers the change, so the refusal comes at the manifest it captures"
     );
 }
+
+/// Checks that a fork of the head checks the subject's rights at the
+/// manifest that its snapshot of the source captures, as a writer session's
+/// snapshot does.
+///
+/// The test parks a fold of the source's session at its manifest put, so the
+/// fork passes its first check, a strong read of the source, and its
+/// snapshot then waits for the parked fold. The session then commits a
+/// change that replaces the subject as administrator. The snapshot's fold
+/// covers the change, so the fork is refused at the manifest that the
+/// snapshot captures, and writes no snapshot record and no manifest of the
+/// target.
+#[tokio::test]
+async fn a_fork_of_the_head_checks_rights_at_the_manifest_its_snapshot_captures() {
+    let (directory, _writer, namespace) = create_namespace().await;
+    let target = namespace_id("revoked-fork");
+    let gate = Arc::new(BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::manifest(&namespace),
+        OperationSelector::PutCreateIfAbsent,
+    ));
+    let recording = Arc::new(RecordingStore::new(gate.clone(), KeyPredicate::any()));
+    let forker = LoonFs::builder_with_store(
+        recording.clone() as SharedObjectStore,
+        loonfs::Context::Service,
+    )
+    .writer_id(loonfs_test_support::ids::writer_id("forker"))
+    .build()
+    .await
+    .expect("forker")
+    .with_actor(loonfs_test_support::test_actor());
+    let root = forker
+        .with_context(subject("prn_root").into())
+        .open_namespace(&namespace)
+        .await
+        .expect("open namespace");
+    commit_as(
+        &forker,
+        &namespace,
+        subject("prn_root"),
+        create_directory("/before"),
+    )
+    .await
+    .expect("a commit for the parked fold");
+
+    gate.block_next();
+    let parked = tokio::spawn({
+        let root = root.clone();
+        async move { root.fold_wal().await }
+    });
+    bounded(Duration::from_secs(10), gate.wait_until_blocked())
+        .await
+        .expect("the fold is parked at its manifest put");
+    recording.reset();
+    let fork = tokio::spawn({
+        let forker = forker.with_context(subject("prn_root").into());
+        let (namespace, target) = (namespace.clone(), target.clone());
+        async move { forker.fork_namespace(&namespace, &target).await }
+    });
+    let boundary = loonfs_objectstore::keys::boundary(&namespace);
+    crate::common::wait_for_operation(&recording, |operation| {
+        matches!(
+            operation,
+            RecordedOperation::Get { key, .. } | RecordedOperation::GetWithMetadata { key, .. }
+                if *key == boundary
+        )
+    })
+    .await;
+    let replaced = commit_as(
+        &forker,
+        &namespace,
+        subject("prn_root"),
+        FilesystemOperation::UpdateAccess {
+            path: AbsolutePath::root(),
+            boundary: false,
+            grants: AccessGrants::new(BTreeMap::from([(
+                PrincipalId::parse("prn_new_root").expect("principal"),
+                AccessRight::Admin.into(),
+            )]))
+            .expect("grants"),
+            expected_inode_id: None,
+            expected_access_revision_no: None,
+        },
+    )
+    .await
+    .expect("replace the administrator");
+    gate.release();
+    parked
+        .await
+        .expect("join the parked fold")
+        .expect("the parked fold publishes");
+
+    let refused = bounded(Duration::from_secs(10), fork)
+        .await
+        .expect("the fork settles")
+        .expect("join the fork")
+        .expect_err("the snapshot's manifest has the new administrator");
+    assert_eq!(refused.code(), ErrorCode::Forbidden);
+    let source = loonfs_core::test_support::namespace_store(
+        recording.clone() as SharedObjectStore,
+        &namespace,
+    );
+    let manifest = source
+        .load_current_manifest()
+        .await
+        .expect("the current manifest");
+    assert_eq!(
+        manifest.payload().head_seq,
+        replaced.committed_seq,
+        "the snapshot's fold covers the change, so the refusal comes at the manifest it captures"
+    );
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    for prefix in [
+        loonfs_objectstore::keys::snapshot_prefix(&namespace),
+        loonfs_objectstore::keys::metadata_manifest_prefix(&target),
+    ] {
+        assert_eq!(
+            loonfs_objectstore::ObjectStoreExtension::list_prefix(&store, &prefix)
+                .await
+                .expect("list"),
+            Vec::<String>::new(),
+            "the fork wrote nothing under {prefix}"
+        );
+    }
+}

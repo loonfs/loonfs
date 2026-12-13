@@ -10,7 +10,6 @@
 pub(crate) mod error;
 pub(crate) mod extension;
 pub(crate) mod fold;
-pub(crate) mod fork_tail;
 pub(crate) mod load;
 pub(crate) mod publish;
 pub(crate) mod published;
@@ -25,7 +24,6 @@ pub use self::extension::{ExtensionBasis, ExtensionBuild, VerifiedExtensionBuild
 pub use self::fold::{
     FoldWalOutcome, FoldWalResponse, FoldWriteOutcome, FoldWrites, FoldedWalTail,
 };
-pub(crate) use self::fork_tail::ForkPointTail;
 pub(crate) use self::published::move_read_basis;
 pub use self::retention::{PlannedFloor, RetentionPlan, RetentionTail};
 pub use self::statistics::NamespaceStatistics;

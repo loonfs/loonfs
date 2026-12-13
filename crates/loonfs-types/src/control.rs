@@ -303,9 +303,11 @@ pub struct ForkBasis {
     /// Source manifest used as the target's initial state. Its owner must
     /// differ from the target namespace.
     pub manifest: ManifestRef,
-    /// The fork point: the source's head that the fork was made at. It's at
-    /// or above the head of `manifest`, and the source's commits between the
-    /// two are the WAL tail that the fork folds into its own manifest 2.
+    /// The fork point: the source's head that the fork was made at, which a
+    /// fork call sets to the head of `manifest`. A store can also hold a fork
+    /// whose fork point is above that head, with its fork point snapshot on a
+    /// manifest 2 that folded the source's WAL tail (format spec, "Forking a
+    /// namespace").
     pub fork_point_seq: CommitSeq,
     /// The fork snapshot on the source, which keeps `manifest` for as long as
     /// the target exists. The fork call records its ID in manifest 1 and writes
@@ -319,8 +321,7 @@ pub struct ForkBasis {
     /// The fork point snapshot, a fork snapshot on the target itself that
     /// keeps the target's manifest at the fork point for as long as the
     /// target exists. The fork call records its ID in manifest 1, and writes
-    /// the snapshot later, on manifest 2 when the fork folds the source's WAL
-    /// tail and on manifest 1 otherwise.
+    /// the snapshot on manifest 1 later.
     pub fork_point_snapshot_id: SnapshotId,
     /// The fork whose commits a rebase replays into the target, which only a
     /// rebase's new fork records.

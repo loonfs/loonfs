@@ -228,8 +228,7 @@ pub enum CoreError {
     ShuttingDown,
     /// The namespace's head moved while an operation that needs a fixed
     /// basis ran: a snapshot's manifest stopped being current before the
-    /// snapshot was verified, or a fork's source kept a WAL tail too old to
-    /// fork from after every fold that the fork ran. The runtime's retry
+    /// snapshot was verified. The runtime's retry
     /// loops take a snapshot again from a fresh basis. The code is
     /// `store_contention`, with the cause `lost_race`, because nothing was
     /// published and the same request can succeed when it's sent again.

@@ -3,7 +3,7 @@
 //! with the source's history read through the new fork's snapshot, which skips
 //! the changes that conflict and reports them.
 
-use crate::common::{default_writer, namespace_engine, read_context};
+use crate::common::{default_writer, namespace_engine, namespace_fixture, read_context};
 use loonfs_core::test_support::{administrator_of, namespace_store, NamespaceFixture, WriterAt};
 use loonfs_core::{
     CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, RuntimeReadContext,
@@ -61,16 +61,16 @@ impl Family {
         engine
             .fork_namespace(
                 &loonfs_core::test_support::administrator(&engine),
-                engine
-                    .find_fork_target(&family.fork)
+                namespace_fixture(&family.store, &family.main, &family.writer)
+                    .fork_head(
+                        engine
+                            .find_fork_target(&family.fork)
+                            .await
+                            .expect("find the fork target"),
+                    )
                     .await
-                    .expect("find the fork target"),
+                    .expect("snapshot the head"),
                 &loonfs_test_support::test_actor(),
-                family
-                    .fixture(&family.main)
-                    .fold_before_fork()
-                    .await
-                    .expect("fold the WAL tail"),
             )
             .await
             .expect("fork main");
@@ -102,21 +102,20 @@ impl Family {
             .expect("the fork point");
         main.fork_namespace_for_rebase(
             &administrator_of(&self.store, &self.main),
-            main.find_fork_target(&self.rebase)
+            namespace_fixture(&self.store, &self.main, &self.writer)
+                .fork_head(
+                    main.find_fork_target(&self.rebase)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
             &self.fork,
             fork_point_seq,
-            self.fixture(&self.main)
-                .fold_before_fork()
-                .await
-                .expect("fold the WAL tail"),
         )
         .await
         .expect("the rebase's new fork")
-        .created()
-        .expect("a fork of a tail with no old commit")
     }
 
     fn request(&self, commit_id: &str, through_seq: Option<CommitSeq>) -> MergeRequest {

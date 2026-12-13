@@ -493,12 +493,16 @@ async fn fork_protected_bases_survive_source_deletion_until_the_target_dies() {
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&clone)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&clone)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -1398,12 +1402,16 @@ async fn retired_targets_release_their_source_snapshots_and_retry_failed_deletes
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&clone)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&clone)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -1501,12 +1509,16 @@ async fn gc_never_releases_a_fork_record_while_its_target_lives() {
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&clone)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&clone)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -2225,10 +2237,18 @@ async fn expiry_deletes_snapshots_without_a_released_state() {
         )
         .await
         .expect("delete");
-    let retired = crate::test_support::namespace_store(&store, &namespace_id)
-        .gc(&context(deleted_at).clock())
+    let deadline = deleted_at + GC_GRACE_WINDOW_MS;
+    let namespace = crate::test_support::namespace_store(&store, &namespace_id);
+    let kept = namespace
+        .gc(&context(deadline - 1).clock())
         .await
-        .expect("retire");
+        .expect("before retirement");
+    assert_eq!(kept.deleted_snapshots_by_owner.user, 0);
+    assert_eq!(kept.next_reclamation_at_ms, Some(deadline));
+    let retired = namespace
+        .gc(&context(deadline).clock())
+        .await
+        .expect("at retirement");
     assert_eq!(
         retired.deleted_snapshots_by_owner,
         loonfs_types::DeletedSnapshotsByOwner {
@@ -2315,12 +2335,16 @@ async fn a_source_collection_keeps_every_fork_snapshot_and_reads_no_target() {
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&source)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&source)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork the source");
@@ -2332,12 +2356,16 @@ async fn a_source_collection_keeps_every_fork_snapshot_and_reads_no_target() {
             .fork_namespace(
                 &crate::test_support::administrator(&fixture.engine()),
                 fixture
-                    .engine()
-                    .find_fork_target(&target)
+                    .fork_head(
+                        fixture
+                            .engine()
+                            .find_fork_target(&target)
+                            .await
+                            .expect("find the fork target"),
+                    )
                     .await
-                    .expect("find the fork target"),
+                    .expect("snapshot the head"),
                 &loonfs_test_support::test_actor(),
-                fixture.fold_before_fork().await.expect("fold the WAL tail"),
             )
             .await
             .expect("fork");

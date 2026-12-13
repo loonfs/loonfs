@@ -52,6 +52,8 @@ struct Family {
 enum Operation {
     /// A snapshot of the fork.
     Snapshot,
+    /// A fork of the fork's head, which starts from a snapshot of that head.
+    Fork,
     /// [`Namespace::fold_wal`](loonfs::Namespace::fold_wal) on the fork.
     FoldWal,
     /// [`Namespace::maintain_metadata_with_options`](loonfs::Namespace::maintain_metadata_with_options) on the fork,
@@ -162,6 +164,12 @@ impl Family {
                     .await
                     .expect("the snapshot");
             }
+            Operation::Fork => {
+                self.runtime
+                    .fork_namespace(fork_id, &namespace_id("main-fork-fork"))
+                    .await
+                    .expect("the fork of the fork");
+            }
             Operation::FoldWal => {
                 self.runtime
                     .open_namespace(fork_id)
@@ -211,11 +219,15 @@ impl Family {
 /// waits for that fold instead of folding the same tail at the same time,
 /// so each of the tail's content objects is written once, and no manifest
 /// put of the fork or of main fails. (A merge plans from the fork's tail
-/// without a fold, and a fork of the fork folds the tail into itself, so
-/// neither is one of the operations.)
+/// without a fold, so it isn't one of the operations.)
 #[tokio::test]
 async fn folds_of_a_namespace_wait_for_its_sessions_fold() {
-    for operation in [Operation::Snapshot, Operation::FoldWal, Operation::Metadata] {
+    for operation in [
+        Operation::Snapshot,
+        Operation::Fork,
+        Operation::FoldWal,
+        Operation::Metadata,
+    ] {
         let family = family().await;
         family.write_fork_and_park_its_fold().await;
         family
@@ -235,11 +247,11 @@ async fn folds_of_a_namespace_wait_for_its_sessions_fold() {
 /// of the fork. The fork writes one file
 /// fewer than its fold trigger, and its session drops its position before
 /// its close, which then folds nothing, so the session ends with the whole
-/// tail unfolded. A snapshot needs the fork's session, and a fork of the
-/// fork folds the tail into itself, so neither is one of the operations.
+/// tail unfolded. A snapshot needs the fork's session, so it isn't one of
+/// the operations.
 #[tokio::test]
 async fn folds_of_a_namespace_without_a_session_fold_its_tail_once() {
-    for operation in [Operation::FoldWal, Operation::Metadata] {
+    for operation in [Operation::Fork, Operation::FoldWal, Operation::Metadata] {
         let family = family().await;
         family.write_fork(FILES - 1).await;
         loonfs::test_support::drop_namespace_view(&family.runtime, family.fork.id()).await;

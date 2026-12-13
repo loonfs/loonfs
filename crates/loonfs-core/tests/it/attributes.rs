@@ -936,15 +936,16 @@ async fn a_fork_reads_the_sources_attributes_before_and_after_its_first_fold() {
     engine
         .fork_namespace(
             &loonfs_core::test_support::administrator(&engine),
-            engine
-                .find_fork_target(&target)
-                .await
-                .expect("find the fork target"),
-            &loonfs_test_support::test_actor(),
             namespace_fixture(&store, &source, &context)
-                .fold_before_fork()
+                .fork_head(
+                    engine
+                        .find_fork_target(&target)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("fold the WAL tail"),
+                .expect("snapshot the head"),
+            &loonfs_test_support::test_actor(),
         )
         .await
         .expect("fork the namespace");
