@@ -1371,8 +1371,8 @@ fn scoped_directory(
     .preconditions(preconditions)
 }
 
-fn precondition_details(
-    result: &Result<loonfs_types::Commit, CoreError>,
+fn precondition_details<T: std::fmt::Debug>(
+    result: &Result<T, CoreError>,
     code: ErrorCode,
     index: u32,
 ) -> loonfs_types::ErrorDetails {

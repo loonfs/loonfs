@@ -192,6 +192,7 @@ async fn publish<S: ObjectStore>(
         .results
         .pop()
         .expect("result")
+        .map(|recorded| recorded.into_commit())
 }
 
 /// Publishes `bytes` inline at `/file-0` and folds it into its object, with

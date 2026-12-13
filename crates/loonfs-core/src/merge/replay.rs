@@ -23,13 +23,13 @@ use loonfs_types::format::wal::MergeRecord;
 use loonfs_types::{AbsolutePath, CommitSeq, InodeId, InodeKind, MergeConflict, MergeConflictKind};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-/// A replay commit planned against the head of a rebase's new fork, and the
-/// conflict report of the changes that it leaves out.
+/// A replay commit planned against the head of a rebase's new fork, whose
+/// merge record stores the conflict report of the changes that it leaves
+/// out.
 #[derive(Debug)]
 pub struct ReplayPlan {
     candidate: CommitCandidate,
     record: MergeRecord,
-    conflicts: Vec<MergeConflict>,
 }
 
 impl ReplayPlan {
@@ -38,12 +38,6 @@ impl ReplayPlan {
     /// report.
     pub fn record(&self) -> &MergeRecord {
         &self.record
-    }
-
-    /// Returns the conflict report, with one entry for each conflicting
-    /// change that the replay commit leaves out.
-    pub fn conflicts(&self) -> &[MergeConflict] {
-        &self.conflicts
     }
 
     /// Returns the replay commit.
@@ -203,7 +197,6 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         Ok(ReplayPlan {
             candidate: planned.candidate,
             record: planned.record,
-            conflicts: planned.conflicts,
         })
     }
 }

@@ -697,7 +697,7 @@ async fn a_fresh_chain_shares_folded_and_materialized_extents_without_copying_by
                     .await
                     .results;
                 for result in results {
-                    commits.push(result.expect("branch"));
+                    commits.push(result.expect("branch").into_commit());
                 }
             }
             if !folded {

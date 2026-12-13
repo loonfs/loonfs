@@ -393,6 +393,7 @@ pub(crate) async fn publish<S: ObjectStore>(
         .await
         .results
         .remove(0)
+        .map(|recorded| recorded.into_commit())
 }
 
 #[tokio::test]

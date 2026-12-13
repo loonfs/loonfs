@@ -1,8 +1,8 @@
 //! Failures while publishing a numbered WAL object, and how a retry treats them.
 
+use crate::commit::engine::RecordedCommit;
 use crate::error::{CoreError, Result};
 use loonfs_objectstore::ObjectStoreErrorKind;
-use loonfs_types::Commit;
 use loonfs_types::ErrorCode;
 use thiserror::Error;
 
@@ -42,7 +42,7 @@ impl WalPublishError {
 /// again, and the next attempt plans on the current manifest. A candidate
 /// whose put had an unknown outcome isn't published again, because the store
 /// already sent the put again for as long as its retry policy allows.
-pub fn is_retryable_wal_publish(result: &Result<Commit>) -> bool {
+pub fn is_retryable_wal_publish(result: &Result<RecordedCommit>) -> bool {
     matches!(result, Err(CoreError::ManifestReplaced { .. }))
 }
 
@@ -51,9 +51,9 @@ pub fn is_retryable_wal_publish(result: &Result<Commit>) -> bool {
 /// A candidate is published again only while its own result is retried, and
 /// a settled result isn't attempted again, so no later result replaces it.
 pub fn settle_publish_attempt<C>(
-    results: &mut [Option<Result<Commit>>],
+    results: &mut [Option<Result<RecordedCommit>>],
     attempted: impl IntoIterator<Item = (usize, C)>,
-    observed: Vec<Result<Commit>>,
+    observed: Vec<Result<RecordedCommit>>,
 ) -> Vec<(usize, C)> {
     let mut pending = Vec::new();
     for ((index, candidate), current) in attempted.into_iter().zip(observed) {

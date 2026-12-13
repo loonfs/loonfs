@@ -5,12 +5,11 @@
 use super::candidates::{
     prepare_candidate_request, validate_candidate_content_references, CandidateAdmission,
 };
-use super::engine::CommitCandidate;
+use super::engine::{CommitCandidate, RecordedCommit};
 use super::publish_view::PublishMetadataView;
 use super::session_epoch::SessionEpoch;
 use super::unit_report::stands_without_confirmation;
 use super::wal_payload_from_commit_plan;
-use crate::changes::committed_change_from_wal_record;
 use crate::error::{CoreError, Result};
 use crate::namespace::state::NamespaceReadState;
 use crate::path::write::PublishPlanningSession;
@@ -22,14 +21,13 @@ use loonfs_types::format::wal::{
     WalCommitPayload, WalCommits, WalObjectBody, MAX_WAL_OBJECT_BYTES,
     MAX_WAL_OBJECT_INLINE_CONTENT_BYTES, WAL_OBJECT_OVERHEAD_BYTES,
 };
-use loonfs_types::Commit;
 use loonfs_types::NamespaceId;
 use std::collections::HashSet;
 use tracing::Instrument;
 
 #[derive(Debug, Clone)]
 pub(crate) struct PublishBatchReport {
-    pub(crate) results: Vec<Result<Commit>>,
+    pub(crate) results: Vec<Result<RecordedCommit>>,
     pub(crate) effect: PublishViewEffect,
 }
 
@@ -58,7 +56,7 @@ pub(crate) enum PublishViewEffect {
 }
 
 impl PublishBatchReport {
-    fn unchanged(results: Vec<Result<Commit>>) -> Self {
+    fn unchanged(results: Vec<Result<RecordedCommit>>) -> Self {
         Self {
             results,
             effect: PublishViewEffect::Unchanged,
@@ -68,10 +66,14 @@ impl PublishBatchReport {
 
 /// Tracks one candidate's result and whether publication can change it.
 #[derive(Debug, Clone)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "every slot settles to an outcome, so boxing would add an allocation per commit"
+)]
 pub(super) enum BatchOutcomeSlot {
     Accepted,
     Settled {
-        outcome: Result<Commit>,
+        outcome: Result<RecordedCommit>,
         depends_on_batch: bool,
     },
 }
@@ -334,7 +336,7 @@ fn settle_published_slots(
                 .next()
                 .expect("accepted slot count should match WAL record count");
             *slot = BatchOutcomeSlot::Settled {
-                outcome: committed_change_from_wal_record(namespace_id, record),
+                outcome: RecordedCommit::from_wal_record(namespace_id, record),
                 depends_on_batch: false,
             };
         }
@@ -384,7 +386,7 @@ fn fail_unpublished_slots(slots: &mut [BatchOutcomeSlot], error: &CoreError) {
 }
 
 /// Returns each slot's result, and rejects any slot that did not settle.
-fn finish_batch_outcomes(slots: Vec<BatchOutcomeSlot>) -> Vec<Result<Commit>> {
+fn finish_batch_outcomes(slots: Vec<BatchOutcomeSlot>) -> Vec<Result<RecordedCommit>> {
     slots
         .into_iter()
         .map(|slot| {

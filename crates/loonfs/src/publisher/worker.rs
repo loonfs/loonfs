@@ -13,13 +13,12 @@ use crate::FoldDue;
 use crate::{CoreError, Error, Result};
 use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
 use loonfs_core::publish::{
-    settle_publish_attempt, stands_without_confirmation, TailSource, UnitBasis, UnitReport,
-    WalPublishError,
+    settle_publish_attempt, stands_without_confirmation, RecordedCommit, TailSource, UnitBasis,
+    UnitReport, WalPublishError,
 };
 use loonfs_core::time::OperationClock;
 use loonfs_core::Phase;
 use loonfs_types::u64_from_usize;
-use loonfs_types::Commit;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tracing::Instrument;
@@ -237,7 +236,7 @@ impl NamespacePublisher {
         &self,
         candidates: &[CommitCandidate],
         clock: &OperationClock,
-    ) -> Vec<std::result::Result<Commit, CoreError>> {
+    ) -> Vec<std::result::Result<RecordedCommit, CoreError>> {
         // The runs share the results, and no run keeps them locked across an
         // await.
         let results = &std::sync::Mutex::new(Vec::new());
@@ -303,7 +302,10 @@ impl NamespacePublisher {
         &self,
         candidates: &[CommitCandidate],
         clock: &OperationClock,
-    ) -> (Vec<std::result::Result<Commit, CoreError>>, UnitBasis) {
+    ) -> (
+        Vec<std::result::Result<RecordedCommit, CoreError>>,
+        UnitBasis,
+    ) {
         let mut engine = self.lock_engine().await;
         // Boxing erases the engine's deeply nested publish future.
         // Without it, callers awaiting a put or commit (CLI, server,
@@ -385,7 +387,7 @@ impl NamespacePublisher {
     pub(super) fn deliver_batch_results(
         &self,
         requests: Vec<u64>,
-        results: Vec<Result<Commit>>,
+        results: Vec<Result<RecordedCommit>>,
         selected_at: u64,
     ) {
         let mut deliveries = Vec::new();
@@ -465,7 +467,7 @@ impl NamespacePublisher {
         &self,
         candidates: Vec<CommitCandidate>,
         stopped: &mut [Option<CommitCandidate>],
-    ) -> (Vec<Result<Commit>>, u64) {
+    ) -> (Vec<Result<RecordedCommit>>, u64) {
         if self.context.writer.upgrade().is_none() {
             let error = Error::from(CoreError::ShuttingDown);
             return (candidates.iter().map(|_| Err(error.clone())).collect(), 0);
@@ -519,10 +521,10 @@ impl NamespacePublisher {
 /// requests and results of the others, which go to their callers.
 fn split_write_stop_waiters(
     requests: Vec<u64>,
-    results: Vec<Result<Commit>>,
+    results: Vec<Result<RecordedCommit>>,
     mut stopped: Vec<Option<CommitCandidate>>,
     queued: &[(u64, bool)],
-) -> (Vec<BatchCandidate>, Vec<u64>, Vec<Result<Commit>>) {
+) -> (Vec<BatchCandidate>, Vec<u64>, Vec<Result<RecordedCommit>>) {
     let mut waiting = Vec::new();
     let (mut delivered_requests, mut delivered) = (Vec::new(), Vec::new());
     for (index, (request, result)) in requests.into_iter().zip(results).enumerate() {
@@ -573,7 +575,7 @@ fn result_label<T, E>(result: &std::result::Result<T, E>) -> PublishOutcome {
     }
 }
 
-fn batch_result_label(results: &[Result<Commit>]) -> PublishOutcome {
+fn batch_result_label(results: &[Result<RecordedCommit>]) -> PublishOutcome {
     if results.iter().all(Result::is_ok) {
         PublishOutcome::Ok
     } else {

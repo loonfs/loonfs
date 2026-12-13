@@ -40,6 +40,7 @@ async fn publish<S: ObjectStore>(
         .results
         .pop()
         .expect("one result")
+        .map(|recorded| recorded.into_commit())
 }
 
 /// Creates and deletes `/name`, and returns the deleted root and the

@@ -124,7 +124,7 @@ async fn publish_one(
     engine: &mut NamespaceCommitEngine<Store>,
     context: &WriterAt,
     candidate: CommitCandidate,
-) -> Result<Commit> {
+) -> Result<RecordedCommit> {
     engine
         .publish_batch_alone([candidate], &context.clock())
         .await
@@ -142,7 +142,7 @@ fn panicking() -> CommitCandidate {
     ))
 }
 
-fn assert_preparation_panicked(result: &Result<Commit>) {
+fn assert_preparation_panicked(result: &Result<RecordedCommit>) {
     let error = result.as_ref().expect_err("the preparation panicked");
     assert_eq!(error.code(), ErrorCode::ServerError);
     assert!(!error.is_stale_plan());
@@ -252,6 +252,7 @@ async fn a_panic_in_one_commits_preparation_fails_only_that_commit() {
         results[index]
             .as_ref()
             .expect("a neighbor commits")
+            .commit()
             .committed_seq
     };
     assert_eq!(committed(0), CommitSeq(head.0 + 1));

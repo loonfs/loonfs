@@ -382,3 +382,170 @@ async fn a_merge_of_a_new_fork_with_fresh_positions_sends_these_requests_in_orde
     ];
     assert_eq!(request_lines(&store.take()), expected);
 }
+
+/// Creates [`Diverged`] on a recording store, and the rebase's new fork
+/// `main-rebase` of the fork.
+async fn rebased_on_a_recording_store() -> (Diverged, Arc<RecordingStore<LocalFsStore>>) {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(RecordingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::any(),
+    ));
+    let family = diverged_on(directory, store.clone()).await;
+    family
+        .runtime
+        .fork_namespace_for_rebase(
+            family.main.id(),
+            family.fork.id(),
+            &namespace_id("main-rebase"),
+        )
+        .await
+        .expect("the rebase's new fork");
+    (family, store)
+}
+
+/// Checks the exact requests of a replay commit in a writer runtime with
+/// fresh positions on the fork and the new fork. The response's commit and
+/// conflict report come from the replay commit's own record, so after the
+/// WAL put the call reads only the new fork's metadata.
+#[tokio::test]
+async fn a_replay_with_fresh_positions_sends_these_requests_in_order() {
+    let (family, store) = rebased_on_a_recording_store().await;
+    let new_fork = family
+        .runtime
+        .open_namespace(&namespace_id("main-rebase"))
+        .await
+        .expect("open the new fork");
+    store.reset();
+
+    new_fork
+        .replay_fork(family.fork.id())
+        .await
+        .expect("the replay");
+
+    let mut requests = request_lines(&store.take());
+    // The metadata load reads the WAL objects at once, so their order varies.
+    requests.get_mut(15..18).expect("the WAL reads").sort();
+    assert_eq!(
+        requests,
+        [
+            // The receipt lookup's `strong` read of the new fork.
+            "head main-rebase MetadataManifest 00000000000000000005",
+            "get main-rebase Boundary",
+            // The checks' `strong` read of the fork.
+            "head main-fork MetadataManifest 00000000000000000005",
+            "get main-fork Boundary",
+            // The snapshot of the fork's current manifest, and the check that
+            // it's still current.
+            "put main-fork Snapshot",
+            "head main-fork MetadataManifest 00000000000000000005",
+            "get main-fork Boundary",
+            // The read of the new fork through its fork point snapshot.
+            "head main-rebase MetadataManifest 00000000000000000005",
+            "get main-rebase Boundary",
+            "get main-rebase Snapshot",
+            // The plan writes `/b.txt`'s piece from the fork's tail as one
+            // extent under the pool's prefix.
+            "assemble pool ContentBlob",
+            // The commit is one WAL put.
+            "put main-rebase WalObject 00000000000000000002",
+            // The new fork's metadata for the response, which the call loads
+            // from the store.
+            "get main-rebase Boundary",
+            "list namespaces/main-rebase/manifests/",
+            "get main-rebase Boundary",
+            "get main-rebase WalObject 00000000000000000001",
+            "get main-rebase WalObject 00000000000000000002",
+            "get main-rebase WalObject 00000000000000000003",
+            "head main-rebase MetadataManifest 00000000000000000005",
+            "get main-rebase Boundary",
+        ]
+    );
+}
+
+/// Checks the exact requests of a replay commit in a writer runtime with
+/// nothing cached. The response's commit and conflict report come from the
+/// replay commit's own record, as with fresh positions.
+#[tokio::test]
+async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
+    let (family, store) = rebased_on_a_recording_store().await;
+    let runtime = crate::test_support::writer(store.clone(), "cold-writer").await;
+    store.reset();
+    runtime
+        .open_namespace(&namespace_id("main-rebase"))
+        .await
+        .expect("open the new fork")
+        .replay_fork(family.fork.id())
+        .await
+        .expect("the replay");
+    let mut requests = request_lines(&store.take());
+    // These groups of reads run at once, so their order varies.
+    for range in [16..23, 33..39, 44..47] {
+        requests.get_mut(range).expect("the group").sort();
+    }
+    assert_eq!(
+        requests,
+        [
+            // The open claims the new fork's writer epoch: a discovery of the
+            // newest manifest, the claim manifest, and the fence at the tip.
+            "get main-rebase Boundary",
+            "list namespaces/main-rebase/manifests/",
+            "get main-rebase MetadataManifest 00000000000000000003",
+            "get main-rebase Boundary",
+            "put main-rebase MetadataManifest 00000000000000000004",
+            "get main-rebase Boundary",
+            "get main-rebase WalObject 00000000000000000001",
+            "put main-rebase WalObject 00000000000000000001",
+            "head main-rebase MetadataManifest 00000000000000000005",
+            "get main-rebase Boundary",
+            // The receipt lookup's `strong` read of the new fork.
+            "head main-rebase MetadataManifest 00000000000000000005",
+            "get main-rebase Boundary",
+            // The checks' read of the fork, which has no session here, so it
+            // discovers the fork's newest manifest and loads its tail.
+            "get main-fork Boundary",
+            "list namespaces/main-fork/manifests/",
+            "get main-fork MetadataManifest 00000000000000000004",
+            "get main-fork Boundary",
+            "get main-fork WalObject 00000000000000000001",
+            "get main-fork WalObject 00000000000000000002",
+            "get main-fork WalObject 00000000000000000003",
+            "get main-fork WalObject 00000000000000000004",
+            "get main-fork WalObject 00000000000000000005",
+            "get main-fork WalObject 00000000000000000006",
+            "get main-fork WalObject 00000000000000000007",
+            "head main-fork MetadataManifest 00000000000000000005",
+            "get main-fork Boundary",
+            // The snapshot of the fork's current manifest, and the check that
+            // it's still current.
+            "get main-fork WalObject 00000000000000000004",
+            "put main-fork Snapshot",
+            "head main-fork MetadataManifest 00000000000000000005",
+            "get main-fork Boundary",
+            // The read of the new fork through its fork point snapshot, and
+            // the plan's segment reads in both namespaces.
+            "head main-rebase MetadataManifest 00000000000000000005",
+            "get main-rebase Boundary",
+            "get main-rebase Snapshot",
+            "get main-rebase MetadataManifest 00000000000000000002",
+            "get main-fork MetadataSegment",
+            "get main-fork MetadataSegment",
+            "get main-fork MetadataSegment",
+            "get main-rebase MetadataSegment",
+            "get main-rebase MetadataSegment",
+            "get main-rebase MetadataSegment",
+            "assemble pool ContentBlob",
+            // The commit is one WAL put.
+            "put main-rebase WalObject 00000000000000000002",
+            // The new fork's metadata for the response.
+            "get main-rebase Boundary",
+            "list namespaces/main-rebase/manifests/",
+            "get main-rebase Boundary",
+            "get main-rebase WalObject 00000000000000000001",
+            "get main-rebase WalObject 00000000000000000002",
+            "get main-rebase WalObject 00000000000000000003",
+            "head main-rebase MetadataManifest 00000000000000000005",
+            "get main-rebase Boundary",
+        ]
+    );
+}

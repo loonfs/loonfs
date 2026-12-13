@@ -32,8 +32,6 @@ use std::sync::Arc;
 pub(super) struct PlannedMergeCommit {
     pub(super) candidate: CommitCandidate,
     pub(super) record: MergeRecord,
-    /// A replay commit's conflict report, which `record` stores encoded.
-    pub(super) conflicts: Vec<MergeConflict>,
     /// The number of conflicting inodes, and the one with the smallest ID.
     pub(super) first_conflict: Option<(u64, MergeConflict)>,
 }
@@ -265,8 +263,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         // The classifier borrows the record, which the commit takes with the
         // replay commit's report, so the size checks below cover the report.
         drop(classifier);
-        let conflicts = report.unwrap_or_default();
-        record.conflict_report = MergeRecord::encode_conflict_report(&conflicts);
+        record.conflict_report = MergeRecord::encode_conflict_report(&report.unwrap_or_default());
         let candidate = CommitCandidate::prepared(
             self.merge_intent(request, operations, preconditions),
             proofs,
@@ -284,7 +281,6 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         Ok(PlannedMergeCommit {
             candidate,
             record,
-            conflicts,
             first_conflict,
         })
     }

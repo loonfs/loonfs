@@ -71,16 +71,17 @@ pub struct ReplayForkRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct ReplayForkResponse {
-    /// The new fork after the replay commit.
+    /// The new fork after the replay commit. The server reads it again for a retry, so a retry's
+    /// can be newer.
     pub namespace: NamespaceMetadata,
-    /// The replay commit applied to the new fork. A retry with the same commit
-    /// ID returns the same commit.
+    /// The replay commit applied to the new fork. While the commit's receipt is retained, a
+    /// matching retry with the same commit ID returns the original replay commit.
     pub commit: Commit,
     /// The replay commit's conflict report, with one entry for each conflicting change that the
     /// replay commit didn't apply, so an inode whose content and attributes both conflict has two
-    /// entries. It's empty when the replay commit left nothing out. The replay
-    /// commit's merge record stores the report, so a retry with the same commit ID returns the
-    /// same report.
+    /// entries. It's empty when the replay commit left nothing out. The replay commit's merge
+    /// record stores the report, so while the commit's receipt is retained, a matching retry with
+    /// the same commit ID returns the stored report.
     pub conflicts: Vec<MergeConflict>,
 }
 

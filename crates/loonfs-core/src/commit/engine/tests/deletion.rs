@@ -377,7 +377,8 @@ async fn a_late_tombstone_put_never_ends_the_namespace_below_an_acknowledged_com
         .await
         .results[0]
         .clone()
-        .expect("gamma");
+        .expect("gamma")
+        .into_commit();
     // The provider applies the put in flight now.
     let late_put = unknown.apply_the_put_in_flight().await;
     let delta = unknown
@@ -399,7 +400,7 @@ async fn a_late_tombstone_put_never_ends_the_namespace_below_an_acknowledged_com
         if let Ok(commit) = &delta {
             broken.push(format!(
                 "the session acknowledged delta at {:?} after the tombstone was written",
-                commit.committed_seq
+                commit.commit().committed_seq
             ));
         }
     }
@@ -419,7 +420,8 @@ async fn a_new_sessions_commit_after_an_unknown_tombstone_put_claims_the_tombsto
         .await
         .results[0]
         .clone()
-        .expect("gamma");
+        .expect("gamma")
+        .into_commit();
     let claim = unknown.newest().await;
     assert_eq!(claim.manifest_no, loonfs_types::ManifestNo(5));
     assert_eq!(claim.writer_epoch, WriterEpoch(2));
@@ -432,7 +434,8 @@ async fn a_new_sessions_commit_after_an_unknown_tombstone_put_claims_the_tombsto
         .await
         .results[0]
         .clone()
-        .expect("delta");
+        .expect("delta")
+        .into_commit();
     assert!(delta.committed_seq > gamma.committed_seq);
     assert!(!unknown.newest().await.status.is_deleted());
 }

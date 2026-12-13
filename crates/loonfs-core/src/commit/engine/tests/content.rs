@@ -306,6 +306,7 @@ async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
         result.results[1]
             .as_ref()
             .expect("valid peer")
+            .commit()
             .committed_seq,
         CommitSeq(2)
     );
@@ -313,6 +314,7 @@ async fn assert_expired_content_stays_rejected_on_retry(elapsed_ms: u64) {
         result.results[1]
             .as_ref()
             .expect("valid peer")
+            .commit()
             .committed_at_ms,
         publication.now_ms
     );
@@ -413,11 +415,19 @@ async fn content_expiring_after_the_put_starts_does_not_undo_the_commit() {
     };
     let (result, ()) = futures::join!(publish, advance);
     assert_eq!(
-        result.results[0].as_ref().expect("put").committed_seq,
+        result.results[0]
+            .as_ref()
+            .expect("put")
+            .commit()
+            .committed_seq,
         CommitSeq(2)
     );
     assert_eq!(
-        result.results[1].as_ref().expect("later").committed_seq,
+        result.results[1]
+            .as_ref()
+            .expect("later")
+            .commit()
+            .committed_seq,
         CommitSeq(3)
     );
     assert_eq!(
@@ -532,6 +542,7 @@ async fn swap_accepts_any_valid_matching_proof_and_expired_receipt_replays_witho
     let original = result.results[0]
         .as_ref()
         .expect("proof is valid one millisecond before its deadline")
+        .commit()
         .clone();
     result.results[1]
         .as_ref()
@@ -586,7 +597,7 @@ async fn swap_accepts_any_valid_matching_proof_and_expired_receipt_replays_witho
         )
         .await;
     assert_eq!(
-        replay.results[0].as_ref().expect("durable replay"),
+        replay.results[0].as_ref().expect("durable replay").commit(),
         &original
     );
     replay.results[1].as_ref().expect("new metadata commit");

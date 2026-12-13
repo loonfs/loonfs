@@ -2,7 +2,7 @@
 //! that keep their reservation, merges from a source that isn't a live fork,
 //! and merges on a runtime that has merges turned off.
 
-use super::{MergeOutcome, PlannedCommit, PlannedMerge};
+use super::{PlannedCommit, PlannedMerge};
 use crate::publish::{CommitIntent, FilesystemOperation};
 use crate::publisher::MergeReservation;
 use crate::{
@@ -131,7 +131,7 @@ impl Family {
     async fn plan(&self, request: &MergeRequest) -> PlannedCommit {
         match self.main.plan_merge(request, None).await.expect("plan") {
             PlannedMerge::Candidate(planned) => *planned,
-            PlannedMerge::Committed { commit, .. } => panic!("expected a plan, got {commit:?}"),
+            PlannedMerge::Committed(commit) => panic!("expected a plan, got {commit:?}"),
         }
     }
 
@@ -270,7 +270,7 @@ impl Family {
         planned: PlannedCommit,
         replan: impl FnMut(MergeRequest, MergeReservation) -> BoxFuture<'a, Result<PlannedMerge>>,
     ) -> Result<Commit> {
-        let (MergeOutcome::Found { commit, .. } | MergeOutcome::Committed { commit, .. }) = self
+        let recorded = self
             .main
             .commit_merge(
                 &mut request.clone(),
@@ -278,7 +278,7 @@ impl Family {
                 replan,
             )
             .await?;
-        Ok(commit)
+        Ok(recorded.into_commit())
     }
 }
 
@@ -441,7 +441,8 @@ async fn a_merge_of_an_undone_change_reserves_the_memory_that_its_plan_uses() {
         .main
         .submit_merge(planned.candidate, &planned.reservation)
         .await
-        .expect("the merge");
+        .expect("the merge")
+        .into_commit();
     assert!(commit.merge.is_some());
     assert_eq!(commit.events, Vec::new());
     drop(planned.reservation);
@@ -643,7 +644,8 @@ async fn a_retry_of_a_merge_in_flight_commits_the_merge_once() {
         .main
         .submit_merge(candidate, &reservation)
         .await
-        .expect("the first plan's commit");
+        .expect("the first plan's commit")
+        .into_commit();
     assert_eq!(merged, retried);
     let metadata = family.main.load_metadata().await.expect("metadata");
     assert_eq!(metadata.head_seq, head, "the merge is applied once");
@@ -892,7 +894,8 @@ async fn a_merge_without_a_directory_change_commits_after_an_unrelated_commit() 
         .main
         .submit_merge(planned.candidate, &planned.reservation)
         .await
-        .expect("the merge");
+        .expect("the merge")
+        .into_commit();
     assert!(commit.merge.is_some());
 }
 

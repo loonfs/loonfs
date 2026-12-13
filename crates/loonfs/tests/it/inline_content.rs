@@ -43,7 +43,8 @@ async fn publish_inline(store: &SharedObjectStore, namespace_id: &NamespaceId) -
     .results
     .pop()
     .expect("result")
-    .expect("publish inline");
+    .expect("publish inline")
+    .into_commit();
     match commit.events.as_slice() {
         [loonfs_types::FilesystemEvent::FileCreated { content_ref, .. }] => content_ref.clone(),
         events => panic!("expected one created file, got {events:?}"),

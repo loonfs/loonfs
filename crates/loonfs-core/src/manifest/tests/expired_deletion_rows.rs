@@ -83,6 +83,7 @@ async fn commit<S: ObjectStore + ?Sized>(
     .results
     .pop()
     .expect("one result")
+    .map(|recorded| recorded.into_commit())
 }
 
 /// Writes `bytes` at `path` as the administrator, replacing any file there.

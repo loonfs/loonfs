@@ -31,7 +31,7 @@ pub enum UnitBasis {
 /// and the commit isn't prepared again, so the panic is recorded once. Every other result, a replay
 /// included, came from the view, and after another writer's claim it could
 /// be false.
-pub fn stands_without_confirmation(result: &crate::Result<loonfs_types::Commit>) -> bool {
+pub fn stands_without_confirmation(result: &crate::Result<super::engine::RecordedCommit>) -> bool {
     matches!(result, Err(crate::CoreError::CommitPreparationPanicked(_)))
 }
 
