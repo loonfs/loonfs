@@ -933,3 +933,67 @@ async fn an_eventual_page_ahead_of_the_head_confirms_it_once_at_zero_staleness()
     assert_eq!(requests[0], requests[1]);
     fixture.shutdown().await;
 }
+
+/// Checks that a strong read's refresh decides whether the manifest check
+/// is due once its WAL probe's responses arrive: a probe that takes longer
+/// than the manifest check interval is followed by a successor probe, even
+/// though the check wasn't due when the refresh began.
+///
+/// A fold and a collection can delete the WAL objects above the cached head
+/// while the probe waits, so the probe finds nothing, and only the manifest
+/// check finds the newer manifest.
+#[tokio::test]
+async fn a_wal_probe_longer_than_the_interval_is_followed_by_a_manifest_check() {
+    let namespace_id = namespace_id("long-probe");
+    let wal = wal_prefix(&namespace_id);
+    let recording = Arc::new(RecordingStore::new(
+        BlockingStore::new(
+            MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
+            KeyPredicate::prefix(wal.clone()),
+            OperationSelector::Get,
+        ),
+        KeyPredicate::any(),
+    ));
+    let store: SharedObjectStore = recording.clone();
+    let writer = writer(store.clone(), "long-probe").await;
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("namespace");
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let reader = LoonFs::builder_with_store(store, loonfs::Context::Service)
+        .read_only()
+        .monotonic_timer(clock.clone())
+        .config(loonfs::RuntimeConfig {
+            manifest_revalidation_interval_ms: INTERVAL_MS,
+            ..loonfs::RuntimeConfig::default()
+        })
+        .build()
+        .await
+        .expect("reader")
+        .namespace(&namespace_id);
+    reader.stat("/").await.expect("cache a view");
+    let gate = recording.inner();
+    gate.block_next();
+    recording.reset();
+    let strong = reader.strong();
+    let (read, ()) = futures::join!(strong.stat("/"), async {
+        gate.wait_until_blocked().await;
+        clock.advance_ms(INTERVAL_MS);
+        gate.release();
+    });
+    read.expect("the strong read");
+    let operations = recording.take();
+    let probe = operations
+        .iter()
+        .position(|operation| operation.key().starts_with(&wal))
+        .unwrap_or_else(|| panic!("a WAL probe: {operations:?}"));
+    assert!(
+        operations[probe..].iter().any(|operation| matches!(
+            operation,
+            RecordedOperation::Head { key } if key.starts_with(&metadata_manifest_prefix(&namespace_id))
+        )),
+        "a successor probe after the WAL probe: {operations:?}"
+    );
+    writer.shutdown().await.expect("writer shutdown");
+}

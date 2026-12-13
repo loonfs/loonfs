@@ -103,8 +103,9 @@ impl RuntimeCore {
             // a newer manifest and a collection then deleted the WAL object,
             // the WAL probe finds nothing, but the manifest check finds the
             // newer manifest, or the boundary above the view's manifest.
-            let check_due = head.basis().checked().age_ms()
-                >= self.inner.config.manifest_revalidation_interval_ms;
+            // Whether the check is due is decided after the probe's
+            // response too: a probe that waits past the interval may have
+            // waited past such a fold and collection.
             let observed = self.observation();
             let probed = head
                 .probe_wal(
@@ -115,6 +116,8 @@ impl RuntimeCore {
                 .instrument(phase_span!(self, Phase::ValidationWalProbe, namespace_id))
                 .await
                 .map_err(MetadataProjectionLoadError::LoadHead)?;
+            let check_due = head.basis().checked().age_ms()
+                >= self.inner.config.manifest_revalidation_interval_ms;
             let current = probed
                 && (!check_due
                     || head
