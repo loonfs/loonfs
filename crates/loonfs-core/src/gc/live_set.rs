@@ -21,6 +21,7 @@ use loonfs_objectstore::keys::{extension_segment_object_key, metadata_segment_ob
 use loonfs_objectstore::layout::{manifest_no_of, wal_no_of};
 use loonfs_objectstore::{ListedObject, ObjectStore};
 use loonfs_types::format::manifest::NamespaceManifestPayload;
+use loonfs_types::options::DeleteNamespaceOptions;
 use loonfs_types::{GcResponse, ManifestNo, NamespaceId, RetainedReason, WalNo};
 
 pub(super) struct LiveSet {
@@ -80,7 +81,11 @@ impl LiveSet {
             RetirementStatus::Initializing { tombstone_at_ms } if now_ms >= tombstone_at_ms => {
                 let created_at_ms = current.manifest().payload().created_at_ms;
                 match namespace
-                    .tombstone_initializing_namespace(current, clock)
+                    .tombstone_initializing_namespace(
+                        current,
+                        DeleteNamespaceOptions::default(),
+                        clock,
+                    )
                     .await?
                 {
                     ManifestPublicationOutcome::Published(tombstone) => {

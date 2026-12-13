@@ -11,17 +11,20 @@ use crate::namespace::store::NamespaceStore;
 use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::control::NamespaceStatus;
-use loonfs_types::format::manifest::NamespaceManifestPayload;
 
 impl<S: ObjectStore> NamespaceStore<S> {
-    /// Publishes manifest 2 of this namespace, `manifest_1` with the status
-    /// `active`, and returns the active manifest
+    /// Publishes the active manifest of this namespace, `initializing` with
+    /// the status `active`, and returns the active manifest
     /// ([design note](https://github.com/loonfs/loonfs/blob/main/docs/design/namespace-creation.md#finishing-a-namespace-thats-initializing)).
+    /// `initializing` is the namespace's newest manifest: manifest 1, or a
+    /// fork's manifest 2 when the fork folds its source's WAL tail.
     ///
-    /// The activation puts once, and once more over a fork's manifest 2 that
-    /// won its put (see [`Self::publish_over_initializing`]). When another
-    /// call made the namespace active, the function returns the manifest
-    /// that won the put, and a tombstone returns `namespace_deleted`.
+    /// The activation puts once (see [`Self::publish_over_initializing`]).
+    /// A fork publishes or finds its manifest 2 before its activation, so the
+    /// manifest that can win the activation's number is another call's
+    /// activation or a tombstone. When another call made the namespace
+    /// active, the function returns the manifest that won the put, and a
+    /// tombstone returns `namespace_deleted`.
     ///
     /// An active manifest that this call published becomes the namespace's
     /// cached head, so this process's first read and first writer claim start
@@ -33,11 +36,11 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// discovery.
     pub(crate) async fn publish_active_manifest(
         &self,
-        manifest_1: Held<LoadedManifest>,
+        initializing: Held<LoadedManifest>,
         clock: &OperationClock,
     ) -> Result<Held<LoadedManifest>> {
         let winner = match self
-            .publish_over_initializing(manifest_1, clock, NamespaceManifestPayload::activated)
+            .publish_over_initializing(initializing, clock, |payload| Ok(payload.activated()))
             .await?
         {
             ManifestPublicationOutcome::Published(active) => {

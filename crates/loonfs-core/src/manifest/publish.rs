@@ -155,22 +155,27 @@ impl<S: ObjectStore> NamespaceStore<S> {
 
     /// Publishes the successor of `current`, the newest manifest of an
     /// initializing namespace, that `next` builds from `current`'s payload,
-    /// with one put. When a fork's manifest 2 won the put, the call puts once
-    /// more over manifest 2, so an activation or a tombstone of a fork
-    /// builds on the fork's manifest 2. The format allows three manifests
-    /// after manifest 1 of an initializing namespace (a fork's manifest 2,
-    /// the activation, and the tombstone), so the second put's outcome
-    /// settles the namespace's status, and the caller returns a result that
-    /// depends on the manifest that won.
+    /// with one put. When the newest manifest after a lost put is a fork's
+    /// initializing manifest 2, the call builds the successor again with
+    /// `next` from manifest 2's payload and puts once more. The format allows
+    /// three manifests after manifest 1 of an initializing namespace (a
+    /// fork's manifest 2, the activation, and the tombstone), so the second
+    /// put's outcome settles the namespace's status, and the caller returns
+    /// a result that depends on the manifest that won.
+    ///
+    /// An error from `next` refuses the manifest that `next` was given, and
+    /// the call returns that error without the put of a successor of that
+    /// manifest. A deletion uses this to compare its expected head with each
+    /// manifest that it builds a tombstone on.
     pub(crate) async fn publish_over_initializing(
         &self,
         current: Held<LoadedManifest>,
         clock: &OperationClock,
-        next: impl Fn(&NamespaceManifestPayload) -> NamespaceManifestPayload,
+        next: impl Fn(&NamespaceManifestPayload) -> Result<NamespaceManifestPayload>,
     ) -> Result<ManifestPublicationOutcome> {
         let outcome = self
             .publish_manifest_from(
-                next(current.manifest().payload()),
+                next(current.manifest().payload())?,
                 AddedSegments::WrittenUnderClock,
                 clock,
                 Some(&current),
@@ -184,7 +189,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
                 ) =>
             {
                 self.publish_manifest_from(
-                    next(winner.manifest().payload()),
+                    next(winner.manifest().payload())?,
                     AddedSegments::WrittenUnderClock,
                     clock,
                     Some(&winner),
