@@ -604,9 +604,8 @@ impl NamespacePublisher {
                 // of either queue that ends while the session has no epoch
                 // drops the cached head itself before its caller hears the
                 // outcome, whether or not the slot had a position, see
-                // `SessionEpoch` in core, and so does a commit batch that
-                // wrote a sequence and kept no position, see
-                // `publish_once`.)
+                // `SessionEpoch` in core, and so does every commit batch that
+                // wrote a sequence, see `publish_once`.)
                 if self.read_position.clear() {
                     self.context
                         .runtime_core

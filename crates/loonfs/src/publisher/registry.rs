@@ -32,8 +32,8 @@ pub struct CloseNamespaceReport {
 /// What one close did to the session that it closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClosedSession {
-    /// Commit requests admitted before the close and answered during the
-    /// drain. A request sent again counts once for each copy.
+    /// The commit requests that were outstanding when the close was admitted,
+    /// which the close waited for.
     pub drained_commits: usize,
     /// Whether the close left the namespace's WAL tail folded, which is when
     /// the close's fold published the commits above the manifest of the

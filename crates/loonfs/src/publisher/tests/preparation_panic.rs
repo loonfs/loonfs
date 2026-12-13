@@ -360,6 +360,9 @@ async fn an_unconfirmed_check_plans_again_only_the_results_that_dont_stand() {
         recv_commit(receiver, &label).await;
     }
     let replays = counter(&recorder, "loonfs.publisher.tail_replays");
+    // The test runs on one thread, so this thread's subscriber sees the
+    // worker's spans.
+    let (spans, _subscriber) = capture_closed_spans();
 
     store.arm();
     store.inner().block_next();
@@ -413,4 +416,52 @@ async fn an_unconfirmed_check_plans_again_only_the_results_that_dont_stand() {
         replays + 1,
         "the refused requests are planned again from a load"
     );
+    let log = String::from_utf8(spans.lock().expect("spans lock").clone()).expect("utf8 log");
+    // A line names the closing span last in its chain of spans.
+    let prepared: Vec<_> = log
+        .lines()
+        .filter(|line| line.ends_with("close") || line.contains(": close "))
+        .filter_map(|line| line.rsplit("loonfs.phase{").next())
+        .filter_map(|span| span.split('}').next())
+        .filter(|fields| fields.contains("phase=\"prepare_batch\""))
+        .filter_map(|fields| fields.split("batch_size=").nth(1))
+        .filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .collect();
+    assert_eq!(
+        prepared,
+        ["3", "2"],
+        "the second preparation plans both refused requests"
+    );
+}
+
+/// A writer into a shared buffer, for [`capture_closed_spans`].
+struct SpanSink(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for SpanSink {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("spans lock").extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Installs a debug-level subscriber on this thread that writes a line for
+/// each span that closes, with the span's fields, into the returned buffer,
+/// until the guard drops.
+fn capture_closed_spans() -> (
+    Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::subscriber::DefaultGuard,
+) {
+    let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&captured);
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_writer(move || SpanSink(Arc::clone(&sink)))
+        .finish();
+    (captured, tracing::subscriber::set_default(subscriber))
 }

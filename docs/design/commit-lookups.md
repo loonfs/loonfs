@@ -105,7 +105,7 @@ Why does the load stop at the resolution and an append's chain head? Past those,
 
 ## Costs
 
-- A refused request (a stale revision or a missing parent, for example) has still loaded its rows. A request that its plan refuses at an early precondition, such as a stale namespace head, never reads the rows of its operations' paths, so for that request the load's path reads are extra work.
+- A refused request (a stale revision or a missing parent, for example) has still loaded its rows. A request that its plan refuses at a stale namespace head never reads the rows of its operations' paths, so for that request the load's path reads are extra work.
 - A retry of a commit that's already published pays for a load that it doesn't need.
 - A queued request keeps its loaded rows in memory until its batch, up to 64 KiB, and the rows are charged to its admission. So a namespace whose queue is close to its byte limit queues more of its requests without rows, and refuses a new request with `commit_queue_full` sooner than it would without the rows. A replace of a file at depth 3 keeps about 2 to 3 KB (three bindings by name, three bindings by child, and the newest revision, with no tombstones), and an append keeps about 100 bytes more for the chain's head. This is an estimate from the sizes of the record types, not a measurement.
 - After the session publishes a manifest, the requests already in the queue have rows for the old manifest, and the worker reads their rows in order, as today. Their callers read the same blocks moments earlier, so most of those reads are block-cache hits unless the cache has evicted the blocks.
