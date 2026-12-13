@@ -56,7 +56,6 @@ impl PreparedCandidate {
 
 #[derive(Clone)]
 pub(super) struct BatchCandidate {
-    pub(super) permit: Arc<AdmissionPermit>,
     /// The request's number in admission order, which keys its caller.
     pub(super) admission_no: u64,
     pub(super) candidate: CommitCandidate,
@@ -245,7 +244,6 @@ impl NamespacePublisher {
             .candidate
             .inline_content_bytes_upper_bound(threshold);
         let candidate = BatchCandidate {
-            permit: Arc::clone(&waiter.permit),
             admission_no,
             candidate: candidate.candidate,
             enqueued_at,

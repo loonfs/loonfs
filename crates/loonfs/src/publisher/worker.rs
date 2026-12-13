@@ -1,7 +1,6 @@
 //! The worker that drains a namespace's queue in admission order, publishes
 //! each batch, delivers the results, and paces the publications.
 
-use super::admission::AdmissionPermit;
 use super::folds::{fold_due, WalTailState};
 use super::metrics::PublishOutcome;
 use super::queue::{queued_candidates, BatchCandidate, OpenBatch};
@@ -188,10 +187,6 @@ impl NamespacePublisher {
                 wait_ms = elapsed_ms_from(candidate.enqueued_at, selected_at)
             );
         }
-        let permits: Vec<_> = candidates
-            .iter()
-            .map(|candidate| Arc::clone(&candidate.permit))
-            .collect();
         let queued: Vec<_> = candidates
             .iter()
             .map(|candidate| (candidate.enqueued_at, candidate.write_stop_wait_recorded))
@@ -221,7 +216,7 @@ impl NamespacePublisher {
         drop(publish_span);
 
         let (waiting, delivered_requests, delivered) =
-            split_write_stop_waiters(requests, results, stopped, &queued, &permits);
+            split_write_stop_waiters(requests, results, stopped, &queued);
         self.deliver_batch_results(delivered_requests, delivered, selected_at);
         waiting
     }
@@ -315,6 +310,15 @@ impl NamespacePublisher {
         // embedding crates) exceed rustc's type-recursion depth.
         let publish = Box::pin(engine.publish_batch(candidates, clock)).await;
         let fold_start = self.record_publication(&publish);
+        // A publication that wrote a sequence and kept no position, such as
+        // a put that succeeded beside a request that found its view replaced,
+        // invalidates the cached head, which a read may have cached below the
+        // put, before any caller hears the outcome.
+        if publish.published_seq.is_some() && engine.writer_position().is_none() {
+            self.context
+                .runtime_core
+                .invalidate_namespace_read_cache(&self.namespace_id);
+        }
         drop(engine);
         if let Some(start) = fold_start {
             let _ = start.send(());
@@ -517,7 +521,6 @@ fn split_write_stop_waiters(
     results: Vec<Result<Commit>>,
     mut stopped: Vec<Option<CommitCandidate>>,
     queued: &[(u64, bool)],
-    permits: &[Arc<AdmissionPermit>],
 ) -> (Vec<BatchCandidate>, Vec<u64>, Vec<Result<Commit>>) {
     let mut waiting = Vec::new();
     let (mut delivered_requests, mut delivered) = (Vec::new(), Vec::new());
@@ -530,7 +533,6 @@ fn split_write_stop_waiters(
             (Some(candidate), Some(reason)) => {
                 let (enqueued_at, write_stop_wait_recorded) = queued[index];
                 waiting.push(BatchCandidate {
-                    permit: Arc::clone(&permits[index]),
                     admission_no: request,
                     candidate,
                     enqueued_at,

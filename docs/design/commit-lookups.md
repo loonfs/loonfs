@@ -29,7 +29,7 @@ What can change between the load and the plan is the [WAL tail](../specs/glossar
 
 The namespace's queue is where a request gets its place in the publication order, and where the worker takes the request over. On the first poll of the caller's future, `NamespacePublisher::submit_candidate` checks that the session accepts commits, takes the request's admission permit (taking the permit charges the namespace's admission limits, and LoonFS returns `commit_queue_full` when they're reached), and checks that the request fits one WAL object. (A merge is submitted through a path of its own, which this note doesn't change.)
 
-Once the caller's task has the admission permit, it runs a "load", which reads from the manifest the rows that the request's plan will look up. The request enters the queue after its load ends, when its task takes the queue's lock, and from then on the worker publishes the request even if the caller goes away. The session check runs again under the queue's lock when the request enters the queue, so a request whose session was fenced during its load is refused. Every request enters the queue on its own, even one identical to a request in flight, and a request whose commit ID is in the queue's last batch goes into a later batch, so each request gets its own answer. The [write-stop wait](write-stop-wait.md) is measured from when the request enters the queue.
+Once the caller's task has the admission permit, it runs a "load", which reads from the manifest the rows that the request's plan will look up. The request enters the queue after its load ends, when its task takes the queue's lock, and from then on the worker publishes the request even if the caller goes away. The session check runs again under the queue's lock when the request enters the queue, so a request whose session was fenced during its load is refused. Every request enters the queue on its own, even one identical to a request in flight, and a request whose commit ID is in the queue's last batch goes into a later batch, so each request gets its own answer. The [write-stop wait](write-stop-wait.md) is measured from a time that the request's task reads just before it takes the queue's lock.
 
 ### The caller loads
 
@@ -86,7 +86,7 @@ Planning order, validation order, errors and every result are what they are toda
 
 The contract is that a loaded answer is the value that the lookup it replaces would have read. The read path's preloads follow the same contract (see `MetadataViewSession::preload_attributes`).
 
-A load whose store read fails keeps the answers it already has and stops. The plan reads the remaining keys itself and returns whatever result those reads produce, which can be success where the load failed. A panic in a load is logged, and the request enters the queue with no loaded rows. A load reads no content and writes nothing.
+A resolution whose store read fails keeps the answers it already has and stops, and the load's other resolutions continue. The plan reads the remaining keys itself and returns whatever result those reads produce, which can be success where the load failed. A panic in a load is logged, and the request enters the queue with no loaded rows. A load reads no content and writes nothing.
 
 ## What changes for a caller
 
@@ -105,7 +105,7 @@ Why does the load stop at the resolution and an append's chain head? Past those,
 
 ## Costs
 
-- A refused request (a stale revision or a missing parent, for example) has still loaded its rows. Its plan would read the same rows while the engine is locked, so the load moves those reads and doesn't add them.
+- A refused request (a stale revision or a missing parent, for example) has still loaded its rows. A request that its plan refuses at an early precondition, such as a stale namespace head, never reads the rows of its operations' paths, so for that request the load's path reads are extra work.
 - A retry of a commit that's already published pays for a load that it doesn't need.
 - A queued request keeps its loaded rows in memory until its batch, up to 64 KiB, and the rows are charged to its admission. So a namespace whose queue is close to its byte limit queues more of its requests without rows, and refuses a new request with `commit_queue_full` sooner than it would without the rows. A replace of a file at depth 3 keeps about 2 to 3 KB (three bindings by name, three bindings by child, and the newest revision, with no tombstones), and an append keeps about 100 bytes more for the chain's head. This is an estimate from the sizes of the record types, not a measurement.
 - After the session publishes a manifest, the requests already in the queue have rows for the old manifest, and the worker reads their rows in order, as today. Their callers read the same blocks moments earlier, so most of those reads are block-cache hits unless the cache has evicted the blocks.

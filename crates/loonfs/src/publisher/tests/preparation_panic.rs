@@ -327,3 +327,90 @@ async fn a_batch_of_a_panic_in_preparation_alone_sends_no_check() {
     assert_eq!(store.inner().attempts(), 0, "no check");
     assert_eq!(store.attempts(), 1, "prepared once");
 }
+
+/// Checks that when the session's check doesn't confirm a batch that wrote
+/// nothing, only the requests whose results don't stand are planned again:
+/// the batch's commit whose preparation panics, between two refused
+/// requests, keeps `server_error` and is prepared once, the panic is
+/// recorded once, the two refused requests are planned again from a load,
+/// and each request gets its own answer.
+#[tokio::test]
+async fn an_unconfirmed_check_plans_again_only_the_results_that_dont_stand() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let store = Arc::new(panicking_store(BlockingStore::new(
+        LocalFsStore::new(temp_dir.path()).expect("store"),
+        KeyPredicate::manifest(&namespace_id),
+        OperationSelector::Head,
+    )));
+    let recorder = Arc::new(DefaultMetricsRecorder::new());
+    let (session, publisher) = session_publisher(
+        store.clone(),
+        &namespace_id,
+        TestCore {
+            metrics_recorder: Some(recorder.clone()),
+            ..TestCore::unpaced()
+        },
+    )
+    .await;
+    for candidate in setup_candidates() {
+        let label = candidate.commit_id().to_string();
+        let receiver =
+            try_admit_candidate(&publisher, &namespace_id, candidate).expect("admit setup commit");
+        recv_commit(receiver, &label).await;
+    }
+    let replays = counter(&recorder, "loonfs.publisher.tail_replays");
+
+    store.arm();
+    store.inner().block_next();
+    // `/a` is a file and `/missing` doesn't exist, so both neighbors are
+    // refused, each with its own error, and the batch puts nothing.
+    let first = admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("first", "a"),
+    );
+    let failed = try_admit_candidate(&publisher, &namespace_id, panicking())
+        .expect("admit the panicking commit");
+    let third = admit_commit(
+        &publisher,
+        &namespace_id,
+        create_directory_request("third", "missing/child"),
+    );
+    bounded(Duration::from_secs(10), store.inner().wait_until_blocked())
+        .await
+        .expect("the session checks its position");
+    // Without a position, the check doesn't confirm the batch.
+    session
+        ._writer
+        .mode
+        .publisher
+        .drop_session_view(&namespace_id)
+        .await;
+    store.inner().release();
+
+    let first = first
+        .await
+        .expect("first receiver")
+        .expect_err("the first request is refused");
+    let error = failed
+        .await
+        .expect("panicking receiver")
+        .expect_err("the panicking commit fails");
+    let third = third
+        .await
+        .expect("third receiver")
+        .expect_err("the third request is refused");
+    assert_eq!(
+        (first.code(), third.code()),
+        (ErrorCode::PathConflict, ErrorCode::PathNotFound)
+    );
+    assert_preparation_panicked(&error);
+    assert_eq!(store.attempts(), 1, "prepared once");
+    assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
+    assert_eq!(
+        counter(&recorder, "loonfs.publisher.tail_replays"),
+        replays + 1,
+        "the refused requests are planned again from a load"
+    );
+}

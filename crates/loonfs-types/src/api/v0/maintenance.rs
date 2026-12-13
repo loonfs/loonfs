@@ -354,7 +354,8 @@ pub struct CloseWriterSessionResponse {
 pub enum CloseWriterSessionOutcome {
     /// The server had an open writer session for the namespace and closed it.
     Closed {
-        /// The number of commits that the session had admitted and that the close waited for.
+        /// The number of commit requests that the session had admitted and that the close waited
+        /// for. A request sent again counts once for each copy, and its copies publish one commit.
         drained_commits: u64,
         /// Whether the close left the namespace's WAL tail folded, so the next writer replays
         /// no commit of this server. `false` when the close's fold failed, and when the

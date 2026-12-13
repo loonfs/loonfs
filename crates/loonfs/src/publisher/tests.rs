@@ -507,24 +507,26 @@ fn one_fold_at_a_time() -> ExecutionBudget {
         .build()
 }
 
-/// Yields until `expected` requests that have `commit_id` are queued.
-async fn wait_for_commit_waiters(
+/// Waits until `expected` requests that have `commit_id` are queued.
+async fn wait_for_queued_commit_id(
     publisher: &NamespacePublisher,
     commit_id: &CommitId,
     expected: usize,
 ) {
-    loop {
-        let queued = publisher_state(publisher)
+    bounded(Duration::from_secs(10), async {
+        while publisher_state(publisher)
             .queue
             .iter()
             .flat_map(|batch| &batch.candidates)
             .filter(|queued| queued.candidate.commit_id() == commit_id)
-            .count();
-        if queued >= expected {
-            return;
+            .count()
+            < expected
+        {
+            tokio::task::yield_now().await;
         }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("the requests are queued");
 }
 
 /// Returns the administrator proof for the namespace of `publisher`, whose
@@ -1192,9 +1194,9 @@ async fn a_retry_of_a_committed_request_replays_beside_another_request_under_its
         tokio::spawn(async move { publisher.submit(CommitCandidate::new(request)).await })
     };
     let reused = CommitId::parse("reused").expect("valid commit id");
-    wait_for_commit_waiters(&publisher, &reused, 1).await;
+    wait_for_queued_commit_id(&publisher, &reused, 1).await;
     let retry = admit_commit(&publisher, &namespace_id, original);
-    wait_for_commit_waiters(&publisher, &reused, 2).await;
+    wait_for_queued_commit_id(&publisher, &reused, 2).await;
 
     store.release();
     assert_eq!(
@@ -1251,7 +1253,7 @@ async fn another_request_under_a_commit_id_in_flight_gets_the_conflict_with_the_
         tokio::spawn(async move { publisher.submit(CommitCandidate::new(request)).await })
     };
     let active_commit_id = CommitId::parse("active").expect("valid commit id");
-    wait_for_commit_waiters(&publisher, &active_commit_id, 2).await;
+    wait_for_queued_commit_id(&publisher, &active_commit_id, 2).await;
 
     store.release();
     let active_response = recv_commit(active, "active").await;
@@ -1425,7 +1427,7 @@ async fn publisher_limit_counts_a_request_its_duplicate_and_another_request_unde
         tokio::spawn(async move { publisher.submit(CommitCandidate::new(request)).await })
     };
     let pending_commit_id = CommitId::parse("pending-0").expect("valid commit id");
-    wait_for_commit_waiters(&publisher, &pending_commit_id, 3).await;
+    wait_for_queued_commit_id(&publisher, &pending_commit_id, 3).await;
 
     let overflow = try_admit_commit(
         &publisher,

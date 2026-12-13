@@ -221,7 +221,8 @@ pub(super) fn estimated_admission_bytes(
     namespace_id: &NamespaceId,
     estimated_request_bytes: usize,
 ) -> usize {
-    // Include the channel, the commit ID copy and the queue bookkeeping.
+    // Include the channel, the permit's copy of the namespace ID and the
+    // queue bookkeeping.
     // Candidate bytes include any proof or rejection data retained while
     // waiting to publish.
     estimated_request_bytes
@@ -367,19 +368,19 @@ impl Drop for AdmissionPermit {
     }
 }
 
-/// The worker retains admission until delivery, even if the receiver is gone.
-/// A contending caller also keeps this permit while retaining its candidate;
-/// retries share it instead of competing for a second admission slot.
+/// The caller of one admitted request. The worker keeps the request's
+/// admission until it delivers the result, even if the receiver is gone.
 pub(super) struct AdmittedWaiter<T> {
     sender: oneshot::Sender<T>,
-    pub(super) permit: Arc<AdmissionPermit>,
+    /// Kept for its charge, which is returned when the waiter is dropped.
+    _permit: Arc<AdmissionPermit>,
 }
 
 impl<T> AdmittedWaiter<T> {
     pub(super) fn new(sender: oneshot::Sender<T>, permit: &Arc<AdmissionPermit>) -> Self {
         Self {
             sender,
-            permit: Arc::clone(permit),
+            _permit: Arc::clone(permit),
         }
     }
 

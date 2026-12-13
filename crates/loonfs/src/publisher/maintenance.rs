@@ -41,8 +41,8 @@ impl Drop for AdmittedMaintenance<'_> {
 }
 
 /// The close of a session that admitted work until the close, with the
-/// number of commits that the session had admitted and the close's own fold,
-/// admitted as the session's maintenance.
+/// number of commit requests that the session had admitted and the close's
+/// own fold, admitted as the session's maintenance.
 pub(super) struct AdmittedClose<'a> {
     pub(super) drained_commits: usize,
     pub(super) fold: AdmittedMaintenance<'a>,

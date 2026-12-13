@@ -224,7 +224,7 @@
         "description": "The server had an open writer session for the namespace and closed it.",
         "properties": {
           "drained_commits": {
-            "description": "The number of commits that the session had admitted and that the close waited for.",
+            "description": "The number of commit requests that the session had admitted and that the close waited\nfor. A request sent again counts once for each copy, and its copies publish one commit.",
             "format": "int64",
             "minimum": 0,
             "type": "integer"
