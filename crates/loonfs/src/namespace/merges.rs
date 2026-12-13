@@ -15,7 +15,7 @@ use crate::{
 use futures::future::BoxFuture;
 use loonfs_core::limits::{MAX_CONTENTION_ATTEMPTS, OPERATION_SNAPSHOT_TTL_MS};
 use loonfs_core::publish::RecordedCommit;
-use loonfs_core::{MergeAllowance, MergeRequest};
+use loonfs_core::{MergeAllowance, MergeRequest, MergeRoute};
 use loonfs_types::format::wal::MergeRecord;
 use std::sync::{Mutex, MutexGuard};
 
@@ -172,38 +172,43 @@ impl Namespace<Writable> {
     ) -> Result<PlannedMerge> {
         let source_namespace_id = &request.source_namespace_id;
         // Boxed so the merge's future stays within the compiler's layout depth.
-        self.plan_commit(request, reservation, |main, allowance| {
-            Box::pin(async move {
-                // The plan runs inside this namespace's read loop, which runs
-                // the plan again after a replaced manifest of either
-                // namespace, so the fork is read here without a loop of its
-                // own.
-                let fork = self
-                    .core
-                    .pinned_read(source_namespace_id, HeadConfirmation::View)
-                    .await?;
-                main.engine
-                    .check_merge(&main.context, &fork.engine, &fork.context, request)
-                    .await?;
-                let prepared_at_ms = self.core.now_ms();
-                let fork = self
-                    .snapshot_fork(source_namespace_id, prepared_at_ms)
-                    .await?;
-                let plan = main
-                    .engine
-                    .plan_merge(
-                        &main.context,
-                        &fork.engine,
-                        &fork.context,
-                        request,
-                        prepared_at_ms,
-                        allowance,
-                    )
-                    .await?;
-                let record = plan.record().clone();
-                Ok::<_, Error>((plan.into_candidate()?, record))
-            })
-        })
+        self.plan_commit(
+            request,
+            MergeRoute::Merge,
+            reservation,
+            |main, allowance| {
+                Box::pin(async move {
+                    // The plan runs inside this namespace's read loop, which runs
+                    // the plan again after a replaced manifest of either
+                    // namespace, so the fork is read here without a loop of its
+                    // own.
+                    let fork = self
+                        .core
+                        .pinned_read(source_namespace_id, HeadConfirmation::View)
+                        .await?;
+                    main.engine
+                        .check_merge(&main.context, &fork.engine, &fork.context, request)
+                        .await?;
+                    let prepared_at_ms = self.core.now_ms();
+                    let fork = self
+                        .snapshot_fork(source_namespace_id, prepared_at_ms)
+                        .await?;
+                    let plan = main
+                        .engine
+                        .plan_merge(
+                            &main.context,
+                            &fork.engine,
+                            &fork.context,
+                            request,
+                            prepared_at_ms,
+                            allowance,
+                        )
+                        .await?;
+                    let record = plan.record().clone();
+                    Ok::<_, Error>((plan.into_candidate()?, record))
+                })
+            },
+        )
         .await
     }
 
@@ -216,6 +221,10 @@ impl Namespace<Writable> {
     ///
     /// The receipt lookup comes first, so a retry of a commit that committed
     /// reserves nothing and writes nothing, even after the fork was deleted.
+    /// A commit of the other route under the ID returns
+    /// `commit_id_reuse_conflict`, because the pair of this namespace and the
+    /// request's fork decides the route, and a merge's identity doesn't
+    /// record the route (see [`loonfs_core::NamespaceEngine::find_merge`]).
     /// The receipt lookup and the plan read one view of this namespace, as a
     /// read does: a view that a newer manifest replaced, whose segments a
     /// collection removed, is read once more from the current manifest, and
@@ -227,6 +236,7 @@ impl Namespace<Writable> {
     pub(super) async fn plan_commit<Plan>(
         &self,
         request: &MergeRequest,
+        route: MergeRoute,
         reservation: Option<MergeReservation>,
         plan: impl Fn(PinnedRead, MergeAllowance) -> Plan,
     ) -> Result<PlannedMerge>
@@ -236,7 +246,11 @@ impl Namespace<Writable> {
         let held = Mutex::new(reservation);
         self.core
             .read(&self.namespace_id, Consistency::Strong, |target| async {
-                if let Some(commit) = target.engine.find_merge(&target.context, request).await? {
+                if let Some(commit) = target
+                    .engine
+                    .find_merge(&target.context, request, route)
+                    .await?
+                {
                     return Ok(PlannedMerge::Committed(commit));
                 }
                 let reservation = match lock_reservation(&held).take() {

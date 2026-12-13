@@ -10,7 +10,8 @@ use loonfs_core::test_support::{
     administrator_of, namespace_store_with_segment_cache, NamespaceFixture, WriterAt,
 };
 use loonfs_core::{
-    CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, NamespaceWriterEngine,
+    CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, MergeRoute,
+    NamespaceWriterEngine,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::{attribute_key, attribute_text, namespace_id};
@@ -184,7 +185,10 @@ impl Family {
         let main = self.engine(&self.main, subject);
         let fork = self.engine(&self.fork, subject);
         let main_context = read_context(&self.store, &self.main).await;
-        if let Some(merged) = main.find_merge(&main_context, request).await? {
+        if let Some(merged) = main
+            .find_merge(&main_context, request, MergeRoute::Merge)
+            .await?
+        {
             return Ok(merged.into_commit());
         }
         let fork_context = read_context(&self.store, &self.fork).await;

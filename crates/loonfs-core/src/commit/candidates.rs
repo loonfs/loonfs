@@ -213,13 +213,7 @@ pub(crate) fn commit_response_from_receipt(
     kind: RequestKind,
 ) -> Result<RecordedCommit> {
     if commit.semantic_commit_fingerprint != *semantic_identity {
-        return Err(CoreError::CommitIdReuseConflict {
-            commit_id: record.commit_id.to_string(),
-            committed: CommittedReceipt {
-                committed_seq: record.committed_seq,
-                committed_fingerprint: commit.semantic_commit_fingerprint.clone(),
-            },
-        });
+        return Err(commit_id_reuse_conflict(record, commit));
     }
     if kind == RequestKind::Merge && commit.merge.is_none() {
         return Err(CoreError::NamespaceCorrupt(format!(
@@ -229,6 +223,22 @@ pub(crate) fn commit_response_from_receipt(
         )));
     }
     RecordedCommit::from_wal_record(namespace_id, commit)
+}
+
+/// Returns the `commit_id_reuse_conflict` of a request that isn't the one
+/// that committed `commit`, the retained commit row of the commit receipt
+/// `record`.
+pub(crate) fn commit_id_reuse_conflict(
+    record: &CommitReceiptRecord,
+    commit: &WalCommitPayload,
+) -> CoreError {
+    CoreError::CommitIdReuseConflict {
+        commit_id: record.commit_id.to_string(),
+        committed: CommittedReceipt {
+            committed_seq: record.committed_seq,
+            committed_fingerprint: commit.semantic_commit_fingerprint.clone(),
+        },
+    }
 }
 
 pub(crate) fn validate_inline_content_references<'a>(

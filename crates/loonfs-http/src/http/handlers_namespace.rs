@@ -562,7 +562,7 @@ pub(super) async fn fork_namespace(
             (status = 401, description = "Unauthorized", body = ErrorResponse),
             (status = 403, description = "Forbidden", body = ErrorResponse),
             (status = 404, description = "The namespace or the fork doesn't exist, and `details.namespace_id` identifies which", body = ErrorResponse),
-            (status = 409, description = "Merge conflict, range conflict, or history below a retention floor", body = ErrorResponse),
+            (status = 409, description = "Merge conflict, range conflict, commit ID reuse, or history below a retention floor", body = ErrorResponse),
             (status = 410, description = "The namespace or the fork was deleted, and `details.namespace_id` identifies which", body = ErrorResponse),
             (status = 413, description = "The merge is too large, or the JSON body exceeds the 2 MiB limit", body = ErrorResponse),
             crate::http::openapi::UnavailableResponses
@@ -747,7 +747,7 @@ pub(super) async fn fork_namespace_for_rebase(
             (status = 401, description = "Unauthorized", body = ErrorResponse),
             (status = 403, description = "Forbidden", body = ErrorResponse),
             (status = 404, description = "The new fork or the fork doesn't exist, and `details.namespace_id` identifies which", body = ErrorResponse),
-            (status = 409, description = "Range conflict, or history below a retention floor", body = ErrorResponse),
+            (status = 409, description = "Range conflict, commit ID reuse, or history below a retention floor", body = ErrorResponse),
             (status = 410, description = "The new fork or the fork was deleted, and `details.namespace_id` identifies which", body = ErrorResponse),
             (status = 413, description = "The replay commit is too large, or the JSON body exceeds the 2 MiB limit", body = ErrorResponse),
             crate::http::openapi::UnavailableResponses

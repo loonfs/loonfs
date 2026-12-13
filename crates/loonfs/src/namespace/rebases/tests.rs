@@ -1,6 +1,9 @@
 //! Replay commits that race another writer of the rebase's new fork,
 //! retries of a replay commit that committed, which return its conflict
-//! report, and a rebase that the fork's own retention floor refuses.
+//! report, a merge and a replay under the commit ID of the other route's
+//! commit or of another fork's replay commit, a retry of a merge into a
+//! rebase's new fork, and a rebase that the fork's own retention floor
+//! refuses.
 
 mod merges_after_rebase;
 mod split_replays;
@@ -14,7 +17,9 @@ use crate::{
 use loonfs_core::MergeRequest;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::{namespace_id, writer_id};
-use loonfs_types::{DeleteDirectoryBehavior, DestinationBehavior, ManifestNo, MergeConflictKind};
+use loonfs_types::{
+    CommitSeq, DeleteDirectoryBehavior, DestinationBehavior, ManifestNo, MergeConflictKind,
+};
 use std::sync::Arc;
 
 fn actor() -> ActorId {
@@ -221,6 +226,173 @@ async fn a_fresh_runtime_returns_a_committed_replay_commits_conflict_report() {
     let retried = replay(&fresh, &fork_id, &rebase_id).await;
     assert_eq!(retried.conflicts, replayed.conflicts);
     assert_eq!(retried.namespace.head_seq, replayed.namespace.head_seq);
+}
+
+/// Checks that `error` is the `commit_id_reuse_conflict` of a request under
+/// `commit_id`, which a commit at `committed_seq` already used.
+fn assert_reuse_conflict(error: &crate::Error, commit_id: &str, committed_seq: CommitSeq) {
+    assert_eq!(error.code(), ErrorCode::CommitIdReuseConflict, "{error:?}");
+    let details = error.details().expect("the conflict's details");
+    assert_eq!(
+        details.commit_id,
+        Some(CommitId::parse(commit_id).expect("commit id"))
+    );
+    assert_eq!(
+        details.committed.map(|committed| committed.committed_seq),
+        Some(committed_seq)
+    );
+}
+
+/// Checks that a merge of the fork into its rebase's new fork, under the
+/// commit ID of the new fork's replay commit, returns
+/// `commit_id_reuse_conflict` and commits nothing, while a merge under a new
+/// commit ID returns the merge plan's `invalid_request`.
+#[tokio::test]
+async fn a_merge_under_a_replay_commits_id_is_a_reuse_conflict() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let runtime = runtime_on(store, "rebase-writer").await;
+    let (fork_id, rebase_id) = rebase_with_one_conflict(&runtime).await;
+    let replayed = replay(&runtime, &fork_id, &rebase_id).await;
+    let rebase = runtime
+        .open_namespace(&rebase_id)
+        .await
+        .expect("open the new fork");
+    let options = MergeForkOptions {
+        commit_id: Some(CommitId::parse("replay").expect("commit id")),
+        ..MergeForkOptions::default()
+    };
+
+    let error = rebase
+        .merge_fork_with_options(&fork_id, &options)
+        .await
+        .expect_err("a merge under the replay commit's ID");
+    let new_id_error = rebase
+        .merge_fork(&fork_id)
+        .await
+        .expect_err("a merge under a new ID");
+
+    assert_reuse_conflict(&error, "replay", replayed.commit.committed_seq);
+    assert_eq!(
+        new_id_error.code(),
+        ErrorCode::InvalidRequest,
+        "{new_id_error:?}"
+    );
+    assert_eq!(
+        new_id_error.invalid_request_param().as_deref(),
+        Some("source_namespace_id")
+    );
+    assert!(
+        new_id_error
+            .to_string()
+            .contains("namespace `main-fork` isn't a fork of `main-rebase`"),
+        "the merge plan's refusal: {new_id_error}"
+    );
+    let head_seq = rebase.load_metadata().await.expect("the new fork").head_seq;
+    assert_eq!(head_seq, replayed.namespace.head_seq);
+}
+
+/// Checks that a rebase's new fork returns its own fork's merge to a retry
+/// of the merge, and that a replay from that fork under the merge's commit
+/// ID returns `commit_id_reuse_conflict` and commits nothing, while a replay
+/// under a new commit ID returns the replay plan's `invalid_request`.
+#[tokio::test]
+async fn a_replay_under_a_merges_id_is_a_reuse_conflict() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let runtime = runtime_on(store, "rebase-writer").await;
+    let (_, rebase_id) = rebase_with_one_conflict(&runtime).await;
+    let child_id = namespace_id("main-rebase-child");
+    runtime
+        .fork_namespace(&rebase_id, &child_id)
+        .await
+        .expect("a fork of the new fork");
+    runtime
+        .open_namespace(&child_id)
+        .await
+        .expect("open the new fork's fork")
+        .put_file("/c.txt", b"c")
+        .await
+        .expect("write in the new fork's fork");
+    let rebase = runtime
+        .open_namespace(&rebase_id)
+        .await
+        .expect("open the new fork");
+    let options = MergeForkOptions {
+        commit_id: Some(CommitId::parse("merge").expect("commit id")),
+        ..MergeForkOptions::default()
+    };
+    let merged = rebase
+        .merge_fork_with_options(&child_id, &options)
+        .await
+        .expect("the merge");
+
+    let retried = rebase
+        .merge_fork_with_options(&child_id, &options)
+        .await
+        .expect("a retry of the merge");
+    let error = rebase
+        .replay_fork_with_options(&child_id, &options)
+        .await
+        .expect_err("a replay under the merge's ID");
+    let new_id_error = rebase
+        .replay_fork(&child_id)
+        .await
+        .expect_err("a replay under a new ID");
+
+    assert_eq!(retried, merged);
+    assert_reuse_conflict(&error, "merge", merged.committed_seq);
+    assert_eq!(
+        new_id_error.code(),
+        ErrorCode::InvalidRequest,
+        "{new_id_error:?}"
+    );
+    assert_eq!(
+        new_id_error.invalid_request_param().as_deref(),
+        Some("source_namespace_id")
+    );
+    assert!(
+        new_id_error
+            .to_string()
+            .contains("namespace `main-rebase` isn't a rebase of fork `main-rebase-child`"),
+        "the replay plan's refusal: {new_id_error}"
+    );
+    let head_seq = rebase.load_metadata().await.expect("the new fork").head_seq;
+    assert_eq!(head_seq, merged.committed_seq);
+}
+
+/// Checks that a replay into the rebase's new fork under the commit ID of
+/// its replay commit, from another fork of `main`, returns
+/// `commit_id_reuse_conflict`, and commits nothing.
+#[tokio::test]
+async fn a_replay_of_another_fork_under_a_replay_commits_id_is_a_reuse_conflict() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let runtime = runtime_on(store, "rebase-writer").await;
+    let (fork_id, rebase_id) = rebase_with_one_conflict(&runtime).await;
+    let other_id = namespace_id("main-fork-2");
+    runtime
+        .fork_namespace(&namespace_id("main"), &other_id)
+        .await
+        .expect("another fork");
+    let replayed = replay(&runtime, &fork_id, &rebase_id).await;
+    let rebase = runtime
+        .open_namespace(&rebase_id)
+        .await
+        .expect("open the new fork");
+    let options = MergeForkOptions {
+        commit_id: Some(CommitId::parse("replay").expect("commit id")),
+        ..MergeForkOptions::default()
+    };
+
+    let error = rebase
+        .replay_fork_with_options(&other_id, &options)
+        .await
+        .expect_err("a replay of another fork under the replay commit's ID");
+
+    assert_reuse_conflict(&error, "replay", replayed.commit.committed_seq);
+    let head_seq = rebase.load_metadata().await.expect("the new fork").head_seq;
+    assert_eq!(head_seq, replayed.namespace.head_seq);
 }
 
 /// Checks that a rebase of a fork whose own retention floor is above the

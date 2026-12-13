@@ -9,7 +9,7 @@ use crate::{
     CommitId, Consistency, Error, LoonFs, MergeForkOptions, Namespace, NamespaceId,
     NamespaceMetadata, ReplayForkResponse, Result, Writable,
 };
-use loonfs_core::MergeRequest;
+use loonfs_core::{MergeRequest, MergeRoute};
 
 impl LoonFs<Writable> {
     /// Creates `new_namespace_id` as a rebase's new fork of
@@ -161,44 +161,49 @@ impl Namespace<Writable> {
     ) -> Result<PlannedMerge> {
         let source_namespace_id = &request.source_namespace_id;
         // Boxed so the replay's future stays within the compiler's layout depth.
-        self.plan_commit(request, reservation, |new_fork, allowance| {
-            Box::pin(async move {
-                let new_fork = &new_fork;
-                // The plan runs inside the new fork's read loop, which runs the
-                // plan again after a replaced manifest of either namespace, so
-                // the source namespace is read here without a loop of its own.
-                let fork = self
-                    .core
-                    .pinned_read(source_namespace_id, Consistency::Strong)
-                    .await?;
-                let basis = new_fork
-                    .engine
-                    .check_replay(&new_fork.context, &fork.engine, &fork.context, request)
-                    .await?;
-                let prepared_at_ms = self.core.now_ms();
-                let fork = self
-                    .snapshot_fork(source_namespace_id, prepared_at_ms)
-                    .await?;
-                let snapshot = self
-                    .core
-                    .pinned_read_at_snapshot(&self.namespace_id, &basis.fork_point_snapshot_id)
-                    .await?;
-                let plan = new_fork
-                    .engine
-                    .plan_replay(
-                        &new_fork.context,
-                        &fork.engine,
-                        &fork.context,
-                        &snapshot.context,
-                        request,
-                        prepared_at_ms,
-                        allowance,
-                    )
-                    .await?;
-                let record = plan.record().clone();
-                Ok::<_, Error>((plan.into_candidate(), record))
-            })
-        })
+        self.plan_commit(
+            request,
+            MergeRoute::Replay,
+            reservation,
+            |new_fork, allowance| {
+                Box::pin(async move {
+                    let new_fork = &new_fork;
+                    // The plan runs inside the new fork's read loop, which runs the
+                    // plan again after a replaced manifest of either namespace, so
+                    // the source namespace is read here without a loop of its own.
+                    let fork = self
+                        .core
+                        .pinned_read(source_namespace_id, Consistency::Strong)
+                        .await?;
+                    let basis = new_fork
+                        .engine
+                        .check_replay(&new_fork.context, &fork.engine, &fork.context, request)
+                        .await?;
+                    let prepared_at_ms = self.core.now_ms();
+                    let fork = self
+                        .snapshot_fork(source_namespace_id, prepared_at_ms)
+                        .await?;
+                    let snapshot = self
+                        .core
+                        .pinned_read_at_snapshot(&self.namespace_id, &basis.fork_point_snapshot_id)
+                        .await?;
+                    let plan = new_fork
+                        .engine
+                        .plan_replay(
+                            &new_fork.context,
+                            &fork.engine,
+                            &fork.context,
+                            &snapshot.context,
+                            request,
+                            prepared_at_ms,
+                            allowance,
+                        )
+                        .await?;
+                    let record = plan.record().clone();
+                    Ok::<_, Error>((plan.into_candidate(), record))
+                })
+            },
+        )
         .await
     }
 }

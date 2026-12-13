@@ -62,7 +62,7 @@ The planner also bounds the range, because it loads every inode that the range's
 
 To merge a fork, the server:
 
-1. Looks up the receipt for the request's commit ID, and returns the original commit if a merge with that ID was already committed.
+1. Looks up the receipt for the request's commit ID, and returns the original commit if a matching request to `POST /merges` with that ID was already committed. A receipt of a replay commit that `POST /replays` committed returns `commit_id_reuse_conflict`.
 2. Reserves 8 MiB of the merge allowance (or the whole allowance, if the allowance is smaller). If other merges' reservations leave no room, the server returns `server_busy` at this step, before it plans anything. The reservation grows while the server plans the merge.
 3. Reads the fork's manifest, and fails with `invalid_request` unless the namespace that stores the fork's basis manifest (`fork_basis.manifest.owner_namespace_id`) is `ns`. The fork point is the fork basis's `fork_point_seq`.
 4. Refuses a fork point below main's retention floor with `below_retention_floor`.
@@ -112,7 +112,7 @@ To rebase a fork, the server takes steps 1 to 5 in the call that creates the new
 3. Creates the new fork of `ns`'s current head. The fork snapshot of the new fork keeps main's manifest at that head readable.
 4. During that creation, before it publishes the new fork's first manifest, takes a temporary snapshot of `ns`'s head, checks the fork point again against main's retention floor as that snapshot's manifest records it, and reads the fork sequence that the fork's next merge into main would have started after (`resume_after_seq`) from the merge index of that snapshot's manifest. If the check fails, which happens only if a fold published a higher retention floor on main after step 2, the server returns `below_retention_floor` without publishing a manifest, and the temporary snapshot expires. The fork snapshot is written after the first manifest, as for any fork.
 5. Records `rebased_from` in the new fork's fork basis (`fork_basis`), with the fork's namespace ID and `resume_after_seq`. A fork whose fork basis has no `rebased_from` is an ordinary fork.
-6. Looks up the receipt for the request's commit ID in the new fork, and, if a matching replay commit with that ID was already committed, returns it as the last step describes.
+6. Looks up the receipt for the request's commit ID in the new fork, and, if a matching request to `POST /replays` with that ID was already committed, returns its replay commit as the last step describes. A receipt of a merge that `POST /merges` committed returns `commit_id_reuse_conflict`.
 7. Reserves part of the merge allowance, as the merge route does at its step 2.
 8. Checks that the new fork's `rebased_from` identifies the fork, or fails with `invalid_request`.
 9. Looks in the new fork's merge index for the fork's newest "replay row", which is a `merges` row that an earlier replay commit wrote above the new fork's fork point. The range starts after that row's `source_through_seq`, or after `resume_after_seq` if there's no replay row yet, so the route never reads a row that the new fork inherited from main.

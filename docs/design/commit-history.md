@@ -31,7 +31,7 @@ To handle a retried commit, LoonFS:
 
 1. Finds the receipt by commit ID.
 2. Reads the commit row at the receipt's sequence.
-3. Compares that row's fingerprint with the retried request's fingerprint.
+3. Compares that row's fingerprint with the retried request's fingerprint, and for a merge or a replay commit, checks that the retried request is on the route that committed the row, because the fingerprint's encoding doesn't record the route.
 4. Rebuilds the response from that row.
 
 The two rows share a run and a retention rule, so a receipt whose commit row is missing is corruption, not a record that retention removed.
