@@ -8,7 +8,7 @@
 use crate::block_cache::CacheScope;
 use crate::block_cache::{
     CheckStart, DecodedBlock, DecodedBlockCache, DecodedBlockCacheConfig, DecodedBlockCacheStats,
-    DecodedBlockKey,
+    DecodedBlockKey, StartedInsert,
 };
 use crate::control_object::ControlObjectLoadError;
 use crate::error::CoreError;
@@ -21,6 +21,7 @@ use crate::time::Observation;
 use crate::wal::probe_namespace_wal;
 use crate::wal::ProjectedWalTail;
 use loonfs_objectstore::ObjectStore;
+use loonfs_types::format::control::NamespaceStatus;
 use loonfs_types::{CommitSeq, ManifestNo, NamespaceId, WalNo};
 use std::sync::Arc;
 
@@ -134,7 +135,7 @@ impl CachedHead {
         Ok(true)
     }
 
-    /// The durable order that [`HeadAndWalTailCache::replace_head`] compares
+    /// The durable order that [`HeadStart::install`] compares
     /// heads in: head sequence, then manifest number, then WAL number. A
     /// fence moves the WAL number alone.
     fn order(&self) -> (CommitSeq, ManifestNo, WalNo) {
@@ -243,6 +244,75 @@ impl SharedHeadsAndWalTails {
     }
 }
 
+/// A record of when work that produces a namespace head outside a check
+/// began, from [`HeadAndWalTailCache::start_head`].
+///
+/// It keeps the cache that it was taken from, and [`Self::install`] installs
+/// the work's head there.
+pub struct HeadStart<'a> {
+    cache: &'a HeadAndWalTailCache,
+    insert: StartedInsert<'a, (CacheScope, NamespaceId), Arc<CachedHead>>,
+}
+
+impl HeadStart<'_> {
+    /// Installs `candidate` as the namespace's cached head if it's newer
+    /// than the cached head, and returns the head that a read starts from.
+    ///
+    /// `candidate` is a head that the work begun at this start produced, and
+    /// it goes into the cache that the start was taken from. Every install
+    /// of a head takes the start of the work that produced the head (a
+    /// check, or the work begun at [`HeadAndWalTailCache::start_head`]), and
+    /// installs nothing when an invalidation or an eviction of the head
+    /// passed that start. After [`HeadAndWalTailCache::invalidate_head`],
+    /// the work might predate the change that the drop is for. After an
+    /// eviction, the evicted head might be newer than the candidate. Either
+    /// way the read starts from the candidate and the cache stays as it is.
+    /// A later read runs discovery when it finds no usable writer position
+    /// or cached head.
+    ///
+    /// A head of a namespace that's still initializing is never inserted.
+    /// With a cached head, which is always newer, the read starts from the
+    /// cached head, so it can find the namespace active. With none, the read
+    /// starts from the initializing head and returns `namespace_not_found`.
+    /// An activation whose head isn't installed leaves the cache as it is,
+    /// which may have no head of the namespace, or a head that another
+    /// activation, a read or the end of a writer position installed.
+    ///
+    /// A head is newer when its sequence is higher, or when its sequence is
+    /// the same and its basis is a later manifest, or when both are the same
+    /// and its WAL number is higher. A fence raises the WAL number and
+    /// nothing else.
+    ///
+    /// - A candidate below the cached head changes nothing, and the read
+    ///   starts from the cached head.
+    /// - A candidate equal to the cached head is merged into it, so the head
+    ///   takes the later of each confirmation and the higher boundary,
+    ///   because neither moves backward. A new snapshot is cached only when
+    ///   the merge changed the head.
+    /// - A newer candidate becomes the cached head.
+    ///
+    /// The cache compares the heads and inserts under one lock, so a head
+    /// never replaces a newer one, whatever order the installs run in.
+    ///
+    /// A snapshot too large for the cache isn't cached, and the smaller head
+    /// it replaces is dropped with it, so an eventual read misses and
+    /// confirms the head with a check. The read starts from the candidate.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `candidate` is a head of another namespace than the start.
+    pub fn install(self, candidate: CachedHead) -> Arc<CachedHead> {
+        assert_eq!(
+            self.insert.key(),
+            &self
+                .cache
+                .head_key(&candidate.read_basis().head.namespace_id),
+            "a head is installed with the start of its own namespace's head"
+        );
+        self.cache.install(self.insert.start(), candidate)
+    }
+}
+
 /// One runtime's view of the shared namespace heads and WAL-tail projections.
 #[derive(Debug)]
 pub struct HeadAndWalTailCache {
@@ -300,14 +370,10 @@ impl HeadAndWalTailCache {
     /// it's `Some`, or else the outcome of a check that started after the
     /// read arrived, or else runs `check` (see [`SharedCheck`]). So a wave of
     /// concurrent reads costs at most two checks. The head that `check`
-    /// returns is installed through [`Self::replace_head`], and the reads
-    /// start from the head that it returns.
-    ///
-    /// If [`Self::invalidate_head`] dropped the head while the check ran, the
-    /// check might predate the change that the drop is for. If an eviction
-    /// dropped it, the evicted head might be newer than the check's. Either
-    /// way, nothing is installed, the reads start from the check's head, and
-    /// the next read loads the head afresh.
+    /// returns is installed with the check's start, as
+    /// [`HeadStart::install`] installs a head, and the reads start from the
+    /// head that the install returns, or from the check's head when the
+    /// install installs nothing.
     ///
     /// [`SharedCheck`]: crate::cache::SharedCheck
     pub async fn check_or_join_head<F, Fut>(
@@ -324,43 +390,42 @@ impl HeadAndWalTailCache {
             .heads
             .check_or_join(&self.head_key(namespace_id), current, |start| async move {
                 let candidate = check().await?;
-                Ok(self.install_head(Some(start), candidate))
+                Ok(self.install(start, candidate))
             })
             .await
     }
 
-    /// Installs `candidate` as the namespace's cached head if it's newer than
-    /// the cached head, and returns the head that a read starts from.
+    /// Returns the start of work that produces a head of `namespace_id`
+    /// outside [`Self::check_or_join_head`], for [`HeadStart::install`].
     ///
-    /// A head is newer when its sequence is higher, or when its sequence is
-    /// the same and its basis is a later manifest, or when both are the same
-    /// and its WAL number is higher. A fence raises the WAL number and
-    /// nothing else.
+    /// Such work is a publication of the namespace's active manifest, or
+    /// the end of a writer position. The work takes the start before it
+    /// reads or writes anything that the head reflects.
     ///
-    /// - A candidate below the cached head changes nothing, and the read
-    ///   starts from the cached head.
-    /// - A candidate equal to the cached head is merged into it, so the head
-    ///   takes the later of each confirmation and the higher boundary,
-    ///   because neither moves backward. A new snapshot is cached only when
-    ///   the merge changed the head.
-    /// - A newer candidate becomes the cached head.
-    ///
-    /// The cache compares the heads and inserts under one lock, so a head
-    /// never replaces a newer one, whatever order the installs run in.
-    ///
-    /// A snapshot too large for the cache isn't cached, and the smaller head
-    /// it replaces is dropped with it, so an eventual read misses and
-    /// confirms the head with a check. The read starts from the candidate.
-    pub fn replace_head(&self, candidate: CachedHead) -> Arc<CachedHead> {
-        self.install_head(None, candidate)
+    /// A concurrent [`Self::check_or_join_head`] neither waits for the work
+    /// nor shares its outcome.
+    pub fn start_head(&self, namespace_id: &NamespaceId) -> HeadStart<'_> {
+        HeadStart {
+            cache: self,
+            insert: self.shared.heads.start_insert(self.head_key(namespace_id)),
+        }
     }
 
-    /// Installs `candidate` as [`Self::replace_head`] does, unless an
-    /// invalidation or an eviction of the head passed `start`, the start of
-    /// the check that loaded `candidate`.
-    fn install_head(&self, start: Option<CheckStart>, candidate: CachedHead) -> Arc<CachedHead> {
+    /// Installs `candidate` as [`HeadStart::install`] does, with `start`,
+    /// the start of the work that produced `candidate`.
+    fn install(&self, start: CheckStart, candidate: CachedHead) -> Arc<CachedHead> {
         let key = self.head_key(&candidate.read_basis().head.namespace_id);
-        let next = match self.shared.heads.peek(&key) {
+        let cached = self.shared.heads.peek(&key);
+        if matches!(
+            candidate.read_basis().head.status,
+            NamespaceStatus::Initializing {}
+        ) {
+            // An initializing head is below every cached head of its
+            // namespace, whose manifest comes later at the same or a higher
+            // sequence, so the read starts from the cached head, if any.
+            return cached.unwrap_or_else(|| Arc::new(candidate));
+        }
+        let next = match cached {
             Some(cached) => match next_head(&cached, candidate) {
                 Some(next) => next,
                 None => return cached,
@@ -370,7 +435,7 @@ impl HeadAndWalTailCache {
         let next = Arc::new(next);
         self.shared
             .heads
-            .insert_if(key, Arc::clone(&next), start, |cached| {
+            .insert_if(key, Arc::clone(&next), Some(start), |cached| {
                 next.supersedes(cached)
             })
             .unwrap_or(next)
@@ -470,6 +535,15 @@ mod tests {
 
     fn namespace(name: &str) -> NamespaceId {
         NamespaceId::parse(name).expect("namespace id")
+    }
+
+    impl HeadAndWalTailCache {
+        /// Installs `candidate` with a start taken just before, as the
+        /// install of a head whose work no invalidation or eviction passed.
+        fn replace_head(&self, candidate: CachedHead) -> Arc<CachedHead> {
+            self.start_head(&candidate.read_basis().head.namespace_id)
+                .install(candidate)
+        }
     }
 
     /// Creates a head for namespace `demo` at head sequence `seq` against
@@ -756,6 +830,101 @@ mod tests {
         }
     }
 
+    /// Checks that a head installed with a start from
+    /// [`HeadAndWalTailCache::start_head`] is installed under the ordering
+    /// rules when nothing dropped the head since the start, and that it's not
+    /// installed when an invalidation passed the start, even when a read's
+    /// check of the head ran and finished between the start and the
+    /// invalidation. The read's check doesn't wait for the started work.
+    #[tokio::test]
+    async fn a_started_install_installs_nothing_after_an_invalidation_since_its_start() {
+        let now = crate::test_support::observed_now();
+        let demo = namespace("demo");
+        let cache = HeadAndWalTailCache::unshared(1 << 20);
+        let start = cache.start_head(&demo);
+        assert_eq!(order(&start.install(head_at(5, 2, &now))), (5, 2));
+        let start = cache.start_head(&demo);
+        assert_eq!(
+            order(&start.install(head_at(4, 3, &now))),
+            (5, 2),
+            "a lower head doesn't replace the cached head"
+        );
+
+        cache.invalidate_head(&demo);
+        let start = cache.start_head(&demo);
+        let read = cache
+            .check_or_join_head(&demo, || None, || async { Ok(head_at(6, 2, &now)) })
+            .await
+            .expect("the read's check runs without waiting for the started work");
+        assert_eq!(order(&read), (6, 2));
+        cache.invalidate_head(&demo);
+        let installed = start.install(head_at(7, 2, &now));
+        assert_eq!(order(&installed), (7, 2), "the work keeps its own head");
+        assert!(
+            cache.get_head(&demo).is_none(),
+            "the started install installs nothing"
+        );
+    }
+
+    /// Checks that a head of an initializing namespace is never cached,
+    /// through a check or a started install, and that a tombstone's head is.
+    /// With nothing cached, the read starts from the initializing head, and
+    /// with a newer head cached, the read starts from the cached head.
+    #[tokio::test]
+    async fn an_initializing_head_is_never_cached_and_a_tombstone_is() {
+        let now = crate::test_support::observed_now();
+        let demo = namespace("demo");
+        for (status, cached) in [
+            (NamespaceStatus::Initializing {}, false),
+            (
+                NamespaceStatus::Deleted {
+                    deleted_at_ms: 2_000,
+                },
+                true,
+            ),
+        ] {
+            let cache = HeadAndWalTailCache::unshared(1 << 20);
+            let mut read_basis = head_at(0, 1, &now).read_basis().clone();
+            read_basis.head.status = status;
+            let head = CachedHead::new(
+                Held::new(read_basis, now.clone(), KeptBoundary::default()),
+                now.clone(),
+            );
+            let read = cache
+                .check_or_join_head(&demo, || None, || async { Ok(head.clone()) })
+                .await
+                .expect("the check's head");
+            assert_eq!(read.read_basis().head.status, status);
+            assert_eq!(cache.get_head(&demo).is_some(), cached, "{status:?}");
+            cache.invalidate_head(&demo);
+            let installed = cache.start_head(&demo).install(head.clone());
+            assert_eq!(installed.read_basis().head.status, status);
+            assert_eq!(cache.get_head(&demo).is_some(), cached, "{status:?}");
+        }
+
+        let cache = HeadAndWalTailCache::unshared(1 << 20);
+        cache.replace_head(head_at(0, 2, &now));
+        let mut read_basis = head_at(0, 1, &now).read_basis().clone();
+        read_basis.head.status = NamespaceStatus::Initializing {};
+        let initializing = CachedHead::new(
+            Held::new(read_basis, now.clone(), KeptBoundary::default()),
+            now.clone(),
+        );
+        let read = cache
+            .check_or_join_head(&demo, || None, || async { Ok(initializing.clone()) })
+            .await
+            .expect("the check's head");
+        assert_eq!(
+            order(&read),
+            (0, 2),
+            "the read starts from the newer cached head"
+        );
+        assert_eq!(
+            order(&cache.get_head(&demo).expect("a cached head")),
+            (0, 2)
+        );
+    }
+
     /// Checks that a publication recorded while no head is cached drops the
     /// head for the check in flight, so the check's older head isn't
     /// installed, and that the read starts from the check's own head.
@@ -972,6 +1141,29 @@ mod tests {
         let weak = Arc::downgrade(&head);
         drop(head);
         assert!(weak.upgrade().is_none(), "nothing keeps the head");
+    }
+
+    /// Checks that a started install keeps no head that a check loaded:
+    /// once the read that loaded a head too large to cache is done, nothing
+    /// keeps the head, even with the start still outstanding.
+    #[tokio::test]
+    async fn a_started_install_keeps_no_head_that_a_check_loaded() {
+        let now = crate::test_support::observed_now();
+        let cache = HeadAndWalTailCache::unshared(4096);
+        let demo = namespace("demo");
+        let start = cache.start_head(&demo);
+        let large = large_head(5, 100_000, &now);
+        let head = cache
+            .check_or_join_head(&demo, || None, || async { Ok(large) })
+            .await
+            .expect("the check's head");
+        assert_eq!(order(&head), (5, 1));
+        assert!(cache.get_head(&demo).is_none());
+        let weak = Arc::downgrade(&head);
+        drop(head);
+        assert!(weak.upgrade().is_none(), "nothing keeps the head");
+        drop(start);
+        assert_eq!(cache.shared.heads.in_flight_len(), 0);
     }
 
     /// Checks that a newer head too large for the cache drops the smaller

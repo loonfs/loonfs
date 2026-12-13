@@ -163,7 +163,7 @@ pub mod cache {
         HeapBytes,
     };
     pub use crate::namespace::head_cache::{
-        CachedHead, HeadAndWalTailCache, SharedHeadsAndWalTails, WalTailCacheKey,
+        CachedHead, HeadAndWalTailCache, HeadStart, SharedHeadsAndWalTails, WalTailCacheKey,
     };
     pub use crate::object_cache::{ObjectCache, SharedObjects};
     pub use crate::recency::Recency;

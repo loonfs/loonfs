@@ -64,9 +64,9 @@ impl RuntimeCore {
     /// runs it. So a wave of concurrent eventual reads costs at most one
     /// refresh, and a wave of strong reads at most two.
     ///
-    /// The refresh installs its result through
-    /// [`HeadAndWalTailCache::replace_head`](loonfs_core::cache::HeadAndWalTailCache::replace_head),
-    /// which keeps the newer of the result and the cached head, so the
+    /// The refresh installs its result with the refresh's start, as
+    /// [`HeadStart::install`](loonfs_core::cache::HeadStart::install)
+    /// installs a head, which keeps the newer of the result and the cached head, so the
     /// cached head doesn't move backwards whatever order a refresh and the
     /// end of a writer position finish in. The reads start from whichever
     /// head that returns.

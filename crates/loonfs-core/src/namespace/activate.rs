@@ -1,5 +1,5 @@
-//! Publishes manifest 2 of a namespace that's initializing, the namespace's
-//! manifest 1 with the status `active`.
+//! Publishes the active manifest of a namespace that's initializing, its
+//! initializing manifest with the status `active`.
 
 use crate::cache::CachedHead;
 use crate::error::{CoreError, Result};
@@ -14,8 +14,8 @@ use loonfs_types::format::control::NamespaceStatus;
 use loonfs_types::format::manifest::NamespaceManifestPayload;
 
 impl<S: ObjectStore> NamespaceStore<S> {
-    /// Publishes manifest 2 of this namespace, `manifest_1` with the status
-    /// `active`, and returns the active manifest
+    /// Publishes the active manifest of this namespace, `initializing` with
+    /// the status `active`, and returns the active manifest
     /// ([design note](https://github.com/loonfs/loonfs/blob/main/docs/design/namespace-creation.md#finishing-a-namespace-thats-initializing)).
     ///
     /// The activation puts once (see [`Self::publish_over_initializing`]).
@@ -29,20 +29,27 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// confirmation are both timed at the start of the call's clock, because
     /// the call put the manifest after that start, so at that start no
     /// manifest followed it and no commit above it had been acknowledged. A call that found the namespace already active leaves
-    /// the cached head as it is, and the first read loads the namespace by
-    /// discovery.
+    /// the cached head as it is. A read runs discovery when it finds no
+    /// usable writer position or cached head.
+    ///
+    /// The call takes the start of the namespace's head before its first
+    /// put, so the head isn't installed when this runtime dropped or evicted
+    /// the namespace's cached head after that start, such as for a deletion
+    /// that a request acknowledged once it found the namespace active (see
+    /// [`HeadStart::install`](crate::cache::HeadStart::install)).
     pub(crate) async fn publish_active_manifest(
         &self,
-        manifest_1: Held<LoadedManifest>,
+        initializing: Held<LoadedManifest>,
         clock: &OperationClock,
     ) -> Result<Held<LoadedManifest>> {
+        let start = self.head_and_wal_tail_cache.start_head(&self.namespace_id);
         let winner = match self
-            .publish_over_initializing(manifest_1, clock, NamespaceManifestPayload::activated)
+            .publish_over_initializing(initializing, clock, NamespaceManifestPayload::activated)
             .await?
         {
             ManifestPublicationOutcome::Published(active) => {
                 let head = NamespaceReadState::from(active.manifest().payload());
-                self.head_and_wal_tail_cache.replace_head(CachedHead::new(
+                start.install(CachedHead::new(
                     active.with_head(head),
                     active.checked().clone(),
                 ));

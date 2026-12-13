@@ -453,8 +453,9 @@ impl LoonFs<Writable> {
                     .await
                     .map_err(Error::from);
                 // A create that publishes manifest 2 installs it as the
-                // namespace's cached head, and a create that finds the
-                // namespace active changes nothing.
+                // namespace's cached head, unless this runtime dropped or
+                // evicted that head after the create began to publish it. A
+                // create that finds the namespace active installs nothing.
                 self.core.finish_namespace_mutation(namespace_id, result)
             },
         )

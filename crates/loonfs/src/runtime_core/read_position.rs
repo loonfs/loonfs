@@ -71,6 +71,8 @@ pub(crate) enum CheckedPosition {
 /// [`SharedWriterSessionStatus::follow`]).
 #[derive(Debug)]
 pub(crate) struct ReadPositionSlot {
+    /// The session's namespace.
+    namespace_id: NamespaceId,
     /// The runtime's read cache, where [`Self::clear`] installs the position
     /// as the namespace's cached head, with the position's tail.
     head_and_wal_tail_cache: Arc<HeadAndWalTailCache>,
@@ -96,13 +98,16 @@ pub(crate) enum FollowedSlot {
 }
 
 impl ReadPositionSlot {
-    /// Returns an empty slot for a writer session in the runtime whose read
-    /// cache is `head_and_wal_tail_cache`, and whose status is `status`.
+    /// Returns an empty slot for a writer session of `namespace_id` in the
+    /// runtime whose read cache is `head_and_wal_tail_cache`, and whose
+    /// status is `status`.
     pub(crate) fn new(
+        namespace_id: NamespaceId,
         head_and_wal_tail_cache: Arc<HeadAndWalTailCache>,
         status: SharedWriterSessionStatus,
     ) -> Self {
         Self {
+            namespace_id,
             head_and_wal_tail_cache,
             status,
             position: Mutex::default(),
@@ -272,13 +277,19 @@ impl ReadPositionSlot {
     /// the engine's next release stores one again, and returns whether the
     /// slot had a position.
     ///
-    /// The position becomes the namespace's cached head first, through
-    /// [`HeadAndWalTailCache::replace_head`](loonfs_core::cache::HeadAndWalTailCache::replace_head),
-    /// with both checks at the position's last successor check, because
-    /// that check confirmed a head that this runtime wrote itself. So the
-    /// first read after the position starts from a head at least as new as
-    /// the reads from the position returned, whatever older load finishes
-    /// after it.
+    /// The position becomes the namespace's cached head first, with both
+    /// checks at the position's last successor check, because that check
+    /// confirmed a head that this runtime wrote itself. So the first read
+    /// after the position starts from a head at least as new as the reads
+    /// from the position returned, whatever older load finishes after it.
+    ///
+    /// The install takes a start before the slot is read (see
+    /// [`HeadStart::install`](loonfs_core::cache::HeadStart::install)), so
+    /// when the runtime drops or evicts the namespace's head after that
+    /// start, such as a refresh that fails or an eviction of a head that a
+    /// concurrent read installed, the position isn't installed, and the
+    /// cache stays as it is. A later read runs discovery when it finds no
+    /// usable writer position or cached head.
     ///
     /// The position's WAL tail goes into the read cache before the head,
     /// under the key of the position's manifest and head, so the next read
@@ -291,11 +302,12 @@ impl ReadPositionSlot {
     /// move onto the session's newest published manifest never becomes the
     /// cached head, because [`Self::current`] removes it first.
     pub(crate) fn clear(&self) -> bool {
+        let start = self.head_and_wal_tail_cache.start_head(&self.namespace_id);
         let Some(position) = self.current() else {
             return false;
         };
         self.insert_tail(&position);
-        self.head_and_wal_tail_cache.replace_head(CachedHead::new(
+        start.install(CachedHead::new(
             position.basis().clone(),
             position.basis().checked().clone(),
         ));

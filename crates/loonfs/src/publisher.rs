@@ -323,6 +323,7 @@ impl NamespacePublisher {
         );
         let lane = engine.publication_lane();
         let read_position = Arc::new(ReadPositionSlot::new(
+            namespace_id.clone(),
             shared.context.runtime_core.head_and_wal_tail_cache(),
             lane.session_status().clone(),
         ));

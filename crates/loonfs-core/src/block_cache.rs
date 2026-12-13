@@ -98,7 +98,13 @@ pub struct Insertion<K, V> {
     pub evicted: Vec<(K, V)>,
 }
 
-/// The loads and checks of one key in flight.
+/// The work in flight on one key: the key's drop count and its join.
+///
+/// A load or a check keeps the join, and a started insert keeps the entry
+/// without the join. The join goes, with its last outcome, when its last
+/// load or check leaves, so a started insert can keep one drop count across
+/// several joins. The entry goes when its last load, check or started insert
+/// leaves.
 #[derive(Debug)]
 struct InFlight<V> {
     /// The join that the key's concurrent loads and checks share. A check
@@ -108,6 +114,18 @@ struct InFlight<V> {
     /// How many times an invalidation or an eviction dropped the key since
     /// the entry was created.
     drops: u64,
+    /// How many started inserts keep the entry.
+    starts: usize,
+}
+
+impl<V> Default for InFlight<V> {
+    fn default() -> Self {
+        Self {
+            join: Arc::default(),
+            drops: 0,
+            starts: 0,
+        }
+    }
 }
 
 /// The drops of a key when a load or a check of that key started.
@@ -119,10 +137,46 @@ pub(crate) struct CheckStart {
     drops: u64,
 }
 
-/// One caller's reference to the in-flight entry of a key.
+/// The start of an insert whose value the caller produces outside
+/// [`DecodedBlockCache::check_or_join`].
 ///
-/// The entry goes when its last caller leaves, so the cache keeps an entry
-/// only for a key with a caller.
+/// [`DecodedBlockCache::start_insert`] returns it, and it keeps the key's
+/// in-flight entry, but not the entry's join, until it's dropped.
+pub(crate) struct StartedInsert<'a, K: DecodedBlockKey, V: DecodedBlock> {
+    cache: &'a DecodedBlockCache<K, V>,
+    key: K,
+    start: CheckStart,
+}
+
+impl<K: DecodedBlockKey, V: DecodedBlock> StartedInsert<'_, K, V> {
+    /// Returns the key that the insert started for.
+    pub(crate) fn key(&self) -> &K {
+        &self.key
+    }
+
+    /// Returns the start, which [`DecodedBlockCache::insert_if`] takes.
+    pub(crate) fn start(&self) -> CheckStart {
+        self.start
+    }
+}
+
+impl<K: DecodedBlockKey, V: DecodedBlock> Drop for StartedInsert<'_, K, V> {
+    fn drop(&mut self) {
+        let mut inner = self.cache.lock();
+        inner
+            .in_flight
+            .get_mut(&self.key)
+            .expect("a started insert keeps the in-flight entry of its key")
+            .starts -= 1;
+        inner.leave_in_flight(&self.key);
+    }
+}
+
+/// A load's or a check's reference to the in-flight entry of a key and to
+/// the entry's join.
+///
+/// The entry goes when its last load, check or started insert leaves, so
+/// the cache keeps an entry only for a key with work in flight.
 struct InFlightGuard<'a, K: DecodedBlockKey, V: DecodedBlock> {
     cache: &'a DecodedBlockCache<K, V>,
     key: &'a K,
@@ -142,13 +196,7 @@ impl<K: DecodedBlockKey, V: DecodedBlock> Drop for InFlightGuard<'_, K, V> {
         let mut inner = self.cache.lock();
         // Release the reference under the lock so concurrent drops cannot both leave an entry.
         drop(self.join.take());
-        if inner
-            .in_flight
-            .get(self.key)
-            .is_some_and(|entry| Arc::strong_count(&entry.join) == 1)
-        {
-            inner.in_flight.remove(self.key);
-        }
+        inner.leave_in_flight(self.key);
     }
 }
 
@@ -172,7 +220,8 @@ struct Inner<K, V> {
     order: Recency<Weak<K>>,
     /// The charges of the entries, in total.
     charged_bytes: usize,
-    /// The keys with a load or a check in flight. The engine's lock covers
+    /// The keys with a load, a check or a started insert in flight (see
+    /// [`InFlight`]). The engine's lock covers
     /// these with the entries, so an insert can compare a key's drops and
     /// insert in one step.
     in_flight: HashMap<K, InFlight<V>>,
@@ -303,17 +352,33 @@ impl<K: DecodedBlockKey, V: DecodedBlock> DecodedBlockCache<K, V> {
             .await
     }
 
+    /// Returns the start of an insert of `key` whose value the caller
+    /// produces outside [`Self::check_or_join`].
+    ///
+    /// The value can be one that the caller publishes itself. The returned
+    /// start keeps the key's in-flight entry until it's dropped, so an
+    /// invalidation or an eviction of the key after this call is counted
+    /// against it, and [`Self::insert_if`] with its start inserts nothing.
+    /// The start shares no check, so a concurrent [`Self::check_or_join`] of
+    /// the key neither waits for it nor takes anything from it.
+    pub(crate) fn start_insert(&self, key: K) -> StartedInsert<'_, K, V> {
+        let mut inner = self.lock();
+        let entry = inner.in_flight.entry(key.clone()).or_default();
+        entry.starts += 1;
+        let start = CheckStart { drops: entry.drops };
+        drop(inner);
+        StartedInsert {
+            cache: self,
+            key,
+            start,
+        }
+    }
+
     /// Returns a reference to the in-flight entry of `key`, creating the
     /// entry when the key has none.
     fn join<'a>(&'a self, key: &'a K) -> InFlightGuard<'a, K, V> {
         let mut inner = self.lock();
-        let entry = inner
-            .in_flight
-            .entry(key.clone())
-            .or_insert_with(|| InFlight {
-                join: Arc::default(),
-                drops: 0,
-            });
+        let entry = inner.in_flight.entry(key.clone()).or_default();
         InFlightGuard {
             cache: self,
             key,
@@ -339,7 +404,7 @@ impl<K: DecodedBlockKey, V: DecodedBlock> DecodedBlockCache<K, V> {
         self.lock().entries.len()
     }
 
-    /// Counts the keys with a load or a check in flight.
+    /// Counts the keys with a load, a check or a started insert in flight.
     #[cfg(test)]
     pub(crate) fn in_flight_len(&self) -> usize {
         self.lock().in_flight.len()
@@ -712,6 +777,25 @@ impl<K: DecodedBlockKey, V> Inner<K, V> {
         self.in_flight
             .get(key)
             .is_none_or(|entry| entry.drops != start.drops)
+    }
+
+    /// Releases what no caller of `key` keeps any more: the key's in-flight
+    /// entry when no load, check or started insert keeps it, or else the
+    /// join, with its last outcome, when no load or check keeps it.
+    fn leave_in_flight(&mut self, key: &K) {
+        let entry = self
+            .in_flight
+            .get_mut(key)
+            .expect("a caller keeps the in-flight entry of its key until it leaves");
+        // A load or a check that still shares the join keeps both.
+        let Some(join) = Arc::get_mut(&mut entry.join) else {
+            return;
+        };
+        if entry.starts > 0 {
+            *join = SharedCheck::default();
+            return;
+        }
+        self.in_flight.remove(key);
     }
 
     /// Records that `key` was dropped, for the loads and checks of the key
