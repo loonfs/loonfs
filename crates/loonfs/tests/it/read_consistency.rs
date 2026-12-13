@@ -1057,3 +1057,89 @@ async fn a_wal_probe_longer_than_the_interval_is_followed_by_a_manifest_check() 
     );
     writer.shutdown().await.expect("writer shutdown");
 }
+
+/// Checks that a manifest check after a slow WAL probe records the time of
+/// its own HEAD request, so the next manifest check waits a whole interval
+/// from that request.
+///
+/// The namespace doesn't change. A strong read's WAL probe is parked while
+/// the clock passes the interval, so the manifest check runs after the
+/// probe's response. A second strong read right after the first sends only
+/// its WAL probe, because the first read's manifest check is younger than
+/// the interval.
+#[tokio::test]
+async fn a_manifest_check_after_a_slow_wal_probe_waits_an_interval_from_its_own_request() {
+    let namespace_id = namespace_id("slow-probe-check");
+    let blocking = Arc::new(BlockingStore::new(
+        MemoryStore::new(ChecksumAlgorithm::Crc64nvme),
+        KeyPredicate::prefix(wal_prefix(&namespace_id)),
+        OperationSelector::Get,
+    ));
+    let store: SharedObjectStore = blocking.clone();
+    // Records the reader's requests only.
+    let recording = Arc::new(RecordingStore::new(blocking.clone(), KeyPredicate::any()));
+    let writer = writer(store, "slow-probe-check").await;
+    writer
+        .create_namespace(&namespace_id)
+        .await
+        .expect("namespace");
+    writer
+        .open_namespace(&namespace_id)
+        .await
+        .expect("open namespace")
+        .put_file("/file.txt", b"file")
+        .await
+        .expect("commit file");
+    writer.drain().await.expect("drain");
+    let clock = Arc::new(ManualClock::new(1_000_000));
+    let reader = LoonFs::builder_with_store(recording.clone(), loonfs::Context::Service)
+        .read_only()
+        .monotonic_timer(clock.clone())
+        .config(loonfs::RuntimeConfig {
+            manifest_revalidation_interval_ms: INTERVAL_MS,
+            ..loonfs::RuntimeConfig::default()
+        })
+        .build()
+        .await
+        .expect("reader")
+        .namespace(&namespace_id);
+    reader.stat("/file.txt").await.expect("cache a view");
+    let strong = reader.strong();
+    let wal = wal_prefix(&namespace_id);
+    let manifests = metadata_manifest_prefix(&namespace_id);
+    let boundary = loonfs_objectstore::keys::boundary(&namespace_id);
+
+    recording.reset();
+    blocking.block_next();
+    let (first, ()) = futures::join!(strong.stat("/file.txt"), async {
+        blocking.wait_until_blocked().await;
+        clock.advance_ms(INTERVAL_MS + 1);
+        blocking.release();
+    });
+    first.expect("the first strong read");
+    let operations = recording.take();
+    assert_matches!(
+        operations.as_slice(),
+        [
+            RecordedOperation::Get { key: probe, range: None, result_bytes: 0 },
+            RecordedOperation::Head { key: check },
+            RecordedOperation::GetWithMetadata { key: checked_boundary, .. },
+        ] if probe.starts_with(&wal)
+            && check.starts_with(&manifests)
+            && *checked_boundary == boundary,
+        "{operations:?}"
+    );
+
+    strong
+        .stat("/file.txt")
+        .await
+        .expect("the second strong read");
+    let operations = recording.take();
+    assert_matches!(
+        operations.as_slice(),
+        [RecordedOperation::Get { key: probe, range: None, result_bytes: 0 }]
+            if probe.starts_with(&wal),
+        "{operations:?}"
+    );
+    writer.shutdown().await.expect("writer shutdown");
+}
