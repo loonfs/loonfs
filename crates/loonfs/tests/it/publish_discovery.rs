@@ -1,5 +1,6 @@
 //! Store requests made by writer acquisition and the first publish after a fold.
 
+use crate::common::expect_code;
 use loonfs::{LoonFs, ManifestNo, NamespaceId};
 use loonfs_core::limits::FOLD_AT_WAL_OBJECTS;
 use loonfs_objectstore::keys::{
@@ -11,6 +12,8 @@ use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::stores::{
     BlockingStore, KeyPredicate, OperationSelector, RecordedOperation, RecordingStore,
 };
+use loonfs_types::ErrorCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 /// Checks that the open of a new runtime, which has no cached head, claims
@@ -196,11 +199,11 @@ async fn the_open_after_a_create_claims_on_the_created_manifest() {
     writer.shutdown().await.expect("shutdown");
 }
 
-/// Checks that the first read after a create in the same runtime starts from
-/// the manifest 2 that the create installed as the namespace's cached head,
-/// with no store request: the head's checks are younger than the read's
-/// maximum staleness, its WAL tail is empty, and the create wrote the
-/// manifest through the segment cache.
+/// Checks that the first read after a create in the same runtime, with no
+/// writer session, starts from the manifest 2 that the create installed as
+/// the namespace's cached head, with no store request: the head's checks are
+/// younger than the read's maximum staleness, its WAL tail is empty, and the
+/// create wrote the manifest through the segment cache.
 #[tokio::test]
 async fn the_first_read_after_a_create_sends_no_request() {
     let directory = tempfile::tempdir().expect("directory");
@@ -220,12 +223,12 @@ async fn the_first_read_after_a_create_sends_no_request() {
         .create_namespace(&namespace_id)
         .await
         .expect("namespace");
-    let namespace = writer
-        .open_namespace(&namespace_id)
-        .await
-        .expect("open namespace");
     store.reset();
-    namespace.stat("/").await.expect("stat the root");
+    writer
+        .namespace(&namespace_id)
+        .stat("/")
+        .await
+        .expect("stat the root");
     let requests = store.take();
     assert_eq!(
         requests.iter().map(kind_and_key).collect::<Vec<_>>(),
@@ -233,6 +236,253 @@ async fn the_first_read_after_a_create_sends_no_request() {
         "{requests:?}"
     );
     writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a create whose manifest 2 put the store applied, and whose
+/// task continues only after another request in the same runtime found the
+/// namespace active, deleted it, and returned, installs no cached head. A
+/// default eventual read in the creating runtime then loads the namespace by
+/// discovery and returns `namespace_deleted`, instead of reading the live
+/// manifest 2 within the read's maximum staleness.
+#[tokio::test]
+async fn a_create_whose_namespace_is_deleted_before_it_continues_installs_no_head() {
+    let directory = tempfile::tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("created").expect("namespace");
+    let manifest_2 = metadata_manifest_object(&namespace_id, &ManifestNo(2));
+    let boundary_key = boundary(&namespace_id);
+    // Whether the put of manifest 2 has been sent, so the next boundary
+    // read is the create's read after that put.
+    let manifest_2_put = AtomicBool::new(false);
+    let store = Arc::new(RecordingStore::new(
+        BlockingStore::matching(
+            LocalFsStore::new(directory.path()).expect("store"),
+            move |operation| {
+                if operation.key() == manifest_2
+                    && OperationSelector::PutCreateIfAbsent.matches(operation.kind())
+                {
+                    manifest_2_put.store(true, Ordering::SeqCst);
+                }
+                operation.key() == boundary_key
+                    && OperationSelector::Read.matches(operation.kind())
+                    && manifest_2_put.load(Ordering::SeqCst)
+            },
+        ),
+        KeyPredicate::any(),
+    ));
+    let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("discovery-test"))
+        .monotonic_timer(Arc::new(ManualClock::new(0)))
+        .build()
+        .await
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
+    store.inner().block_next();
+    let (created, ()) = tokio::join!(writer.create_namespace(&namespace_id), async {
+        // The store applied the create's put of manifest 2, and the create
+        // waits on its boundary read after that put.
+        store.inner().wait_until_blocked().await;
+        writer
+            .open_namespace(&namespace_id)
+            .await
+            .expect("open the active namespace")
+            .delete()
+            .await
+            .expect("the deletion is acknowledged");
+        store.inner().release();
+    });
+    created.expect("the create publishes manifest 2");
+    assert_eq!(
+        head_inserts(&writer),
+        0,
+        "neither the create nor the deleted session's end installs a head"
+    );
+    store.reset();
+    let error = writer
+        .namespace(&namespace_id)
+        .stat("/")
+        .await
+        .expect_err("the read sees the acknowledged deletion");
+    assert_eq!(error.code(), ErrorCode::NamespaceDeleted, "{error}");
+    let requests = store.take();
+    assert!(
+        listed_manifests(&requests, &namespace_id),
+        "no cached head served the read, so it ran discovery; {requests:?}"
+    );
+    writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a create whose install a read's drop prevented leaves the
+/// cache as it is. A first read lists no manifests before the create starts
+/// and fails with `namespace_not_found` after the create began to publish
+/// manifest 2, so the create installs nothing. Reads that then find the
+/// initializing manifest 1 run discovery each time, because manifest 1 isn't
+/// cached. A strong read that starts before the create publishes manifest 2
+/// and finishes after the create returns installs its head, so a default
+/// eventual read in the same runtime then sends no request.
+#[tokio::test]
+async fn a_create_whose_install_a_read_prevented_leaves_no_head_cached() {
+    let directory = tempfile::tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("created").expect("namespace");
+    let manifests = metadata_manifest_prefix(&namespace_id);
+    let boundary_key = boundary(&namespace_id);
+    // Whether the manifests have been listed, so the next boundary read is
+    // the first read's second read of the boundary after an empty listing.
+    let listed = AtomicBool::new(false);
+    let store = Arc::new(RecordingStore::new(
+        BlockingStore::matching(
+            BlockingStore::new(
+                LocalFsStore::new(directory.path()).expect("store"),
+                KeyPredicate::exact(metadata_manifest_object(&namespace_id, &ManifestNo(2))),
+                OperationSelector::PutCreateIfAbsent,
+            ),
+            move |operation| {
+                if operation.key() == manifests && OperationSelector::List.matches(operation.kind())
+                {
+                    listed.store(true, Ordering::SeqCst);
+                }
+                operation.key() == boundary_key
+                    && OperationSelector::Read.matches(operation.kind())
+                    && listed.load(Ordering::SeqCst)
+            },
+        ),
+        KeyPredicate::any(),
+    ));
+    let reads = store.inner();
+    let puts = reads.inner();
+    let writer = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("discovery-test"))
+        .monotonic_timer(Arc::new(ManualClock::new(0)))
+        .build()
+        .await
+        .expect("writer")
+        .with_actor(loonfs_test_support::test_actor());
+    reads.block_next();
+    puts.block_next();
+    let (first_done, first_finished) = tokio::sync::oneshot::channel();
+    let (created_done, created_finished) = tokio::sync::oneshot::channel();
+    let (first, (created, strong)) = tokio::join!(
+        async {
+            let first = writer.namespace(&namespace_id).stat("/").await;
+            first_done
+                .send(())
+                .expect("the test waits for the first read");
+            first
+        },
+        async {
+            // The first read listed no manifests and waits on its second
+            // read of the boundary.
+            reads.wait_until_blocked().await;
+            let create = async {
+                let created = writer.create_namespace(&namespace_id).await;
+                created_done
+                    .send(())
+                    .expect("the test waits for the create");
+                created
+            };
+            tokio::join!(create, async {
+                // The create took the start of the namespace's head and waits
+                // on its put of manifest 2.
+                puts.wait_until_blocked().await;
+                reads.release();
+                first_finished.await.expect("the first read finishes");
+                initializing_read(&writer, &*store, &namespace_id).await;
+                reads.block_next();
+                let strong = writer.namespace(&namespace_id).strong();
+                let (read, ()) = tokio::join!(strong.stat("/"), async {
+                    // The strong read waits on its first read of the boundary
+                    // while the create publishes manifest 2.
+                    reads.wait_until_blocked().await;
+                    puts.release();
+                    created_finished.await.expect("the create finishes");
+                    assert_eq!(
+                        head_inserts(&writer),
+                        0,
+                        "the create installs no head after the first read's drop"
+                    );
+                    reads.release();
+                });
+                read
+            })
+        }
+    );
+    assert_eq!(
+        first.expect_err("no manifest was listed").code(),
+        ErrorCode::NamespaceNotFound
+    );
+    created.expect("the create publishes manifest 2");
+    strong.expect("the strong read sees the created namespace");
+    assert_eq!(
+        head_inserts(&writer),
+        1,
+        "the strong read installs its head"
+    );
+    store.reset();
+    writer
+        .namespace(&namespace_id)
+        .stat("/")
+        .await
+        .expect("the read sees the created namespace");
+    let requests = store.take();
+    assert!(
+        requests.is_empty(),
+        "the strong read's head serves the read; {requests:?}"
+    );
+    writer.shutdown().await.expect("shutdown");
+}
+
+/// Checks that a create whose put of manifest 2 loses to another runtime's
+/// leaves no head of the namespace cached. Reads in the create's runtime that
+/// find the initializing manifest 1 while the create waits on its put run
+/// discovery each time, and after the create returns, a default eventual read
+/// in the same runtime runs discovery and sees the active namespace.
+#[tokio::test]
+async fn a_create_that_loses_its_put_leaves_no_head_cached() {
+    let directory = tempfile::tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("created").expect("namespace");
+    let store = Arc::new(RecordingStore::new(
+        BlockingStore::new(
+            LocalFsStore::new(directory.path()).expect("store"),
+            KeyPredicate::exact(metadata_manifest_object(&namespace_id, &ManifestNo(2))),
+            OperationSelector::PutCreateIfAbsent,
+        ),
+        KeyPredicate::any(),
+    ));
+    let creator = LoonFs::builder_with_store(store.clone(), loonfs::Context::Service)
+        .writer_id(loonfs_test_support::ids::writer_id("creator"))
+        .monotonic_timer(Arc::new(ManualClock::new(0)))
+        .build()
+        .await
+        .expect("creator")
+        .with_actor(loonfs_test_support::test_actor());
+    let other = LoonFs::builder_with_store(
+        Arc::new(LocalFsStore::new(directory.path()).expect("store")),
+        loonfs::Context::Service,
+    )
+    .writer_id(loonfs_test_support::ids::writer_id("other"))
+    .build()
+    .await
+    .expect("other runtime")
+    .with_actor(loonfs_test_support::test_actor());
+    store.inner().block_next();
+    let (created, ()) = tokio::join!(creator.create_namespace(&namespace_id), async {
+        // The create published manifest 1 and waits on its put of manifest 2.
+        store.inner().wait_until_blocked().await;
+        initializing_read(&creator, &*store, &namespace_id).await;
+        other
+            .create_namespace(&namespace_id)
+            .await
+            .expect("the other runtime publishes manifest 2");
+        store.inner().release();
+    });
+    created.expect("the create finds the namespace active");
+    assert_eq!(
+        head_inserts(&creator),
+        0,
+        "no head of the namespace is cached"
+    );
+    read_after_discovery(&creator, &*store, &namespace_id).await;
+    other.shutdown().await.expect("shutdown other");
+    creator.shutdown().await.expect("shutdown creator");
 }
 
 /// Checks that a create that finds the namespace already active, because
@@ -533,6 +783,63 @@ fn claim_requests(namespace_id: &NamespaceId, claim_no: ManifestNo) -> Vec<(&'st
         ),
         ("get", boundary(namespace_id)),
     ]
+}
+
+/// Reads the root of `namespace_id`, which is initializing, twice through
+/// `writer`, and checks that each read returns `namespace_not_found` after
+/// it lists the namespace's manifests, which shows that the first read
+/// cached no head.
+async fn initializing_read<S>(
+    writer: &LoonFs<loonfs::Writable>,
+    store: &RecordingStore<S>,
+    namespace_id: &NamespaceId,
+) {
+    for _ in 0..2 {
+        store.reset();
+        expect_code(
+            writer.namespace(namespace_id).stat("/").await,
+            ErrorCode::NamespaceNotFound,
+        );
+        let requests = store.take();
+        assert!(
+            listed_manifests(&requests, namespace_id),
+            "the read ran no discovery; {requests:?}"
+        );
+    }
+}
+
+/// Checks that a default read of `namespace_id` through `writer` succeeds
+/// after it lists the namespace's manifests, which shows that the runtime had
+/// no cached head of the namespace.
+async fn read_after_discovery<S>(
+    writer: &LoonFs<loonfs::Writable>,
+    store: &RecordingStore<S>,
+    namespace_id: &NamespaceId,
+) {
+    store.reset();
+    writer
+        .namespace(namespace_id)
+        .stat("/")
+        .await
+        .expect("the read after the create sees the namespace");
+    let requests = store.take();
+    assert!(
+        listed_manifests(&requests, namespace_id),
+        "no cached head served the read, so it ran discovery; {requests:?}"
+    );
+}
+
+/// Counts the heads that `runtime`'s metadata cache has inserted.
+fn head_inserts<M>(runtime: &LoonFs<M>) -> usize {
+    runtime.metadata_cache().stats().heads.inserts
+}
+
+/// Returns whether `requests` include a listing of the namespace's manifests.
+fn listed_manifests(requests: &[RecordedOperation], namespace_id: &NamespaceId) -> bool {
+    requests
+        .iter()
+        .map(kind_and_key)
+        .any(|request| request == ("list", metadata_manifest_prefix(namespace_id)))
 }
 
 /// Returns the request's kind and key, with a conditional read counted as a
