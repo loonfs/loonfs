@@ -268,6 +268,75 @@ async fn a_session_without_a_position_stores_one_at_its_next_commit() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that a turn of the engine that finds the slot empty while the
+/// engine keeps its own position drops the engine's position and loads it
+/// again inside the turn, and sends the load's requests only after a read's
+/// load in flight has cached its head.
+///
+/// The test empties the slot as a read does when the slot's position can't
+/// follow the session's newest published manifest, which leaves the
+/// engine's copy. A strong read's refresh of the head that the slot left in
+/// the read cache waits at its WAL probe, and a commit started then waits
+/// for the namespace's head gate. Once the refresh returns, the commit loads
+/// the namespace before its WAL put.
+#[tokio::test(start_paused = true)]
+async fn a_turn_that_finds_the_slot_empty_loads_the_position_again() {
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let store = Arc::new(RecordingStore::new(
+        BlockingStore::new(
+            loonfs_test_support::stores::MemoryStore::new(
+                loonfs_types::ChecksumAlgorithm::Crc64nvme,
+            ),
+            KeyPredicate::prefix(wal_prefix(&namespace_id)),
+            OperationSelector::Get,
+        ),
+        KeyPredicate::any(),
+    ));
+    let (writer, namespace) = published_namespace(store.clone() as SharedStore).await;
+    let publisher = namespace.session().publisher.clone();
+    assert!(publisher.read_position.clear(), "the slot had a position");
+    assert!(
+        publisher.engine.lock().await.writer_position().is_some(),
+        "the engine keeps its copy"
+    );
+    store.inner().block_next();
+    let strong = writer.read_only().namespace(&namespace_id).strong();
+    let (refreshed, commit) = futures::join!(strong.stat("/"), async {
+        store.inner().wait_until_blocked().await;
+        store.reset();
+        let mut commit = std::pin::pin!(namespace.commit_candidate(CommitCandidate::new(
+            create_directory_request("after", "after")
+        )));
+        assert!(
+            bounded(Duration::from_secs(3_600), commit.as_mut())
+                .await
+                .is_err(),
+            "the commit waits for the read's refresh"
+        );
+        assert_eq!(store.take(), [], "the commit sends nothing meanwhile");
+        store.inner().release();
+        commit.await.expect("the commit after the refresh")
+    });
+    refreshed.expect("the read whose refresh the commit waited for");
+    let operations = store.take();
+    let manifests = metadata_manifest_prefix(&namespace_id);
+    assert!(
+        operations.iter().any(|operation| matches!(
+            operation,
+            loonfs_test_support::stores::RecordedOperation::List { prefix } if *prefix == manifests
+        )),
+        "the commit loads the namespace, which lists its manifests: {operations:?}"
+    );
+    assert_eq!(
+        writer
+            .core
+            .writer_position(&namespace_id)
+            .map(|position| position.read_basis().head().seq),
+        Some(commit.committed_seq)
+    );
+    writer.shutdown().await.expect("shutdown");
+}
+
 /// Checks that an open of a session that has its epoch and no position
 /// loads the position, and returns the load's error when the load fails. So
 /// an open never returns a session whose position no open loaded.
@@ -940,13 +1009,14 @@ async fn wait_for_the_epoch_to_end(namespace: &crate::Namespace<crate::Writable>
     .expect("the session loses its epoch");
 }
 
-/// Checks that a read after a commit's acknowledgement sees the commit when
-/// the session lost its epoch while the commit's WAL put was in flight: a
-/// fold's manifest put has an unknown outcome, and a read meanwhile caches a
-/// head below the commit. The commit's put ends while the session has no
-/// epoch, so it drops the cached head before the commit is acknowledged.
+/// Checks that a read sees the commit when the session lost its epoch while
+/// the commit's WAL put was in flight: a fold's manifest put has an unknown
+/// outcome, so the session has no position, and a read that starts then
+/// loads the namespace. The load waits for the namespace's head gate, which
+/// the commit's turn keeps across its WAL put, so the read can't cache a
+/// head below the commit, and it returns the commit.
 #[tokio::test]
-async fn a_read_after_a_commit_acknowledged_without_the_epoch_sees_the_commit() {
+async fn a_read_during_a_commit_without_the_epoch_waits_for_the_commit() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let store = Arc::new(FailStore::new(
@@ -983,20 +1053,18 @@ async fn a_read_after_a_commit_acknowledged_without_the_epoch_sees_the_commit() 
         ErrorCode::OutcomeUnknown
     );
     wait_for_the_epoch_to_end(&namespace).await;
-    namespace
-        .stat("/during")
-        .await
-        .expect_err("the commit isn't written yet");
+    let mut read = std::pin::pin!(namespace.stat("/during"));
+    assert!(
+        futures::poll!(read.as_mut()).is_pending(),
+        "the read's load waits for the commit's turn"
+    );
     store.inner().release();
-    bounded(Duration::from_secs(10), commit)
-        .await
+    let (committed, read) = futures::join!(bounded(Duration::from_secs(10), commit), read);
+    committed
         .expect("the commit settles")
         .expect("join the commit")
         .expect("the commit is acknowledged");
-    namespace
-        .stat("/during")
-        .await
-        .expect("the read after the acknowledgement sees the commit");
+    read.expect("the read that waited for the commit sees the commit");
     writer.shutdown().await.expect("shutdown");
 }
 
@@ -1004,8 +1072,8 @@ async fn a_read_after_a_commit_acknowledged_without_the_epoch_sees_the_commit() 
 /// lost its epoch to a commit's WAL put with an unknown outcome leaves no
 /// cached head below its manifest when its caller hears the outcome, so a
 /// read meanwhile that cached a head below the manifest doesn't hide the
-/// change. The test keeps the engine, so no publication can claim before
-/// the window change returns.
+/// change. The read waits for the commit's turn to end, because the session
+/// has no position and every turn keeps the namespace's head gate.
 #[tokio::test]
 async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publication() {
     let temp_dir = tempdir().expect("tempdir");
@@ -1050,7 +1118,6 @@ async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publ
             .await
     });
     wait_for_the_epoch_to_end(&namespace).await;
-    let engine = namespace.session().publisher.lock_engine().await;
     namespace.stat("/").await.expect("stat the root");
     store.inner().release();
     bounded(Duration::from_secs(10), change)
@@ -1069,7 +1136,6 @@ async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publ
         "the cached head is on the window change's manifest or later: {:?}",
         cached.map(|head| head.basis().manifest_no())
     );
-    drop(engine);
     let _ = bounded(Duration::from_secs(10), commit)
         .await
         .expect("the commit settles");
@@ -1078,8 +1144,9 @@ async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publ
 
 /// Checks that a read after a commit's acknowledgement sees the commit when
 /// the commit's WAL put succeeded beside a request that found a segment of
-/// the batch's view missing, so the session kept no position, and a read
-/// during the batch cached a head below the commit. The other request's
+/// the batch's view missing, so the session kept no position. A read during
+/// the batch waits for the batch's turn, which keeps the namespace's head
+/// gate, so it can't cache a head below the commit. The other request's
 /// second attempt fails its load, so nothing restores a position before the
 /// commit is acknowledged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1229,10 +1296,13 @@ async fn a_read_after_a_commit_beside_a_replaced_view_sees_the_commit() {
         .clock())
         .await
         .expect("collection");
-    namespace
-        .stat("/a-fresh")
-        .await
-        .expect_err("the commit isn't written yet");
+    {
+        let mut read = std::pin::pin!(namespace.stat("/a-fresh"));
+        assert!(
+            futures::poll!(read.as_mut()).is_pending(),
+            "a read during the batch waits for the batch's turn"
+        );
+    }
 
     armed.store(true, AtomicOrdering::SeqCst);
     store.inner().release();

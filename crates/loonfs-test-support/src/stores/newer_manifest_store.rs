@@ -24,8 +24,8 @@ pub struct NewerManifestInterceptor {
     /// The store without this interceptor, which the publications write to.
     rival: Arc<dyn ObjectStore>,
     namespace_id: NamespaceId,
-    keys: KeyPredicate,
-    operation: OperationSelector,
+    /// Whether an operation is selected.
+    selects: Arc<dyn for<'a> Fn(&OperationContext<'a>) -> bool + Send + Sync>,
     /// How many more selected operations get a publication first.
     remaining: AtomicUsize,
     /// Stays locked across each publication's requests, because a WAL read
@@ -40,7 +40,6 @@ impl fmt::Debug for NewerManifestInterceptor {
         formatter
             .debug_struct("NewerManifestInterceptor")
             .field("namespace_id", &self.namespace_id)
-            .field("operation", &self.operation)
             .field("remaining", &self.remaining)
             .field("published", &self.published)
             .finish_non_exhaustive()
@@ -54,7 +53,7 @@ impl fmt::Debug for NewerManifestInterceptor {
 /// and a new publication ID (see [`publish_next_manifest`]), so it folds no
 /// WAL object, like the manifest of a compaction unit or of a retention
 /// window change. The store selects operations with a key predicate and an
-/// operation selector.
+/// operation selector, or with an operation predicate.
 pub type NewerManifestStore<S> = InterceptStore<S, NewerManifestInterceptor>;
 
 impl<S> InterceptStore<S, NewerManifestInterceptor> {
@@ -67,13 +66,25 @@ impl<S> InterceptStore<S, NewerManifestInterceptor> {
         keys: KeyPredicate,
         operation: OperationSelector,
     ) -> Self {
+        Self::matching(inner, rival, namespace_id, move |context| {
+            keys.matches(context.key()) && operation.matches(context.kind())
+        })
+    }
+
+    /// Wraps `inner` as [`Self::new`] does, and selects operations with an
+    /// arbitrary operation predicate.
+    pub fn matching(
+        inner: S,
+        rival: Arc<dyn ObjectStore>,
+        namespace_id: NamespaceId,
+        selects: impl for<'a> Fn(&OperationContext<'a>) -> bool + Send + Sync + 'static,
+    ) -> Self {
         Self::with_interceptor(
             inner,
             NewerManifestInterceptor {
                 rival,
                 namespace_id,
-                keys,
-                operation,
+                selects: Arc::new(selects),
                 remaining: AtomicUsize::new(0),
                 publishing: tokio::sync::Mutex::new(()),
                 published: AtomicUsize::new(0),
@@ -103,8 +114,7 @@ impl Interceptor for NewerManifestInterceptor {
     type Guard = ();
 
     async fn before(&self, context: &OperationContext<'_>) -> (Intercept, ()) {
-        if self.keys.matches(context.key())
-            && self.operation.matches(context.kind())
+        if (self.selects)(context)
             && self
                 .remaining
                 .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {

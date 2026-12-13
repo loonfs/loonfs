@@ -461,33 +461,42 @@ async fn an_eventual_read_after_a_strong_read_of_a_head_too_large_to_cache_loads
     peer.shutdown().await.expect("peer shutdown");
 }
 
-/// Checks that an eventual read after another writer's takeover drops the
-/// writer's position reads at the current head, not at a head from before
-/// the position.
+/// Checks that a commit that loads the session's position waits for a
+/// read's load in flight, and that the reads after it never return a head
+/// older than the load's.
 ///
-/// A read that loads the namespace while the writer has no position can
-/// finish after the writer's next commit starts a new position, with a head
-/// older than the reads from that position. The test parks that load's
-/// manifest check until the commit returns. After the takeover, the first
-/// eventual read past its maximum staleness runs the session's check, which
-/// finds the new writer's claim, so the runtime drops the position and the
-/// cached head it became, and the read loads the namespace again.
-#[tokio::test]
-async fn an_eventual_read_after_a_dropped_position_reads_the_current_head() {
-    let fixture = writer_position_reads::fixture("dropped-position", Parked::LoadChecks).await;
-    let gate = fixture.recording.inner();
-    // Dropping the position makes the next read load the namespace from the
-    // store.
+/// The test drops the session's position, so the next commit and the next
+/// read each load the namespace from the store. A strong read's load waits
+/// at its last manifest check. A commit started then sends nothing until
+/// the load returns, because every turn of the session's engine waits for
+/// the namespace's head gate, which the load keeps. The load then returns a
+/// head below the commit, and the reads after the commit start from the
+/// commit's position, and after the session's close from the head that the
+/// close installs. After a takeover, the first eventual read past its
+/// maximum staleness runs the check of the next session's position, which
+/// finds the new writer's claim, so the read loads the namespace again.
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_loads_the_position_waits_for_a_reads_load() {
+    let fixture = writer_position_reads::fixture("reload-waits", Parked::LoadChecks).await;
+    let parked = fixture.recording.inner();
     fixture.drop_position().await;
-    gate.block_next();
-    let (loaded, commit) = futures::join!(fixture.reader.stat("/small.txt"), async {
-        gate.wait_until_blocked().await;
-        let commit = fixture
-            .put("/during.txt")
-            .await
-            .expect("a commit while the load waits");
-        gate.release();
-        commit
+    parked.block_next();
+    let strong = fixture.reader.strong();
+    let (loaded, commit) = futures::join!(strong.stat("/small.txt"), async {
+        parked.wait_until_blocked().await;
+        fixture.recording.reset();
+        let mut commit = std::pin::pin!(fixture.put("/during.txt"));
+        assert!(
+            writer_position_reads::stays_pending(commit.as_mut()).await,
+            "the commit waits for the read's load"
+        );
+        assert_eq!(
+            fixture.recording.take(),
+            [],
+            "the commit sends nothing while the load waits"
+        );
+        parked.release();
+        commit.await.expect("the commit after the load")
     });
     let loaded = loaded.expect("the load");
     assert!(
@@ -502,8 +511,21 @@ async fn an_eventual_read_after_a_dropped_position_reads_the_current_head() {
         .await
         .expect("a read from the new position");
     assert_eq!(positioned.head_seq, commit.committed_seq);
+    fixture
+        .writer
+        .open_namespace(&fixture.namespace_id)
+        .await
+        .expect("a handle on the session")
+        .close()
+        .await;
+    let closed = fixture
+        .reader
+        .stat("/during.txt")
+        .await
+        .expect("an eventual read after the close");
+    assert_eq!(closed.head_seq, commit.committed_seq);
 
-    let peer = writer_position_reads::peer(&fixture, "dropped-position-peer").await;
+    let peer = writer_position_reads::peer(&fixture, "reload-waits-peer").await;
     let peer_commit = peer
         .open_namespace(&fixture.namespace_id)
         .await
@@ -522,58 +544,115 @@ async fn an_eventual_read_after_a_dropped_position_reads_the_current_head() {
     assert_eq!(entry.head_seq, peer_commit.committed_seq);
 }
 
-/// Checks that a load that started before the writer's session took a
-/// position, and finished after the session closed, doesn't put its older
-/// head back into the read cache.
+/// Checks that an open in a runtime without a session sends no claim request
+/// while a read's load of the namespace is in flight, and that the
+/// runtime's reads after the open never return a head older than the load's,
+/// even after another runtime claims the namespace and commits.
 ///
-/// The steps follow the race. The load reads the WAL at the first commit's
-/// head and waits on its manifest check. The writer commits again, a read
-/// from the writer's position returns that newer head, the session closes,
-/// and then the load finishes. The session's close makes its position the
-/// namespace's cached head, and the load's older result doesn't replace a
-/// newer head, so the load starts from the position's head, and so does the
-/// eventual read at the end.
-#[tokio::test]
-async fn a_load_that_spans_a_writer_session_does_not_restore_an_older_head() {
-    let fixture = writer_position_reads::fixture("spanning-load", Parked::LoadChecks).await;
-    let gate = fixture.recording.inner();
-    // Dropping the position makes the next read load the namespace from the
-    // store.
-    fixture.drop_position().await;
-    gate.block_next();
-    let (loaded, positioned) = futures::join!(fixture.reader.stat("/small.txt"), async {
-        gate.wait_until_blocked().await;
-        let commit = fixture
-            .put("/during.txt")
-            .await
-            .expect("a commit while the load waits");
-        let positioned = fixture
-            .reader
-            .stat("/during.txt")
-            .await
-            .expect("a read from the writer's position");
-        assert_eq!(positioned.head_seq, commit.committed_seq);
-        fixture
-            .writer
-            .open_namespace(&fixture.namespace_id)
-            .await
-            .expect("a handle on the session")
-            .close()
-            .await;
-        gate.release();
-        positioned
+/// The load waits at its last manifest check, and the open's claim waits for
+/// the namespace's head gate, which the load keeps. So the session's
+/// position appears only after the load has cached its head, and the
+/// position is at least as new as that head.
+#[tokio::test(start_paused = true)]
+async fn an_open_waits_for_a_reads_load() {
+    let fixture = writer_position_reads::fixture("open-waits", Parked::LoadChecks).await;
+    let (runtime, _) = writer_position_reads::recorded_peer(&fixture, "open-waits-other").await;
+    let reader = runtime.read_only().namespace(&fixture.namespace_id);
+    let parked = fixture.recording.inner();
+    parked.block_next();
+    let (loaded, session) = futures::join!(reader.stat("/small.txt"), async {
+        parked.wait_until_blocked().await;
+        fixture.recording.reset();
+        let mut opening = std::pin::pin!(runtime.open_namespace(&fixture.namespace_id));
+        assert!(
+            writer_position_reads::stays_pending(opening.as_mut()).await,
+            "the open waits for the read's load"
+        );
+        assert_eq!(
+            fixture.recording.take(),
+            [],
+            "the open sends no claim request while the load waits"
+        );
+        parked.release();
+        opening.await.expect("the open after the load")
     });
     let loaded = loaded.expect("the load");
-    assert_eq!(
-        loaded.head_seq, positioned.head_seq,
-        "the load starts from the head that the session's close installed"
-    );
-    let entry = fixture
-        .reader
-        .stat_with_options("/small.txt", &StatOptions::default())
+    let third = writer_position_reads::peer(&fixture, "open-waits-third").await;
+    let commit = third
+        .open_namespace(&fixture.namespace_id)
         .await
-        .expect("an eventual read after the close");
-    assert_eq!(entry.head_seq, positioned.head_seq);
+        .expect("open namespace")
+        .put_file("/third.txt", b"third")
+        .await
+        .expect("the third runtime claims and commits");
+    let within = reader
+        .stat("/small.txt")
+        .await
+        .expect("an eventual read within the maximum staleness");
+    assert!(
+        within.head_seq >= loaded.head_seq,
+        "the read's head {} is below the load's {}",
+        within.head_seq,
+        loaded.head_seq
+    );
+    fixture
+        .clock
+        .advance_ms(writer_position_reads::MAX_STALENESS_MS);
+    let after = reader
+        .stat("/third.txt")
+        .await
+        .expect("an eventual read past the maximum staleness");
+    assert_eq!(after.head_seq, commit.committed_seq);
+    drop(session);
+}
+
+/// Checks that an eventual read with no cached head that arrives during an
+/// open waits for the open, and then starts from the session's new position
+/// without a request.
+///
+/// The open's fence put waits, and the read, which finds no position and no
+/// cached head, waits for the namespace's head gate, which the open's claim
+/// keeps. Once the claim has stored its position, the read looks at the
+/// session again and starts from the position.
+#[tokio::test(start_paused = true)]
+async fn a_read_that_waited_for_an_open_starts_from_the_position() {
+    let fixture = writer_position_reads::fixture("read-waits-for-open", Parked::WalPuts).await;
+    let (runtime, recorder) =
+        writer_position_reads::recorded_peer(&fixture, "read-waits-for-open-other").await;
+    let reader = runtime.read_only().namespace(&fixture.namespace_id);
+    let parked = fixture.recording.inner();
+    parked.block_next();
+    let (session, entry) = futures::join!(runtime.open_namespace(&fixture.namespace_id), async {
+        parked.wait_until_blocked().await;
+        fixture.recording.reset();
+        let mut read = std::pin::pin!(reader.stat("/small.txt"));
+        assert!(
+            writer_position_reads::stays_pending(read.as_mut()).await,
+            "the read waits for the open"
+        );
+        assert_eq!(
+            fixture.recording.take(),
+            [],
+            "the read sends nothing while the open waits"
+        );
+        parked.release();
+        read.await.expect("the read after the open")
+    });
+    let session = session.expect("the open");
+    assert_eq!(
+        writer_position_reads::head_sources(&recorder),
+        (1, 0),
+        "the read starts from the position and loads nothing"
+    );
+    assert_eq!(
+        entry.head_seq,
+        fixture
+            .namespace
+            .last_published_seq()
+            .expect("the fixture's commit"),
+        "the read returns the namespace's head"
+    );
+    drop(session);
 }
 
 /// Checks that the strong reads of one namespace in a reader runtime share
