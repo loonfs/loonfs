@@ -100,13 +100,14 @@ impl<M: crate::Mode> Namespace<M> {
     /// The call reads the manifest and the tail as a read does, under a
     /// read permit that also covers the check of the subject's rights,
     /// writes the snapshot's record on that manifest and verifies it, and
-    /// claims nothing. A verification that finds the manifest replaced reads the
-    /// manifest and the tail again, up to `MAX_CONTENTION_ATTEMPTS` attempts
-    /// in all, and then returns `store_contention` (format spec, "Creating
-    /// and verifying a snapshot"). Each attempt checks that the handle's
-    /// subject administers the namespace at the head that the attempt read,
-    /// which is the head that the snapshot captures, so a subject that a
-    /// commit before that head replaced as administrator is refused with
+    /// claims nothing. A verification, or a check of the subject's rights,
+    /// that finds the manifest replaced reads the manifest and the tail
+    /// again, up to `MAX_CONTENTION_ATTEMPTS` attempts in all, and then
+    /// returns `store_contention` (format spec, "Creating and verifying a
+    /// snapshot"). Each attempt checks that the handle's subject administers
+    /// the namespace at the head that the attempt read, which is the head
+    /// that the snapshot captures, so a subject that a commit before that
+    /// head replaced as administrator is refused with
     /// `forbidden`. `options` are those of
     /// [`Namespace::<Writable>::create_snapshot_with_options`](Namespace::create_snapshot_with_options).
     pub async fn create_snapshot_if_folded_with_options(
@@ -130,27 +131,32 @@ impl<M: crate::Mode> Namespace<M> {
                         let _permit = self.core.read_permit().await;
                         let anchor = store.load_live_read_anchor(self.core.observation()).await?;
                         let administrator = match engine.find_administrator_without_read() {
-                            Some(administrator) => administrator,
+                            Some(administrator) => Ok(administrator),
                             None => {
                                 let head = RuntimeReadContext::new(&anchor.held_basis(), None)?;
-                                engine.verify_administrator(&head).await?
+                                engine.verify_administrator(&head).await
                             }
                         };
                         (anchor, administrator)
                     };
-                    if WalTailState::from(&anchor).has_commit() {
-                        return Ok(None);
-                    }
-                    let created = engine
-                        .create_snapshot(
-                            &administrator,
-                            options.name.clone(),
-                            expires_at_ms,
-                            anchor.held().clone(),
-                        )
-                        .await;
+                    let created = match administrator {
+                        Ok(_) if WalTailState::from(&anchor).has_commit() => return Ok(None),
+                        Ok(administrator) => {
+                            engine
+                                .create_snapshot(
+                                    &administrator,
+                                    options.name.clone(),
+                                    expires_at_ms,
+                                    anchor.held().clone(),
+                                )
+                                .await
+                        }
+                        Err(error) => Err(error),
+                    };
                     match created {
-                        Err(CoreError::HeadMoved(_)) if attempts < MAX_CONTENTION_ATTEMPTS => {
+                        Err(CoreError::HeadMoved(_) | CoreError::ManifestReplaced { .. })
+                            if attempts < MAX_CONTENTION_ATTEMPTS =>
+                        {
                             attempts += 1;
                             self.core
                                 .invalidate_namespace_read_cache(&self.namespace_id);

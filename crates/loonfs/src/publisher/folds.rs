@@ -428,10 +428,12 @@ impl NamespacePublisher {
     /// So no publication of the session replaces the snapshot's manifest
     /// before the snapshot is verified, and snapshots take their turns in the
     /// lane. Another process can still replace the manifest. An attempt that
-    /// finds its manifest replaced drops the namespace's cached head, and the
-    /// session settles its position (see [`Self::settle_replaced_position`]),
-    /// which returns `writer_fenced` when another writer claimed the
-    /// namespace, so the next attempt reads the newest manifest.
+    /// finds its manifest replaced, in its verification or in a read such as
+    /// a check of the subject's rights, drops the namespace's cached head,
+    /// and the session settles its position (see
+    /// [`Self::settle_replaced_position`]), which returns `writer_fenced`
+    /// when another writer claimed the namespace, so the next attempt reads
+    /// the newest manifest.
     pub(super) async fn snapshot_after_fold<T, SnapshotFuture>(
         &self,
         mut create: impl FnMut(Held<LoadedManifest>) -> SnapshotFuture,
@@ -449,7 +451,9 @@ impl NamespacePublisher {
             let created = create(basis).await.map_err(Error::from);
             drop(lane);
             match created {
-                Err(Error::Core(CoreError::HeadMoved(_))) if attempts < MAX_CONTENTION_ATTEMPTS => {
+                Err(Error::Core(CoreError::HeadMoved(_) | CoreError::ManifestReplaced { .. }))
+                    if attempts < MAX_CONTENTION_ATTEMPTS =>
+                {
                     attempts += 1;
                     self.context
                         .runtime_core

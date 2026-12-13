@@ -397,10 +397,13 @@ impl RuntimeCore {
     ///
     /// Cached WAL-tail projections stay. A tail is keyed by namespace,
     /// manifest number, and head sequence, and that key identifies one
-    /// immutable fact: a namespace id identifies one lifetime, each manifest
-    /// and WAL number identifies one object that is never replaced or
-    /// recreated, a fence adds no rows, and a read inserts only a tail it
-    /// read from the store or extended with WAL objects it read. The tail
+    /// immutable fact: a namespace id identifies one lifetime, a manifest
+    /// number that a read takes as current identifies one manifest (a put
+    /// that writes other bytes at a number that a collection emptied is at
+    /// or below the manifest boundary, so no read takes that manifest as
+    /// current), each WAL number identifies one object that is never
+    /// replaced or recreated, a fence adds no rows, and a read inserts only
+    /// a tail it read from the store or extended with WAL objects it read. The tail
     /// that a writer session's position ends with (see
     /// [`ReadPositionSlot::clear`]) is the tail of a head that the session
     /// wrote. A tail whose key the confirmed head no longer uses is never

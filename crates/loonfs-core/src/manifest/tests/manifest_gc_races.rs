@@ -2,7 +2,13 @@
 //! the manifest boundary and deletes old manifests.
 
 use super::*;
+use crate::namespace::boundary::KeptBoundary;
+use crate::test_support::observed_now;
+use crate::{NamespaceEngine, RuntimeReadContext};
 use loonfs_test_support::stores::MetadataMapStore;
+use loonfs_types::format::control::ManifestRef;
+use loonfs_types::options::StatOptions;
+use loonfs_types::ROOT_INODE_ID;
 use std::assert_matches;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -215,6 +221,11 @@ async fn a_late_put_at_an_emptied_number_is_lost() {
 /// as lost because the number is at the boundary, and returns
 /// `writer_fenced` with the writer of the newest manifest, without another
 /// put (`writer_lane` `MC_PositionBasisLostBelowBoundaryWitness`).
+///
+/// A read on the deleted manifest then finds the lost put at that number,
+/// which is the boundary, and returns `ManifestReplaced`, and the same read
+/// from the newest manifest succeeds. A reference that doesn't match the
+/// manifest at a number above the boundary is a corrupt store.
 #[tokio::test]
 async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
     let directory = tempdir().expect("directory");
@@ -240,14 +251,20 @@ async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
         .load_position_alone()
         .await
         .expect("the session claims");
-    // Other processes publish manifests 4 to 6, and a collection one grace
-    // window later deletes every manifest below 6.
-    for _ in 4..=6 {
-        crate::test_support::namespace_store(recorded.as_ref(), &namespace_id)
+    let namespace = || crate::test_support::namespace_store(recorded.as_ref(), &namespace_id);
+    // Other processes publish manifests 4 and 5, a read starts on
+    // manifest 4, and a collection one grace window later deletes every
+    // manifest below 5.
+    let claim = || async {
+        namespace()
             .acquire_writer_epoch(&context.writer_id)
             .await
             .expect("another process publishes");
-    }
+    };
+    claim().await;
+    let held = namespace().load_read_anchor(observed_now()).await;
+    let held = RuntimeReadContext::new(&held.expect("manifest 4").held_basis(), None);
+    claim().await;
     let report = crate::test_support::namespace_store(recorded.as_ref(), &namespace_id)
         .gc(&WriterAt {
             now_ms: crate::limits::GC_GRACE_WINDOW_MS + 1,
@@ -256,7 +273,7 @@ async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
         .clock())
         .await
         .expect("collect old manifests");
-    assert_eq!(report.deleted.manifests, 5);
+    assert_eq!(report.deleted.manifests, 4);
     assert!(recorded
         .head(&successor)
         .await
@@ -271,7 +288,7 @@ async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
     let Err(CoreError::WriterFenced(fence)) = published.map(|report| report.value) else {
         panic!("expected writer_fenced");
     };
-    assert_eq!(fence.active_epoch, loonfs_types::WriterEpoch(4));
+    assert_eq!(fence.active_epoch, loonfs_types::WriterEpoch(3));
     let manifest = |number| metadata_manifest_object(&namespace_id, &ManifestNo(number));
     let boundary = boundary(&namespace_id);
     assert_eq!(
@@ -281,9 +298,81 @@ async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
             ("get", boundary.clone()),
             ("get", boundary.clone()),
             ("list", metadata_manifest_prefix(&namespace_id)),
-            ("get", manifest(6)),
+            ("get", manifest(5)),
             ("get", boundary),
         ]
+    );
+    reads_after_the_lost_put(&recorded, &namespace_id, &held.expect("live")).await;
+}
+
+/// Checks that a read on manifest 4, which a collection deleted and a lost
+/// put then wrote again with other bytes at the boundary, returns
+/// `ManifestReplaced`, and that the read from the newest manifest, 5,
+/// succeeds. A reference with manifest 4's digest at number 5, above the
+/// boundary, is a corrupt store.
+async fn reads_after_the_lost_put(
+    recorded: &RecordingStore<MetadataMapStore<LocalFsStore>>,
+    namespace_id: &NamespaceId,
+    held: &RuntimeReadContext,
+) {
+    let namespace = || crate::test_support::namespace_store(recorded, namespace_id);
+    let reader = NamespaceEngine::reader(namespace());
+    let stat = |context| reader.stat_inode(ROOT_INODE_ID, StatOptions::default(), context);
+    assert_matches!(
+        stat(held).await,
+        Err(CoreError::ManifestReplaced {
+            replaced_manifest_no: ManifestNo(4),
+            current_manifest_no: ManifestNo(5),
+            ..
+        })
+    );
+    let rerun = namespace().load_live_read_anchor(observed_now()).await;
+    let rerun = RuntimeReadContext::new(&rerun.expect("rerun").held_basis(), None);
+    stat(&rerun.expect("live"))
+        .await
+        .expect("the read from manifest 5");
+    let mismatched = ManifestRef {
+        manifest_no: ManifestNo(5),
+        ..held.read_basis.basis.manifest().clone()
+    };
+    let Err(corrupt) = namespace()
+        .load_held_manifest(&mismatched, KeptBoundary::default())
+        .await
+    else {
+        panic!("expected namespace_corrupt");
+    };
+    assert_eq!(corrupt.code(), ErrorCode::NamespaceCorrupt);
+    assert_matches!(
+        corrupt,
+        CoreError::MetadataProjection(MetadataProjectionLoadError::ManifestLoad(
+            ManifestLoadError::ManifestReferenceMismatch { .. }
+        ))
+    );
+    let manifest = |number| metadata_manifest_object(namespace_id, &ManifestNo(number));
+    let boundary = boundary(namespace_id);
+    let newest = [
+        ("get", boundary.clone()),
+        ("list", metadata_manifest_prefix(namespace_id)),
+        ("get", manifest(5)),
+        ("get", boundary.clone()),
+    ];
+    // The read on manifest 4 finds other bytes and reads the boundary, its
+    // `ManifestReplaced` finds the newest manifest, and the rerun finds it
+    // again and checks it. The reference at 5 reads the boundary too.
+    assert_eq!(
+        control_requests(namespace_id, &recorded.take()),
+        [("get", manifest(4)), ("get", boundary.clone())]
+            .into_iter()
+            .chain(newest.clone())
+            .chain(newest)
+            .chain([
+                ("head", manifest(6)),
+                ("get", boundary.clone()),
+                ("get", manifest(5)),
+                ("get", manifest(5)),
+                ("get", boundary),
+            ])
+            .collect::<Vec<_>>()
     );
 }
 

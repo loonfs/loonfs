@@ -589,6 +589,152 @@ async fn a_snapshot_without_a_session_checks_rights_at_the_head_it_captures() {
         .expect("the fold's manifest covers the head");
 }
 
+/// Checks that a snapshot without a session runs again from the newest
+/// manifest when its check of the subject's rights finds the manifest that
+/// it read collected. The snapshot's runtime keeps no manifest, so the check
+/// reads the manifest again. The test parks that read while the writer
+/// changes the retention window twice and a collection one grace window
+/// later deletes the manifest.
+#[tokio::test]
+async fn a_snapshot_whose_rights_check_finds_its_manifest_collected_runs_again() {
+    use loonfs_objectstore::ObjectStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (directory, writer, namespace) = create_namespace().await;
+    let session = writer.open_namespace(&namespace).await.expect("open");
+    session.fold_wal().await.expect("fold the tail");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let read = loonfs_core::test_support::namespace_store(store.clone(), &namespace)
+        .load_current_manifest()
+        .await
+        .expect("the current manifest")
+        .manifest()
+        .manifest_no;
+    let manifest = loonfs_objectstore::keys::metadata_manifest_object(&namespace, &read);
+    let gets = AtomicUsize::new(0);
+    let gate = Arc::new(BlockingStore::matching(store.clone(), {
+        let manifest = manifest.clone();
+        // The first GET is the snapshot's discovery, and the second is the
+        // check of the subject's rights.
+        move |operation| {
+            operation.key() == manifest
+                && OperationSelector::Get.matches(operation.kind())
+                && gets.fetch_add(1, Ordering::SeqCst) == 1
+        }
+    }));
+    let snapshotter =
+        LoonFs::builder_with_store(gate.clone() as SharedObjectStore, loonfs::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("snapshotter"))
+            .metadata_cache(
+                loonfs::MetadataCache::builder()
+                    .max_manifest_bytes(0)
+                    .build(),
+            )
+            .build()
+            .await
+            .expect("snapshotter")
+            .with_context(subject("prn_root").into());
+    gate.block_next();
+    let snapshot = tokio::spawn({
+        let namespace = snapshotter.namespace(&namespace);
+        async move { namespace.create_snapshot_if_folded().await }
+    });
+    bounded(Duration::from_secs(10), gate.wait_until_blocked())
+        .await
+        .expect("the check's read is parked");
+    for windows in [2, 3] {
+        let window = loonfs::RetentionWindow::new(windows * loonfs::GC_GRACE_WINDOW_MS);
+        session
+            .set_retention_window(Some(window.expect("a long enough window")))
+            .await
+            .expect("the writer changes the window");
+    }
+    loonfs::test_support::maintenance_past_the_grace_window(store.clone())
+        .await
+        .gc(&namespace)
+        .await
+        .expect("collect");
+    assert!(store.head(&manifest).await.expect("HEAD").is_none());
+    gate.release();
+    let snapshot = bounded(Duration::from_secs(10), snapshot)
+        .await
+        .expect("the snapshot ends")
+        .expect("join the snapshot")
+        .expect("the snapshot runs again")
+        .expect("the newest manifest covers the head");
+    assert!(snapshot.snapshot_id.manifest_no() > read, "{snapshot:?}");
+}
+
+/// Checks that a writer session's snapshot whose second check of the
+/// subject's rights finds its manifest collected settles the session's
+/// position, which finds another writer's claim and returns
+/// `writer_fenced`. The snapshot's runtime keeps no manifest, so the check
+/// reads the manifest again. The test parks that read (the third GET of the
+/// manifest, after the first check and the fold) while another writer claims
+/// the namespace and a collection one grace window later deletes the
+/// manifest.
+#[tokio::test]
+async fn a_writer_snapshot_whose_rights_check_finds_its_manifest_collected_is_fenced() {
+    use loonfs_objectstore::ObjectStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (directory, _writer, namespace) = create_namespace().await;
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let gets = Arc::new(AtomicUsize::new(0));
+    let parked = Arc::new(std::sync::OnceLock::<String>::new());
+    let gate = Arc::new(BlockingStore::matching(store.clone(), {
+        let (gets, parked) = (gets.clone(), parked.clone());
+        move |operation| {
+            parked.get().map(String::as_str) == Some(operation.key())
+                && OperationSelector::Get.matches(operation.kind())
+                && gets.fetch_add(1, Ordering::SeqCst) == 2
+        }
+    }));
+    let snapshotter =
+        LoonFs::builder_with_store(gate.clone() as SharedObjectStore, loonfs::Context::Service)
+            .writer_id(loonfs_test_support::ids::writer_id("snapshotter"))
+            .metadata_cache(
+                loonfs::MetadataCache::builder()
+                    .max_manifest_bytes(0)
+                    .build(),
+            )
+            .build()
+            .await
+            .expect("snapshotter")
+            .with_context(subject("prn_root").into());
+    let session = snapshotter.open_namespace(&namespace).await.expect("open");
+    session.fold_wal().await.expect("fold the tail");
+    let read = loonfs_core::test_support::namespace_store(store.clone(), &namespace)
+        .load_current_manifest()
+        .await
+        .expect("the current manifest")
+        .manifest()
+        .manifest_no;
+    let manifest = loonfs_objectstore::keys::metadata_manifest_object(&namespace, &read);
+    parked.set(manifest.clone()).expect("the parked manifest");
+    gate.block_next();
+    let snapshot = tokio::spawn(async move { session.create_snapshot().await });
+    bounded(Duration::from_secs(10), gate.wait_until_blocked())
+        .await
+        .expect("the second check's read is parked");
+    loonfs::test_support::writer(store.clone(), "rival")
+        .await
+        .open_namespace(&namespace)
+        .await
+        .expect("the rival claims");
+    loonfs::test_support::maintenance_past_the_grace_window(store.clone())
+        .await
+        .gc(&namespace)
+        .await
+        .expect("collect");
+    assert!(store.head(&manifest).await.expect("HEAD").is_none());
+    gate.release();
+    let error = bounded(Duration::from_secs(10), snapshot)
+        .await
+        .expect("the snapshot ends")
+        .expect("join the snapshot")
+        .expect_err("the rival's claim fences the session");
+    assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
+}
+
 /// Checks that a writer session's snapshot checks the subject's rights at
 /// the manifest that it captures.
 ///
