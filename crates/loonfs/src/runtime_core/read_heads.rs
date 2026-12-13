@@ -5,7 +5,9 @@
 //! read of the position waits for the session's check for a newer manifest.
 //! The reads that need a refresh or a check share one. An eventual read
 //! skips these while its head was confirmed less than the runtime's maximum
-//! staleness ago.
+//! staleness ago. In a writable runtime, a read that loads or refreshes the
+//! cached head keeps the namespace's head gate shared, so the load waits for
+//! a turn of the writer session in flight and the turn waits for the load.
 
 use super::{CheckedPosition, RuntimeCore};
 use crate::metrics::ReadHeadSource;
