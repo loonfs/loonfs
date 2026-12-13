@@ -715,9 +715,11 @@ impl CommitFingerprintInput<'_> {
 ///
 /// The server plans a merge's operations from the merge's inputs, so the merge
 /// record identifies the merge, and the preimage includes no operations and no
-/// preconditions. It includes the record's own range only, because the
-/// record's covered ranges and conflict report follow from the fork's commits
-/// in that range
+/// preconditions. It includes the record's own range only. The record's
+/// covered ranges follow from the fork's commits in that range. A replay
+/// commit's conflict report also depends on the head that it was planned
+/// against, and it's left out so that a retry planned against a later head
+/// matches the receipt and returns the stored report
 /// ([Merge commits](https://github.com/loonfs/loonfs/blob/main/docs/specs/format.md#b5-merge-commits)).
 #[derive(Debug, Clone, Copy)]
 pub struct MergeFingerprintInput<'a> {

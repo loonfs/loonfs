@@ -9,11 +9,12 @@ use crate::publisher::MergeReservation;
 use crate::runtime_core::HeadConfirmation;
 use crate::trace::{self, operation_span};
 use crate::{
-    Commit, CommitId, Consistency, CoreError, Error, MergeConflict, MergeForkOptions, Mode,
-    Namespace, NamespaceId, NextMergeRange, Result, Writable,
+    Commit, CommitId, Consistency, CoreError, Error, MergeForkOptions, Mode, Namespace,
+    NamespaceId, NextMergeRange, Result, Writable,
 };
 use futures::future::BoxFuture;
 use loonfs_core::limits::{MAX_CONTENTION_ATTEMPTS, OPERATION_SNAPSHOT_TTL_MS};
+use loonfs_core::publish::RecordedCommit;
 use loonfs_core::{MergeAllowance, MergeRequest};
 use loonfs_types::format::wal::MergeRecord;
 use std::sync::{Mutex, MutexGuard};
@@ -25,39 +26,20 @@ const MAX_MERGE_PLANS: usize = 4;
 
 /// A merge request, or a rebase's replay commit request, at one view of the
 /// namespace that it commits into.
-pub(crate) enum PlannedMerge<R = ()> {
+pub(crate) enum PlannedMerge {
     /// The namespace committed a merge under the request's commit ID, with
     /// the conflict report that its merge record stores.
-    Committed {
-        commit: Commit,
-        conflicts: Vec<MergeConflict>,
-    },
+    Committed(RecordedCommit),
     /// The commit that makes the merge.
-    Candidate(Box<PlannedCommit<R>>),
+    Candidate(Box<PlannedCommit>),
 }
 
-/// The commit that makes a merge, the reservation that the merge keeps, the
-/// merge's record, whose range a later plan of the request applies, and what
-/// the plan reports with the commit (nothing for a merge, which refuses a
-/// conflict, and the conflict report for a replay commit).
-pub(crate) struct PlannedCommit<R = ()> {
+/// The commit that makes a merge, the reservation that the merge keeps, and
+/// the merge's record, whose range a later plan of the request applies.
+pub(crate) struct PlannedCommit {
     pub(crate) candidate: CommitCandidate,
     pub(crate) reservation: MergeReservation,
     pub(crate) record: MergeRecord,
-    pub(crate) report: R,
-}
-
-/// How the commit of a merge, or of a replay commit, ended.
-pub(crate) enum MergeOutcome<R = ()> {
-    /// The namespace had committed a merge under the request's commit ID
-    /// before this request committed one. `conflicts` is the conflict report
-    /// that the merge record stores, which is empty for a merge.
-    Found {
-        commit: Commit,
-        conflicts: Vec<MergeConflict>,
-    },
-    /// This request committed the merge, from a plan that reported `report`.
-    Committed { commit: Commit, report: R },
 }
 
 impl<M: Mode> Namespace<M> {
@@ -163,12 +145,12 @@ impl Namespace<Writable> {
                     message: options.message.clone(),
                 };
                 let planned = self.plan_merge(&request, None).await?;
-                let (MergeOutcome::Found { commit, .. } | MergeOutcome::Committed { commit, .. }) =
-                    self.commit_merge(&mut request, planned, |request, reservation| {
+                let recorded = self
+                    .commit_merge(&mut request, planned, |request, reservation| {
                         Box::pin(async move { self.plan_merge(&request, Some(reservation)).await })
                     })
                     .await?;
-                Ok(commit)
+                Ok(recorded.into_commit())
             },
         )
         .await
@@ -219,15 +201,15 @@ impl Namespace<Writable> {
                     )
                     .await?;
                 let record = plan.record().clone();
-                Ok::<_, Error>((plan.into_candidate()?, record, ()))
+                Ok::<_, Error>((plan.into_candidate()?, record))
             })
         })
         .await
     }
 
     /// Returns the merge or replay commit that this namespace committed under
-    /// the request's commit ID, or the commit, its record, and its report
-    /// that `plan` plans from this namespace's head under `reservation`, or
+    /// the request's commit ID, or the commit and its record that `plan`
+    /// plans from this namespace's head under `reservation`, or
     /// under a reservation of the merge allowance that this call takes.
     /// `plan` plans against the merge allowance with the reservation, and
     /// grows the reservation as it plans.
@@ -242,34 +224,31 @@ impl Namespace<Writable> {
     /// the plan touches the fork at all. Another runtime may commit the merge
     /// and then delete the fork. A retry of that merge through this runtime
     /// has to find the receipt and not return `namespace_deleted`.
-    pub(super) async fn plan_commit<R, Plan>(
+    pub(super) async fn plan_commit<Plan>(
         &self,
         request: &MergeRequest,
         reservation: Option<MergeReservation>,
         plan: impl Fn(PinnedRead, MergeAllowance) -> Plan,
-    ) -> Result<PlannedMerge<R>>
+    ) -> Result<PlannedMerge>
     where
-        Plan: std::future::Future<Output = Result<(CommitCandidate, MergeRecord, R)>>,
+        Plan: std::future::Future<Output = Result<(CommitCandidate, MergeRecord)>>,
     {
         let held = Mutex::new(reservation);
         self.core
             .read(&self.namespace_id, Consistency::Strong, |target| async {
-                if let Some((commit, conflicts)) =
-                    target.engine.find_merge(&target.context, request).await?
-                {
-                    return Ok(PlannedMerge::Committed { commit, conflicts });
+                if let Some(commit) = target.engine.find_merge(&target.context, request).await? {
+                    return Ok(PlannedMerge::Committed(commit));
                 }
                 let reservation = match lock_reservation(&held).take() {
                     Some(reservation) => reservation,
                     None => self.session().reserve_merge()?,
                 };
                 match plan(target, reservation.allowance()).await {
-                    Ok((candidate, record, report)) => {
+                    Ok((candidate, record)) => {
                         Ok(PlannedMerge::Candidate(Box::new(PlannedCommit {
                             candidate,
                             reservation,
                             record,
-                            report,
                         })))
                     }
                     Err(error) => {
@@ -295,23 +274,27 @@ impl Namespace<Writable> {
     /// `store_contention`, with the cause `lost_race`. The failure is a
     /// precondition that the merge set for itself, not one that the caller
     /// stated, so the caller's remedy is to send the same request again.
-    pub(crate) async fn commit_merge<'a, R>(
+    ///
+    /// The returned commit is another request's commit when a matching
+    /// request committed under the same commit ID first, because the
+    /// publisher returns a commit ID's commit from its receipt, and to each
+    /// request that waits on the same commit. The commit and its conflict
+    /// report come from that commit's merge record either way, so they are
+    /// the committed ones and not `planned`'s.
+    pub(crate) async fn commit_merge<'a>(
         &'a self,
         request: &mut MergeRequest,
-        mut planned: PlannedMerge<R>,
-        mut replan: impl FnMut(MergeRequest, MergeReservation) -> BoxFuture<'a, Result<PlannedMerge<R>>>,
-    ) -> Result<MergeOutcome<R>> {
+        mut planned: PlannedMerge,
+        mut replan: impl FnMut(MergeRequest, MergeReservation) -> BoxFuture<'a, Result<PlannedMerge>>,
+    ) -> Result<RecordedCommit> {
         let mut plans = 1;
         loop {
             let PlannedCommit {
                 candidate,
                 reservation,
                 record,
-                report,
             } = match planned {
-                PlannedMerge::Committed { commit, conflicts } => {
-                    return Ok(MergeOutcome::Found { commit, conflicts })
-                }
+                PlannedMerge::Committed(commit) => return Ok(commit),
                 PlannedMerge::Candidate(planned) => *planned,
             };
             request.after_seq = Some(record.source_after_seq);
@@ -326,18 +309,19 @@ impl Namespace<Writable> {
                     plans += 1;
                     planned = replan(request.clone(), reservation).await?;
                 }
-                result => return result.map(|commit| MergeOutcome::Committed { commit, report }),
+                result => return result,
             }
         }
     }
 
     /// Submits a merge's commit under the reservation that the merge keeps,
-    /// as this handle's subject.
+    /// as this handle's subject, and returns the commit with the conflict
+    /// report of its stored merge record.
     pub(crate) async fn submit_merge(
         &self,
         candidate: CommitCandidate,
         reservation: &MergeReservation,
-    ) -> Result<Commit> {
+    ) -> Result<RecordedCommit> {
         let candidate = match self.core.subject() {
             Some(subject) => candidate.with_subject(subject.clone()),
             None => candidate,

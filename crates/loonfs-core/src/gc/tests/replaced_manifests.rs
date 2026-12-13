@@ -305,7 +305,7 @@ async fn a_batch_with_a_put_on_a_collected_view_reports_its_published_sequence()
     let [Ok(commit), Err(CoreError::ManifestReplaced { .. })] = published.results.as_slice() else {
         panic!("one commit and one replaced view: {:?}", published.results);
     };
-    assert_eq!(published.published_seq, Some(commit.committed_seq));
+    assert_eq!(published.published_seq, Some(commit.commit().committed_seq));
 }
 
 /// Checks that a collection keeps a replaced manifest, and the segments that

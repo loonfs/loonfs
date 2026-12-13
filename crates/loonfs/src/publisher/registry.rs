@@ -10,6 +10,7 @@ use crate::runtime_core::{HeadPositions, ReadPositionSlot, RuntimeCore};
 use crate::trace::phase_event;
 use crate::{CoreError, Error, Result, WriterFence, WriterState};
 use futures::future::BoxFuture;
+use loonfs_core::publish::RecordedCommit;
 use loonfs_core::publish::{WriterPosition, WriterSessionStatus};
 use loonfs_core::Phase;
 use loonfs_types::Commit;
@@ -238,13 +239,14 @@ impl NamespaceSession {
         Ok(self.publisher.reserve_merge()?)
     }
 
-    /// Submits a merge under `reservation`. Admitted work continues if the
-    /// caller is cancelled.
+    /// Submits a merge under `reservation`, and returns the commit with the
+    /// conflict report of its stored merge record. Admitted work continues if
+    /// the caller is cancelled.
     pub(crate) async fn submit_merge(
         &self,
         candidate: CommitCandidate,
         reservation: &MergeReservation,
-    ) -> Result<Commit> {
+    ) -> Result<RecordedCommit> {
         self.publisher.submit_merge(candidate, reservation).await
     }
 

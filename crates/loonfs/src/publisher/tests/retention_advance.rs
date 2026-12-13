@@ -105,7 +105,7 @@ fn admit_restore(
     commit_id: &str,
     inode_id: InodeId,
     deletion_seq: CommitSeq,
-) -> oneshot::Receiver<crate::Result<Commit>> {
+) -> oneshot::Receiver<crate::Result<RecordedCommit>> {
     let namespace_id = publisher.namespace_id.clone();
     admit_commit(
         publisher,
@@ -174,6 +174,7 @@ async fn an_advance_publishes_the_floor_with_the_fold_of_what_arrived() {
             .await
             .expect("the paused commit's answer")
             .expect("a commit queued at the pause")
+            .commit()
             .committed_seq,
         CommitSeq(3)
     );

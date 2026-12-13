@@ -284,9 +284,10 @@ impl Client {
     /// Replays the fork `source_namespace_id`'s unmerged commits into
     /// `namespace_id`, a rebase's new fork for the fork, as one replay
     /// commit, through `options.through_seq` or the fork's head, under
-    /// `options.commit_id` or a generated commit ID. The response's conflict
-    /// report is absent when the commit ID identifies a replay commit that an
-    /// earlier request committed.
+    /// `options.commit_id` or a generated commit ID. While the commit's
+    /// receipt is retained, a matching retry returns the original replay
+    /// commit and its stored conflict report, with the new fork's metadata
+    /// read again, so it can be newer.
     pub async fn replay_fork_with_options(
         &self,
         namespace_id: &NamespaceId,

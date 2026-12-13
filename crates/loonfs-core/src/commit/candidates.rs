@@ -3,7 +3,7 @@
 //! durable receipts.
 
 use super::batch::BatchOutcomeSlot;
-use super::engine::{CommitCandidate, ContentPreparation, ContentPreparationError};
+use super::engine::{CommitCandidate, ContentPreparation, ContentPreparationError, RecordedCommit};
 use super::publish_view::PublishMetadataView;
 use super::{CommitFingerprint, CommitPlan};
 use crate::error::{CoreError, Result};
@@ -13,8 +13,9 @@ use crate::storage::content_admission::PreparedContent;
 use crate::storage::inline_content::InlineContent;
 use futures::FutureExt as _;
 use loonfs_objectstore::ObjectStore;
+use loonfs_types::format::wal::WalCommitPayload;
+use loonfs_types::CommittedReceipt;
 use loonfs_types::{ChecksumAlgorithm, CommitId, ContentId, NamespaceId};
-use loonfs_types::{Commit, CommittedReceipt};
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 
@@ -27,7 +28,7 @@ pub(super) enum CandidateAdmission {
 }
 
 impl CandidateAdmission {
-    fn independent(outcome: Result<Commit>) -> Self {
+    fn independent(outcome: Result<RecordedCommit>) -> Self {
         Self::Settled(BatchOutcomeSlot::Settled {
             outcome,
             depends_on_batch: false,
@@ -51,7 +52,18 @@ pub(super) async fn prepare_candidate_request<S: ObjectStore + ?Sized>(
         return CandidateAdmission::independent(Err(error));
     }
     let semantic_identity = candidate.semantic_identity(namespace_id);
-    match resolve_commit_id_reuse(view, candidate.commit_id(), &semantic_identity).await {
+    match resolve_commit_id_reuse(
+        view,
+        candidate.commit_id(),
+        &semantic_identity,
+        if candidate.is_merge() {
+            RequestKind::Merge
+        } else {
+            RequestKind::Operations
+        },
+    )
+    .await
+    {
         Ok(Some(admission)) => return admission,
         Ok(None) => {}
         Err(error) => return CandidateAdmission::independent(Err(error)),
@@ -135,41 +147,48 @@ async fn resolve_commit_id_reuse<S: ObjectStore + ?Sized>(
     view: &PublishMetadataView<'_, S>,
     commit_id: &CommitId,
     semantic_identity: &CommitFingerprint,
+    kind: RequestKind,
 ) -> Result<Option<CandidateAdmission>> {
     if let Some(existing) = view.find_commit_receipt(commit_id).await? {
-        return Ok(Some(CandidateAdmission::independent(
-            commit_response_from_commit_receipt(
-                view.metadata_view(),
+        let metadata = view.metadata_view();
+        let response = match receipt_commit(metadata, &existing).await {
+            Ok(commit) => commit_response_from_receipt(
                 &view.head().namespace_id,
                 &existing,
+                &commit,
                 semantic_identity,
-            )
-            .await,
-        )));
+                kind,
+            ),
+            Err(error) => Err(error),
+        };
+        return Ok(Some(CandidateAdmission::independent(response)));
     }
     Ok(None)
 }
 
-/// Builds a replay response from the commit receipt and its retained commit
-/// row in `namespace_id`'s `metadata`.
-pub(crate) async fn commit_response_from_commit_receipt<S: ObjectStore + ?Sized>(
+/// What a request whose commit ID has a receipt asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestKind {
+    /// A commit of the request's own operations.
+    Operations,
+    /// A merge or a rebase's replay commit, whose commit has a merge record.
+    Merge,
+}
+
+/// Returns the retained commit row that the commit receipt `record` refers
+/// to in `metadata`, after checking that it's the receipt's commit.
+pub(crate) async fn receipt_commit<S: ObjectStore + ?Sized>(
     metadata: MetadataView<'_, '_, S>,
-    namespace_id: &NamespaceId,
     record: &CommitReceiptRecord,
-    semantic_identity: &CommitFingerprint,
-) -> Result<Commit> {
+) -> Result<WalCommitPayload> {
     // Commits and receipts share a family group and floor rule, so the commit
     // remains while its receipt does.
-    let commit = match metadata.commit_at_seq(record.committed_seq).await {
-        Ok(Some(commit)) => commit,
-        Ok(None) => {
-            return Err(CoreError::NamespaceCorrupt(format!(
-                "commit receipt for `{}` refers to sequence `{}`, where the change feed reports \
-                 no commit",
-                record.commit_id, record.committed_seq
-            )))
-        }
-        Err(error) => return Err(error),
+    let Some(commit) = metadata.commit_at_seq(record.committed_seq).await? else {
+        return Err(CoreError::NamespaceCorrupt(format!(
+            "commit receipt for `{}` refers to sequence `{}`, where the change feed reports no \
+             commit",
+            record.commit_id, record.committed_seq
+        )));
     };
     if commit.commit_id != record.commit_id {
         return Err(CoreError::NamespaceCorrupt(format!(
@@ -178,6 +197,21 @@ pub(crate) async fn commit_response_from_commit_receipt<S: ObjectStore + ?Sized>
             record.commit_id, record.committed_seq, commit.commit_id
         )));
     }
+    Ok(commit)
+}
+
+/// Builds the response to a request with `semantic_identity` from `commit`,
+/// the retained commit row of the commit receipt `record` in `namespace_id`.
+/// A matching merge whose commit has no merge record returns
+/// `namespace_corrupt`, because its response would have no range or conflict
+/// report.
+pub(crate) fn commit_response_from_receipt(
+    namespace_id: &NamespaceId,
+    record: &CommitReceiptRecord,
+    commit: &WalCommitPayload,
+    semantic_identity: &CommitFingerprint,
+    kind: RequestKind,
+) -> Result<RecordedCommit> {
     if commit.semantic_commit_fingerprint != *semantic_identity {
         return Err(CoreError::CommitIdReuseConflict {
             commit_id: record.commit_id.to_string(),
@@ -187,7 +221,14 @@ pub(crate) async fn commit_response_from_commit_receipt<S: ObjectStore + ?Sized>
             },
         });
     }
-    crate::changes::committed_change_from_wal_record(namespace_id, &commit)
+    if kind == RequestKind::Merge && commit.merge.is_none() {
+        return Err(CoreError::NamespaceCorrupt(format!(
+            "commit `{}` at sequence `{}` of namespace `{namespace_id}` matches a merge, and has \
+             no merge record",
+            record.commit_id, record.committed_seq
+        )));
+    }
+    RecordedCommit::from_wal_record(namespace_id, commit)
 }
 
 pub(crate) fn validate_inline_content_references<'a>(

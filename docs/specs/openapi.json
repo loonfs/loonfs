@@ -5115,10 +5115,10 @@
         "properties": {
           "commit": {
             "$ref": "#/components/schemas/Commit",
-            "description": "The replay commit applied to the new fork. A retry with the same commit\nID returns the same commit."
+            "description": "The replay commit applied to the new fork. While the commit's receipt is retained, a\nmatching retry with the same commit ID returns the original replay commit."
           },
           "conflicts": {
-            "description": "The replay commit's conflict report, with one entry for each conflicting change that the\nreplay commit didn't apply, so an inode whose content and attributes both conflict has two\nentries. It's empty when the replay commit left nothing out. The replay\ncommit's merge record stores the report, so a retry with the same commit ID returns the\nsame report.",
+            "description": "The replay commit's conflict report, with one entry for each conflicting change that the\nreplay commit didn't apply, so an inode whose content and attributes both conflict has two\nentries. It's empty when the replay commit left nothing out. The replay commit's merge\nrecord stores the report, so while the commit's receipt is retained, a matching retry with\nthe same commit ID returns the stored report.",
             "items": {
               "$ref": "#/components/schemas/MergeConflict"
             },
@@ -5126,7 +5126,7 @@
           },
           "namespace": {
             "$ref": "#/components/schemas/NamespaceMetadata",
-            "description": "The new fork after the replay commit."
+            "description": "The new fork after the replay commit. The server reads it again for a retry, so a retry's\ncan be newer."
           }
         },
         "required": [
@@ -12496,7 +12496,7 @@
     },
     "/v0/namespaces/{namespace_id}/replays": {
       "post": {
-        "description": "Replays a fork's unmerged commits into the namespace, a rebase's new fork for the fork, as one replay commit, which applies the changes that don't conflict with the new fork and reports the ones that do. Each request continues after the new fork's previous replay commit. The commit ID makes retries idempotent, and a retry of a committed replay commit returns the new fork with the same conflict report. The report counts toward the replay commit's size, so a report that doesn't fit returns `merge_too_large` with a split hint.",
+        "description": "Replays a fork's unmerged commits into the namespace, a rebase's new fork for the fork, as one replay commit, which applies the changes that don't conflict with the new fork and reports the ones that do. Each request continues after the new fork's previous replay commit. The commit ID makes retries idempotent: while the commit's receipt is retained, a matching retry returns the original replay commit and its stored conflict report, and the server reads the new fork's metadata again, so it can be newer. The report counts toward the replay commit's size, so a report that doesn't fit returns `merge_too_large` with a split hint.",
         "operationId": "replay_fork",
         "parameters": [
           {

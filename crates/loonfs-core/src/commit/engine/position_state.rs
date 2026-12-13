@@ -1,7 +1,9 @@
 //! [`PositionState`], the position that each publication unit of a writer
 //! session moves, and the loads and publications that move the position.
 
-use super::{NamespaceCommitEnginePublishOutcome, TailSource, UnitStart, WalTailReport};
+use super::{
+    NamespaceCommitEnginePublishOutcome, RecordedCommit, TailSource, UnitStart, WalTailReport,
+};
 use crate::commit::batch::{PublishBatchReport, PublishViewEffect};
 use crate::commit::engine::CommitCandidate;
 use crate::commit::publish_view::{ViewStart, WriterPosition};
@@ -15,7 +17,7 @@ use crate::namespace::writer_epoch::AcquiredWriter;
 use crate::time::{Observation, OperationClock};
 use crate::wal::WalPublishError;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::{Commit, NamespaceId};
+use loonfs_types::NamespaceId;
 use std::sync::Arc;
 
 /// The position that each publication unit moves, with the writer session
@@ -277,7 +279,7 @@ impl TailProjectionUpdate {
 
 /// Returns whether `result` is the result of a commit whose WAL put found its
 /// number taken.
-fn is_number_taken(result: &Result<Commit>) -> bool {
+fn is_number_taken(result: &Result<RecordedCommit>) -> bool {
     matches!(
         result,
         Err(CoreError::WalPublish(WalPublishError::NumberTaken))

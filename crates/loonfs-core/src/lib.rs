@@ -203,7 +203,8 @@ pub mod control {
 pub mod publish {
     pub use crate::commit::engine::{
         CommitCandidate, ContentPreparationError, NamespaceCommitEngine,
-        NamespaceCommitEnginePublishOutcome, TailSource, WalTailReport, WriterSessionStatus,
+        NamespaceCommitEnginePublishOutcome, RecordedCommit, TailSource, WalTailReport,
+        WriterSessionStatus,
     };
     pub use crate::commit::publication_lane::{LaneGuard, LaneTurn, PublicationLane};
     pub use crate::commit::publish_view::{PositionCheck, WriterPosition};

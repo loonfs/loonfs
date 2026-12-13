@@ -16,8 +16,8 @@ mod state;
 mod targets;
 
 use crate::authorize::Authorizer;
-use crate::commit::candidates::commit_response_from_commit_receipt;
-use crate::commit::engine::CommitCandidate;
+use crate::commit::candidates::{commit_response_from_receipt, receipt_commit, RequestKind};
+use crate::commit::engine::{CommitCandidate, RecordedCommit};
 use crate::engine::{NamespaceEngine, RuntimeReadContext};
 use crate::error::{CoreError, HistoryPosition, MergeBound, Result};
 use crate::metadata::MetadataView;
@@ -32,7 +32,7 @@ use loonfs_types::format::wal::{
     ForkRange, MergeRecord, MAX_WAL_OBJECT_BYTES, WAL_OBJECT_OVERHEAD_BYTES,
 };
 use loonfs_types::{
-    ActorId, Commit, CommitId, CommitPrecondition, CommitSeq, FilesystemOperation, MergeConflict,
+    ActorId, CommitId, CommitPrecondition, CommitSeq, FilesystemOperation, MergeConflict,
     NamespaceId,
 };
 use std::fmt;
@@ -214,7 +214,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         &self,
         context: &RuntimeReadContext,
         request: &MergeRequest,
-    ) -> Result<Option<(Commit, Vec<MergeConflict>)>> {
+    ) -> Result<Option<RecordedCommit>> {
         let view = self.namespace.load_metadata_view(context).await?;
         let metadata = view.metadata_view();
         let Some(receipt) = metadata.find_commit_receipt(&request.commit_id).await? else {
@@ -222,19 +222,17 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         };
         // The request's identity takes its range from the merge that the
         // receipt names, because the merge index has moved past that range.
-        let committed = metadata
-            .commit_at_seq(receipt.committed_seq)
-            .await?
-            .and_then(|commit| commit.merge);
+        let commit = receipt_commit(metadata, &receipt).await?;
+        let committed = commit.merge.as_ref();
         let record = MergeRecord {
             source_namespace_id: request.source_namespace_id.clone(),
             source_after_seq: request
                 .after_seq
-                .or(committed.as_ref().map(|merge| merge.source_after_seq))
+                .or(committed.map(|merge| merge.source_after_seq))
                 .unwrap_or(CommitSeq(0)),
             source_through_seq: request
                 .through_seq
-                .or(committed.as_ref().map(|merge| merge.source_through_seq))
+                .or(committed.map(|merge| merge.source_through_seq))
                 .unwrap_or(CommitSeq(0)),
             covered_ranges: Vec::new(),
             conflict_report: Vec::new(),
@@ -245,20 +243,13 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             &self.merge_intent(request, Vec::new(), Vec::new()),
             &record,
         );
-        let commit =
-            commit_response_from_commit_receipt(metadata, namespace_id, &receipt, &identity)
-                .await?;
-        let conflicts = match committed {
-            Some(merge) => merge.conflicts().map_err(|error| {
-                CoreError::NamespaceCorrupt(format!(
-                    "the conflict report of commit {} of namespace `{namespace_id}` doesn't \
-                     decode: {error}",
-                    receipt.committed_seq
-                ))
-            })?,
-            None => Vec::new(),
-        };
-        Ok(Some((commit, conflicts)))
+        Ok(Some(commit_response_from_receipt(
+            namespace_id,
+            &receipt,
+            &commit,
+            &identity,
+            RequestKind::Merge,
+        )?))
     }
 
     /// Plans a merge of `fork`, read at `fork_context`, into this namespace,

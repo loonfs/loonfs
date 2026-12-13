@@ -184,8 +184,8 @@ impl Family {
         let main = self.engine(&self.main, subject);
         let fork = self.engine(&self.fork, subject);
         let main_context = read_context(&self.store, &self.main).await;
-        if let Some((commit, _)) = main.find_merge(&main_context, request).await? {
-            return Ok(commit);
+        if let Some(merged) = main.find_merge(&main_context, request).await? {
+            return Ok(merged.into_commit());
         }
         let fork_context = read_context(&self.store, &self.fork).await;
         let candidate = main

@@ -3,7 +3,7 @@
 //! below the commit path.
 
 use super::NamespaceFixture;
-use crate::commit::engine::CommitCandidate;
+use crate::commit::engine::{CommitCandidate, RecordedCommit};
 use crate::error::{CoreError, Result};
 use crate::namespace::store::NamespaceStore;
 use crate::path::mutation_path::parse_mutation_path;
@@ -62,14 +62,27 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
         .await
     }
 
-    /// Publishes `candidates` as one batch through the fixture's writer
-    /// session, and publishes again each candidate whose attempt the store
-    /// settled as retryable, until every candidate settles or the attempts
-    /// run out. The attempts share one clock.
+    /// Publishes `candidates` as [`Self::publish_recorded_candidates`] does,
+    /// and returns each commit without its conflict report.
     pub async fn publish_candidates(
         &self,
         candidates: Vec<CommitCandidate>,
     ) -> Vec<Result<Commit>> {
+        self.publish_recorded_candidates(candidates)
+            .await
+            .into_iter()
+            .map(|result| result.map(|recorded| recorded.into_commit()))
+            .collect()
+    }
+
+    /// Publishes `candidates` as one batch through the fixture's writer
+    /// session, and publishes again each candidate whose attempt the store
+    /// settled as retryable, until every candidate settles or the attempts
+    /// run out. The attempts share one clock.
+    pub async fn publish_recorded_candidates(
+        &self,
+        candidates: Vec<CommitCandidate>,
+    ) -> Vec<Result<RecordedCommit>> {
         let mut engine = self.session().await;
         let clock = self.namespace.start_clock();
         let mut results = vec![None; candidates.len()];

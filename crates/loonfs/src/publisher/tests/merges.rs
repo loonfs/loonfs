@@ -4,7 +4,9 @@
 use super::*;
 use loonfs_test_support::stores::RecordedOperation;
 use loonfs_types::format::wal::MergeRecord;
-use loonfs_types::{InodeId, NamespaceId};
+use loonfs_types::{
+    InodeId, MergeConflict, MergeConflictVersion, MergeTargetConflict, NamespaceId,
+};
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
@@ -18,6 +20,18 @@ fn merge(commit_id: &str, name: &str) -> CommitCandidate {
 /// `through_seq`, from a fork made at 3, which creates `/{name}` under an
 /// inode ID that the fork's commit after `after_seq` made.
 fn merge_through(commit_id: &str, name: &str, after_seq: u64, through_seq: u64) -> CommitCandidate {
+    merge_reporting(commit_id, name, after_seq, through_seq, &[])
+}
+
+/// A merge as [`merge_through`] makes it, whose merge record stores
+/// `conflicts` as its conflict report.
+fn merge_reporting(
+    commit_id: &str,
+    name: &str,
+    after_seq: u64,
+    through_seq: u64,
+    conflicts: &[MergeConflict],
+) -> CommitCandidate {
     loonfs_core::test_support::merge_candidate(
         CommitCandidate::new(create_directory_request(commit_id, name)),
         MergeRecord {
@@ -25,7 +39,7 @@ fn merge_through(commit_id: &str, name: &str, after_seq: u64, through_seq: u64) 
             source_after_seq: CommitSeq(after_seq),
             source_through_seq: CommitSeq(through_seq),
             covered_ranges: Vec::new(),
-            conflict_report: Vec::new(),
+            conflict_report: MergeRecord::encode_conflict_report(conflicts),
         },
         CommitSeq(3),
         BTreeMap::from([(
@@ -42,7 +56,10 @@ async fn submit_merge(
     candidate: CommitCandidate,
 ) -> crate::Result<Commit> {
     let reservation = publisher.reserve_merge()?;
-    publisher.submit_merge(candidate, &reservation).await
+    Ok(publisher
+        .submit_merge(candidate, &reservation)
+        .await?
+        .into_commit())
 }
 
 /// Checks that a merge opens a batch of its own, that nothing joins it, and
@@ -97,6 +114,7 @@ async fn a_merge_is_published_alone_in_its_wal_object() {
                 .await
                 .expect("result")
                 .expect("commit")
+                .commit()
                 .committed_seq
                 .0,
         );
@@ -227,5 +245,37 @@ async fn a_retry_of_a_merge_in_flight_returns_the_merge() {
         .await
         .expect_err("the range was applied");
     assert_eq!(error.code(), crate::ErrorCode::MergeRangeConflict);
+    publisher.wait_for_worker().await;
+}
+
+/// Two plans for the same merge disagree about conflicts. The second
+/// request must return the first request's stored report.
+#[tokio::test]
+async fn a_queued_retry_returns_the_committed_conflict_report() {
+    let temp_dir = tempdir().expect("tempdir");
+    let namespace_id = NamespaceId::parse("main").expect("namespace");
+    let store: SharedStore = Arc::new(LocalFsStore::new(temp_dir.path()).expect("store"));
+    let (_session, publisher) = session_publisher(store, &namespace_id, TestCore::unpaced()).await;
+    let conflicts = [MergeConflict::Content(MergeTargetConflict {
+        inode_id: InodeId::generate(CommitSeq(4), NonZeroU32::MIN),
+        base: None,
+        source: None,
+        target: Some(MergeConflictVersion {
+            path: AbsolutePath::parse("/merged").expect("path"),
+            revision: None,
+        }),
+    })];
+
+    let first = try_admit_merge(
+        &publisher,
+        merge_reporting("merge", "merged", 3, 7, &conflicts),
+    )
+    .expect("admit the first request");
+    let second =
+        try_admit_merge(&publisher, merge("merge", "merged")).expect("admit the matching request");
+    let first = first.await.expect("the first result").expect("the merge");
+    let second = second.await.expect("the second result").expect("the merge");
+    assert_eq!(first.conflicts(), conflicts);
+    assert_eq!(second, first);
     publisher.wait_for_worker().await;
 }

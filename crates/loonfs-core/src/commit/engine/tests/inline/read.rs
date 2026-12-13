@@ -185,7 +185,7 @@ async fn published_projection_reads_without_replay_and_counts_inline_bytes() {
     let result = publisher
         .publish_batch_alone([put_commit], &writer.clock())
         .await;
-    let committed = result.results[0].as_ref().expect("publish");
+    let committed = result.results[0].as_ref().expect("publish").commit();
     let value = committed_values(committed, values).remove(0);
     let state = publisher.writer_position().expect("published state");
     let basis = state.basis().clone();

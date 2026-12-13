@@ -119,6 +119,7 @@ async fn publish_request<S: ObjectStore>(
         .await
         .results
         .remove(0)
+        .map(|recorded| recorded.into_commit())
 }
 
 /// Every attribute event the feed still holds, oldest first.

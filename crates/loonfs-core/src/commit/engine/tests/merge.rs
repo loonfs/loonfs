@@ -471,7 +471,8 @@ async fn a_merge_over_the_wal_object_bound_fails_with_merge_too_large_and_writes
         .results
         .pop()
         .expect("one result")
-        .expect("create a directory");
+        .expect("create a directory")
+        .into_commit();
     let loonfs_types::FilesystemEvent::DirectoryCreated { inode_id, .. } = directory.events[0]
     else {
         panic!("expected a directory creation");

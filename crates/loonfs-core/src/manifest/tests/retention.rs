@@ -1131,6 +1131,7 @@ async fn publish_one<S: ObjectStore>(
         .results
         .pop()
         .expect("one result")
+        .map(|recorded| recorded.into_commit())
 }
 
 /// Returns the retention floor of a view of the namespace's head, which

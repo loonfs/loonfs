@@ -205,7 +205,11 @@ async fn publish_while_the_put_is_written_and_collected(
         store.inner().release();
     };
     let (mut stalled, ()) = tokio::join!(stalled, meanwhile);
-    stalled.results.pop().expect("one result")
+    stalled
+        .results
+        .pop()
+        .expect("one result")
+        .map(|recorded| recorded.into_commit())
 }
 
 /// Checks that a fresh reader finds a directory for each of `names`.

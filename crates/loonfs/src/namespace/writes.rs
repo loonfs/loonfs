@@ -522,7 +522,10 @@ impl Namespace<Writable> {
         let candidate = candidate.with_actor(self.core.mutation_actor()?.clone());
         if candidate.is_merge() {
             let reservation = self.session().reserve_merge()?;
-            return self.submit_merge(candidate, &reservation).await;
+            return Ok(self
+                .submit_merge(candidate, &reservation)
+                .await?
+                .into_commit());
         }
         let candidate = match self.core.subject() {
             Some(subject) => candidate.with_subject(subject.clone()),

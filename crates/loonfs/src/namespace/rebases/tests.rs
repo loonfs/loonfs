@@ -294,7 +294,10 @@ async fn manifest_nos(
 /// Checks that a replay commit that deletes a directory expects the new
 /// fork's head. Another writer creates `/d/new.txt` in the new fork between
 /// the plan and the commit, so the commit fails with `stale_head`, and the
-/// next plan reports `/d` as a `subtree` conflict and keeps the file.
+/// next plan reports `/d` as a `subtree` conflict and keeps the file. A
+/// request with the same commit ID that commits the first plan after that
+/// gets the committed replay commit back from its receipt, and returns that
+/// commit's `subtree` conflict and not its own plan's empty report.
 ///
 /// The fork's handle is dropped right after the fork deletes `/d`, so the
 /// runtime keeps the fork's head on the fork's first manifest, and the plan
@@ -359,11 +362,17 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
         candidate,
         reservation,
         record,
-        report,
-        ..
     } = *planned;
     assert_eq!(record.source_through_seq, deleted.committed_seq);
-    assert_eq!(report, Vec::new());
+    assert_eq!(record.conflicts().expect("the report"), Vec::new());
+    let stale = PlannedCommit {
+        candidate: candidate.clone(),
+        reservation: rebase
+            .session()
+            .reserve_merge()
+            .expect("a second reservation"),
+        record: record.clone(),
+    };
     rebase
         .put_file("/d/new.txt", b"new")
         .await
@@ -387,15 +396,33 @@ async fn a_replay_that_deletes_a_directory_plans_again_after_the_new_fork_change
         panic!("expected a plan");
     };
     let kinds: Vec<_> = replanned
-        .report
+        .record
+        .conflicts()
+        .expect("the report")
         .iter()
         .map(|conflict| (conflict.kind(), conflict.source().is_none()))
         .collect();
     assert_eq!(kinds, [(MergeConflictKind::Subtree, true)]);
-    rebase
+    let committed = rebase
         .submit_merge(replanned.candidate, &replanned.reservation)
         .await
         .expect("the second plan commits");
+    let commit = rebase
+        .commit_merge(
+            &mut replan.clone(),
+            PlannedMerge::Candidate(Box::new(stale)),
+            |request, reservation| {
+                let rebase = &rebase;
+                Box::pin(async move { rebase.plan_replay(&request, Some(reservation)).await })
+            },
+        )
+        .await
+        .expect("the stale plan's commit");
+    assert_eq!(commit, committed);
+    assert_eq!(
+        commit.conflicts(),
+        replanned.record.conflicts().expect("the report")
+    );
     assert_eq!(
         rebase
             .read_file("/d/new.txt")

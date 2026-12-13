@@ -8,6 +8,7 @@ use crate::publish::CommitCandidate;
 use crate::trace::phase_event;
 use crate::{CoreError, Result};
 use futures::future::BoxFuture;
+use loonfs_core::publish::RecordedCommit;
 use loonfs_core::publish::WalPublishError;
 use loonfs_core::Phase;
 use loonfs_types::format::wal::{MAX_WAL_OBJECT_BYTES, WAL_OBJECT_OVERHEAD_BYTES};
@@ -74,7 +75,7 @@ pub(super) struct BatchCandidate {
 }
 
 /// The caller that waits for one request's result.
-pub(super) type RequestWaiter = AdmittedWaiter<Result<Commit>>;
+pub(super) type RequestWaiter = AdmittedWaiter<Result<RecordedCommit>>;
 
 impl NamespacePublisher {
     /// Admits the candidate, loads the rows that its plan reads first, and
@@ -100,7 +101,10 @@ impl NamespacePublisher {
         if !permit.grow_request(rows.bytes()) {
             rows.clear();
         }
-        self.submit_admitted(candidate, &permit).await
+        Ok(self
+            .submit_admitted(candidate, &permit)
+            .await?
+            .into_commit())
     }
 
     /// Loads the manifest rows that planning `candidate` reads first, at the
@@ -148,7 +152,10 @@ impl NamespacePublisher {
     pub(super) async fn submit(&self, candidate: CommitCandidate) -> Result<Commit> {
         let candidate = PreparedCandidate::new(candidate);
         let permit = self.acquire_candidate(&candidate)?;
-        self.submit_admitted(candidate, &permit).await
+        Ok(self
+            .submit_admitted(candidate, &permit)
+            .await?
+            .into_commit())
     }
 
     fn acquire_candidate(
@@ -171,7 +178,9 @@ impl NamespacePublisher {
     }
 
     /// Submits a merge under `reservation`, and checks the merge against one
-    /// WAL object and the merge allowance first.
+    /// WAL object and the merge allowance first. Returns the commit with the
+    /// conflict report of its stored merge record, which is another
+    /// request's when a matching request committed first.
     ///
     /// Once the merge enters the queue, cancelling the caller only drops
     /// result delivery; the worker still owns and publishes the merge.
@@ -179,7 +188,7 @@ impl NamespacePublisher {
         &self,
         candidate: CommitCandidate,
         reservation: &MergeReservation,
-    ) -> Result<Commit> {
+    ) -> Result<RecordedCommit> {
         drop(self.admitted_session(&self.lock_state())?);
         let candidate = PreparedCandidate::new(candidate);
         PublicationAdmission::validate_merge(
@@ -194,7 +203,7 @@ impl NamespacePublisher {
         &self,
         candidate: PreparedCandidate,
         permit: &Arc<AdmissionPermit>,
-    ) -> Result<Commit> {
+    ) -> Result<RecordedCommit> {
         let enqueued_at = self.context.runtime_core.timer().monotonic_now_ms();
         let (sender, receiver) = oneshot::channel();
         let queue_depth =

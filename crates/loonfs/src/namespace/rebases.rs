@@ -2,11 +2,11 @@
 //! commits that replay the fork's unmerged commits into the new fork
 //! ([design note](https://github.com/loonfs/loonfs/blob/main/docs/design/merge.md#rebasing)).
 
-use super::merges::{MergeOutcome, PlannedMerge};
+use super::merges::PlannedMerge;
 use crate::publisher::MergeReservation;
 use crate::trace::{self, operation_span};
 use crate::{
-    CommitId, Consistency, Error, LoonFs, MergeConflict, MergeForkOptions, Namespace, NamespaceId,
+    CommitId, Consistency, Error, LoonFs, MergeForkOptions, Namespace, NamespaceId,
     NamespaceMetadata, ReplayForkResponse, Result, Writable,
 };
 use loonfs_core::MergeRequest;
@@ -98,10 +98,14 @@ impl Namespace<Writable> {
     /// records, leaves out each change that conflicts with this namespace
     /// under the conflict rule, and returns them as the conflict report with
     /// this namespace's metadata. The replay commit's merge record stores the
-    /// report, so a retry with the commit ID of a replay commit that
-    /// committed returns the same report. The report counts toward the
-    /// replay commit's size, so a report that doesn't fit returns
-    /// `merge_too_large` with a split hint. When
+    /// report, and the call returns the report from the merge record of the
+    /// commit that it returns. While the commit's receipt is retained, a
+    /// matching retry returns the original replay commit and its stored
+    /// report, from the receipt or while that commit is in flight, and not
+    /// its own plan's report, with this namespace's metadata read again. The
+    /// report
+    /// counts toward the replay commit's size, so a report that doesn't fit
+    /// returns `merge_too_large` with a split hint. When
     /// the commit fails because this namespace changed after the plan, the
     /// replay plans again, up to three times, as a merge does, and a later
     /// plan reports a changed row that isn't the fork's own. The subject of
@@ -125,15 +129,12 @@ impl Namespace<Writable> {
                     message: options.message.clone(),
                 };
                 let planned = self.plan_replay(&request, None).await?;
-                let (commit, conflicts) = match self
+                let (commit, conflicts) = self
                     .commit_merge(&mut request, planned, |request, reservation| {
                         Box::pin(async move { self.plan_replay(&request, Some(reservation)).await })
                     })
                     .await?
-                {
-                    MergeOutcome::Found { commit, conflicts } => (commit, conflicts),
-                    MergeOutcome::Committed { commit, report } => (commit, report),
-                };
+                    .into_parts();
                 Ok(ReplayForkResponse {
                     namespace: self.load_metadata().await?,
                     commit,
@@ -145,8 +146,8 @@ impl Namespace<Writable> {
     }
 
     /// Returns the replay commit that this namespace committed under the
-    /// request's commit ID, or the replay commit with its conflict report,
-    /// planned as [`Self::plan_merge`] plans a merge.
+    /// request's commit ID, or the replay commit, planned as
+    /// [`Self::plan_merge`] plans a merge.
     ///
     /// The plan checks that this namespace is a rebase's new fork for the
     /// fork and checks both floors, takes a snapshot of the fork as a merge
@@ -157,7 +158,7 @@ impl Namespace<Writable> {
         &self,
         request: &MergeRequest,
         reservation: Option<MergeReservation>,
-    ) -> Result<PlannedMerge<Vec<MergeConflict>>> {
+    ) -> Result<PlannedMerge> {
         let source_namespace_id = &request.source_namespace_id;
         // Boxed so the replay's future stays within the compiler's layout depth.
         self.plan_commit(request, reservation, |new_fork, allowance| {
@@ -195,8 +196,7 @@ impl Namespace<Writable> {
                     )
                     .await?;
                 let record = plan.record().clone();
-                let report = plan.conflicts().to_vec();
-                Ok::<_, Error>((plan.into_candidate(), record, report))
+                Ok::<_, Error>((plan.into_candidate(), record))
             })
         })
         .await

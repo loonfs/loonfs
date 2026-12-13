@@ -4,6 +4,7 @@
 //! the changes that conflict and reports them.
 
 use crate::common::{default_writer, namespace_engine, namespace_fixture, read_context};
+use loonfs_core::publish::RecordedCommit;
 use loonfs_core::test_support::{administrator_of, namespace_store, NamespaceFixture, WriterAt};
 use loonfs_core::{
     CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, RuntimeReadContext,
@@ -30,10 +31,18 @@ struct Family {
     writer: WriterAt,
 }
 
-/// What one replay returned: its commit, and its conflict report.
+/// What one replay returned: its commit, and the conflict report that its
+/// merge record stores.
 struct Replay {
     commit: Commit,
     conflicts: Vec<MergeConflict>,
+}
+
+impl From<RecordedCommit> for Replay {
+    fn from(recorded: RecordedCommit) -> Self {
+        let (commit, conflicts) = recorded.into_parts();
+        Self { commit, conflicts }
+    }
 }
 
 impl Family {
@@ -161,8 +170,8 @@ impl Family {
         let rebase = namespace_engine(&self.store, &self.rebase, &self.writer);
         let fork = namespace_engine(&self.store, &self.fork, &self.writer);
         let rebase_context = read_context(&self.store, &self.rebase).await;
-        if let Some((commit, conflicts)) = rebase.find_merge(&rebase_context, &request).await? {
-            return Ok(Replay { commit, conflicts });
+        if let Some(replay) = rebase.find_merge(&rebase_context, &request).await? {
+            return Ok(replay.into());
         }
         rebase
             .check_replay(
@@ -183,14 +192,12 @@ impl Family {
                 MergeAllowance::unshared(std::num::NonZeroUsize::MAX, 3),
             )
             .await?;
-        let conflicts = plan.conflicts().to_vec();
-        let commit = self
-            .fixture(&self.rebase)
-            .publish_candidates(vec![plan.into_candidate()])
+        self.fixture(&self.rebase)
+            .publish_recorded_candidates(vec![plan.into_candidate()])
             .await
             .pop()
-            .expect("one result")?;
-        Ok(Replay { commit, conflicts })
+            .expect("one result")
+            .map(Replay::from)
     }
 
     /// Returns where the fork's next replay commit into the new fork starts.

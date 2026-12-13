@@ -13,7 +13,8 @@ use crate::namespace::store::NamespaceStore;
 use crate::namespace::writer_epoch::{AcquiredWriter, WriterAcquisition};
 use crate::time::OperationClock;
 use loonfs_objectstore::ObjectStore;
-use loonfs_types::{Commit, CommitSeq, WriterId};
+use loonfs_types::format::wal::WalCommitPayload;
+use loonfs_types::{Commit, CommitSeq, MergeConflict, NamespaceId, WriterId};
 
 #[cfg(any(test, feature = "test-support"))]
 mod alone;
@@ -25,9 +26,67 @@ pub use self::candidate::{CommitCandidate, ContentPreparationError};
 pub(crate) use self::candidate::{ContentPreparation, MergeIntent, TemporaryMove};
 use self::position_state::PositionState;
 
+/// A commit that publication returned, with its stored conflict report.
+///
+/// The report comes from the stored record that built the commit. A merge's
+/// commit can come from another request's plan under the same commit ID, so
+/// a caller reads the report here and not from its own plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedCommit {
+    commit: Commit,
+    conflicts: Vec<MergeConflict>,
+}
+
+impl RecordedCommit {
+    /// Returns the commit.
+    pub fn commit(&self) -> &Commit {
+        &self.commit
+    }
+
+    /// Returns the conflict report that the commit's merge record stores:
+    /// the changes that a rebase's replay commit left out, and empty for
+    /// every other commit.
+    pub fn conflicts(&self) -> &[MergeConflict] {
+        &self.conflicts
+    }
+
+    /// Returns the commit without its conflict report.
+    pub fn into_commit(self) -> Commit {
+        self.commit
+    }
+
+    /// Returns the commit and its conflict report.
+    pub fn into_parts(self) -> (Commit, Vec<MergeConflict>) {
+        (self.commit, self.conflicts)
+    }
+
+    /// Builds the commit that `record` stores in `namespace_id`, with the
+    /// conflict report of its merge record. A conflict report that doesn't
+    /// decode returns `namespace_corrupt`.
+    pub(crate) fn from_wal_record(
+        namespace_id: &NamespaceId,
+        record: &WalCommitPayload,
+    ) -> Result<Self> {
+        let conflicts = match &record.merge {
+            Some(merge) => merge.conflicts().map_err(|error| {
+                CoreError::NamespaceCorrupt(format!(
+                    "the conflict report of commit {} of namespace `{namespace_id}` doesn't \
+                     decode: {error}",
+                    record.committed_seq
+                ))
+            })?,
+            None => Vec::new(),
+        };
+        Ok(Self {
+            commit: crate::changes::committed_change_from_wal_record(namespace_id, record)?,
+            conflicts,
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NamespaceCommitEnginePublishOutcome {
-    pub results: Vec<Result<Commit>>,
+    pub results: Vec<Result<RecordedCommit>>,
     /// The WAL tail this attempt loaded, for opportunistic maintenance
     /// scheduling, or `None` when it loaded no projection.
     pub wal_tail: Option<WalTailReport>,
@@ -435,7 +494,7 @@ enum UnitStart {
     Acquired(WriterAcquisition),
 }
 
-fn repeated_error(count: usize, error: CoreError) -> Vec<Result<Commit>> {
+fn repeated_error(count: usize, error: CoreError) -> Vec<Result<RecordedCommit>> {
     (0..count).map(|_| Err(error.clone())).collect()
 }
 

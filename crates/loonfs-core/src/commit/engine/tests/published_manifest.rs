@@ -55,7 +55,8 @@ async fn a_commit_planned_before_a_fold_is_in_the_tail_above_the_folds_manifest(
         .results
         .pop()
         .expect("one result")
-        .expect("beta commits");
+        .expect("beta commits")
+        .into_commit();
 
     // The position that the next unit plans from.
     let position = engine

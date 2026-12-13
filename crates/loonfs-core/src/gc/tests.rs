@@ -737,7 +737,8 @@ async fn publish_inline(
     .results
     .pop()
     .expect("result")
-    .expect("publish inline");
+    .expect("publish inline")
+    .into_commit();
     match &commit.events[..] {
         [loonfs_types::FilesystemEvent::FileCreated { content_ref, .. }] => {
             content_ref.content_id.clone()

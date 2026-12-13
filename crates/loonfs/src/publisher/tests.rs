@@ -15,6 +15,7 @@ use crate::{CoreError, DeleteNamespaceOptions, DeleteNamespaceResponse, Error, F
 use async_trait::async_trait;
 use bytes::Bytes;
 use loonfs_core::limits::{FOLD_AT_WAL_OBJECTS, MAX_UNFOLDED_WAL_OBJECTS};
+use loonfs_core::publish::RecordedCommit;
 use loonfs_core::test_support::WriterAt;
 use loonfs_objectstore::keys::{metadata_manifest_prefix, wal_prefix};
 use loonfs_objectstore::local_fs_store::LocalFsStore;
@@ -585,7 +586,7 @@ fn admit_commit(
     publisher: &NamespacePublisher,
     namespace_id: &NamespaceId,
     request: CommitIntent,
-) -> oneshot::Receiver<crate::Result<Commit>> {
+) -> oneshot::Receiver<crate::Result<RecordedCommit>> {
     try_admit_commit(publisher, namespace_id, request).expect("admit mutation")
 }
 
@@ -593,7 +594,7 @@ fn try_admit_commit(
     publisher: &NamespacePublisher,
     namespace_id: &NamespaceId,
     request: CommitIntent,
-) -> Result<oneshot::Receiver<crate::Result<Commit>>, CoreError> {
+) -> Result<oneshot::Receiver<crate::Result<RecordedCommit>>, CoreError> {
     let candidate = CommitCandidate::new(request);
     try_admit_candidate(publisher, namespace_id, candidate)
 }
@@ -602,7 +603,7 @@ fn try_admit_candidate(
     publisher: &NamespacePublisher,
     namespace_id: &NamespaceId,
     candidate: CommitCandidate,
-) -> Result<oneshot::Receiver<crate::Result<Commit>>, CoreError> {
+) -> Result<oneshot::Receiver<crate::Result<RecordedCommit>>, CoreError> {
     try_admit_prepared_candidate(publisher, namespace_id, PreparedCandidate::new(candidate))
 }
 
@@ -610,7 +611,7 @@ fn try_admit_prepared_candidate(
     publisher: &NamespacePublisher,
     namespace_id: &NamespaceId,
     candidate: PreparedCandidate,
-) -> Result<oneshot::Receiver<crate::Result<Commit>>, CoreError> {
+) -> Result<oneshot::Receiver<crate::Result<RecordedCommit>>, CoreError> {
     drop(publisher.admitted_session(&publisher.lock_state())?);
     let permit = publisher
         .context
@@ -630,7 +631,7 @@ fn try_admit_prepared_candidate(
 fn try_admit_merge(
     publisher: &NamespacePublisher,
     candidate: CommitCandidate,
-) -> Result<oneshot::Receiver<crate::Result<Commit>>, CoreError> {
+) -> Result<oneshot::Receiver<crate::Result<RecordedCommit>>, CoreError> {
     let reservation = publisher.reserve_merge()?;
     let candidate = PreparedCandidate::new(candidate);
     PublicationAdmission::validate_merge(
@@ -647,15 +648,22 @@ fn try_admit_merge(
     Ok(receiver)
 }
 
-async fn recv_commit(receiver: oneshot::Receiver<crate::Result<Commit>>, label: &str) -> Commit {
+async fn recv_commit(
+    receiver: oneshot::Receiver<crate::Result<RecordedCommit>>,
+    label: &str,
+) -> Commit {
     receiver
         .await
         .unwrap_or_else(|err| panic!("{label} receiver dropped: {err}"))
         .unwrap_or_else(|err| panic!("{label} failed: {err}"))
+        .into_commit()
 }
 
 /// Receives the `outcome_unknown` of a commit whose WAL put lost its answer.
-async fn recv_unknown_outcome(receiver: oneshot::Receiver<crate::Result<Commit>>, label: &str) {
+async fn recv_unknown_outcome(
+    receiver: oneshot::Receiver<crate::Result<RecordedCommit>>,
+    label: &str,
+) {
     let error = receiver
         .await
         .unwrap_or_else(|err| panic!("{label} receiver dropped: {err}"))
@@ -1108,7 +1116,10 @@ async fn a_request_sent_again_after_its_content_was_refused_commits() {
     );
     let ready = ready.await.expect("ready result channel");
     assert_eq!(
-        ready.expect("the ready request commits").committed_seq,
+        ready
+            .expect("the ready request commits")
+            .commit()
+            .committed_seq,
         CommitSeq(1)
     );
 }
