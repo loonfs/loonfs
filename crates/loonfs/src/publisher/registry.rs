@@ -139,6 +139,12 @@ pub(crate) struct PublisherRegistry {
 pub(super) struct RegistryShared {
     pub(super) context: Arc<PublisherContext>,
     state: Mutex<RegistryState>,
+    /// The head gate of each namespace that a read or a session of this
+    /// runtime keeps (see [`HeadPositions::head_gate`]). Weak, so a gate that
+    /// nothing keeps is dropped, and each lookup removes the entries of
+    /// dropped gates, so the map has at most one entry for each namespace
+    /// that a session or a read in flight refers to.
+    head_gates: Mutex<HashMap<NamespaceId, Weak<tokio::sync::RwLock<()>>>>,
     /// The sessions in this table, as its share of the open sessions of
     /// every runtime on the recorder. The share is here and not with the
     /// runtime's instruments, which a read-only view of the runtime keeps
@@ -369,6 +375,17 @@ impl HeadPositions for RegistryShared {
             .map(|live| Arc::clone(&live.publisher.read_position))
     }
 
+    fn head_gate(&self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>> {
+        let mut gates = lock_state(&self.head_gates);
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(namespace_id).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::default();
+        gates.insert(namespace_id.clone(), Arc::downgrade(&gate));
+        gate
+    }
+
     fn settle_replaced_position<'a>(
         &'a self,
         namespace_id: &'a NamespaceId,
@@ -413,6 +430,7 @@ impl PublisherRegistry {
                     closed: false,
                     sessions: HashMap::new(),
                 }),
+                head_gates: Mutex::default(),
                 panicked_units: AtomicUsize::new(0),
                 #[cfg(test)]
                 segment_row_budget: Mutex::new(None),

@@ -46,7 +46,7 @@ mod two_folds;
 mod worker;
 mod write_stop;
 
-use crate::runtime_core::{ReadPositionSlot, RuntimeCore};
+use crate::runtime_core::{HeadPositions, ReadPositionSlot, RuntimeCore};
 use crate::{CoreError, SharedObjectStore, WriterState};
 use admission::PublicationAdmission;
 #[cfg(test)]
@@ -99,9 +99,10 @@ struct PublisherContext {
 /// namespace's writer session.
 ///
 /// The session's locks are taken in one order: the namespace's fold lock,
-/// then the publication lane, then the engine, which is the commit queue. No
-/// task takes the lane while it has the engine, so an acquisition, which keeps the
-/// lane and the engine, can't wait for an item of the lane that waits for the
+/// then the publication lane, then the engine, which is the commit queue,
+/// then the namespace's head gate (see [`Self::lock_engine`]). No task takes
+/// the lane while it has the engine, so an acquisition, which keeps the lane
+/// and the engine, can't wait for an item of the lane that waits for the
 /// engine.
 #[derive(Clone)]
 struct NamespacePublisher {
@@ -130,6 +131,11 @@ struct NamespacePublisher {
     /// namespace, which reads in this runtime start from. A publication
     /// records its manifest here without locking the engine.
     read_position: Arc<ReadPositionSlot>,
+    /// The namespace's head gate, which every turn of the engine keeps
+    /// exclusively (see [`Self::lock_engine`]). Strong, so every session of the namespace in
+    /// this runtime and every read of it finds the same gate while this
+    /// session exists (see [`HeadPositions::head_gate`]).
+    head_gate: Arc<tokio::sync::RwLock<()>>,
     /// Weak: the session table owns its publishers, and a strong reference
     /// back would cycle the whole structure into a leak. The registry is
     /// dropped with the runtime's last handle, so the session's running
@@ -174,6 +180,10 @@ struct LockedEngine<'a> {
     publisher: &'a NamespacePublisher,
     /// `None` only while `drop` runs.
     guard: Option<tokio::sync::MutexGuard<'a, NamespaceCommitEngine<SharedObjectStore>>>,
+    /// The namespace's head gate, kept exclusively for the whole turn.
+    /// Fields drop after `drop` runs, so the gate is released after the
+    /// release of the engine has stored the position.
+    _gate: tokio::sync::RwLockWriteGuard<'a, ()>,
 }
 
 impl std::ops::Deref for LockedEngine<'_> {
@@ -327,6 +337,7 @@ impl NamespacePublisher {
             shared.context.runtime_core.head_and_wal_tail_cache(),
             lane.session_status().clone(),
         ));
+        let head_gate = shared.head_gate(&namespace_id);
         Self {
             context: Arc::clone(&shared.context),
             namespace_id,
@@ -347,6 +358,7 @@ impl NamespacePublisher {
             engine: Arc::new(AsyncMutex::new(engine)),
             lane,
             read_position,
+            head_gate,
             shared: Arc::downgrade(shared),
             stop: MaintenanceCancellation::default(),
             session_end_recorded: Arc::new(AtomicBool::new(false)),
@@ -503,10 +515,51 @@ impl NamespacePublisher {
         )
     }
 
+    /// Waits for the session's engine, and keeps it until the caller drops
+    /// the guard, whose drop stores the engine's position for reads (see
+    /// [`Self::release_engine`]). Every task that locks the engine goes
+    /// through this guard.
+    ///
+    /// The call then waits for the namespace's head gate exclusively, and
+    /// the guard keeps the gate until its release has stored the position,
+    /// so every turn (an open's claim, a commit unit, a load of the writer
+    /// position, a settle, a retention advance and a deletion) has the gate
+    /// before its first store request. A read loads the namespace's head
+    /// only while it keeps the gate shared (see [`HeadPositions::head_gate`]),
+    /// so no read's load is in flight when a position appears. While the
+    /// slot has a position no read loads, so the gate is uncontended.
+    ///
+    /// A read can remove the slot's position when the position can't follow
+    /// the session's newest published manifest (see
+    /// [`ReadPositionSlot::current`]), and the engine keeps its own copy
+    /// until a turn has the engine. So when the slot has no position once the
+    /// call has the gate, the call drops the engine's position, and a
+    /// position that enters an empty slot was always loaded inside the turn
+    /// that stores it, after every read's load that came before.
+    ///
+    /// The gate is the last lock of the session's order, after the fold
+    /// lock, the permits, the lane and the engine. A task that keeps the
+    /// gate never waits for anything that a task waiting for the gate can
+    /// keep: a read permit (each read keeps one while it waits for the
+    /// gate), a publication permit, a fold permit, the lane or the engine.
+    /// Under the engine it waits for the store, short synchronous locks, and
+    /// the waits that planning and a fold have in any case: a content-write
+    /// permit, the SSD cache's read permits and another task's segment-block
+    /// load. The tasks that keep those wait only for the store or the disk
+    /// and never for the gate, so no wait under the gate closes a cycle. A
+    /// read keeps the gate only for its look at the slot and its load, and
+    /// nothing that runs under the engine reads a namespace through the
+    /// read cache.
     pub(super) async fn lock_engine(&self) -> LockedEngine<'_> {
+        let mut guard = self.engine.lock().await;
+        let gate = self.head_gate.write().await;
+        if self.read_position.is_empty() {
+            guard.invalidate_projection();
+        }
         LockedEngine {
             publisher: self,
-            guard: Some(self.engine.lock().await),
+            guard: Some(guard),
+            _gate: gate,
         }
     }
 
@@ -681,6 +734,11 @@ impl NamespacePublisher {
     /// move, which then follows the manifest, or the release comes before
     /// this attempt, which then finds the engine free, or locked by a later
     /// task, whose release comes after the record.
+    ///
+    /// The engine's `try_lock` here doesn't take the namespace's head gate,
+    /// because a follow never puts a position into an empty slot: it moves
+    /// a stored position onto the manifest, or removes it (see
+    /// [`ReadPositionSlot::follow_stored`]).
     ///
     /// Only the two follows with their stores, and the unlock of the engine,
     /// run while the session's status is locked. Dropping the positions

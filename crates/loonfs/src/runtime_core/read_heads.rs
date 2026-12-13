@@ -17,7 +17,7 @@ use loonfs_core::cache::{CachedHead, ProjectedWalTail, WalTailCacheKey};
 use loonfs_core::control::{
     project_anchor_tail, Held, NamespaceReadAnchor, ReadBasis, SnapshotReadBasis,
 };
-use loonfs_core::limits::READ_REVALIDATION_BOUND_MS;
+use loonfs_core::limits::{MAX_CONTENTION_ATTEMPTS, READ_REVALIDATION_BOUND_MS};
 use loonfs_core::time::Observation;
 use loonfs_core::Phase;
 use loonfs_core::{MetadataProjectionLoadError, RuntimeReadContext, VerifiedSnapshot};
@@ -179,6 +179,17 @@ impl RuntimeCore {
     /// Finds the namespace's current head as [`Self::current_read_context`]
     /// does, and returns what `build` returns for the head's basis and, for a
     /// writer session's position, the position's WAL tail.
+    ///
+    /// A read that finds no position and can't take the cached head as it is
+    /// loads the head under the namespace's head gate (see
+    /// [`Self::load_head_without_position`]), and starts again from the top
+    /// when a position appeared while it waited for the gate. Each start
+    /// again needs a turn of the session that put a position into the empty
+    /// slot and a drop of that position, so the read starts at most
+    /// `MAX_CONTENTION_ATTEMPTS` times and then returns `store_contention`.
+    /// A read whose check of a position didn't confirm the position returns
+    /// `store_contention` too (see [`CheckedPosition::Unconfirmed`]). So a
+    /// read never loads the head while a position is visible.
     async fn with_current_head<T>(
         &self,
         namespace_id: &NamespaceId,
@@ -192,42 +203,76 @@ impl RuntimeCore {
             }
             HeadConfirmation::View => (None, Some(READ_REVALIDATION_BOUND_MS)),
         };
-        let (built, source) = match self
-            .checked_writer_position(namespace_id, position_staleness_ms)
-            .await?
-        {
-            CheckedPosition::Confirmed(position) => (
-                build(position.basis(), Some(Arc::clone(position.tail()))),
-                ReadHeadSource::Position,
-            ),
-            checked => {
-                // While the session has a position that its check didn't
-                // confirm, the cached head can be older than commits that the
-                // session acknowledged, so the read loads it as a `strong`
-                // read does.
-                let max_staleness_ms = match checked {
-                    CheckedPosition::Unconfirmed => None,
-                    _ => max_staleness_ms,
-                };
-                let (head, source) = match self.eventual_head(namespace_id, max_staleness_ms) {
-                    Some(head) => (head, ReadHeadSource::Eventual),
-                    None => {
-                        let cache = &self.inner.head_and_wal_tail_cache;
-                        let source = match cache.get_head(namespace_id) {
-                            Some(_) => ReadHeadSource::Refreshed,
-                            None => ReadHeadSource::Loaded,
-                        };
-                        let head = self
-                            .load_namespace_head_cached(namespace_id, max_staleness_ms)
-                            .await?;
-                        (head, source)
-                    }
-                };
-                (build(head.basis(), None), source)
+        for _attempt in 0..MAX_CONTENTION_ATTEMPTS {
+            match self
+                .checked_writer_position(namespace_id, position_staleness_ms)
+                .await?
+            {
+                CheckedPosition::Confirmed(position) => {
+                    self.inner.instruments.read_head(ReadHeadSource::Position);
+                    return build(position.basis(), Some(Arc::clone(position.tail())));
+                }
+                CheckedPosition::Unconfirmed => return Err(position_contention(namespace_id)),
+                CheckedPosition::Absent => {}
             }
+            if let Some(head) = self.eventual_head(namespace_id, max_staleness_ms) {
+                self.inner.instruments.read_head(ReadHeadSource::Eventual);
+                return build(head.basis(), None);
+            }
+            let source = match self.inner.head_and_wal_tail_cache.get_head(namespace_id) {
+                Some(_) => ReadHeadSource::Refreshed,
+                None => ReadHeadSource::Loaded,
+            };
+            if let Some(head) = self
+                .load_head_without_position(namespace_id, max_staleness_ms)
+                .await?
+            {
+                self.inner.instruments.read_head(source);
+                return build(head.basis(), None);
+            }
+        }
+        Err(position_contention(namespace_id))
+    }
+
+    /// Loads or refreshes the namespace's cached head as
+    /// [`Self::load_namespace_head_cached`] does, while the read keeps the
+    /// namespace's head gate shared, and returns `None` without a request
+    /// when the namespace's writer session has a position once the read has
+    /// the gate.
+    ///
+    /// The session's turns that put a position into an empty slot keep the
+    /// gate exclusively (see
+    /// [`HeadPositions::head_gate`](super::HeadPositions::head_gate)), so no
+    /// position appears while the load is in flight, and a read that waited
+    /// for such a turn finds its position and starts from it. The look at the
+    /// slot is [`ReadPositionSlot::current`](super::ReadPositionSlot::current),
+    /// which never waits, because a check of the position can wait for the
+    /// session's engine, and a turn that has the engine can wait for the
+    /// gate. The read releases the gate once the load has installed its head,
+    /// before it reads from the head. A read-only runtime has no sessions and
+    /// no gate.
+    async fn load_head_without_position(
+        &self,
+        namespace_id: &NamespaceId,
+        max_staleness_ms: Option<u64>,
+    ) -> std::result::Result<Option<Arc<CachedHead>>, CoreError> {
+        let Some(positions) = self.head_positions() else {
+            return self
+                .load_namespace_head_cached(namespace_id, max_staleness_ms)
+                .await
+                .map(Some);
         };
-        self.inner.instruments.read_head(source);
-        built
+        let gate = positions.head_gate(namespace_id);
+        let _shared = gate.read().await;
+        let positioned = positions
+            .read_position_slot(namespace_id)
+            .is_some_and(|slot| slot.current().is_some());
+        if positioned {
+            return Ok(None);
+        }
+        self.load_namespace_head_cached(namespace_id, max_staleness_ms)
+            .await
+            .map(Some)
     }
 
     /// Returns the namespace's cached head for an eventual read that can take
@@ -413,6 +458,16 @@ impl RuntimeCore {
             .head_and_wal_tail_cache
             .invalidate_head(namespace_id);
     }
+}
+
+/// Returns the error of a read that found the position of the namespace's
+/// writer session unconfirmed, or found a position appear on every start:
+/// `store_contention`, which the caller can send again.
+fn position_contention(namespace_id: &NamespaceId) -> Error {
+    CoreError::StoreContention {
+        object_key: format!("{namespace_id} writer position"),
+    }
+    .into()
 }
 
 /// Returns the head that a load observed at `observed` read, with the

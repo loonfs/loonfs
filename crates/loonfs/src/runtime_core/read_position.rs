@@ -30,6 +30,20 @@ pub(crate) trait HeadPositions: Send + Sync {
     /// `None` when the runtime has no session for the namespace.
     fn read_position_slot(&self, namespace_id: &NamespaceId) -> Option<Arc<ReadPositionSlot>>;
 
+    /// Returns the namespace's head gate, which orders the reads that load
+    /// the namespace's head from the store against the turns of its writer
+    /// session's engine, which put positions into the slot.
+    ///
+    /// Every turn of the engine keeps the gate exclusively from before its
+    /// first store request until its release has stored the position (see
+    /// `NamespacePublisher::lock_engine`), and a read keeps it shared while
+    /// it loads (see [`RuntimeCore::with_current_head`]). So no read's load
+    /// is in flight when a position appears, and a read that waited for the
+    /// gate starts from the position. Every session of the namespace in this runtime,
+    /// and every read with or without a session, gets the same gate while
+    /// any of them keeps it.
+    fn head_gate(&self, namespace_id: &NamespaceId) -> Arc<tokio::sync::RwLock<()>>;
+
     /// Settles the position of the namespace's writer session after a read's
     /// check found its manifest, manifest `replaced`, replaced (see
     /// `NamespacePublisher::settle_replaced_position`). A runtime without a
@@ -53,9 +67,11 @@ pub(crate) enum CheckedPosition {
     /// the read's maximum staleness.
     Confirmed(Arc<WriterPosition>),
     /// The session has a position that its check didn't confirm, after the
-    /// session settled it on each check. The read loads the namespace's head from the
-    /// store as a `strong` read does, because the read cache's head can be
-    /// older than commits that the session acknowledged.
+    /// session settled it on each check. A read returns `store_contention`
+    /// and loads nothing, because a load beside a visible position can return
+    /// a commit of the session that the position doesn't have yet, and a
+    /// later read from the position would return an older head. A unit of
+    /// the session runs once more (see `NamespacePublisher::confirms`).
     Unconfirmed,
 }
 
@@ -273,6 +289,11 @@ impl ReadPositionSlot {
         *self.lock() = Some(position);
     }
 
+    /// Whether the slot has no position, as the slot stores it.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.lock().is_none()
+    }
+
     /// Removes the position, so reads take the namespace's cached head until
     /// the engine's next release stores one again, and returns whether the
     /// slot had a position.
@@ -330,6 +351,15 @@ impl ReadPositionSlot {
 }
 
 impl RuntimeCore {
+    /// Returns the writer sessions of this runtime, or `None` in a read-only
+    /// runtime, which has none.
+    pub(super) fn head_positions(&self) -> Option<Arc<dyn HeadPositions>> {
+        self.inner
+            .head_positions
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+    }
+
     /// Returns the position of the namespace's writer session in this
     /// runtime for a read with `max_staleness_ms` to start from, or how the
     /// read starts from the read cache instead.
@@ -347,12 +377,7 @@ impl RuntimeCore {
         namespace_id: &NamespaceId,
         max_staleness_ms: Option<u64>,
     ) -> Result<CheckedPosition, CoreError> {
-        let Some(positions) = self
-            .inner
-            .head_positions
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        else {
+        let Some(positions) = self.head_positions() else {
             return Ok(CheckedPosition::Absent);
         };
         let Some(slot) = positions.read_position_slot(namespace_id) else {
@@ -409,12 +434,7 @@ impl RuntimeCore {
         namespace_id: &NamespaceId,
         check: &Held<LoadedManifest>,
     ) -> Option<Arc<WriterPosition>> {
-        let slot = self
-            .inner
-            .head_positions
-            .get()
-            .and_then(std::sync::Weak::upgrade)?
-            .read_position_slot(namespace_id)?;
+        let slot = self.head_positions()?.read_position_slot(namespace_id)?;
         slot.record_check(check);
         slot.current()
             .filter(|position| position.basis().is_confirmed_by(check))
