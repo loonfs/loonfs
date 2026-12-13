@@ -430,18 +430,18 @@ async fn a_replay_with_fresh_positions_sends_these_requests_in_order() {
         requests,
         [
             // The receipt lookup's `strong` read of the new fork.
-            "head main-rebase MetadataManifest 00000000000000000005",
+            "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
             // The checks' `strong` read of the fork.
-            "head main-fork MetadataManifest 00000000000000000005",
+            "head main-fork MetadataManifest 00000000000000000004",
             "get main-fork Boundary",
             // The snapshot of the fork's current manifest, and the check that
             // it's still current.
             "put main-fork Snapshot",
-            "head main-fork MetadataManifest 00000000000000000005",
+            "head main-fork MetadataManifest 00000000000000000004",
             "get main-fork Boundary",
             // The read of the new fork through its fork point snapshot.
-            "head main-rebase MetadataManifest 00000000000000000005",
+            "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
             "get main-rebase Snapshot",
             // The plan writes `/b.txt`'s piece from the fork's tail as one
@@ -457,7 +457,7 @@ async fn a_replay_with_fresh_positions_sends_these_requests_in_order() {
             "get main-rebase WalObject 00000000000000000001",
             "get main-rebase WalObject 00000000000000000002",
             "get main-rebase WalObject 00000000000000000003",
-            "head main-rebase MetadataManifest 00000000000000000005",
+            "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
         ]
     );
@@ -480,7 +480,7 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
         .expect("the replay");
     let mut requests = request_lines(&store.take());
     // These groups of reads run at once, so their order varies.
-    for range in [16..23, 33..39, 44..47] {
+    for range in [16..23, 41..44] {
         requests.get_mut(range).expect("the group").sort();
     }
     assert_eq!(
@@ -490,22 +490,22 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
             // newest manifest, the claim manifest, and the fence at the tip.
             "get main-rebase Boundary",
             "list namespaces/main-rebase/manifests/",
-            "get main-rebase MetadataManifest 00000000000000000003",
+            "get main-rebase MetadataManifest 00000000000000000002",
             "get main-rebase Boundary",
-            "put main-rebase MetadataManifest 00000000000000000004",
+            "put main-rebase MetadataManifest 00000000000000000003",
             "get main-rebase Boundary",
             "get main-rebase WalObject 00000000000000000001",
             "put main-rebase WalObject 00000000000000000001",
-            "head main-rebase MetadataManifest 00000000000000000005",
+            "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
             // The receipt lookup's `strong` read of the new fork.
-            "head main-rebase MetadataManifest 00000000000000000005",
+            "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
             // The checks' read of the fork, which has no session here, so it
             // discovers the fork's newest manifest and loads its tail.
             "get main-fork Boundary",
             "list namespaces/main-fork/manifests/",
-            "get main-fork MetadataManifest 00000000000000000004",
+            "get main-fork MetadataManifest 00000000000000000003",
             "get main-fork Boundary",
             "get main-fork WalObject 00000000000000000001",
             "get main-fork WalObject 00000000000000000002",
@@ -514,26 +514,23 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
             "get main-fork WalObject 00000000000000000005",
             "get main-fork WalObject 00000000000000000006",
             "get main-fork WalObject 00000000000000000007",
-            "head main-fork MetadataManifest 00000000000000000005",
+            "head main-fork MetadataManifest 00000000000000000004",
             "get main-fork Boundary",
             // The snapshot of the fork's current manifest, and the check that
             // it's still current.
             "get main-fork WalObject 00000000000000000004",
             "put main-fork Snapshot",
-            "head main-fork MetadataManifest 00000000000000000005",
+            "head main-fork MetadataManifest 00000000000000000004",
             "get main-fork Boundary",
             // The read of the new fork through its fork point snapshot, and
-            // the plan's segment reads in both namespaces.
-            "head main-rebase MetadataManifest 00000000000000000005",
+            // the three segments both forks inherited from main.
+            "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
             "get main-rebase Snapshot",
-            "get main-rebase MetadataManifest 00000000000000000002",
-            "get main-fork MetadataSegment",
-            "get main-fork MetadataSegment",
-            "get main-fork MetadataSegment",
-            "get main-rebase MetadataSegment",
-            "get main-rebase MetadataSegment",
-            "get main-rebase MetadataSegment",
+            "get main-rebase MetadataManifest 00000000000000000001",
+            "get main MetadataSegment",
+            "get main MetadataSegment",
+            "get main MetadataSegment",
             "assemble pool ContentBlob",
             // The commit is one WAL put.
             "put main-rebase WalObject 00000000000000000002",
@@ -544,7 +541,7 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
             "get main-rebase WalObject 00000000000000000001",
             "get main-rebase WalObject 00000000000000000002",
             "get main-rebase WalObject 00000000000000000003",
-            "head main-rebase MetadataManifest 00000000000000000005",
+            "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
         ]
     );
