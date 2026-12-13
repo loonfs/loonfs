@@ -91,96 +91,6 @@ async fn a_manifest_put_that_writes_nothing_and_loses_its_answer_has_an_unknown_
         .is_none());
 }
 
-/// Checks that a manifest put whose response is lost, and whose read-back
-/// ends after the publication budget, is settled by the read-back: the
-/// manifest found at its number is its own, for a fork's first manifest and
-/// for a successor.
-#[tokio::test]
-async fn an_ambiguous_manifest_read_back_after_its_budget_settles_the_put() {
-    use crate::limits::METADATA_PUBLICATION_BUDGET_MS;
-    use loonfs_test_support::clock::ManualClock;
-    use loonfs_test_support::stores::MetadataMapStore;
-    use loonfs_types::format::control::ForkBasis;
-
-    for fork in [false, true] {
-        let elapsed_ms = METADATA_PUBLICATION_BUDGET_MS + 1;
-        let directory = tempdir().expect("directory");
-        let source = NamespaceId::parse("source").expect("namespace");
-        let store = RecordingStore::new(
-            LocalFsStore::new(directory.path()).expect("store"),
-            KeyPredicate::any(),
-        );
-        crate::test_support::NamespaceFixture::new(&store, &source, &test_context())
-            .create()
-            .await
-            .expect("create");
-        let current = crate::test_support::namespace_store(&store, &source)
-            .load_current_manifest()
-            .await
-            .expect("current");
-        let mut payload = current.payload().clone();
-        if fork {
-            payload.namespace_id = NamespaceId::parse("fork").expect("namespace");
-            payload.fork_basis = Some(ForkBasis {
-                manifest: current.manifest(),
-                fork_point_seq: current.manifest().head_seq,
-                source_snapshot_id: SnapshotId::generate(current.manifest().manifest_no),
-                forked_from_snapshot_id: SnapshotId::generate(current.manifest().manifest_no),
-                fork_point_snapshot_id: SnapshotId::generate(ManifestNo(1)),
-                rebased_from: None,
-            });
-            payload.status = loonfs_types::format::control::NamespaceStatus::Initializing {};
-            payload.manifest_no = ManifestNo(1);
-        } else {
-            payload.manifest_no = ManifestNo(3);
-        }
-        let object_key = metadata_manifest_object(&payload.namespace_id, &payload.manifest_no);
-        let timer = Arc::new(ManualClock::new(0));
-        let deadline = OperationClock::start(0, timer.clone());
-        store.reset();
-        let store =
-            MetadataMapStore::new(store, KeyPredicate::exact(&object_key), move |metadata| {
-                timer.advance_ms(elapsed_ms);
-                metadata
-            });
-        let store = FailStore::new(
-            store,
-            KeyPredicate::exact(&object_key),
-            OperationSelector::PutCreateIfAbsent,
-            InjectedError::Transport("lost acknowledgement".to_owned()),
-        )
-        .apply_then_fail();
-        store.fail_next(1);
-        // A fork's first manifest is created, and any other manifest
-        // is published over its predecessor.
-        let outcome = if fork {
-            let namespace = crate::test_support::namespace_store(&store, &payload.namespace_id);
-            namespace
-                .publish_first_manifest(payload, &deadline)
-                .await
-                .map(|_| None)
-        } else {
-            publish_once_within(&store, payload, &deadline)
-                .await
-                .map(Some)
-        };
-        if fork {
-            assert_matches!(outcome, Ok(None));
-        } else {
-            assert_matches!(outcome, Ok(Some(ManifestPublicationOutcome::Published(_))));
-        }
-        assert_eq!(store.remaining(), 0);
-        assert_eq!(store.inner().inner().counts().create_if_absent_puts, 1);
-        assert_eq!(store.inner().inner().counts().compare_and_swaps, 0);
-        assert!(store
-            .inner()
-            .inner()
-            .take_gets()
-            .iter()
-            .any(|(key, _)| key == &object_key));
-    }
-}
-
 /// Checks that a manifest put that succeeds, followed by a read of the
 /// manifest boundary that fails, returns `outcome_unknown` for the
 /// manifest's key.
@@ -226,88 +136,6 @@ async fn a_failed_boundary_read_after_a_put_has_an_unknown_outcome() {
         .await
         .expect("the put")
         .is_some());
-}
-
-#[tokio::test]
-async fn manifest_publication_recovers_an_ambiguous_put() {
-    let directory = tempdir().expect("directory");
-    let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = LocalFsStore::new(directory.path()).expect("store");
-    let context = test_context();
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
-        .create()
-        .await
-        .expect("bootstrap");
-    let current = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_current_manifest()
-        .await
-        .expect("current");
-    let mut payload = current.payload().clone();
-    payload.manifest_no = payload.manifest_no.successor().expect("next");
-    let candidate_manifest_no = payload.manifest_no;
-    let store = FailStore::new(
-        store,
-        KeyPredicate::manifest(&namespace_id),
-        OperationSelector::Put,
-        InjectedError::Transport("lost acknowledgment".to_owned()),
-    )
-    .apply_then_fail();
-    store.fail_next(1);
-    let outcome = publish_once(&store, payload).await.expect("published");
-    // The manifest that the read-back finds has the put's publication ID.
-    assert_matches!(outcome, ManifestPublicationOutcome::Published(_));
-    assert_eq!(
-        crate::test_support::namespace_store(&store, &namespace_id)
-            .load_current_manifest()
-            .await
-            .expect("discover")
-            .manifest()
-            .manifest_no,
-        candidate_manifest_no
-    );
-}
-
-#[tokio::test]
-async fn a_fold_whose_manifest_put_succeeds_without_an_answer_reports_published() {
-    let directory = tempdir().expect("directory");
-    let namespace_id = NamespaceId::parse("demo").expect("namespace");
-    let store = FailStore::new(
-        LocalFsStore::new(directory.path()).expect("store"),
-        KeyPredicate::manifest(&namespace_id),
-        OperationSelector::PutCreateIfAbsent,
-        InjectedError::Transport("lost acknowledgement".to_owned()),
-    )
-    .apply_then_fail();
-    let context = test_context();
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
-        .create()
-        .await
-        .expect("bootstrap");
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
-        .write_file_bytes("/file", b"data", None)
-        .await
-        .expect("write");
-    // The session claims before the fault is armed, so the fault is the
-    // fold's own manifest put.
-    let mut session = NamespaceCommitEngine::new(
-        crate::test_support::namespace_store(&store, &namespace_id),
-        context.writer_id.clone(),
-    );
-    session.load_position_alone().await.expect("claim");
-    let predecessor = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_current_manifest()
-        .await
-        .expect("current")
-        .manifest()
-        .manifest_no;
-    store.fail_next(1);
-    let folded = session.fold().await.expect("fold").response;
-    assert_eq!(store.remaining(), 0);
-    assert_eq!(folded.outcome, crate::FoldWalOutcome::Published);
-    assert_eq!(
-        folded.manifest_no,
-        predecessor.successor().expect("next number")
-    );
 }
 
 #[tokio::test]
@@ -367,48 +195,6 @@ async fn namespace_status_and_change_feed_report_the_floor_at_the_head_after_an_
     .expect("change feed");
     assert_eq!(changes.head_seq, CommitSeq(1));
     assert!(changes.changes.is_empty());
-}
-
-/// Checks that a retention window change whose put was written but lost its
-/// response finds its own publication ID at the read-back, and publishes
-/// once.
-#[tokio::test]
-async fn an_ambiguous_window_change_confirms_its_own_put() {
-    use loonfs_test_support::stores::{FailStore, InjectedError};
-
-    let directory = tempdir().expect("directory");
-    let namespace_id = NamespaceId::parse("window-change").expect("namespace");
-    // The change's session claims the namespace at manifest 3, so the change
-    // is manifest 4.
-    let change_key = metadata_manifest_object(&namespace_id, &ManifestNo(4));
-    let store = FailStore::new(
-        LocalFsStore::new(directory.path()).expect("store"),
-        KeyPredicate::new(move |key| key == change_key),
-        OperationSelector::PutCreateIfAbsent,
-        InjectedError::Transport("response lost".to_owned()),
-    )
-    .apply_then_fail();
-    store.fail_next(1);
-    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &test_context())
-        .create()
-        .await
-        .expect("create");
-    // The change was written, and the read-back finds the change's own
-    // publication ID, so the change publishes manifest 4 and no other.
-    let changed = crate::test_support::NamespaceFixture::new(
-        &store,
-        &namespace_id,
-        &crate::test_support::writer_at("test-writer", 0),
-    )
-    .change_retention_window()
-    .await;
-    assert_eq!(store.remaining(), 0, "the change's put lost its response");
-    assert_eq!(changed.manifest().payload().manifest_no, ManifestNo(4));
-    let current = crate::test_support::namespace_store(&store, &namespace_id)
-        .load_current_manifest()
-        .await
-        .expect("current manifest");
-    assert_eq!(current.manifest(), changed.manifest().manifest());
 }
 
 /// Checks that two puts of one payload at one number store different bytes,
@@ -504,5 +290,83 @@ async fn a_successor_that_copies_its_predecessor_gets_its_own_publication_id() {
     assert_ne!(
         successor.payload().publication_id,
         predecessor.payload().publication_id
+    );
+}
+
+/// Checks that a manifest put whose first send is applied and whose answer
+/// is lost is sent again, that the refused resend is settled by the stored
+/// bytes, and that the publication then counts as published: the session
+/// reads the boundary after it and publishes its next manifest with no
+/// other request.
+#[tokio::test]
+async fn a_manifest_put_whose_answer_is_lost_is_sent_again_and_published() {
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("resend").expect("namespace");
+    let store = Arc::new(loonfs_test_support::stores::ResendingStore::new(
+        FailStore::new(
+            RecordingStore::new(
+                LocalFsStore::new(directory.path()).expect("store"),
+                KeyPredicate::any(),
+            ),
+            KeyPredicate::manifest(&namespace_id),
+            OperationSelector::PutCreateIfAbsent,
+            InjectedError::RetryableTransport("lost answer".to_owned()),
+        )
+        .apply_then_fail(),
+    ));
+    let context = test_context();
+    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+        .create()
+        .await
+        .expect("create");
+    let mut engine = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(Arc::clone(&store), &namespace_id),
+        context.writer_id.clone(),
+    );
+    let window = |extra| {
+        loonfs_types::RetentionWindow::new(2 * crate::limits::GC_GRACE_WINDOW_MS + extra).ok()
+    };
+    engine
+        .set_retention_window(window(1))
+        .await
+        .expect("claim and publish");
+    let claimed = engine.session_status().recorded().expect("recorded");
+    let resent = claimed.manifest_no().successor().expect("next manifest");
+    let key = metadata_manifest_object(&namespace_id, &resent);
+    let recording = store.inner().inner();
+    recording.reset();
+    store.inner().fail_next(1);
+    engine
+        .set_retention_window(window(2))
+        .await
+        .expect("a resend settled by its bytes");
+    assert_eq!(
+        control_requests(&namespace_id, &recording.take()),
+        [
+            ("put", key.clone()),
+            ("put", key.clone()),
+            ("get", key),
+            ("get", boundary(&namespace_id))
+        ]
+    );
+    let recorded = engine.session_status().recorded().expect("recorded");
+    let stored = crate::test_support::namespace_store(&*store, &namespace_id)
+        .load_current_manifest()
+        .await
+        .expect("stored");
+    assert_eq!(recorded.manifest_no(), resent);
+    assert_eq!(stored.payload(), recorded.manifest().payload());
+    recording.reset();
+    engine
+        .set_retention_window(window(3))
+        .await
+        .expect("the next publication");
+    let next = resent.successor().expect("next manifest");
+    assert_eq!(
+        control_requests(&namespace_id, &recording.take()),
+        [
+            ("put", metadata_manifest_object(&namespace_id, &next)),
+            ("get", boundary(&namespace_id))
+        ]
     );
 }

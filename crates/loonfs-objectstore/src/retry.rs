@@ -91,6 +91,12 @@ impl TransportRetry {
     /// Sends a replay-safe request again while it fails with a retryable
     /// transport error, under [`DEFAULT`]'s retry count and operation deadline.
     ///
+    /// No retry is admitted once the deadline has passed. The loop checks the
+    /// deadline before each backoff and again after it, so a process that is
+    /// paused during a backoff doesn't send once it wakes after the deadline.
+    /// What `attempt` does before its request goes out, and the request's own
+    /// timeout, come on top of the deadline.
+    ///
     /// An error of any other kind (a refused request, a failed precondition,
     /// or a permission failure) returns at once. When the count or the
     /// deadline runs out, the last error returns as a non-retryable transport
@@ -129,6 +135,11 @@ impl TransportRetry {
                 return Err(error.exhausted());
             };
             crate::clock::pause(backoff).await;
+            if retry_loop.deadline.remaining_ms().is_none() {
+                retry_loop.warn_deadline_passed();
+                return Err(error.exhausted());
+            }
+            count_retry_attempt();
         }
     }
 
@@ -169,6 +180,16 @@ struct RetryLoop<'a> {
 }
 
 impl RetryLoop<'_> {
+    fn warn_deadline_passed(&self) {
+        tracing::warn!(
+            object_key = self.key,
+            operation = self.operation,
+            retry = self.retries,
+            payload_bytes = self.payload_bytes,
+            "object store operation deadline exhausted; not retrying",
+        );
+    }
+
     /// Grants one retry under the shared count and deadline budgets.
     fn next_backoff(&mut self, retry: &TransportRetry) -> Option<Duration> {
         let (key, operation, payload_bytes) = (self.key, self.operation, self.payload_bytes);
@@ -185,17 +206,10 @@ impl RetryLoop<'_> {
                 return None;
             }
             TransportRetryOutcome::DeadlinePassed => {
-                tracing::warn!(
-                    object_key = key,
-                    operation,
-                    retry = self.retries,
-                    payload_bytes,
-                    "object store operation deadline exhausted; not retrying",
-                );
+                self.warn_deadline_passed();
                 return None;
             }
         };
-        count_retry_attempt();
         match retry.next_warning() {
             RetryWarning::Log {
                 suppressed,
@@ -225,7 +239,9 @@ impl RetryLoop<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{RetryWarning, RetryWarningState, RETRY_WARNING_INTERVAL_MS};
+    use super::{RetryWarning, RetryWarningState, DEFAULT, RETRY_WARNING_INTERVAL_MS};
+    use std::assert_matches;
+    use std::time::Duration;
 
     #[test]
     fn retry_warnings_log_the_first_and_then_one_count_per_interval() {
@@ -256,6 +272,39 @@ mod tests {
             RetryWarning::Log {
                 suppressed: 1,
                 since_ms: Some(9 * RETRY_WARNING_INTERVAL_MS - 1_000)
+            }
+        );
+    }
+
+    /// Checks that a request isn't sent again when the operation deadline
+    /// passes during the backoff before the send, and that the loop then
+    /// returns the last error as a non-retryable transport failure.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_whose_backoff_outlasts_the_deadline_is_not_sent() {
+        let retry = super::TransportRetry::new(std::sync::Arc::new(
+            loonfs_test_support::clock::TokioClock::start(),
+        ));
+        let mut sends = 0_u32;
+        let counted = crate::attempts::counting_attempts(retry.run("key", "test", 0, || {
+            sends += 1;
+            async {
+                tokio::time::advance(Duration::from_millis(DEFAULT.operation_deadline_ms - 1))
+                    .await;
+                Err::<(), _>(crate::ObjectStoreError::retryable_transport(
+                    "key",
+                    "timed out",
+                ))
+            }
+        }))
+        .await;
+        let error = counted.output.expect_err("the deadline passed");
+        assert_eq!(sends, 1);
+        assert_eq!(counted.attempts, 1);
+        assert_matches!(
+            error,
+            crate::ObjectStoreError::Transport {
+                retryable: false,
+                ..
             }
         );
     }

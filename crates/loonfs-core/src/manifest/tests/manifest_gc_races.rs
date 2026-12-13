@@ -131,12 +131,12 @@ async fn an_empty_listing_is_not_found_without_a_boundary_and_corrupt_with_one()
 }
 
 /// Checks that a create whose put of manifest 1 is written after a collection
-/// deleted the namespace's manifest 1, and whose response is lost, settles
-/// the put as its own and then counts it as lost because manifest 1 is at
-/// the boundary. The create returns `namespace_exists`, and the newest
-/// manifest stays the one that another create's namespace published.
+/// deleted the namespace's manifest 1 counts the put as lost because
+/// manifest 1 is at the boundary. The create returns `namespace_exists`, and
+/// the newest manifest stays the one that another create's namespace
+/// published.
 #[tokio::test]
-async fn a_late_ambiguous_put_at_an_emptied_number_is_lost() {
+async fn a_late_put_at_an_emptied_number_is_lost() {
     let directory = tempdir().expect("directory");
     let namespace_id = NamespaceId::parse("late-manifest").expect("namespace");
     let store = Arc::new(MetadataMapStore::aged(
@@ -146,16 +146,8 @@ async fn a_late_ambiguous_put_at_an_emptied_number_is_lost() {
     let context = test_context();
     let object_key = metadata_manifest_object(&namespace_id, &ManifestNo(1));
     let recorded = Arc::new(RecordingStore::new(store.clone(), KeyPredicate::any()));
-    let failing = FailStore::new(
-        recorded.clone(),
-        KeyPredicate::exact(&object_key),
-        OperationSelector::PutCreateIfAbsent,
-        InjectedError::Transport("lost acknowledgement".to_owned()),
-    )
-    .apply_then_fail();
-    failing.fail_next(1);
     let blocked = BlockingStore::new(
-        failing,
+        recorded.clone(),
         KeyPredicate::exact(&object_key),
         OperationSelector::PutCreateIfAbsent,
     );
@@ -192,16 +184,14 @@ async fn a_late_ambiguous_put_at_an_emptied_number_is_lost() {
         blocked.release();
     });
     assert_matches!(outcome, Err(CoreError::NamespaceExists { .. }));
-    assert_eq!(blocked.inner().remaining(), 0);
     let manifest = |number| metadata_manifest_object(&namespace_id, &ManifestNo(number));
     let boundary = boundary(&namespace_id);
-    // The put, the load that settles it as the create's own, the boundary
-    // read that counts it as lost, and the search for the newest manifest.
+    // The put, the boundary read that counts it as lost, and the search for
+    // the newest manifest.
     assert_eq!(
         control_requests(&namespace_id, &recorded.take()),
         vec![
             ("put", manifest(1)),
-            ("get", manifest(1)),
             ("get", boundary.clone()),
             ("get", boundary.clone()),
             ("list", metadata_manifest_prefix(&namespace_id)),
@@ -224,94 +214,77 @@ async fn a_late_ambiguous_put_at_an_emptied_number_is_lost() {
 /// successor a collection deleted puts the deleted number, counts that put
 /// as lost because the number is at the boundary, and returns
 /// `writer_fenced` with the writer of the newest manifest, without another
-/// put (`writer_lane` `MC_PositionBasisLostBelowBoundaryWitness`). A put
-/// whose response is lost is read back, found at the boundary, and settled
-/// against the newest manifest too.
+/// put (`writer_lane` `MC_PositionBasisLostBelowBoundaryWitness`).
 #[tokio::test]
 async fn a_put_at_a_number_that_a_collection_emptied_returns_writer_fenced() {
-    for ambiguous in [false, true] {
-        let directory = tempdir().expect("directory");
-        let namespace_id = NamespaceId::parse("stale-basis").expect("namespace");
-        let store = MetadataMapStore::aged(
-            LocalFsStore::new(directory.path()).expect("store"),
-            KeyPredicate::manifest(&namespace_id),
-        );
-        let context = test_context();
-        crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
-            .create()
+    let directory = tempdir().expect("directory");
+    let namespace_id = NamespaceId::parse("stale-basis").expect("namespace");
+    let store = MetadataMapStore::aged(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::manifest(&namespace_id),
+    );
+    let context = test_context();
+    crate::test_support::NamespaceFixture::new(&store, &namespace_id, &context)
+        .create()
+        .await
+        .expect("create");
+    let successor = metadata_manifest_object(&namespace_id, &ManifestNo(4));
+    let recorded = Arc::new(RecordingStore::new(store, KeyPredicate::any()));
+    // The session claims manifest 3 and keeps it as its newest published
+    // manifest.
+    let mut session = NamespaceCommitEngine::new(
+        crate::test_support::namespace_store(recorded.clone(), &namespace_id),
+        context.writer_id.clone(),
+    );
+    session
+        .load_position_alone()
+        .await
+        .expect("the session claims");
+    // Other processes publish manifests 4 to 6, and a collection one grace
+    // window later deletes every manifest below 6.
+    for _ in 4..=6 {
+        crate::test_support::namespace_store(recorded.as_ref(), &namespace_id)
+            .acquire_writer_epoch(&context.writer_id)
             .await
-            .expect("create");
-        let successor = metadata_manifest_object(&namespace_id, &ManifestNo(4));
-        let recorded = Arc::new(RecordingStore::new(store, KeyPredicate::any()));
-        let failing = FailStore::new(
-            recorded.clone(),
-            KeyPredicate::exact(successor.clone()),
-            OperationSelector::PutCreateIfAbsent,
-            InjectedError::Transport("lost acknowledgement".to_owned()),
-        )
-        .apply_then_fail();
-        // The session claims manifest 3 and keeps it as its newest published
-        // manifest.
-        let mut session = NamespaceCommitEngine::new(
-            crate::test_support::namespace_store(&failing, &namespace_id),
-            context.writer_id.clone(),
-        );
-        session
-            .load_position_alone()
-            .await
-            .expect("the session claims");
-        // Other processes publish manifests 4 to 6, and a collection one grace
-        // window later deletes every manifest below 6.
-        for _ in 4..=6 {
-            crate::test_support::namespace_store(recorded.as_ref(), &namespace_id)
-                .acquire_writer_epoch(&context.writer_id)
-                .await
-                .expect("another process publishes");
-        }
-        let report = crate::test_support::namespace_store(recorded.as_ref(), &namespace_id)
-            .gc(&WriterAt {
-                now_ms: crate::limits::GC_GRACE_WINDOW_MS + 1,
-                ..context.clone()
-            }
-            .clock())
-            .await
-            .expect("collect old manifests");
-        assert_eq!(report.deleted.manifests, 5);
-        assert!(recorded
-            .head(&successor)
-            .await
-            .expect("the basis's successor")
-            .is_none());
-        recorded.reset();
-        failing.fail_next(usize::from(ambiguous));
-        let published = session
-            .set_retention_window(
-                loonfs_types::RetentionWindow::new(2 * crate::limits::GC_GRACE_WINDOW_MS).ok(),
-            )
-            .await;
-        let Err(CoreError::WriterFenced(fence)) = published.map(|report| report.value) else {
-            panic!("expected writer_fenced");
-        };
-        assert_eq!(fence.active_epoch, loonfs_types::WriterEpoch(4));
-        let manifest = |number| metadata_manifest_object(&namespace_id, &ManifestNo(number));
-        let boundary = boundary(&namespace_id);
-        let read_back = ambiguous.then(|| ("get", manifest(4)));
-        assert_eq!(
-            control_requests(&namespace_id, &recorded.take()),
-            [("put", manifest(4))]
-                .into_iter()
-                .chain(read_back)
-                .chain([
-                    ("get", boundary.clone()),
-                    ("get", boundary.clone()),
-                    ("list", metadata_manifest_prefix(&namespace_id)),
-                    ("get", manifest(6)),
-                    ("get", boundary),
-                ])
-                .collect::<Vec<_>>(),
-            "ambiguous: {ambiguous}"
-        );
+            .expect("another process publishes");
     }
+    let report = crate::test_support::namespace_store(recorded.as_ref(), &namespace_id)
+        .gc(&WriterAt {
+            now_ms: crate::limits::GC_GRACE_WINDOW_MS + 1,
+            ..context.clone()
+        }
+        .clock())
+        .await
+        .expect("collect old manifests");
+    assert_eq!(report.deleted.manifests, 5);
+    assert!(recorded
+        .head(&successor)
+        .await
+        .expect("the basis's successor")
+        .is_none());
+    recorded.reset();
+    let published = session
+        .set_retention_window(
+            loonfs_types::RetentionWindow::new(2 * crate::limits::GC_GRACE_WINDOW_MS).ok(),
+        )
+        .await;
+    let Err(CoreError::WriterFenced(fence)) = published.map(|report| report.value) else {
+        panic!("expected writer_fenced");
+    };
+    assert_eq!(fence.active_epoch, loonfs_types::WriterEpoch(4));
+    let manifest = |number| metadata_manifest_object(&namespace_id, &ManifestNo(number));
+    let boundary = boundary(&namespace_id);
+    assert_eq!(
+        control_requests(&namespace_id, &recorded.take()),
+        [
+            ("put", manifest(4)),
+            ("get", boundary.clone()),
+            ("get", boundary.clone()),
+            ("list", metadata_manifest_prefix(&namespace_id)),
+            ("get", manifest(6)),
+            ("get", boundary),
+        ]
+    );
 }
 
 /// Checks that a manifest put written after the namespace's retirement is

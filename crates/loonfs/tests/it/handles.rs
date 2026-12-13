@@ -1131,9 +1131,11 @@ async fn namespace_deletion_drops_cached_reads_even_when_its_answer_is_lost() {
         }
         let deleted = namespace_writer.delete().await;
         assert_eq!(store.remaining(), 0);
-        if let Err(error) = &deleted {
-            assert!(lost_answer, "unexpected error: {error:?}");
-            assert_eq!(error.code(), ErrorCode::NamespaceDeleted);
+        if lost_answer {
+            let error = deleted.expect_err("the tombstone put's answer is lost");
+            assert_eq!(error.code(), ErrorCode::OutcomeUnknown, "{error:?}");
+        } else {
+            deleted.expect("the deletion");
         }
         assert_eq!(
             namespace

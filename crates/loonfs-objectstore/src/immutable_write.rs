@@ -96,6 +96,25 @@ where
     }
 }
 
+/// Creates `key` as a provider store's retried create does.
+///
+/// Each send is `store`'s own `put`, so a test double that scripts its puts
+/// gets the provider store's retry loop and settlement.
+#[cfg(feature = "test-support")]
+pub async fn create_retried_through_put<S: ObjectStore + ?Sized>(
+    store: &S,
+    key: &str,
+    bytes: Bytes,
+) -> Result<ObjectMetadata> {
+    let retry = TransportRetry::new(std::sync::Arc::new(
+        loonfs_types::StdMonotonicTimer::default(),
+    ));
+    create_retried(store, &retry, key, &bytes, || {
+        store.put(key, bytes.clone(), crate::PutMode::CreateIfAbsent)
+    })
+    .await
+}
+
 pub(crate) async fn verify_created<S: ObjectStore + ?Sized>(
     store: &S,
     key: &str,
