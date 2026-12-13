@@ -599,15 +599,16 @@ async fn merge_a_forks_file() -> (tempfile::TempDir, MergedFile) {
         .fork_namespace(
             &crate::test_support::administrator(&main_fixture.engine()),
             main_fixture
-                .engine()
-                .find_fork_target(&fork)
+                .fork_head(
+                    main_fixture
+                        .engine()
+                        .find_fork_target(&fork)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            main_fixture
-                .fold_before_fork()
-                .await
-                .expect("fold the WAL tail"),
         )
         .await
         .expect("fork");

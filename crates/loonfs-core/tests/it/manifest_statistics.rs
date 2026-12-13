@@ -378,15 +378,16 @@ async fn forks_start_activity_at_zero_and_inherit_the_selected_snapshot_footprin
     child_engine
         .fork_namespace(
             &loonfs_core::test_support::administrator(&child_engine),
-            child_engine
-                .find_fork_target(&grandchild)
-                .await
-                .expect("find the fork target"),
-            &loonfs_test_support::test_actor(),
             namespace_fixture(&store, &child, &context)
-                .fold_before_fork()
+                .fork_head(
+                    child_engine
+                        .find_fork_target(&grandchild)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("fold the WAL tail"),
+                .expect("snapshot the head"),
+            &loonfs_test_support::test_actor(),
         )
         .await
         .expect("nested fork");

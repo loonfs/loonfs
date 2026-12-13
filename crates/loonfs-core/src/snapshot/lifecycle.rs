@@ -158,17 +158,24 @@ pub(crate) fn ensure_live(
     loaded: LoadedSnapshotRecord,
     now_ms: u64,
 ) -> Result<LoadedSnapshotRecord> {
-    let owner = &loaded.state.owner;
+    ensure_record_live(&loaded.state, now_ms)?;
+    Ok(loaded)
+}
+
+/// Returns `snapshot_not_found` if `record` is deleted or has expired at
+/// `now_ms`, by the rule of [`ensure_live`].
+pub(crate) fn ensure_record_live(record: &SnapshotPayload, now_ms: u64) -> Result<()> {
+    let owner = &record.owner;
     if owner.deleted_at_ms().is_some()
         || owner
             .expires_at_ms()
             .is_some_and(|expires_at_ms| expires_at_ms <= now_ms)
     {
         return Err(CoreError::SnapshotNotFound {
-            snapshot_id: loaded.state.snapshot_id,
+            snapshot_id: record.snapshot_id.clone(),
         });
     }
-    Ok(loaded)
+    Ok(())
 }
 
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {

@@ -104,15 +104,16 @@ impl Family {
         engine
             .fork_namespace(
                 &loonfs_core::test_support::administrator(&engine),
-                engine
-                    .find_fork_target(&self.fork)
+                namespace_fixture(&self.store, &self.main, &self.writer)
+                    .fork_head(
+                        engine
+                            .find_fork_target(&self.fork)
+                            .await
+                            .expect("find the fork target"),
+                    )
                     .await
-                    .expect("find the fork target"),
+                    .expect("snapshot the head"),
                 &loonfs_test_support::test_actor(),
-                self.main()
-                    .fold_before_fork()
-                    .await
-                    .expect("fold the WAL tail"),
             )
             .await
             .expect("fork main");

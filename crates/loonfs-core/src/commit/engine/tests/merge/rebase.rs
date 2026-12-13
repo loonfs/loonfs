@@ -37,21 +37,20 @@ async fn fork_for_rebase(
         .fork_namespace_for_rebase(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(target)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(target)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
             &fork(),
             FORK_POINT,
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
-        .map(|outcome| {
-            outcome
-                .created()
-                .expect("a fork of a tail with no old commit")
-        })
 }
 
 /// Checks that a rebase's new fork records the fork sequence that the fork's

@@ -322,11 +322,12 @@ async fn a_create_that_finds_the_namespace_claimed_leaves_the_first_read_to_disc
 }
 
 /// Checks that the open of a fork's new namespace in the runtime that forked
-/// it builds its claim on the fork's active manifest 3, with the same six
+/// it builds its claim on the fork's active manifest 2, with the same six
 /// requests as the open after a create, and that the first commit after it
-/// sends only its WAL put. The fork folded the source's WAL tail into its
-/// manifest 2, and the commit's planning reads the segments of that fold
-/// from the segment cache, because the fork wrote them in this runtime.
+/// sends only its WAL put. The source's session folded the source's WAL tail
+/// for the fork's snapshot of the head, and the commit's planning reads the
+/// segments of that fold from the segment cache, because the fold wrote them
+/// in this runtime.
 #[tokio::test]
 async fn the_open_after_a_fork_claims_on_the_forked_manifest() {
     let directory = tempfile::tempdir().expect("directory");
@@ -360,7 +361,7 @@ async fn the_open_after_a_fork_claims_on_the_forked_manifest() {
     let requests = store.take();
     assert_eq!(
         requests.iter().map(kind_and_key).collect::<Vec<_>>(),
-        claim_requests(&fork_id, ManifestNo(4)),
+        claim_requests(&fork_id, ManifestNo(3)),
         "{requests:?}"
     );
     fork.create_directory("/inherited/child")

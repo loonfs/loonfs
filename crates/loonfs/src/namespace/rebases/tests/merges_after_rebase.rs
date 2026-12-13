@@ -370,12 +370,12 @@ async fn a_merge_of_a_new_fork_with_fresh_positions_sends_these_requests_in_orde
 
     let expected = [
         // The receipt lookup's `strong` read of `main`.
-        "head main MetadataManifest 00000000000000000004",
+        "head main MetadataManifest 00000000000000000005",
         "get main Boundary",
         // The snapshot of the new fork's current manifest, and the check that
         // it's still current.
         "put main-rebase Snapshot",
-        "head main-rebase MetadataManifest 00000000000000000005",
+        "head main-rebase MetadataManifest 00000000000000000004",
         "get main-rebase Boundary",
         // The commit.
         "put main WalObject 00000000000000000004",

@@ -65,12 +65,16 @@ async fn only_a_pool_collection_heads_a_successor() {
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&target)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&target)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");

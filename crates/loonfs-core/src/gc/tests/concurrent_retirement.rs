@@ -27,12 +27,16 @@ async fn overlapping_retirement_retries_a_lost_snapshot_delete_and_preserves_a_l
             .fork_namespace(
                 &crate::test_support::administrator(&fixture.engine()),
                 fixture
-                    .engine()
-                    .find_fork_target(fork)
+                    .fork_head(
+                        fixture
+                            .engine()
+                            .find_fork_target(fork)
+                            .await
+                            .expect("find the fork target"),
+                    )
                     .await
-                    .expect("find the fork target"),
+                    .expect("snapshot the head"),
                 &loonfs_test_support::test_actor(),
-                fixture.fold_before_fork().await.expect("fold the WAL tail"),
             )
             .await
             .expect("fork");

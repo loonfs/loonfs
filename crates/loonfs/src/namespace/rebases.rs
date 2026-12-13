@@ -51,22 +51,23 @@ impl LoonFs<Writable> {
                             .await?)
                     })
                     .await?;
-                self.install_fork(namespace_id, |engine, held| {
-                    let target = target.clone();
-                    async move {
-                        engine
-                            .fork_namespace_for_rebase(
-                                administrator,
-                                target,
-                                actor,
-                                source_namespace_id,
-                                fork_point_seq,
-                                held,
-                            )
-                            .await
-                    }
-                })
-                .await
+                let result = match self.fork_source_head(namespace_id, target).await {
+                    Ok(head) => self
+                        .engine(namespace_id)
+                        .fork_namespace_for_rebase(
+                            administrator,
+                            head,
+                            actor,
+                            source_namespace_id,
+                            fork_point_seq,
+                        )
+                        .await
+                        .map_err(Error::from),
+                    Err(error) => Err(error),
+                };
+                // The source's views stay, as after a fork (see
+                // `LoonFs::fork_namespace_with_options`).
+                self.core.finish_namespace_mutation(namespace_id, result)
             },
         )
         .await

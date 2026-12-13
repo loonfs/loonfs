@@ -914,17 +914,19 @@ async fn a_file_listing_leaves_out_a_file_whose_expired_ancestry_lost_its_bindin
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&fork)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&fork)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
-        .expect("fork")
-        .created()
-        .expect("a new fork");
+        .expect("fork");
     assert_eq!(
         listed_files(&store, &fork, false).await,
         BTreeSet::from([files.kept_file]),

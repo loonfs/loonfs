@@ -12,8 +12,7 @@ A [fold](../specs/glossary.md#fold) writes the commits in a namespace's WAL tail
 - the host's scheduler, described in [Session steps and rounds](#session-steps-and-rounds),
 - a `metadata` maintenance request and an explicit fold request,
 - a merge or a rebase, which folds the fork before it plans when a commit in the fork's WAL tail is more than 11 hours and 45 minutes old (see [Cross-namespace copies and moves](../specs/format.md#97-cross-namespace-copies-and-moves)),
-- a fork created from the current head, which folds the source first when a commit in the source's WAL tail is more than 11 hours and 45 minutes old, and then reads the source's head again (see [Forking a namespace](../specs/format.md#92-forking-a-namespace)),
-- a snapshot of the current head, which folds the tail first, and
+- a snapshot of the current head, including the temporary snapshot of a fork created from the current head, which folds the tail first (see [Forking a namespace](../specs/format.md#92-forking-a-namespace)), and
 - a retention advance and a namespace deletion, which fold the tail while commits continue, and then pause commits for the fold of what arrived and their last manifest: the advance's manifest, or the tombstone.
 
 If two of them folded the same tail at once, both would write every content object in the tail, and one of the two manifest puts would fail. If two compaction units planned from the same manifest, one of them would do its work for nothing.
@@ -24,7 +23,7 @@ So each runtime has one "fold path" and one "compaction path" for each namespace
 
 Every fold first takes the namespace's "fold lock", an in-memory lock, so one fold of the namespace has the lock at a time. LoonFS checks whether the fold is due (defined below) after the fold has the lock, so if a fold waited for another fold, the check finds the tail already folded and the second fold does nothing. With a position, LoonFS also checks the position before the fold takes the lock, and if no fold is due, the fold returns without a store request and without taking the lock.
 
-Some requests need a folded manifest: a merge's fold of the fork, a fork's fold of the source, a snapshot, and an explicit fold. Any fold of the namespace in the same runtime serves such a request if the fold took its input after the request arrived, because that fold covers every commit that was acknowledged before the request. The request folds only when no fold like that has finished, so the requests that wait for one fold share the next fold. For example, if three snapshots arrive while a fold is running, the first of the three snapshots to get the fold lock folds the tail, and the other two use the manifest that the first snapshot's fold published.
+Some requests need a folded manifest: a merge's fold of the fork, a snapshot (including a fork's snapshot of its source's head), and an explicit fold. Any fold of the namespace in the same runtime serves such a request if the fold took its input after the request arrived, because that fold covers every commit that was acknowledged before the request. The request folds only when no fold like that has finished, so the requests that wait for one fold share the next fold. For example, if three snapshots arrive while a fold is running, the first of the three snapshots to get the fold lock folds the tail, and the other two use the manifest that the first snapshot's fold published.
 
 A fold that's due then:
 

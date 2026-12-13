@@ -26,8 +26,8 @@ use loonfs_types::{
     format::manifest::{
         decode_namespace_manifest_json, encode_namespace_manifest_json, MetadataRowFamily,
     },
-    AbsolutePath, CommitId, CommitSeq, DestinationBehavior, ManifestNo, NamespaceId, SnapshotId,
-    WalNo,
+    AbsolutePath, CommitId, CommitSeq, DestinationBehavior, ManifestNo, NamespaceId,
+    RetentionTarget, SnapshotId, WalNo,
 };
 use std::assert_matches;
 use std::sync::Arc;
@@ -39,23 +39,20 @@ async fn fork_namespace<S: ObjectStore + ?Sized>(
     new_namespace_id: &NamespaceId,
     context: &WriterAt,
 ) -> Result<loonfs_types::NamespaceMetadata, CoreError> {
-    let held = namespace_fixture(store, source_namespace_id, context)
-        .fold_before_fork()
-        .await?;
     let engine = namespace_engine(store, source_namespace_id, context);
+    // The target is found before the source's head is read, as the runtime's
+    // fork does.
+    let target = engine.find_fork_target(new_namespace_id).await?;
+    let head = namespace_fixture(store, source_namespace_id, context)
+        .fork_head(target)
+        .await?;
     engine
         .fork_namespace(
             &loonfs_core::test_support::administrator(&engine),
-            engine.find_fork_target(new_namespace_id).await?,
+            head,
             &loonfs_test_support::test_actor(),
-            held,
         )
         .await
-        .map(|outcome| {
-            outcome
-                .created()
-                .expect("a fork of a tail with no old commit")
-        })
 }
 
 async fn load_snapshot_record<S: ObjectStore + ?Sized>(
@@ -1369,26 +1366,70 @@ async fn a_fork_survives_a_concurrent_collection() {
     let clone = NamespaceId::parse("clone").expect("valid namespace id");
     seed_source_namespace_for_fork(store.as_ref(), &source, &context).await;
 
-    // The fork waits at its put of manifest 2, after manifest 1 records the
-    // fork snapshot and before the snapshot exists, while the source runs a
-    // collection. Manifest 1's record is what makes the collection keep it.
+    // The fork waits at its put of the fork point snapshot, after manifest 1
+    // and before the fork snapshot on the source exists. Meanwhile the
+    // source folds a newer commit, which replaces the manifest that the
+    // fork is built from, and runs a collection timed past the grace window
+    // after every object was written: the temporary snapshot that the fork
+    // is built from is then the only thing that keeps that manifest.
     let gate = BlockingStore::new(
         store.clone(),
-        KeyPredicate::exact(metadata_manifest_object(&clone, &ManifestNo(2))),
+        KeyPredicate::prefix(loonfs_objectstore::keys::snapshot_prefix(&clone)),
         OperationSelector::PutCreateIfAbsent,
     );
     gate.block_next();
     let source_store = namespace_store(store.as_ref(), &source);
-    let clock = context.clock();
+    // The store's provider timestamps are the wall clock's, as the fork's
+    // clock is, so the collection's clock is the wall clock's past the grace
+    // window.
+    let now_ms = loonfs_core::time::WallClock::now_ms(&loonfs_core::time::SystemWallClock);
+    let aged = loonfs_core::test_support::writer_at(
+        "writer-a",
+        now_ms + loonfs_core::limits::GC_GRACE_WINDOW_MS + 60_000,
+    );
     let (forked, collected) =
         tokio::join!(fork_namespace(&gate, &source, &clone, &context), async {
             gate.wait_until_blocked().await;
-            let collected = source_store.gc(&clock).await;
+            let source_fixture = namespace_fixture(store.as_ref(), &source, &context);
+            source_fixture
+                .write_file_bytes("/docs/newer.txt", b"newer", None)
+                .await
+                .expect("the source's newer commit");
+            source_fixture
+                .folded_manifest()
+                .await
+                .expect("fold the newer commit");
+            let collected = source_store.gc(&aged.clock()).await;
             gate.release();
             collected
         });
     forked.expect("the fork succeeds");
     collected.expect("the collection finishes");
+    let built_from = head_state(store.as_ref(), &clone)
+        .await
+        .fork_basis
+        .expect("a fork basis")
+        .forked_from_snapshot_id
+        .manifest_no();
+    let present = |manifest_no: ManifestNo| {
+        let key = metadata_manifest_object(&source, &manifest_no);
+        let store = store.clone();
+        async move {
+            store
+                .get(&key, None)
+                .await
+                .expect("read the source's manifest")
+                .is_some()
+        }
+    };
+    assert!(
+        !present(ManifestNo(1)).await,
+        "the collection deletes a replaced manifest that nothing keeps"
+    );
+    assert!(
+        present(built_from).await,
+        "the temporary snapshot keeps the replaced manifest {built_from}"
+    );
     assert_eq!(
         head_state(store.as_ref(), &clone).await.status,
         loonfs_types::format::control::NamespaceStatus::Active {}
@@ -2211,4 +2252,119 @@ async fn retired_leaf_content_is_reclaimed_while_live_workspaces_keep_their_cont
             .bytes,
         b"base"
     );
+}
+
+/// Creates `source` with a folded `/kept.txt`, and a WAL tail that puts
+/// `/file.txt`, whose first revision is the content object of
+/// `numbered_content_id(1)`, and replaces that revision.
+async fn source_with_a_replaced_revision<S: ObjectStore>(store: &S, source: &NamespaceId) {
+    let fixture = NamespaceFixture::new(store, source, &default_writer());
+    fixture.create().await.expect("create the source");
+    fixture
+        .write_file_bytes("/kept.txt", b"kept", None)
+        .await
+        .expect("a folded file");
+    fixture.folded_manifest().await.expect("fold the source");
+    fixture
+        .write_file_bytes_with_content_id("/file.txt", b"first", numbered_content_id(1))
+        .await
+        .expect("the first revision");
+    fixture
+        .write_file_bytes("/file.txt", b"second", None)
+        .await
+        .expect("the revision that replaces it in the tail");
+}
+
+/// Checks that the content of a revision that a commit in the source's tail
+/// replaced before a fork of the source's head survives a pool collection
+/// while the fork exists, after the current views of both namespaces dropped
+/// it and the source's collection deleted the fork's expired temporary
+/// snapshot, so only the fork's two fork snapshots keep it, and that
+/// retiring the fork deletes both, after which the pool's collection deletes
+/// the content.
+#[tokio::test]
+async fn a_forks_snapshots_keep_a_replaced_revisions_content_until_the_fork_retires() {
+    let directory = tempdir().expect("tempdir");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let [source, fork] = ["source", "fork"].map(namespace_id);
+    source_with_a_replaced_revision(&store, &source).await;
+    let forked = fork_namespace(&store, &source, &fork, &default_writer())
+        .await
+        .expect("fork");
+    let pool_id = forked.pool_id.clone();
+    let basis = namespace_store(&store, &fork)
+        .load_current_manifest()
+        .await
+        .expect("the fork's manifest")
+        .payload()
+        .fork_basis
+        .clone()
+        .expect("a fork basis");
+    // Neither namespace's current view keeps the first revision: each one's
+    // floor passes the replacement, and a compaction of its two runs removes
+    // the revision.
+    let source_fixture = namespace_fixture(&store, &source, &default_writer());
+    source_fixture
+        .folded_manifest()
+        .await
+        .expect("the source folds its tail");
+    source_fixture
+        .advance_retention_floor(RetentionTarget::Head {})
+        .await
+        .expect("advance the source's floor");
+    for namespace_id in [&source, &fork] {
+        loonfs_core::test_support::NamespaceFixture::new(
+            &store,
+            namespace_id,
+            &loonfs_core::test_support::writer_at("test-writer", 0),
+        )
+        .compact_every_group()
+        .await;
+    }
+    let mut aged = default_writer();
+    aged.now_ms = u64::MAX / 4;
+    let collected = namespace_store(&store, &source)
+        .gc(&aged.clock())
+        .await
+        .expect("collect the source");
+    assert_eq!(
+        collected.deleted_snapshots_by_owner.user, 1,
+        "the source's collection deletes the fork's expired temporary snapshot"
+    );
+    let first = content_blob(&pool_id, &numbered_content_id(1));
+    pool_store(&store, &pool_id)
+        .gc(None, &aged.clock())
+        .await
+        .expect("collect the pool");
+    assert!(store.head(&first).await.expect("head").is_some());
+
+    namespace_engine(&store, &fork, &default_writer())
+        .delete_namespace(
+            &loonfs_core::test_support::administrator_of(&store, &fork),
+            Default::default(),
+        )
+        .await
+        .expect("delete the fork");
+    let retired = namespace_store(&store, &fork)
+        .gc(&aged.clock())
+        .await
+        .expect("retire the fork");
+    assert_eq!(retired.deleted_snapshots_by_owner.fork, 2);
+    for key in [
+        snapshot_record(&source, &basis.source_snapshot_id),
+        snapshot_record(&fork, &basis.fork_point_snapshot_id),
+    ] {
+        assert!(store.head(&key).await.expect("head").is_none(), "{key}");
+    }
+    // The source's collection deletes its manifest at the fork point, which
+    // no snapshot keeps any more.
+    namespace_store(&store, &source)
+        .gc(&aged.clock())
+        .await
+        .expect("collect the source");
+    pool_store(&store, &pool_id)
+        .gc(None, &aged.clock())
+        .await
+        .expect("collect the pool");
+    assert!(store.head(&first).await.expect("head").is_none());
 }

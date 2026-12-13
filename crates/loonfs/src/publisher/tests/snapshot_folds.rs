@@ -9,8 +9,6 @@ async fn seed_unfolded_tail<S: ObjectStore + ?Sized>(store: &S, namespace_id: &N
         namespace_id,
         &WriterAt {
             writer_id: loonfs_types::WriterId::parse("tail-seed").expect("valid writer id"),
-            // A current time, so a fork of the namespace doesn't find a commit
-            // older than the max tail age and fold the namespace first.
             now_ms: loonfs_test_support::clock::ManualClock::at_system_time().now_ms(),
         },
     )
@@ -127,22 +125,13 @@ async fn creations_wait_for_a_fold_permit_when_they_fold() {
         );
         Ok(())
     }));
-    let (fork_writer, source) = (writer.clone(), folded.clone());
-    creations.push(tokio::spawn(async move {
-        let target = NamespaceId::parse("folded-fork").expect("fork namespace id");
-        fork_writer
-            .fork_namespace(&source, &target)
-            .await
-            .map(|_| ())
-    }));
     // A snapshot of a tail with a commit folds under its namespace's fold
-    // lock, and a fork folds the source's tail into itself without that
-    // lock, so the snapshot and the fork of the unfolded namespace both wait
-    // for a permit. The snapshot of the folded namespace, whose tail has no
-    // commit, is taken without a session. It has nothing to fold, so it
-    // writes its record on the current manifest without a permit, and only
-    // the fork of that namespace waits.
-    wait_for_fold_waiters(&writer, 3).await;
+    // lock, and so does a fork, which starts from such a snapshot, so one of
+    // the snapshot and the fork of the unfolded namespace waits for a permit
+    // and the other waits for the fold lock. The snapshot of the folded
+    // namespace, whose tail has no commit, has nothing to fold, so it writes
+    // its record on the current manifest without a permit.
+    wait_for_fold_waiters(&writer, 1).await;
     // The tail of the unfolded namespace holds the seeded objects and the
     // fence of the claim that the open in `start_creations` made.
     let unfolded_tail = wal_tail_objects(store.as_ref(), &unfolded).await;
@@ -159,6 +148,16 @@ async fn creations_wait_for_a_fold_permit_when_they_fold() {
     .await
     .expect("a fork of a snapshot never folds, so it takes no fold permit")
     .expect("fork the snapshot");
+    bounded(
+        Duration::from_secs(10),
+        writer.fork_namespace(
+            &folded,
+            &NamespaceId::parse("folded-fork").expect("namespace id"),
+        ),
+    )
+    .await
+    .expect("a fork of a head whose tail has no commit takes no fold permit")
+    .expect("fork the folded head");
     assert_eq!(
         wal_tail_objects(store.as_ref(), &unfolded).await,
         unfolded_tail,
@@ -211,16 +210,23 @@ async fn creations_started_together_fold_one_at_a_time_at_a_limit_of_one() {
 async fn dropped_creations_return_their_fold_permits() {
     let temp_dir = tempdir().expect("tempdir");
     let namespace_id = NamespaceId::parse("dropped").expect("namespace id");
+    let source = NamespaceId::parse("dropped-source").expect("namespace id");
     let store = Arc::new(blocking_fold_store(
         LocalFsStore::new(temp_dir.path()).expect("store"),
         metadata_manifest_prefix(&namespace_id),
     ));
-    let writer = writer_over(store.clone(), one_fold_at_a_time(), &[&namespace_id]).await;
+    let writer = writer_over(
+        store.clone(),
+        one_fold_at_a_time(),
+        &[&namespace_id, &source],
+    )
+    .await;
     seed_unfolded_tail(store.as_ref(), &namespace_id).await;
+    seed_unfolded_tail(store.as_ref(), &source).await;
 
     // The snapshot takes the namespace's fold lock and the permit, and parks
-    // at its manifest put (its session's claim), and then the fork waits for
-    // the permit.
+    // at its manifest put (its session's claim), and then a fork of another
+    // namespace waits for the permit.
     store.block_next();
     let namespace = writer
         .open_namespace(&namespace_id)
@@ -230,7 +236,6 @@ async fn dropped_creations_return_their_fold_permits() {
     store.wait_until_blocked().await;
     assert_eq!(writer.execution_budget().stats().folds_running, 1);
     let fork_writer = writer.clone();
-    let source = namespace_id.clone();
     let fork = tokio::spawn(async move {
         fork_writer
             .fork_namespace(

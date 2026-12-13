@@ -1215,21 +1215,20 @@ async fn a_views_floor_is_its_manifests_floor_after_an_advance_a_fold_a_claim_an
         .engine()
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
-            fixture
-                .engine()
-                .find_fork_target(&fork)
-                .await
-                .expect("find the fork target"),
-            &loonfs_test_support::test_actor(),
             crate::test_support::NamespaceFixture::new(&store, &namespace_id, &test_context())
-                .fold_before_fork()
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&fork)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("fold the WAL tail"),
+                .expect("snapshot the head"),
+            &loonfs_test_support::test_actor(),
         )
         .await
-        .expect("fork")
-        .created()
-        .expect("a new fork");
+        .expect("fork");
     let fork_point_seq = created.fork_basis.expect("a fork basis").fork_point_seq;
     assert!(fork_point_seq > deletion_seq);
     assert_eq!(created.retention_floor_seq, fork_point_seq);

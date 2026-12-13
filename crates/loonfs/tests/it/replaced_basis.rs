@@ -424,10 +424,10 @@ async fn a_merge_plan_that_finds_a_segment_missing_under_the_current_manifest_re
 /// Checks that a fork of a namespace whose WAL tail appends to a folded file
 /// returns `namespace_corrupt` when the source's segment that has the file's
 /// layout row is listed by the source's current manifest but deleted from
-/// the store. The fork folds the source's tail into its manifest 2 and reads
-/// the layout row through its manifest 1, which lists the source's runs. The
-/// fork runs in a runtime that caches none of the source's segments. The test
-/// checks the final `namespace_corrupt` and nothing more.
+/// the store. The fold of the source's tail for the fork's snapshot of the
+/// head reads the layout row through that manifest. The fork runs in a
+/// runtime that caches none of the source's segments. The test checks the
+/// final `namespace_corrupt` and nothing more.
 #[tokio::test]
 async fn a_fork_whose_sources_layout_segment_is_missing_reports_corruption() {
     use loonfs_types::format::manifest::MetadataRowFamily;

@@ -181,7 +181,8 @@ impl NamespaceReads {
     /// A fork's own feed starts at the fork point, which is the retention
     /// floor of its active manifest, so grep reads the commits below the fork
     /// point that the fork's index doesn't cover from the fork's manifest at
-    /// the fork point, which lists the source's runs and the fork's fold of
+    /// the fork point, which lists the runs of the source's manifest that the
+    /// fork was built from, and, for a fork that older code made, its fold of
     /// the source's WAL tail. Grep reads nothing from the source for the gap.
     ///
     /// The gap's last page ends at the fork point. When the fork has commits

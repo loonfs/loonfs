@@ -1,11 +1,8 @@
 //! Namespace installation, numbered publication, and fork ownership contracts.
 
 use crate::commit::engine::NamespaceCommitEngine;
-use crate::limits::{
-    MAX_TAIL_COMMIT_AGE_MS, METADATA_PUBLICATION_BUDGET_MS, OPERATION_SNAPSHOT_TTL_MS,
-};
+use crate::limits::{METADATA_PUBLICATION_BUDGET_MS, OPERATION_SNAPSHOT_TTL_MS};
 use crate::manifest::tests::control_requests;
-use crate::namespace::fork::ForkOutcome;
 use crate::namespace::held::Held;
 use crate::namespace::store::NamespaceStore;
 use crate::test_support::{NamespaceFixture, WriterAt};
@@ -338,26 +335,28 @@ async fn a_new_namespace_is_looked_up_before_its_first_write() {
     .await
     .expect("source data");
     let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &context());
-    let folded = fixture.fold_before_fork().await.expect("fold the WAL tail");
+    fixture.folded_manifest().await.expect("fold the WAL tail");
     // The fold's requests are pinned in
     // `a_session_fold_sends_these_requests_in_order`.
     store.reset();
+    let fork_target = fixture
+        .engine()
+        .find_fork_target(&target)
+        .await
+        .expect("find the fork target");
+    let head = fixture
+        .fork_head(fork_target)
+        .await
+        .expect("snapshot the head");
     let forked = fixture
         .engine()
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
-            fixture
-                .engine()
-                .find_fork_target(&target)
-                .await
-                .expect("find the fork target"),
+            head,
             &loonfs_test_support::test_actor(),
-            folded,
         )
         .await
-        .expect("fork")
-        .created()
-        .expect("a fork of a tail with no old commit");
+        .expect("fork");
     let operations = store.take();
     let manifest_2 = metadata_manifest_object(&target, &ManifestNo(2));
     assert_eq!(
@@ -592,12 +591,16 @@ async fn a_create_never_finishes_a_fork_and_a_fork_never_finishes_a_create() {
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&created)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&created)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await;
     assert_matches!(forked, Err(CoreError::NamespaceExists { .. }));
@@ -662,12 +665,16 @@ async fn nested_forks_read_copied_runs_without_source_control_reads() {
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&target)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&target)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("fork");
@@ -696,12 +703,16 @@ async fn nested_forks_read_copied_runs_without_source_control_reads() {
         .fork_namespace(
             &crate::test_support::administrator(&fixture.engine()),
             fixture
-                .engine()
-                .find_fork_target(&nested)
+                .fork_head(
+                    fixture
+                        .engine()
+                        .find_fork_target(&nested)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
         )
         .await
         .expect("nested fork");
@@ -805,10 +816,9 @@ async fn a_fork_that_loses_target_publication_writes_no_fork_snapshot() {
         let directory = tempdir().expect("directory");
         let source = NamespaceId::parse("source").expect("source");
         let target = NamespaceId::parse("target").expect("target");
-        let snapshot_prefix = loonfs_objectstore::keys::snapshot_prefix(&source);
         let store = BlockingStore::new(
             LocalFsStore::new(directory.path()).expect("store"),
-            KeyPredicate::prefix(&snapshot_prefix),
+            KeyPredicate::prefix(metadata_manifest_prefix(&target)),
             OperationSelector::PutCreateIfAbsent,
         );
         let setup = context();
@@ -817,19 +827,19 @@ async fn a_fork_that_loses_target_publication_writes_no_fork_snapshot() {
             .create()
             .await
             .expect("source");
-        store.block_next();
         let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &setup);
         let engine = fixture.engine();
         let administrator = crate::test_support::administrator(&engine);
-        let fork = engine.fork_namespace(
-            &administrator,
-            engine
-                .find_fork_target(&target)
-                .await
-                .expect("find the fork target"),
-            &actor,
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
-        );
+        let fork_target = engine
+            .find_fork_target(&target)
+            .await
+            .expect("find the fork target");
+        let head = fixture
+            .fork_head(fork_target)
+            .await
+            .expect("snapshot the head");
+        store.block_next();
+        let fork = engine.fork_namespace(&administrator, head, &actor);
         let competing_create = async {
             store.wait_until_blocked().await;
             crate::test_support::NamespaceFixture::new(store.inner(), &target, &setup)
@@ -941,8 +951,8 @@ fn source_and_target() -> (NamespaceId, NamespaceId) {
 }
 
 /// Checks that a fork call with the request of a fork that stopped after
-/// manifest 1 writes the fork snapshot that manifest 1 records and publishes
-/// manifest 2.
+/// manifest 1 takes no snapshot of its own, writes the fork snapshot that
+/// manifest 1 records and publishes manifest 2.
 #[tokio::test]
 async fn a_fork_that_stopped_after_manifest_one_is_finished_by_the_same_request() {
     let directory = tempdir().expect("directory");
@@ -951,21 +961,18 @@ async fn a_fork_that_stopped_after_manifest_one_is_finished_by_the_same_request(
     let (_, manifest_1) =
         crate::test_support::half_done_fork(&store, &source, &target, &context()).await;
     let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &context());
-    let forked = fixture
-        .engine()
-        .fork_namespace(
-            &crate::test_support::administrator(&fixture.engine()),
-            fixture
-                .engine()
-                .find_fork_target(&target)
-                .await
-                .expect("find the fork target"),
-            &loonfs_test_support::test_actor(),
-            fixture.fold_before_fork().await.expect("fold the WAL tail"),
-        )
-        .await
-        .expect("finish the fork");
+    let user_snapshots = snapshot_records(&store, &source).await;
+    let forked = fork_head(&fixture, &target).await.expect("finish the fork");
     let basis = manifest_1.fork_basis.as_ref().expect("a fork basis");
+    let user_snapshots_after: Vec<_> = snapshot_records(&store, &source)
+        .await
+        .into_iter()
+        .filter(|record| matches!(record.owner, SnapshotOwner::User { .. }))
+        .collect();
+    assert_eq!(
+        user_snapshots_after, user_snapshots,
+        "no snapshot of its own"
+    );
     assert_eq!(
         fork_snapshots(&store, &source).await,
         std::slice::from_ref(&basis.source_snapshot_id)
@@ -982,12 +989,10 @@ async fn a_fork_that_stopped_after_manifest_one_is_finished_by_the_same_request(
     );
     assert_eq!(
         forked,
-        ForkOutcome::Created(
-            crate::test_support::namespace_store(&store, &target)
-                .load_metadata()
-                .await
-                .expect("load the fork")
-        )
+        crate::test_support::namespace_store(&store, &target)
+            .load_metadata()
+            .await
+            .expect("load the fork")
     );
 }
 
@@ -1012,15 +1017,16 @@ async fn a_fork_request_that_differs_from_manifest_one_returns_namespace_exists(
         .fork_namespace(
             &crate::test_support::administrator(&other_fixture.engine()),
             other_fixture
-                .engine()
-                .find_fork_target(&target)
+                .fork_head(
+                    other_fixture
+                        .engine()
+                        .find_fork_target(&target)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("find the fork target"),
+                .expect("snapshot the head"),
             &actor,
-            other_fixture
-                .fold_before_fork()
-                .await
-                .expect("fold the WAL tail"),
         )
         .await;
     assert_matches!(from_other, Err(CoreError::NamespaceExists { .. }));
@@ -1232,82 +1238,6 @@ async fn a_delete_of_an_initializing_namespace_refuses_an_active_manifest() {
     assert_eq!(manifest_payloads(&store, &namespace_id).await, before);
 }
 
-/// Checks that a deletion of an initializing fork whose tombstone put loses
-/// to the fork's own manifest 2 checks its expected head again on that
-/// manifest: the head moved to the fork point, so the deletion returns
-/// `stale_head` after its one put, and publishes nothing.
-#[tokio::test]
-async fn a_delete_of_an_initializing_fork_checks_its_expected_head_on_the_forks_manifest_two() {
-    let directory = tempdir().expect("directory");
-    let store = RecordingStore::new(
-        LocalFsStore::new(directory.path()).expect("store"),
-        KeyPredicate::any(),
-    );
-    let (source, target) = source_and_target();
-    fork_of_a_tail_stopped_after_manifest_one(directory.path(), &source, &target).await;
-    let engine =
-        crate::NamespaceEngine::reader(crate::test_support::namespace_store(&store, &target));
-    let namespace = &engine.namespace;
-    let manifest_1 = namespace
-        .find_initializing_manifest(namespace.start_clock().origin())
-        .await
-        .expect("find manifest 1")
-        .expect("manifest 1 is initializing");
-    let administrator = engine
-        .verify_deletion_administrator(&manifest_1)
-        .await
-        .expect("the administrator");
-    // A call that finishes the fork publishes its manifest 2 after the
-    // deletion found manifest 1, and stops before the active manifest.
-    let refusing = FailStore::new(
-        LocalFsStore::new(directory.path()).expect("store"),
-        KeyPredicate::exact(metadata_manifest_object(&target, &ManifestNo(3))),
-        OperationSelector::PutCreateIfAbsent,
-        InjectedError::PermissionDenied("refused".to_owned()),
-    );
-    refusing.fail_next(1);
-    let stopped = fork_head(
-        &NamespaceFixture::new(&refusing, &source, &context()),
-        &target,
-    )
-    .await
-    .expect_err("the fork stops at the active manifest");
-    assert_eq!(stopped.code(), ErrorCode::StoragePermissionDenied);
-    assert_eq!(refusing.remaining(), 0);
-    let before = manifest_payloads(&store, &target).await;
-    let expected = manifest_1.manifest().payload().head_seq;
-    let fork_point = before[1].head_seq;
-    assert!(fork_point > expected);
-    store.reset();
-    let deleted = engine
-        .delete_initializing(
-            &administrator,
-            manifest_1,
-            loonfs_types::options::DeleteNamespaceOptions {
-                expected_head_seq: Some(expected),
-            },
-        )
-        .await;
-    assert_matches!(
-        deleted,
-        Err(CoreError::StaleHeadPrecondition { expected: e, actual })
-            if e == expected && actual == fork_point
-    );
-    let manifest_puts = store
-        .take()
-        .into_iter()
-        .filter(|operation| {
-            matches!(operation, RecordedOperation::Put { key, .. } if key.starts_with(&metadata_manifest_prefix(&target)))
-        })
-        .map(|operation| operation.key().to_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(
-        manifest_puts,
-        [metadata_manifest_object(&target, &ManifestNo(2))]
-    );
-    assert_eq!(manifest_payloads(&store, &target).await, before);
-}
-
 /// Deletes the namespace of `engine` when its newest manifest is
 /// initializing, as a runtime does: it finds the manifest, checks the
 /// engine's reader against it, and publishes the tombstone.
@@ -1367,9 +1297,10 @@ async fn a_delete_of_an_initializing_namespace_whose_put_loses_to_another_tombst
 }
 
 /// Checks that a call that finishes a fork after the fork's temporary
-/// snapshot expired returns `snapshot_not_found`, publishes no manifest, and
-/// writes no fork snapshot: the source keeps the fork snapshot that a call
-/// wrote before the snapshot expired, and has none otherwise.
+/// snapshot expired returns `snapshot_not_found` for the snapshot that
+/// manifest 1 records, publishes no manifest, and writes no fork snapshot:
+/// the source keeps the fork snapshot that a call wrote before the snapshot
+/// expired, and has none otherwise.
 #[tokio::test]
 async fn a_finishing_fork_whose_snapshot_ended_returns_snapshot_not_found_and_leaves_the_namespace_initializing(
 ) {
@@ -1385,20 +1316,16 @@ async fn a_finishing_fork_whose_snapshot_ended_returns_snapshot_not_found_and_le
         let later =
             crate::test_support::writer_at("writer", context().now_ms + OPERATION_SNAPSHOT_TTL_MS);
         let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &later);
-        let finished = fixture
-            .engine()
-            .fork_namespace(
-                &crate::test_support::administrator(&fixture.engine()),
-                fixture
-                    .engine()
-                    .find_fork_target(&target)
-                    .await
-                    .expect("find the fork target"),
-                &loonfs_test_support::test_actor(),
-                fixture.fold_before_fork().await.expect("fold the WAL tail"),
-            )
-            .await;
-        assert_matches!(finished, Err(CoreError::SnapshotNotFound { .. }));
+        let finished = fork_head(&fixture, &target).await;
+        let recorded = &manifest_1
+            .fork_basis
+            .as_ref()
+            .expect("a fork basis")
+            .forked_from_snapshot_id;
+        assert_matches!(
+            finished,
+            Err(CoreError::SnapshotNotFound { snapshot_id }) if snapshot_id == *recorded
+        );
         assert_eq!(manifest_payloads(&store, &target).await, [manifest_1]);
         assert_eq!(
             fork_snapshots(&store, &source).await.len(),
@@ -1425,111 +1352,10 @@ async fn a_finishing_fork_whose_source_was_deleted_returns_namespace_deleted() {
         )
         .await
         .expect("delete the source");
-    let finished = fixture
-        .engine()
-        .fork_namespace(
-            &crate::test_support::administrator(&fixture.engine()),
-            fixture
-                .engine()
-                .find_fork_target(&target)
-                .await
-                .expect("find the fork target"),
-            &loonfs_test_support::test_actor(),
-            None,
-        )
-        .await;
+    let finished = fork_head(&fixture, &target).await;
     assert_matches!(finished, Err(CoreError::NamespaceDeleted { .. }));
     assert_eq!(manifest_payloads(&store, &target).await, [manifest_1]);
     assert_eq!(fork_snapshots(&store, &source).await.len(), 0);
-}
-
-/// Checks that a call that finishes a fork, and whose manifest 2 put loses to
-/// another call's identical manifest 2, returns success without another
-/// attempt, and that its put of a fork snapshot that another call wrote keeps
-/// that call's record.
-#[tokio::test]
-async fn a_finisher_whose_manifest_two_put_loses_to_another_finisher_returns_success() {
-    let directory = tempdir().expect("directory");
-    let (source, target) = source_and_target();
-    let manifest_2_key = metadata_manifest_object(&target, &ManifestNo(2));
-    let store = BlockingStore::new(
-        RecordingStore::new(
-            LocalFsStore::new(directory.path()).expect("store"),
-            KeyPredicate::any(),
-        ),
-        KeyPredicate::exact(&manifest_2_key),
-        OperationSelector::PutCreateIfAbsent,
-    );
-    let (_, manifest_1) =
-        crate::test_support::half_done_fork(&store, &source, &target, &context()).await;
-    crate::test_support::write_fork_snapshot(&store, &manifest_1).await;
-    let written = snapshot_records(&store, &source).await;
-    let fixture = crate::test_support::NamespaceFixture::new(&store, &source, &context());
-    store.inner().reset();
-    store.block_next();
-    let finisher = fixture.engine();
-    let fork_target = finisher
-        .find_fork_target(&target)
-        .await
-        .expect("find the fork target");
-    let other_finisher = async {
-        store.wait_until_blocked().await;
-        let namespace = crate::test_support::namespace_store(store.inner(), &target);
-        let crate::namespace::control::NewestManifest::Manifest(current) = namespace
-            .find_newest_manifest(crate::test_support::observed_now())
-            .await
-            .expect("find manifest 1")
-        else {
-            panic!("manifest 1 is the newest manifest");
-        };
-        namespace
-            .publish_manifest_from(
-                current.manifest().payload().activated(),
-                crate::manifest::publish::AddedSegments::WrittenUnderClock,
-                &context().clock(),
-                Some(&current),
-            )
-            .await
-            .expect("publish manifest 2");
-        store.release();
-    };
-    let actor = loonfs_test_support::test_actor();
-    let administrator = crate::test_support::administrator(&finisher);
-    let (finished, ()) = tokio::join!(
-        finisher.fork_namespace(&administrator, fork_target, &actor, None),
-        other_finisher
-    );
-    let finished = finished.expect("the finisher returns success");
-    let manifest_2_puts = store
-        .inner()
-        .take()
-        .into_iter()
-        .filter(|operation| {
-            matches!(operation, RecordedOperation::Put { key, .. } if key.starts_with(&metadata_manifest_prefix(&target)))
-        })
-        .map(|operation| operation.key().to_owned())
-        .collect::<Vec<_>>();
-    assert_eq!(manifest_2_puts, [manifest_2_key.clone(), manifest_2_key]);
-    assert_eq!(
-        with_the_first_publication_id(manifest_payloads(&store, &target).await),
-        [
-            manifest_1.clone(),
-            NamespaceManifestPayload {
-                manifest_no: ManifestNo(2),
-                ..manifest_1.activated()
-            }
-        ]
-    );
-    assert_eq!(snapshot_records(&store, &source).await, written);
-    assert_eq!(
-        finished,
-        ForkOutcome::Created(
-            crate::test_support::namespace_store(&store, &target)
-                .load_metadata()
-                .await
-                .expect("load the fork")
-        )
-    );
 }
 
 /// Returns the fixture of `namespace_id` at `writer`'s time whose operation
@@ -1550,21 +1376,308 @@ fn fixture_with_timer<S: ObjectStore + Clone>(
     )
 }
 
-/// Forks the head of `fixture`'s namespace into `target`, reading the head
-/// with a discovery.
+/// Forks the head of `fixture`'s namespace into `target` as the runtime
+/// does: from a snapshot of the head that the fixture's writer session folds
+/// for when the target is free, and from the snapshot that the target's
+/// manifest 1 records when the target is initializing.
 async fn fork_head<S: ObjectStore + Clone>(
     fixture: &NamespaceFixture<S>,
     target: &NamespaceId,
-) -> crate::Result<ForkOutcome> {
+) -> crate::Result<loonfs_types::NamespaceMetadata> {
     let engine = fixture.engine();
+    let head = fixture
+        .fork_head(engine.find_fork_target(target).await?)
+        .await?;
     engine
         .fork_namespace(
             &crate::test_support::administrator(&engine),
-            engine.find_fork_target(target).await?,
+            head,
             &loonfs_test_support::test_actor(),
+        )
+        .await
+}
+
+/// Returns manifests 1 and 2 of a fork of `source`'s head into `target`,
+/// made by older code that folded the source's WAL tail into the fork: a
+/// fork point one commit above the head of the temporary snapshot's
+/// manifest, the fork point snapshot on manifest 2, and a manifest 2 with the
+/// folded commit's runs and head, both initializing. The source's commit at
+/// the fork point writes `/tail.txt`. The caller writes the manifests that
+/// the fork had when it stopped (see [`put_manifest`]).
+async fn older_fork_with_a_folded_tail(
+    store: &LocalFsStore,
+    source: &NamespaceId,
+    target: &NamespaceId,
+) -> [NamespaceManifestPayload; 2] {
+    let scratch = NamespaceId::parse("scratch").expect("scratch");
+    let (_, new_manifest_1) =
+        crate::test_support::half_done_fork(store, source, &scratch, &context()).await;
+    let fixture = NamespaceFixture::new(store, source, &context());
+    fixture
+        .write_file_bytes("/tail.txt", b"tail", None)
+        .await
+        .expect("the tail's commit");
+    let folded = fixture.folded_manifest().await.expect("fold the tail");
+    let folded = folded.manifest().payload();
+    let mut fork_basis = new_manifest_1.fork_basis.clone().expect("a fork basis");
+    assert_eq!(folded.head_seq.0, fork_basis.manifest.head_seq.0 + 1);
+    fork_basis.fork_point_seq = folded.head_seq;
+    fork_basis.fork_point_snapshot_id = SnapshotId::generate(ManifestNo(2));
+    let manifest_1 = NamespaceManifestPayload {
+        namespace_id: target.clone(),
+        fork_basis: Some(fork_basis.clone()),
+        ..new_manifest_1.clone()
+    };
+    let manifest_2 = NamespaceManifestPayload {
+        manifest_no: ManifestNo(2),
+        ..NamespaceManifestPayload::initial_fork(
+            target.clone(),
+            new_manifest_1.created_at_ms,
+            new_manifest_1.created_by.clone(),
+            fork_basis,
+            folded,
+        )
+    };
+    [manifest_1, manifest_2]
+}
+
+/// Writes `manifest` into `store` with the put that publishes a manifest, as
+/// older code did.
+async fn put_manifest(store: &LocalFsStore, manifest: &NamespaceManifestPayload) {
+    store
+        .put_if_absent(
+            &metadata_manifest_object(&manifest.namespace_id, &manifest.manifest_no),
+            crate::manifest::publish::encode_manifest(manifest.clone())
+                .into_bytes()
+                .into(),
+        )
+        .await
+        .expect("write the older fork's manifest");
+}
+
+/// Checks that a call that finishes a fork, made by older code, that folded
+/// the source's WAL tail and stopped after its manifest 1 or its manifest 2,
+/// returns `namespace_exists` and writes nothing, although its temporary
+/// snapshot is live and the call is within `OPERATION_SNAPSHOT_TTL_MS` of
+/// the fork's start: such a fork is deleted and forked again.
+#[tokio::test]
+async fn a_finishing_fork_refuses_an_unfinished_older_fork_with_a_folded_tail() {
+    for with_manifest_2 in [false, true] {
+        let directory = tempdir().expect("directory");
+        let store = LocalFsStore::new(directory.path()).expect("store");
+        let (source, target) = source_and_target();
+        let manifests = older_fork_with_a_folded_tail(&store, &source, &target).await;
+        let stopped_at = if with_manifest_2 { 2 } else { 1 };
+        for manifest in &manifests[..stopped_at] {
+            put_manifest(&store, manifest).await;
+        }
+        let before = manifest_payloads(&store, &target).await;
+        assert_eq!(before.len(), stopped_at);
+        let finished = fork_head(
+            &fixture_with_timer(&store, &source, &context(), Arc::new(ManualClock::new(0))),
+            &target,
+        )
+        .await;
+        assert_matches!(
+            finished,
+            Err(CoreError::NamespaceExists { namespace_id }) if namespace_id == target
+        );
+        assert_eq!(manifest_payloads(&store, &target).await, before);
+        assert!(snapshot_records(&store, &target).await.is_empty());
+        assert!(fork_snapshots(&store, &source).await.is_empty());
+    }
+}
+
+/// Checks that a fork that older code made from the source's WAL tail and
+/// made active, whose fork point is above the head of the manifest that its
+/// fork basis records, still loads, reads the tail's file, and merges into
+/// the source.
+#[tokio::test]
+async fn an_active_older_fork_with_a_folded_tail_loads_and_merges() {
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let (source, target) = source_and_target();
+    let [manifest_1, manifest_2] = older_fork_with_a_folded_tail(&store, &source, &target).await;
+    put_manifest(&store, &manifest_1).await;
+    put_manifest(&store, &manifest_2).await;
+    // Finish the fork as older code did: the fork point snapshot on manifest
+    // 2, the member entry, the fork snapshot, and the active manifest.
+    let target_store = crate::test_support::namespace_store(&store, &target);
+    let clock = target_store.start_clock();
+    let Some(crate::manifest::publish::ExistingNamespace::Initializing(newest)) = target_store
+        .find_existing_namespace(clock.origin())
+        .await
+        .expect("find the fork")
+    else {
+        panic!("the older fork is initializing");
+    };
+    target_store
+        .write_fork_point_snapshot(&newest, &clock)
+        .await
+        .expect("the fork point snapshot");
+    target_store
+        .write_member_entry(&manifest_2.pool_id, &clock)
+        .await
+        .expect("the member entry");
+    crate::test_support::write_fork_snapshot(&store, &manifest_2).await;
+    let active = target_store
+        .publish_active_manifest(newest, &clock)
+        .await
+        .expect("activate the older fork");
+    assert_eq!(active.manifest_no(), ManifestNo(3));
+    let fork = NamespaceFixture::new(&store, &target, &context());
+    let tail = fork
+        .engine()
+        .read_file(
+            "/tail.txt",
+            &crate::test_support::read_context(&store, &target).await,
             None,
         )
         .await
+        .expect("read the tail's file in the fork");
+    assert_eq!(tail.bytes, b"tail");
+    fork.write_file_bytes("/fork.txt", b"fork", None)
+        .await
+        .expect("the fork's commit");
+    let writer = |namespace_id: &NamespaceId| {
+        crate::engine::NamespaceWriterEngine::writer(
+            crate::test_support::namespace_store(&store, namespace_id),
+            context().writer_id.clone(),
+        )
+    };
+    let main = NamespaceFixture::new(&store, &source, &context());
+    let plan = writer(&source)
+        .plan_merge(
+            &crate::test_support::read_context(&store, &source).await,
+            &writer(&target),
+            &crate::test_support::read_context(&store, &target).await,
+            &crate::MergeRequest {
+                source_namespace_id: target.clone(),
+                through_seq: None,
+                after_seq: None,
+                commit_id: loonfs_types::CommitId::parse("merge").expect("commit"),
+                actor_id: loonfs_test_support::test_actor(),
+                message: None,
+            },
+            context().now_ms,
+            crate::MergeAllowance::unshared(std::num::NonZeroUsize::MAX, 3),
+        )
+        .await
+        .expect("plan the merge");
+    main.publish_candidates(vec![plan
+        .into_candidate()
+        .expect("a merge without conflicts")])
+        .await
+        .pop()
+        .expect("one result")
+        .expect("merge the older fork");
+    let merged = main
+        .engine()
+        .read_file(
+            "/fork.txt",
+            &crate::test_support::read_context(&store, &source).await,
+            None,
+        )
+        .await
+        .expect("read the merged file in the source");
+    assert_eq!(merged.bytes, b"fork");
+}
+
+/// Checks that a delete of a fork, made by older code, that stopped after
+/// its manifest 1 returns `store_contention`, with the cause `lost_race`,
+/// and publishes nothing, when the fork's delayed manifest 2 put is applied
+/// before the tombstone's put, and that the same request sent again repeats
+/// the deletion's checks on manifest 2: without an expected head it deletes
+/// the fork, and with the head of manifest 1 it returns `stale_head`.
+#[tokio::test]
+async fn a_delete_that_loses_to_an_older_forks_manifest_2_returns_contention_and_a_retry_checks_again(
+) {
+    for expect_head in [false, true] {
+        let directory = tempdir().expect("directory");
+        let store = LocalFsStore::new(directory.path()).expect("store");
+        let (source, target) = source_and_target();
+        let [manifest_1, manifest_2] =
+            older_fork_with_a_folded_tail(&store, &source, &target).await;
+        put_manifest(&store, &manifest_1).await;
+        let options = loonfs_types::options::DeleteNamespaceOptions {
+            expected_head_seq: expect_head.then_some(manifest_1.head_seq),
+        };
+        let engine = NamespaceFixture::new(&store, &target, &context()).engine();
+        let namespace = &engine.namespace;
+        let initializing = namespace
+            .find_initializing_manifest(namespace.start_clock().origin())
+            .await
+            .expect("find the fork")
+            .expect("the fork is initializing");
+        let administrator = engine
+            .verify_deletion_administrator(&initializing)
+            .await
+            .expect("the administrator");
+        put_manifest(&store, &manifest_2).await;
+        let lost = engine
+            .delete_initializing(&administrator, initializing, options)
+            .await
+            .expect_err("the tombstone loses its number");
+        assert_eq!(lost.code(), ErrorCode::StoreContention);
+        assert_eq!(
+            lost.details().and_then(|details| details.cause),
+            Some(loonfs_types::ErrorCause::LostRace)
+        );
+        assert_eq!(
+            manifest_payloads(&store, &target).await,
+            [manifest_1.clone(), manifest_2.clone()]
+        );
+        let retried = delete_if_initializing(&engine, options).await;
+        let manifests = manifest_payloads(&store, &target).await;
+        if expect_head {
+            assert_matches!(
+                retried,
+                Err(CoreError::StaleHeadPrecondition { expected, actual })
+                    if expected == manifest_1.head_seq && actual == manifest_2.head_seq
+            );
+            assert_eq!(manifests, [manifest_1, manifest_2]);
+        } else {
+            let deleted = retried
+                .expect("the retry")
+                .expect("the fork is initializing");
+            assert_eq!(deleted.namespace_id, target);
+            assert_eq!(manifests.len(), 3);
+            assert!(manifests[2].status.is_deleted());
+        }
+    }
+}
+
+/// Checks that a call that finishes a fork of the head succeeds ten
+/// minutes after the fork started, twice the temporary snapshot's first
+/// lifetime, when a caller extended the snapshot to 48 hours: a half-made
+/// fork can be finished while the snapshot that its manifest 1 records
+/// lives.
+#[tokio::test]
+async fn a_finishing_fork_succeeds_while_an_extended_temporary_snapshot_lives() {
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let (source, target) = source_and_target();
+    let (temporary, _) =
+        crate::test_support::half_done_fork(&store, &source, &target, &context()).await;
+    NamespaceFixture::new(&store, &source, &context())
+        .engine()
+        .extend_snapshot(
+            &crate::test_support::administrator_of(&store, &source),
+            &crate::test_support::read_context(&store, &source).await,
+            &temporary.snapshot_id,
+            context().now_ms + 48 * 60 * 60 * 1_000,
+        )
+        .await
+        .expect("extend the temporary snapshot");
+    let later =
+        crate::test_support::writer_at("writer", context().now_ms + 2 * OPERATION_SNAPSHOT_TTL_MS);
+    let finished = fork_head(
+        &fixture_with_timer(&store, &source, &later, Arc::new(ManualClock::new(0))),
+        &target,
+    )
+    .await
+    .expect("the fork finishes");
+    assert_eq!(finished.namespace_id, target);
 }
 
 /// Returns the fixture of `namespace_id` at `writer`'s time with a head
@@ -1603,7 +1716,7 @@ async fn fork_snapshot<S: ObjectStore + Clone>(
         .await
 }
 
-/// Checks that a fork whose manifest 2 put loses to another call that
+/// Checks that a fork whose active manifest put loses to another call that
 /// finished the same fork returns the fork's state without installing a
 /// cached head of the fork, and that the other call, which published the
 /// active manifest, installs one.
@@ -1625,7 +1738,7 @@ async fn a_fork_that_another_call_made_active_installs_no_cached_head() {
     let other = fixture_with_head_cache(store.inner(), &source, &context());
     store.block_next();
     let (forked, other_forked) = tokio::join!(fork_head(&fixture, &target), async {
-        // The fork published manifest 1 and waits on its manifest 2.
+        // The fork published manifest 1 and waits on its active manifest.
         store.wait_until_blocked().await;
         let forked = fork_head(&other, &target).await;
         store.release();
@@ -1714,209 +1827,23 @@ async fn a_fork_that_finds_its_target_active_after_a_failed_check_installs_no_ca
 }
 
 /// Checks that the fork of `source` into `target` stopped after its
-/// `manifest_count` initializing manifests: the target has no other
-/// manifest, no fork point snapshot, and no member entry, and the source has
-/// no fork snapshot.
-async fn assert_fork_stopped_after_manifests<S: ObjectStore>(
+/// manifest 1: the target has no other manifest, no fork point snapshot, and
+/// no member entry, and the source has no fork snapshot.
+async fn assert_fork_stopped_after_manifest_1<S: ObjectStore>(
     store: &S,
     source: &NamespaceId,
     target: &NamespaceId,
-    manifest_count: usize,
 ) {
     let manifests = manifest_payloads(store, target).await;
-    assert_eq!(manifests.len(), manifest_count, "{manifests:?}");
-    assert!(manifests
-        .iter()
-        .all(|manifest| manifest.status == NamespaceStatus::Initializing {}));
+    let [manifest_1] = &manifests[..] else {
+        panic!("the target has only manifest 1: {manifests:?}");
+    };
+    assert_eq!(manifest_1.status, NamespaceStatus::Initializing {});
     assert!(snapshot_records(store, target).await.is_empty());
     assert!(!member_entry_keys(store)
         .await
-        .contains(&pool_member(&manifests[0].pool_id, target)));
+        .contains(&pool_member(&manifest_1.pool_id, target)));
     assert!(fork_snapshots(store, source).await.is_empty());
-}
-
-/// Checks that a fork of a head whose WAL tail has a commit older than
-/// `MAX_TAIL_COMMIT_AGE_MS` returns `SourceTailTooOld` and writes nothing:
-/// no object under the target's prefix, no member entry, and no snapshot
-/// record on the source.
-#[tokio::test]
-async fn a_fork_of_a_head_whose_tail_has_an_old_commit_writes_nothing() {
-    let directory = tempdir().expect("directory");
-    let store = LocalFsStore::new(directory.path()).expect("store");
-    let (source, target) = source_and_target();
-    let fixture = NamespaceFixture::new(&store, &source, &context());
-    fixture.create().await.expect("create the source");
-    fixture
-        .put_file("/old.txt", b"old", DestinationBehavior::NoReplace, None)
-        .await
-        .expect("a commit in the source's tail");
-    let members = member_entry_keys(&store).await;
-    let later =
-        crate::test_support::writer_at("writer", context().now_ms + MAX_TAIL_COMMIT_AGE_MS + 1);
-    let forked = fork_head(&NamespaceFixture::new(&store, &source, &later), &target)
-        .await
-        .expect("the fork");
-    assert_eq!(forked, ForkOutcome::SourceTailTooOld);
-    assert!(store
-        .list_prefix(&loonfs_objectstore::keys::namespace_prefix(&target))
-        .await
-        .expect("list the target")
-        .is_empty());
-    assert_eq!(member_entry_keys(&store).await, members);
-    assert!(snapshot_records(&store, &source).await.is_empty());
-}
-
-/// Starts a fork of the head of `source` into `target` in the store at
-/// `root`, where `source`'s WAL tail has a commit, and stops it after
-/// manifest 1, because the store refuses manifest 2's put. Returns the ID of
-/// the fork's temporary snapshot.
-async fn fork_of_a_tail_stopped_after_manifest_one(
-    root: &std::path::Path,
-    source: &NamespaceId,
-    target: &NamespaceId,
-) -> SnapshotId {
-    let store = LocalFsStore::new(root).expect("store");
-    let fixture = NamespaceFixture::new(&store, source, &context());
-    fixture.create().await.expect("create the source");
-    fixture
-        .put_file("/tail.txt", b"tail", DestinationBehavior::NoReplace, None)
-        .await
-        .expect("a commit in the source's tail");
-    let refusing = FailStore::new(
-        LocalFsStore::new(root).expect("store"),
-        KeyPredicate::exact(metadata_manifest_object(target, &ManifestNo(2))),
-        OperationSelector::PutCreateIfAbsent,
-        InjectedError::PermissionDenied("refused".to_owned()),
-    );
-    refusing.fail_next(1);
-    fork_head(
-        &NamespaceFixture::new(&refusing, source, &context()),
-        target,
-    )
-    .await
-    .expect_err("the fork stops at manifest 2");
-    let manifests = manifest_payloads(&store, target).await;
-    let [manifest_1] = &manifests[..] else {
-        panic!("manifest 1 alone, got {manifests:?}");
-    };
-    manifest_1
-        .fork_basis
-        .as_ref()
-        .expect("a fork basis")
-        .forked_from_snapshot_id
-        .clone()
-}
-
-/// Checks that a call that finishes a fork that folds the source's WAL tail
-/// succeeds until `OPERATION_SNAPSHOT_TTL_MS` after the temporary snapshot
-/// was created, and from then on returns `snapshot_not_found` and writes
-/// nothing, although a caller extended the temporary snapshot to 48 hours.
-#[tokio::test]
-async fn a_finishing_fork_of_a_tail_ends_when_its_temporary_snapshot_would_have_expired() {
-    for elapsed_ms in [OPERATION_SNAPSHOT_TTL_MS - 1, OPERATION_SNAPSHOT_TTL_MS] {
-        let directory = tempdir().expect("directory");
-        let store = LocalFsStore::new(directory.path()).expect("store");
-        let (source, target) = source_and_target();
-        let temporary =
-            fork_of_a_tail_stopped_after_manifest_one(directory.path(), &source, &target).await;
-        NamespaceFixture::new(&store, &source, &context())
-            .engine()
-            .extend_snapshot(
-                &crate::test_support::administrator_of(&store, &source),
-                &crate::test_support::read_context(&store, &source).await,
-                &temporary,
-                context().now_ms + 48 * 60 * 60 * 1_000,
-            )
-            .await
-            .expect("extend the temporary snapshot");
-        let later = crate::test_support::writer_at("writer", context().now_ms + elapsed_ms);
-        let finished = fork_head(
-            &fixture_with_timer(&store, &source, &later, Arc::new(ManualClock::new(0))),
-            &target,
-        )
-        .await;
-        if elapsed_ms < OPERATION_SNAPSHOT_TTL_MS {
-            assert_matches!(finished, Ok(ForkOutcome::Created(_)));
-        } else {
-            assert_matches!(
-                finished,
-                Err(CoreError::SnapshotNotFound { snapshot_id }) if snapshot_id == temporary
-            );
-            assert_fork_stopped_after_manifests(&store, &source, &target, 1).await;
-        }
-    }
-}
-
-/// Checks that a fork of a head whose WAL tail has no commits has no
-/// deadline: a call later than `OPERATION_SNAPSHOT_TTL_MS` after the
-/// temporary snapshot was created, which a caller extended so that it's
-/// still live, finishes the fork that stopped after manifest 1.
-#[tokio::test]
-async fn a_finishing_fork_that_folds_no_tail_has_no_deadline() {
-    let directory = tempdir().expect("directory");
-    let store = LocalFsStore::new(directory.path()).expect("store");
-    let (source, target) = source_and_target();
-    let (temporary, manifest_1) =
-        crate::test_support::half_done_fork(&store, &source, &target, &context()).await;
-    NamespaceFixture::new(&store, &source, &context())
-        .engine()
-        .extend_snapshot(
-            &crate::test_support::administrator_of(&store, &source),
-            &crate::test_support::read_context(&store, &source).await,
-            &temporary.snapshot_id,
-            context().now_ms + 48 * 60 * 60 * 1_000,
-        )
-        .await
-        .expect("extend the temporary snapshot");
-    let later =
-        crate::test_support::writer_at("writer", context().now_ms + OPERATION_SNAPSHOT_TTL_MS + 1);
-    let finished = fork_head(
-        &fixture_with_timer(&store, &source, &later, Arc::new(ManualClock::new(0))),
-        &target,
-    )
-    .await;
-    assert_matches!(finished, Ok(ForkOutcome::Created(_)));
-    assert_eq!(
-        with_the_first_publication_id(manifest_payloads(&store, &target).await),
-        [
-            manifest_1.clone(),
-            NamespaceManifestPayload {
-                manifest_no: ManifestNo(2),
-                ..manifest_1.activated()
-            }
-        ]
-    );
-}
-
-/// Checks that a first fork call whose clock reaches
-/// `OPERATION_SNAPSHOT_TTL_MS` after its temporary snapshot's creation while
-/// it publishes manifest 2 returns `snapshot_not_found` and writes nothing
-/// more.
-#[tokio::test]
-async fn a_fork_of_the_head_that_runs_out_of_time_after_manifest_two_writes_nothing_more() {
-    let directory = tempdir().expect("directory");
-    let (source, target) = source_and_target();
-    let store = BlockingStore::new(
-        LocalFsStore::new(directory.path()).expect("store"),
-        KeyPredicate::exact(metadata_manifest_object(&target, &ManifestNo(2))),
-        OperationSelector::PutCreateIfAbsent,
-    );
-    let fixture = NamespaceFixture::new(&store, &source, &context());
-    fixture.create().await.expect("create the source");
-    fixture
-        .put_file("/tail.txt", b"tail", DestinationBehavior::NoReplace, None)
-        .await
-        .expect("a commit in the source's tail");
-    let timer = Arc::new(ManualClock::new(0));
-    let forking = fixture_with_timer(&store, &source, &context(), Arc::clone(&timer));
-    store.block_next();
-    let (forked, ()) = tokio::join!(fork_head(&forking, &target), async {
-        store.wait_until_blocked().await;
-        timer.advance_ms(OPERATION_SNAPSHOT_TTL_MS);
-        store.release();
-    });
-    assert_matches!(forked, Err(CoreError::SnapshotNotFound { .. }));
-    assert_fork_stopped_after_manifests(&store, &source, &target, 2).await;
 }
 
 /// Checks that a fork call whose timer passes `METADATA_PUBLICATION_BUDGET_MS`
@@ -1969,7 +1896,7 @@ async fn a_fork_past_its_budget_writes_no_fork_point_snapshot() {
         forked,
         Err(CoreError::MetadataPublicationBudgetExceeded { .. })
     );
-    assert_fork_stopped_after_manifests(&store, &source, &target, 1).await;
+    assert_fork_stopped_after_manifest_1(&store, &source, &target).await;
 }
 
 /// Checks that a call whose publication budget passed before it wrote a
@@ -1997,4 +1924,109 @@ async fn a_member_entry_past_its_publication_budget_writes_nothing() {
         .expect_err("a call past its budget is refused");
     assert_matches!(error, CoreError::MetadataPublicationBudgetExceeded { .. });
     assert_eq!(store.take(), [], "no request for the member entry");
+}
+
+/// Checks that a fork from a user snapshot made an hour before the fork,
+/// which stopped before its active manifest, is finished by the same request
+/// a day later, while the snapshot lives.
+#[tokio::test]
+async fn a_stopped_fork_from_an_older_named_snapshot_is_finished_later() {
+    const HOUR_MS: u64 = 60 * 60 * 1_000;
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let (source, target) = source_and_target();
+    let fixture = NamespaceFixture::new(&store, &source, &context());
+    fixture.create().await.expect("create the source");
+    let snapshot = fixture
+        .engine()
+        .create_snapshot(
+            &crate::test_support::administrator(&fixture.engine()),
+            Some("older".to_owned()),
+            None,
+            fixture.folded_manifest().await.expect("fold the source"),
+        )
+        .await
+        .expect("a user snapshot without an expiry");
+    let refusing = FailStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::exact(metadata_manifest_object(&target, &ManifestNo(2))),
+        OperationSelector::PutCreateIfAbsent,
+        InjectedError::PermissionDenied("refused".to_owned()),
+    );
+    refusing.fail_next(1);
+    let started = crate::test_support::writer_at("writer", context().now_ms + HOUR_MS);
+    fork_snapshot(
+        &fixture_with_timer(&refusing, &source, &started, Arc::new(ManualClock::new(0))),
+        &target,
+        &snapshot.snapshot_id,
+    )
+    .await
+    .expect_err("the fork stops before its active manifest");
+    let later = crate::test_support::writer_at("writer", context().now_ms + 25 * HOUR_MS);
+    let finished = fork_snapshot(
+        &fixture_with_timer(&store, &source, &later, Arc::new(ManualClock::new(0))),
+        &target,
+        &snapshot.snapshot_id,
+    )
+    .await
+    .expect("the fork finishes");
+    assert_eq!(finished.namespace_id, target);
+}
+
+/// A fork can still be writing its snapshot when its source is deleted.
+/// Even an old snapshot must protect the manifest until that write finishes.
+#[tokio::test]
+async fn deleting_the_source_during_a_fork_keeps_the_forks_manifest() {
+    use crate::limits::GC_GRACE_WINDOW_MS;
+    use crate::test_support::{
+        administrator, half_done_fork, namespace_store, read_context, writer_at,
+    };
+    use loonfs_test_support::stores::MetadataMapStore;
+
+    let directory = tempdir().expect("directory");
+    let store = LocalFsStore::new(directory.path()).expect("store");
+    let (source, target) = source_and_target();
+    let (snapshot, manifest) = half_done_fork(&store, &source, &target, &context()).await;
+    let engine = NamespaceFixture::new(&store, &source, &context()).engine();
+    engine
+        .extend_snapshot(
+            &administrator(&engine),
+            &read_context(&store, &source).await,
+            &snapshot.snapshot_id,
+            context().now_ms + 2 * GC_GRACE_WINDOW_MS,
+        )
+        .await
+        .expect("extend the temporary snapshot");
+
+    let later = writer_at("writer", context().now_ms + GC_GRACE_WINDOW_MS + 1);
+    let basis = manifest.fork_basis.expect("fork basis");
+    let key = loonfs_objectstore::keys::snapshot_record(&source, &basis.source_snapshot_id);
+    let waiting = BlockingStore::new(
+        LocalFsStore::new(directory.path()).expect("store"),
+        KeyPredicate::exact(key),
+        OperationSelector::PutCreateIfAbsent,
+    );
+    let fixture = NamespaceFixture::new(&waiting, &source, &later);
+    let aged = MetadataMapStore::aged(&store, KeyPredicate::any());
+    let collect = || async {
+        namespace_store(&aged, &source)
+            .gc(&later.clock())
+            .await
+            .expect("collect the source")
+    };
+    waiting.block_next();
+    let (fork, ()) = tokio::join!(fork_head(&fixture, &target), async {
+        waiting.wait_until_blocked().await;
+        let engine = NamespaceFixture::new(&store, &source, &later).engine();
+        engine
+            .delete_namespace(&administrator(&engine), Default::default())
+            .await
+            .expect("delete the source");
+        // One collection could remove the snapshot, the next its manifest.
+        collect().await;
+        collect().await;
+        waiting.release();
+    });
+    assert_matches!(fork, Err(CoreError::NamespaceDeleted { .. }));
+    collect().await;
 }

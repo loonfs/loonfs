@@ -46,12 +46,16 @@ async fn live_grandchild_keeps_deleted_ancestors_until_retirement_runs_leaf_firs
                 .fork_namespace(
                     &crate::test_support::administrator(&fixture.engine()),
                     fixture
-                        .engine()
-                        .find_fork_target(namespace_id)
+                        .fork_head(
+                            fixture
+                                .engine()
+                                .find_fork_target(namespace_id)
+                                .await
+                                .expect("find the fork target"),
+                        )
                         .await
-                        .expect("find the fork target"),
+                        .expect("snapshot the head"),
                     &loonfs_test_support::test_actor(),
-                    fixture.fold_before_fork().await.expect("fold the WAL tail"),
                 )
                 .await
                 .expect("fork");

@@ -292,20 +292,19 @@ async fn an_append_in_a_fork_to_an_inherited_file_reports_its_offset() {
     let forked = engine
         .fork_namespace(
             &loonfs_core::test_support::administrator(&engine),
-            engine
-                .find_fork_target(&fork)
-                .await
-                .expect("find the fork target"),
-            &loonfs_test_support::test_actor(),
             namespace_fixture(&store, &source, &context)
-                .fold_before_fork()
+                .fork_head(
+                    engine
+                        .find_fork_target(&fork)
+                        .await
+                        .expect("find the fork target"),
+                )
                 .await
-                .expect("fold the WAL tail"),
+                .expect("snapshot the head"),
+            &loonfs_test_support::test_actor(),
         )
         .await
-        .expect("fork")
-        .created()
-        .expect("a fork of a tail with no old commit");
+        .expect("fork");
     submit_operation(
         &store,
         &fork,

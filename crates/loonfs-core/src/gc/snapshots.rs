@@ -67,10 +67,12 @@ pub(super) fn sweep_snapshot_record(
     if let SnapshotOwner::Fork { .. } = record.owner {
         return Decision::retain(RetainedReason::SnapshotNotDeletable, None, now_ms);
     }
+    // A fork that started before namespace deletion can still need an old
+    // snapshot. Wait for the namespace's grace period before using its age.
     let reclaimable = [
         record.owner.expires_at_ms(),
         record.owner.deleted_at_ms(),
-        status.is_deleted().then_some(record.created_at_ms),
+        matches!(status, RetirementStatus::PastDeadline).then_some(record.created_at_ms),
     ]
     .into_iter()
     .flatten()

@@ -186,7 +186,7 @@ pub mod control {
     pub use crate::manifest::NamespaceStatistics;
     pub use crate::namespace::boundary::{KeptBoundary, LoadedBoundary};
     pub use crate::namespace::control::{ensure_namespace_live, LoadedManifest};
-    pub use crate::namespace::fork::{ForkOutcome, ForkTarget};
+    pub use crate::namespace::fork::{ForkHead, ForkTarget, FreeTarget, InitializingTarget};
     pub use crate::namespace::read_anchor::{project_anchor_tail, NamespaceReadAnchor};
     pub use crate::namespace::state::NamespaceReadState;
     pub use crate::namespace::status::NamespaceStorageDiagnostics;
@@ -256,7 +256,7 @@ pub use pool_store::PoolStore;
 pub use segment::{MetadataFamilyGroup, MetadataRunPolicy};
 pub use snapshot::{
     ListSnapshotFilesOptions, SnapshotFile, SnapshotFilesPage, SnapshotFilesPageCursor,
-    SnapshotPageCursor, SnapshotRecordPageCursor,
+    SnapshotPageCursor, SnapshotRecordPageCursor, VerifiedSnapshot,
 };
 pub use upload::{
     DirectMultipartUploadTarget, DirectPutUploadTarget, MultipartPartTarget, MultipartPartTargets,

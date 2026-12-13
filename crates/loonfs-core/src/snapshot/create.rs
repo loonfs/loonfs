@@ -18,6 +18,36 @@ use loonfs_types::{Snapshot, SnapshotId};
 /// limit.
 const MAX_SNAPSHOT_NAME_CHARS: usize = 128;
 
+/// A user snapshot whose verification the call that holds it completed.
+///
+/// It holds the snapshot's record, and the newest manifest with the manifest
+/// boundary that the verification read after the record write (format spec,
+/// "Creating and verifying a snapshot"). Only the verification makes one, so
+/// a record and a manifest that another call read can't be paired.
+#[derive(Clone, Debug)]
+pub struct VerifiedSnapshot {
+    record: SnapshotPayload,
+    verified: Held<LoadedManifest>,
+}
+
+impl VerifiedSnapshot {
+    /// Returns the snapshot as the API returns it.
+    pub fn snapshot(&self) -> Snapshot {
+        super::snapshot_summary(self.record.clone())
+    }
+
+    /// Returns the snapshot's record.
+    pub fn record(&self) -> &SnapshotPayload {
+        &self.record
+    }
+
+    /// Returns the newest manifest with the manifest boundary that the
+    /// verification read.
+    pub fn verified(&self) -> &Held<LoadedManifest> {
+        &self.verified
+    }
+}
+
 impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// Creates a snapshot of `basis`, the manifest that the caller's fold of
     /// the WAL tail published or found current, with the manifest boundary
@@ -38,14 +68,27 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         expires_at_ms: Option<u64>,
         basis: Held<LoadedManifest>,
     ) -> Result<Snapshot> {
+        self.create_verified_snapshot_for(administrator, name, expires_at_ms, basis)
+            .await
+            .map(|created| created.snapshot())
+    }
+
+    /// Creates a snapshot as [`Self::create_snapshot`] does, with the same
+    /// proof, and returns it as [`Self::create_verified_snapshot`] does.
+    pub async fn create_verified_snapshot_for(
+        &self,
+        administrator: &Administrator,
+        name: Option<String>,
+        expires_at_ms: Option<u64>,
+        basis: Held<LoadedManifest>,
+    ) -> Result<VerifiedSnapshot> {
         administrator.assert_for(&self.namespace.namespace_id);
         self.create_verified_snapshot(name, expires_at_ms, basis)
             .await
-            .map(|(record, _)| super::snapshot_summary(record))
     }
 
-    /// Creates a snapshot as [`Self::create_snapshot`] does, and returns the
-    /// record beside the newest manifest and the manifest boundary that the
+    /// Creates a snapshot as [`Self::create_snapshot`] does, and returns it
+    /// with the newest manifest and the manifest boundary that its
     /// verification read.
     ///
     /// A merge calls this function to snapshot its fork, so the function
@@ -61,7 +104,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         name: Option<String>,
         expires_at_ms: Option<u64>,
         basis: Held<LoadedManifest>,
-    ) -> Result<(SnapshotPayload, Held<LoadedManifest>)> {
+    ) -> Result<VerifiedSnapshot> {
         self.namespace
             .create_verified_snapshot_record(
                 name,
@@ -109,7 +152,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
                 &self.namespace.start_clock(),
             )
             .await
-            .map(|(record, _)| record)
+            .map(|created| created.record)
     }
 }
 
@@ -145,6 +188,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             clock,
         )
         .await
+        .map(|created| (created.record, created.verified))
     }
 
     /// Creates a verified user snapshot of `manifest`, with the label `name`
@@ -156,9 +200,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// read it (format spec, "Creating and verifying a snapshot"). The call
     /// returns `store_contention` when the manifest stopped being current before
     /// the snapshot's verification, so the caller can read a fresh basis and
-    /// take a snapshot again. Returns the snapshot record, and the newest
-    /// manifest with the manifest boundary that the verification read,
-    /// checked at the start of `clock`. A call that fails after it starts
+    /// take a snapshot again. Returns the snapshot with the newest manifest
+    /// and the manifest boundary that the verification read, checked at the
+    /// start of `clock`. A call that fails after it starts
     /// writing the record leaves the record deleted at its key (see
     /// `delete_failed_snapshot`).
     pub(crate) async fn create_verified_snapshot_record(
@@ -168,7 +212,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
         manifest: &LoadedManifest,
         kept: KeptBoundary,
         clock: &OperationClock,
-    ) -> Result<(SnapshotPayload, Held<LoadedManifest>)> {
+    ) -> Result<VerifiedSnapshot> {
         validate_snapshot_request(name.as_deref(), expires_at_ms)?;
         let record = self.new_snapshot_record(
             SnapshotOwner::User {
@@ -186,7 +230,9 @@ impl<S: ObjectStore> NamespaceStore<S> {
         }
         .await;
         let error = match verification {
-            Ok(SnapshotBasisVerification::Verified(basis)) => return Ok((record, basis)),
+            Ok(SnapshotBasisVerification::Verified(verified)) => {
+                return Ok(VerifiedSnapshot { record, verified })
+            }
             Ok(SnapshotBasisVerification::Invalid) => manifest_replaced(),
             // Only the record's write returns this error, and only when the
             // budget was spent before its first put, so a call that returns

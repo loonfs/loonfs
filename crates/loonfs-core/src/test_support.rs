@@ -1065,17 +1065,34 @@ impl<S: ObjectStore + Clone> NamespaceFixture<S> {
         Ok(self.session().await.fold().await?.current)
     }
 
-    /// Folds the WAL tail of the namespace, a fork's source, through the
-    /// fixture's writer session, and returns no writer position for the
-    /// fork.
-    ///
-    /// The fork's discovery then finds the folded manifest and no WAL tail, so
-    /// the fork has no manifest 2.
-    pub async fn fold_before_fork(
+    /// Returns the fork of the namespace's head into `target`, as the
+    /// runtime builds it. For a free target, it folds the WAL tail of the
+    /// namespace, a fork's source, through the fixture's writer session, and
+    /// takes the verified temporary snapshot of the folded manifest that the
+    /// fork is built from. The snapshot expires `OPERATION_SNAPSHOT_TTL_MS`
+    /// after the call starts, before the fold, as the runtime's snapshot
+    /// does. For an initializing target, it takes no snapshot.
+    pub async fn fork_head(
         &self,
-    ) -> crate::Result<Option<crate::commit::publish_view::WriterPosition>> {
-        self.folded_manifest().await?;
-        Ok(None)
+        target: crate::control::ForkTarget,
+    ) -> crate::Result<crate::control::ForkHead> {
+        let target = match target {
+            crate::control::ForkTarget::Free(target) => target,
+            crate::control::ForkTarget::Initializing(target) => {
+                return Ok(crate::control::ForkHead::Finish(target))
+            }
+        };
+        let expires_at_ms = self
+            .namespace
+            .start_clock()
+            .request_at_ms()
+            .saturating_add(crate::limits::OPERATION_SNAPSHOT_TTL_MS);
+        let folded = self.folded_manifest().await?;
+        let snapshot = self
+            .engine()
+            .create_verified_snapshot(None, Some(expires_at_ms), folded)
+            .await?;
+        Ok(crate::control::ForkHead::Start { target, snapshot })
     }
 
     /// Runs one metadata compaction unit planned from the position of the

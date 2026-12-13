@@ -5,7 +5,6 @@ use loonfs::{
     ErrorCode, LoonFs, MaintainMetadataOptions, MaintenanceCancellation, Namespace,
     RetentionWindow, SharedObjectStore, Writable, GC_GRACE_WINDOW_MS,
 };
-use loonfs_core::limits::MAX_TAIL_COMMIT_AGE_MS;
 use loonfs_objectstore::keys::metadata_manifest_prefix;
 use loonfs_test_support::clock::{bounded, ManualClock};
 use loonfs_test_support::ids::{namespace_id, writer_id};
@@ -481,8 +480,8 @@ async fn an_advance_whose_floor_manifest_put_follows_a_deletion_is_fenced() {
     gated.a.shutdown().await.expect("shutdown a");
 }
 
-/// Checks that a fork of a namespace whose tail is too old to fork without
-/// a fold returns the refusal of this runtime's session of the source when
+/// Checks that a fork of a namespace whose tail has a commit returns the
+/// refusal of this runtime's session of the source when
 /// that session is closed and still ending, or fenced: `writer_session_closed`
 /// or `writer_fenced`. The fork doesn't wait for the session to end, it
 /// writes nothing, and it doesn't claim the source back, so the runtime that
@@ -527,7 +526,6 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
         } else {
             assert_waits(&mut close, "the close").await;
         }
-        gated.clock.advance_ms(MAX_TAIL_COMMIT_AGE_MS + 1);
         let fork_id = namespace_id(&format!("{name}-fork"));
         let refusal = if fenced {
             ErrorCode::WriterFenced
@@ -558,6 +556,47 @@ async fn a_fork_returns_the_refusal_of_its_sources_closed_or_fenced_session() {
         b.shutdown().await.expect("shutdown b");
         gated.a.shutdown().await.expect("shutdown a");
     }
+}
+
+/// Checks that a fork of a source that another runtime claimed after this
+/// runtime's session committed, with nothing in this runtime that knows of
+/// the claim yet, finds the replacement through the session's position: the
+/// fork's fold of the session's commit loses its manifest put and returns
+/// `writer_fenced`, the fork writes no manifest of the target, and the other
+/// runtime is still the source's writer.
+#[tokio::test]
+async fn a_fork_finds_its_sources_replaced_writer_through_the_sessions_position() {
+    let gated = gated("replaced-source", metadata_manifest_prefix).await;
+    let b = clocked_runtime(&gated.store, &gated.clock, "replaced-source-b").await;
+    let on_b = b
+        .open_namespace(&gated.namespace_id)
+        .await
+        .expect("open on b");
+    on_b.put_file("/b", b"b")
+        .await
+        .expect("b claims with a commit");
+    let fork_id = namespace_id("replaced-source-fork");
+    let error = gated
+        .a
+        .fork_namespace(&gated.namespace_id, &fork_id)
+        .await
+        .expect_err("the fork's fold finds b's claim");
+    assert_eq!(error.code(), ErrorCode::WriterFenced, "{error:?}");
+    assert_eq!(
+        loonfs_objectstore::ObjectStoreExtension::list_prefix(
+            gated.store.as_ref(),
+            &metadata_manifest_prefix(&fork_id),
+        )
+        .await
+        .expect("list"),
+        Vec::<String>::new(),
+        "the fork published no manifest"
+    );
+    on_b.put_file("/d", b"d")
+        .await
+        .expect("b is still the writer");
+    b.shutdown().await.expect("shutdown b");
+    gated.a.shutdown().await.expect("shutdown a");
 }
 
 /// Checks that a window change that changes nothing, on a session that

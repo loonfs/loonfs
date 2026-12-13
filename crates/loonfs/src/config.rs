@@ -294,9 +294,9 @@ impl RuntimeConfig {
                 });
             }
         }
-        // A fork or a merge claims the namespace to fold its tail once a commit
-        // in the tail is older than the bound, so the fold age has to be below
-        // that age. Otherwise a live writer's own folds would always come
+        // A merge claims its fork to fold the fork's tail once a commit in the
+        // tail is older than the bound, so the fold age has to be below that
+        // age. Otherwise a live writer's own folds would always come
         // after that claim.
         if self.fold_age_ms.get() >= MAX_TAIL_COMMIT_AGE_MS {
             return Err(ConfigFieldError::Invalid {
