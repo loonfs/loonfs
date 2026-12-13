@@ -2004,7 +2004,8 @@ async fn a_read_whose_position_check_never_confirms_returns_store_contention() {
             if OperationSelector::List.matches(operation.kind()) {
                 listed.store(true, Ordering::SeqCst);
             }
-            OperationSelector::Head.matches(operation.kind()) && !listed.swap(false, Ordering::SeqCst)
+            OperationSelector::Head.matches(operation.kind())
+                && !listed.swap(false, Ordering::SeqCst)
         },
     ));
     let recorder = Arc::new(DefaultMetricsRecorder::new());
