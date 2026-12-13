@@ -244,7 +244,8 @@ pub use manifest::{
     VerifiedExtensionBuild,
 };
 pub use merge::{
-    MergeAllowance, MergePlan, MergeRequest, MergeReservation, ReplayPlan, MERGE_COMMITS_PAGE_BYTES,
+    MergeAllowance, MergePlan, MergeRequest, MergeReservation, MergeRoute, ReplayPlan,
+    MERGE_COMMITS_PAGE_BYTES,
 };
 pub use namespace::store::NamespaceStore;
 pub use path::read::{

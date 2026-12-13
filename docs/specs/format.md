@@ -723,8 +723,9 @@ Every WAL commit and `commits` row stores a `semantic_commit_fingerprint` hashin
 
 Each `commit_receipts` row maps `commit_id` to `committed_seq`, pointing into `commits` (compacted together with `merges` in one family group). While a receipt is retained:
 
-- Same `commit_id` + equal fingerprint replays the original `Commit` from the `commits` row without re-running mutations, re-evaluating preconditions, or re-uploading inline content (even across restarts, different servers, or at the WAL write-stop threshold).
+- Same `commit_id` + equal fingerprint, from a request on the route that committed it (for a merge or a replay commit, `POST /merges` or `POST /replays`), replays the original `Commit` from the `commits` row without re-running mutations, re-evaluating preconditions, or re-uploading inline content (even across restarts, different servers, or at the WAL write-stop threshold).
 - Same `commit_id` + different fingerprint returns `commit_id_reuse_conflict`.
+- The fingerprint's encoding doesn't record a merge's or a replay commit's route, so a request on the other route returns `commit_id_reuse_conflict` even when its fingerprint is equal.
 - Inline and appended content are fingerprinted by raw bytes (retrying identical inline bytes replays even if a new content ID is assigned).
 
 Receipt lookups use the publisher's current projection. Once compaction drops a receipt below `retention_floor_seq`, reusing that `commit_id` executes as a new commit. Callers MUST NOT rely on uncompacted receipts below the floor. Keeping old file revisions does not require keeping commit receipts.

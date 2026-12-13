@@ -7,7 +7,7 @@ use crate::common::{default_writer, namespace_engine, namespace_fixture, read_co
 use loonfs_core::publish::RecordedCommit;
 use loonfs_core::test_support::{administrator_of, namespace_store, NamespaceFixture, WriterAt};
 use loonfs_core::{
-    CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, RuntimeReadContext,
+    CoreError, MergeAllowance, MergeBound, MergePlan, MergeRequest, MergeRoute, RuntimeReadContext,
 };
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_test_support::ids::namespace_id;
@@ -170,7 +170,10 @@ impl Family {
         let rebase = namespace_engine(&self.store, &self.rebase, &self.writer);
         let fork = namespace_engine(&self.store, &self.fork, &self.writer);
         let rebase_context = read_context(&self.store, &self.rebase).await;
-        if let Some(replay) = rebase.find_merge(&rebase_context, &request).await? {
+        if let Some(replay) = rebase
+            .find_merge(&rebase_context, &request, MergeRoute::Replay)
+            .await?
+        {
             return Ok(replay.into());
         }
         rebase

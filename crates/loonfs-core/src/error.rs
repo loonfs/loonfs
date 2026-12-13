@@ -178,8 +178,9 @@ pub enum CoreError {
     CommitIdReuseConflict {
         commit_id: String,
         /// Sequence and fingerprint of the commit that already used this ID,
-        /// from its durable receipt. The fingerprint lets a retry verify that
-        /// it represents the same request.
+        /// from its durable receipt. A merge and a replay can have the
+        /// same fingerprint because it doesn't include the route. Reusing
+        /// the ID on the other route still returns a conflict.
         committed: CommittedReceipt,
     },
     /// A merge doesn't start where the previous merge from its fork stopped,

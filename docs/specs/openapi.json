@@ -12130,7 +12130,7 @@
                 }
               }
             },
-            "description": "Merge conflict, range conflict, or history below a retention floor",
+            "description": "Merge conflict, range conflict, commit ID reuse, or history below a retention floor",
             "headers": {
               "x-request-id": {
                 "$ref": "#/components/headers/RequestId"
@@ -12603,7 +12603,7 @@
                 }
               }
             },
-            "description": "Range conflict, or history below a retention floor",
+            "description": "Range conflict, commit ID reuse, or history below a retention floor",
             "headers": {
               "x-request-id": {
                 "$ref": "#/components/headers/RequestId"

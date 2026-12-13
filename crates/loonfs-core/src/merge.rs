@@ -16,7 +16,9 @@ mod state;
 mod targets;
 
 use crate::authorize::Authorizer;
-use crate::commit::candidates::{commit_response_from_receipt, receipt_commit, RequestKind};
+use crate::commit::candidates::{
+    commit_id_reuse_conflict, commit_response_from_receipt, receipt_commit, RequestKind,
+};
 use crate::commit::engine::{CommitCandidate, RecordedCommit};
 use crate::engine::{NamespaceEngine, RuntimeReadContext};
 use crate::error::{CoreError, HistoryPosition, MergeBound, Result};
@@ -62,6 +64,32 @@ pub struct MergeRequest {
     pub actor_id: ActorId,
     /// An optional annotation, which is part of the merge's identity.
     pub message: Option<String>,
+}
+
+/// The route that commits a fork's work into a namespace.
+///
+/// The pair of the namespace and the fork decides the route, through the
+/// namespace's fork basis, which never changes. A rebase's new fork takes
+/// replay commits of the fork that its basis records as `rebased_from`, and
+/// every namespace, a rebase's new fork included, takes merges of its own
+/// forks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeRoute {
+    /// A merge of a fork into the namespace that it was forked from.
+    Merge,
+    /// A rebase's replay commit of a fork into the rebase's new fork.
+    Replay,
+}
+
+impl MergeRoute {
+    /// Returns the route of `fork`'s work into the namespace whose head is
+    /// `head`.
+    fn of(head: &NamespaceReadState, fork: &NamespaceId) -> Self {
+        match rebase_basis(head, fork) {
+            Some(_) => MergeRoute::Replay,
+            None => MergeRoute::Merge,
+        }
+    }
 }
 
 /// The publisher's merge allowance, which limits the estimated peak memory of
@@ -208,12 +236,16 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
     /// up the receipt first returns the original commit instead. A commit
     /// under the ID that isn't the same merge, or that applied another range
     /// than the request's `through_seq`, returns `commit_id_reuse_conflict`.
+    /// So does a commit when `route` isn't the route of this namespace and
+    /// the request's fork, because a merge's identity doesn't record its
+    /// route, and a request on the other route is another request.
     /// The caller plans the merge at the same `context`, so the receipt and
     /// the merge index come from one view.
     pub async fn find_merge(
         &self,
         context: &RuntimeReadContext,
         request: &MergeRequest,
+        route: MergeRoute,
     ) -> Result<Option<RecordedCommit>> {
         let view = self.namespace.load_metadata_view(context).await?;
         let metadata = view.metadata_view();
@@ -223,6 +255,9 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         // The request's identity takes its range from the merge that the
         // receipt names, because the merge index has moved past that range.
         let commit = receipt_commit(metadata, &receipt).await?;
+        if MergeRoute::of(view.head(), &request.source_namespace_id) != route {
+            return Err(commit_id_reuse_conflict(&receipt, &commit));
+        }
         let committed = commit.merge.as_ref();
         let record = MergeRecord {
             source_namespace_id: request.source_namespace_id.clone(),
