@@ -51,7 +51,7 @@ pub(crate) fn ensure_manifest_reference_matches(
     reference_name: &str,
     reference: &ManifestRef,
     manifest: &NamespaceManifestEnvelope,
-) -> crate::error::Result<()> {
+) -> Result<(), ManifestLoadError> {
     let payload = &manifest.payload();
     let mismatch = if reference.owner_namespace_id != payload.namespace_id {
         Some((
@@ -83,10 +83,13 @@ pub(crate) fn ensure_manifest_reference_matches(
     let Some((field, referenced, actual)) = mismatch else {
         return Ok(());
     };
-    Err(CoreError::NamespaceCorrupt(format!(
-        "{reference_name} records manifest `{}` field `{field}` as `{referenced}`, but the manifest carries `{actual}`",
-        reference.manifest_no,
-    )))
+    Err(ManifestLoadError::ManifestReferenceMismatch {
+        reference_name: reference_name.to_owned(),
+        manifest_no: reference.manifest_no,
+        field,
+        referenced,
+        actual,
+    })
 }
 
 /// A verified basis with its identity, segments, and in-memory base rows.
@@ -202,9 +205,11 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// Loads `manifest`, a manifest of this namespace that a read keeps by
     /// reference with the manifest boundary `kept`, as
     /// [`Self::load_held_manifest`] does. When the store doesn't have the
-    /// manifest and the manifest is at or below the boundary, the call
-    /// returns `ManifestReplaced` from [`Self::ensure_manifest_current`], so
-    /// the read runs again from the newest manifest.
+    /// manifest, or has a different manifest at its number, and the manifest
+    /// is at or below the boundary, the call returns `ManifestReplaced` from
+    /// [`Self::ensure_manifest_current`]. An ordinary read then runs again
+    /// from the newest manifest, and a read through a pinned read view
+    /// returns the error.
     pub(crate) async fn load_live_manifest(
         &self,
         manifest: &ManifestRef,
@@ -227,6 +232,12 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// boundary `kept`, through the segment cache, or returns `None` when the
     /// store doesn't have the manifest and the manifest is at or below the
     /// boundary, so that the holder finds the newest manifest from the start.
+    ///
+    /// The store doesn't have the manifest when its number is empty, or when
+    /// a different manifest is stored at that number. A different
+    /// manifest is stored there only after a collection emptied the number,
+    /// by a put from a writer whose basis was older or a put that the
+    /// provider applied late, so the number is at or below the boundary.
     ///
     /// A manifest in the segment cache is loaded without a request, and any
     /// other manifest is read from the store. Neither load checks whether a
@@ -252,6 +263,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             Err(CoreError::MetadataProjection(
                 MetadataProjectionLoadError::ManifestLoad(
                     ManifestLoadError::MissingManifest { .. }
+                        | ManifestLoadError::ManifestReferenceMismatch { .. }
                 )
             ))
         ) && !self.above_boundary(manifest.manifest_no, kept).await?.0
@@ -445,8 +457,15 @@ pub(crate) async fn load_decoded_manifest<S: ObjectStore + ?Sized>(
     manifest_no: &ManifestNo,
 ) -> Result<DecodedManifest, ManifestLoadError> {
     let manifest_key = metadata_manifest_object(namespace_id, manifest_no);
-    // Manifests are immutable per object key, so the decoded and validated
-    // envelope is cacheable forever under that key.
+    // The bytes at a manifest's key change only after a collection deletes
+    // the manifest, at or below the boundary, and a put that was lost writes
+    // other bytes at the emptied number. So a cached manifest can differ from
+    // the store's only at or below the boundary. A load by reference checks
+    // the cached manifest against the reference, so a cached manifest that
+    // matches is the manifest that the reference identifies. Discovery, the
+    // probe for a newer manifest, and the read-back of a put load by number
+    // and then read the boundary, so none of them takes a manifest at or
+    // below the boundary as the current one.
     let fetch = || async {
         let (manifest, manifest_bytes) =
             load_namespace_manifest_envelope_if_present(store, namespace_id, manifest_no)

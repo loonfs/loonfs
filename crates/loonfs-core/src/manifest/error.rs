@@ -33,6 +33,16 @@ pub enum ManifestLoadError {
         expected: ManifestNo,
         actual: ManifestNo,
     },
+    #[error(
+        "{reference_name} records manifest `{manifest_no}` field `{field}` as `{referenced}`, but the manifest carries `{actual}`"
+    )]
+    ManifestReferenceMismatch {
+        reference_name: String,
+        manifest_no: ManifestNo,
+        field: &'static str,
+        referenced: String,
+        actual: String,
+    },
     #[error("namespace manifest `{object_key}` is missing row family `{family:?}`")]
     MissingRowFamily {
         object_key: String,
@@ -93,6 +103,7 @@ impl ManifestLoadError {
             | Self::ManifestCodec { .. }
             | Self::ManifestNamespaceMismatch { .. }
             | Self::ManifestNoMismatch { .. }
+            | Self::ManifestReferenceMismatch { .. }
             | Self::MissingRowFamily { .. }
             | Self::DuplicateRowFamily { .. }
             | Self::RunManifestMismatch { .. }
