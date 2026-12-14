@@ -12,13 +12,15 @@ use loonfs::{
     Writable,
 };
 use loonfs_grep::entry::grep_extension_name;
-use loonfs_grep::{GramIndexBuildPolicy, GrepBuildOutcome, GrepError, NamespaceReads};
+use loonfs_grep::{
+    GramIndexBuildPolicy, GrepBuildOutcome, GrepError, GrepReorganizeOutcome, NamespaceReads,
+};
 use loonfs_objectstore::keys::extension_segment_object_key;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStore;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::nonzero_usize;
-use loonfs_types::{AbsolutePath, ErrorCode, FileContent};
+use loonfs_types::{AbsolutePath, CommitSeq, ErrorCode, FileContent};
 use std::assert_matches;
 use std::sync::Arc;
 
@@ -265,55 +267,148 @@ async fn a_query_whose_current_manifest_lists_a_missing_index_segment_is_corrupt
     );
 }
 
+/// A namespace whose files have one uploaded content value, with grep
+/// enabled and built through every file, for a run of steps whose basis a
+/// disable replaces.
+struct IndexedNamespace {
+    _directory: tempfile::TempDir,
+    store: SharedObjectStore,
+    namespace_id: NamespaceId,
+    writer: LoonFs<Writable>,
+    namespace: Namespace<Writable>,
+    content: PreparedContent,
+    host: GrepHost,
+}
+
+impl IndexedNamespace {
+    /// Commits `/file-0.txt` and enables grep, and then commits each later
+    /// file and builds it with a run of its own, so the index has one run
+    /// for each of the `files` files.
+    async fn new(name: &str, files: usize) -> Self {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let store: SharedObjectStore =
+            Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+        let namespace_id = NamespaceId::parse(name).expect("namespace");
+        let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
+        let content = namespace
+            .prepare_content(&uploaded_text())
+            .await
+            .expect("prepare the content");
+        let host = GrepHost::new(&store).await;
+        let indexed = Self {
+            _directory: directory,
+            store,
+            namespace_id,
+            writer,
+            namespace,
+            content,
+            host,
+        };
+        for index in 0..files {
+            let head_seq = indexed.put(&format!("/file-{index}.txt")).await;
+            if index == 0 {
+                indexed
+                    .host
+                    .enable_grep_index(&indexed.namespace_id)
+                    .await
+                    .expect("enable grep");
+            } else {
+                indexed
+                    .host
+                    .catch_up_grep_index(&indexed.namespace_id, head_seq)
+                    .await
+                    .expect("build the file");
+            }
+        }
+        indexed
+    }
+
+    /// Commits a file at `path` with the namespace's one content value, and
+    /// returns the commit's sequence.
+    async fn put(&self, path: &str) -> CommitSeq {
+        let committed_seq = put_prepared(&self.namespace, path, &self.content).await;
+        self.writer.drain().await.expect("drain");
+        committed_seq
+    }
+
+    /// Disables grep through the namespace's writer session, and collects
+    /// the namespace one grace window later, which deletes the index
+    /// segments that the disable stopped listing.
+    async fn disable_and_collect(&self) {
+        self.host
+            .disable_grep_index(&self.namespace_id)
+            .await
+            .expect("disable grep");
+        let gc = loonfs::test_support::maintenance_past_the_grace_window(self.store.clone())
+            .await
+            .gc(&self.namespace_id)
+            .await
+            .expect("collect");
+        assert!(gc.deleted.extension_segments > 0, "{gc:?}");
+    }
+}
+
 /// Checks that a build step whose run started from a manifest that a disable
 /// replaced, and whose index segments a collection then deleted, returns
-/// `manifest_replaced` and not `index_corrupt`.
+/// `manifest_replaced` and not `index_corrupt`, and that the run's next step
+/// plans from the session's position, where grep is disabled.
 ///
 /// The run's first step loads the run's basis and finds the index up to
 /// date. The run keeps that basis until it publishes, so its next step reads
 /// the segments that the basis lists.
 #[tokio::test]
 async fn a_build_step_whose_basis_a_disable_replaced_returns_manifest_replaced() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-    let namespace_id = NamespaceId::parse("grep-step-replaced-basis").expect("namespace");
-    let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
-    let content = namespace
-        .prepare_content(&uploaded_text())
-        .await
-        .expect("prepare the content");
-    put_prepared(&namespace, "/first.txt", &content).await;
-    writer.drain().await.expect("drain");
-    let host = GrepHost::new(&store).await;
-    host.enable_grep_index(&namespace_id)
-        .await
-        .expect("enable grep");
-    assert!(!current_index_segment_keys(&store, &namespace_id)
-        .await
-        .is_empty());
-
-    let mut steps = host.steps_of(&namespace_id, u64::MAX).await;
+    let indexed = IndexedNamespace::new("grep-step-replaced-basis", 1).await;
+    let mut steps = indexed.host.steps_of(&indexed.namespace_id, u64::MAX).await;
     let first = steps
         .build_step(GramIndexBuildPolicy::default())
         .await
         .expect("the first step loads the basis");
     assert_matches!(first, GrepBuildOutcome::UpToDate { .. });
-    host.disable_grep_index(&namespace_id)
-        .await
-        .expect("disable grep");
-    let gc = loonfs::test_support::maintenance_past_the_grace_window(store.clone())
-        .await
-        .gc(&namespace_id)
-        .await
-        .expect("collect");
-    assert!(gc.deleted.extension_segments > 0, "{gc:?}");
+    indexed.disable_and_collect().await;
 
-    // The second file has the first file's content value, so the step looks
+    // The new file has the indexed file's content value, so the step looks
     // up a value that the deleted segments list.
-    put_prepared(&namespace, "/second.txt", &content).await;
-    writer.drain().await.expect("drain");
+    indexed.put("/copy.txt").await;
     let error = steps
         .build_step(GramIndexBuildPolicy::default())
+        .await
+        .expect_err("the step reads a deleted segment of a replaced basis");
+    assert_matches!(
+        error,
+        GrepError::Runtime(loonfs::Error::Core(CoreError::ManifestReplaced { .. }))
+    );
+    let next = steps
+        .build_step(GramIndexBuildPolicy::default())
+        .await
+        .expect("the next step plans from the session's position");
+    assert_matches!(next, GrepBuildOutcome::NotEnabled);
+}
+
+/// Checks that a reorganize step whose run started from a manifest that a
+/// disable replaced, and whose index segments a collection then deleted,
+/// returns `manifest_replaced` and not `index_corrupt`.
+///
+/// The index has two runs, and the run's first step loads the basis with
+/// the default policy, under which no reorganization is due. The second step
+/// reorganizes at one run, so it reads the runs that the basis lists.
+#[tokio::test]
+async fn a_reorganize_step_whose_basis_a_disable_replaced_returns_manifest_replaced() {
+    let indexed = IndexedNamespace::new("grep-reorganize-replaced-basis", 2).await;
+    let mut steps = indexed.host.steps_of(&indexed.namespace_id, u64::MAX).await;
+    let first = steps
+        .reorganize_step(GramIndexBuildPolicy::default())
+        .await
+        .expect("the first step loads the basis");
+    assert_matches!(first, GrepReorganizeOutcome::NotNeeded { runs: 2 });
+    indexed.disable_and_collect().await;
+
+    let policy = GramIndexBuildPolicy {
+        max_runs: nonzero_usize(1),
+        ..GramIndexBuildPolicy::default()
+    };
+    let error = steps
+        .reorganize_step(policy)
         .await
         .expect_err("the step reads a deleted segment of a replaced basis");
     assert_matches!(
@@ -326,30 +421,17 @@ async fn a_build_step_whose_basis_a_disable_replaced_returns_manifest_replaced()
 /// entry lists a missing index segment, returns `index_corrupt`.
 #[tokio::test]
 async fn a_build_step_whose_current_basis_lists_a_missing_index_segment_is_corrupt() {
-    let directory = tempfile::tempdir().expect("tempdir");
-    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
-    let namespace_id = NamespaceId::parse("grep-step-missing-segment").expect("namespace");
-    let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
-    let content = namespace
-        .prepare_content(&uploaded_text())
-        .await
-        .expect("prepare the content");
-    put_prepared(&namespace, "/first.txt", &content).await;
-    writer.drain().await.expect("drain");
-    let host = GrepHost::new(&store).await;
-    host.enable_grep_index(&namespace_id)
-        .await
-        .expect("enable grep");
-    let keys = current_index_segment_keys(&store, &namespace_id).await;
+    let indexed = IndexedNamespace::new("grep-step-missing-segment", 1).await;
+    let keys = current_index_segment_keys(&indexed.store, &indexed.namespace_id).await;
     assert!(!keys.is_empty(), "the index lists a segment");
     for key in &keys {
-        store.delete(key).await.expect("delete the segment");
+        indexed.store.delete(key).await.expect("delete the segment");
     }
 
-    put_prepared(&namespace, "/second.txt", &content).await;
-    writer.drain().await.expect("drain");
-    let error = host
-        .steps_of(&namespace_id, 0)
+    indexed.put("/copy.txt").await;
+    let error = indexed
+        .host
+        .steps_of(&indexed.namespace_id, 0)
         .await
         .build_step(GramIndexBuildPolicy::default())
         .await
@@ -367,7 +449,11 @@ fn uploaded_text() -> Vec<u8> {
 
 /// Commits a file at `path` whose content is `content`, so the files that
 /// one uploaded content is committed to share one content value.
-async fn put_prepared(namespace: &Namespace<Writable>, path: &str, content: &PreparedContent) {
+async fn put_prepared(
+    namespace: &Namespace<Writable>,
+    path: &str,
+    content: &PreparedContent,
+) -> CommitSeq {
     let operation = FilesystemOperation::PutFile {
         path: AbsolutePath::parse(path).expect("path"),
         content: FileContent::Ref(content.content_ref().clone()),
@@ -384,5 +470,6 @@ async fn put_prepared(namespace: &Namespace<Writable>, path: &str, content: &Pre
     namespace
         .commit_candidate(CommitCandidate::prepared(intent, vec![content.clone()]))
         .await
-        .expect(path);
+        .expect(path)
+        .committed_seq
 }

@@ -23,6 +23,8 @@ use loonfs_objectstore::ObjectStore;
 use loonfs_types::format::manifest::{ExtensionRunRef, ExtensionSegmentRef};
 use loonfs_types::{CommitSeq, ContentRef, InodeId, RevisionNo, MAX_PAGE_LIMIT};
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::pin::Pin;
 
 impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
     /// Runs one bounded backfill or incremental build unit, from the entry
@@ -37,10 +39,13 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
     /// missing from the store returns `manifest_replaced` or
     /// `index_corrupt`, as [`GrepSteps`] describes.
     pub async fn build_step(&mut self, policy: GramIndexBuildPolicy) -> Result<GrepBuildOutcome> {
-        // The step's future is boxed, because its nested reads are deeper
-        // than the compiler's recursion limit when it lays out a future
-        // that awaits the step, such as a builder's run.
-        let result = Box::pin(self.run_build_step(policy)).await;
+        // The step's future is boxed as a `Send` future, because its nested
+        // reads are deeper than the compiler's recursion limit when it lays
+        // out a future that awaits the step, such as a builder's run, or
+        // checks that a host's index call is `Send`.
+        let step: Pin<Box<dyn Future<Output = Result<GrepBuildOutcome>> + Send + '_>> =
+            Box::pin(self.run_build_step(policy));
+        let result = step.await;
         self.classify_index_result(result).await
     }
 

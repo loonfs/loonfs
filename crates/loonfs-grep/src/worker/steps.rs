@@ -10,7 +10,7 @@ use crate::entry::{
 };
 use crate::{GrepError, Result};
 use loonfs::engine::{ExtensionBasis, ExtensionBuild, InstallRefusal};
-use loonfs::{Build, InstallOutcome, Namespace, ReadOnly, Writable};
+use loonfs::{Build, CoreError, InstallOutcome, Namespace, ReadOnly, Writable};
 use loonfs_objectstore::ObjectStore;
 use loonfs_types::NamespaceId;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -240,6 +240,7 @@ fn invalid_entry(basis: &ExtensionBasis, error: GrepEntryError) -> GrepError {
 /// before it publishes leaves its segments to the collector. A step that
 /// finds a segment of the pending entry missing from the store returns
 /// `manifest_replaced` when a newer manifest replaced the change's basis, and
+/// drops the pending change as a refused install does. It returns
 /// `index_corrupt` when the basis is the current manifest.
 ///
 /// A builder's run (see [`GrepWorker::build`]) plans from a read-only handle
@@ -391,15 +392,26 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
     /// [`GrepError::classify_missing_segment`]), because the step read the
     /// segments that the basis's entry lists, and a collection can delete
     /// them once a newer manifest, such as a disable's, doesn't list them.
-    pub(super) async fn classify_index_result<T>(&self, result: Result<T>) -> Result<T> {
-        GrepError::classify_missing_segment(result, || {
+    ///
+    /// A step that returns `manifest_replaced` drops the pending change, as
+    /// a refused install does, so the run's next step plans from the
+    /// session's position instead of reading the same missing segments.
+    pub(super) async fn classify_index_result<T>(&mut self, result: Result<T>) -> Result<T> {
+        let result = GrepError::classify_missing_segment(result, || {
             let pending = self
                 .pending
                 .as_ref()
                 .expect("a step that read an index segment should have a pending change");
             self.namespace.ensure_basis_current(&pending.basis)
         })
-        .await
+        .await;
+        if let Err(GrepError::Runtime(loonfs::Error::Core(CoreError::ManifestReplaced {
+            ..
+        }))) = &result
+        {
+            self.pending = None;
+        }
+        result
     }
 
     /// Ends a step, publishing the pending change when `publish_interval_ms`

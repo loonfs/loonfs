@@ -33,8 +33,10 @@ use loonfs_types::{ExtensionSegmentId, RunNo};
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::pin::Pin;
 use std::sync::Arc;
 
 /// The size ratio within which a run joins a reorganization window.
@@ -84,10 +86,13 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
         &mut self,
         policy: GramIndexBuildPolicy,
     ) -> Result<GrepReorganizeOutcome> {
-        // The step's future is boxed, because its nested reads are deeper
-        // than the compiler's recursion limit when it lays out a future
-        // that awaits the step, such as a builder's run.
-        let result = Box::pin(self.run_reorganize_step(policy)).await;
+        // The step's future is boxed as a `Send` future, because its nested
+        // reads are deeper than the compiler's recursion limit when it lays
+        // out a future that awaits the step, such as a builder's run, or
+        // checks that a host's index call is `Send`.
+        let step: Pin<Box<dyn Future<Output = Result<GrepReorganizeOutcome>> + Send + '_>> =
+            Box::pin(self.run_reorganize_step(policy));
+        let result = step.await;
         self.classify_index_result(result).await
     }
 
