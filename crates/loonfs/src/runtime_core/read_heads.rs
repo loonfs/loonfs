@@ -182,16 +182,15 @@ impl RuntimeCore {
     /// does, and returns what `build` returns for the head's basis and, for a
     /// writer session's position, the position's WAL tail.
     ///
-    /// A read that finds no position and can't take the cached head as it is
-    /// loads the head under the namespace's head gate (see
-    /// [`Self::load_head_without_position`]), and starts again from the top
-    /// when a position appeared while it waited for the gate. Each start
-    /// again needs a turn of the session that put a position into the empty
-    /// slot and a drop of that position, so the read starts at most
-    /// `MAX_CONTENTION_ATTEMPTS` times and then returns `store_contention`.
-    /// A read whose check of a position didn't confirm the position returns
-    /// `store_contention` too (see [`CheckedPosition::Unconfirmed`]). So a
-    /// read never loads the head while a position is visible.
+    /// The read runs at most `MAX_CONTENTION_ATTEMPTS` rounds and then returns
+    /// `store_contention`. A round returns a confirmed position. A round
+    /// whose check didn't confirm the position starts the next round (see
+    /// [`CheckedPosition::Unconfirmed`]). A round that finds no position
+    /// returns the cached head when the read can take it as it is, and
+    /// otherwise loads the head under the namespace's head gate (see
+    /// [`Self::load_head_without_position`]), or starts the next round when a
+    /// position appeared while it waited for the gate. So a read never loads
+    /// the head while a position is visible.
     async fn with_current_head<T>(
         &self,
         namespace_id: &NamespaceId,
@@ -214,7 +213,7 @@ impl RuntimeCore {
                     self.inner.instruments.read_head(ReadHeadSource::Position);
                     return build(position.basis(), Some(Arc::clone(position.tail())));
                 }
-                CheckedPosition::Unconfirmed => return Err(position_contention(namespace_id)),
+                CheckedPosition::Unconfirmed => continue,
                 CheckedPosition::Absent => {}
             }
             if let Some(head) = self.eventual_head(namespace_id, max_staleness_ms) {
@@ -462,8 +461,7 @@ impl RuntimeCore {
     }
 }
 
-/// Returns the error of a read that found the position of the namespace's
-/// writer session unconfirmed, or found a position appear on every start:
+/// Returns the error of a read that settled on no head in any of its rounds:
 /// `store_contention`, which the caller can send again.
 fn position_contention(namespace_id: &NamespaceId) -> Error {
     CoreError::StoreContention {

@@ -636,6 +636,16 @@ impl NamespacePublisher {
     /// namespace deleted records the session's end (see
     /// [`Self::record_session_end`]). A publication of the lane records what
     /// it finds when it releases the lane (see [`Self::release_lane`]).
+    ///
+    /// Reads have one source at a time. Every release that stores a position
+    /// drops the namespace's cached head first, because the cached head can
+    /// be older than the position, such as a head cached before the open's
+    /// claim. While a position is visible nothing installs a cached head:
+    /// reads don't load (see [`HeadPositions::head_gate`]), and the end of a
+    /// position installs the position itself as it removes it (see
+    /// [`ReadPositionSlot::clear`]). So when the position goes away, such as
+    /// at a fence, a read that finds no position finds no head older than
+    /// the position either.
     pub(super) fn release_engine(
         &self,
         mut engine: tokio::sync::MutexGuard<'_, NamespaceCommitEngine<SharedObjectStore>>,
@@ -650,7 +660,12 @@ impl NamespacePublisher {
         }
         let position = self.read_position.prepare(engine.writer_position());
         match position {
-            Some(position) => self.read_position.store(position),
+            Some(position) => {
+                self.context
+                    .runtime_core
+                    .invalidate_namespace_read_cache(&self.namespace_id);
+                self.read_position.store(position);
+            }
             None => {
                 // When the slot had a position, the engine found a change it
                 // can't follow, such as another writer's claim, so the position

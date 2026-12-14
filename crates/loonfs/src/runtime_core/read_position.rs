@@ -67,11 +67,13 @@ pub(crate) enum CheckedPosition {
     /// the read's maximum staleness.
     Confirmed(Arc<WriterPosition>),
     /// The session has a position that its check didn't confirm, after the
-    /// session settled it on each check. A read returns `store_contention`
-    /// and loads nothing, because a load beside a visible position can return
-    /// a commit of the session that the position doesn't have yet, and a
-    /// later read from the position would return an older head. A unit of
-    /// the session runs once more (see `NamespacePublisher::confirms`).
+    /// session settled it on each check, or that it had again after the
+    /// check found none. A read loads nothing beside a visible position,
+    /// because the load can return a commit of the session that the position
+    /// doesn't have yet, and a later read from the position would return an
+    /// older head, so the read starts its next round (see
+    /// `RuntimeCore::with_current_head`). A unit of the session runs once
+    /// more (see `NamespacePublisher::confirms`).
     Unconfirmed,
 }
 

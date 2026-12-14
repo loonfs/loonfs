@@ -1979,7 +1979,10 @@ async fn a_window_change_and_an_extension_entry_during_a_commits_put_do_not_wait
 /// manifest, so the load's own HEAD finds no successor), and the next check
 /// finds a newer manifest again. A load of the namespace beside the
 /// position could return a commit that the position doesn't have yet, so
-/// the read loads nothing.
+/// the read loads nothing. Each of the read's `MAX_CONTENTION_ATTEMPTS`
+/// rounds waits for one check of the session, which checks the position up
+/// to `MAX_CONTENTION_ATTEMPTS` times, so the read returns after that many
+/// publications squared.
 #[tokio::test]
 async fn a_read_whose_position_check_never_confirms_returns_store_contention() {
     use loonfs_core::limits::MAX_CONTENTION_ATTEMPTS;
@@ -2042,7 +2045,10 @@ async fn a_read_whose_position_check_never_confirms_returns_store_contention() {
         .await
         .expect_err("no check confirms the position");
     assert_eq!(error.code(), ErrorCode::StoreContention);
-    assert_eq!(publishing.published(), MAX_CONTENTION_ATTEMPTS);
+    assert_eq!(
+        publishing.published(),
+        MAX_CONTENTION_ATTEMPTS * MAX_CONTENTION_ATTEMPTS
+    );
     assert_eq!(
         head_sources(&recorder),
         sources,

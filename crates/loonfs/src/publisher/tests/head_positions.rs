@@ -268,6 +268,56 @@ async fn a_session_without_a_position_stores_one_at_its_next_commit() {
     writer.shutdown().await.expect("shutdown");
 }
 
+/// Checks that a turn of the engine that stores a position drops the
+/// namespace's cached head first, so reads have one source at a time.
+///
+/// The test puts back a cached head older than the position, as a head
+/// cached before the open's claim is while the claim's engine release has
+/// stored its position and its lane release hasn't run yet. A fence that
+/// removes the position at that moment would otherwise leave an `eventual`
+/// read the older head with no request.
+#[tokio::test]
+async fn a_turn_that_stores_a_position_drops_an_older_cached_head() {
+    let store: SharedStore = Arc::new(loonfs_test_support::stores::MemoryStore::new(
+        loonfs_types::ChecksumAlgorithm::Crc64nvme,
+    ));
+    let (writer, namespace) = published_namespace(store).await;
+    let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
+    let publisher = namespace.session().publisher.clone();
+    let cache = writer.core.head_and_wal_tail_cache();
+    assert!(publisher.read_position.clear(), "the slot had a position");
+    let older = cache.get_head(&namespace_id).expect("the position's head");
+    let committed = namespace
+        .commit_candidate(CommitCandidate::new(create_directory_request(
+            "after", "after",
+        )))
+        .await
+        .expect("a commit above the older head");
+    assert!(older.read_basis().head().seq < committed.committed_seq);
+    cache
+        .start_head(&namespace_id)
+        .install(loonfs_core::cache::CachedHead::clone(&older));
+    assert!(
+        cache.get_head(&namespace_id).is_some(),
+        "the older head is back"
+    );
+
+    drop(publisher.lock_engine().await);
+
+    assert!(
+        cache.get_head(&namespace_id).is_none(),
+        "the turn's release drops the older head before it stores the position"
+    );
+    assert_eq!(
+        writer
+            .core
+            .writer_position(&namespace_id)
+            .map(|position| position.read_basis().head().seq),
+        Some(committed.committed_seq)
+    );
+    writer.shutdown().await.expect("shutdown");
+}
+
 /// Checks that a turn of the engine that finds the slot empty while the
 /// engine keeps its own position drops the engine's position and loads it
 /// again inside the turn, and sends the load's requests only after a read's
