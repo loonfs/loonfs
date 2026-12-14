@@ -414,9 +414,9 @@ impl HostState for () {
 /// drops the session, and a later request opens a new one.
 /// An open runs in its own task too, and requests for a namespace that the
 /// table has no entry for share one open, so no request opens a session
-/// over an entry that another request put in the table. The open's task
-/// puts the session in the table, so an open that every request left keeps
-/// its session too.
+/// over an entry that another open put in the table. The open's task puts
+/// the session in the table, so the table keeps the session of an open even
+/// when every request that waited for the open was dropped.
 pub struct Namespaces<S> {
     runtime: LoonFs<Writable>,
     grep_indexing: Option<GrepIndexing>,
@@ -682,13 +682,15 @@ impl<S: HostState> Namespaces<S> {
     ///
     /// The open runs in a task, so it runs to its end even when every caller
     /// that waits for it is dropped, and requests for other namespaces don't
-    /// wait for it. The task puts the session in the table in the same lock
-    /// that ends the open, so a request finds either the open or its entry,
-    /// and never opens a second session beside an entry, such as a session
-    /// that another writer fenced. The requests that waited for the open get
-    /// handles of its one session and leave the table as it is. A panic
-    /// inside the open becomes an error, as a close's does (see
-    /// [`Self::begin_close`]).
+    /// wait for it. When the open succeeds, the task puts the session in the
+    /// table while the table is locked to remove the open from the opens
+    /// under way, so no request finds the open ended and the session missing
+    /// from the table. A request therefore never opens a second session beside
+    /// an entry, such as a session that another writer fenced, and the table
+    /// keeps the session even when every caller is dropped. The requests that
+    /// waited for the open get handles of its one session and leave the table
+    /// as it is. A panic inside the open becomes an error, as a close's does
+    /// (see [`Self::begin_close`]).
     fn begin_open(&self, namespace_id: &NamespaceId) -> NamespaceOpen {
         let mut opening = lock_opens(&self.opening);
         if let Some(open) = opening.get(namespace_id) {
@@ -832,9 +834,9 @@ impl<S: HostState> Namespaces<S> {
             };
             match wait {
                 Underway::Close(closing) => return closing.await.map(Some),
-                // The open's error is its callers'. The open's task put the
-                // session that it opened in the table, and the next turn
-                // closes it.
+                // An error of the open goes to the open's callers. When the
+                // open succeeded, its task put the session in the table, and
+                // the next turn of the loop closes that session.
                 Underway::Open(opening) => {
                     let _ = opening.await;
                 }

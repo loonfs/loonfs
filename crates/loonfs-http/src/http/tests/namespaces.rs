@@ -154,8 +154,9 @@ pub(super) async fn wait_until_opens_end(namespaces: &Namespaces<()>) {
 
 /// Checks that a request that arrives after a shared open ended, before any
 /// request that waited for the open resumes, finds the open's session in the
-/// table: it returns the session without waiting for a second open, and the
-/// namespace has one claim.
+/// table. The later request returns that session without waiting for a second
+/// open, the namespace has one claim, and the requests that waited get
+/// handles of the same session.
 #[tokio::test]
 async fn a_request_after_a_shared_open_ends_finds_its_session() {
     let (_directory, _router, state, namespaces) = host("ended-open-host").await;

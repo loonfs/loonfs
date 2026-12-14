@@ -666,8 +666,8 @@ async fn an_open_that_waited_for_a_close_that_found_a_fence_returns_writer_fence
 
 /// Checks that a request that waited for a shared open and resumes after an
 /// explicit close dropped the open's fenced session leaves the table without
-/// an entry. Its write returns `writer_fenced`, and a later request opens a
-/// new session, which claims the namespace.
+/// an entry. The resumed request's write returns `writer_fenced`, and a later
+/// request opens a new session, which claims the namespace.
 #[tokio::test]
 async fn a_request_that_resumes_after_an_explicit_close_keeps_the_table_empty() {
     let (directory, router, state, namespaces) = host("resumed-open-host").await;
