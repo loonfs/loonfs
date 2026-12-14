@@ -33,7 +33,9 @@ mod read_position;
 mod read_retry;
 
 pub(crate) use read_heads::HeadConfirmation;
-pub(crate) use read_position::{position_contention, CheckedPosition, HeadPositions, ReadPositionSlot};
+pub(crate) use read_position::{
+    position_contention, CheckedPosition, HeadPositions, ReadPositionSlot,
+};
 
 /// The object-store client, settings, budget, clocks, caches, and metrics
 /// that read-only and writable runtimes share.
