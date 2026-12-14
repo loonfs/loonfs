@@ -138,10 +138,11 @@ impl LiveSet {
     /// snapshot, which retirement deletes. Any other snapshot whose manifest
     /// is missing ends the collection with a corruption error.
     ///
-    /// The collection protects each loaded manifest as the listing returns
-    /// it, and drops the loaded manifest before the record read, so the
-    /// listing's window of `STORE_READS_IN_FLIGHT` reads bounds the number of
-    /// loaded manifests in memory.
+    /// The collection protects each loaded manifest as the snapshots stream
+    /// returns it, and drops the loaded manifest before the record read. The
+    /// stream loads the manifests of one batch of `STORE_READS_IN_FLIGHT`
+    /// snapshots at a time, so at most that many loaded manifests are in
+    /// memory at once.
     async fn load_snapshots<S: ObjectStore>(
         &mut self,
         roots: &NamespaceRoots<'_, S>,

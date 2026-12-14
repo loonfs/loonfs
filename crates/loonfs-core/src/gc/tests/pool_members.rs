@@ -17,7 +17,7 @@ use loonfs_objectstore::keys::{
     upload_session,
 };
 use loonfs_test_support::clock::ManualClock;
-use loonfs_test_support::stores::RecordedOperation;
+use loonfs_test_support::stores::{OneReadAtATimeStore, RecordedOperation, KEYS_PER_PAGE};
 use loonfs_types::format::control::UploadSessionPayload;
 use loonfs_types::format::manifest::{ContentLayoutRecord, MetadataRowFamily};
 use loonfs_types::{
@@ -1102,6 +1102,26 @@ async fn a_cached_completed_session_follows_its_members_status() {
     }
 }
 
+/// Creates a pool of `POOL_MEMBER_READS_IN_FLIGHT + 2` members, each with
+/// one layout row that refers to its own planted content object, and returns
+/// the pool, the members, and the content objects' keys.
+async fn more_members_than_in_flight<S: ObjectStore + Clone>(
+    store: S,
+) -> (PoolId, Vec<NamespaceId>, Vec<String>) {
+    let names = (0..POOL_MEMBER_READS_IN_FLIGHT + 2)
+        .map(|index| format!("member-{index}"))
+        .collect::<Vec<_>>();
+    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+    let (pool_id, members) = pool(store.clone(), &names).await;
+    let mut referenced = Vec::new();
+    for (member, number) in members.iter().zip(1..) {
+        let content_id = numbered_content_id(number);
+        referenced.push(plant(&store, &pool_id, &content_id).await);
+        publish_layout(&store, member, &content_id).await;
+    }
+    (pool_id, members, referenced)
+}
+
 /// Checks that a collection reads the roots of more members than it keeps in
 /// flight and keeps the content that each member's view refers to, and that a
 /// member that becomes unreadable while the members after it are read in
@@ -1110,17 +1130,7 @@ async fn a_cached_completed_session_follows_its_members_status() {
 async fn a_collection_reads_more_members_than_it_keeps_in_flight() {
     let directory = tempdir().expect("directory");
     let store = LocalFsStore::new(directory.path()).expect("store");
-    let names = (0..POOL_MEMBER_READS_IN_FLIGHT + 2)
-        .map(|index| format!("member-{index}"))
-        .collect::<Vec<_>>();
-    let names = names.iter().map(String::as_str).collect::<Vec<_>>();
-    let (pool_id, members) = pool(&store, &names).await;
-    let mut referenced = Vec::new();
-    for (member, number) in members.iter().zip(1..) {
-        let content_id = numbered_content_id(number);
-        referenced.push(plant(&store, &pool_id, &content_id).await);
-        publish_layout(&store, member, &content_id).await;
-    }
+    let (pool_id, members, referenced) = more_members_than_in_flight(&store).await;
     let unreferenced = plant(&store, &pool_id, &ContentId::generate()).await;
     let aged = aged_context(&store, &members).await;
     let report = collect_pool(&store, &pool_id, &aged).await;
@@ -1148,4 +1158,174 @@ async fn a_collection_reads_more_members_than_it_keeps_in_flight() {
     );
     assert_eq!(report.deleted.content_objects, 0);
     assert!(exists(&store, &unreferenced).await);
+}
+
+/// Checks that a pool's collection finishes when its store runs one read at
+/// a time, and its member list takes more than one listing request.
+///
+/// The member reads wait for the store's slot behind one another. When a
+/// member read finishes, the slot goes to another member's read, so a
+/// collection that requested the member list's next page while it left the
+/// other member reads unpolled would never get the slot. The entries of
+/// namespaces without a manifest make the member list longer than a page.
+#[tokio::test]
+async fn a_collection_finishes_a_batch_of_member_reads_before_it_lists_more_members() {
+    let directory = tempdir().expect("directory");
+    let inner = LocalFsStore::new(directory.path()).expect("store");
+    let (pool_id, members, referenced) = more_members_than_in_flight(&inner).await;
+    let stale = (0..KEYS_PER_PAGE)
+        .map(|index| NamespaceId::parse(format!("pending-{index}")).expect("namespace"))
+        .collect::<Vec<_>>();
+    for namespace_id in &stale {
+        crate::test_support::write_member_entry(&inner, &pool_id, namespace_id).await;
+    }
+    let unreferenced = plant(&inner, &pool_id, &ContentId::generate()).await;
+    let aged = aged_context(&inner, &members).await;
+    let store = OneReadAtATimeStore::new(&inner);
+
+    let report = loonfs_test_support::clock::bounded(
+        std::time::Duration::from_secs(20),
+        crate::test_support::pool_store(&store, &pool_id).gc(None, &aged.clock()),
+    )
+    .await
+    .expect("the collection finishes")
+    .expect("pool collection");
+    assert_eq!(report.skipped, []);
+    assert_eq!(report.deleted.content_objects, 1);
+    assert!(!exists(&inner, &unreferenced).await);
+    for key in &referenced {
+        assert!(exists(&inner, key).await, "`{key}`");
+    }
+    for namespace_id in &stale {
+        assert!(!exists(&inner, &pool_member(&pool_id, namespace_id)).await);
+    }
+}
+
+/// A timer that stays where a test puts it, and counts how many times it's
+/// read.
+#[derive(Debug, Default)]
+struct CountingTimer {
+    now_ms: std::sync::atomic::AtomicU64,
+    readings: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingTimer {
+    fn readings(&self) -> usize {
+        self.readings.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl crate::time::MonotonicTimer for CountingTimer {
+    fn monotonic_now_ms(&self) -> u64 {
+        self.readings
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.now_ms.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Checks that a member read that exceeds the collection's memory ends the
+/// collection while a later member of the same batch is still being read.
+///
+/// The first listed entry is a namespace without a manifest, whose read
+/// records nothing, the second member's roots don't fit a budget of one
+/// byte, and the third member's reads wait until the test ends. A
+/// collection that handled the batch's results only after all of its reads
+/// finished would never return.
+#[tokio::test]
+async fn a_member_read_over_the_memory_budget_ends_the_collection_before_its_batch_finishes() {
+    let directory = tempdir().expect("directory");
+    let inner = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let (pool_id, members) = pool(&inner, &["b-over-budget", "c-waits"]).await;
+    publish_layout(&inner, &members[0], &numbered_content_id(1)).await;
+    let stale = NamespaceId::parse("a-without-manifest").expect("namespace");
+    crate::test_support::write_member_entry(&inner, &pool_id, &stale).await;
+    let aged = aged_context(&inner, &members).await;
+    let store = BlockingStore::new(
+        Arc::clone(&inner),
+        KeyPredicate::prefix(loonfs_objectstore::keys::namespace_prefix(&members[1])),
+        OperationSelector::Any,
+    );
+    store.arm();
+
+    let error = loonfs_test_support::clock::bounded(
+        std::time::Duration::from_secs(20),
+        gc_within(&store, &pool_id, 1, &aged.clock()),
+    )
+    .await
+    .expect("the collection ends while the third member's read waits")
+    .expect_err("the second member's roots don't fit");
+    assert_matches!(error, CoreError::LiveSetExceedsCollectionMemory { .. });
+}
+
+/// Checks that the members whose reads finish within the roots-read budget
+/// keep their statuses when a later member of the same batch finishes after
+/// the budget, so that the sessions of the earlier members follow their
+/// members' statuses.
+///
+/// The first two members' reads, and the third member's, wait at the store
+/// until the test lets them go. The test lets the first two go, waits until
+/// the collection has read its clock once after each of their results, and
+/// only then moves the clock past the budget and lets the third go. The
+/// second member has a completed session past its grace, which a collection
+/// deletes once it knows that the member is live. A collection that handled
+/// the batch's results only after all of its reads finished would never
+/// read its clock after the first two results.
+#[tokio::test]
+async fn members_read_within_the_budget_keep_their_status_when_a_later_member_is_late() {
+    let directory = tempdir().expect("directory");
+    let inner = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let (pool_id, members) = pool(&inner, &["a-first", "b-second", "c-late"]).await;
+    let aged = aged_context(&inner, &members).await;
+    let session = plant_session(
+        &inner,
+        &pool_id,
+        &members[1],
+        aged.now_ms,
+        Some(completed(aged.now_ms)),
+    )
+    .await;
+    let prefixes = members
+        .iter()
+        .map(loonfs_objectstore::keys::namespace_prefix)
+        .collect::<Vec<_>>();
+    let late_member = BlockingStore::new(
+        Arc::clone(&inner),
+        KeyPredicate::prefix(prefixes[2].clone()),
+        OperationSelector::Any,
+    );
+    late_member.arm();
+    let (first, second) = (prefixes[0].clone(), prefixes[1].clone());
+    let store = BlockingStore::new(
+        late_member,
+        KeyPredicate::new(move |key| key.starts_with(&first) || key.starts_with(&second)),
+        OperationSelector::Any,
+    );
+    store.arm();
+    let timer = Arc::new(CountingTimer::default());
+    let clock = OperationClock::start(aged.now_ms + COMPLETED_CONTENT_GRACE_MS, timer.clone());
+    let release = async {
+        // Each member read starts when the batch is first polled, so all
+        // three are waiting once the first one is.
+        store.wait_until_blocked().await;
+        let readings = timer.readings();
+        store.release();
+        while timer.readings() < readings + 2 {
+            tokio::task::yield_now().await;
+        }
+        timer.now_ms.store(
+            POOL_ROOTS_READ_BUDGET_MS + 1,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        store.inner().release();
+    };
+
+    let (report, ()) =
+        loonfs_test_support::clock::bounded(std::time::Duration::from_secs(20), async {
+            tokio::join!(gc_within(&store, &pool_id, 64 << 20, &clock), release)
+        })
+        .await
+        .expect("the collection finishes");
+    let report = report.expect("pool collection");
+    assert_eq!(report.skipped, [GcSkippedWork::ContentDeletionPoolBudget]);
+    assert!(!session_exists(&inner, &pool_id, &session).await);
 }

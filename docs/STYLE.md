@@ -121,7 +121,7 @@ LoonFS puts a limit on everything, so that the worst case is known in advance, a
 
 - **Tie related limits together with `const` assertions**, so that changing one without the other fails to compile.
 
-- **Set fan-out with a `*_IN_FLIGHT` constant and a sliding window** (`buffered` or `buffer_unordered`), bounded by the budget. A sliding window starts a request whenever one finishes, while lockstep waves wait for each wave's slowest request.
+- **Set fan-out with a `*_IN_FLIGHT` constant and a sliding window** (`buffered` or `buffer_unordered`), bounded by the budget. A sliding window starts a request whenever one finishes, while a batch waits for its slowest request. A window's started requests make progress only while the window is polled, and a started request that nothing polls can keep something that other requests wait for, such as a semaphore permit or a load that other tasks share. So where the code that polls a window also awaits another read, or the window feeds a second window (which stops polling the first one while it's full), use batches instead. Start at most `*_IN_FLIGHT` requests, and let them all finish before the code awaits anything else (with `join_all`, or by draining a `FuturesOrdered` when the code handles each result as it arrives).
 
 - **Stream a listing instead of collecting it**, and keep any state across the listing bounded by something other than the listing's length, because a listing grows with the namespace.
 
