@@ -105,8 +105,9 @@ impl NamespacePublisher {
     /// A commit's refusals are values of its batch, not errors of the unit.
     ///
     /// The check costs one HEAD of the successor of the position's manifest
-    /// and one conditional read of the manifest boundary, and a unit that
-    /// puts costs nothing more.
+    /// and, when the HEAD finds none, one read of the manifest boundary
+    /// (conditional when the position keeps the boundary's version), and a
+    /// unit that puts costs nothing more.
     pub(super) async fn run_confirmed<T, E, Fut>(
         &self,
         mut run: impl FnMut() -> Fut,

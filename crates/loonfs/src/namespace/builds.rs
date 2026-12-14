@@ -190,7 +190,8 @@ impl Namespace<Writable> {
     /// manifest that readers would refuse) rests on the session's newest
     /// published manifest, so it is returned once the session's check, the
     /// check that a strong read makes, confirms the session's position, at
-    /// one HEAD and one conditional read of the manifest boundary. A refusal
+    /// one HEAD and, when it finds no manifest, one read of the manifest
+    /// boundary. A refusal
     /// of an output's HEAD needs no check. The session publishes every
     /// manifest of the namespace, so a result planned from a manifest ahead
     /// of its position means that another process claimed the namespace,
