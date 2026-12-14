@@ -190,13 +190,15 @@ impl Namespace<Writable> {
     /// manifest that readers would refuse) rests on the session's newest
     /// published manifest, so it is returned once the session's check, the
     /// check that a strong read makes, confirms the session's position, at
-    /// one HEAD and one conditional read of the manifest boundary. A refusal
+    /// one HEAD and, when it finds no manifest, one read of the manifest
+    /// boundary. A refusal
     /// of an output's HEAD needs no check. The session publishes every
     /// manifest of the namespace, so a result planned from a manifest ahead
     /// of its position means that another process claimed the namespace,
     /// and the check returns `writer_fenced`. When a manifest that another
     /// writer published is in the way of the put, the call returns
-    /// `writer_fenced` too. A close, a fence or the runtime's shutdown ends
+    /// `writer_fenced` too. Once the namespace is retired, both return
+    /// `namespace_deleted` instead. A close, a fence or the runtime's shutdown ends
     /// the output HEADs and the wait for the lane at once, and the call
     /// returns the session's refusal (`writer_session_closed`,
     /// `writer_fenced` or `shutting_down`), as it does when the session is

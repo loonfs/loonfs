@@ -113,7 +113,7 @@ No rule depends on how long ago any process observed the WAL tip. These time rul
 - Every listing of a namespace's WAL returns its fences. After a year, that namespace adds about 9 listing pages of 1,000 keys to every collection.
 - How often writer sessions start sets the number of fences, so the server's idle-close setting is the one to change if the count matters.
 - A commit object that would be at or below the bound is padded, by at most the bound.
-- A fence put costs one check after the put: a HEAD request and a conditional read of the boundary.
+- A fence put costs one check after the put: a HEAD request and, when it finds no manifest, a conditional read of the boundary.
 - A WAL put whose outcome is unknown costs the writer session a claim of the next epoch and one fence, a small WAL object that no process deletes and that counts toward the unfolded WAL thresholds until a fold covers it.
 
 A commit after a quiet period longer than five minutes no longer waits for a tip confirmation's two round trips.

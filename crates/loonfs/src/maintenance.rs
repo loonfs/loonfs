@@ -50,6 +50,10 @@ impl Maintenance {
     }
 
     /// Returns namespace state and storage details used by maintenance.
+    ///
+    /// The diagnostics load the store's current manifest, so they're outside
+    /// the order of reads through a namespace handle, and they can report a
+    /// head older or newer than the one such a read returns.
     pub async fn diagnostics(&self, namespace_id: &NamespaceId) -> Result<NamespaceDiagnostics> {
         trace::in_operation(
             operation_span!(self.core, "diagnostics", namespace_id),
