@@ -268,8 +268,10 @@ async fn a_session_without_a_position_stores_one_at_its_next_commit() {
     writer.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a turn of the engine that stores a position drops the
-/// namespace's cached head first, so reads have one source at a time.
+/// Checks that a turn of the engine that stores a position leaves no cached
+/// head beside it, so reads have one source at a time. The test shows the
+/// state after the turn's release, and not the order of the release's drop
+/// and store, which both run while the turn has the namespace's head gate.
 ///
 /// The test puts back a cached head older than the position, as a head
 /// cached before the open's claim is while the claim's engine release has
@@ -277,7 +279,7 @@ async fn a_session_without_a_position_stores_one_at_its_next_commit() {
 /// removes the position at that moment would otherwise leave an `eventual`
 /// read the older head with no request.
 #[tokio::test]
-async fn a_turn_that_stores_a_position_drops_an_older_cached_head() {
+async fn a_turn_that_stores_a_position_leaves_no_older_cached_head() {
     let store: SharedStore = Arc::new(loonfs_test_support::stores::MemoryStore::new(
         loonfs_types::ChecksumAlgorithm::Crc64nvme,
     ));
@@ -285,10 +287,7 @@ async fn a_turn_that_stores_a_position_drops_an_older_cached_head() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
     let publisher = namespace.session().publisher.clone();
     let cache = writer.core.head_and_wal_tail_cache();
-    assert!(
-        publisher.read_position.end_as_cached_head(),
-        "the slot had a position"
-    );
+    publisher.read_position.end_as_cached_head();
     let older = cache.get_head(&namespace_id).expect("the position's head");
     let committed = namespace
         .commit_candidate(CommitCandidate::new(create_directory_request(
@@ -309,7 +308,7 @@ async fn a_turn_that_stores_a_position_drops_an_older_cached_head() {
 
     assert!(
         cache.get_head(&namespace_id).is_none(),
-        "the turn's release drops the older head before it stores the position"
+        "the turn's release drops the older head"
     );
     assert_eq!(
         writer
@@ -326,12 +325,12 @@ async fn a_turn_that_stores_a_position_drops_an_older_cached_head() {
 /// again inside the turn, and sends the load's requests only after a read's
 /// load in flight has cached its head.
 ///
-/// The test empties the slot as a read does when the slot's position can't
-/// follow the session's newest published manifest, which leaves the
-/// engine's copy. A strong read's refresh of the head that the slot left in
-/// the read cache waits at its WAL probe, and a commit started then waits
-/// for the namespace's head gate. Once the refresh returns, the commit loads
-/// the namespace before its WAL put.
+/// The test discards the slot's position, as a read does when the position
+/// can't follow the session's newest published manifest, which leaves the
+/// engine's copy and drops the namespace's cached head. A strong read's load
+/// of the namespace waits at a WAL read, and a commit started then waits for
+/// the namespace's head gate. Once the load returns, the commit loads the
+/// namespace before its WAL put.
 #[tokio::test(start_paused = true)]
 async fn a_turn_that_finds_the_slot_empty_loads_the_position_again() {
     let namespace_id = NamespaceId::parse("demo").expect("valid namespace id");
@@ -347,12 +346,15 @@ async fn a_turn_that_finds_the_slot_empty_loads_the_position_again() {
     ));
     let (writer, namespace) = published_namespace(store.clone() as SharedStore).await;
     let publisher = namespace.session().publisher.clone();
+    publisher.read_position.discard();
+    assert!(publisher.read_position.is_empty());
     assert!(
-        publisher.read_position.end_as_cached_head(),
-        "the slot had a position"
-    );
-    assert!(
-        publisher.engine.lock().await.writer_position().is_some(),
+        publisher
+            .engine
+            .try_lock()
+            .expect("no turn runs")
+            .writer_position()
+            .is_some(),
         "the engine keeps its copy"
     );
     store.inner().block_next();
@@ -367,13 +369,13 @@ async fn a_turn_that_finds_the_slot_empty_loads_the_position_again() {
             bounded(Duration::from_secs(3_600), commit.as_mut())
                 .await
                 .is_err(),
-            "the commit waits for the read's refresh"
+            "the commit waits for the read's load"
         );
         assert_eq!(store.take(), [], "the commit sends nothing meanwhile");
         store.inner().release();
         commit.await.expect("the commit after the refresh")
     });
-    refreshed.expect("the read whose refresh the commit waited for");
+    refreshed.expect("the read whose load the commit waited for");
     let operations = store.take();
     let manifests = metadata_manifest_prefix(&namespace_id);
     assert!(
@@ -412,9 +414,14 @@ async fn a_turn_waiting_for_the_gate_holds_no_engine() {
     ));
     let (writer, namespace) = published_namespace(store.clone() as SharedStore).await;
     let publisher = namespace.session().publisher.clone();
+    publisher.read_position.end_as_cached_head();
     assert!(
-        publisher.read_position.end_as_cached_head(),
-        "the slot had a position"
+        writer
+            .core
+            .head_and_wal_tail_cache()
+            .get_head(&namespace_id)
+            .is_some(),
+        "the position became the cached head"
     );
     store.block_next();
     let strong = writer.read_only().namespace(&namespace_id).strong();
@@ -1212,12 +1219,13 @@ async fn a_read_after_a_commit_acknowledged_without_the_epoch_sees_the_commit() 
     writer.shutdown().await.expect("shutdown");
 }
 
-/// Checks that a window change whose manifest put succeeds after the session
-/// lost its epoch to a commit's WAL put with an unknown outcome leaves no
-/// cached head below its manifest when its caller hears the outcome, so a
-/// read meanwhile that cached a head below the manifest doesn't hide the
-/// change. The read waits for the commit's turn to end, because the session
-/// has no position and every turn keeps the namespace's head gate.
+/// Checks that a read after the acknowledgement of a window change whose
+/// manifest put succeeds after the session lost its epoch to a commit's WAL
+/// put with an unknown outcome reads the change's manifest or a later one,
+/// though a read before the acknowledgement cached a head below the
+/// manifest. That earlier read waits for the commit's turn to end, because
+/// the session has no position and every turn keeps the namespace's head
+/// gate.
 #[tokio::test]
 async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publication() {
     let temp_dir = tempdir().expect("tempdir");
@@ -1269,16 +1277,14 @@ async fn a_read_after_a_publication_acknowledged_without_the_epoch_sees_the_publ
         .expect("the window change settles")
         .expect("join the window change")
         .expect("the window change is acknowledged");
-    let cached = writer
+    let read = writer
         .core
-        .head_and_wal_tail_cache()
-        .get_head(&namespace_id);
+        .current_read_context(&namespace_id, crate::Consistency::Eventual)
+        .await
+        .expect("the read after the acknowledgement");
     assert!(
-        cached
-            .as_ref()
-            .is_none_or(|head| head.basis().manifest_no() > before),
-        "the cached head is on the window change's manifest or later: {:?}",
-        cached.map(|head| head.basis().manifest_no())
+        read.read_basis().basis().manifest_no() > before,
+        "the read is on the window change's manifest or later"
     );
     let _ = bounded(Duration::from_secs(10), commit)
         .await
