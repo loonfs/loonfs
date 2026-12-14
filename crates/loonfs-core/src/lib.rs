@@ -56,6 +56,10 @@
 //!         NonZeroUsize::new(32).expect("a nonzero limit"),
 //!         None,
 //!     )),
+//!     Arc::new(Permits::new(
+//!         NonZeroUsize::new(32).expect("a nonzero limit"),
+//!         None,
+//!     )),
 //!     MetadataRunPolicy::default(),
 //!     DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
 //!     DEFAULT_INLINE_CONTENT_THRESHOLD_BYTES,

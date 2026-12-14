@@ -1,6 +1,6 @@
 //! [`PoolStore`]: one pool's object store with the caches, clocks, content
-//! write permits, run policy, inline tail limit, and inline threshold that
-//! its members use.
+//! and upload write permits, run policy, inline tail limit, and inline
+//! threshold that its members use.
 
 use crate::namespace::head_cache::HeadAndWalTailCache;
 use crate::namespace::store::NamespaceStore;
@@ -24,6 +24,7 @@ pub struct PoolStore<S> {
     pub(crate) wall_clock: Arc<dyn WallClock>,
     pub(crate) timer: Arc<dyn MonotonicTimer>,
     pub(crate) content_writes: Arc<Permits>,
+    pub(crate) upload_writes: Arc<Permits>,
     pub(crate) run_policy: MetadataRunPolicy,
     pub(crate) inline_content_tail_limit_bytes: usize,
     pub(crate) inline_content_threshold_bytes: usize,
@@ -44,6 +45,7 @@ impl<S> PoolStore<S> {
         wall_clock: Arc<dyn WallClock>,
         timer: Arc<dyn MonotonicTimer>,
         content_writes: Arc<Permits>,
+        upload_writes: Arc<Permits>,
         run_policy: MetadataRunPolicy,
         inline_content_tail_limit_bytes: usize,
         inline_content_threshold_bytes: usize,
@@ -57,6 +59,7 @@ impl<S> PoolStore<S> {
             wall_clock,
             timer,
             content_writes,
+            upload_writes,
             run_policy,
             inline_content_tail_limit_bytes,
             inline_content_threshold_bytes,
@@ -75,6 +78,7 @@ impl<S> PoolStore<S> {
             Arc::clone(&self.wall_clock),
             Arc::clone(&self.timer),
             Arc::clone(&self.content_writes),
+            Arc::clone(&self.upload_writes),
             self.run_policy,
             self.inline_content_tail_limit_bytes,
             self.inline_content_threshold_bytes,

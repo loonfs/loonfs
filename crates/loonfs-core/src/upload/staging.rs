@@ -25,7 +25,7 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
         context: &RuntimeReadContext,
         bytes: &[u8],
     ) -> Result<PreparedContent> {
-        let _permit = self.namespace.content_writes.acquire().await;
+        let _permit = self.namespace.upload_writes.acquire().await;
         let head = self.namespace.context_read_basis(context).head();
         let started_at_ms = self.namespace.start_clock().request_at_ms();
         let stored = stage_bytes_under_content_id(
@@ -53,7 +53,7 @@ impl<S: ObjectStore> NamespaceEngine<S, Writable> {
         context: &RuntimeReadContext,
         body: ByteStream,
     ) -> Result<PreparedContent> {
-        let _permit = self.namespace.content_writes.acquire().await;
+        let _permit = self.namespace.upload_writes.acquire().await;
         let head = self.namespace.context_read_basis(context).head();
         let started_at_ms = self.namespace.start_clock().request_at_ms();
         let content_ref = stage_streamed_under_content_id(

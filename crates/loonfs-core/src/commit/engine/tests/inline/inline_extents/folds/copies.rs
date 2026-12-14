@@ -751,3 +751,71 @@ async fn a_copy_of_an_empty_file_is_a_put_until_a_fold() {
         file.assert_read_bytes(&[]).await;
     }
 }
+
+/// Checks that a streamed upload waiting for its caller's bytes doesn't keep
+/// a commit from writing content. With one permit for the engine's content
+/// writes and an upload stopped in the middle of its body, a copy whose
+/// commit writes a span object still commits.
+#[tokio::test]
+async fn a_commit_writes_content_while_an_upload_waits_for_its_caller() {
+    use futures::StreamExt;
+
+    let mut namespace = Namespace::new().await;
+    let components = crate::namespace::store::NamespaceStore {
+        content_writes: Arc::new(crate::Permits::new(std::num::NonZeroUsize::MIN, None)),
+        ..crate::test_support::namespace_store(
+            Arc::clone(&namespace.store),
+            &namespace.namespace_id(),
+        )
+    };
+    namespace.engine = NamespaceCommitEngine::new(
+        components.clone(),
+        WriterId::parse("writer").expect("writer"),
+    );
+    namespace
+        .engine
+        .load_position_alone()
+        .await
+        .expect("acquire writer");
+    let bytes = counting(THRESHOLD);
+    namespace.put("put", &[("/f", &bytes)]).await;
+    namespace.fold().await;
+    namespace.append("append", "/f", b"!").await;
+
+    let uploads = NamespaceEngine::writer(components, WriterId::parse("uploader").expect("writer"));
+    let context =
+        crate::test_support::manifest_context(&namespace.store, &namespace.namespace_id()).await;
+    let (first_part_sent, first_part_taken) = tokio::sync::oneshot::channel();
+    let body = futures::stream::once(async move {
+        first_part_sent
+            .send(())
+            .expect("the test waits for the first part");
+        Ok(Bytes::from_static(b"the first part"))
+    })
+    .chain(futures::stream::pending())
+    .boxed();
+    let mut upload = std::pin::pin!(uploads.stage_owned_stream(&context, body));
+    tokio::select! {
+        taken = first_part_taken => taken.expect("the upload takes its first part"),
+        _ = &mut upload => panic!("the upload finished without the rest of its body"),
+    }
+
+    let written = loonfs_test_support::clock::bounded(
+        std::time::Duration::from_secs(30),
+        namespace.commit_writes("over", vec![copy("/f", "/over")]),
+    )
+    .await
+    .expect("the commit doesn't wait for the upload's caller");
+    assert_eq!(
+        written.len(),
+        1,
+        "the copy writes one span object: {written:?}"
+    );
+    let longer = [bytes.as_slice(), b"!"].concat();
+    namespace
+        .file("/over", &longer)
+        .await
+        .assert_read_bytes(&[(0, u64_from_usize(longer.len()))])
+        .await;
+    assert!(futures::poll!(upload).is_pending());
+}

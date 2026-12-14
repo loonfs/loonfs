@@ -13,8 +13,8 @@ pub fn observed_now() -> crate::time::Observation {
     crate::time::Observation::now(std_timer())
 }
 
-/// 32 content write permits with no observer, for a test whose content
-/// write limit doesn't matter.
+/// 32 write permits with no observer, for a test whose content write or
+/// upload write limit doesn't matter.
 pub fn content_writes() -> crate::Permits {
     crate::Permits::new(
         std::num::NonZeroUsize::new(32).expect("32 is nonzero"),
@@ -333,7 +333,8 @@ use std::sync::Arc;
 /// clocks, write permits, and run policy don't matter.
 ///
 /// The components are caches that keep nothing, the system clocks, 32
-/// content write permits, and the default run policy.
+/// content write permits, 32 upload write permits, and the default run
+/// policy.
 pub fn namespace_store<S>(store: S, namespace_id: &NamespaceId) -> NamespaceStore<S> {
     NamespaceStore::new(
         store,
@@ -343,6 +344,7 @@ pub fn namespace_store<S>(store: S, namespace_id: &NamespaceId) -> NamespaceStor
         Arc::new(crate::cache::ObjectCache::unshared(0, 0)),
         Arc::new(crate::time::SystemWallClock),
         std_timer(),
+        Arc::new(content_writes()),
         Arc::new(content_writes()),
         MetadataRunPolicy::default(),
         crate::limits::DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,
@@ -361,6 +363,7 @@ pub fn pool_store<S>(store: S, pool_id: &PoolId) -> crate::PoolStore<S> {
         Arc::new(crate::cache::ObjectCache::unshared(0, 0)),
         Arc::new(crate::time::SystemWallClock),
         std_timer(),
+        Arc::new(content_writes()),
         Arc::new(content_writes()),
         MetadataRunPolicy::default(),
         crate::limits::DEFAULT_INLINE_CONTENT_TAIL_LIMIT_BYTES,

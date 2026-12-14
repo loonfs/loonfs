@@ -31,6 +31,9 @@ pub const DEFAULT_MAX_CONCURRENT_COLLECTIONS: NonZeroUsize = NonZeroUsize::new(8
 /// Default maximum content object writes that the runtimes sharing one
 /// budget run at once.
 pub const DEFAULT_MAX_CONCURRENT_CONTENT_WRITES: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+/// Default maximum uploads that the runtimes sharing one budget write at
+/// once.
+pub const DEFAULT_MAX_CONCURRENT_UPLOAD_WRITES: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 const DEFAULT_MAX_ADMITTED_REQUESTS: NonZeroUsize = NonZeroUsize::new(8192).unwrap();
 const DEFAULT_MAX_ADMITTED_BYTES: NonZeroUsize = NonZeroUsize::new(64 * 1024 * 1024).unwrap();
 /// Default merge allowance, the estimated peak memory of the merges that
@@ -47,12 +50,12 @@ pub const DEFAULT_MAX_MERGE_BYTES: NonZeroUsize = NonZeroUsize::new(512 * 1024 *
 /// Work in flight that one or more runtimes share.
 ///
 /// It covers admitted publication requests, running reads and publications, WAL
-/// folds, metadata compactions, the decoded input one compaction may keep, and
-/// content writes.
+/// folds, metadata compactions, the decoded input one compaction may keep,
+/// content writes, and upload writes.
 ///
 /// Each [`LoonFs`](crate::LoonFs) built with the budget charges the
 /// publication requests it admits to the budget's totals, and takes its
-/// read, publication, fold, compaction, and content write permits from it, so the limits bound the
+/// read, publication, fold, compaction, content write, and upload write permits from it, so the limits bound the
 /// work of every runtime that shares it. Publication admission never waits: a request
 /// past an admitted total fails at once with `commit_queue_full`. A merge
 /// isn't charged to the byte total. Merges share the merge allowance by
@@ -82,6 +85,7 @@ struct ExecutionBudgetInner {
     collections: Permits,
     max_compaction_input_bytes: NonZeroUsize,
     content_writes: Arc<Permits>,
+    upload_writes: Arc<Permits>,
 }
 
 impl fmt::Debug for ExecutionBudget {
@@ -115,6 +119,7 @@ impl ExecutionBudget {
             max_compaction_input_bytes:
                 loonfs_types::format::segment_blocks::DEFAULT_MAX_COMPACTION_INPUT_BYTES,
             max_concurrent_content_writes: DEFAULT_MAX_CONCURRENT_CONTENT_WRITES,
+            max_concurrent_upload_writes: DEFAULT_MAX_CONCURRENT_UPLOAD_WRITES,
             metrics_recorder: None,
         }
     }
@@ -129,6 +134,7 @@ impl ExecutionBudget {
         let compactions = self.inner.compactions.counts();
         let collections = self.inner.collections.counts();
         let content_writes = self.inner.content_writes.counts();
+        let upload_writes = self.inner.upload_writes.counts();
         ExecutionBudgetStats {
             admitted_requests: admitted.requests,
             admitted_bytes: admitted.bytes,
@@ -146,11 +152,17 @@ impl ExecutionBudget {
             collections_waiting: collections.waiting,
             content_writes_running: content_writes.running,
             content_writes_waiting: content_writes.waiting,
+            upload_writes_running: upload_writes.running,
+            upload_writes_waiting: upload_writes.waiting,
         }
     }
 
     pub(crate) fn content_writes(&self) -> Arc<Permits> {
         Arc::clone(&self.inner.content_writes)
+    }
+
+    pub(crate) fn upload_writes(&self) -> Arc<Permits> {
+        Arc::clone(&self.inner.upload_writes)
     }
 
     /// Charges one admitted publication request to the totals. A request
@@ -280,6 +292,7 @@ pub struct ExecutionBudgetBuilder {
     max_concurrent_collections: NonZeroUsize,
     max_compaction_input_bytes: NonZeroUsize,
     max_concurrent_content_writes: NonZeroUsize,
+    max_concurrent_upload_writes: NonZeroUsize,
     metrics_recorder: Option<Arc<dyn MetricsRecorder>>,
 }
 
@@ -375,12 +388,27 @@ impl ExecutionBudgetBuilder {
         self
     }
 
-    /// Sets the maximum number of content object writes run at once. Folds,
-    /// validation, and direct downloads take a permit for each content
-    /// object they write, and staging takes one for each upload, until the
-    /// write finishes. Defaults to [`DEFAULT_MAX_CONCURRENT_CONTENT_WRITES`].
+    /// Sets the maximum number of the engine's own content object writes
+    /// run at once. Folds, validation, merges, and direct downloads take a
+    /// permit for each content object they write, until the write finishes.
+    /// An upload takes its permit from
+    /// [`Self::max_concurrent_upload_writes`] instead. Defaults to
+    /// [`DEFAULT_MAX_CONCURRENT_CONTENT_WRITES`].
     pub fn max_concurrent_content_writes(mut self, limit: NonZeroUsize) -> Self {
         self.max_concurrent_content_writes = limit;
+        self
+    }
+
+    /// Sets the maximum number of uploads that write their content at once.
+    /// Staging a caller's bytes, for an embedded caller or into a proxied
+    /// upload session, takes a permit until the write finishes, and a
+    /// streamed upload keeps its permit while the caller sends the body.
+    /// These permits are separate from
+    /// [`Self::max_concurrent_content_writes`], so slow callers never keep a
+    /// fold or a commit waiting for a content write. Defaults to
+    /// [`DEFAULT_MAX_CONCURRENT_UPLOAD_WRITES`].
+    pub fn max_concurrent_upload_writes(mut self, limit: NonZeroUsize) -> Self {
+        self.max_concurrent_upload_writes = limit;
         self
     }
 
@@ -404,6 +432,7 @@ impl ExecutionBudgetBuilder {
             compactions,
             collections,
             content_writes,
+            upload_writes,
         } = match &self.metrics_recorder {
             Some(recorder) => ExecutionBudgetInstruments::new(recorder.as_ref()),
             None => ExecutionBudgetInstruments::new(&NoopMetricsRecorder),
@@ -429,6 +458,10 @@ impl ExecutionBudgetBuilder {
                 content_writes: Arc::new(Permits::new(
                     self.max_concurrent_content_writes,
                     Some(content_writes),
+                )),
+                upload_writes: Arc::new(Permits::new(
+                    self.max_concurrent_upload_writes,
+                    Some(upload_writes),
                 )),
             }),
         }
@@ -472,6 +505,10 @@ pub struct ExecutionBudgetStats {
     pub content_writes_running: usize,
     /// Content object writes waiting for a content write permit.
     pub content_writes_waiting: usize,
+    /// Uploads that have an upload write permit.
+    pub upload_writes_running: usize,
+    /// Uploads waiting for an upload write permit.
+    pub upload_writes_waiting: usize,
 }
 
 /// The publication requests admitted and not yet settled, and the limits on

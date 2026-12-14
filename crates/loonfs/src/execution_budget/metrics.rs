@@ -15,6 +15,7 @@ pub(crate) struct ExecutionBudgetInstruments {
     pub(crate) compactions: Arc<dyn PermitObserver>,
     pub(crate) collections: Arc<dyn PermitObserver>,
     pub(crate) content_writes: Arc<dyn PermitObserver>,
+    pub(crate) upload_writes: Arc<dyn PermitObserver>,
 }
 
 impl ExecutionBudgetInstruments {
@@ -112,6 +113,17 @@ impl ExecutionBudgetInstruments {
                 (
                     "loonfs.execution_budget.content_writes_waiting",
                     "Content object writes waiting for a content write permit",
+                ),
+            ),
+            upload_writes: PermitGauges::register(
+                recorder,
+                (
+                    "loonfs.execution_budget.upload_writes_running",
+                    "Uploads holding an upload write permit",
+                ),
+                (
+                    "loonfs.execution_budget.upload_writes_waiting",
+                    "Uploads waiting for an upload write permit",
                 ),
             ),
         }

@@ -1,5 +1,5 @@
 //! [`NamespaceStore`]: one namespace's object store with the caches, clocks,
-//! content write permits, run policy, and inline tail limit that its
+//! content and upload write permits, run policy, and inline tail limit that its
 //! operations use. Each operation is a method in the module that implements
 //! it.
 
@@ -16,7 +16,7 @@ use loonfs_types::{MonotonicTimer, NamespaceId, WallClock};
 use std::sync::Arc;
 
 /// One namespace's object store, with the segment cache, clocks, content
-/// write permits, run policy, and inline tail limit that the namespace's
+/// and upload write permits, run policy, and inline tail limit that the namespace's
 /// operations use.
 #[derive(Debug, Clone)]
 pub struct NamespaceStore<S> {
@@ -33,8 +33,15 @@ pub struct NamespaceStore<S> {
     pub(crate) wall_clock: Arc<dyn WallClock>,
     /// The timer behind every operation clock and observation.
     pub(crate) timer: Arc<dyn MonotonicTimer>,
-    /// Where every content write takes its permit.
+    /// Where the engine's own content writes take their permits: folds,
+    /// validation, merges, and direct downloads, which wait only for the
+    /// store.
     pub(crate) content_writes: Arc<Permits>,
+    /// Where staging a caller's bytes takes its permit. A streamed upload
+    /// keeps its permit while the caller sends the body, so these permits are
+    /// apart from `content_writes`, and a slow caller never keeps the
+    /// engine's content writes waiting.
+    pub(crate) upload_writes: Arc<Permits>,
     /// The budgets that folds and compactions run under.
     pub(crate) run_policy: MetadataRunPolicy,
     /// The inline content bytes of an unfolded tail at which publications
@@ -64,6 +71,7 @@ impl<S> NamespaceStore<S> {
         wall_clock: Arc<dyn WallClock>,
         timer: Arc<dyn MonotonicTimer>,
         content_writes: Arc<Permits>,
+        upload_writes: Arc<Permits>,
         run_policy: MetadataRunPolicy,
         inline_content_tail_limit_bytes: usize,
         inline_content_threshold_bytes: usize,
@@ -81,6 +89,7 @@ impl<S> NamespaceStore<S> {
             wall_clock,
             timer,
             content_writes,
+            upload_writes,
             run_policy,
             inline_content_tail_limit_bytes,
             inline_content_threshold_bytes,
@@ -99,6 +108,7 @@ impl<S> NamespaceStore<S> {
             wall_clock: Arc::clone(&self.wall_clock),
             timer: Arc::clone(&self.timer),
             content_writes: Arc::clone(&self.content_writes),
+            upload_writes: Arc::clone(&self.upload_writes),
             run_policy: self.run_policy,
             inline_content_tail_limit_bytes: self.inline_content_tail_limit_bytes,
             inline_content_threshold_bytes: self.inline_content_threshold_bytes,

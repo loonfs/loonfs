@@ -721,13 +721,13 @@ async fn content_write_permits_default_to_32_and_count_what_holds_and_waits() {
 }
 
 #[tokio::test]
-async fn content_staging_holds_the_shared_write_permit_without_publication_admission() {
+async fn content_staging_holds_an_upload_write_permit_without_publication_admission() {
     use bytes::Bytes;
     use futures::{stream, StreamExt};
     use loonfs_test_support::stores::ConcurrencyWatchStore;
     let recorder = Arc::new(DefaultMetricsRecorder::new());
     let budget = ExecutionBudget::builder()
-        .max_concurrent_content_writes(NonZeroUsize::MIN)
+        .max_concurrent_upload_writes(NonZeroUsize::MIN)
         .metrics_recorder(recorder.clone())
         .build();
     let root = tempdir().expect("directory");
@@ -772,17 +772,17 @@ async fn content_staging_holds_the_shared_write_permit_without_publication_admis
         _ = &mut writes => panic!("staging finished before writing"),
     }
     bounded(Duration::from_secs(10), async {
-        while budget.stats().content_writes_waiting == 0 {
+        while budget.stats().upload_writes_waiting == 0 {
             assert!(futures::poll!(&mut writes).is_pending());
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("the second staging write waits for the permit");
-    let content_write_gauges = || {
+    let upload_write_gauges = || {
         [
-            "loonfs.execution_budget.content_writes_running",
-            "loonfs.execution_budget.content_writes_waiting",
+            "loonfs.execution_budget.upload_writes_running",
+            "loonfs.execution_budget.upload_writes_waiting",
         ]
         .map(|name| gauge(&recorder.snapshot(), name, &[]))
     };
@@ -790,13 +790,13 @@ async fn content_staging_holds_the_shared_write_permit_without_publication_admis
     assert_eq!(
         stats,
         ExecutionBudgetStats {
-            content_writes_running: 1,
-            content_writes_waiting: 1,
+            upload_writes_running: 1,
+            upload_writes_waiting: 1,
             ..ExecutionBudgetStats::default()
         },
-        "staging holds a content write permit and no publication admission"
+        "staging holds an upload write permit, no content write permit, and no publication admission"
     );
-    assert_eq!(content_write_gauges(), [1, 1]);
+    assert_eq!(upload_write_gauges(), [1, 1]);
     assert_eq!(store.puts().total, 1);
     store.inner().release();
     let (first, second) = writes.await;
@@ -806,10 +806,10 @@ async fn content_staging_holds_the_shared_write_permit_without_publication_admis
     assert_eq!(store.puts().peak_in_flight, 1);
     let stats = budget.stats();
     assert_eq!(
-        (stats.content_writes_running, stats.content_writes_waiting),
+        (stats.upload_writes_running, stats.upload_writes_waiting),
         (0, 0)
     );
-    assert_eq!(content_write_gauges(), [0, 0]);
+    assert_eq!(upload_write_gauges(), [0, 0]);
     runtime.shutdown().await.expect("shutdown");
 }
 
