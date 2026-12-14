@@ -353,11 +353,7 @@ pub(super) struct GrepPage {
 /// The candidate values map from the index's ordinals as the walk reaches
 /// them, and the loads of their `content_revisions` rows run ahead of the
 /// walk, with at most [`GREP_READS_IN_FLIGHT`] values in flight. The walk
-/// takes the values in content order. A value's rows are read once, by the
-/// load that runs ahead, because the walk polls those loads only while it
-/// waits for the next value. If examining the current value read more of its
-/// rows, that read could wait for a block that a load ahead started, and
-/// nothing would poll that load.
+/// takes the values in content order.
 pub(super) async fn walk_page<S: ObjectStore>(
     plan: &QueryPlan<'_, S>,
     limit: usize,
@@ -454,7 +450,10 @@ impl<'f> PageCandidates<'f> {
     }
 
     /// Returns the next candidate file in content order, before any check.
-    async fn next_unchecked(&mut self) -> Result<Option<(CandidatePosition, RevisionNo)>> {
+    async fn next_unchecked<S: ObjectStore>(
+        &mut self,
+        plan: &QueryPlan<'_, S>,
+    ) -> Result<Option<(CandidatePosition, RevisionNo)>> {
         loop {
             let files = match &mut self.current_value {
                 Some(files) => files,
@@ -465,7 +464,7 @@ impl<'f> PageCandidates<'f> {
                     self.current_value.insert(files)
                 }
             };
-            match files.next() {
+            match files.next(plan).await? {
                 Some((inode_id, revision_no)) => {
                     let position = CandidatePosition {
                         value: files.value,
@@ -519,7 +518,7 @@ impl<'f> PageCandidates<'f> {
                     MAX_GREP_EXAMINED_CANDIDATES_PER_PAGE.saturating_sub(self.examined_candidates);
                 let mut batch = Vec::new();
                 while batch.len() < effective_batch_size(examinable) {
-                    match self.next_unchecked().await? {
+                    match self.next_unchecked(plan).await? {
                         Some(candidate) => batch.push(candidate),
                         None => break,
                     }
