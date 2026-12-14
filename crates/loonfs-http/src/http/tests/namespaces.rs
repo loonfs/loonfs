@@ -1244,7 +1244,7 @@ async fn a_close_refuses_held_handles_drains_admitted_commits_and_makes_a_waitin
                 drained_commits: 1,
                 tail_folded: true,
             }),
-            fenced: false,
+            fenced: None,
         })
     );
     admitted
@@ -1315,7 +1315,7 @@ async fn a_close_waits_for_an_open_under_way_and_closes_its_session() {
                 drained_commits: 0,
                 tail_folded: true,
             }),
-            fenced: false,
+            fenced: None,
         })
     );
     let opened = opening.await.expect("join the open").expect("the open");
@@ -1479,7 +1479,7 @@ async fn a_second_close_during_a_close_of_the_session_shares_that_close() {
                     drained_commits: 0,
                     tail_folded: true,
                 }),
-                fenced: false,
+                fenced: None,
             })
         );
         assert_eq!(joining.await.expect("the joining close"), report);
@@ -1524,7 +1524,7 @@ async fn a_close_of_a_session_without_a_commit_to_fold_sends_no_store_request() 
                     drained_commits: 0,
                     tail_folded: true,
                 }),
-                fenced: false,
+                fenced: None,
             }),
             "committed: {committed}"
         );

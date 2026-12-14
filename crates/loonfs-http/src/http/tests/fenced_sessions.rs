@@ -6,7 +6,7 @@ use super::namespaces::{
 };
 use super::*;
 use axum::http::Method;
-use loonfs::{CloseNamespaceReport, ClosedSession};
+use loonfs::ClosedSession;
 use loonfs_objectstore::keys::wal_prefix;
 use loonfs_test_support::clock::bounded;
 use loonfs_test_support::stores::{
@@ -609,11 +609,13 @@ async fn an_explicit_close_that_joins_an_open_s_close_drops_the_fenced_session()
 }
 
 /// Checks that an open that waited for a close which found the session
-/// fenced returns the fenced session's handle, even when an explicit close
-/// dropped the kept session before the open resumed, so the open doesn't
-/// claim the namespace back (see [`LateFence`] for the history).
+/// fenced returns `writer_fenced` with the other writer's details, and
+/// keeps no handle of the session. An explicit close drops the kept session
+/// before the open resumes, and then a fork of the head, which folds the
+/// other writer's tail on this host, claims the namespace instead of
+/// finding the old session (see [`LateFence`] for the history).
 #[tokio::test]
-async fn an_open_that_waited_for_a_close_that_found_a_fence_returns_the_fenced_handle() {
+async fn an_open_that_waited_for_a_close_that_found_a_fence_returns_writer_fenced() {
     let mut history = LateFence::start("waited-late-fence").await;
     let sessions = Arc::clone(&history.state.namespaces);
     let namespace_id = history.namespace_id.clone();
@@ -621,6 +623,15 @@ async fn an_open_that_waited_for_a_close_that_found_a_fence_returns_the_fenced_h
     assert!(futures::poll!(waiting.as_mut()).is_pending());
     let (status, bytes) = history.release().await;
     assert_eq!(status, StatusCode::CONFLICT, "{bytes:?}");
+    let error = error_body(&bytes);
+    assert_eq!(error.code, ErrorCode::WriterFenced.as_str());
+    let details = error.details.expect("fence details");
+    assert_eq!(
+        details.active_writer_epoch.map(|epoch| epoch.0),
+        Some(history.winning_epoch)
+    );
+    let active_writer = details.active_writer.expect("the newer writer");
+    assert_eq!(active_writer.active_writer_id.as_str(), "winning-host");
     assert_eq!(
         history.namespaces.held_ids(),
         std::slice::from_ref(&namespace_id),
@@ -631,19 +642,25 @@ async fn an_open_that_waited_for_a_close_that_found_a_fence_returns_the_fenced_h
     let (status, bytes) = send(&history.router, Method::POST, &close, String::new()).await;
     assert_eq!(status, StatusCode::OK, "{bytes:?}");
     assert!(history.namespaces.held_ids().is_empty());
-    let handle = waiting.await.expect("the open that waited");
-    assert_eq!(
-        handle
-            .create_directory("/resumed")
-            .await
-            .expect_err("the session is fenced")
-            .code(),
-        ErrorCode::WriterFenced
-    );
+    let forks = format!("/v0/namespaces/{namespace_id}/forks");
+    let (status, bytes) = send(&history.router, Method::POST, &forks, String::new()).await;
+    assert_eq!(status, StatusCode::OK, "the fork claims: {bytes:?}");
     assert_eq!(
         writer_epoch(&history.state, &namespace_id).await,
-        history.winning_epoch
+        history.winning_epoch + 1
     );
+
+    let error = match waiting.await {
+        Ok(_) => panic!("the open that waited returns a session"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), ErrorCode::WriterFenced);
+    let details = error.details().expect("fence details");
+    assert_eq!(
+        details.active_writer_epoch.map(|epoch| epoch.0),
+        Some(history.winning_epoch)
+    );
+    assert!(history.namespaces.held_ids().is_empty());
 }
 
 /// Checks that an explicit close whose own fold finds the session fenced
@@ -718,14 +735,16 @@ async fn an_explicit_close_drops_a_session_that_its_fold_finds_fenced() {
         assert_eq!(writer_epoch(&state, &namespace_id).await, winning_epoch + 1);
         let replacement = namespaces.entry(&namespace_id).expect("the new session");
         if let Some((report, joining)) = report {
-            let fenced = CloseNamespaceReport {
-                closed: Some(ClosedSession {
+            let found = report.as_ref().expect("the close's report");
+            assert_eq!(
+                found.closed,
+                Some(ClosedSession {
                     drained_commits: 0,
                     tail_folded: false,
-                }),
-                fenced: true,
-            };
-            assert_eq!(report, Some(fenced));
+                })
+            );
+            let fence = found.fenced.as_ref().expect("the close finds the fence");
+            assert_eq!(fence.active_epoch.0, winning_epoch);
             if let Some(joining) = joining {
                 assert_eq!(joining.await.expect("the joining close"), report);
             }
@@ -837,7 +856,9 @@ async fn an_explicit_close_during_the_drain_of_a_fenced_session_waits_for_the_dr
     );
     let report = first.await.expect("the first close");
     assert!(
-        report.as_ref().is_some_and(|report| report.fenced),
+        report
+            .as_ref()
+            .is_some_and(|report| report.fenced.is_some()),
         "{report:?}"
     );
     assert_eq!(second.await.expect("the second close"), report);
