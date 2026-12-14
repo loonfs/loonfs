@@ -410,7 +410,9 @@ async fn an_unconfirmed_check_plans_again_only_the_results_that_dont_stand() {
     assert_eq!(counter(&recorder, "loonfs.publisher.panics"), 1);
     // A run without candidates loads nothing, so the load shows that a
     // second run planned the refused requests, and the single preparation
-    // above shows that the run left out the panicking commit.
+    // above shows that the run left out the panicking commit. A refused
+    // request that the second run left out would keep the first run's
+    // identical refusal, so no result shows whether that run planned both.
     assert_eq!(
         counter(&recorder, "loonfs.publisher.tail_replays"),
         replays + 1,
