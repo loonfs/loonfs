@@ -492,7 +492,9 @@ fn cached_head(anchor: &NamespaceReadAnchor, observed: Observation) -> CachedHea
 /// a gate removes the entries of dropped gates only once the table has twice
 /// the entries it had after the last removal, so creating N gates costs
 /// O(N) in all, and the table has at most twice the live gates that it had
-/// at the last removal, or two entries.
+/// at the last removal, or two entries. A removal scans the table's whole
+/// room and not its entries, so it also gives back the room of the dropped
+/// gates.
 #[derive(Default)]
 pub(super) struct HeadGates {
     gates: HashMap<NamespaceId, Weak<tokio::sync::RwLock<()>>>,
@@ -507,6 +509,7 @@ impl HeadGates {
         }
         if self.gates.len() >= 2 * self.pruned_len.max(1) {
             self.gates.retain(|_, gate| gate.strong_count() > 0);
+            self.gates.shrink_to_fit();
             self.pruned_len = self.gates.len();
         }
         let gate = Arc::default();
@@ -541,5 +544,25 @@ mod tests {
         for (index, gate) in live.iter().enumerate() {
             assert!(Arc::ptr_eq(gate, &table.get_or_create(&namespace(index))));
         }
+    }
+    /// Checks that the table gives its room back once many live gates are
+    /// dropped, so each later removal of dropped gates scans a table the size
+    /// of the live gates, and not one the size of the old peak.
+    #[test]
+    fn the_gate_table_shrinks_after_its_live_gates_are_dropped() {
+        let mut table = HeadGates::default();
+        let namespace = |index: usize| NamespaceId::parse(format!("ns-{index}")).expect("id");
+        let peak: Vec<_> = (0..10_000)
+            .map(|index| table.get_or_create(&namespace(index)))
+            .collect();
+        drop(peak);
+        for index in 10_000..20_000 {
+            drop(table.get_or_create(&namespace(index)));
+        }
+        assert!(
+            table.gates.capacity() < 64,
+            "the table keeps room for {} entries after its gates were dropped",
+            table.gates.capacity()
+        );
     }
 }
