@@ -26,7 +26,7 @@ pub struct CloseNamespaceReport {
     /// What the close did to the session, or `None` when an earlier close
     /// had already closed the session outside the runtime's shutdown.
     pub closed: Option<ClosedSession>,
-    /// The fence of the closed session, which names the newer writer, or
+    /// The fence of the closed session, which identifies the newer writer, or
     /// `None` when no other writer fenced the session.
     pub fenced: Option<WriterFence>,
 }

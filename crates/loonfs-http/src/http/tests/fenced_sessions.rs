@@ -407,8 +407,9 @@ fn write(commit_id: &str) -> String {
 }
 
 impl LateFence {
-    /// Builds the history up to the parked put. A commit's WAL put fails
-    /// with a transport error, whose unknown outcome ends the session.
+    /// Builds the history up to the close that waits for the parked put. A
+    /// commit's WAL put fails with a transport error, whose unknown outcome
+    /// ends the session.
     async fn start(name: &str) -> Self {
         let directory = tempdir().expect("tempdir");
         let namespace_id = namespace_id(name);
@@ -608,7 +609,7 @@ async fn an_explicit_close_that_joins_an_open_s_close_drops_the_fenced_session()
     assert!(namespaces.held_ids().is_empty());
 }
 
-/// Checks that an open that waited for a close which found the session
+/// Checks that an open that waited for a close that found the session
 /// fenced returns `writer_fenced` with the other writer's details, and
 /// keeps no handle of the session. An explicit close drops the kept session
 /// before the open resumes, and then a fork of the head, which folds the
@@ -757,11 +758,11 @@ async fn an_explicit_close_drops_a_session_that_its_fold_finds_fenced() {
     }
 }
 
-/// Checks that an explicit close that arrives while another explicit close
-/// drains a session that a newer writer fenced meanwhile joins that close
-/// and returns its report once the drain ends, instead of dropping the
-/// session at once, and that a write during the host's shutdown returns
-/// `writer_fenced`, not `shutting_down`, while the close runs.
+/// Checks that a second explicit close joins a first explicit close, whose
+/// drain a newer writer's fence interrupts, and returns the first close's
+/// report once the drain ends, instead of dropping the session at once. A
+/// write during the host's shutdown returns `writer_fenced`, not
+/// `shutting_down`, while the close runs.
 ///
 /// A retention window change parks at its manifest put and a commit parks
 /// at its WAL put. The first close waits for the commit. The other host
@@ -836,8 +837,8 @@ async fn an_explicit_close_during_the_drain_of_a_fenced_session_waits_for_the_dr
         futures::poll!(second.as_mut()).is_pending(),
         "the second close waits for the first close's drain"
     );
-    // Once shutdown begins, a write still returns the session's fence,
-    // which comes before the close that runs.
+    // Once shutdown begins, a write returns the session's fence, which
+    // comes before both the shutdown and the close that runs.
     state.runtime.close_admission();
     let uri = format!("/v0/namespaces/{namespace_id}/commits");
     let (status, bytes) = send(&router, Method::POST, &uri, write("during-shutdown")).await;
