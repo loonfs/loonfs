@@ -129,7 +129,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             "a publication takes a turn of its own namespace's publication lane"
         );
         let outcome = turn
-            .epoch(self)
+            .epoch()
             .send_put(self.publish_manifest_from(payload, added, clock, Some(turn.basis())))
             .await?;
         let winner = match outcome {

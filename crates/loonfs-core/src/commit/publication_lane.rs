@@ -39,7 +39,7 @@ use std::sync::Arc;
 #[derive(Debug, Clone)]
 pub struct PublicationLane(Arc<LaneState>);
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct LaneState {
     /// A `tokio` mutex, because a publication keeps the lane across its
     /// manifest put and the boundary read after it.
@@ -48,10 +48,16 @@ struct LaneState {
 }
 
 impl PublicationLane {
-    /// Returns the lane of a new writer session, which its commit engine
-    /// creates.
-    pub(crate) fn new() -> Self {
-        Self(Arc::default())
+    /// Returns the lane of a new writer session of `namespace`, which its
+    /// commit engine creates.
+    pub(crate) fn new<S>(namespace: &NamespaceStore<S>) -> Self {
+        Self(Arc::new(LaneState {
+            turn: tokio::sync::Mutex::default(),
+            status: SharedWriterSessionStatus::new(
+                Arc::clone(&namespace.head_and_wal_tail_cache),
+                namespace.namespace_id.clone(),
+            ),
+        }))
     }
 
     /// Waits for the lane and keeps it until the caller drops the guard.
@@ -176,10 +182,10 @@ impl LaneTurn<'_> {
         &self.writer
     }
 
-    /// Returns the epoch of the session of `namespace`, which the
-    /// publication sends its manifest put through.
-    pub(crate) fn epoch<'a, S>(&'a self, namespace: &'a NamespaceStore<S>) -> SessionEpoch<'a> {
-        SessionEpoch::new(&self.guard.lane.0.status, namespace)
+    /// Returns the epoch of the session, which the publication sends its
+    /// manifest put through.
+    pub(crate) fn epoch(&self) -> SessionEpoch<'_> {
+        SessionEpoch::new(&self.guard.lane.0.status)
     }
 
     /// Records `published`, the manifest that the publication published, as

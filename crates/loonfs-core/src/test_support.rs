@@ -357,6 +357,15 @@ pub fn namespace_store<S>(store: S, namespace_id: &NamespaceId) -> NamespaceStor
     )
 }
 
+/// Returns the status of a new writer session of the namespace `demo`, in a
+/// runtime whose head cache keeps nothing.
+pub fn session_status() -> crate::publish::SharedWriterSessionStatus {
+    crate::publish::SharedWriterSessionStatus::new(
+        Arc::new(crate::cache::HeadAndWalTailCache::unshared(0)),
+        NamespaceId::parse("demo").expect("a valid namespace ID"),
+    )
+}
+
 /// Returns `pool_id`'s components over `store`, with the components of
 /// [`namespace_store`].
 pub fn pool_store<S>(store: S, pool_id: &PoolId) -> crate::PoolStore<S> {

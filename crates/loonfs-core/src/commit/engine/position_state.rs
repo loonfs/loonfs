@@ -103,7 +103,7 @@ impl PositionState {
         } = loaded;
         let wal_tail_discovered = publish_view.tail_discovered;
         let writer = publish_view.acquired_writer.clone();
-        let epoch = SessionEpoch::new(self.current.session_status(), namespace);
+        let epoch = SessionEpoch::new(self.current.session_status());
         let published = crate::commit::batch::publish_namespace_commits_batch_against_publish_view(
             candidates,
             &publish_view,

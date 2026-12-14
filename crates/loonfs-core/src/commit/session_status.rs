@@ -9,8 +9,10 @@ use super::publication_lane::PublicationLane;
 use super::publish_view::WriterPosition;
 use crate::error::CoreError;
 use crate::namespace::control::LoadedManifest;
+use crate::namespace::head_cache::HeadAndWalTailCache;
 use crate::namespace::held::Held;
 use crate::namespace::writer_epoch::AcquiredWriter;
+use loonfs_types::NamespaceId;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// One writer session's status with its newest published manifest, which
@@ -49,8 +51,23 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// panic there would abort the process. Each change under the mutex is one
 /// assignment of the status, so a poisoned mutex still has a status that
 /// was set whole.
-#[derive(Debug, Clone, Default)]
-pub struct SharedWriterSessionStatus(Arc<Mutex<WriterSessionStatus>>);
+///
+/// Every end of the session (a fence, a deleted namespace, or an epoch that
+/// an unknown outcome ended) drops the runtime's cached head of the
+/// namespace before it sets the status, under the lock (see
+/// [`LockedWriterSessionStatus::end`]). So no task sees the session ended
+/// while a head that a read cached before the end is still there.
+#[derive(Debug, Clone)]
+pub struct SharedWriterSessionStatus(Arc<SessionStatusState>);
+
+#[derive(Debug)]
+struct SessionStatusState {
+    status: Mutex<WriterSessionStatus>,
+    /// The runtime's cached heads, of which the session drops its
+    /// namespace's at each end of the session.
+    heads: Arc<HeadAndWalTailCache>,
+    namespace_id: NamespaceId,
+}
 
 /// Where [`SharedWriterSessionStatus::follow`] leaves a position.
 #[derive(Debug)]
@@ -70,6 +87,16 @@ pub enum FollowOutcome {
 }
 
 impl SharedWriterSessionStatus {
+    /// Returns the status of a new session of `namespace_id`, which hasn't
+    /// acquired its epoch, in a runtime whose cached heads are `heads`.
+    pub(crate) fn new(heads: Arc<HeadAndWalTailCache>, namespace_id: NamespaceId) -> Self {
+        Self(Arc::new(SessionStatusState {
+            status: Mutex::new(WriterSessionStatus::default()),
+            heads,
+            namespace_id,
+        }))
+    }
+
     /// Locks the session's status. While the caller has the lock, no
     /// publication records a manifest and the epoch neither starts nor ends,
     /// so a caller that brings a position up to the recorded manifest and
@@ -80,7 +107,7 @@ impl SharedWriterSessionStatus {
             shared: self,
             // Dropping a replaced position and handing a dropped one's tail
             // to the read cache happen after the unlock.
-            status: self.0.lock().unwrap_or_else(PoisonError::into_inner),
+            status: self.0.status.lock().unwrap_or_else(PoisonError::into_inner),
         }
     }
 
@@ -118,12 +145,12 @@ impl SharedWriterSessionStatus {
         let mut session = self.lock();
         match error {
             CoreError::WriterFenced(fence) => {
-                session.set(WriterSessionStatus::Fenced(fence.clone()));
+                session.end(WriterSessionStatus::Fenced(fence.clone()));
             }
             CoreError::NamespaceDeleted { .. }
                 if !matches!(*session, WriterSessionStatus::Fenced(_)) =>
             {
-                session.set(WriterSessionStatus::NamespaceGone);
+                session.end(WriterSessionStatus::NamespaceGone);
             }
             _ => {}
         }
@@ -134,17 +161,21 @@ impl SharedWriterSessionStatus {
     /// which starts no unit after that (see
     /// [`SessionEpoch::send_put`](super::session_epoch::SessionEpoch::send_put)).
     /// A fenced session, or one whose namespace is gone, keeps its status.
-    /// Returns whether the session still has its epoch.
+    ///
+    /// A put that ends while the session has no epoch drops the cached head
+    /// too, because the session has no position to record the put in, and a
+    /// read since the session's end may have cached a head below the put.
     ///
     /// The status is the one that the put was sent under, or that an
     /// earlier unknown outcome left, because a session acquires its epoch
     /// once, before its first put.
-    pub(crate) fn settle_put(&self, known: bool) -> bool {
+    pub(crate) fn settle_put(&self, known: bool) {
         let mut status = self.lock();
-        if !known && matches!(*status, WriterSessionStatus::Acquired { .. }) {
-            status.set(WriterSessionStatus::EpochEnded);
+        match *status {
+            WriterSessionStatus::Acquired { .. } if known => {}
+            WriterSessionStatus::Acquired { .. } => status.end(WriterSessionStatus::EpochEnded),
+            _ => status.drop_cached_head(),
         }
-        matches!(*status, WriterSessionStatus::Acquired { .. })
     }
 }
 
@@ -172,8 +203,22 @@ impl LockedWriterSessionStatus<'_> {
     }
 
     /// Sets the session's status to `status`.
-    pub(crate) fn set(&mut self, status: WriterSessionStatus) {
+    fn set(&mut self, status: WriterSessionStatus) {
         *self.status = status;
+    }
+
+    /// Ends the session with `ended`, a fence, a deleted namespace or an
+    /// ended epoch, after it drops the namespace's cached head, so every task
+    /// that sees the end reads the namespace from the store.
+    fn end(&mut self, ended: WriterSessionStatus) {
+        self.drop_cached_head();
+        self.set(ended);
+    }
+
+    /// Drops the runtime's cached head of the session's namespace.
+    fn drop_cached_head(&self) {
+        let state = &self.shared.0;
+        state.heads.invalidate_head(&state.namespace_id);
     }
 
     /// Starts the writer epoch `writer`, which the session acquired, with
@@ -207,7 +252,7 @@ impl LockedWriterSessionStatus<'_> {
             return;
         };
         if published.manifest().payload().status.is_deleted() {
-            self.set(WriterSessionStatus::NamespaceGone);
+            self.end(WriterSessionStatus::NamespaceGone);
             return;
         }
         if recorded.manifest_no() >= published.manifest_no() {
@@ -389,7 +434,7 @@ mod tests {
                 checked.clone(),
             )
         };
-        let status = SharedWriterSessionStatus::default();
+        let status = crate::test_support::session_status();
         status.lock().acquire(
             AcquiredWriter {
                 writer_id: loonfs_test_support::ids::writer_id("writer-a"),
@@ -403,6 +448,85 @@ mod tests {
                 status.recorded().as_ref().map(Held::manifest_no),
                 Some(ManifestNo(expected)),
                 "after recording manifest {recorded}"
+            );
+        }
+    }
+
+    /// Checks that each end of a session (a fence, a deleted namespace, a
+    /// recorded tombstone and an unknown outcome) has dropped the
+    /// namespace's cached head by the time the status shows the end, and
+    /// that a read's load that started before the end installs nothing
+    /// after it.
+    #[test]
+    fn every_end_of_the_session_drops_the_cached_head_first() {
+        let checked = Observation::now(Arc::new(ManualClock::new(1_000)));
+        let namespace_id = loonfs_test_support::ids::namespace_id("demo");
+        let manifest = |status| {
+            crate::test_support::held_manifest(
+                NamespaceManifestPayload {
+                    manifest_no: ManifestNo(2),
+                    status,
+                    ..NamespaceManifestPayload::initial(
+                        namespace_id.clone(),
+                        loonfs_test_support::ids::numbered_pool_id(1),
+                        1_000,
+                        loonfs_test_support::test_actor(),
+                    )
+                },
+                checked.clone(),
+            )
+        };
+        let fence = CoreError::WriterFenced(crate::error::WriterFence {
+            fenced_epoch: loonfs_types::WriterEpoch(1),
+            active_epoch: loonfs_types::WriterEpoch(2),
+            active_writer: loonfs_types::format::control::WriterBlock {
+                writer_id: loonfs_test_support::ids::writer_id("writer-b"),
+                acquired_at_ms: 2_000,
+            },
+        });
+        let deleted = CoreError::NamespaceDeleted {
+            namespace_id: namespace_id.clone(),
+        };
+        let tombstone = manifest(loonfs_types::format::control::NamespaceStatus::Deleted {
+            deleted_at_ms: 2_000,
+        });
+        let ends: [(&str, Box<dyn Fn(&SharedWriterSessionStatus)>); 4] = [
+            ("a fence", Box::new(|status| status.record_session_error(&fence))),
+            (
+                "a deleted namespace",
+                Box::new(|status| status.record_session_error(&deleted)),
+            ),
+            ("a tombstone", Box::new(|status| status.record(&tombstone))),
+            ("an unknown outcome", Box::new(|status| status.settle_put(false))),
+        ];
+        for (end, end_session) in ends {
+            let heads = Arc::new(HeadAndWalTailCache::unshared(1 << 20));
+            let status = SharedWriterSessionStatus::new(Arc::clone(&heads), namespace_id.clone());
+            status.lock().acquire(
+                AcquiredWriter {
+                    writer_id: loonfs_test_support::ids::writer_id("writer-a"),
+                    writer_epoch: loonfs_types::WriterEpoch(1),
+                },
+                manifest(loonfs_types::format::control::NamespaceStatus::Active {}),
+            );
+            let head = crate::namespace::head_cache::tests::head_at;
+            heads.start_head(&namespace_id).install(head(1, 1, &checked));
+            let load = heads.start_head(&namespace_id);
+
+            end_session(&status);
+
+            assert!(
+                !matches!(*status.lock(), WriterSessionStatus::Acquired { .. }),
+                "{end} ends the session"
+            );
+            assert!(
+                heads.get_head(&namespace_id).is_none(),
+                "{end} drops the cached head before the end shows"
+            );
+            load.install(head(2, 1, &checked));
+            assert!(
+                heads.get_head(&namespace_id).is_none(),
+                "a load that started before {end} installs nothing after it"
             );
         }
     }

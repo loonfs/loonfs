@@ -488,10 +488,7 @@ mod tests {
                 batch: &batch,
                 attempt,
             },
-            &SessionEpoch::new(
-                &crate::publish::SharedWriterSessionStatus::default(),
-                &namespace,
-            ),
+            &SessionEpoch::new(&crate::test_support::session_status()),
         )
         .await;
 
@@ -557,10 +554,7 @@ mod tests {
                 batch: &batch,
                 attempt: batch.observe(),
             },
-            &SessionEpoch::new(
-                &crate::publish::SharedWriterSessionStatus::default(),
-                &namespace,
-            ),
+            &SessionEpoch::new(&crate::test_support::session_status()),
         )
         .await;
 

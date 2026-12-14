@@ -3,9 +3,6 @@
 
 use super::session_status::SharedWriterSessionStatus;
 use crate::error::Result;
-use crate::namespace::head_cache::HeadAndWalTailCache;
-use crate::namespace::store::NamespaceStore;
-use loonfs_types::NamespaceId;
 use std::future::Future;
 
 /// A writer session's epoch, through which the session sends each of its
@@ -25,28 +22,17 @@ use std::future::Future;
 ///
 /// A put that ends, however it ends, while the session has no epoch also
 /// drops this runtime's cached head of the namespace before the put's
-/// caller hears the outcome. The session then has no position to record
-/// the put in, and a read that ran meanwhile may have cached a head below
-/// the put, so the next read loads the head from the store instead.
+/// caller hears the outcome (see
+/// [`SharedWriterSessionStatus::settle_put`]).
 #[derive(Debug)]
 pub(crate) struct SessionEpoch<'a> {
     session: &'a SharedWriterSessionStatus,
-    heads: &'a HeadAndWalTailCache,
-    namespace_id: &'a NamespaceId,
 }
 
 impl<'a> SessionEpoch<'a> {
-    /// Returns the epoch of the session of `namespace` whose status
-    /// `session` keeps.
-    pub(crate) fn new<S>(
-        session: &'a SharedWriterSessionStatus,
-        namespace: &'a NamespaceStore<S>,
-    ) -> Self {
-        Self {
-            session,
-            heads: &namespace.head_and_wal_tail_cache,
-            namespace_id: &namespace.namespace_id,
-        }
+    /// Returns the epoch of the session whose status `session` keeps.
+    pub(crate) fn new(session: &'a SharedWriterSessionStatus) -> Self {
+        Self { session }
     }
 
     /// Sends `put` under the epoch and returns its result. The session loses
@@ -67,9 +53,8 @@ impl<'a> SessionEpoch<'a> {
     }
 }
 
-/// A put of the session in flight, which ends the session's epoch when it's
-/// dropped before the put's outcome is known, and drops the cached head when
-/// the session has no epoch at the put's end (see [`SessionEpoch`]).
+/// A put of the session in flight, which settles the put when it's dropped
+/// (see [`SessionEpoch`]).
 struct PutInFlight<'a> {
     epoch: &'a SessionEpoch<'a>,
     known: bool,
@@ -77,9 +62,7 @@ struct PutInFlight<'a> {
 
 impl Drop for PutInFlight<'_> {
     fn drop(&mut self) {
-        if !self.epoch.session.settle_put(self.known) {
-            self.epoch.heads.invalidate_head(self.epoch.namespace_id);
-        }
+        self.epoch.session.settle_put(self.known);
     }
 }
 
@@ -102,7 +85,7 @@ mod tests {
     /// epoch while both are in flight.
     #[tokio::test]
     async fn a_known_outcome_does_not_restore_the_epoch_after_the_other_queues_unknown_outcome() {
-        let session = SharedWriterSessionStatus::default();
+        let session = crate::test_support::session_status();
         session.lock().acquire(
             AcquiredWriter {
                 writer_id: loonfs_test_support::ids::writer_id("writer-a"),
@@ -118,12 +101,7 @@ mod tests {
                 Observation::now(Arc::new(ManualClock::new(1_000))),
             ),
         );
-        let directory = tempfile::tempdir().expect("tempdir");
-        let namespace = crate::test_support::namespace_store(
-            loonfs_objectstore::local_fs_store::LocalFsStore::new(directory.path()).expect("store"),
-            &loonfs_test_support::ids::namespace_id("demo"),
-        );
-        let epoch = SessionEpoch::new(&session, &namespace);
+        let epoch = SessionEpoch::new(&session);
         let (settle_commit, commit_settled) = oneshot::channel::<()>();
         let (settle_fold, fold_settled) = oneshot::channel::<()>();
         let commit = epoch.send_put(async {
