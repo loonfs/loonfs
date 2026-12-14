@@ -18,7 +18,8 @@ use crate::namespace::read_anchor::project_anchor_tail;
 use crate::namespace::store::NamespaceStore;
 use crate::pool_store::PoolStore;
 use crate::time::{Observation, OperationClock};
-use futures::{future, TryStreamExt};
+use futures::stream::FuturesOrdered;
+use futures::{StreamExt, TryStreamExt};
 use loonfs_objectstore::keys::{metadata_segment_object_key, pool_members_prefix};
 use loonfs_objectstore::layout::{parse_object_key, DurableObjectFamily};
 use loonfs_objectstore::ObjectStore;
@@ -176,11 +177,14 @@ impl PoolRoots {
     }
 
     /// Lists the pool's member list once, and reads the roots of the listed
-    /// members in batches of at most [`POOL_MEMBER_READS_IN_FLIGHT`]. A
-    /// batch's reads all finish before the listing is read further, because
-    /// a member read that nothing polls while the listing waits for its next
-    /// page can keep something that the listing needs, such as the store
-    /// client's credentials while that read refreshes them.
+    /// members in batches of at most [`POOL_MEMBER_READS_IN_FLIGHT`]. The
+    /// collection handles each result of a batch as it arrives, in listing
+    /// order, and all of the batch's reads finish before the listing is read
+    /// further, because a member read that nothing polls while the listing
+    /// waits for its next page can keep something that the listing needs,
+    /// such as the store client's credentials while that read refreshes
+    /// them. Pushing a read into the batch doesn't start it, so no read is
+    /// started while the collection waits for the listing.
     ///
     /// The collection reads each member once, and charges each root to its
     /// budget as the root arrives, whichever member's read it arrives from.
@@ -205,7 +209,7 @@ impl PoolRoots {
         });
         let mut listing_done = false;
         while !listing_done {
-            let mut batch = Vec::with_capacity(POOL_MEMBER_READS_IN_FLIGHT);
+            let mut batch = FuturesOrdered::new();
             while batch.len() < POOL_MEMBER_READS_IN_FLIGHT {
                 let Some(entry) = entries
                     .try_next()
@@ -234,12 +238,12 @@ impl PoolRoots {
                 let member = pool.member(member_id.clone());
                 let pool_id = pool.pool_id.clone();
                 let roots = &roots;
-                batch.push(async move {
+                batch.push_back(async move {
                     let result = load_member_roots(&member, &pool_id, now_ms, roots).await;
                     (member_id, result)
                 });
             }
-            for (member_id, result) in future::join_all(batch).await {
+            while let Some((member_id, result)) = batch.next().await {
                 match result {
                     Ok(Some(status)) => self.members.insert(member_id, status)?,
                     Ok(None) => {}
