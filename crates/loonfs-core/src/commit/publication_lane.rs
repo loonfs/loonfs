@@ -100,7 +100,7 @@ impl LaneGuard<'_> {
     /// published one is another writer's, which the snapshot can write its
     /// record on as any process can.
     pub fn basis_over(&self, planned: Held<LoadedManifest>) -> Held<LoadedManifest> {
-        match self.lane.0.status.recorded() {
+        match self.lane.session_status().recorded() {
             Some(recorded) if recorded.manifest_no() > planned.manifest_no() => recorded,
             _ => planned,
         }
@@ -184,13 +184,13 @@ impl LaneTurn<'_> {
     /// Returns the session's status, which the publication sends its
     /// manifest put through (see [`SharedWriterSessionStatus::send_put`]).
     pub(crate) fn session(&self) -> &SharedWriterSessionStatus {
-        &self.guard.lane.0.status
+        self.guard.lane.session_status()
     }
 
     /// Records `published`, the manifest that the publication published, as
     /// the session's newest published manifest, and ends the turn.
     pub(crate) fn record(self, published: &Held<LoadedManifest>) {
-        self.guard.lane.0.status.record(published);
+        self.session().record(published);
     }
 
     /// Records what `error`, the error of the publication's put, says about
@@ -198,6 +198,6 @@ impl LaneTurn<'_> {
     /// [`SharedWriterSessionStatus::record_session_error`]), and ends the turn. A
     /// fence then stops both queues of the session.
     pub(crate) fn record_error(self, error: &CoreError) {
-        self.guard.lane.0.status.record_session_error(error);
+        self.session().record_session_error(error);
     }
 }
