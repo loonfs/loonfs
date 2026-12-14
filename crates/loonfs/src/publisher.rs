@@ -711,7 +711,7 @@ impl NamespacePublisher {
     /// whichever unit found out: cancels the session's stop, and so its
     /// compaction, and records a fence in the
     /// `loonfs.publisher.sessions_fenced` metric. The session's status
-    /// dropped the namespace's cached head before it recorded the end (see
+    /// drops the namespace's cached head before it records the end (see
     /// [`SharedWriterSessionStatus`](loonfs_core::publish::SharedWriterSessionStatus)).
     ///
     /// A fenced session, and one whose namespace is gone, publishes nothing

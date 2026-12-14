@@ -262,8 +262,9 @@ impl RuntimeCore {
         if positioned {
             return Ok(None);
         }
-        // The source is read once the read has the gate, because a turn that
-        // the read waited for can drop the cached head.
+        // The read records whether it refreshed or loaded the head only once
+        // it has the gate, because a turn that the read waited for can drop
+        // the cached head.
         let source = match self.inner.head_and_wal_tail_cache.get_head(namespace_id) {
             Some(_) => ReadHeadSource::Refreshed,
             None => ReadHeadSource::Loaded,
@@ -495,9 +496,9 @@ fn cached_head(anchor: &NamespaceReadAnchor, observed: Observation) -> CachedHea
 /// a gate removes the entries of dropped gates only once the table has twice
 /// the entries it had after the last removal, so creating N gates costs
 /// O(N) in all, and the table has at most twice the live gates that it had
-/// at the last removal, or two entries. A removal scans the table's whole
-/// room and not its entries, so it also gives back the room of the dropped
-/// gates.
+/// at the last removal, or two entries. A scan of the table visits every
+/// slot that the table has allocated, not only its entries, so a removal
+/// also shrinks the allocation to the remaining entries.
 #[derive(Default)]
 pub(super) struct HeadGates {
     gates: HashMap<NamespaceId, Weak<tokio::sync::RwLock<()>>>,
@@ -548,9 +549,9 @@ mod tests {
             assert!(Arc::ptr_eq(gate, &table.get_or_create(&namespace(index))));
         }
     }
-    /// Checks that the table gives its room back once many live gates are
-    /// dropped, so each later removal of dropped gates scans a table the size
-    /// of the live gates, and not one the size of the old peak.
+    /// Checks that the table shrinks once many live gates are dropped, so
+    /// each later removal of dropped gates scans a table the size of the live
+    /// gates, and not one the size of the old peak.
     #[test]
     fn the_gate_table_shrinks_after_its_live_gates_are_dropped() {
         let mut table = HeadGates::default();

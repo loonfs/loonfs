@@ -54,17 +54,17 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 ///
 /// Every end of the session (a fence, a deleted namespace, or an epoch that
 /// an unknown outcome ended) drops the runtime's cached head of the
-/// namespace before it sets the status, under the lock (see
+/// namespace under the lock, before the status records the end (see
 /// [`LockedWriterSessionStatus::end`]). So no task sees the session ended
-/// while a head that a read cached before the end is still there.
+/// while a head that a read cached before the end is still in the cache.
 #[derive(Debug, Clone)]
 pub struct SharedWriterSessionStatus(Arc<SessionStatusState>);
 
 #[derive(Debug)]
 struct SessionStatusState {
     status: Mutex<WriterSessionStatus>,
-    /// The runtime's cached heads, of which the session drops its
-    /// namespace's at each end of the session.
+    /// The runtime's cached heads. The session drops its namespace's head
+    /// from them at each end of the session.
     heads: Arc<HeadAndWalTailCache>,
     namespace_id: NamespaceId,
 }
