@@ -23,18 +23,34 @@ async fn wait_for_latch(flag: &AtomicBool, notify: &Notify) {
     }
 }
 
+/// Waits until `releases` passes `seen`.
+async fn wait_for_release(releases: &AtomicUsize, seen: usize, notify: &Notify) {
+    loop {
+        let mut notified = pin!(notify.notified());
+        notified.as_mut().enable();
+        if releases.load(Ordering::SeqCst) > seen {
+            return;
+        }
+        notified.await;
+    }
+}
+
 #[derive(Debug, Default)]
 struct Gate {
     armed: AtomicBool,
     block_next: AtomicUsize,
     blocked: AtomicBool,
-    released: AtomicBool,
+    /// How many times the test released the gate. A parked operation waits
+    /// for a release after it parked, so a later arming can't park again an
+    /// operation that a release woke and that hasn't run yet.
+    releases: AtomicUsize,
     blocked_notify: Notify,
     release_notify: Notify,
 }
 
 impl Gate {
     async fn park(&self) {
+        let seen = self.releases.load(Ordering::SeqCst);
         let level_triggered = self.armed.load(Ordering::SeqCst);
         let one_shot = !level_triggered
             && self
@@ -48,7 +64,7 @@ impl Gate {
         }
         self.blocked.store(true, Ordering::SeqCst);
         self.blocked_notify.notify_waiters();
-        wait_for_latch(&self.released, &self.release_notify).await;
+        wait_for_release(&self.releases, seen, &self.release_notify).await;
         self.blocked.store(false, Ordering::SeqCst);
     }
 }
@@ -118,13 +134,12 @@ impl<S> InterceptStore<S, BlockingInterceptor> {
     pub fn release(&self) {
         let gate = &self.interceptor().gate;
         gate.armed.store(false, Ordering::SeqCst);
-        gate.released.store(true, Ordering::SeqCst);
+        gate.releases.fetch_add(1, Ordering::SeqCst);
         gate.release_notify.notify_waiters();
     }
 
     fn prepare(&self) {
         let gate = &self.interceptor().gate;
-        gate.released.store(false, Ordering::SeqCst);
         gate.blocked.store(false, Ordering::SeqCst);
     }
 }
