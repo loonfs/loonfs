@@ -391,8 +391,8 @@ fn settle_admission(slot: BatchOutcomeSlot, has_accepted_commits: bool) -> Batch
 
 /// Replaces the result of every candidate of a batch that sends nothing
 /// with `error`, except a result that stands without the batch (see
-/// [`BatchOutcomeSlot::stands_without_the_batch`]), which the batch's view
-/// still gives, because the view is unchanged.
+/// [`BatchOutcomeSlot::stands_without_the_batch`]), which stays correct
+/// because the batch's view is unchanged.
 fn fail_slots_that_need_the_batch(slots: &mut [BatchOutcomeSlot], error: &CoreError) {
     for slot in slots
         .iter_mut()

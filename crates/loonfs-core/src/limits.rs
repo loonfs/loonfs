@@ -293,8 +293,8 @@ const _: () = assert!(GC_SAFETY_MARGIN_MS >= 1000);
 ///
 /// Every manifest put starts within the publication budget of the start of
 /// its publication. Every commit batch's WAL put starts within the budget of
-/// the start of its plan, so within the budget of the write of every content
-/// object that the batch's plan writes. The provider applies a put within
+/// the start of its plan, so it also starts within the budget of the write of
+/// every content object that the batch's plan writes. The provider applies a put within
 /// its request bound, so an object older than the budget plus the request
 /// bound plus the clock allowance was written before any manifest or WAL put
 /// still in flight was planned, and no collection deletes an object that
