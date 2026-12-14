@@ -82,7 +82,18 @@ impl OperationClock {
     /// [`METADATA_PUBLICATION_BUDGET_MS`] has elapsed since the operation
     /// started.
     pub fn ensure_metadata_publication_budget(&self, namespace_id: &NamespaceId) -> Result<()> {
-        let elapsed_ms = self.elapsed_ms();
+        self.ensure_metadata_publication_budget_since(&self.origin(), namespace_id)
+    }
+
+    /// Returns `MetadataPublicationBudgetExceeded` once more than
+    /// [`METADATA_PUBLICATION_BUDGET_MS`] has elapsed since `started`, a
+    /// reading of this clock's timer.
+    pub(crate) fn ensure_metadata_publication_budget_since(
+        &self,
+        started: &Observation,
+        namespace_id: &NamespaceId,
+    ) -> Result<()> {
+        let elapsed_ms = self.timer.monotonic_now_ms().saturating_sub(started.at_ms);
         if elapsed_ms <= METADATA_PUBLICATION_BUDGET_MS {
             return Ok(());
         }

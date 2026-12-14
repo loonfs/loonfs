@@ -11,7 +11,6 @@ use super::session_status::SharedWriterSessionStatus;
 use super::unit_report::stands_without_confirmation;
 use super::wal_payload_from_commit_plan;
 use crate::error::{CoreError, Result};
-use crate::limits::METADATA_PUBLICATION_BUDGET_MS;
 use crate::namespace::state::NamespaceReadState;
 use crate::path::write::PublishPlanningSession;
 use crate::phase::Phase;
@@ -114,12 +113,14 @@ pub(crate) struct PublicationClock<'a> {
 ///
 /// No root refers to a content object that a plan writes until the WAL put,
 /// so right before the put the batch also checks when its plan started. If
-/// the plan started more than [`METADATA_PUBLICATION_BUDGET_MS`] earlier, the
-/// batch sends nothing, as a fold over its budget does, and every candidate
-/// whose result needs the put fails with `MetadataPublicationBudgetExceeded`,
-/// so the caller sends those commits again (format spec, "Clock and operation
-/// assumptions"). A plan after an expired evidence check writes its own
-/// objects, so the budget runs from the start of the latest plan.
+/// the plan started more than the publication budget
+/// ([`METADATA_PUBLICATION_BUDGET_MS`](crate::limits::METADATA_PUBLICATION_BUDGET_MS))
+/// earlier, the batch sends nothing, as a fold over its budget does, and
+/// every result except a preparation panic becomes
+/// `MetadataPublicationBudgetExceeded`, so the caller sends those commits
+/// again (format spec, "Clock and operation assumptions"). A plan after an
+/// expired evidence check writes its own objects, so the budget runs from
+/// the start of the latest plan.
 ///
 /// A batch that returns, or is dropped, while it's still planning sends no
 /// put, so the session keeps its epoch.
@@ -165,14 +166,11 @@ pub(crate) async fn publish_namespace_commits_batch_against_publish_view<
             Err(error) => return abort_batch(slots, &error),
         };
         let resulting_head = view.head().after_wal_object(wal.envelope().payload());
-        let check = clock.batch.observe();
-        let publication_now_ms = clock.batch.observed_at_ms(&check);
-        let plan_age_ms = planned.age_at(&check);
-        if plan_age_ms > METADATA_PUBLICATION_BUDGET_MS {
-            let error = CoreError::MetadataPublicationBudgetExceeded {
-                elapsed_ms: plan_age_ms,
-                budget_ms: METADATA_PUBLICATION_BUDGET_MS,
-            };
+        let publication_now_ms = clock.batch.now_ms();
+        if let Err(error) = clock
+            .batch
+            .ensure_metadata_publication_budget_since(&planned, namespace_id)
+        {
             fail_unpublished_slots(&mut slots, &error);
             return PublishBatchReport::unchanged(finish_batch_outcomes(slots));
         }
