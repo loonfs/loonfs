@@ -40,17 +40,20 @@ struct Gate {
     armed: AtomicBool,
     block_next: AtomicUsize,
     blocked: AtomicBool,
-    /// How many times the test released the gate. A parked operation waits
-    /// for a release after it parked, so a later arming can't park again an
-    /// operation that a release woke and that hasn't run yet.
+    /// How many times the test released the gate.
     releases: AtomicUsize,
+    /// The count of releases at the last arming. A parked operation waits
+    /// for a release after the arming it parked under, so a release before
+    /// the operation parks lets it through, and a later arming can't park
+    /// again an operation that a release woke and that hasn't run yet.
+    armed_at: AtomicUsize,
     blocked_notify: Notify,
     release_notify: Notify,
 }
 
 impl Gate {
     async fn park(&self) {
-        let seen = self.releases.load(Ordering::SeqCst);
+        let seen = self.armed_at.load(Ordering::SeqCst);
         let level_triggered = self.armed.load(Ordering::SeqCst);
         let one_shot = !level_triggered
             && self
@@ -140,6 +143,8 @@ impl<S> InterceptStore<S, BlockingInterceptor> {
 
     fn prepare(&self) {
         let gate = &self.interceptor().gate;
+        gate.armed_at
+            .store(gate.releases.load(Ordering::SeqCst), Ordering::SeqCst);
         gate.blocked.store(false, Ordering::SeqCst);
     }
 }
