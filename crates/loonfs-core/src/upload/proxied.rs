@@ -30,7 +30,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         bytes: &[u8],
         actor_id: &ActorId,
     ) -> Result<UploadSession> {
-        let _permit = self.namespace.content_writes.acquire().await;
+        let _permit = self.namespace.write_permits.upload_writes().acquire().await;
         let head = self.namespace.context_read_basis(context).head();
         self.namespace
             .upload_proxied_content(
@@ -52,7 +52,7 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
         body: ByteStream,
         actor_id: &ActorId,
     ) -> Result<UploadSession> {
-        let _permit = self.namespace.content_writes.acquire().await;
+        let _permit = self.namespace.write_permits.upload_writes().acquire().await;
         let head = self.namespace.context_read_basis(context).head();
         self.namespace
             .upload_proxied_content(

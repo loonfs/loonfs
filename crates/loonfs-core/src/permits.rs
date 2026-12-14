@@ -1,5 +1,5 @@
 //! Permits for one kind of work, and the counts of the work that has them
-//! or waits for them.
+//! or waits for them, and the two kinds of content object writes.
 
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,6 +27,44 @@ pub struct Permits {
 pub struct PermitCounts {
     pub running: usize,
     pub waiting: usize,
+}
+
+/// The permits of content object writes, in two pools: one for the engine's
+/// own writes and one for uploads.
+///
+/// The engine's own writes are a fold's, validation's, a merge's, and a
+/// direct download's. An upload's write stages a caller's bytes, and a
+/// streamed upload keeps its permit while it waits for the caller's body,
+/// so it never takes a permit of the engine's writes. Each pool is built
+/// from [`Permits`] that this value owns, so one pool can't serve as both.
+#[derive(Debug)]
+pub struct WritePermits {
+    content_writes: Permits,
+    upload_writes: Permits,
+}
+
+impl WritePermits {
+    /// Creates the pools from the permits of the engine's own content writes
+    /// and the permits of uploads.
+    pub fn new(content_writes: Permits, upload_writes: Permits) -> Self {
+        Self {
+            content_writes,
+            upload_writes,
+        }
+    }
+
+    /// Returns the permits of the engine's own content writes, one for each
+    /// content object that a fold, validation, a merge, or a direct download
+    /// writes.
+    pub fn content_writes(&self) -> &Permits {
+        &self.content_writes
+    }
+
+    /// Returns the permits of uploads, one for each upload that stages a
+    /// caller's bytes.
+    pub fn upload_writes(&self) -> &Permits {
+        &self.upload_writes
+    }
 }
 
 impl std::fmt::Debug for Permits {

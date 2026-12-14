@@ -263,7 +263,7 @@ async fn a_panic_in_one_commits_preparation_fails_only_that_commit() {
         ErrorCode::PathNotFound
     );
     assert_eq!(
-        engine.namespace.content_writes.counts(),
+        engine.namespace.write_permits.content_writes().counts(),
         crate::PermitCounts::default()
     );
 

@@ -521,7 +521,7 @@ impl PublisherRegistry {
                     return Ok(Entry::Closing(live.publisher.clone()));
                 }
                 NamespaceSessionStatus::Ended(_) => {
-                    live.publisher.read_position.clear();
+                    live.publisher.read_position.end_as_cached_head();
                     state.sessions.remove(namespace_id);
                     replaces = true;
                 }

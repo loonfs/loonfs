@@ -285,8 +285,7 @@ async fn a_fold_at_the_write_stop_puts_on_its_basis_with_no_request_first() {
     let publisher = fixture.namespace.session().publisher.clone();
     let tail_objects = || async {
         publisher
-            .engine
-            .lock()
+            .lock_engine()
             .await
             .wal_tail_objects()
             .unwrap_or(0)

@@ -84,14 +84,19 @@ fn blocking_publication_store(
     root: impl AsRef<Path>,
     namespace_id: &NamespaceId,
 ) -> BlockingStore<LocalFsStore> {
-    let prefix = loonfs_objectstore::keys::namespace_prefix(namespace_id);
-    BlockingStore::matching(
+    blocking_publications(
         LocalFsStore::new(root.as_ref()).expect("store"),
-        move |operation| {
-            operation.key().starts_with(&prefix)
-                && matches!(operation.kind(), OperationKind::Put { bytes, mode: PutMode::CreateIfAbsent } if is_publication(bytes))
-        },
+        namespace_id,
     )
+}
+
+/// Wraps `inner` so that a test can park the namespace's publication puts.
+fn blocking_publications<S>(inner: S, namespace_id: &NamespaceId) -> BlockingStore<S> {
+    let prefix = loonfs_objectstore::keys::namespace_prefix(namespace_id);
+    BlockingStore::matching(inner, move |operation| {
+        operation.key().starts_with(&prefix)
+            && matches!(operation.kind(), OperationKind::Put { bytes, mode: PutMode::CreateIfAbsent } if is_publication(bytes))
+    })
 }
 
 #[derive(Debug)]
@@ -2989,8 +2994,7 @@ async fn a_runtime_fold_writes_inline_content_to_an_inline_extent_and_reanchors_
     let input = namespace_writer
         .session()
         .publisher
-        .engine
-        .lock()
+        .lock_engine()
         .await
         .writer_position()
         .expect("reanchored projection");
@@ -3071,7 +3075,7 @@ async fn a_failed_fold_keeps_the_position_until_the_next_fold() {
         .publisher
         .live_publisher(&namespace_id)
         .expect("live session");
-    let tail_objects = || async { publisher.engine.lock().await.wal_tail_objects() };
+    let tail_objects = || async { publisher.lock_engine().await.wal_tail_objects() };
 
     assert_eq!(failing.attempts(), 1);
     assert!(
@@ -3197,7 +3201,7 @@ async fn a_panicked_fold_drops_the_position_and_ends_the_session() {
         .publisher
         .live_publisher(&namespace_id)
         .expect("live session");
-    let tail_objects = publisher.engine.lock().await.wal_tail_objects();
+    let tail_objects = publisher.lock_engine().await.wal_tail_objects();
     assert!(
         tail_objects.is_some_and(|objects| objects < FOLD_AT_WAL_OBJECTS.get()),
         "{tail_objects:?}"

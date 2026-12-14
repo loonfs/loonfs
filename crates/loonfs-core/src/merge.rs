@@ -391,7 +391,11 @@ impl<S: ObjectStore, M> NamespaceEngine<S, M> {
             head,
             &main.wal_tail,
             main.metadata_view(),
-            ContentWrites::new(&self.namespace.store, &self.namespace.content_writes, head),
+            ContentWrites::new(
+                &self.namespace.store,
+                self.namespace.write_permits.content_writes(),
+                head,
+            ),
             self.namespace.inline_content_threshold_bytes,
             prepared_at_ms,
         )
