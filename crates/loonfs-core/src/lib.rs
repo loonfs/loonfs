@@ -10,8 +10,7 @@
 //!
 //! A [`NamespaceStore`] contains one namespace's object store with the caches,
 //! clocks, content and upload write permits, and run policy its operations
-//! use. Commits
-//! are published as candidate batches through
+//! use. Commits are published as candidate batches through
 //! [`publish::NamespaceCommitEngine`]; day-to-day reads and writes should go
 //! through the `loonfs` crate's `LoonFs` runtime and `Namespace` handles,
 //! which wrap this crate with caching and batching.

@@ -1,7 +1,7 @@
 //! [`NamespaceStore`]: one namespace's object store with the caches, clocks,
-//! content and upload write permits, run policy, and inline tail limit that its
-//! operations use. Each operation is a method in the module that implements
-//! it.
+//! content and upload write permits, run policy, and inline tail limit that
+//! its operations use. Each operation is a method in the module that
+//! implements it.
 
 use crate::engine::RuntimeReadContext;
 use crate::namespace::basis::ReadBasis;
@@ -16,8 +16,8 @@ use loonfs_types::{MonotonicTimer, NamespaceId, WallClock};
 use std::sync::Arc;
 
 /// One namespace's object store, with the segment cache, clocks, content
-/// and upload write permits, run policy, and inline tail limit that the namespace's
-/// operations use.
+/// and upload write permits, run policy, and inline tail limit that the
+/// namespace's operations use.
 #[derive(Debug, Clone)]
 pub struct NamespaceStore<S> {
     pub(crate) store: S,
