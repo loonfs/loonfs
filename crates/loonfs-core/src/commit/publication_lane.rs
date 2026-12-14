@@ -2,7 +2,6 @@
 //! publication of one writer session goes, the guard of the kept lane, and
 //! the turn that one publication takes.
 
-use super::session_epoch::SessionEpoch;
 use super::session_status::SharedWriterSessionStatus;
 use crate::error::CoreError;
 use crate::namespace::control::LoadedManifest;
@@ -182,10 +181,10 @@ impl LaneTurn<'_> {
         &self.writer
     }
 
-    /// Returns the epoch of the session, which the publication sends its
-    /// manifest put through.
-    pub(crate) fn epoch(&self) -> SessionEpoch<'_> {
-        SessionEpoch::new(&self.guard.lane.0.status)
+    /// Returns the session's status, which the publication sends its
+    /// manifest put through (see [`SharedWriterSessionStatus::send_put`]).
+    pub(crate) fn session(&self) -> &SharedWriterSessionStatus {
+        &self.guard.lane.0.status
     }
 
     /// Records `published`, the manifest that the publication published, as

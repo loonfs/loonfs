@@ -7,12 +7,13 @@
 use super::engine::WriterSessionStatus;
 use super::publication_lane::PublicationLane;
 use super::publish_view::WriterPosition;
-use crate::error::CoreError;
+use crate::error::{CoreError, Result};
 use crate::namespace::control::LoadedManifest;
 use crate::namespace::head_cache::HeadAndWalTailCache;
 use crate::namespace::held::Held;
 use crate::namespace::writer_epoch::AcquiredWriter;
 use loonfs_types::NamespaceId;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// One writer session's status with its newest published manifest, which
@@ -29,7 +30,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// a manifest that isn't this session's (see [`PublicationLane`]). A put of
 /// either of the session's queues whose outcome is unknown ends the epoch,
 /// and the manifest goes with it (see
-/// [`SessionEpoch::send_put`](super::session_epoch::SessionEpoch::send_put)).
+/// [`SharedWriterSessionStatus::send_put`]).
 ///
 /// The engine's position still changes only on the engine's turn: the
 /// session's runtime brings the two copies of the position (the engine's and
@@ -47,7 +48,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 /// mutex is poisoned. The runtime contains a panic in a unit of work and
 /// keeps running, and it keeps the guard across its own code, so a panic
 /// there poisons the mutex. A put's end runs while its task unwinds, too
-/// (see [`SessionEpoch`](super::session_epoch::SessionEpoch)), and a second
+/// (see [`SharedWriterSessionStatus::send_put`]), and a second
 /// panic there would abort the process. Each change under the mutex is one
 /// assignment of the status, so a poisoned mutex still has a status that
 /// was set whole.
@@ -156,10 +157,35 @@ impl SharedWriterSessionStatus {
         }
     }
 
+    /// Sends `put` as the session's writer and returns its result. Every put
+    /// that the session makes as the namespace's writer goes through here: a
+    /// commit's WAL put, and every manifest put of an item of its publication
+    /// lane (format spec, "Failed and unknown outcomes"). An acquisition's
+    /// puts and the publications that initialize a namespace don't.
+    ///
+    /// The session keeps its epoch across the put. A put whose result is
+    /// `outcome_unknown` (see
+    /// [`CoreError::is_outcome_unknown`](crate::error::CoreError::is_outcome_unknown)),
+    /// or whose future is dropped or panics while the put is in flight, ends
+    /// the epoch at once, and the session with it. The session has no
+    /// position from then on and starts no unit, and a new session claims a
+    /// new epoch and writes a fence. A put whose outcome the session learns
+    /// changes nothing, so a known outcome never restores an epoch that an
+    /// unknown outcome of a put in the other queue ended (see
+    /// [`Self::settle_put`]).
+    pub(crate) async fn send_put<T>(&self, put: impl Future<Output = Result<T>>) -> Result<T> {
+        let mut in_flight = PutInFlight {
+            session: self,
+            known: false,
+        };
+        let result = put.await;
+        in_flight.known = !result.as_ref().is_err_and(CoreError::is_outcome_unknown);
+        result
+    }
+
     /// Settles a put of the session at its end: a put whose outcome isn't
     /// `known` ends the session's writer epoch, and with it the session,
-    /// which starts no unit after that (see
-    /// [`SessionEpoch::send_put`](super::session_epoch::SessionEpoch::send_put)).
+    /// which starts no unit after that (see [`Self::send_put`]).
     /// A fenced session, or one whose namespace is gone, keeps its status.
     ///
     /// A put that ends while the session has no epoch drops the cached head
@@ -169,13 +195,26 @@ impl SharedWriterSessionStatus {
     /// The status is the one that the put was sent under, or that an
     /// earlier unknown outcome left, because a session acquires its epoch
     /// once, before its first put.
-    pub(crate) fn settle_put(&self, known: bool) {
+    fn settle_put(&self, known: bool) {
         let mut status = self.lock();
         match *status {
             WriterSessionStatus::Acquired { .. } if known => {}
             WriterSessionStatus::Acquired { .. } => status.end(WriterSessionStatus::EpochEnded),
             _ => status.drop_cached_head(),
         }
+    }
+}
+
+/// A put of the session in flight, which settles the put when it's dropped
+/// (see [`SharedWriterSessionStatus::send_put`]).
+struct PutInFlight<'a> {
+    session: &'a SharedWriterSessionStatus,
+    known: bool,
+}
+
+impl Drop for PutInFlight<'_> {
+    fn drop(&mut self) {
+        self.session.settle_put(self.known);
     }
 }
 
@@ -415,6 +454,8 @@ mod tests {
     use loonfs_test_support::clock::ManualClock;
     use loonfs_types::format::manifest::NamespaceManifestPayload;
     use loonfs_types::ManifestNo;
+    use std::assert_matches;
+    use tokio::sync::oneshot;
 
     /// Checks that a manifest at or below the recorded one leaves the
     /// recorded one in place, and that a later manifest replaces it.
@@ -550,5 +591,64 @@ mod tests {
                 "an insert that started before {end} installs nothing after it"
             );
         }
+    }
+
+    /// Checks that a known outcome of one queue's put doesn't restore the
+    /// epoch that an unknown outcome of the other queue's put ended while
+    /// both puts were in flight (`writer_lane`
+    /// `MC_TwoQueuesKnownRestoresEpoch`), and that the session keeps its
+    /// epoch while both are in flight.
+    #[tokio::test]
+    async fn a_known_outcome_does_not_restore_the_epoch_after_the_other_queues_unknown_outcome() {
+        let session = crate::test_support::session_status();
+        session.lock().acquire(
+            AcquiredWriter {
+                writer_id: loonfs_test_support::ids::writer_id("writer-a"),
+                writer_epoch: loonfs_types::WriterEpoch(1),
+            },
+            crate::test_support::held_manifest(
+                NamespaceManifestPayload::initial(
+                    loonfs_test_support::ids::namespace_id("demo"),
+                    loonfs_test_support::ids::numbered_pool_id(1),
+                    1_000,
+                    loonfs_test_support::test_actor(),
+                ),
+                Observation::now(Arc::new(ManualClock::new(1_000))),
+            ),
+        );
+        let (settle_commit, commit_settled) = oneshot::channel::<()>();
+        let (settle_fold, fold_settled) = oneshot::channel::<()>();
+        let commit = session.send_put(async {
+            commit_settled.await.expect("the commit's put settles");
+            Ok("written")
+        });
+        let fold = session.send_put(async {
+            fold_settled.await.expect("the fold's put settles");
+            Err::<(), _>(crate::error::CoreError::OutcomeUnknown {
+                object_key: "manifest".to_owned(),
+                message: "lost acknowledgment".to_owned(),
+            })
+        });
+        let settle = async {
+            tokio::task::yield_now().await;
+            assert_matches!(
+                *session.lock(),
+                WriterSessionStatus::Acquired { .. },
+                "the session keeps its epoch while both puts are in flight"
+            );
+            settle_fold.send(()).expect("the fold's put is in flight");
+            tokio::task::yield_now().await;
+            settle_commit
+                .send(())
+                .expect("the commit's put is in flight");
+        };
+        let (written, unknown, ()) = tokio::join!(commit, fold, settle);
+        assert_matches!(written, Ok("written"));
+        assert_matches!(unknown, Err(crate::error::CoreError::OutcomeUnknown { .. }));
+        assert_matches!(
+            *session.lock(),
+            WriterSessionStatus::EpochEnded,
+            "the commit's known outcome leaves the session without its epoch"
+        );
     }
 }

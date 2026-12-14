@@ -92,7 +92,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
     /// publication lane, whose turn is `turn`: puts it once, as the successor of the
     /// turn's basis, the session's newest published manifest, under the
     /// session's epoch (see
-    /// [`SessionEpoch::send_put`](crate::commit::session_epoch::SessionEpoch::send_put)), and records the
+    /// [`SharedWriterSessionStatus::send_put`](crate::commit::session_status::SharedWriterSessionStatus::send_put)), and records the
     /// published manifest as the session's newest published manifest before
     /// the lane takes the next publication (format spec, "Publishing a
     /// manifest").
@@ -133,7 +133,7 @@ impl<S: ObjectStore> NamespaceStore<S> {
             "a publication takes a turn of its own namespace's publication lane"
         );
         let sent = turn
-            .epoch()
+            .session()
             .send_put(self.publish_manifest_from(payload, added, clock, Some(turn.basis())))
             .await;
         let outcome = match sent {
