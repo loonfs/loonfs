@@ -214,8 +214,7 @@ async fn settle_commit(commit: JoinHandle<crate::Result<Commit>>) -> crate::Resu
 
 async fn engine_wal_tail_objects(publisher: &NamespacePublisher) -> u64 {
     publisher
-        .engine
-        .lock()
+        .lock_engine()
         .await
         .wal_tail_objects()
         .unwrap_or(0)

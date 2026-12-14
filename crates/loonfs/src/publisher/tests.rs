@@ -2994,8 +2994,7 @@ async fn a_runtime_fold_writes_inline_content_to_an_inline_extent_and_reanchors_
     let input = namespace_writer
         .session()
         .publisher
-        .engine
-        .lock()
+        .lock_engine()
         .await
         .writer_position()
         .expect("reanchored projection");
