@@ -237,7 +237,10 @@ fn invalid_entry(basis: &ExtensionBasis, error: GrepEntryError) -> GrepError {
 /// another reason, nothing is published, the step returns `Refused`, and the
 /// next step plans from the session's position. When another writer claimed
 /// the namespace, the install returns `writer_fenced`. A run that's dropped
-/// before it publishes leaves its segments to the collector.
+/// before it publishes leaves its segments to the collector. A step that
+/// finds a segment of the pending entry missing from the store returns
+/// `manifest_replaced` when a newer manifest replaced the change's basis, and
+/// `index_corrupt` when the basis is the current manifest.
 ///
 /// A builder's run (see [`GrepWorker::build`]) plans from a read-only handle
 /// instead, publishes nothing, and returns its change as a build result.
@@ -268,6 +271,15 @@ impl StepsNamespace {
         match self {
             Self::Writer(namespace) => Some(namespace),
             Self::Builder(_) => None,
+        }
+    }
+
+    /// Returns `manifest_replaced` when a newer manifest replaced the manifest
+    /// of `basis` (see [`Namespace::ensure_basis_current`]).
+    async fn ensure_basis_current(&self, basis: &ExtensionBasis) -> loonfs::Result<()> {
+        match self {
+            Self::Writer(namespace) => namespace.ensure_basis_current(basis).await,
+            Self::Builder(namespace) => namespace.ensure_basis_current(basis).await,
         }
     }
 }
@@ -371,6 +383,23 @@ impl<'w, S: ObjectStore + Clone> GrepSteps<'w, S> {
             .pending
             .as_mut()
             .expect("the run should have a pending change after loading one"))
+    }
+
+    /// Returns `result`, a step's result, unless it's an index segment
+    /// missing from the store and a newer manifest replaced the pending
+    /// change's basis. Then it returns `manifest_replaced` (see
+    /// [`GrepError::classify_missing_segment`]), because the step read the
+    /// segments that the basis's entry lists, and a collection can delete
+    /// them once a newer manifest, such as a disable's, doesn't list them.
+    pub(super) async fn classify_index_result<T>(&self, result: Result<T>) -> Result<T> {
+        GrepError::classify_missing_segment(result, || {
+            let pending = self
+                .pending
+                .as_ref()
+                .expect("a step that read an index segment should have a pending change");
+            self.namespace.ensure_basis_current(&pending.basis)
+        })
+        .await
     }
 
     /// Ends a step, publishing the pending change when `publish_interval_ms`

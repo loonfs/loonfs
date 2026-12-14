@@ -33,8 +33,18 @@ impl<S: ObjectStore + Clone> GrepSteps<'_, S> {
     /// which it keeps while it reads that content and writes its run. A
     /// step that finds the index up to date, or that restarts the backfill,
     /// takes no permit. The step ends by publishing the run's pending change
-    /// when it's due.
+    /// when it's due. A step that finds a segment of the pending entry
+    /// missing from the store returns `manifest_replaced` or
+    /// `index_corrupt`, as [`GrepSteps`] describes.
     pub async fn build_step(&mut self, policy: GramIndexBuildPolicy) -> Result<GrepBuildOutcome> {
+        // The step's future is boxed, because its nested reads are deeper
+        // than the compiler's recursion limit when it lays out a future
+        // that awaits the step, such as a builder's run.
+        let result = Box::pin(self.run_build_step(policy)).await;
+        self.classify_index_result(result).await
+    }
+
+    async fn run_build_step(&mut self, policy: GramIndexBuildPolicy) -> Result<GrepBuildOutcome> {
         if policy.max_files_per_step.get() > MAX_PAGE_LIMIT as usize {
             return Err(loonfs::Error::InvalidRequest {
                 message: format!("max_files_per_step must be at most {MAX_PAGE_LIMIT}"),

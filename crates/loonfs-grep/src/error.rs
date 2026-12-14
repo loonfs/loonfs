@@ -145,6 +145,26 @@ impl GrepError {
         }
     }
 
+    /// Returns `result`, unless it's an index segment missing from the store
+    /// and the check that `ensure_current` starts fails. The check finds
+    /// whether the manifest that lists the segment is still current, and
+    /// when a newer manifest replaced it, this returns the check's
+    /// `manifest_replaced`, because a collection can delete the segments of a
+    /// replaced manifest. Under the current manifest the missing segment
+    /// stands as corruption.
+    pub(crate) async fn classify_missing_segment<T, Check>(
+        result: crate::Result<T>,
+        ensure_current: impl FnOnce() -> Check,
+    ) -> crate::Result<T>
+    where
+        Check: std::future::Future<Output = loonfs::Result<()>>,
+    {
+        if let Err(Self::IndexSegmentMissing { .. }) = &result {
+            ensure_current().await?;
+        }
+        result
+    }
+
     /// Preserves public error fields for embedded and HTTP callers.
     pub fn to_error_response(&self) -> loonfs_types::ErrorResponse {
         if let Self::Runtime(error) = self {

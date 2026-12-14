@@ -1,19 +1,25 @@
 //! Tests a query whose cached head includes a manifest that a compaction or
 //! a reorganization replaced, after a collection removed that manifest's
-//! segments, and a query whose current manifest lists a missing segment.
+//! segments, and a query whose current manifest lists a missing segment, and
+//! the same two histories for a build step's basis.
 
 use crate::common::{
     control, drive_worker_to_current, page_request, request, writable_namespace, GrepHost,
 };
-use loonfs::{LoonFs, NamespaceId, SharedObjectStore};
+use loonfs::publish::{CommitCandidate, CommitIntent, FilesystemOperation, PreparedContent};
+use loonfs::{
+    CommitId, CoreError, DestinationBehavior, LoonFs, Namespace, NamespaceId, SharedObjectStore,
+    Writable,
+};
 use loonfs_grep::entry::grep_extension_name;
-use loonfs_grep::{GramIndexBuildPolicy, GrepError, NamespaceReads};
+use loonfs_grep::{GramIndexBuildPolicy, GrepBuildOutcome, GrepError, NamespaceReads};
 use loonfs_objectstore::keys::extension_segment_object_key;
 use loonfs_objectstore::local_fs_store::LocalFsStore;
 use loonfs_objectstore::ObjectStore;
 use loonfs_test_support::clock::ManualClock;
 use loonfs_test_support::ids::nonzero_usize;
-use loonfs_types::ErrorCode;
+use loonfs_types::{AbsolutePath, ErrorCode, FileContent};
+use std::assert_matches;
 use std::sync::Arc;
 
 /// Checks that an eventual query runs again from
@@ -257,4 +263,126 @@ async fn a_query_whose_current_manifest_lists_a_missing_index_segment_is_corrupt
         keys.contains(object_key),
         "the error names a deleted segment: {object_key}"
     );
+}
+
+/// Checks that a build step whose run started from a manifest that a disable
+/// replaced, and whose index segments a collection then deleted, returns
+/// `manifest_replaced` and not `index_corrupt`.
+///
+/// The run's first step loads the run's basis and finds the index up to
+/// date. The run keeps that basis until it publishes, so its next step reads
+/// the segments that the basis lists.
+#[tokio::test]
+async fn a_build_step_whose_basis_a_disable_replaced_returns_manifest_replaced() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let namespace_id = NamespaceId::parse("grep-step-replaced-basis").expect("namespace");
+    let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
+    let content = namespace
+        .prepare_content(&uploaded_text())
+        .await
+        .expect("prepare the content");
+    put_prepared(&namespace, "/first.txt", &content).await;
+    writer.drain().await.expect("drain");
+    let host = GrepHost::new(&store).await;
+    host.enable_grep_index(&namespace_id)
+        .await
+        .expect("enable grep");
+    assert!(!current_index_segment_keys(&store, &namespace_id)
+        .await
+        .is_empty());
+
+    let mut steps = host.steps_of(&namespace_id, u64::MAX).await;
+    let first = steps
+        .build_step(GramIndexBuildPolicy::default())
+        .await
+        .expect("the first step loads the basis");
+    assert_matches!(first, GrepBuildOutcome::UpToDate { .. });
+    host.disable_grep_index(&namespace_id)
+        .await
+        .expect("disable grep");
+    let gc = loonfs::test_support::maintenance_past_the_grace_window(store.clone())
+        .await
+        .gc(&namespace_id)
+        .await
+        .expect("collect");
+    assert!(gc.deleted.extension_segments > 0, "{gc:?}");
+
+    // The second file has the first file's content value, so the step looks
+    // up a value that the deleted segments list.
+    put_prepared(&namespace, "/second.txt", &content).await;
+    writer.drain().await.expect("drain");
+    let error = steps
+        .build_step(GramIndexBuildPolicy::default())
+        .await
+        .expect_err("the step reads a deleted segment of a replaced basis");
+    assert_matches!(
+        error,
+        GrepError::Runtime(loonfs::Error::Core(CoreError::ManifestReplaced { .. }))
+    );
+}
+
+/// Checks that a build step whose basis is the current manifest, and whose
+/// entry lists a missing index segment, returns `index_corrupt`.
+#[tokio::test]
+async fn a_build_step_whose_current_basis_lists_a_missing_index_segment_is_corrupt() {
+    let directory = tempfile::tempdir().expect("tempdir");
+    let store: SharedObjectStore = Arc::new(LocalFsStore::new(directory.path()).expect("store"));
+    let namespace_id = NamespaceId::parse("grep-step-missing-segment").expect("namespace");
+    let (writer, namespace) = writable_namespace(&store, &namespace_id).await;
+    let content = namespace
+        .prepare_content(&uploaded_text())
+        .await
+        .expect("prepare the content");
+    put_prepared(&namespace, "/first.txt", &content).await;
+    writer.drain().await.expect("drain");
+    let host = GrepHost::new(&store).await;
+    host.enable_grep_index(&namespace_id)
+        .await
+        .expect("enable grep");
+    let keys = current_index_segment_keys(&store, &namespace_id).await;
+    assert!(!keys.is_empty(), "the index lists a segment");
+    for key in &keys {
+        store.delete(key).await.expect("delete the segment");
+    }
+
+    put_prepared(&namespace, "/second.txt", &content).await;
+    writer.drain().await.expect("drain");
+    let error = host
+        .steps_of(&namespace_id, 0)
+        .await
+        .build_step(GramIndexBuildPolicy::default())
+        .await
+        .expect_err("the current manifest lists a missing segment");
+    assert_eq!(error.code(), ErrorCode::IndexCorrupt);
+    assert_matches!(error, GrepError::IndexSegmentMissing { .. });
+}
+
+/// Returns text over the size up to which a file's bytes are stored inline
+/// in the WAL, so the content is uploaded and keeps one content ID in every
+/// file that it's committed to.
+fn uploaded_text() -> Vec<u8> {
+    b"needle ".repeat(16 * 1024)
+}
+
+/// Commits a file at `path` whose content is `content`, so the files that
+/// one uploaded content is committed to share one content value.
+async fn put_prepared(namespace: &Namespace<Writable>, path: &str, content: &PreparedContent) {
+    let operation = FilesystemOperation::PutFile {
+        path: AbsolutePath::parse(path).expect("path"),
+        content: FileContent::Ref(content.content_ref().clone()),
+        behavior: DestinationBehavior::NoReplace,
+        expected_inode_id: None,
+        expected_revision_no: None,
+    };
+    let intent = CommitIntent::single(
+        CommitId::generate(),
+        loonfs_test_support::test_actor(),
+        None,
+        operation,
+    );
+    namespace
+        .commit_candidate(CommitCandidate::prepared(intent, vec![content.clone()]))
+        .await
+        .expect(path);
 }
