@@ -4,7 +4,7 @@
 
 use super::candidates::CandidateValue;
 use super::page_walk::GrepResume;
-use super::{QueryPlan, GREP_READS_IN_FLIGHT};
+use super::{QueryPlan, GREP_READS_IN_FLIGHT, MAX_GREP_EXAMINED_CANDIDATES_PER_PAGE};
 use crate::codec::{lookup, ContentValue, IndexRow};
 use crate::{GrepError, Result};
 use futures::stream::{self, StreamExt, TryStreamExt};
@@ -16,21 +16,20 @@ use std::collections::{BTreeMap, VecDeque};
 
 /// Data blocks of each segment that one read of a value's `content_revisions`
 /// rows reads. A data block stores several hundred of these rows, and the
-/// read is bounded so that a value that many retained revisions refer to
+/// reads are bounded so that a value that many retained revisions refer to
 /// costs a page about the rows that the page examines.
 const CONTENT_REVISION_READ_BLOCKS: usize = 4;
+
+/// Files of one value that a page reads at most. A page examines at most
+/// [`MAX_GREP_EXAMINED_CANDIDATES_PER_PAGE`] files, and the file after them
+/// is what tells the page that the value has more.
+const MAX_VALUE_FILES_PER_PAGE: usize = MAX_GREP_EXAMINED_CANDIDATES_PER_PAGE + 1;
 
 /// The files of one candidate value in inode order: the newest revision at
 /// or below the query's cut that the index's `content_revisions` rows record
 /// for each inode, combined with the value's tail and scan files.
 pub(super) struct ValueFiles {
     pub(super) value: ContentValue,
-    /// Where the next read of the value's rows starts, or `None` once the
-    /// rows are exhausted or the value isn't indexed.
-    next_lower: Option<String>,
-    /// The inode whose rows the read is in, and whether its revision at or
-    /// below the cut is found.
-    current_inode: Option<(InodeId, bool)>,
     from_index: VecDeque<(InodeId, RevisionNo)>,
     /// The value's tail and scan files. A file here takes the place of the
     /// index's row for the same inode, because its revision is the inode's
@@ -39,21 +38,35 @@ pub(super) struct ValueFiles {
 }
 
 impl ValueFiles {
-    /// Returns the files of `value` with the value's first rows read, so a
-    /// page walk can read the rows of the values ahead of the one it
-    /// examines.
+    /// Returns the files of `value` that a page can read, with every row
+    /// that they need read. A page walk loads the values ahead of the one it
+    /// examines, and examining a value reads nothing more, so it never waits
+    /// for a block that the load of a value ahead is reading.
+    ///
+    /// The rows are read until they end or the page's
+    /// [`MAX_VALUE_FILES_PER_PAGE`] are found. The rows after that point are
+    /// of inodes after every file found, which the page never reaches.
     pub(super) async fn load<S: ObjectStore>(
         plan: &QueryPlan<'_, S>,
         candidate: CandidateValue,
     ) -> Result<Self> {
-        let mut files = Self::new(plan, candidate);
-        if let Some(lower) = files.next_lower.take() {
-            files.read_rows(plan, &lower).await?;
+        let (mut files, mut lower) = Self::new(plan, candidate);
+        let mut current_inode = None;
+        while let Some(from) = lower {
+            if files.from_index.len() >= MAX_VALUE_FILES_PER_PAGE {
+                break;
+            }
+            lower = files.read_rows(plan, &from, &mut current_inode).await?;
         }
         Ok(files)
     }
 
-    fn new<S: ObjectStore>(plan: &QueryPlan<'_, S>, candidate: CandidateValue) -> Self {
+    /// Returns the value's files from its tail and scan files, and where the
+    /// read of its rows starts, or `None` when the value isn't indexed.
+    fn new<S: ObjectStore>(
+        plan: &QueryPlan<'_, S>,
+        candidate: CandidateValue,
+    ) -> (Self, Option<String>) {
         let CandidateValue { value, indexed } = candidate;
         let resume = plan
             .resume
@@ -91,50 +104,41 @@ impl ValueFiles {
             Some(GrepResume::InFile { position, .. }) => *inode_id >= position.inode_id,
             Some(GrepResume::AfterFile { position }) => *inode_id > position.inode_id,
         });
-        Self {
-            next_lower: indexed.then_some(lower),
+        let files = Self {
             value,
-            current_inode: None,
             from_index: VecDeque::new(),
             files,
-        }
+        };
+        (files, indexed.then_some(lower))
     }
 
     /// Returns the value's next file and its revision, or `None` once the
     /// value has no more files.
-    pub(super) async fn next<S: ObjectStore>(
-        &mut self,
-        plan: &QueryPlan<'_, S>,
-    ) -> Result<Option<(InodeId, RevisionNo)>> {
-        loop {
-            if self.from_index.is_empty() {
-                if let Some(lower) = self.next_lower.take() {
-                    self.read_rows(plan, &lower).await?;
-                    continue;
-                }
+    pub(super) fn next(&mut self) -> Option<(InodeId, RevisionNo)> {
+        let next_file = self.files.first_key_value().map(|(inode_id, _)| *inode_id);
+        match (self.from_index.front(), next_file) {
+            (Some((indexed_inode, _)), Some(file_inode)) if file_inode < *indexed_inode => {
+                self.files.pop_first()
             }
-            let next_file = self.files.first_key_value().map(|(inode_id, _)| *inode_id);
-            return Ok(match (self.from_index.front(), next_file) {
-                (Some((indexed_inode, _)), Some(file_inode)) if file_inode < *indexed_inode => {
-                    self.files.pop_first()
-                }
-                (Some(_), _) => self.from_index.pop_front(),
-                (None, _) => self.files.pop_first(),
-            });
+            (Some(_), _) => self.from_index.pop_front(),
+            (None, _) => self.files.pop_first(),
         }
     }
 
     /// Reads the value's next rows from `lower`, a bounded number of data
     /// blocks in each segment, and keeps each inode's newest revision at or
-    /// below the cut.
+    /// below the cut. `current_inode` is the inode whose rows the reads are
+    /// in, and whether its revision at or below the cut is found.
     ///
     /// The rows are complete up to the last key that every segment read
-    /// through, so the next read starts after that key.
+    /// through, so the next read starts after that key: this returns where,
+    /// or `None` once the rows end.
     async fn read_rows<S: ObjectStore>(
         &mut self,
         plan: &QueryPlan<'_, S>,
         lower: &str,
-    ) -> Result<()> {
+        current_inode: &mut Option<(InodeId, bool)>,
+    ) -> Result<Option<String>> {
         let content_id = self.value.content_id();
         let prefix = lookup::content_revision_prefix(&content_id, self.value.size_bytes);
         let probe = lookup::content_revision_probe(&content_id, self.value.size_bytes);
@@ -166,7 +170,6 @@ impl ValueFiles {
         }
         if let Some(through) = &read_through {
             rows.retain(|row_key, _| row_key <= through);
-            self.next_lower = Some(after_row_key(through));
         }
         for (row_key, row) in rows {
             let IndexRow::ContentRevision(row) = row else {
@@ -177,17 +180,17 @@ impl ValueFiles {
                     ),
                 });
             };
-            if let Some((inode_id, found)) = self.current_inode {
+            if let Some((inode_id, found)) = *current_inode {
                 if inode_id == row.inode_id && found {
                     continue;
                 }
             }
             let found = row.committed_seq <= plan.cut_seq;
-            self.current_inode = Some((row.inode_id, found));
+            *current_inode = Some((row.inode_id, found));
             if found && !self.files.contains_key(&row.inode_id) {
                 self.from_index.push_back((row.inode_id, row.revision_no));
             }
         }
-        Ok(())
+        Ok(read_through.map(|through| after_row_key(&through)))
     }
 }
