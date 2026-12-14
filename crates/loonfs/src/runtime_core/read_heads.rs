@@ -182,14 +182,14 @@ impl RuntimeCore {
     /// does, and returns what `build` returns for the head's basis and, for a
     /// writer session's position, the position's WAL tail.
     ///
-    /// The read runs at most `MAX_CONTENTION_ATTEMPTS` rounds and then returns
-    /// `store_contention`. A round returns a confirmed position. A round
-    /// whose check didn't confirm the position starts the next round (see
-    /// [`CheckedPosition::Unconfirmed`]). A round that finds no position
-    /// returns the cached head when the read can take it as it is, and
-    /// otherwise loads the head under the namespace's head gate (see
-    /// [`Self::load_head_without_position`]), or starts the next round when a
-    /// position appeared while it waited for the gate. So a read never loads
+    /// The read makes at most `MAX_CONTENTION_ATTEMPTS` attempts and then
+    /// returns `store_contention`. An attempt returns a confirmed position.
+    /// An attempt whose check didn't confirm the position starts the next
+    /// attempt (see [`CheckedPosition::Unconfirmed`]). An attempt that finds
+    /// no position returns the cached head when the read can take it as it
+    /// is, and otherwise loads the head under the namespace's head gate (see
+    /// [`Self::load_head_without_position`]), or starts the next attempt when
+    /// a position appeared while it waited for the gate. So a read never loads
     /// the head while a position is visible.
     async fn with_current_head<T>(
         &self,

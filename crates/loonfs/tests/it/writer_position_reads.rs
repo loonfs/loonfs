@@ -2038,7 +2038,7 @@ async fn a_window_change_and_an_extension_entry_during_a_commits_put_do_not_wait
 /// finds a newer manifest again. A load of the namespace beside the
 /// position could return a commit that the position doesn't have yet, so
 /// the read loads nothing. Each of the read's `MAX_CONTENTION_ATTEMPTS`
-/// rounds waits for one check of the session, which checks the position up
+/// attempts waits for one check of the session, which checks the position up
 /// to `MAX_CONTENTION_ATTEMPTS` times, so the read returns after that many
 /// publications squared.
 #[tokio::test]

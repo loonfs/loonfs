@@ -279,9 +279,10 @@ impl RuntimeCore {
         Arc::clone(&self.inner.metadata_segment_cache)
     }
 
-    /// This core's view of the head and WAL-tail caches, where each writer
-    /// session's position becomes the namespace's cached head, with its WAL
-    /// tail, when the position ends.
+    /// This core's view of the head and WAL-tail caches. A writer session's
+    /// position becomes the namespace's cached head at a healthy end of the
+    /// session, and its WAL tail goes into the cache at every end of the
+    /// position (see [`ReadPositionSlot`]).
     pub(crate) fn head_and_wal_tail_cache(&self) -> Arc<HeadAndWalTailCache> {
         Arc::clone(&self.inner.head_and_wal_tail_cache)
     }

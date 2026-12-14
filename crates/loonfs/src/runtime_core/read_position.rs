@@ -71,7 +71,7 @@ pub(crate) enum CheckedPosition {
     /// check found none. A read loads nothing beside a visible position,
     /// because the load can return a commit of the session that the position
     /// doesn't have yet, and a later read from the position would return an
-    /// older head, so the read starts its next round (see
+    /// older head, so the read starts its next attempt (see
     /// `RuntimeCore::with_current_head`). A unit of the session runs once
     /// more (see `NamespacePublisher::confirms`).
     Unconfirmed,
@@ -375,7 +375,7 @@ impl ReadPositionSlot {
 
 /// Returns the error of work that settled on no confirmed writer position of
 /// the namespace in all the attempts it allows: a read that settled on no
-/// head in any of its rounds (see `RuntimeCore::with_current_head`), or a
+/// head in any of its attempts (see `RuntimeCore::with_current_head`), or a
 /// unit of the session whose position two runs didn't confirm (see
 /// `NamespacePublisher::run_confirmed`). The code is `store_contention`,
 /// which the caller can send again.
