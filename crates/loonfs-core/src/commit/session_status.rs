@@ -490,14 +490,14 @@ mod tests {
         let tombstone = manifest(loonfs_types::format::control::NamespaceStatus::Deleted {
             deleted_at_ms: 2_000,
         });
-        let ends: [(&str, Box<dyn Fn(&SharedWriterSessionStatus)>); 4] = [
-            ("a fence", Box::new(|status| status.record_session_error(&fence))),
-            (
-                "a deleted namespace",
-                Box::new(|status| status.record_session_error(&deleted)),
-            ),
-            ("a tombstone", Box::new(|status| status.record(&tombstone))),
-            ("an unknown outcome", Box::new(|status| status.settle_put(false))),
+        type EndSession<'a> = &'a dyn Fn(&SharedWriterSessionStatus);
+        let ends: [(&str, EndSession<'_>); 4] = [
+            ("a fence", &|status| status.record_session_error(&fence)),
+            ("a deleted namespace", &|status| {
+                status.record_session_error(&deleted)
+            }),
+            ("a tombstone", &|status| status.record(&tombstone)),
+            ("an unknown outcome", &|status| status.settle_put(false)),
         ];
         for (end, end_session) in ends {
             let heads = Arc::new(HeadAndWalTailCache::unshared(1 << 20));
@@ -510,7 +510,9 @@ mod tests {
                 manifest(loonfs_types::format::control::NamespaceStatus::Active {}),
             );
             let head = crate::namespace::head_cache::tests::head_at;
-            heads.start_head(&namespace_id).install(head(1, 1, &checked));
+            heads
+                .start_head(&namespace_id)
+                .install(head(1, 1, &checked));
             let load = heads.start_head(&namespace_id);
 
             end_session(&status);
