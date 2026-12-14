@@ -762,8 +762,8 @@ impl<S: HostState> Namespaces<S> {
     /// nothing. The table is locked from the checks to the start of the
     /// close, so no open comes between them. A fenced session never closes
     /// here, because it stays in the table until an explicit close (see
-    /// [`WriterSessions::close`]), and neither does a session whose close
-    /// runs.
+    /// [`WriterSessions::close`]). A session whose close runs joins that
+    /// close (see [`Self::begin_close`]).
     pub async fn close_if(
         &self,
         namespace_id: &NamespaceId,
@@ -782,7 +782,6 @@ impl<S: HostState> Namespaces<S> {
                 .lock()
                 .expect("a held namespace lock should not be poisoned");
             if matches!(held.session_end(), Some(SessionEnd::Fenced(_)))
-                || held.close_status.running().is_some()
                 || !held.handle.is_exclusively_held()
                 || !is_due(&held)
             {
