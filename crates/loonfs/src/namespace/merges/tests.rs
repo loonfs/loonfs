@@ -197,6 +197,18 @@ impl Family {
             .bytes
     }
 
+    /// Returns the head sequence of `namespace` as a reader with nothing
+    /// cached reads it from the store.
+    async fn fresh_head_seq(&self, namespace: &Namespace<Writable>) -> CommitSeq {
+        crate::test_support::fresh_reader(self.store.clone())
+            .await
+            .namespace(namespace.id())
+            .metadata()
+            .await
+            .expect("a fresh read of the metadata")
+            .head_seq
+    }
+
     /// Commits a file in `main` that no merge here touches.
     async fn write_main(&self, path: &str) {
         self.main
@@ -309,7 +321,8 @@ async fn a_merge_candidate_commits_through_commit_candidate() {
     assert_eq!(budget.stats().admitted_merge_bytes, 0);
     let head_seq = family
         .main
-        .load_metadata()
+        .strong()
+        .metadata()
         .await
         .expect("metadata")
         .head_seq;
@@ -401,12 +414,7 @@ async fn a_merge_keeps_its_reservation_from_its_plan() {
         })
         .collect::<Vec<_>>();
     let full = budget.stats();
-    let head = family
-        .main
-        .load_metadata()
-        .await
-        .expect("metadata")
-        .head_seq;
+    let head = family.fresh_head_seq(&family.main).await;
     let error = family
         .main
         .merge_fork(family.fork.id())
@@ -414,8 +422,11 @@ async fn a_merge_keeps_its_reservation_from_its_plan() {
         .expect_err("the allowance is full");
     assert_eq!(error.code(), ErrorCode::ServerBusy);
     assert_eq!(budget.stats(), full);
-    let metadata = family.main.load_metadata().await.expect("metadata");
-    assert_eq!(metadata.head_seq, head, "the refused merge commits nothing");
+    assert_eq!(
+        family.fresh_head_seq(&family.main).await,
+        head,
+        "the refused merge commits nothing"
+    );
     drop(others);
     family
         .main
@@ -470,12 +481,7 @@ async fn a_merge_whose_plan_memory_doesnt_fit_beside_other_reservations_is_busy(
         })
         .collect::<Vec<_>>();
     let full = budget.stats();
-    let head = family
-        .main
-        .load_metadata()
-        .await
-        .expect("metadata")
-        .head_seq;
+    let head = family.fresh_head_seq(&family.main).await;
     let error = family
         .main
         .merge_fork(family.fork.id())
@@ -483,8 +489,11 @@ async fn a_merge_whose_plan_memory_doesnt_fit_beside_other_reservations_is_busy(
         .expect_err("the plan's memory doesn't fit");
     assert_eq!(error.code(), ErrorCode::ServerBusy);
     assert_eq!(budget.stats(), full);
-    let metadata = family.main.load_metadata().await.expect("metadata");
-    assert_eq!(metadata.head_seq, head, "the refused merge commits nothing");
+    assert_eq!(
+        family.fresh_head_seq(&family.main).await,
+        head,
+        "the refused merge commits nothing"
+    );
     drop(others);
 }
 
@@ -565,7 +574,8 @@ async fn a_merge_leaves_the_snapshot_its_plan_took_on_the_fork_to_expire() {
     let manifests = family.manifest_nos().await;
     let fork_head = family
         .fork
-        .load_metadata()
+        .strong()
+        .metadata()
         .await
         .expect("metadata")
         .head_seq;
@@ -634,12 +644,7 @@ async fn a_retry_of_a_merge_in_flight_commits_the_merge_once() {
         .merge_fork_with_options(family.fork.id(), &options)
         .await
         .expect("the retry");
-    let head = family
-        .main
-        .load_metadata()
-        .await
-        .expect("metadata")
-        .head_seq;
+    let head = family.fresh_head_seq(&family.main).await;
     let merged = family
         .main
         .submit_merge(candidate, &reservation)
@@ -647,8 +652,11 @@ async fn a_retry_of_a_merge_in_flight_commits_the_merge_once() {
         .expect("the first plan's commit")
         .into_commit();
     assert_eq!(merged, retried);
-    let metadata = family.main.load_metadata().await.expect("metadata");
-    assert_eq!(metadata.head_seq, head, "the merge is applied once");
+    assert_eq!(
+        family.fresh_head_seq(&family.main).await,
+        head,
+        "the merge is applied once"
+    );
 }
 
 /// Checks that a retry of a merge that committed returns the merge and folds

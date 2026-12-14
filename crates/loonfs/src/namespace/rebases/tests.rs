@@ -288,7 +288,12 @@ async fn a_merge_under_a_replay_commits_id_is_a_reuse_conflict() {
             .contains("namespace `main-fork` isn't a fork of `main-rebase`"),
         "the merge plan's refusal: {new_id_error}"
     );
-    let head_seq = rebase.load_metadata().await.expect("the new fork").head_seq;
+    let head_seq = rebase
+        .strong()
+        .metadata()
+        .await
+        .expect("the new fork")
+        .head_seq;
     assert_eq!(head_seq, replayed.namespace.head_seq);
 }
 
@@ -357,7 +362,12 @@ async fn a_replay_under_a_merges_id_is_a_reuse_conflict() {
             .contains("namespace `main-rebase` isn't a rebase of fork `main-rebase-child`"),
         "the replay plan's refusal: {new_id_error}"
     );
-    let head_seq = rebase.load_metadata().await.expect("the new fork").head_seq;
+    let head_seq = rebase
+        .strong()
+        .metadata()
+        .await
+        .expect("the new fork")
+        .head_seq;
     assert_eq!(head_seq, merged.committed_seq);
 }
 
@@ -391,7 +401,12 @@ async fn a_replay_of_another_fork_under_a_replay_commits_id_is_a_reuse_conflict(
         .expect_err("a replay of another fork under the replay commit's ID");
 
     assert_reuse_conflict(&error, "replay", replayed.commit.committed_seq);
-    let head_seq = rebase.load_metadata().await.expect("the new fork").head_seq;
+    let head_seq = rebase
+        .strong()
+        .metadata()
+        .await
+        .expect("the new fork")
+        .head_seq;
     assert_eq!(head_seq, replayed.namespace.head_seq);
 }
 
@@ -441,7 +456,8 @@ async fn a_rebase_of_a_fork_below_its_own_floor_creates_nothing() {
     );
     let missing = runtime
         .namespace(&rebase_id)
-        .load_metadata()
+        .strong()
+        .metadata()
         .await
         .expect_err("no new fork");
     assert_eq!(missing.code(), ErrorCode::NamespaceNotFound);

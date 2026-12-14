@@ -136,7 +136,7 @@ impl Namespace<Writable> {
                     .await?
                     .into_parts();
                 Ok(ReplayForkResponse {
-                    namespace: self.load_metadata().await?,
+                    namespace: self.strong().metadata().await?,
                     commit,
                     conflicts,
                 })

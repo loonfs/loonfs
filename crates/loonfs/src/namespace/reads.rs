@@ -234,29 +234,6 @@ impl<M: crate::Mode> Namespace<M> {
         .await
     }
 
-    /// Returns this namespace's metadata, as [`Self::metadata`] does, from a
-    /// discovery of the namespace in the store.
-    ///
-    /// The discovery reads the manifest boundary and the newest manifest, so
-    /// it sees a deletion by another process at once. A cached head, even
-    /// one confirmed as a `strong` read confirms it, sees a new manifest only
-    /// at its manifest check, which runs at most once per
-    /// `manifest_revalidation_interval_ms`.
-    pub async fn load_metadata(&self) -> Result<crate::NamespaceMetadata> {
-        trace::in_operation(
-            operation_span!(self.core, "load_metadata", self.namespace_id),
-            async {
-                let _permit = self.core.read_permit().await;
-                Ok(self
-                    .core
-                    .namespace_store(&self.namespace_id)
-                    .load_metadata()
-                    .await?)
-            },
-        )
-        .await
-    }
-
     /// Resolves an absolute path to its authoritative entry at the current
     /// head.
     pub async fn stat(&self, absolute_path: &str) -> Result<PathEntry> {

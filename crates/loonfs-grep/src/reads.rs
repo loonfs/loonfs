@@ -1,8 +1,8 @@
 //! Filesystem reads used by grep indexing and query verification.
 //!
 //! Grep reads filesystem state and its entry in the namespace manifest
-//! through a read-only [`Namespace`] handle, and a fork's source through the
-//! read-only runtime, and reads its segments directly from the store.
+//! through a read-only [`Namespace`] handle, and reads its segments directly
+//! from the store.
 
 use crate::entry::{grep_extension_name, GrepEntry};
 use crate::{GrepError, Result};
@@ -28,8 +28,6 @@ use loonfs_types::{FilesystemEvent, ListChangesResponse};
 /// as a `strong` read does, so the head is at or above that sequence and
 /// includes the worker's own publications.
 pub struct NamespaceReads {
-    /// The runtime that a fork's source is read through.
-    runtime: LoonFs<ReadOnly>,
     namespace: Namespace<ReadOnly>,
     /// The handle that a query captures its first view through: the
     /// service's handle, or the subject's from [`Self::with_subject`], at the
@@ -38,14 +36,13 @@ pub struct NamespaceReads {
 }
 
 impl NamespaceReads {
-    /// Reads `namespace_id`, and a fork's source, through `runtime`, a
-    /// read-only runtime for the service. Performs no I/O.
+    /// Reads `namespace_id` through `runtime`, a read-only runtime for the
+    /// service. Performs no I/O.
     pub fn new(runtime: LoonFs<ReadOnly>, namespace_id: &NamespaceId) -> Self {
         let namespace = runtime.namespace(namespace_id);
         Self {
             query: namespace.clone(),
             namespace,
-            runtime,
         }
     }
 
@@ -116,8 +113,10 @@ impl NamespaceReads {
         Ok(NamespaceReadView { reads: self, view })
     }
 
+    /// Returns the namespace's metadata at the head that a `strong` read
+    /// confirms.
     pub async fn head(&self) -> Result<NamespaceMetadata> {
-        Ok(self.namespace.load_metadata().await?)
+        Ok(self.namespace.strong().metadata().await?)
     }
 
     /// Lists the files at `seq`, in ascending inode-id order, through a
@@ -163,7 +162,10 @@ impl NamespaceReads {
             .await
         {
             Ok(page) => Ok(page),
-            Err(error) => self.list_fork_gap_after(after_seq, limit, error).await,
+            // Boxed, because without the box, a crate that awaits the page
+            // fails to compile with "queries overflow the depth limit!"
+            // while the compiler computes the layout of the caller's future.
+            Err(error) => Box::pin(self.list_fork_gap_after(after_seq, limit, error)).await,
         }
     }
 
@@ -189,8 +191,8 @@ impl NamespaceReads {
     /// of its own, that page's `next_after_seq` is the fork point, so a
     /// caller that follows the pages continues in the fork's own feed.
     ///
-    /// The snapshot is read through the runtime without a subject, as the
-    /// fork's own feed is read, and a query checks the subject's rights on
+    /// The snapshot is read through the service's handle without a subject,
+    /// as the fork's own feed is read, and a query checks the subject's rights on
     /// each matching file in the fork, as it does for any file of the tail.
     ///
     /// `error` is what the fork's own feed returned for `after_seq`. The gap
@@ -212,14 +214,14 @@ impl NamespaceReads {
         ) {
             return Err(error.into());
         }
-        let metadata = self.namespace.load_metadata().await?;
+        let metadata = self.head().await?;
         let Some(basis) = metadata
             .fork_basis
             .filter(|basis| after_seq < basis.fork_point_seq)
         else {
             return Err(error.into());
         };
-        let namespace = self.runtime.namespace(&metadata.namespace_id);
+        let namespace = &self.namespace;
         let snapshot_id = &basis.fork_point_snapshot_id;
         match namespace
             .read_through_views(|| async {

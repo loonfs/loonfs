@@ -24,6 +24,8 @@ fn actor() -> ActorId {
 /// `/keep.txt`.
 struct Diverged {
     _directory: TempDir,
+    /// The store, which a reader with nothing cached reads from.
+    store: crate::SharedObjectStore,
     runtime: LoonFs<Writable>,
     main: Namespace<Writable>,
     fork: Namespace<Writable>,
@@ -41,7 +43,7 @@ async fn diverged() -> Diverged {
 /// Creates the namespaces of [`Diverged`] in a runtime on `store`, which
 /// stores its objects in `directory`.
 async fn diverged_on(directory: TempDir, store: crate::SharedObjectStore) -> Diverged {
-    let runtime = LoonFs::builder_with_store(store, crate::Context::Service)
+    let runtime = LoonFs::builder_with_store(store.clone(), crate::Context::Service)
         .writer_id(writer_id("rebase-writer"))
         .build()
         .await
@@ -70,6 +72,7 @@ async fn diverged_on(directory: TempDir, store: crate::SharedObjectStore) -> Div
         .expect("delete a file in the fork");
     Diverged {
         _directory: directory,
+        store,
         runtime,
         main,
         fork,
@@ -192,7 +195,8 @@ async fn a_fork_whose_new_fork_merged_can_neither_merge_nor_rebase_again() {
     let missing = family
         .runtime
         .namespace(&refused)
-        .load_metadata()
+        .strong()
+        .metadata()
         .await
         .expect_err("the refused rebase creates no new fork");
     assert_eq!(missing.code(), ErrorCode::NamespaceNotFound, "{missing:?}");
@@ -303,7 +307,13 @@ async fn a_merge_of_the_fork_and_of_its_new_fork_refuse_the_second_to_commit() {
             expected,
             "new fork first: {new_fork_first}: {error:?}"
         );
-        let head_seq = family.main.load_metadata().await.expect("main").head_seq;
+        let head_seq = crate::test_support::fresh_reader(family.store.clone())
+            .await
+            .namespace(family.main.id())
+            .metadata()
+            .await
+            .expect("a fresh read of main's metadata")
+            .head_seq;
         assert_eq!(
             head_seq, committed.committed_seq,
             "the refused merge commits nothing, so it creates no inode"
@@ -407,7 +417,7 @@ async fn rebased_on_a_recording_store() -> (Diverged, Arc<RecordingStore<LocalFs
 /// Checks the exact requests of a replay commit in a writer runtime with
 /// fresh positions on the fork and the new fork. The response's commit and
 /// conflict report come from the replay commit's own record, so after the
-/// WAL put the call reads only the new fork's metadata.
+/// WAL put the call reads only the new fork's metadata, with a `strong` read.
 #[tokio::test]
 async fn a_replay_with_fresh_positions_sends_these_requests_in_order() {
     let (family, store) = rebased_on_a_recording_store().await;
@@ -423,11 +433,8 @@ async fn a_replay_with_fresh_positions_sends_these_requests_in_order() {
         .await
         .expect("the replay");
 
-    let mut requests = request_lines(&store.take());
-    // The metadata load reads the WAL objects at once, so their order varies.
-    requests.get_mut(15..18).expect("the WAL reads").sort();
     assert_eq!(
-        requests,
+        request_lines(&store.take()),
         [
             // The receipt lookup's `strong` read of the new fork.
             "head main-rebase MetadataManifest 00000000000000000004",
@@ -449,14 +456,7 @@ async fn a_replay_with_fresh_positions_sends_these_requests_in_order() {
             "assemble pool ContentBlob",
             // The commit is one WAL put.
             "put main-rebase WalObject 00000000000000000002",
-            // The new fork's metadata for the response, which the call loads
-            // from the store.
-            "get main-rebase Boundary",
-            "list namespaces/main-rebase/manifests/",
-            "get main-rebase Boundary",
-            "get main-rebase WalObject 00000000000000000001",
-            "get main-rebase WalObject 00000000000000000002",
-            "get main-rebase WalObject 00000000000000000003",
+            // The `strong` read of the new fork's metadata for the response.
             "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
         ]
@@ -479,9 +479,10 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
         .await
         .expect("the replay");
     let mut requests = request_lines(&store.take());
-    // These groups of reads run at once, so their order varies.
-    for range in [16..23, 41..44] {
-        requests.get_mut(range).expect("the group").sort();
+    // Discovery reads the fork's WAL in windows of one, two and four objects.
+    // The reads within a window run at once, so their order varies.
+    for window in [17..19, 19..23] {
+        requests.get_mut(window).expect("a WAL window").sort();
     }
     assert_eq!(
         requests,
@@ -534,13 +535,7 @@ async fn a_replay_with_nothing_cached_sends_these_requests_in_order() {
             "assemble pool ContentBlob",
             // The commit is one WAL put.
             "put main-rebase WalObject 00000000000000000002",
-            // The new fork's metadata for the response.
-            "get main-rebase Boundary",
-            "list namespaces/main-rebase/manifests/",
-            "get main-rebase Boundary",
-            "get main-rebase WalObject 00000000000000000001",
-            "get main-rebase WalObject 00000000000000000002",
-            "get main-rebase WalObject 00000000000000000003",
+            // The `strong` read of the new fork's metadata for the response.
             "head main-rebase MetadataManifest 00000000000000000004",
             "get main-rebase Boundary",
         ]
