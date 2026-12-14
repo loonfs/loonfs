@@ -137,9 +137,10 @@ impl SharedWriterSessionStatus {
     /// Records that the session was fenced, or found its namespace deleted,
     /// when `error` says so. Every caller passes an error from a read or a
     /// put of the session's own namespace, so an error about another
-    /// namespace, such as a merge's fork, is never recorded. A fence stays
-    /// recorded, and a namespace that's gone doesn't replace it. A namespace
-    /// that isn't found records nothing, because it may still be created.
+    /// namespace, such as a merge's fork, is never recorded. An end that the
+    /// session already recorded stays (see [`LockedWriterSessionStatus::end`]).
+    /// A namespace that isn't found records nothing, because it may still be
+    /// created.
     /// The commit queue and the publication lane both record through this
     /// one rule.
     pub(crate) fn record_session_error(&self, error: &CoreError) {
@@ -148,9 +149,7 @@ impl SharedWriterSessionStatus {
             CoreError::WriterFenced(fence) => {
                 session.end(WriterSessionStatus::Fenced(fence.clone()));
             }
-            CoreError::NamespaceDeleted { .. }
-                if !matches!(*session, WriterSessionStatus::Fenced(_)) =>
-            {
+            CoreError::NamespaceDeleted { .. } => {
                 session.end(WriterSessionStatus::NamespaceGone);
             }
             _ => {}
@@ -250,9 +249,21 @@ impl LockedWriterSessionStatus<'_> {
     /// ended epoch, after it drops the namespace's cached head, so every task
     /// that sees the end finds no head cached before the end. (A later read
     /// can cache a new one.)
+    ///
+    /// The first end stays: a session that has already ended keeps its end,
+    /// so a caller that heard why the session ended keeps hearing the same
+    /// reason. The cached head is dropped anyway, as after any put that ends
+    /// without an epoch.
     fn end(&mut self, ended: WriterSessionStatus) {
         self.drop_cached_head();
-        self.set(ended);
+        if !matches!(
+            *self.status,
+            WriterSessionStatus::EpochEnded
+                | WriterSessionStatus::Fenced(_)
+                | WriterSessionStatus::NamespaceGone
+        ) {
+            self.set(ended);
+        }
     }
 
     /// Drops the runtime's cached head of the session's namespace.
@@ -650,5 +661,59 @@ mod tests {
             WriterSessionStatus::EpochEnded,
             "the commit's known outcome leaves the session without its epoch"
         );
+    }
+
+    /// Checks that the first end of a session stays: once an unknown outcome
+    /// of one queue's put ended the epoch, a later error of the other queue
+    /// that finds the namespace deleted, or the session fenced, leaves the
+    /// session's status as the unknown outcome left it.
+    #[tokio::test]
+    async fn a_later_error_does_not_replace_the_end_that_an_unknown_outcome_recorded() {
+        let session = crate::test_support::session_status();
+        session.lock().acquire(
+            AcquiredWriter {
+                writer_id: loonfs_test_support::ids::writer_id("writer-a"),
+                writer_epoch: loonfs_types::WriterEpoch(1),
+            },
+            crate::test_support::held_manifest(
+                NamespaceManifestPayload::initial(
+                    loonfs_test_support::ids::namespace_id("demo"),
+                    loonfs_test_support::ids::numbered_pool_id(1),
+                    1_000,
+                    loonfs_test_support::test_actor(),
+                ),
+                Observation::now(Arc::new(ManualClock::new(1_000))),
+            ),
+        );
+        let unknown = session
+            .send_put(async {
+                Err::<(), _>(CoreError::OutcomeUnknown {
+                    object_key: "wal".to_owned(),
+                    message: "lost acknowledgment".to_owned(),
+                })
+            })
+            .await;
+        assert_matches!(unknown, Err(CoreError::OutcomeUnknown { .. }));
+        let late = [
+            CoreError::NamespaceDeleted {
+                namespace_id: loonfs_test_support::ids::namespace_id("demo"),
+            },
+            CoreError::WriterFenced(crate::error::WriterFence {
+                fenced_epoch: loonfs_types::WriterEpoch(1),
+                active_epoch: loonfs_types::WriterEpoch(2),
+                active_writer: loonfs_types::format::control::WriterBlock {
+                    writer_id: loonfs_test_support::ids::writer_id("writer-b"),
+                    acquired_at_ms: 2_000,
+                },
+            }),
+        ];
+        for error in late {
+            session.record_session_error(&error);
+            assert_matches!(
+                *session.lock(),
+                WriterSessionStatus::EpochEnded,
+                "{error} after the unknown outcome leaves the ended epoch"
+            );
+        }
     }
 }
